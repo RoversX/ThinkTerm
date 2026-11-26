@@ -578,12 +578,25 @@ const KITTY_PLACEMENTS_TAG: &[u8] = b"KGPA\x04";
 const KITTY_RELATIVES_TAG: &[u8] = b"KGPA\x05";
 const SHELL_COMMANDS_TAG: &[u8] = b"TTSH\x01";
 const PANE_LABEL_TAG: &[u8] = b"TTLB\x01";
+const PROGRAM_RESUME_TAG: &[u8] = b"TTRS\x01";
 
+#[cfg(test)]
 fn encode_snapshot(
     snapshot: &TerminalSnapshot,
     graphics: &wezterm_term::KittyGraphicsSnapshot,
     shell: &wezterm_term::ShellCommandsSnapshot,
     label: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    encode_snapshot_and_resume(snapshot, graphics, shell, label, None)
+}
+
+/// [`encode_snapshot`], with what the pane holds of resuming its programs.
+fn encode_snapshot_and_resume(
+    snapshot: &TerminalSnapshot,
+    graphics: &wezterm_term::KittyGraphicsSnapshot,
+    shell: &wezterm_term::ShellCommandsSnapshot,
+    label: Option<&str>,
+    resume: Option<&mux::program_resume::Handover>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     snapshot.serialize(&mut varbincode::Serializer::new(&mut bytes))
@@ -640,9 +653,17 @@ fn encode_snapshot(
         label.serialize(&mut varbincode::Serializer::new(&mut bytes))
             .context("encoding the pane's label")?;
     }
+    // The pane's token and records of how to resume its programs, held by
+    // the mux too: last, on the same terms.
+    if let Some(resume) = resume {
+        bytes.extend_from_slice(PROGRAM_RESUME_TAG);
+        resume.serialize(&mut varbincode::Serializer::new(&mut bytes))
+            .context("encoding the pane's program resume records")?;
+    }
     zstd::encode_all(&bytes[..], 3).context("compressing a terminal snapshot")
 }
 
+#[cfg(test)]
 fn decode_snapshot(
     bytes: &[u8],
 ) -> anyhow::Result<(
@@ -651,6 +672,21 @@ fn decode_snapshot(
     Option<wezterm_term::ShellCommandsSnapshot>,
     Option<String>,
 )> {
+    let (snapshot, graphics, shell, label, _) = decode_snapshot_and_resume(bytes)?;
+    Ok((snapshot, graphics, shell, label))
+}
+
+/// [`decode_snapshot`], with what the pane held of resuming its programs.
+#[allow(clippy::type_complexity)]
+fn decode_snapshot_and_resume(
+    bytes: &[u8],
+) -> anyhow::Result<(
+    TerminalSnapshot,
+    Option<wezterm_term::KittyGraphicsSnapshot>,
+    Option<wezterm_term::ShellCommandsSnapshot>,
+    Option<String>,
+    Option<mux::program_resume::Handover>,
+)> {
     let bytes = zstd::decode_all(bytes).context("decompressing a terminal snapshot")?;
     let mut reader = &bytes[..];
     let snapshot = TerminalSnapshot::deserialize(&mut varbincode::Deserializer::new(&mut reader))
@@ -658,6 +694,7 @@ fn decode_snapshot(
     let graphics = if reader.is_empty()
         || reader.starts_with(SHELL_COMMANDS_TAG)
         || reader.starts_with(PANE_LABEL_TAG)
+        || reader.starts_with(PROGRAM_RESUME_TAG)
     {
         None
     } else {
@@ -702,8 +739,13 @@ fn decode_snapshot(
         Some(String::deserialize(&mut varbincode::Deserializer::new(&mut reader))
             .context("decoding the pane's label")?)
     } else { None };
+    let resume = if reader.starts_with(PROGRAM_RESUME_TAG) {
+        reader = &reader[PROGRAM_RESUME_TAG.len()..];
+        Some(mux::program_resume::Handover::deserialize(&mut varbincode::Deserializer::new(&mut reader))
+            .context("decoding the pane's program resume records")?)
+    } else { None };
     anyhow::ensure!(reader.is_empty(), "trailing bytes after the terminal snapshot's extensions");
-    Ok((snapshot, graphics, shell, label))
+    Ok((snapshot, graphics, shell, label, resume))
 }
 
 // ------------------------------------------------------- the old server
@@ -840,6 +882,9 @@ fn serve(mut stream: UnixStream, socket_path: &Path) {
                 "handed every pane to the successor in {:?}; this server stops serving",
                 started.elapsed()
             );
+            // The successor holds their records now: none goes as this
+            // server's panes do.
+            mux::program_resume::handed_over();
             // Its panes' processes keep their local network access only
             // while it runs (see hold).
             #[cfg(target_os = "macos")]
@@ -1089,11 +1134,12 @@ fn capture(pid_file: bool) -> anyhow::Result<Capture> {
                 description: parts.description,
                 pid: parts.pid,
                 tty_name: parts.tty_name,
-                snapshot: encode_snapshot(
+                snapshot: encode_snapshot_and_resume(
                     &snapshot,
                     &graphics,
                     &shell,
                     mux.pane_label(pane_id).as_deref(),
+                    mux::program_resume::hand_over(pane_id).as_ref(),
                 )?,
             },
             parts.objects,
@@ -1337,6 +1383,7 @@ struct Received {
     graphics: Option<wezterm_term::KittyGraphicsSnapshot>,
     shell: Option<wezterm_term::ShellCommandsSnapshot>,
     label: Option<String>,
+    resume: Option<mux::program_resume::Handover>,
 }
 
 /// Receive the panes, the windows and the listening socket; only on
@@ -1374,9 +1421,10 @@ pub fn complete(
                 )
                 .with_context(|| format!("receiving pane {pane_id}'s console"))?;
                 fail_at("pane")?;
-                let (snapshot, graphics, shell, label) = decode_snapshot(&pane.snapshot)
-                    .with_context(|| format!("pane {pane_id}'s snapshot"))?;
-                received.push(Received { pane, objects, snapshot, graphics, shell, label });
+                let (snapshot, graphics, shell, label, resume) =
+                    decode_snapshot_and_resume(&pane.snapshot)
+                        .with_context(|| format!("pane {pane_id}'s snapshot"))?;
+                received.push(Received { pane, objects, snapshot, graphics, shell, label, resume });
                 write_message(&mut stream, &HandoffMessage::Ack)?;
             }
             HandoffMessage::Topology(list) => {
@@ -1555,10 +1603,14 @@ fn adopt_pty(
 }
 
 fn adopt_pane(item: Received, domain_id: DomainId) -> anyhow::Result<Arc<dyn Pane>> {
-    let Received { pane, objects, snapshot, graphics, shell, label: _ } = item;
+    let Received { pane, objects, snapshot, graphics, shell, label: _, resume } = item;
     let (master, child) = adopt_pty(&pane, objects, snapshot.size)?;
     match build_terminal(&*master, snapshot, graphics, shell) {
-        Ok((terminal, pane_writer)) => {
+        Ok((mut terminal, pane_writer)) => {
+            // Its programs report with the token they were given before.
+            if let Some(resume) = resume {
+                mux::program_resume::take_over(pane.pane_id, resume, &mut terminal);
+            }
             let local = LocalPane::new(
                 pane.pane_id,
                 terminal,
@@ -2082,6 +2134,49 @@ mod tests {
             assert!(decode_snapshot(&zstd::encode_all(&raw[..raw.len() - 1], 3).unwrap()).is_err());
             let mut trailing = raw; trailing.push(0);
             assert!(decode_snapshot(&zstd::encode_all(&trailing[..], 3).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_panes_resume_records_travel_after_its_label() {
+        let term = wezterm_term::Terminal::new(
+            TerminalSize { rows: 4, cols: 10, pixel_width: 80, pixel_height: 64, dpi: 96 },
+            Arc::new(config::TermConfig::new()), "ThinkTerm", "test", Box::new(Vec::new()));
+        let snapshot = term.snapshot();
+        let graphics = term.snapshot_kitty_graphics();
+        let shell = term.snapshot_shell_commands();
+        let handed = serde_json::json!({
+            "token": "a-token-for-the-successor-alone",
+            "root": 4242,
+            "records": [{
+                "pid": 4243,
+                "start": 99,
+                "ancestors": [4242],
+                "record": {
+                    "version": 1, "uid": 1000, "argv": ["claude", "--resume", "s"],
+                    "cwd": "/p", "cwd_from_report": true, "first": false, "time": 7
+                },
+                "unconfirmed": false
+            }],
+            "last_accepted": [[4243, 7]],
+            "pending": null
+        });
+        let resume: mux::program_resume::Handover = serde_json::from_value(handed.clone()).unwrap();
+        for label in [None, Some("reviewer")] {
+            let bytes =
+                encode_snapshot_and_resume(&snapshot, &graphics, &shell, label, Some(&resume)).unwrap();
+            let (decoded, _, _, got_label, got_resume) = decode_snapshot_and_resume(&bytes).unwrap();
+            assert_eq!(decoded, snapshot);
+            assert_eq!(got_label.as_deref(), label);
+            assert_eq!(serde_json::to_value(got_resume.unwrap()).unwrap(), handed);
+            // A predecessor's decoder reads the same prefix, and one from
+            // before this refuses the rest, so the old server carries on.
+            let raw = zstd::decode_all(&bytes[..]).unwrap();
+            let mut reader = &raw[..];
+            let old = TerminalSnapshot::deserialize(&mut varbincode::Deserializer::new(&mut reader)).unwrap();
+            assert_eq!(old, snapshot);
+            assert!(reader.starts_with(if label.is_some() { PANE_LABEL_TAG } else { PROGRAM_RESUME_TAG }));
+            assert!(decode_snapshot(&zstd::encode_all(&raw[..raw.len() - 1], 3).unwrap()).is_err());
         }
     }
 

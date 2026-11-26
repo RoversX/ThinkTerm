@@ -73,6 +73,11 @@ struct StoredTerminalSpec {
     /// that replaces it holds the page again, and runs nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     page: Option<thinkterm_proto::PageSpec>,
+    /// The name of the record a program in the pane may have left of how
+    /// to start it again (`mux::program_resume`): the pane that replaces it
+    /// resumes that, when this machine has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<String>,
 }
 
 #[derive(Debug)]
@@ -611,10 +616,16 @@ fn collect_terminal_spec(
     terminal_specs: &mut Vec<StoredTerminalSpec>,
 ) {
     let pane = mux.get_pane(entry.pane_id);
-    let domain = pane
+    let pane_domain = pane
         .as_ref()
-        .and_then(|pane| mux.get_domain(pane.domain_id()))
+        .and_then(|pane| mux.get_domain(pane.domain_id()));
+    let domain = pane_domain
+        .as_ref()
         .map(|domain| domain.domain_name().to_string());
+    // Only a local domain's panes were given a token to report with.
+    let resume = pane_domain
+        .filter(|domain| domain.downcast_ref::<LocalDomain>().is_some())
+        .map(|_| mux::program_resume::record_name(mux.runtime_server_id(), entry.pane_id));
     terminal_specs.push(StoredTerminalSpec {
         pane_id: entry.pane_id,
         cwd: working_dir_from_entry(entry),
@@ -622,6 +633,7 @@ fn collect_terminal_spec(
         title: entry.title.clone(),
         label: mux.pane_label(entry.pane_id),
         page: pane.and_then(|pane| pane.page()),
+        resume,
     });
 }
 
@@ -771,7 +783,8 @@ async fn restore_decoded_layout(
         let domain = first
             .map(|entry| domain_for_entry(mux, entry, &specs, true))
             .unwrap_or(SpawnTabDomain::DefaultDomain);
-        let command = first.and_then(|entry| kept_command(mux, workspace, entry, &domain, None));
+        let command =
+            first.and_then(|entry| kept_command(mux, workspace, entry, &specs, &domain, None));
         // A tab that began with a page begins with it again: no shell is
         // started in a page's place.
         let (tab, pane, window_id) = match first.and_then(|entry| page_for_entry(entry, &specs)) {
@@ -867,7 +880,8 @@ fn restore_node<'a>(
                 };
                 for entry in stack.panes.iter().skip(1) {
                     let domain = domain_for_entry(mux, entry, specs, false);
-                    let command = kept_command(mux, workspace, entry, &domain, Some(base_pane_id));
+                    let command =
+                        kept_command(mux, workspace, entry, specs, &domain, Some(base_pane_id));
                     let pane = match page_for_entry(entry, specs) {
                         Some(page) => {
                             mux.spawn_page_in_stack(base_pane_id, domain, page, stack_size)
@@ -909,7 +923,7 @@ fn restore_node<'a>(
                     .map(|entry| domain_for_entry(mux, entry, specs, false))
                     .unwrap_or(SpawnTabDomain::CurrentPaneDomain);
                 let command = right_entry.and_then(|entry| {
-                    kept_command(mux, workspace, entry, &domain, Some(base_pane_id))
+                    kept_command(mux, workspace, entry, specs, &domain, Some(base_pane_id))
                 });
                 // A page, as a terminal, is of the domain it was of.
                 let source = match right_entry.and_then(|entry| page_for_entry(entry, specs)) {
@@ -951,12 +965,15 @@ fn restore_node<'a>(
 }
 
 /// The command that starts `entry`'s replacement with what it showed at the
-/// last exit, when that was kept and a local domain here spawns it: the only
-/// kind that reads the record (`mux::kept_output`).
+/// last exit, when that was kept, and with the program it ran, when that
+/// left a record of how to resume it -- when a local domain here spawns it:
+/// the only kind that reads the records (`mux::kept_output`,
+/// `mux::program_resume`).
 fn kept_command(
     mux: &Mux,
     workspace: &str,
     entry: &PaneEntry,
+    specs: &HashMap<PaneId, StoredTerminalSpec>,
     domain: &SpawnTabDomain,
     current: Option<PaneId>,
 ) -> Option<portable_pty::CommandBuilder> {
@@ -966,7 +983,11 @@ fn kept_command(
     if !local {
         return None;
     }
-    kept_output::with_seed(Owner::Server, workspace, entry.pane_id, None)
+    let command = kept_output::with_seed(Owner::Server, workspace, entry.pane_id, None);
+    let resume = specs
+        .get(&entry.pane_id)
+        .and_then(|spec| spec.resume.as_deref());
+    mux::program_resume::with_seed(resume, command)
 }
 
 fn first_pane_entry(node: &PaneNode) -> Option<&PaneEntry> {
@@ -1179,6 +1200,7 @@ mod tests {
                 title: "shell".to_string(),
                 label: None,
                 page: None,
+                resume: None,
             }],
         }
     }
@@ -1445,6 +1467,7 @@ mod tests {
             title: "shell".to_string(),
             label: None,
             page: None,
+            resume: None,
         };
         let merged = merge_workspace_snapshots(
             "workspace-1",

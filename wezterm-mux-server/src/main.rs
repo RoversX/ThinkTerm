@@ -145,6 +145,10 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
+    // A pane's OSC 7577 token, from the pane this server was started in, is
+    // that pane's own: nothing this server starts is given it (its panes get
+    // tokens of their own, `mux::program_resume`). Before any thread starts.
+    std::env::remove_var(mux::program_resume::TOKEN_ENV);
     env_bootstrap::bootstrap();
 
     //stats::Stats::init()?;
@@ -791,6 +795,7 @@ fn put_chat_plugin_in_place() {
 
 fn terminate_with_error(err: anyhow::Error) -> ! {
     log::error!("{:#}; terminating", err);
+    mux::program_resume::shutting_down();
     if let Err(flush_err) = wezterm_mux_server_impl::thinkterm_layout::flush_now() {
         log::error!("flushing ThinkTerm layouts before termination: {flush_err:#}");
     }
@@ -806,6 +811,9 @@ fn install_shutdown_signal_handler() -> anyhow::Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     thread::spawn(move || {
         if signals.forever().next().is_some() {
+            // At once, on this thread: programs told to stop with the server
+            // keep their records, however soon they go.
+            mux::program_resume::shutting_down();
             promise::spawn::spawn_into_main_thread(async move {
                 if let Err(err) = wezterm_mux_server_impl::thinkterm_layout::flush_now() {
                     log::error!("flushing ThinkTerm layouts before shutdown: {err:#}");
@@ -1166,6 +1174,7 @@ mod windows_daemon {
     }
 
     fn request_shutdown() {
+        mux::program_resume::shutting_down();
         promise::spawn::spawn_into_main_thread(async move {
             if let Err(err) = wezterm_mux_server_impl::thinkterm_layout::flush_now() {
                 log::error!("flushing ThinkTerm layouts before shutdown: {err:#}");
