@@ -479,7 +479,7 @@ impl ClientPane {
     /// The mux runtime that allocated this mirror's remote pane id, as
     /// recorded at construction. `None` when the connection had not yet
     /// learned a server identity.
-    pub(crate) fn created_remote_server_id(&self) -> Option<&str> {
+    pub fn created_remote_server_id(&self) -> Option<&str> {
         self.remote_server_id.as_deref()
     }
 

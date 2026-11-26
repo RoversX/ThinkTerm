@@ -1446,7 +1446,11 @@ impl SettingsSection {
                 .iter()
                 .any(|term| term.to_lowercase().contains(query))
             || (self == Self::General
-                && ["settings-language", "settings-restore-pane-output"]
+                && [
+                    "settings-language",
+                    "settings-restore-pane-output",
+                    "settings-resume-programs",
+                ]
                     .iter()
                     .any(|key| crate::i18n::tr(key).to_lowercase().contains(query)))
             || (self == Self::Accessibility
@@ -2313,6 +2317,7 @@ enum SettingsAction {
     ToggleRemoteUpdateKeepsSessions,
     ToggleLocalSessionsViaMux,
     ToggleRestorePaneOutput,
+    ToggleResumePrograms,
     StopSessionServer,
     /// The ⓘ after a label; hovering it shows the text under this i18n key.
     Hint(&'static str),
@@ -3077,6 +3082,8 @@ struct SettingsUiState {
     /// This machine's switch for keeping pane output, which lives outside
     /// the native settings (see `mux::kept_output`); read as the window opens.
     restore_pane_output: bool,
+    /// The same for resuming programs (see `mux::program_resume`).
+    resume_programs: bool,
     import_source: ImportSource,
     import_step: ImportStep,
     import_result: Option<String>,
@@ -3220,6 +3227,7 @@ impl SettingsUiState {
         let tokens = UiTokens::for_dpi(dpi);
         Self {
             restore_pane_output: mux::kept_output::enabled(),
+            resume_programs: mux::program_resume::enabled(),
             session_import: session_import::ImportUi::default(),
             import_source: ImportSource::initial(),
             import_step: if session_import::remembered_source().is_some() {
@@ -7231,6 +7239,30 @@ impl SettingsWindow {
                     }
                 }
             }
+            SettingsAction::ToggleResumePrograms => {
+                self.ui.open_dropdown = None;
+                let enabled = !self.ui.resume_programs;
+                // Turning it off removes what was kept, too.
+                match mux::program_resume::set_enabled(enabled) {
+                    Ok(()) => {
+                        self.ui.resume_programs = enabled;
+                        self.status = crate::i18n::tr(if enabled {
+                            "settings-status-resume-programs-on"
+                        } else {
+                            "settings-status-resume-programs-off"
+                        });
+                    }
+                    Err(err) => {
+                        // Off with something left undeleted is off all the
+                        // same: the switch shows what it is.
+                        self.ui.resume_programs = mux::program_resume::enabled();
+                        self.status = settings_tr(
+                            "settings-status-resume-programs-error",
+                            &[("error", format!("{err:#}"))],
+                        );
+                    }
+                }
+            }
             SettingsAction::ToggleMacGlassMenu => {
                 self.ui.open_dropdown = if self.ui.open_dropdown == Some(SettingsDropdown::MacGlass)
                 {
@@ -9808,6 +9840,31 @@ impl SettingsWindow {
                         SettingsAction::ToggleRestorePaneOutput,
                     )?;
                     end += band;
+                    // Resuming programs is for where it can be done.
+                    if mux::program_resume::supported() {
+                        let (tx, tw) = this.paint_band_tile(
+                            layers,
+                            row_x,
+                            end,
+                            band,
+                            row_width,
+                            SvgIcon::RotateCcw,
+                            TileColor::Slate,
+                        )?;
+                        this.paint_separator(layers, tx, end, tw)?;
+                        this.paint_toggle_setting_row_with_hint(
+                            layers,
+                            tx,
+                            end,
+                            tw,
+                            band,
+                            &crate::i18n::tr("settings-resume-programs"),
+                            "settings-resume-programs-description",
+                            this.ui.resume_programs,
+                            SettingsAction::ToggleResumePrograms,
+                        )?;
+                        end += band;
+                    }
                     if server_running {
                         let button = crate::i18n::tr(if this.ui.confirm_stop_server {
                             "settings-stop-session-server-confirm"

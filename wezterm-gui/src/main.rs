@@ -491,7 +491,13 @@ async fn spawn_tab_in_domain_if_mux_is_empty(
         None
     };
     let cmd = match &kept_key {
-        Some(key) => mux::kept_output::with_lone_seed(key, cmd),
+        Some(key) => {
+            let cmd = mux::kept_output::with_lone_seed(key, cmd);
+            // And with the program that pane ran, when it left a record of
+            // how to resume it.
+            let resume = crate::workspace_threads::lone_resume_name(key);
+            mux::program_resume::with_seed(resume.as_deref(), cmd)
+        }
         None => cmd,
     };
 
@@ -1893,6 +1899,9 @@ fn install_session_end_handler() {
     };
     std::thread::spawn(move || {
         for signal in signals.forever() {
+            // At once: programs the session ends with this app keep their
+            // records however soon they go (`mux::program_resume`).
+            mux::program_resume::shutting_down();
             if crate::local_sessions::host_domain_name().is_none()
                 && mux::kept_output::enabled()
             {
@@ -1964,6 +1973,11 @@ fn main() {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
+    // A pane's OSC 7577 token, from a terminal this app was started in,
+    // is that pane's own: nothing this app starts is given it (its panes
+    // get tokens of their own, `mux::program_resume`). Before any thread
+    // starts.
+    std::env::remove_var(mux::program_resume::TOKEN_ENV);
     // Read and cleared before any thread starts, so that the shells this
     // process runs do not inherit it.
     if std::env::var_os(RESTARTED_ENV).is_some() {

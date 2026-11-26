@@ -323,6 +323,11 @@ pub struct TerminalSpawnSpec {
     /// that replaces it holds the page again, and runs nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<thinkterm_proto::PageSpec>,
+    /// The name of the record a program in the pane may have left of how to
+    /// start it again (`mux::program_resume`), kept by the process the pane
+    /// ran in: the pane that replaces it resumes that, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1698,6 +1703,7 @@ fn store_with_session_import(
                                 label: None,
                                 host_pane_id: None,
                                 page: None,
+                                resume: None,
                             },
                             font_scale: None,
                         })
@@ -4625,6 +4631,29 @@ pub async fn materialize_thread_spawn(
         .context("spawn command in thread workspace")?;
     pane.set_config(term_config);
     Ok(())
+}
+
+/// The record the pane of the Thread living in `workspace` may have left of
+/// how to resume its program (`mux::program_resume`), when its saved layout
+/// has that one pane: the startup tab stands in for it, as it does for the
+/// pane's kept output.
+pub(crate) fn lone_resume_name(workspace: &str) -> Option<String> {
+    let store = THREAD_STORE.lock();
+    let thread = store
+        .projects
+        .iter()
+        .flat_map(|project| project.threads.iter())
+        .find(|thread| {
+            thread
+                .materialized_workspace_name
+                .as_deref()
+                .or(thread.planned_workspace_name.as_deref())
+                == Some(workspace)
+        })?;
+    match thread.layout.as_ref()?.terminal_specs.as_slice() {
+        [only] => only.spec.resume.clone(),
+        _ => None,
+    }
 }
 
 pub fn thread_layout(thread_id: &str) -> Option<WorkspaceThreadLayoutSnapshot> {
@@ -11239,6 +11268,9 @@ static PANE_OUTPUT_KEPT: AtomicBool = AtomicBool::new(false);
 /// session server: what each Thread's panes show, kept until its layout is
 /// restored, when Settings has that on. See `mux::kept_output`.
 pub(crate) fn keep_pane_output() {
+    // Every way out comes here first: from now on no record of a program
+    // to resume goes with its pane (`mux::program_resume`).
+    mux::program_resume::shutting_down();
     if crate::local_sessions::host_domain_name().is_some() {
         // The session server keeps its own; its terminals outlive this.
         mux::kept_output::prune_stale();
@@ -11298,6 +11330,7 @@ pub(crate) fn keep_pane_output() {
 /// closed. Its own exit keeps what they show then.
 pub(crate) fn keep_pane_output_again() {
     PANE_OUTPUT_KEPT.store(false, Ordering::SeqCst);
+    mux::program_resume::going_on();
 }
 
 /// The panes of `workspace`, each under the id that `layout` -- what the
@@ -11400,6 +11433,11 @@ fn rekey_restored_layout(workspace: &str) {
     for tab in &live {
         collect_pane_ids(tab, &mut ids);
     }
+    // And what each would resume with (`mux::program_resume`).
+    let resume: HashMap<PaneId, String> = ids
+        .iter()
+        .filter_map(|&id| Some((id, resume_record_name(&mux, id)?)))
+        .collect();
     let host_panes: HashMap<PaneId, PaneId> = ids
         .into_iter()
         .filter_map(|id| {
@@ -11414,20 +11452,22 @@ fn rekey_restored_layout(workspace: &str) {
     let changed = THREAD_STORE
         .lock()
         .thread_layout_for_workspace_mut(workspace)
-        .is_some_and(|layout| rekey_layout(layout, &live, &host_panes));
+        .is_some_and(|layout| rekey_layout(layout, &live, &host_panes, &resume));
     if changed {
         schedule_workspace_thread_store_persist();
     }
 }
 
 /// `layout` naming, for each of its panes, the one standing in that place in
-/// `live`, and that pane's id in the local session server from `host_panes`.
-/// Whether that changed it. A layout with a tab this build cannot read is
-/// left alone.
+/// `live`, that pane's id in the local session server from `host_panes`, and
+/// the record it would resume with from `resume`. Whether that changed it.
+/// A layout with a tab this build cannot read is left alone, as is a pane
+/// no live one stands for: its names are the run before's, and stay so.
 fn rekey_layout(
     layout: &mut WorkspaceThreadLayoutSnapshot,
     live: &[PaneNode],
     host_panes: &HashMap<PaneId, PaneId>,
+    resume: &HashMap<PaneId, String>,
 ) -> bool {
     let mut pairs = HashMap::new();
     let mut saved = vec![];
@@ -11449,6 +11489,7 @@ fn rekey_layout(
         if let Some(&live) = pairs.get(&entry.pane_id) {
             entry.pane_id = live;
             entry.spec.host_pane_id = host_panes.get(&live).copied();
+            entry.spec.resume = resume.get(&live).cloned();
         }
     }
     *layout != before
@@ -11977,15 +12018,15 @@ fn kept_command(
     if !spawns_locally(mux, domain, current) {
         return command;
     }
-    match terminal_specs
-        .get(&entry.pane_id)
-        .and_then(|spec| spec.host_pane_id)
-    {
+    let spec = terminal_specs.get(&entry.pane_id);
+    let command = match spec.and_then(|spec| spec.host_pane_id) {
         Some(host_pane) => {
             mux::kept_output::with_seed(Owner::Server, workspace, host_pane, command)
         }
         None => mux::kept_output::with_seed(Owner::App, workspace, entry.pane_id, command),
-    }
+    };
+    // And to resume the program it ran, when that left a record.
+    mux::program_resume::with_seed(spec.and_then(|spec| spec.resume.as_deref()), command)
 }
 
 /// Whether a spawn in `domain` lands in a local domain, here or in the local
@@ -12136,9 +12177,32 @@ fn collect_terminal_spec<F>(
             label: mux.pane_label(entry.pane_id),
             host_pane_id,
             page: mux.get_pane(entry.pane_id).and_then(|pane| pane.page()),
+            resume: resume_record_name(mux, entry.pane_id),
         },
         font_scale: valid_font_scale(pane_font_scale(entry.pane_id)),
     });
+}
+
+/// The name of the record a program in the live pane `pane_id` may have left
+/// of how to resume it: the local session server's when the pane runs there,
+/// this app's when it runs in here. None for any other domain's pane, whose
+/// programs were given no token.
+fn resume_record_name(mux: &Mux, pane_id: PaneId) -> Option<String> {
+    let pane = mux.get_pane(pane_id)?;
+    if crate::local_sessions::is_host_domain_id(pane.domain_id()) {
+        let client = pane.downcast_ref::<wezterm_client::pane::ClientPane>()?;
+        let server = client.created_remote_server_id()?;
+        return Some(mux::program_resume::record_name(
+            server,
+            client.remote_pane_id,
+        ));
+    }
+    mux.get_domain(pane.domain_id())?
+        .downcast_ref::<mux::domain::LocalDomain>()?;
+    Some(mux::program_resume::record_name(
+        mux.runtime_server_id(),
+        pane_id,
+    ))
 }
 
 fn first_pane_entry(node: &PaneNode) -> Option<&PaneEntry> {
@@ -21060,6 +21124,7 @@ mod kept_output_layout_tests {
                 label: Some(format!("label-{pane_id}")),
                 host_pane_id: Some(90 + pane_id),
                 page: None,
+                resume: None,
             },
             font_scale: Some(1.25),
         }
@@ -21128,7 +21193,7 @@ mod kept_output_layout_tests {
             stack(&[3, 4]),
         ];
         let host_panes: HashMap<PaneId, PaneId> = [(1, 41), (2, 42)].into();
-        assert!(rekey_layout(&mut layout, &live, &host_panes));
+        assert!(rekey_layout(&mut layout, &live, &host_panes, &HashMap::new()));
 
         let tabs: Vec<PaneNode> = layout
             .tabs
@@ -21177,7 +21242,41 @@ mod kept_output_layout_tests {
             .iter()
             .all(|entry| entry.font_scale == Some(1.25) && entry.spec.label.is_some()));
         // Already naming them: nothing to change.
-        assert!(!rekey_layout(&mut layout, &live, &host_panes));
+        assert!(!rekey_layout(&mut layout, &live, &host_panes, &HashMap::new()));
+    }
+
+    /// A pane restored takes the name of the record it would resume with
+    /// now; one no live pane stands for keeps the name it had -- not that
+    /// of whichever pane holds its old id in this run.
+    #[test]
+    fn a_restored_pane_takes_its_resume_name_and_an_unpaired_one_keeps_its_own() {
+        let saved = vec![split(
+            SplitDirection::Horizontal,
+            PaneNode::Leaf(entry(0)),
+            split(SplitDirection::Vertical, PaneNode::Leaf(entry(1)), PaneNode::Leaf(entry(2))),
+        )];
+        let mut layout = layout(saved, &[0, 1, 2]);
+        for entry in &mut layout.terminal_specs {
+            entry.spec.resume = Some(format!("old-{}", entry.pane_id));
+        }
+        // Only the left still matches: 0 is 7 now; 1 and 2 pair with nothing,
+        // and 1 is another Thread's pane in this run.
+        let live = vec![split(SplitDirection::Horizontal, PaneNode::Leaf(entry(7)), PaneNode::Leaf(entry(8)))];
+        let resume: HashMap<PaneId, String> = [(7, "new-7".to_string()), (1, "someone-else".to_string())].into();
+        assert!(rekey_layout(&mut layout, &live, &HashMap::new(), &resume));
+        let names: Vec<(PaneId, Option<String>)> = layout
+            .terminal_specs
+            .iter()
+            .map(|entry| (entry.pane_id, entry.spec.resume.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (7, Some("new-7".to_string())),
+                (1, Some("old-1".to_string())),
+                (2, Some("old-2".to_string())),
+            ]
+        );
     }
 
     #[test]
@@ -21185,7 +21284,7 @@ mod kept_output_layout_tests {
         let mut layout = layout(vec![PaneNode::Leaf(entry(0))], &[0]);
         layout.tabs[0] = serde_json::json!({"not": "a pane tree"});
         let before = layout.clone();
-        assert!(!rekey_layout(&mut layout, &[PaneNode::Leaf(entry(5))], &HashMap::new()));
+        assert!(!rekey_layout(&mut layout, &[PaneNode::Leaf(entry(5))], &HashMap::new(), &HashMap::new()));
         assert_eq!(layout, before);
     }
 }
