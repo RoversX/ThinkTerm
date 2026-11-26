@@ -106,17 +106,25 @@ reports are complete and ThinkTerm needs no screen rules for you at all.
 
 ## Claude Code integration
 
-Screen rules only — there is nothing to install. An earlier design
-shipped a Claude hooks installer that reported state through the hooks
-API's `terminalSequence` field; that field rejects OSC 1337 outright
+Screen rules only — there is nothing to install for status. An earlier
+design shipped a Claude hooks installer that reported state through the
+hooks API's `terminalSequence` field; that field rejects OSC 1337 outright
 (Claude Code's documented security allowlist admits only the bell, OSC
 0/2 titles and CSI styling), so the channel can never carry the
-`THINKTERM_AGENT` variable and the integration was removed. If session
-identity is ever needed again (e.g. for resuming a thread with
-`claude --resume`), the working shape is a SessionStart-only hook that
-reports back over `thinkterm cli` — herdr's current approach — not a
-terminal sequence. (No such subcommand exists yet; `thinkterm cli agent`
-is query-only today.)
+`THINKTERM_AGENT` variable and the integration was removed.
+
+Session identity, for resuming, travels the other way: the SessionStart
+hook `thinkterm skill setup` installs (`thinkterm cli agent context`)
+reads the session id from the hook's input and writes an OSC 7577
+Program Resume report for the Claude process straight to the pane's
+terminal, signed with the pane's `OSC7577_TOKEN`. When the pane comes
+back after ThinkTerm quits, the machine restarts or something crashes,
+its shell starts as usual and runs `claude --resume <session>` at its
+first prompt. Launch flags are not carried over. It is off until turned
+on (Settings, or `thinkterm cli resume-programs on`), for panes opened from
+then on. Nothing is reported for `claude -p`, outside a ThinkTerm pane, or
+where the pane gave no token (the switch is off, or the pane is not a plain
+local one).
 
 ## CodeBuddy Code integration
 

@@ -401,6 +401,7 @@ The table below is keyed by the OSC code.
 |133|FinalTerm semantic escapes| Informs the terminal about Input, Output and Prompt regions on the display | [See Shell Integration](shell-integration.md) |
 |777|Call rxvt extension| Only the notify extension is supported; it shows a "toast" notification | `printf "\e]777;notify;%s;%s\e\\" "title" "body"` |
 |1337 |iTerm2 File Upload Protocol | Allows displaying images inline | [See iTerm Image Protocol](imgcat.md) |
+|7577 |Program Resume Protocol | A program in a pane says how to start it again after a restart; counted only when signed with the pane's `OSC7577_TOKEN`. When the pane comes back, its shell runs the command at its first prompt, in its folder (bash, zsh, fish; Linux and macOS). Off until turned on in Settings or with `thinkterm cli resume-programs on`, which also lists or clears what is kept | `printf '\e]7577;pid=%s:time=%s:argv=%s:mac=%s\e\\' …` (see the protocol's own documentation) |
 |L  |Set Icon Name (Sun) | Same as OSC 1 | `\x1b]Ltab-title\x1b\\` |
 |l  |Set Window Title (Sun) | Same as OSC 2 | `\x1b]lwindow-title\x1b\\` |
 
