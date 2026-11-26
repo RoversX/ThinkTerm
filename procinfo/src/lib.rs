@@ -38,6 +38,28 @@ pub struct ProcessTableEntry {
     pub name: String,
 }
 
+/// Who one running process is: its parent, the user it runs as, and when it
+/// started, read with a single lookup of that process alone. A process that
+/// has exited -- a zombie included -- has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub ppid: u32,
+    /// The effective user id.
+    pub uid: u32,
+    /// When it started, in system dependent units: only ever compared with
+    /// another `start_time` of the same process id, to tell a process from
+    /// a later one given the same id.
+    pub start_time: u64,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+impl ProcessIdentity {
+    pub fn of(_pid: u32) -> Option<Self> {
+        None
+    }
+}
+
 #[cfg(windows)]
 pub use windows::process_table;
 

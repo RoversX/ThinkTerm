@@ -16,6 +16,32 @@ impl From<u32> for LocalProcessStatus {
     }
 }
 
+impl ProcessIdentity {
+    pub fn of(pid: u32) -> Option<Self> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let wanted = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid as _,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut _,
+                wanted,
+            )
+        };
+        // SZOMB: exited, not yet reaped.
+        if got != wanted || info.pbi_status == 5 {
+            return None;
+        }
+        Some(Self {
+            pid,
+            ppid: info.pbi_ppid,
+            uid: info.pbi_uid,
+            start_time: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        })
+    }
+}
+
 impl LocalProcessInfo {
     pub fn current_working_dir(pid: u32) -> Option<PathBuf> {
         let mut pathinfo: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };

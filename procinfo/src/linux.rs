@@ -19,6 +19,36 @@ impl From<&str> for LocalProcessStatus {
     }
 }
 
+impl ProcessIdentity {
+    pub fn of(pid: u32) -> Option<Self> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name is in parentheses and may hold anything, a `)` included:
+        // the fields start after the last one.
+        let (_, fields) = stat.rsplit_once(')')?;
+        let fields: Vec<&str> = fields.split_whitespace().collect();
+        if matches!(fields.first(), Some(&"Z") | Some(&"X") | Some(&"x") | None) {
+            return None;
+        }
+        let ppid = fields.get(1)?.parse().ok()?;
+        let start_time = fields.get(19)?.parse().ok()?;
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        // `Uid:` real, effective, saved, filesystem.
+        let uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        Some(Self {
+            pid,
+            ppid,
+            uid,
+            start_time,
+        })
+    }
+}
+
 impl LocalProcessInfo {
     pub fn current_working_dir(pid: u32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{}/cwd", pid)).ok()
