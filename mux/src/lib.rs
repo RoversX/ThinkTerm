@@ -48,6 +48,7 @@ mod output_buffer;
 pub mod pagepane;
 pub mod pane;
 mod parse_watchdog;
+pub mod program_resume;
 pub mod renderable;
 pub mod session_server;
 pub mod shell_integration;

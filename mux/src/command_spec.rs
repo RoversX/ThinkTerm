@@ -13,11 +13,15 @@ pub trait CommandSpecExt: Sized {
 }
 
 impl CommandSpecExt for CommandSpec {
+    /// The spec goes to another process, maybe another machine: a pane's
+    /// resume token, which a command run in the pane carries, goes nowhere.
+    /// The pane a spawn makes gets one of its own.
     fn from_command_builder(cmd: &CommandBuilder) -> Self {
         Self {
             args: cmd.get_argv().iter().map(|a| os_to_bytes(a)).collect(),
             env: cmd
                 .iter_env_entries()
+                .filter(|(key, _, _)| *key != OsStr::new(crate::program_resume::TOKEN_ENV))
                 .map(|(key, value, is_from_base_env)| EnvVar {
                     key: os_to_bytes(key),
                     value: os_to_bytes(value),
@@ -114,6 +118,9 @@ mod tests {
     #[test]
     fn env_survives_with_provenance() {
         let mut cmd = CommandBuilder::new("prog");
+        // Run in a pane that resumes programs, the test has a token, which
+        // never travels (below).
+        cmd.env_remove(crate::program_resume::TOKEN_ENV);
         cmd.env("EXPLICIT_ONE", "1");
         cmd.env("EXPLICIT_TWO", "2");
 
@@ -129,6 +136,19 @@ mod tests {
         // The inherited environment is still visible under its own key,
         // proving the receiver-side map_key re-derivation is a no-op here.
         assert_eq!(back.get_env("PATH"), cmd.get_env("PATH"));
+    }
+
+    /// A command run in a pane carries the pane's resume token: the spec,
+    /// for another process or machine, never does.
+    #[test]
+    fn a_resume_token_never_travels() {
+        let mut cmd = CommandBuilder::new("prog");
+        cmd.env(crate::program_resume::TOKEN_ENV, "the-pane-it-ran-in");
+        cmd.env("KEPT", "1");
+        let spec = CommandSpec::from_command_builder(&cmd);
+        let key = crate::program_resume::TOKEN_ENV.as_bytes();
+        assert!(spec.env.iter().all(|var| var.key != key));
+        assert!(spec.env.iter().any(|var| var.key == b"KEPT"));
     }
 
     /// Guard rail against "simplifying" the byte strings to String later:

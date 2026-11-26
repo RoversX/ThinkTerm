@@ -803,12 +803,22 @@ impl Domain for LocalDomain {
         command_dir: Option<String>,
     ) -> anyhow::Result<Arc<dyn Pane>> {
         let pane_id = alloc_pane_id();
+        // Taken first: kept output's may make a carrier command none, with
+        // this name still on it.
+        let resume = crate::program_resume::take_seed(&mut command);
         // A pane a restored layout spawns starts with what it showed.
         let kept = crate::kept_output::take_seed(&mut command);
-        let cmd = self
+        if resume.bare {
+            command = None;
+        }
+        let mut cmd = self
             .build_command(command, command_dir, pane_id)
             .await
             .context("build_command")?;
+        // The pane's own token, never one this process inherited; and, when
+        // a restore named a record, the shell made to resume it.
+        let token = crate::program_resume::issue(&mut cmd, self.is_plain_local());
+        let resuming = crate::program_resume::prepare(&resume, &mut cmd, token.as_deref());
         let pair = self
             .pty_system
             .lock()
@@ -827,6 +837,11 @@ impl Domain for LocalDomain {
             self.name
         );
         let child_result = pair.slave.spawn_command(cmd);
+        let spawned = child_result.is_ok();
+        let root = child_result
+            .as_ref()
+            .ok()
+            .and_then(|child| child.process_id());
         let mut writer = WriterWrapper::new(pair.master.take_writer()?);
 
         let mut terminal = wezterm_term::Terminal::new(
@@ -842,6 +857,12 @@ impl Domain for LocalDomain {
         // Before the reader starts, so the shell's first output lands below.
         if let Some(kept) = &kept {
             terminal.advance_bytes(kept.bytes(size.rows, self.is_conpty()));
+        }
+        if let Some(resuming) = &resuming {
+            terminal.advance_bytes(resuming.note());
+        }
+        if token.is_some() && child_result.is_ok() {
+            terminal.set_program_resume_sink(crate::program_resume::sink(pane_id));
         }
         let pane_writer = terminal.writer_handle();
 
@@ -874,13 +895,33 @@ impl Domain for LocalDomain {
             }
         };
 
+        // Its reports count from before it joins the mux, which starts its
+        // reader: one its program makes at once is not missed.
+        let attached = match token {
+            Some(token) if spawned => {
+                crate::program_resume::attach(pane_id, token, root, resuming);
+                true
+            }
+            _ => {
+                drop(resuming);
+                false
+            }
+        };
         let mux = Mux::get();
-        mux.add_pane(&pane)?;
+        if let Err(err) = mux.add_pane(&pane) {
+            if attached {
+                crate::program_resume::detach(pane_id);
+            }
+            return Err(err);
+        }
         // Kept until here: a spawn that failed on the way leaves the record
         // for the next try.
         if let Some(kept) = kept {
             kept.spend();
         }
+        // Spent all the same, resumed or not: the pane exists, and had its
+        // turn.
+        crate::program_resume::spend(resume);
 
         Ok(pane)
     }

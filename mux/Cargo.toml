@@ -11,7 +11,7 @@ publish = false
 thinkterm-reverse-access = { path = "../thinkterm-reverse-access" }
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
+base64 = { workspace = true, features = ["std"] }
 bintree.workspace = true
 bitflags.workspace = true
 # The local time a restored pane's separator line shows.
@@ -40,7 +40,9 @@ promise.workspace = true
 rangeset.workspace = true
 regex.workspace = true
 serde = {workspace=true, features = ["rc", "derive"]}
+serde_json.workspace = true
 serial2.workspace = true
+sha2.workspace = true
 shell-words.workspace = true
 smol.workspace = true
 terminfo.workspace = true
