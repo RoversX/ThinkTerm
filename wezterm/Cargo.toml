@@ -42,6 +42,7 @@ libc.workspace = true
 log.workspace = true
 mux.workspace = true
 portable-pty.workspace = true
+procinfo.workspace = true
 promise.workspace  =true
 serde.workspace = true
 serde_json.workspace = true

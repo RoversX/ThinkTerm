@@ -56,6 +56,13 @@ struct AgentListCommand {
 }
 
 impl AgentCommand {
+    /// What is done before the server is asked anything.
+    pub fn before_connecting(&self) {
+        if let AgentSubCommand::Context(_) = &self.sub {
+            super::agent_resume::report();
+        }
+    }
+
     pub async fn run(&self, client: Client) -> anyhow::Result<()> {
         match &self.sub {
             AgentSubCommand::List(cmd) => cmd.run(client).await,

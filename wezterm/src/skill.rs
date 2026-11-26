@@ -22,9 +22,11 @@ fn is_beside_ours(text: &str) -> bool {
 }
 
 /// What the session-start hook runs: the context of the pane the agent
-/// starts in, from the ThinkTerm that pane belongs to. Outside a ThinkTerm
-/// pane, or when ThinkTerm does not answer, it prints nothing and succeeds,
-/// so the agent starts as it would without it.
+/// starts in, from the ThinkTerm that pane belongs to, and -- for Claude
+/// Code, where the pane can be told -- how to resume the session when the
+/// pane comes back after a restart (OSC 7577). Outside a ThinkTerm pane, or
+/// when ThinkTerm does not answer, it prints nothing and succeeds, so the
+/// agent starts as it would without it.
 const HOOK_COMMAND: &str = "[ -n \"$WEZTERM_EXECUTABLE_DIR\" ] && \
      \"$WEZTERM_EXECUTABLE_DIR/thinkterm\" cli --no-auto-start agent context 2>/dev/null || true";
 

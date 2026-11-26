@@ -9,6 +9,7 @@ mod activate_pane_direction;
 mod activate_tab;
 mod adjust_pane_size;
 mod agent;
+mod agent_resume;
 mod color_schemes;
 mod events;
 mod get_pane_direction;
@@ -21,6 +22,7 @@ mod open_page;
 mod proxy;
 mod rename_workspace;
 mod restore_output;
+mod resume_programs;
 mod reverse;
 mod send_key;
 mod send_text;
@@ -359,6 +361,11 @@ Outputs the pane-id for the newly created pane on success"
     /// terminals stop
     #[command(name = "restore-output")]
     RestoreOutput(restore_output::RestoreOutputCommand),
+
+    /// Whether this machine starts again the programs its panes ran when
+    /// they come back after a restart, and the commands it keeps for that
+    #[command(name = "resume-programs")]
+    ResumePrograms(resume_programs::ResumeProgramsCommand),
 }
 
 /// The window class `thinkterm cli` was asked to find, for reaching the
@@ -439,6 +446,15 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
     // needs it: nothing to ask a server.
     if let CliSubCommand::RestoreOutput(cmd) = &cli.sub {
         return cmd.run();
+    }
+    if let CliSubCommand::ResumePrograms(cmd) = &cli.sub {
+        return cmd.run();
+    }
+    // An agent's session-start hook says how to resume the session first:
+    // that needs the pane's token and its terminal, not a server, and a
+    // server slow to answer must not cost it.
+    if let CliSubCommand::Agent(cmd) = &cli.sub {
+        cmd.before_connecting();
     }
     // Watching asks the servers of the accounts that share, not our own.
     if let CliSubCommand::Share(cmd) = &cli.sub {
@@ -549,7 +565,8 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         CliSubCommand::Agent(cmd) => cmd.run(client).await,
         CliSubCommand::ColorSchemes(_)
         | CliSubCommand::StopServer(_)
-        | CliSubCommand::RestoreOutput(_) => {
+        | CliSubCommand::RestoreOutput(_)
+        | CliSubCommand::ResumePrograms(_) => {
             unreachable!("handled without a client above")
         }
     }
