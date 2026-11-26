@@ -1642,6 +1642,11 @@ impl<'a> Performer<'a> {
                 .ok();
                 self.writer.flush().ok();
             }
+            OperatingSystemCommand::ProgramResume(body) => {
+                if let Some(sink) = &self.program_resume_sink {
+                    sink(body);
+                }
+            }
             OperatingSystemCommand::ProgramStatus(ProgramStatus::Report(report)) => {
                 let group = self
                     .program_status_process_group

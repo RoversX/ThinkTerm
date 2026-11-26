@@ -51,6 +51,11 @@ pub enum OperatingSystemCommand {
     RxvtExtension(Vec<String>),
     ConEmuProgress(Progress),
     ProgramStatus(ProgramStatus),
+    /// OSC 7577: a program saying how to start it again after the terminal
+    /// restarts. The body as received, `;` and all: it is signed, so it is
+    /// checked against the pane's token before a byte of it is read, and
+    /// only then parsed -- by whoever holds the token.
+    ProgramResume(Vec<u8>),
 
     Unspecified(Vec<Vec<u8>>),
 }
@@ -365,6 +370,12 @@ impl OperatingSystemCommand {
             ProgramStatus => {
                 self::ProgramStatus::parse(osc).map(OperatingSystemCommand::ProgramStatus)
             }
+            ProgramResume => {
+                ensure!(osc.len() >= 2, "program resume report without a body");
+                // A body has no `;` of its own; one split on a stray `;` is
+                // put back as it came, so its signature fails as it should.
+                Ok(OperatingSystemCommand::ProgramResume(osc[1..].join(&b';')))
+            }
             ChangeColorNumber => Self::parse_change_color_number(osc),
             ResetColors => Self::parse_reset_colors(osc),
 
@@ -503,6 +514,8 @@ osc_entries!(
     ITermProprietary = "1337",
     /// A program reporting its own state; see [`ProgramStatus`].
     ProgramStatus = "7501",
+    /// A program saying how to resume it after a restart.
+    ProgramResume = "7577",
     /// Here the "Sun" suffix comes from the table in
     /// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Miscellaneous>
     /// that lays out various window related escape sequences.
@@ -617,6 +630,7 @@ impl Display for OperatingSystemCommand {
             ConEmuProgress(Progress::SetIndeterminate) => write!(f, "9;4;3")?,
             ConEmuProgress(Progress::Paused) => write!(f, "9;4;4")?,
             ProgramStatus(status) => status.fmt(f)?,
+            ProgramResume(body) => write!(f, "7577;{}", String::from_utf8_lossy(body))?,
         };
         // Use the longer form ST as neovim doesn't like the BEL version
         write!(f, "\x1b\\")?;
@@ -2073,6 +2087,25 @@ mod test {
             parse(&["9", "4", "4"], "\x1b]9;4;4\x1b\\"),
             OperatingSystemCommand::ConEmuProgress(Progress::Paused)
         );
+    }
+
+    #[test]
+    fn program_resume_is_kept_as_received() {
+        let body = "pid=74877:time=1795543200:argv=bGF6eWdpdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1";
+        assert_eq!(
+            parse(&["7577", body], &format!("\x1b]7577;{body}\x1b\\")),
+            OperatingSystemCommand::ProgramResume(body.as_bytes().to_vec())
+        );
+        // Split on a stray `;`, it is put back whole: what is checked is
+        // exactly what was sent.
+        assert_eq!(
+            OperatingSystemCommand::parse(&[b"7577", b"pid=1", b"x:mac=00"]),
+            OperatingSystemCommand::ProgramResume(b"pid=1;x:mac=00".to_vec())
+        );
+        assert!(matches!(
+            OperatingSystemCommand::parse(&[b"7577"]),
+            OperatingSystemCommand::Unspecified(_)
+        ));
     }
 
     #[test]

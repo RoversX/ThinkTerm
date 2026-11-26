@@ -422,6 +422,9 @@ pub struct TerminalState {
     /// What programs have reported about themselves with OSC 7501.
     program_status: crate::program_status::ProgramStatusRecords,
     program_status_process_group: Option<Box<dyn Fn() -> Option<u32> + Send + Sync>>,
+    /// Where OSC 7577 reports go, exactly as received. Without one -- a
+    /// terminal whose programs were given no token -- they are dropped.
+    program_resume_sink: Option<Box<dyn Fn(Vec<u8>) + Send + Sync>>,
 
     palette: Option<ColorPalette>,
 
@@ -717,6 +720,7 @@ impl TerminalState {
             agent_osc_progress: None,
             program_status: Default::default(),
             program_status_process_group: None,
+            program_resume_sink: None,
         }
     }
 
@@ -855,6 +859,13 @@ impl TerminalState {
     /// result has been seen. Returns whether anything changed.
     pub fn program_status_seen(&mut self) -> bool {
         self.program_status.seen()
+    }
+
+    /// Hand each OSC 7577 report to `sink` as it arrives, untouched: only
+    /// the holder of the token given to this terminal's programs can tell a
+    /// report from text that looks like one.
+    pub fn set_program_resume_sink(&mut self, sink: Box<dyn Fn(Vec<u8>) + Send + Sync>) {
+        self.program_resume_sink = Some(sink);
     }
 
     /// Resolve the foreground only when an OSC 7501 report is received.
