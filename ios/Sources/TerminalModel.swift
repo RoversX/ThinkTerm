@@ -457,16 +457,21 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             || host?.remoteCommand != saved.remoteCommand || host?.knownHost != saved.knownHost
             || host?.jumpHost != saved.jumpHost || credentialsChanged
         let lost = reconnecting && !autoReconnect
-        let needsRetry: Bool
-        switch ConnectionPhase(status: connection) {
-        case .failed, .disconnected: needsRetry = true
-        case nil: needsRetry = lost
-        default: needsRetry = false
-        }
-        let redial = changed ? ((isConnected && !lost) || connectOnSave) : (connectOnSave && needsRetry)
+        let redial = changed ? ((isConnected && !lost) || connectOnSave) : (connectOnSave && connectionDown)
         if changed { disconnect() }
         host = saved
         if redial { connect() }
+    }
+
+    /// Whether the connection is down and left for the user's retry: it
+    /// stopped, or it was lost with nothing to make it again by itself (its
+    /// status then still names the pane).
+    private var connectionDown: Bool {
+        switch ConnectionPhase(status: connection) {
+        case .failed, .disconnected: return true
+        case nil: return reconnecting && !autoReconnect
+        default: return false
+        }
     }
 
     /// Connect to the model's host with the secret from the Keychain.
@@ -1406,7 +1411,13 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Send again what was said as the user row `id` and did not go.
     func chatResend(_ id: String) { core.chatResend(id: id) }
     func chatOlder() { core.chatOlder() }
-    func chatAction(_ action: String) { core.chatAction(action: action) }
+    /// The chat's problem's action. Try again with the connection down
+    /// dials it again, as the terminal's own Retry does: the chat says it
+    /// is reconnecting meanwhile and opens again once it is up. Its channel
+    /// alone would only find the connection still gone.
+    func chatAction(_ action: String) {
+        if action == "retry" && connectionDown { connect() } else { core.chatAction(action: action) }
+    }
     func chatToggle(_ row: String) { core.chatToggle(row: row) }
 
     /// The paths of the files shown, oldest first: past a few, the oldest

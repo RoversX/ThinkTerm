@@ -468,16 +468,21 @@ class TerminalModel(
     fun applyHostEdit(saved: Host, credentialsChanged: Boolean, connectOnSave: Boolean) {
         val changed = !host.sameSshConnection(saved) || credentialsChanged
         val lost = reconnecting && !autoReconnect
-        val needsRetry = when (ConnectionPhase.of(connection)) {
-            is ConnectionPhase.Failed, ConnectionPhase.Disconnected -> true
-            null -> lost
-            else -> false
-        }
-        val redial = if (changed) (isConnected && !lost) || connectOnSave else connectOnSave && needsRetry
+        val redial = if (changed) (isConnected && !lost) || connectOnSave else connectOnSave && connectionDown
         if (changed) disconnect()
         host = saved
         if (redial) connect()
     }
+
+    /// Whether the connection is down and left for the user's retry: it
+    /// stopped, or it was lost with nothing to make it again by itself (its
+    /// status then still names the pane).
+    private val connectionDown: Boolean
+        get() = when (ConnectionPhase.of(connection)) {
+            is ConnectionPhase.Failed, ConnectionPhase.Disconnected -> true
+            null -> reconnecting && !autoReconnect
+            else -> false
+        }
 
     fun connect() {
         // A dial of its own: whoever holds the card back holds it for this
@@ -1147,7 +1152,13 @@ class TerminalModel(
     /// Send again what was said as the user row `id` and did not go.
     fun chatResend(id: String) = core.chatResend(id)
     fun chatOlder() = core.chatOlder()
-    fun chatAction(action: String) = core.chatAction(action)
+    /// The chat's problem's action. Try again with the connection down
+    /// dials it again, as the terminal's own Retry does: the chat says it
+    /// is reconnecting meanwhile and opens again once it is up. Its channel
+    /// alone would only find the connection still gone.
+    fun chatAction(action: String) {
+        if (action == "retry" && connectionDown) connect() else core.chatAction(action)
+    }
     fun chatToggle(row: String) = core.chatToggle(row)
 
     /// The selected text to the clipboard, and the selection put away.
