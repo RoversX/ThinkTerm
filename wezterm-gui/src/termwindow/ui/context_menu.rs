@@ -1,4 +1,5 @@
 use crate::quad::TripleLayerQuadAllocator;
+use crate::termwindow::ui::glass::GlassEdge;
 use crate::termwindow::ui::icons::SvgIcon;
 use crate::termwindow::{UIItem, UIItemType};
 use crate::ui::UiPalette;
@@ -19,7 +20,6 @@ const MENU_MIN_WIDTH: usize = 240;
 const MENU_MAX_WIDTH: usize = 1000;
 const MENU_WINDOW_MARGIN: usize = 24;
 const MENU_PADDING_X: usize = 22;
-const MENU_PADDING_Y: usize = 12;
 const MENU_LABEL_GAP: usize = 14;
 const MENU_ICON_SIZE: usize = 28;
 const MENU_ICON_SLOT: usize = 40;
@@ -36,10 +36,31 @@ const MENU_FONT_SCALE: f64 = 13.0 / 15.0;
 const MENU_FONT_WEIGHT: u16 = 400;
 const MENU_SEPARATOR_HEIGHT: usize = 14;
 const MENU_BORDER_WIDTH: f32 = 2.0;
-const MENU_RADIUS: f32 = 28.0;
-const MENU_ROW_RADIUS: f32 = 24.0;
-const MENU_ROW_HOVER_INSET_X: usize = 10;
+/// The hovered row's gap to the card's edge: the same at its sides as
+/// above the first row and below the last, so that its corners run round
+/// the card's (its radius is the card's less this).
+const MENU_ROW_HOVER_INSET: usize = 10;
+/// The gap above and below a hovered row within its row: two rows hovered
+/// in turn sit twice this apart.
 const MENU_ROW_HOVER_INSET_Y: usize = 4;
+/// The card's corner radius: the hovered row's, a capsule, and the gap
+/// round it, so that the hover's corners run round the card's.
+fn menu_card_radius(term: &crate::TermWindow, row_height: usize) -> f32 {
+    let hover = row_height.saturating_sub(term.ui_px(MENU_ROW_HOVER_INSET_Y) * 2) as f32;
+    (hover / 2.0 + term.ui_px(MENU_ROW_HOVER_INSET) as f32).round()
+}
+
+/// Above the first row and below the last: what puts the first and last
+/// rows' hover as far from the card's edge as the sides' (with the row's
+/// own `MENU_ROW_HOVER_INSET_Y`).
+fn menu_padding_y(term: &crate::TermWindow) -> usize {
+    term.ui_px(MENU_ROW_HOVER_INSET)
+        .saturating_sub(term.ui_px(MENU_ROW_HOVER_INSET_Y))
+}
+
+/// How strong the card's glass rim is: under the hovered row's, which is
+/// the one that stands out.
+const MENU_GLASS_RIM_STRENGTH: f32 = 0.6;
 
 pub(crate) fn reveal_in_folder_label() -> String {
     if cfg!(target_os = "macos") {
@@ -913,7 +934,7 @@ impl crate::TermWindow {
                     metrics.height,
                     first_item_offset(
                         &rows,
-                        self.ui_px(MENU_PADDING_Y),
+                        menu_padding_y(self),
                         metrics.row_height,
                         self.ui_px(MENU_SEPARATOR_HEIGHT),
                     ),
@@ -1032,7 +1053,7 @@ fn compute_menu_metrics(
     window_width: usize,
 ) -> anyhow::Result<MenuMetrics> {
     let mut label_width = 0usize;
-    let mut height = term.ui_px(MENU_PADDING_Y) * 2;
+    let mut height = menu_padding_y(term) * 2;
     let mut any_checked = false;
     let mut any_icon = false;
     let mut any_submenu = false;
@@ -1201,33 +1222,74 @@ fn paint_menu_panel(
         metrics.width as f32,
         metrics.height as f32,
     );
-    // The soft shadow every other floating surface casts (two blurred
-    // silhouettes, as `draw_elevated_surface` lays them), in place of an
-    // offset copy of the card whose hard edge read as a second outline.
-    if let Some(render_state) = term.render_state.as_ref() {
-        let ctx = crate::ui::DrawContext::new(render_state, term.dimensions, &font_metrics);
-        let alpha = if palette.is_dark() { 0.58 } else { 0.43 };
-        let radius = term.ui_f32(MENU_RADIUS);
-        for (sigma, offset, share) in [(9.0, 6.0, 0.42), (2.0, 1.5, 0.28)] {
-            ctx.draw_shadow(
-                layers,
-                2,
-                rect,
-                radius,
-                ctx.px(sigma),
-                ctx.px(offset),
-                LinearRgba::with_components(0.0, 0.0, 0.0, alpha * share),
-            )?;
-        }
-    }
-    term.fill_rounded_rectangle_with_border(
+    // As every other floating surface is (the command palette's): its soft
+    // shadow, and a pixel-snapped card and hairline. Laying the fill inset
+    // over a rounded rectangle of the border's colour left a seam of that
+    // colour a corner's height down each side, where the corners' sprites
+    // and the straight runs met between pixels.
+    let Some(render_state) = term.render_state.as_ref() else {
+        return Ok(());
+    };
+    let ctx = crate::ui::DrawContext::new(render_state, term.dimensions, &font_metrics);
+    let alpha = if palette.is_dark() { 0.58 } else { 0.43 };
+    ctx.draw_elevated_surface(
         layers,
         2,
         rect,
         palette.control_bg,
         palette.control_border,
-        term.ui_f32(MENU_RADIUS),
-        term.ui_f32(MENU_BORDER_WIDTH).max(1.0),
+        LinearRgba::with_components(0.0, 0.0, 0.0, alpha),
+        menu_card_radius(term, metrics.row_height),
+    )?;
+    // Glass as the sidebar's is: its rim, over the hairline it keeps.
+    let ground = palette.control_bg;
+    term.paint_glass_edge_at(
+        layers,
+        2,
+        rect,
+        menu_card_radius(term, metrics.row_height),
+        GlassEdge::over(ground),
+        false,
+        true,
+        ground,
+        ground,
+        MENU_GLASS_RIM_STRENGTH,
+    )
+}
+
+/// The hovered row: in the dark, a glass capsule on the card, as the
+/// sidebar's selected row is on the sidebar. In the light, a plain step of
+/// the card towards its text: there the glass is lighter than its ground,
+/// and on a near-white card its outline read as a field's and its lift as a
+/// smudge. Opaque both ways: the card's hover grey is a translucent white,
+/// which blends in linear light and came out brighter than it reads.
+fn paint_menu_hover(
+    term: &crate::TermWindow,
+    layers: &mut TripleLayerQuadAllocator<'_>,
+    rect: euclid::Rect<f32, window::PixelUnit>,
+    radius: f32,
+    palette: UiPalette,
+) -> anyhow::Result<()> {
+    let ground = palette.control_bg;
+    if !palette.is_dark() {
+        let fill = crate::ui::color::mix(ground, palette.text, 0.08);
+        return term.fill_rounded_rectangle(layers, 2, rect, fill, radius);
+    }
+    let fill = crate::ui::color::mix(ground, palette.text, 0.1);
+    let edge = GlassEdge::over(ground);
+    let drawn = edge.fill(fill, ground, term.glass_mixes_in_linear());
+    term.fill_rounded_rectangle(layers, 2, rect, drawn, radius)?;
+    term.paint_glass_edge_at(
+        layers,
+        2,
+        rect,
+        radius,
+        edge,
+        true,
+        term.glass_high_contrast(),
+        drawn,
+        ground,
+        1.0,
     )
 }
 
@@ -1246,7 +1308,7 @@ fn paint_menu_rows(
     layout: &mut Vec<ContextMenuLayoutItem>,
 ) -> anyhow::Result<()> {
     let (x, y) = origin;
-    let mut cursor_y = y + term.ui_px(MENU_PADDING_Y);
+    let mut cursor_y = y + menu_padding_y(term);
 
     for row in rows {
         match row {
@@ -1314,34 +1376,27 @@ fn paint_menu_rows(
                 });
 
                 if hovered {
-                    let highlight_height = item_rect
-                        .height
-                        .saturating_sub(term.ui_px(MENU_ROW_HOVER_INSET_Y) * 2)
-                        as f32;
-                    // Opaque, a step of the card towards its text as the eye
-                    // sees it: the card's hover grey is a translucent white,
-                    // which blends in linear light and so came out several
-                    // times brighter than it reads in sRGB.
-                    term.fill_rounded_rectangle(
+                    // From the card's own edge, not the row's (which the
+                    // border insets): as far in at the sides as above the
+                    // first row. A capsule, its corners the card's less
+                    // that gap (`menu_card_radius`).
+                    let inset = term.ui_px(MENU_ROW_HOVER_INSET);
+                    let inset_y = term.ui_px(MENU_ROW_HOVER_INSET_Y);
+                    let height = item_rect.height.saturating_sub(inset_y * 2) as f32;
+                    let radius = (menu_card_radius(term, metrics.row_height) - inset as f32)
+                        .max(1.0)
+                        .min(height / 2.0);
+                    paint_menu_hover(
+                        term,
                         layers,
-                        2,
                         euclid::rect(
-                            item_rect
-                                .x
-                                .saturating_add(term.ui_px(MENU_ROW_HOVER_INSET_X))
-                                as f32,
-                            item_rect
-                                .y
-                                .saturating_add(term.ui_px(MENU_ROW_HOVER_INSET_Y))
-                                as f32,
-                            item_rect
-                                .width
-                                .saturating_sub(term.ui_px(MENU_ROW_HOVER_INSET_X) * 2)
-                                as f32,
-                            highlight_height,
+                            (x + inset) as f32,
+                            (item_rect.y + inset_y) as f32,
+                            metrics.width.saturating_sub(inset * 2) as f32,
+                            height,
                         ),
-                        crate::ui::color::mix(palette.control_bg, palette.text, 0.08),
-                        term.ui_f32(MENU_ROW_RADIUS).min(highlight_height / 2.0),
+                        radius,
+                        palette,
                     )?;
                 }
 
