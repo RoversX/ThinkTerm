@@ -21423,28 +21423,36 @@ impl crate::TermWindow {
             return Ok(());
         }
         let hovered = enabled && self.is_pointer_over_ui_rect(x, y, width, height);
-        let pressed = hovered && self.is_pointer_pressing_ui_rect(x, y, width, height);
-        let fill = if pressed {
-            chrome.control_pressed_bg
-        } else if hovered {
-            chrome.control_hover_bg
+        let rect = euclid::rect(x as f32, y as f32, width as f32, height as f32);
+        if matches!(item_type, UIItemType::RightSidebarSnippetNew) {
+            // New Snippet is glass, as the search field beside it and the
+            // left sidebar's New Thread are.
+            self.paint_sidebar_glass_button(layers, layer, rect, chrome, hovered)
+                .context("right sidebar new snippet button")?;
         } else {
-            chrome.sidebar_button_bg
-        };
-        self.fill_rounded_rectangle_with_border(
-            layers,
-            layer,
-            euclid::rect(x as f32, y as f32, width as f32, height as f32),
-            fill,
-            if hovered {
-                chrome.control_border
+            let pressed = hovered && self.is_pointer_pressing_ui_rect(x, y, width, height);
+            let fill = if pressed {
+                chrome.control_pressed_bg
+            } else if hovered {
+                chrome.control_hover_bg
             } else {
-                chrome.control_border.mul_alpha(0.74)
-            },
-            WINDOW_TAB_ADD_BUTTON_RADIUS,
-            CAPSULE_BORDER_WIDTH,
-        )
-        .context("right sidebar snippet button")?;
+                chrome.sidebar_button_bg
+            };
+            self.fill_rounded_rectangle_with_border(
+                layers,
+                layer,
+                rect,
+                fill,
+                if hovered {
+                    chrome.control_border
+                } else {
+                    chrome.control_border.mul_alpha(0.74)
+                },
+                WINDOW_TAB_ADD_BUTTON_RADIUS,
+                CAPSULE_BORDER_WIDTH,
+            )
+            .context("right sidebar snippet button")?;
+        }
         if enabled {
             self.ui_items.push(UIItem {
                 x,
