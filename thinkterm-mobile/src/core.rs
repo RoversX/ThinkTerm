@@ -2987,6 +2987,11 @@ mod tests {
         state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into() });
         assert_eq!(out(), ["open 3 #1"]);
         state.chat.as_mut().unwrap().model.apply(hello());
+        state.chat.as_mut().unwrap().model.apply(Ev::History {
+            items: Vec::new(),
+            more: false,
+            reset: true,
+        });
         // Another chat: the one left keeps its channel, its lines taken in.
         state.chat_cmd(ChatCmd::Open { pane: 4, agent: "pi".into() });
         assert_eq!(out(), ["open 4 #2"]);

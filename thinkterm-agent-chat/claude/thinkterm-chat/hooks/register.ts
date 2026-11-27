@@ -63,6 +63,11 @@ let watching = false
 let looking = false
 /** The main loop's running turn. */
 let turnId: string | undefined
+/** Told as working with no turn of ours seen: this mod came in while
+ * Claude was busy (a reload mid-turn). Told as done once it is idle. */
+let busyUnseen = false
+/** How often Claude is asked whether it is still busy, then, in ms. */
+const BUSY_LOOK_EVERY = 2000
 let sessionId = ''
 let mode: string | undefined
 let effort: string | undefined
@@ -277,13 +282,19 @@ async function link($: any, path: string) {
   try {
     const version = await $.session.version()
     sessionId = await $.session.id()
+    // Taken in mid-turn, this mod saw no turn start: Claude says whether
+    // it is busy.
+    if (turnId === undefined) {
+      busyUnseen = (await busyNow($)) === 'busy'
+      if (busyUnseen) lookTillIdle($)
+    }
     tell($, link, {
       t: 'hello',
       mod: MOD_VERSION,
       claude: version.version,
       session: sessionId,
       cwd: await $.session.cwd(),
-      working: turnId !== undefined,
+      working: turnId !== undefined || busyUnseen,
       mode,
     })
     // Held, a prompt is answered from here too; else only in the terminal.
@@ -462,6 +473,29 @@ async function models($: any) {
   })
 }
 
+/** What Claude says it is doing: busy, waiting or idle; none where it does
+ * not say. */
+async function busyNow($: any): Promise<string | undefined> {
+  try {
+    return (await $.session.info())?.state?.status
+  } catch {
+    return undefined
+  }
+}
+
+/** Busy when this mod came in, with no turn of ours seen to end (a turn
+ * that ends tells it all the same; a background agent's work does not):
+ * told as done once Claude is no longer busy. */
+function lookTillIdle($: any) {
+  $.clock.after(BUSY_LOOK_EVERY, async () => {
+    if (!busyUnseen) return
+    const status = await busyNow($)
+    if (status === 'busy' || status === 'waiting') return lookTillIdle($)
+    busyUnseen = false
+    if (turnId === undefined && links.size) push($, { t: 'turn', phase: 'end', turn: '' })
+  })
+}
+
 /** How full the context is, what fills it as /context reckons it (its
  * local estimate: no request is sent for it), and what the session cost. */
 async function usage($: any) {
@@ -630,6 +664,7 @@ export const register: Register = (on) => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       turnId = e.turnId
+      busyUnseen = false
       if (links.size) {
         push($, { t: 'turn', phase: 'start', turn: e.turnId })
         void resync($)
@@ -666,6 +701,7 @@ export const register: Register = (on) => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       if (turnId === e.turnId) turnId = undefined
+      busyUnseen = false
       for (const key of [...asks.keys()]) settle($, key)
       if (links.size) {
         push($, { t: 'turn', phase: 'end', turn: e.turnId, ms: e.durationMs, aborted: e.isAborted, reason: e.reason })

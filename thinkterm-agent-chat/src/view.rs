@@ -21,6 +21,9 @@ const DIFF_LINES: usize = 400;
 const COMMAND_CHARS: usize = 60;
 /// Pictures under one line of what the agent did.
 const PICTURES_SHOWN: usize = 8;
+/// How long what was said is shown as on its way to a turn, at most
+/// (seconds): an agent that never starts one is not waited on for good.
+const TURN_COMING_MOST: u64 = 30;
 
 #[derive(Default)]
 pub struct Chat {
@@ -103,6 +106,9 @@ pub struct Chat {
     /// what is held goes only then, so that what the history shows arrived
     /// already is not sent twice.
     history_seen: bool,
+    /// When the agent took what was said here (unix seconds), its turn not
+    /// begun yet: shown as on its way meanwhile, for a while at most.
+    taken_at: Option<u64>,
 }
 
 /// Something said, on its way to the agent.
@@ -630,6 +636,9 @@ impl Chat {
                     self.since = since;
                 }
                 self.state = Some(state);
+                if state != AgentState::Idle {
+                    self.taken_at = None;
+                }
                 // At rest, nothing is still being written: what was is all
                 // there will be of it (a turn stopped mid-sentence).
                 if state != AgentState::Working {
@@ -711,6 +720,7 @@ impl Chat {
     /// has no bridge (an older one).
     pub fn ended(&mut self, missing: bool, reason: &str) {
         self.give_up(reason);
+        self.taken_at = None;
         if missing {
             self.problem = Some((Some(Need::Bridge), reason.to_string()));
         } else if self.problem.is_none() {
@@ -728,6 +738,7 @@ impl Chat {
     /// asked of the person.
     pub fn lost(&mut self) {
         self.unsure("the connection dropped");
+        self.taken_at = None;
         self.history_seen = false;
         self.problem = None;
         self.state = None;
@@ -765,6 +776,7 @@ impl Chat {
         // agent; what is held goes on the new one.
         self.unsure("the chat was opened again");
         self.last_sent = None;
+        self.taken_at = None;
         self.history_seen = false;
         self.problem = None;
         self.state = None;
@@ -982,6 +994,12 @@ impl Chat {
                 ("connecting", tr_args(key, &args))
             }
             (None, None) => ("connecting", tr("chat-connecting")),
+            // Greeted, what was said before not come yet: on its way still,
+            // not a chat with nothing in it.
+            (None, Some(_)) if !self.history_seen => (
+                "connecting",
+                tr(if self.items.is_empty() { "chat-connecting" } else { "chat-reconnecting" }),
+            ),
             (None, Some(AgentState::Working)) => ("working", tr("right-agents-state-working")),
             (None, Some(AgentState::Blocked)) => ("blocked", tr("right-agents-state-blocked")),
             (None, Some(AgentState::Idle)) => ("idle", tr("right-agents-state-idle")),
@@ -1004,19 +1022,27 @@ impl Chat {
             .filter(|id| self.writing.contains(*id))
             .map(str::to_string)
             .collect();
-        let busy = (state == "working").then(|| match self.items.last() {
-            Some(Item::Command {
-                command,
-                status: Status::Running,
-                looks,
-                ..
-            }) if looks.is_empty() => {
-                let mut args = FluentArgs::new();
-                args.set("command", short_command(command));
-                tr_args("chat-running", &args)
-            }
-            _ => tr("chat-writing"),
-        });
+        let busy = match state {
+            "working" => Some(match self.items.last() {
+                Some(Item::Command {
+                    command,
+                    status: Status::Running,
+                    looks,
+                    ..
+                }) if looks.is_empty() => {
+                    let mut args = FluentArgs::new();
+                    args.set("command", short_command(command));
+                    tr_args("chat-running", &args)
+                }
+                _ => tr("chat-writing"),
+            }),
+            // On its way again with the conversation on show: said at its
+            // end, not only in the bar.
+            "connecting" if !rows.is_empty() => Some(state_label.clone()),
+            // What was said here is on its way, its turn to come.
+            "idle" if self.turn_coming() => Some(tr("chat-writing")),
+            _ => None,
+        };
         let guessed = self.guessed.then(|| {
             let mut args = FluentArgs::new();
             args.set("agent", agent.clone());
@@ -1028,7 +1054,8 @@ impl Chat {
             title: self.title.clone().unwrap_or_default(),
             state,
             state_label,
-            since: self.since,
+            // How long it has worked: said with what it does.
+            since: self.since.filter(|_| state == "working"),
             busy,
             guessed,
             rows,
@@ -1185,6 +1212,7 @@ impl Chat {
     /// as not sent -- put back first when a bridge that shows what was said
     /// at once (Claude's) had shown it already.
     fn refused_send(&mut self, id: &str, why: &str) {
+        self.taken_at = None;
         if !self.outgoing.iter().any(|out| out.id == id) {
             let Some((item, mut out)) = self.last_taken.take().filter(|(_, out)| out.id == id) else {
                 return;
@@ -1265,7 +1293,24 @@ impl Chat {
             let out = self.outgoing.remove(at);
             self.stand_ins.insert(id.clone(), out.id.clone());
             self.last_taken = Some((id.clone(), out));
+            // Taken with nothing under way: the turn it starts is to come
+            // (Claude shows what it takes before it begins).
+            if fresh && !matches!(self.state, Some(AgentState::Working | AgentState::Blocked)) {
+                self.taken_at = Some(now());
+            }
         }
+    }
+
+    /// Something said here is on its way to the agent, or was taken and the
+    /// turn it starts has not begun: not long ago, in either case.
+    fn turn_coming(&self) -> bool {
+        let recent = |at: u64| now().saturating_sub(at) < TURN_COMING_MOST;
+        self.taken_at.is_some_and(recent)
+            || self
+                .outgoing
+                .iter()
+                .filter(|out| !out.held && out.failed.is_none())
+                .any(|out| self.times.get(&out.id).is_some_and(|&at| recent(at)))
     }
 
     /// The last reply of each turn finished -- one the person spoke after,
@@ -3052,12 +3097,18 @@ mod tests {
         // A reason from a newer bridge is said as loading.
         chat.line(r#"{"ev":"loading","wait":"elsewhere"}"#);
         assert_eq!(chat.view().state_label, tr_args("chat-loading", &args));
-        // Loaded: the chat as ever.
+        // Loaded: the chat as ever, once what was said before came.
         chat.apply(Ev::Hello {
             protocol: 2,
             agent: "claude".into(),
             title: None,
             guessed: false,
+        });
+        assert_eq!(chat.view().state, "connecting", "its history is still to come");
+        chat.apply(Ev::History {
+            items: Vec::new(),
+            more: false,
+            reset: true,
         });
         assert_eq!(chat.view().state, "idle");
         // Given up: the card again, for the person.
@@ -3230,6 +3281,15 @@ mod tests {
             title: None,
             guessed: false,
         });
+        // Greeted, its history to come: still reconnecting, said at the end.
+        let view = chat.view();
+        assert_eq!((view.state, view.state_label.as_str()), ("connecting", tr("chat-reconnecting").as_str()));
+        assert_eq!(view.busy, Some(tr("chat-reconnecting")));
+        chat.apply(Ev::History {
+            items: Vec::new(),
+            more: false,
+            reset: true,
+        });
         assert_eq!(chat.view().state, "idle");
         assert!(!chat.reconnects());
         // Cut off for good: said so, with a way to try again.
@@ -3269,6 +3329,79 @@ mod tests {
         });
         let context = chat.view().context.unwrap();
         assert_eq!((context.limits_heading, context.limits.len()), (tr("chat-context-limits"), 1));
+    }
+
+    #[test]
+    fn what_is_on_its_way_shows_as_busy_till_the_turn_begins() {
+        let mut chat = Chat::new(1, "claude");
+        // Greeted, nothing said before come yet: on its way, not empty.
+        chat.apply(Ev::Hello {
+            protocol: 2,
+            agent: "claude".into(),
+            title: None,
+            guessed: false,
+        });
+        chat.apply(Ev::State {
+            state: AgentState::Idle,
+            since: None,
+        });
+        let view = chat.view();
+        assert_eq!(view.state, "connecting");
+        assert_eq!(view.busy, None, "nothing on show: the empty chat's own wait");
+        chat.apply(Ev::History {
+            items: Vec::new(),
+            more: false,
+            reset: true,
+        });
+        assert_eq!(chat.view().busy, None, "at rest");
+        // Said, and on its way.
+        let id = chat.sending("hi", &[]).unwrap();
+        chat.sent_as(Some(id));
+        assert_eq!(chat.view().busy, Some(tr("chat-writing")));
+        // Taken (as Claude shows it at once), its turn not begun: still.
+        chat.apply(Ev::Item {
+            item: Item::User {
+                id: "sent-1".into(),
+                text: "hi".into(),
+                attachments: Vec::new(),
+            },
+            partial: false,
+        });
+        assert_eq!(chat.view().busy, Some(tr("chat-writing")));
+        // The turn, and its end: at rest again.
+        chat.apply(Ev::State {
+            state: AgentState::Working,
+            since: Some(7),
+        });
+        let view = chat.view();
+        assert_eq!((view.busy, view.since), (Some(tr("chat-writing")), Some(7)));
+        chat.apply(Ev::State {
+            state: AgentState::Idle,
+            since: None,
+        });
+        assert_eq!(chat.view().busy, None);
+        // Taken long ago with no turn come of it: not waited on for good.
+        let id = chat.sending("again", &[]).unwrap();
+        chat.sent_as(Some(id));
+        chat.apply(Ev::Item {
+            item: Item::User {
+                id: "sent-2".into(),
+                text: "again".into(),
+                attachments: Vec::new(),
+            },
+            partial: false,
+        });
+        chat.taken_at = Some(now() - TURN_COMING_MOST);
+        assert_eq!(chat.view().busy, None);
+        // Cut off with the conversation on show: said at its end, with no
+        // time of a turn before.
+        chat.apply(Ev::State {
+            state: AgentState::Working,
+            since: Some(9),
+        });
+        chat.lost();
+        let view = chat.view();
+        assert_eq!((view.busy, view.since), (Some(tr("chat-reconnecting")), None));
     }
 
     #[test]
