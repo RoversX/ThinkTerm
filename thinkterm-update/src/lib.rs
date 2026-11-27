@@ -29,8 +29,9 @@ pub const REPO_URL: &str = "https://github.com/RoversX/thinkterm";
 /// Raw address of the installer on the default branch. `thinkterm update`
 /// fetches it from here rather than from the release it installs: the script
 /// has to understand the *current* archive layout,
-/// and a fix to it should reach every existing install at once. Remote
-/// installs prefer a signed online script with a bundled fallback in `remote`.
+/// and a fix to it should reach every existing install at once. Where GitHub
+/// cannot be reached it takes what remote installs prefer: the signed online
+/// script through the download sources, else the bundled copy (`remote`).
 pub const INSTALL_SCRIPT_URL: &str =
     "https://raw.githubusercontent.com/RoversX/thinkterm/main/install.sh";
 
@@ -40,9 +41,10 @@ pub const INSTALL_SCRIPT_URL: &str =
 pub const MIRRORS: [&str; 4] = ["ghfast.top", "gh-proxy.org", "ghproxy.net", "gh.llkk.cc"];
 
 /// Where release archives and the Windows installer are downloaded from.
-/// Signed SSH installer scripts and release inventories also use these
-/// sources. The releases API stays on GitHub; mirrored archives require
-/// a trusted checksum and mirrored scripts require a pinned-key signature.
+/// Signed installer scripts and release inventories also use these sources:
+/// a release is looked up on GitHub's releases API first, and by its signed
+/// inventory only when that fails. Mirrored archives require a trusted
+/// checksum, and mirrored scripts and inventories a pinned-key signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DownloadSource {
     /// GitHub, then each of `MIRRORS` in turn, then GitHub again: a link
@@ -594,13 +596,6 @@ fn installer_outcome(code: Option<i32>, log: &std::path::Path) -> anyhow::Result
     }
 }
 
-fn get_github_release_info(uri: &str) -> anyhow::Result<Release> {
-    let body = http_get(uri)?;
-    let release: Release = serde_json::from_slice(&body)
-        .with_context(|| format!("parsing the GitHub release JSON from {uri}"))?;
-    Ok(release)
-}
-
 /// One HTTP GET, whole body in memory. The releases API answers are small
 /// and the installer script is a few dozen kilobytes; downloads of release
 /// assets go through `download_asset_to` instead.
@@ -904,12 +899,17 @@ fn redirect_target(current: &str, location: &str) -> anyhow::Result<String> {
     anyhow::bail!("refusing to follow a redirect to {location:?}")
 }
 
+/// The latest release: from GitHub's releases API, or where that cannot be
+/// reached (blocked, timed out, rate-limited) from its signed inventory
+/// through the download source -- which carries every asset's sha256, so
+/// the package can come through a mirror too. See `remote::lookup`.
 pub fn get_latest_release_info() -> anyhow::Result<Release> {
-    get_github_release_info(&format!("{API_RELEASES}/latest"))
+    remote::get_latest_release()
 }
 
+/// Release `tag`, the same way.
 pub fn get_release_by_tag(tag: &str) -> anyhow::Result<Release> {
-    get_github_release_info(&format!("{API_RELEASES}/tags/{tag}"))
+    remote::get_release(tag)
 }
 
 #[allow(unused)]
@@ -1285,8 +1285,7 @@ fn run_installer(
     capture: bool,
     progress: &mut dyn FnMut(InstallProgress),
 ) -> anyhow::Result<String> {
-    let script = http_get(INSTALL_SCRIPT_URL)
-        .with_context(|| format!("downloading the installer from {INSTALL_SCRIPT_URL}"))?;
+    let script = update_installer();
 
     // Only an archive GitHub recorded a checksum for is fetched here: it is
     // checked against that before the script sees it, and the script checks
@@ -1320,6 +1319,44 @@ fn run_installer(
         &script,
         capture,
     )
+}
+
+/// The installer `thinkterm update` runs: the default branch's (see
+/// `INSTALL_SCRIPT_URL`), given a few seconds; where GitHub cannot be
+/// reached, the signed copy through the download source, else the copy
+/// built into this program. Nothing unsigned comes from a mirror.
+fn update_installer() -> Vec<u8> {
+    installer_or_fallback(
+        || {
+            let mut script = Vec::new();
+            http_get_into(
+                INSTALL_SCRIPT_URL,
+                None,
+                transport(),
+                Some(remote::LOOKUP_TIMEOUT),
+                &mut script,
+            )?;
+            Ok(script)
+        },
+        remote::installer_script,
+    )
+}
+
+fn installer_or_fallback(
+    main: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+    fallback: impl FnOnce() -> remote::InstallerScript,
+) -> Vec<u8> {
+    match main() {
+        Ok(script) => script,
+        Err(err) => {
+            let fallback = fallback();
+            log::warn!(
+                "downloading the installer from {INSTALL_SCRIPT_URL}: {err:#}; using the {} copy",
+                if fallback.online { "signed online" } else { "built-in" }
+            );
+            fallback.text.into_bytes()
+        }
+    }
 }
 
 fn run_install_script(
@@ -2010,5 +2047,23 @@ mod tests {
             assert_eq!(status.code(), Some(expected_status));
             assert_eq!(marker.exists(), executed);
         }
+    }
+
+    #[test]
+    fn an_installer_github_cannot_give_comes_signed_or_built_in() {
+        let main = || Ok(b"#!/bin/sh\n# from main\n".to_vec());
+        let unused = || -> remote::InstallerScript { panic!("main answered") };
+        assert_eq!(installer_or_fallback(main, unused), b"#!/bin/sh\n# from main\n");
+        let blocked = || -> anyhow::Result<Vec<u8>> { anyhow::bail!("connection timed out") };
+        let signed = || remote::InstallerScript {
+            text: "#!/bin/sh\n# signed\n".into(),
+            online: true,
+        };
+        assert_eq!(installer_or_fallback(blocked, signed), b"#!/bin/sh\n# signed\n");
+        let built_in = || remote::InstallerScript {
+            text: remote::INSTALL_SCRIPT.into(),
+            online: false,
+        };
+        assert_eq!(installer_or_fallback(blocked, built_in), remote::INSTALL_SCRIPT.as_bytes());
     }
 }

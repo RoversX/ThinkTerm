@@ -46,8 +46,19 @@ The client first asks the GitHub releases API for its exact release version.
 If that fails, it tries `thinkterm-release.txt` and its detached `.sig` file,
 using the configured download sources. A pinned Ed25519 public key verifies
 the SSHSIG signature in the `thinkterm-release` namespace, and the inventory
-must name the exact requested version. The desktop application's own updater
-continues to use its existing lookup and installation flow.
+must name the exact requested version.
+
+Local updates (`thinkterm update` and the desktop application's own check)
+use the same lookup. The latest release is asked of the releases API's
+`latest`; if that fails, the inventory behind GitHub's
+`releases/latest/download/thinkterm-release.txt` link is read through the
+configured sources and verified the same way, and it names the version it is
+for. A mirror can only replay an older release's signed inventory, which
+hides an update for a while but never installs anything unsigned or older.
+Every inventory row carries a SHA-256, so the package itself can then come
+through a mirror and is checked before the installer sees it. The installer
+script comes from the default branch first; if GitHub cannot be reached it
+is the signed online script or the bundled copy, selected as above.
 
 The standalone installer also supports signed metadata when an explicit
 `--version` lookup fails. It needs `ssh-keygen` with `-Y verify` to verify it.

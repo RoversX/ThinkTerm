@@ -1,4 +1,7 @@
-//! Release metadata and signed installer selection for SSH installs only.
+//! Release metadata and signed installer selection: GitHub's releases API
+//! first, then the release's signed inventory and the signed installer
+//! through the configured download sources. SSH installs and the local
+//! updater (`thinkterm update`, the desktop app's own check) both use it.
 
 use crate::{Asset, DownloadSource, GiveWay, Release};
 use anyhow::{bail, ensure, Context};
@@ -15,7 +18,7 @@ const INSTALLER_HEADER: &str = "#!/bin/sh\n# thinkterm-installer-v1\n";
 const INSTALLER_BUDGET: Duration = Duration::from_secs(4);
 const METADATA_LIMIT: usize = 1024 * 1024;
 const ARCHIVE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
-const LOOKUP_TIMEOUT: GiveWay = GiveWay {
+pub(crate) const LOOKUP_TIMEOUT: GiveWay = GiveWay {
     connect: Duration::from_secs(4),
     stall: Duration::from_secs(8),
     min_rate: 128,
@@ -64,6 +67,13 @@ pub fn release_info(release: &Release) -> anyhow::Result<String> {
 
 fn parse_manifest(bytes: &[u8], tag: &str) -> anyhow::Result<Release> {
     ensure!(safe_name(tag), "invalid release tag");
+    parse_manifest_of(bytes, Some(tag))
+}
+
+/// The inventory in `bytes`; it must name `tag` where one was asked for,
+/// and otherwise names the release itself (the latest one's, read by
+/// GitHub's `latest` link).
+fn parse_manifest_of(bytes: &[u8], tag: Option<&str>) -> anyhow::Result<Release> {
     ensure!(
         bytes.len() <= METADATA_LIMIT,
         "release metadata is too large"
@@ -78,10 +88,15 @@ fn parse_manifest(bytes: &[u8], tag: &str) -> anyhow::Result<Release> {
         lines.next() == Some("thinkterm-release-v1"),
         "unknown release metadata format"
     );
-    ensure!(
-        lines.next() == Some(format!("version {tag}").as_str()),
-        "release metadata version mismatch"
-    );
+    let version = lines
+        .next()
+        .and_then(|line| line.strip_prefix("version "))
+        .context("release metadata names no version")?;
+    ensure!(safe_name(version), "invalid release tag");
+    if let Some(tag) = tag {
+        ensure!(version == tag, "release metadata version mismatch");
+    }
+    let tag = version;
     let mut assets = Vec::new();
     let mut names = HashSet::new();
     for line in lines {
@@ -125,7 +140,7 @@ fn parse_manifest(bytes: &[u8], tag: &str) -> anyhow::Result<Release> {
 fn verified_manifest(
     bytes: &[u8],
     signature: &[u8],
-    tag: &str,
+    tag: Option<&str>,
     key: &str,
 ) -> anyhow::Result<Release> {
     let key =
@@ -133,7 +148,10 @@ fn verified_manifest(
     let signature = ssh_key::SshSig::from_pem(signature).context("invalid release signature")?;
     key.verify(NAMESPACE, bytes, &signature)
         .context("release signature verification failed")?;
-    parse_manifest(bytes, tag)
+    match tag {
+        Some(tag) => parse_manifest(bytes, tag),
+        None => parse_manifest_of(bytes, None),
+    }
 }
 
 struct LimitedBody {
@@ -191,9 +209,24 @@ fn fetch(
     bail!("too many release metadata redirects")
 }
 
+/// Release `tag`: from the releases API, else from its signed inventory.
 pub fn get_release(tag: &str) -> anyhow::Result<Release> {
     lookup(
-        tag,
+        Some(tag),
+        crate::download_source(),
+        crate::update_token().as_deref(),
+        crate::transport(),
+        SIGNING_KEY,
+    )
+}
+
+/// The latest release: from the releases API, else from the signed
+/// inventory GitHub's `latest` link leads to, which names its version.
+/// A mirror can only hand over an older release's inventory, never a
+/// made-up one: what that costs is an update not seen yet.
+pub fn get_latest_release() -> anyhow::Result<Release> {
+    lookup(
+        None,
         crate::download_source(),
         crate::update_token().as_deref(),
         crate::transport(),
@@ -202,23 +235,26 @@ pub fn get_release(tag: &str) -> anyhow::Result<Release> {
 }
 
 fn lookup(
-    tag: &str,
+    tag: Option<&str>,
     source: DownloadSource,
     token: Option<&str>,
     transport: crate::Transport,
     key: &str,
 ) -> anyhow::Result<Release> {
-    ensure!(safe_name(tag), "invalid release tag");
+    if let Some(tag) = tag {
+        ensure!(safe_name(tag), "invalid release tag");
+    }
     let api_result = (|| -> anyhow::Result<Release> {
-        let bytes = fetch(
-            &format!("{}/tags/{tag}", crate::API_RELEASES),
-            METADATA_LIMIT,
-            token,
-            transport,
-        )?;
+        let api = match tag {
+            Some(tag) => format!("{}/tags/{tag}", crate::API_RELEASES),
+            None => format!("{}/latest", crate::API_RELEASES),
+        };
+        let bytes = fetch(&api, METADATA_LIMIT, token, transport)?;
         let release: Release =
             serde_json::from_slice(&bytes).context("invalid GitHub release response")?;
-        ensure!(release.tag_name == tag, "GitHub release version mismatch");
+        if let Some(tag) = tag {
+            ensure!(release.tag_name == tag, "GitHub release version mismatch");
+        }
         release_info(&release)?;
         Ok(release)
     })();
@@ -226,10 +262,10 @@ fn lookup(
         Ok(release) => return Ok(release),
         Err(err) => err,
     };
-    let url = format!(
-        "{}/releases/download/{tag}/{MANIFEST_NAME}",
-        crate::REPO_URL
-    );
+    let url = match tag {
+        Some(tag) => format!("{}/releases/download/{tag}/{MANIFEST_NAME}", crate::REPO_URL),
+        None => format!("{}/releases/latest/download/{MANIFEST_NAME}", crate::REPO_URL),
+    };
     let source = if token.is_some() {
         DownloadSource::Direct
     } else {
@@ -254,7 +290,8 @@ fn lookup(
             )),
         }
     }
-    bail!("could not obtain trusted metadata for {tag}; GitHub API: {api_error:#}; signed release metadata: {}", failures.join("; "))
+    let what = tag.unwrap_or("the latest release");
+    bail!("could not obtain trusted metadata for {what}; GitHub API: {api_error:#}; signed release metadata: {}", failures.join("; "))
 }
 
 pub struct InstallerScript {
@@ -473,14 +510,14 @@ mod tests {
     fn openssh_signature_checks_content_key_namespace_and_version() {
         let bytes = metadata();
         let (key, signature) = signed(&bytes, NAMESPACE);
-        assert!(verified_manifest(&bytes, &signature, "9.9.9", &key).is_ok());
+        assert!(verified_manifest(&bytes, &signature, Some("9.9.9"), &key).is_ok());
         let mut tampered = bytes.clone();
         tampered[0] ^= 1;
-        assert!(verified_manifest(&tampered, &signature, "9.9.9", &key).is_err());
-        assert!(verified_manifest(&bytes, &signature, "9.9.8", &key).is_err());
-        assert!(verified_manifest(&bytes, &signature, "9.9.9", SIGNING_KEY).is_err());
+        assert!(verified_manifest(&tampered, &signature, Some("9.9.9"), &key).is_err());
+        assert!(verified_manifest(&bytes, &signature, Some("9.9.8"), &key).is_err());
+        assert!(verified_manifest(&bytes, &signature, Some("9.9.9"), SIGNING_KEY).is_err());
         let (key, signature) = signed(&bytes, "example-other-namespace");
-        assert!(verified_manifest(&bytes, &signature, "9.9.9", &key).is_err());
+        assert!(verified_manifest(&bytes, &signature, Some("9.9.9"), &key).is_err());
     }
 
     thread_local! {
@@ -520,11 +557,11 @@ mod tests {
         let bytes = metadata();
         let (key, signature) = signed(&bytes, NAMESPACE);
         RESPONSES.with(|state| *state.borrow_mut() = (bytes, signature, Vec::new()));
-        assert!(lookup("9.9.9", DownloadSource::Auto, None, offline_github, &key).is_ok());
+        assert!(lookup(Some("9.9.9"), DownloadSource::Auto, None, offline_github, &key).is_ok());
         for token in [None, Some("example-token")] {
             RESPONSES.with(|state| state.borrow_mut().2.clear());
             assert!(lookup(
-                "9.9.9",
+                Some("9.9.9"),
                 if token.is_some() {
                     DownloadSource::Auto
                 } else {
@@ -545,7 +582,91 @@ mod tests {
             });
         }
         RESPONSES.with(|state| state.borrow_mut().0[0] ^= 1);
-        assert!(lookup("9.9.9", DownloadSource::Auto, None, offline_github, &key).is_err());
+        assert!(lookup(Some("9.9.9"), DownloadSource::Auto, None, offline_github, &key).is_err());
+    }
+
+    #[test]
+    fn the_latest_release_comes_from_its_signed_inventory_when_the_api_fails() {
+        let bytes = metadata();
+        let (key, signature) = signed(&bytes, NAMESPACE);
+        RESPONSES.with(|state| *state.borrow_mut() = (bytes, signature, Vec::new()));
+        let release = lookup(None, DownloadSource::Auto, None, offline_github, &key).unwrap();
+        // The inventory names the release; every asset keeps its sha256, so
+        // the package may come through a mirror as well.
+        assert_eq!(release.tag_name, "9.9.9");
+        assert!(release.assets.iter().all(|asset| asset.sha256() == Some(&*"a".repeat(64))));
+        RESPONSES.with(|state| {
+            let urls = state.borrow().2.clone();
+            // The API first, then GitHub's `latest` link itself, then the
+            // first mirror, which answered.
+            assert_eq!(urls[0], format!("{}/latest", crate::API_RELEASES));
+            assert_eq!(urls[1], format!("{}/releases/latest/download/{MANIFEST_NAME}", crate::REPO_URL));
+            assert_eq!(urls[2], format!("https://{}/{}", crate::MIRRORS[0], urls[1]));
+            assert_eq!(urls[3], format!("{}.sig", urls[2]));
+            assert_eq!(urls.len(), 4);
+        });
+        // Signed by another key, or changed after signing: refused at every
+        // source, and nothing is taken.
+        RESPONSES.with(|state| state.borrow_mut().2.clear());
+        assert!(lookup(None, DownloadSource::Auto, None, offline_github, SIGNING_KEY).is_err());
+        RESPONSES.with(|state| state.borrow_mut().0[0] ^= 1);
+        let err = lookup(None, DownloadSource::Auto, None, offline_github, &key).unwrap_err();
+        assert!(format!("{err:#}").contains("the latest release"), "{err:#}");
+        // With a token nothing goes to a mirror.
+        RESPONSES.with(|state| state.borrow_mut().2.clear());
+        assert!(lookup(None, DownloadSource::Auto, Some("example-token"), offline_github, &key).is_err());
+        RESPONSES.with(|state| {
+            assert!(state.borrow().2.iter().all(|url| url.starts_with("https://api.github.com/")
+                || url.starts_with("https://github.com/")))
+        });
+    }
+
+    fn github_answers(
+        url: &str,
+        _headers: &[(&str, String)],
+        _deadline: Option<GiveWay>,
+        body: &mut dyn Write,
+    ) -> anyhow::Result<crate::Answer> {
+        RESPONSES.with(|state| state.borrow_mut().2.push(url.into()));
+        ensure!(url == format!("{}/latest", crate::API_RELEASES), "unexpected {url}");
+        let release = serde_json::json!({
+            "url": "https://api.github.com/repos/RoversX/thinkterm/releases/1",
+            "html_url": crate::release_tag_url("9.9.10"),
+            "body": "notes",
+            "tag_name": "9.9.10",
+            "assets": [{
+                "name": "thinkterm-server-9.9.10-linux-x86_64.tar.gz",
+                "size": 42,
+                "url": "https://api.github.com/repos/RoversX/thinkterm/releases/assets/1",
+                "browser_download_url": "https://github.com/RoversX/thinkterm/releases/download/9.9.10/thinkterm-server-9.9.10-linux-x86_64.tar.gz",
+                "digest": format!("sha256:{}", "b".repeat(64)),
+            }],
+        });
+        body.write_all(release.to_string().as_bytes())?;
+        Ok(crate::Answer {
+            status: 200,
+            reason: "OK".into(),
+            location: None,
+        })
+    }
+
+    #[test]
+    fn the_latest_release_is_the_apis_where_it_answers() {
+        RESPONSES.with(|state| state.borrow_mut().2.clear());
+        let release = lookup(None, DownloadSource::Auto, None, github_answers, SIGNING_KEY).unwrap();
+        assert_eq!((release.tag_name.as_str(), release.body.as_str()), ("9.9.10", "notes"));
+        // No inventory is read while the API says.
+        RESPONSES.with(|state| assert_eq!(state.borrow().2.len(), 1));
+    }
+
+    #[test]
+    fn an_inventory_asked_for_by_version_names_that_version() {
+        let bytes = metadata();
+        let (key, signature) = signed(&bytes, NAMESPACE);
+        assert_eq!(verified_manifest(&bytes, &signature, None, &key).unwrap().tag_name, "9.9.9");
+        let other = String::from_utf8(bytes.clone()).unwrap().replace("version 9.9.9", "version ../x");
+        let (key, signature) = signed(other.as_bytes(), NAMESPACE);
+        assert!(verified_manifest(other.as_bytes(), &signature, None, &key).is_err(), "a path is no version");
     }
 
     #[test]
