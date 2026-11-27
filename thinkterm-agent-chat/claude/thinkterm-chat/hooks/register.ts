@@ -9,7 +9,7 @@
 // turns all of it into the chat.
 import type { Register } from 'claude-code'
 
-const MOD_VERSION = 2
+const MOD_VERSION = 3
 
 /** ThinkTerm's chat folder, under the home folder. */
 const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
@@ -462,9 +462,41 @@ async function models($: any) {
   })
 }
 
+/** How full the context is, what fills it as /context reckons it (its
+ * local estimate: no request is sent for it), and what the session cost. */
 async function usage($: any) {
-  const used = await $.session.usage()
-  push($, { t: 'usage', tokens: used.context?.tokens, window: used.context?.window, percent: used.context?.percent })
+  let used: any
+  try {
+    used = await $.session.usage({ breakdown: 'summary' })
+  } catch {
+    // A Claude Code that breaks nothing down.
+    used = await $.session.usage()
+  }
+  const breakdown = used.context?.breakdown
+  const parts = Array.isArray(breakdown?.categories)
+    ? breakdown.categories.slice(0, 40).map((c: any) => ({
+        name: String(c.name ?? '').slice(0, 100),
+        tokens: c.tokens,
+        kind: c.kind,
+      }))
+    : undefined
+  push($, {
+    t: 'usage',
+    tokens: used.context?.tokens,
+    window: used.context?.window,
+    percent: used.context?.percent,
+    parts,
+    compacts_at: breakdown?.isAutoCompactEnabled ? breakdown.autoCompactThreshold : undefined,
+    cost: used.cost?.usd,
+    // The plan's windows, as the last answer told them: none with an API key.
+    limits: Array.isArray(used.rateLimits)
+      ? used.rateLimits.slice(0, 8).map((l: any) => ({
+          kind: String(l.kind ?? '').slice(0, 40),
+          percent: l.percentUsed,
+          resets: typeof l.resetsAt === 'string' ? l.resetsAt.slice(0, 40) : undefined,
+        }))
+      : undefined,
+  })
 }
 
 /** The session was cleared or another taken up: the chat starts over. */

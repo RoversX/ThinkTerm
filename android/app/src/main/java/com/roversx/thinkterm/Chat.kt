@@ -250,6 +250,9 @@ data class ChatContext(
     val note: String?,
     val totalsHeading: String,
     val totals: List<Pair<String, String>>,
+    /// The plan's usage limits: a window, and how much of it is used.
+    val limitsHeading: String,
+    val limits: List<Pair<String, String>>,
     val compact: String?,
 )
 
@@ -518,6 +521,8 @@ object ChatViews {
                     note = c.optStringOrNull("note"),
                     totalsHeading = c.optString("totals_heading"),
                     totals = c.optJSONArray("totals").objects().map { it.optString("label") to it.optString("value") },
+                    limitsHeading = c.optString("limits_heading"),
+                    limits = c.optJSONArray("limits").objects().map { it.optString("label") to it.optString("value") },
                     compact = c.optStringOrNull("compact"),
                 )
             },
@@ -2282,7 +2287,7 @@ private fun partColor(kind: String, ink: Color): Color = when (kind) {
     "system" -> Color(0xFFAF52DE)
     "tools" -> Color(0xFF5E5CE6)
     "instructions" -> Color(0xFF64D2FF)
-    "user" -> Color(0xFF0A84FF)
+    "user", "messages" -> Color(0xFF0A84FF)
     "assistant" -> Color(0xFF30D158)
     "thinking" -> Color(0xFFFF9F0A)
     "tool_use" -> Color(0xFFFF375F)
@@ -2611,6 +2616,24 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
                                 }
                             }
                             if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+            if (context.limits.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(context.limitsHeading, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    // One a row: how much, and when it starts over, is long.
+                    for ((label, value) in context.limits) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ink.copy(alpha = if (dark) 0.06f else 0.04f))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Text(label, fontSize = 12.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(value, fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, color = ink)
                         }
                     }
                 }

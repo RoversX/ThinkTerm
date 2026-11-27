@@ -198,6 +198,10 @@ pub struct ContextView {
     pub note: Option<String>,
     pub totals_heading: String,
     pub totals: Vec<StatView>,
+    /// The plan's usage limits: "5-hour" -- "23% used · resets in 2h 13m".
+    /// None where the agent says none.
+    pub limits_heading: String,
+    pub limits: Vec<StatView>,
     /// The button that compacts now, when the agent takes `/compact`.
     pub compact: Option<String>,
 }
@@ -1353,6 +1357,7 @@ impl Chat {
         stat("chat-context-cache-write", some(totals.cache_write));
         stat("chat-context-reasoning", some(totals.reasoning));
         stat("chat-context-cost", totals.cost.filter(|c| *c > 0.0).map(dollars));
+        let limits = context.limits.iter().map(limit_view).collect();
         let compact = (self.problem.is_none() && self.commands.iter().any(|c| c.name == "/compact")).then(|| tr("chat-context-compact"));
         Some(ContextView {
             fill,
@@ -1366,6 +1371,8 @@ impl Chat {
             note,
             totals_heading: tr("chat-context-totals"),
             totals: stats,
+            limits_heading: tr("chat-context-limits"),
+            limits,
             compact,
         })
     }
@@ -2428,7 +2435,31 @@ fn diff_files(files: &[FileEdit]) -> Vec<DiffFile> {
 /// The shortest turn whose time is said ("Worked for 2 s").
 const WORKED_SAID: u64 = 2;
 
-/// A time, as said: "12 s", "1 min 5 s", "2 h 3 min".
+/// A usage limit, as said: "5-hour" -- "23% used · resets in 2h 13m".
+fn limit_view(limit: &crate::UsageLimit) -> StatView {
+    let label = match limit.kind.as_str() {
+        "five_hour" => tr("chat-context-limit-five-hour"),
+        "seven_day" => tr("chat-context-limit-seven-day"),
+        // Another the agent names (a gateway's `spend_limit`): its name.
+        other => {
+            let words = other.replace('_', " ");
+            let mut chars = words.chars();
+            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
+    };
+    let mut args = FluentArgs::new();
+    args.set("percent", percent_of((limit.percent / 100.0) as f32));
+    let value = match limit.resets_at.filter(|&at| at > now()) {
+        Some(at) => {
+            args.set("time", duration_words(at - now()));
+            tr_args("chat-context-limit-used", &args)
+        }
+        None => tr_args("chat-context-limit-used-alone", &args),
+    };
+    StatView { label, value }
+}
+
+/// A time, as said: "12 s", "1 min 5 s", "2 h 3 min", "3 d 4 h".
 fn duration_words(seconds: u64) -> String {
     let mut args = FluentArgs::new();
     match seconds {
@@ -2441,10 +2472,15 @@ fn duration_words(seconds: u64) -> String {
             args.set("s", (seconds % 60) as i64);
             tr_args("chat-time-ms", &args)
         }
-        _ => {
+        3600..=86_399 => {
             args.set("h", (seconds / 3600) as i64);
             args.set("m", (seconds % 3600 / 60) as i64);
             tr_args("chat-time-hm", &args)
+        }
+        _ => {
+            args.set("d", (seconds / 86_400) as i64);
+            args.set("h", (seconds % 86_400 / 3600) as i64);
+            tr_args("chat-time-dh", &args)
         }
     }
 }
@@ -2490,6 +2526,7 @@ fn part_kind(kind: PartKind) -> &'static str {
         PartKind::Thinking => "thinking",
         PartKind::ToolUse => "tool_use",
         PartKind::Summary => "summary",
+        PartKind::Messages => "messages",
         PartKind::Other => "other",
     }
 }
@@ -2504,6 +2541,7 @@ fn part_label(kind: PartKind) -> &'static str {
         PartKind::Thinking => "chat-context-thinking",
         PartKind::ToolUse => "chat-context-tool-use",
         PartKind::Summary => "chat-context-summary",
+        PartKind::Messages => "chat-context-messages",
         PartKind::Other => "chat-context-other",
     }
 }
@@ -3200,6 +3238,40 @@ mod tests {
     }
 
     #[test]
+    fn plan_limits_say_how_much_is_used_and_when_it_starts_over() {
+        let limit = |kind: &str, percent: f64, resets_at: Option<u64>| crate::UsageLimit {
+            kind: kind.into(),
+            percent,
+            resets_at,
+        };
+        let soon = now() + 2 * 3600 + 13 * 60 + 30;
+        let view = limit_view(&limit("five_hour", 23.4, Some(soon)));
+        assert_eq!(view.label, tr("chat-context-limit-five-hour"));
+        let mut args = FluentArgs::new();
+        args.set("percent", "23%");
+        args.set("time", duration_words(2 * 3600 + 13 * 60 + 30));
+        assert_eq!(view.value, tr_args("chat-context-limit-used", &args));
+        // Days off; one past, or never said: how much alone.
+        assert!(limit_view(&limit("seven_day", 41.0, Some(now() + 3 * 86_400 + 4 * 3600 + 60))).value.contains(&duration_words(3 * 86_400 + 4 * 3600)));
+        let mut args = FluentArgs::new();
+        args.set("percent", "100%");
+        assert_eq!(limit_view(&limit("seven_day", 100.0, Some(5))).value, tr_args("chat-context-limit-used-alone", &args));
+        assert_eq!(limit_view(&limit("spend_limit", 1.0, None)).label, "Spend limit");
+        // In the sheet, from the agent's context.
+        let mut chat = Chat::new(1, "claude");
+        chat.apply(Ev::Context {
+            context: ContextInfo {
+                used: Some(1000),
+                window: Some(200_000),
+                limits: vec![limit("five_hour", 10.0, None)],
+                ..Default::default()
+            },
+        });
+        let context = chat.view().context.unwrap();
+        assert_eq!((context.limits_heading, context.limits.len()), (tr("chat-context-limits"), 1));
+    }
+
+    #[test]
     fn files_sent_are_shown_beside_what_was_said() {
         let mut chat = Chat::new(1, "codex");
         chat.apply(Ev::Hello {
@@ -3541,6 +3613,7 @@ mod tests {
                     cost: Some(0.4251),
                     ..Default::default()
                 },
+                limits: Vec::new(),
             },
         });
         let view = chat.view().context.unwrap();

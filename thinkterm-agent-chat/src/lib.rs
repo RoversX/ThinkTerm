@@ -371,6 +371,23 @@ pub struct ContextInfo {
     /// The session's tokens so far, every turn's.
     #[serde(default)]
     pub totals: Usage,
+    /// The plan's usage limits as the agent last heard of them; none from
+    /// an agent that does not say (or an account with none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<UsageLimit>,
+}
+
+/// One of the plan's usage limits: a window, how much of it is used, and
+/// when it starts over.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    /// Which window: `five_hour`, `seven_day`, or another the agent names.
+    pub kind: String,
+    /// How much of it is used, 0 to 100.
+    pub percent: f64,
+    /// When it starts over, in unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +416,9 @@ pub enum PartKind {
     ToolUse,
     /// Earlier turns, summed up.
     Summary,
+    /// The conversation as a whole, from an agent that does not split it
+    /// into who said what.
+    Messages,
     #[serde(other)]
     Other,
 }

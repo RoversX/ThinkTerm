@@ -15,8 +15,8 @@
 use super::opencode::{brief, capped, file_edit, look, questions_of, shown};
 use super::{head, read_ops, same_path, split_history, tail, AgentHere, Input, Out, PaneControl, Target};
 use crate::{
-    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, Done, Ev, Item, LookKind, ModelChoice,
-    Need, NoteKind, Op, Question, QuestionOption, Status, PROTOCOL,
+    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, ContextPart, Done, Ev, Item, LookKind,
+    ModelChoice, Need, NoteKind, Op, PartKind, Question, QuestionOption, Status, UsageLimit, PROTOCOL,
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -1109,8 +1109,6 @@ struct Chat {
     /// The Claude Code model row's choices, and the model in use.
     models: Option<(Vec<String>, String, String)>,
     effort: Option<String>,
-    /// What every turn used, together.
-    totals: crate::Usage,
     /// Things said here not taken by Claude yet, shown under these ids.
     waiting_words: VecDeque<(String, String)>,
     sent: u64,
@@ -1146,7 +1144,6 @@ impl Chat {
             compactions: 0,
             models: None,
             effort: None,
-            totals: crate::Usage::default(),
             waiting_words: VecDeque::new(),
             sent: 0,
         }
@@ -1425,13 +1422,7 @@ impl Chat {
             }
             "models" => self.models(ev)?,
             "usage" => {
-                let context = ContextInfo {
-                    used: ev["tokens"].as_u64(),
-                    window: ev["window"].as_u64(),
-                    totals: self.totals.clone(),
-                    ..Default::default()
-                };
-                self.out.send(&Ev::Context { context })?;
+                self.out.send(&Ev::Context { context: context_of(ev) })?;
             }
             "compacted" => {
                 self.compactions += 1;
@@ -1848,6 +1839,118 @@ impl Chat {
             models,
         })?;
         Ok(())
+    }
+}
+
+/// How full the context is, from the mod's `usage`: what the last answer
+/// took of the window, what fills it as `/context` breaks it down, where
+/// Claude compacts by itself, and what the session cost.
+fn context_of(ev: &Value) -> ContextInfo {
+    let used = ev["tokens"].as_u64();
+    let mut counted: HashMap<PartKind, u64> = HashMap::new();
+    for category in ev["parts"].as_array().into_iter().flatten() {
+        // Free space and the compaction buffer are not in it, and the
+        // tools loaded on demand are not counted till they load.
+        if category["kind"].as_str() != Some("used") {
+            continue;
+        }
+        let tokens = category["tokens"].as_u64().unwrap_or(0);
+        if tokens > 0 {
+            *counted.entry(part_of(category["name"].as_str().unwrap_or_default())).or_default() += tokens;
+        }
+    }
+    // Estimated, but adding up to what the model said it took.
+    let sum: u64 = counted.values().sum();
+    let scale = match used {
+        Some(used) if sum > 0 => used as f64 / sum as f64,
+        _ => 1.0,
+    };
+    let mut parts: Vec<ContextPart> = counted
+        .into_iter()
+        .map(|(kind, tokens)| ContextPart {
+            kind,
+            tokens: (tokens as f64 * scale).round() as u64,
+        })
+        .filter(|part| part.tokens > 0)
+        .collect();
+    parts.sort_by_key(|part| (std::cmp::Reverse(part.tokens), part_order(part.kind)));
+    ContextInfo {
+        used,
+        window: ev["window"].as_u64().filter(|&window| window > 0),
+        parts,
+        compacts_at: ev["compacts_at"].as_u64().filter(|&at| at > 0),
+        totals: crate::Usage {
+            cost: ev["cost"].as_f64().filter(|cost| cost.is_finite() && *cost > 0.0),
+            ..Default::default()
+        },
+        limits: ev["limits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|limit| {
+                let kind = limit["kind"].as_str().filter(|kind| !kind.is_empty())?;
+                let percent = limit["percent"].as_f64().filter(|p| p.is_finite())?;
+                Some(UsageLimit {
+                    kind: kind.to_string(),
+                    percent: percent.clamp(0.0, 100.0),
+                    resets_at: limit["resets"].as_str().and_then(unix_of),
+                })
+            })
+            .collect(),
+    }
+}
+
+/// An ISO 8601 time (`2026-11-27T17:00:00Z`, `2026-11-27T17:00:00.5+08:00`)
+/// in unix seconds.
+fn unix_of(text: &str) -> Option<u64> {
+    let (date, time) = text.split_once(['T', ' '])?;
+    let mut ymd = date.splitn(3, '-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (ymd.next()??, ymd.next()??, ymd.next()??);
+    // The zone: Z, or an offset after the clock time.
+    let (clock, offset) = if let Some(clock) = time.strip_suffix(['Z', 'z']) {
+        (clock, 0)
+    } else {
+        let at = time.rfind(['+', '-'])?;
+        let (clock, zone) = time.split_at(at);
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let (hours, minutes) = zone[1..].split_once(':').unwrap_or((&zone[1..zone.len().min(3)], &zone[zone.len().min(3)..]));
+        (clock, sign * (hours.parse::<i64>().ok()? * 3600 + minutes.parse::<i64>().unwrap_or(0) * 60))
+    };
+    let mut hms = clock.split(':');
+    let (hour, minute) = (hms.next()?.parse::<i64>().ok()?, hms.next()?.parse::<i64>().ok()?);
+    let second = hms.next().map_or(Some(0.0), |s| s.parse::<f64>().ok())? as i64;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days from 1970-01-01 to the date (the civil calendar, by eras).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let of_era = y - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    let days = era * 146_097 + of_cycle - 719_468;
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second - offset).ok()
+}
+
+/// What a row of `/context` is.
+fn part_of(name: &str) -> PartKind {
+    match name {
+        "System prompt" => PartKind::System,
+        "Memory files" => PartKind::Instructions,
+        "Messages" => PartKind::Messages,
+        "System tools" | "MCP tools" | "Custom agents" | "Skills" | "Slash commands" => PartKind::Tools,
+        _ => PartKind::Other,
+    }
+}
+
+/// Parts the same size come in one order.
+fn part_order(kind: PartKind) -> u8 {
+    match kind {
+        PartKind::System => 0,
+        PartKind::Tools => 1,
+        PartKind::Instructions => 2,
+        PartKind::Messages => 3,
+        _ => 4,
     }
 }
 
@@ -2867,5 +2970,54 @@ mod tests {
         let names: Vec<String> = lines(&buffer).into_iter().find_map(|ev| match ev { Ev::Commands { commands } => Some(commands), _ => None })
             .unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["/compact", "/review"]);
+    }
+
+    #[test]
+    fn times_are_read_as_iso_8601_says() {
+        assert_eq!(unix_of("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_of("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(unix_of("2026-11-27T17:00:00Z"), Some(1_795_798_800));
+        assert_eq!(unix_of("2026-11-27T17:00:00.750Z"), Some(1_795_798_800));
+        assert_eq!(unix_of("2026-11-28T01:00:00+08:00"), Some(1_795_798_800));
+        assert_eq!(unix_of("2026-11-27T12:00:00-0500"), Some(1_795_798_800));
+        for bad in ["", "soon", "2026-11-27", "2026-13-01T00:00:00Z", "2026-11-27T25:00:00Z", "2026-11-27T17:00:00"] {
+            assert_eq!(unix_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_context_is_broken_down_as_context_does_it() {
+        let (mut chat, buffer, _) = chat();
+        // As Claude Code 2.1.331 answers `usage({ breakdown: 'summary' })`,
+        // its estimate 400 under what the model said.
+        chat.event("c1", &json!({"t": "usage", "tokens": 16000, "window": 1000000, "percent": 2, "parts": [
+            {"name": "System prompt", "tokens": 2424, "kind": "used"},
+            {"name": "System tools", "tokens": 10109, "kind": "used"},
+            {"name": "System tools (deferred)", "tokens": 12464, "kind": "deferred"},
+            {"name": "Skills", "tokens": 2067, "kind": "used"},
+            {"name": "Memory files", "tokens": 600, "kind": "used"},
+            {"name": "Messages", "tokens": 400, "kind": "used"},
+            {"name": "Something new", "tokens": 0, "kind": "used"},
+            {"name": "Autocompact buffer", "tokens": 33000, "kind": "buffer"},
+            {"name": "Free space", "tokens": 952000, "kind": "free"}],
+            "compacts_at": 967000, "cost": 0.0494, "limits": [
+                {"kind": "five_hour", "percent": 23.5, "resets": "2026-11-27T17:00:00Z"},
+                {"kind": "seven_day", "percent": 140, "resets": "soon"},
+                {"kind": "", "percent": 5}, {"kind": "spend_limit"}]}), &target(1, None)).unwrap();
+        let context = lines(&buffer).into_iter().find_map(|ev| match ev { Ev::Context { context } => Some(context), _ => None }).unwrap();
+        assert_eq!((context.used, context.window, context.compacts_at), (Some(16000), Some(1_000_000), Some(967_000)));
+        let parts: Vec<(PartKind, u64)> = context.parts.iter().map(|p| (p.kind, p.tokens)).collect();
+        assert_eq!(parts, [(PartKind::Tools, 12488), (PartKind::System, 2486), (PartKind::Instructions, 615), (PartKind::Messages, 410)]);
+        assert_eq!(parts.iter().map(|p| p.1).sum::<u64>(), 16000 - 1, "rounded, it adds up to what the model took");
+        assert_eq!(context.totals.cost, Some(0.0494));
+        assert_eq!(context.totals.input, None, "no token totals: Claude keeps none for the session");
+        let limits: Vec<_> = context.limits.iter().map(|l| (l.kind.as_str(), l.percent, l.resets_at)).collect();
+        assert_eq!(limits, [("five_hour", 23.5, Some(1_795_798_800)), ("seven_day", 100.0, None)], "named, with a share, kept");
+
+        // A mod from before the breakdown: the amount alone, as before.
+        chat.event("c1", &json!({"t": "usage", "tokens": 3000, "window": 200000}), &target(1, None)).unwrap();
+        let context = lines(&buffer).into_iter().rev().find_map(|ev| match ev { Ev::Context { context } => Some(context), _ => None }).unwrap();
+        assert_eq!((context.used, context.window, context.parts.len(), context.compacts_at), (Some(3000), Some(200_000), 0, None));
+        assert_eq!(context.totals.cost, None);
     }
 }

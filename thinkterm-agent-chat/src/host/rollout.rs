@@ -124,6 +124,7 @@ impl Rollout {
             parts,
             compacts_at: None,
             totals: self.totals.clone(),
+            limits: Vec::new(),
         }
     }
 

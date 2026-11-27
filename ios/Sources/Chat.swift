@@ -69,6 +69,9 @@ struct ChatContext: Decodable, Equatable {
     var note: String?
     var totals_heading: String
     var totals: [ChatStat]
+    /// The plan's usage limits: a window, and how much of it is used.
+    var limits_heading: String
+    var limits: [ChatStat]
     var compact: String?
 }
 
@@ -1187,7 +1190,7 @@ private func contextPartColor(_ kind: String) -> Color {
     case "system": return Color(red: 0.69, green: 0.32, blue: 0.87)
     case "tools": return Color(red: 0.37, green: 0.36, blue: 0.90)
     case "instructions": return Color(red: 0.39, green: 0.82, blue: 1.0)
-    case "user": return Color(red: 0.04, green: 0.52, blue: 1.0)
+    case "user", "messages": return Color(red: 0.04, green: 0.52, blue: 1.0)
     case "assistant": return Color(red: 0.19, green: 0.82, blue: 0.35)
     case "thinking": return Color(red: 1.0, green: 0.62, blue: 0.04)
     case "tool_use": return Color(red: 1.0, green: 0.22, blue: 0.37)
@@ -1306,6 +1309,24 @@ private struct ContextSheet: View {
                                     .padding(.vertical, 10)
                                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                                 }
+                            }
+                        }
+                    }
+                    if !context.limits.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(context.limits_heading)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            // One a row: how much, and when it starts over, is long.
+                            ForEach(context.limits) { stat in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(stat.label).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(stat.value).font(.system(size: 16, weight: .semibold))
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                         }
                     }
