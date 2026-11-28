@@ -19,7 +19,6 @@ use crate::termwindow::content_view::{
 use crate::termwindow::ui::icons::{distro_to_icon, BrandIcon, SvgIcon};
 use crate::termwindow::ui::right_sidebar::wrap_snippet_text_for_width;
 use crate::termwindow::TermWindow;
-use crate::ui::anim::Easing;
 use crate::ui::{
     apply_wheel, card_grid, card_is_warm, card_rect, char_index_for_x, contains, draw_button,
     draw_button_on_layer, draw_icon_button, draw_scrollbar, draw_text_input,
@@ -173,6 +172,7 @@ const GROUP_GAP: f32 = 22.0;
 const INPUT_H: f32 = 54.0;
 const BTN_H: f32 = 54.0;
 const LIST_FADE_HEIGHT: f32 = 32.0;
+
 /// The search field stays this wide however wide the window gets: a text box
 /// spanning a 5K display is a worse target, not a better one.
 const SEARCH_W: f32 = 360.0;
@@ -484,6 +484,26 @@ struct HostForm {
     error: Option<String>,
 }
 
+/// How the host list fades out at its ends: towards each end it goes on
+/// past, over `height` pixels (`LIST_FADE_HEIGHT`, or half the list if that
+/// is less).
+fn list_fade(height: f32, scroll: ScrollState) -> crate::quad::QuadEdgeFade {
+    let overflows = scroll.has_overflow();
+    crate::quad::QuadEdgeFade {
+        top: if overflows && scroll.offset > 0.5 {
+            height
+        } else {
+            0.0
+        },
+        bottom: if overflows && scroll.offset < scroll.max_offset() - 0.5 {
+            height
+        } else {
+            0.0
+        },
+        ..Default::default()
+    }
+}
+
 pub(crate) struct SshHostsView {
     search: TextInputState,
     selected: usize,
@@ -560,6 +580,12 @@ pub(crate) struct SshHostsView {
     window: Option<Window>,
     tailnet: TailnetGroup,
     _tailnet_page: crate::tailnet::Page,
+    /// How solid the page's ground is: as solid as the terminal's, which is
+    /// less than whole in a see-through window (`set_ground_opacity`).
+    ground_opacity: f32,
+    /// In a see-through window, the ground Settings has the terminal take
+    /// (`set_terminal_ground`), which the page takes instead of its own.
+    terminal_ground: Option<LinearRgba>,
 }
 
 impl SshHostsView {
@@ -602,6 +628,8 @@ impl SshHostsView {
             window: None,
             tailnet: TailnetGroup::default(),
             _tailnet_page: crate::tailnet::Page::open(),
+            ground_opacity: 1.0,
+            terminal_ground: None,
         };
         view.refresh();
         view
@@ -2334,7 +2362,22 @@ impl SshHostsView {
         self.scroll_animating =
             self.scroll.advance_animation(now) | self.form_scroll.advance_animation(now);
 
-        ctx.draw_rect(layers, 0, ox, oy, w, h, palette.window_bg)?;
+        // In a see-through window the desktop shows through the page as it
+        // does through the terminal, in the terminal's colour where Settings
+        // shades that, as every other page in the terminal's place does
+        // (`TermWindow::content_view_ground`). The cards go over it as
+        // before.
+        let mut palette = palette;
+        palette.window_bg = self.terminal_ground.unwrap_or(palette.window_bg);
+        ctx.draw_rect(
+            layers,
+            0,
+            ox,
+            oy,
+            w,
+            h,
+            palette.window_bg.mul_alpha(self.ground_opacity),
+        )?;
 
         let pad = ctx.px(PAD);
         // The inspector takes its fixed width off the top and the grid lays
@@ -2380,11 +2423,17 @@ impl SshHostsView {
             (list_bottom - list_top).max(0.0),
         );
 
+        // Cards scroll under the toolbar and past the bottom edge: recorded,
+        // and cut off there, fading out towards the end the list goes on
+        // past -- in their own alpha, not under covers of the ground, which
+        // would show in a see-through window as bands of it.
+        let mut cards = HeapQuadAllocator::default();
+        let grid = cards.mark();
         self.paint_grid(
             ctx,
             &section_ctx,
             &caption_ctx,
-            layers,
+            &mut TripleLayerQuadAllocator::Heap(&mut cards),
             font,
             section_font,
             caption_font,
@@ -2395,29 +2444,17 @@ impl SshHostsView {
             list_top,
             list_bottom,
         )?;
-
-        // Cards scroll under the toolbar and past the bottom edge. Blank both
-        // strips on every layer, then repaint the toolbar above them.
-        let masked_w = (content_x + content_w) - ox;
-        self.paint_list_mask(
-            ctx,
-            layers,
-            ox,
-            oy,
-            masked_w,
-            (list_top - oy).max(0.0),
-            palette,
-        )?;
-        self.paint_list_mask(
-            ctx,
-            layers,
-            ox,
-            list_bottom,
-            masked_w,
-            (oy + h - list_bottom).max(0.0),
-            palette,
-        )?;
-        self.paint_list_fades(ctx, layers, self.list_area, palette, self.scroll)?;
+        cards.cut_after(
+            &grid,
+            QuadClipRect::from_top_left_pixels(ox, list_top, ox + w, list_bottom, &ctx.dimensions),
+            list_fade(
+                ctx.px(LIST_FADE_HEIGHT)
+                    .min(self.list_area.size.height / 2.0)
+                    .max(0.0),
+                self.scroll,
+            ),
+        );
+        cards.apply_to(layers)?;
         self.paint_toolbar(
             ctx, layers, font, palette, tokens, cursor_on, content_x, toolbar_y, content_w,
         )?;
@@ -3499,78 +3536,6 @@ impl SshHostsView {
             palette.muted_text,
             viewport.size.width,
         )?;
-        Ok(())
-    }
-
-    fn paint_list_fades(
-        &self,
-        ctx: &DrawContext,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        area: RectF,
-        palette: UiPalette,
-        scroll: ScrollState,
-    ) -> anyhow::Result<()> {
-        if !scroll.has_overflow() || area.size.width <= 0.0 || area.size.height <= 0.0 {
-            return Ok(());
-        }
-
-        let fade_height = ctx.px(LIST_FADE_HEIGHT).min(area.size.height).ceil() as usize;
-        if fade_height == 0 {
-            return Ok(());
-        }
-
-        if scroll.offset > 0.5 {
-            for step in 0..fade_height {
-                let progress = step as f32 / fade_height as f32;
-                let alpha = 1.0 - Easing::Smooth.apply(progress);
-                ctx.draw_rect(
-                    layers,
-                    2,
-                    area.origin.x,
-                    area.origin.y + step as f32,
-                    area.size.width,
-                    1.0,
-                    palette.window_bg.mul_alpha(alpha),
-                )?;
-            }
-        }
-
-        if scroll.offset < scroll.max_offset() - 0.5 {
-            let start_y = area.origin.y + area.size.height - fade_height as f32;
-            for step in 0..fade_height {
-                let progress = (step + 1) as f32 / fade_height as f32;
-                let alpha = Easing::Smooth.apply(progress);
-                ctx.draw_rect(
-                    layers,
-                    2,
-                    area.origin.x,
-                    start_y + step as f32,
-                    area.size.width,
-                    1.0,
-                    palette.window_bg.mul_alpha(alpha),
-                )?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn paint_list_mask(
-        &self,
-        ctx: &DrawContext,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        palette: UiPalette,
-    ) -> anyhow::Result<()> {
-        if width <= 0.0 || height <= 0.0 {
-            return Ok(());
-        }
-        for layer in 0..=2 {
-            ctx.draw_rect(layers, layer, x, y, width, height, palette.window_bg)?;
-        }
         Ok(())
     }
 
@@ -6444,6 +6409,14 @@ impl ContentView for SshHostsView {
         false
     }
 
+    fn set_ground_opacity(&mut self, opacity: f32) {
+        self.ground_opacity = opacity.clamp(0.0, 1.0);
+    }
+
+    fn set_terminal_ground(&mut self, ground: Option<LinearRgba>) {
+        self.terminal_ground = ground;
+    }
+
     fn title(&self) -> String {
         crate::i18n::tr("ssh-hosts-title")
     }
@@ -6652,6 +6625,23 @@ mod tests {
             precise_wheel_lines: None,
             wheel_notches: None,
         }
+    }
+
+    #[test]
+    fn the_host_list_fades_towards_the_ends_it_goes_on_past() {
+        let fade = |content: f32, offset: f32| {
+            let mut scroll = crate::ui::ScrollState::new();
+            scroll.set_extents(100.0, content);
+            scroll.offset = offset;
+            let fade = super::list_fade(24.0, scroll);
+            (fade.top, fade.bottom)
+        };
+        // All of it in view: a plain cut.
+        assert_eq!(fade(80.0, 0.0), (0.0, 0.0));
+        // At the top, more below; at the bottom, more above; between, both.
+        assert_eq!(fade(300.0, 0.0), (0.0, 24.0));
+        assert_eq!(fade(300.0, 200.0), (24.0, 0.0));
+        assert_eq!(fade(300.0, 100.0), (24.0, 24.0));
     }
 
     /// Two hosts' forms have the same fields and open on the same one: a
