@@ -19,16 +19,12 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -179,6 +175,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.DisposableEffect
@@ -2063,6 +2060,10 @@ private fun CopyButton(tint: Color, size: Dp, onCopy: () -> Unit) {
     }
 }
 
+/// How often the busy line's dots and light move: enough to read as
+/// moving, a fraction of the screen's rate.
+private const val BUSY_FPS = 30
+
 @Composable
 private fun Busy(text: String, since: Long?, secondary: Color) {
     val now by produceState(System.currentTimeMillis() / 1000) {
@@ -2073,8 +2074,21 @@ private fun Busy(text: String, since: Long?, secondary: Color) {
     }
     // Still, when the system asks for less motion.
     val still = rememberReducedMotion()
-    val pulse = rememberInfiniteTransition(label = "busy")
-    val phase by pulse.animateFloat(0f, 3f, infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "dots")
+    // One clock for the dots and the light, at BUSY_FPS: endless
+    // animations at the screen's own rate had the whole page -- its glass
+    // and blur with it -- drawn every frame, as long as the agent worked.
+    val clock by produceState(0L, still) {
+        if (still) return@produceState
+        val start = System.nanoTime()
+        while (true) {
+            delay(1000L / BUSY_FPS)
+            // Each step waits for a frame to be drawn in: none come while
+            // the app is out of sight, and the clock stops with them.
+            withFrameMillis { }
+            value = (System.nanoTime() - start) / 1_000_000
+        }
+    }
+    val phase = (clock % 1200) / 400f
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             for (i in 0 until 3) {
@@ -2085,7 +2099,7 @@ private fun Busy(text: String, since: Long?, secondary: Color) {
         val secs = since?.let { (now - it).coerceAtLeast(0) }
         val said = if (secs != null) "$text · ${tr("chat.secs", secs)}" else text
         // A light passes over the words, as long as it works.
-        val sweep by pulse.animateFloat(-0.4f, 1.4f, infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart), label = "sweep")
+        val sweep = -0.4f + 1.8f * (clock % 1800) / 1800f
         var wide by remember { mutableIntStateOf(1) }
         val lit = LocalChrome.current.ink
         val at = sweep * wide

@@ -217,6 +217,16 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     var cursorRect = CGRect(x: 8, y: 8, width: 2, height: 20)
 
     private let frameNeeded = AtomicFlag()
+    /// Up while a chat covers the terminal: a frame the core asks for
+    /// waits, unseen, for the chat to go (`closeChat` draws it). An agent
+    /// at work changes its terminal many times a second, and drawing every
+    /// one under the chat kept the phone warm for nothing.
+    private let drawingHeld = AtomicFlag()
+    /// Under a chat a frame asked for is still made, once a second: the
+    /// frame is also what keeps the pane's title current and asks again
+    /// for rows a stalled fetch left out. Only its drawing is wasted, and
+    /// once a second that is nothing.
+    private var heldFrames: Timer?
     private var displayLink: CADisplayLink?
     /// The display link rests while there is nothing to draw or read: up
     /// while it rests, and taken by whatever wakes it (`wakeLink`). Every
@@ -1203,6 +1213,18 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatShownKept = []
         chatWith = ChatTarget(pane: pane, agent: agent, place: place)
         core.chatOpen(pane: UInt32(pane), agent: agent)
+        drawingHeld.set()
+        if heldFrames == nil {
+            heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
+                self.core.render()
+            }
+        }
+        // Its rows go unread under the chat (`applyScreenWanted`). It
+        // keeps the keyboard: giving it up would resize the terminal (and
+        // redraw the agent in it), and taking it back would raise it over
+        // whatever page the chat closes to.
+        applyScreenWanted()
     }
 
     /// The chat ends, and the terminal under it shows.
@@ -1212,6 +1234,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chat = nil
         core.chatClose()
         for file in chatFiles { chatDetach(file) }
+        // What the terminal came to meanwhile, drawn as the chat goes.
+        _ = drawingHeld.take()
+        heldFrames?.invalidate()
+        heldFrames = nil
+        requestOneFrame()
+        applyScreenWanted()
     }
 
     // MARK: files sent in the chat
@@ -1483,6 +1511,19 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The text input reads the rows (the keyboard is up, or there is a
     /// selection): the core keeps them current while it does.
     func setScreenWanted(_ wanted: Bool) {
+        screenAsked = wanted
+        applyScreenWanted()
+    }
+
+    /// The input view's word (`setScreenWanted`), whatever covers it.
+    private var screenAsked = false
+
+    /// The rows are read while the input view wants them and no chat
+    /// covers the terminal: read, they keep the display link from ever
+    /// resting and are made again at every change, for nobody under a
+    /// chat.
+    private func applyScreenWanted() {
+        let wanted = screenAsked && chatWith == nil
         guard wanted != screenWanted else { return }
         screenWanted = wanted
         if wanted {
@@ -1734,7 +1775,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // Rows read while wanted come without a word from the core, so a
         // tick that wants them is never idle.
         var busy = screenWanted
-        if frameNeeded.take() {
+        if !drawingHeld.get(), frameNeeded.take() {
             busy = true
             core.render()
             // Unwanted rows are not kept current: read again when asked.
@@ -1773,7 +1814,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // A frame or views asked for between this tick's look and the flag
         // going up found the link awake and did not wake it: looked at
         // again now that the flag is up, so neither waits for the next.
-        if frameNeeded.get() || core.viewsRevision() != lastViews?.revision {
+        if (frameNeeded.get() && !drawingHeld.get()) || core.viewsRevision() != lastViews?.revision {
             wakeLink()
         }
     }
@@ -1815,7 +1856,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     fileprivate func coreWantsFrame() {
         frameNeeded.set()
-        wakeLink()
+        // Under a chat it waits for the chat to go.
+        if !drawingHeld.get() { wakeLink() }
     }
 
     fileprivate func coreStatus(_ status: String) {

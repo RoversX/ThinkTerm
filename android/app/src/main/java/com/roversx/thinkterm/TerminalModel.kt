@@ -44,6 +44,8 @@ private const val QUIET_REDIAL_MS = 2_500L
 /// Frames in a row with nothing to draw or read before the frame loop
 /// rests (`TerminalModel.tick`): about half a second at 60 Hz.
 private const val IDLE_FRAMES_BEFORE_REST = 30
+/// How often a frame is made while a chat covers the terminal (`heldFrame`).
+private const val HELD_FRAME_MS = 1000L
 
 /// How long the connection card waits for a dial back from the background
 /// (`TerminalModel.cardHeld`).
@@ -277,6 +279,23 @@ class TerminalModel(
     private var connectionBefore = 0uL
 
     private val frameNeeded = AtomicBoolean(false)
+    /// Up while a chat covers the terminal: a frame the core asks for
+    /// waits, unseen, for the chat to go (`closeChat` draws it). An agent
+    /// at work changes its terminal many times a second, and drawing every
+    /// one under the chat kept the phone warm for nothing.
+    private val drawingHeld = AtomicBoolean(false)
+
+    /// Under a chat a frame asked for is still made, once a second: the
+    /// frame is also what keeps the pane's title current and asks again
+    /// for rows a stalled fetch left out. Only its drawing is wasted, and
+    /// once a second that is nothing.
+    private val heldFrame = object : Runnable {
+        override fun run() {
+            if (!drawingHeld.get()) return
+            if (running && !onListSurface && frameNeeded.getAndSet(false)) core.render()
+            main.postDelayed(this, HELD_FRAME_MS)
+        }
+    }
     private val changePending = AtomicBoolean(false)
     /// The frame loop rests while there is nothing to draw or read: up while
     /// it rests, and taken by whatever wakes it (`wakeLoop`). Every frame
@@ -303,7 +322,7 @@ class TerminalModel(
             if (!running) return
             var busy = false
             // Nothing is drawn onto the list's stand-in surface.
-            if (!onListSurface && frameNeeded.getAndSet(false)) {
+            if (!onListSurface && !drawingHeld.get() && frameNeeded.getAndSet(false)) {
                 core.render()
                 busy = true
             }
@@ -322,7 +341,7 @@ class TerminalModel(
             // wake it: looked at again now that the flag is up.
             idleFrames = 0
             loopResting.set(true)
-            if ((!onListSurface && frameNeeded.get()) || changePending.get()) wakeLoop()
+            if ((!onListSurface && !drawingHeld.get() && frameNeeded.get()) || changePending.get()) wakeLoop()
         }
     }
 
@@ -933,6 +952,7 @@ class TerminalModel(
         chatFileOpen = null
         chatWith = ChatTarget(pane, agent, place.ifEmpty { agent })
         core.chatOpen(pane.toUInt(), agent)
+        if (!drawingHeld.getAndSet(true)) main.postDelayed(heldFrame, HELD_FRAME_MS)
     }
 
     /// The agent a notification was about: its chat when it has one, else
@@ -953,6 +973,11 @@ class TerminalModel(
         chat = null
         core.chatClose()
         for (file in chatFiles.toList()) chatDetach(file)
+        // What the terminal came to meanwhile, drawn as the chat goes.
+        drawingHeld.set(false)
+        main.removeCallbacks(heldFrame)
+        frameNeeded.set(true)
+        wakeLoop()
     }
 
     // MARK: files sent in the chat
@@ -1528,7 +1553,8 @@ class TerminalModel(
     private inner class Sink : Notify {
         override fun onFrameNeeded() {
             frameNeeded.set(true)
-            wakeLoop()
+            // Under a chat it waits for the chat to go.
+            if (!drawingHeld.get()) wakeLoop()
         }
 
         override fun onStatus(status: String) {

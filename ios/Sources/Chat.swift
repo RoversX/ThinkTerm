@@ -3033,38 +3033,50 @@ enum KeyboardReturn {
 private struct BusyLine: View {
     let text: String
     let since: Int64?
-    @State private var sweep = false
     @Environment(\.accessibilityReduceMotion) private var still
 
+    /// How often the dots and the light move: enough to read as moving, a
+    /// fraction of the screen's rate. An endless animation at the screen's
+    /// own rate (120 a second on ProMotion) had the whole page -- its glass
+    /// with it -- drawn every frame, as long as the agent worked. Still,
+    /// only the seconds move.
+    private static let fps: Double = 30
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        TimelineView(.animation(minimumInterval: still ? 1 : 1 / Self.fps)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            // A dot lit in turn, as the Android app's.
+            let lit = still ? 0 : Int(t / 0.4) % 3
+            // A light passes over the words, as long as it works.
+            let sweep = -0.6 + 1.8 * (t.truncatingRemainder(dividingBy: 1.8) / 1.8)
             HStack(spacing: 9) {
-                Image(systemName: "ellipsis")
-                    .symbolEffect(.variableColor.iterative, options: .repeating)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    ForEach(0..<3, id: \.self) { i in
+                        Circle()
+                            .fill(Color.secondary.opacity(i == lit ? 0.9 : 0.35))
+                            .frame(width: 6, height: 6)
+                    }
+                }
                 Text(said(at: context.date))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .overlay {
-                        // A light passes over the words, as long as it works.
-                        GeometryReader { box in
-                            LinearGradient(colors: [.clear, .primary.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
-                                .frame(width: box.size.width * 0.5)
-                                .offset(x: (sweep ? 1.2 : -0.6) * box.size.width)
+                        if !still {
+                            GeometryReader { box in
+                                LinearGradient(colors: [.clear, .primary.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
+                                    .frame(width: box.size.width * 0.5)
+                                    .offset(x: CGFloat(sweep) * box.size.width)
+                            }
+                            .mask {
+                                Text(said(at: context.date))
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                            }
+                            .allowsHitTesting(false)
                         }
-                        .mask {
-                            Text(said(at: context.date))
-                                .font(.subheadline)
-                                .lineLimit(1)
-                        }
-                        .allowsHitTesting(false)
                     }
             }
-        }
-        .onAppear {
-            guard !still else { return }
-            withAnimation(.linear(duration: 1.8).repeatForever(autoreverses: false)) { sweep = true }
         }
     }
 

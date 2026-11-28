@@ -53,8 +53,11 @@ const REDIAL_TRIES: u32 = 20;
 
 /// The chat's view is made again at most this often from what its bridge
 /// sends: words written as they come are a few refreshes a second, and
-/// the lines of a chat opening one.
-const CHAT_EVERY: Duration = Duration::from_millis(60);
+/// the lines of a chat opening one. Each is the whole chat, made here and
+/// read again by the app, so the phone pays for every one by the length
+/// of the chat: at 60 ms it was a good part of what kept a phone warm
+/// while an agent wrote. The apps' line-by-line reveal smooths the steps.
+const CHAT_EVERY: Duration = Duration::from_millis(150);
 
 /// A chat's channel that ended by itself (its connection still up) is
 /// opened again: first after this long, the wait doubling to the most, for
