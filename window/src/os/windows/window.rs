@@ -1996,7 +1996,7 @@ impl WindowOps for Window {
         future
     }
 
-    fn set_clipboard(&self, _clipboard: Clipboard, text: String) {
+    fn write_clipboard(&self, _clipboard: Clipboard, text: String) {
         submit_clipboard_request(ClipboardRequest::WriteText(text));
     }
 

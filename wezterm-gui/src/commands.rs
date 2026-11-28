@@ -2366,6 +2366,16 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &[],
             icon: None,
         },
+        // Not in the Edit menu: there, AppKit would hand it ⌘A ahead of a
+        // focused field (a rename, a search), which takes ⌘A itself.
+        SelectAll => CommandDef {
+            brief: tr("command-select-all-in-the-current-pane").into(),
+            doc: "Selects all the text of the current pane, its scrollback included".into(),
+            keys: vec![(Modifiers::SUPER, "a".into())],
+            args: &[ArgType::ActivePane],
+            menubar: &[],
+            icon: None,
+        },
         ClearSelection => CommandDef {
             brief: tr("command-clears-the-selection-in-the-current-pane").into(),
             doc: "Clears the selection in the current pane".into(),
@@ -2702,6 +2712,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         CopyTo(ClipboardCopyDestination::PrimarySelection),
         CopyTo(ClipboardCopyDestination::Clipboard),
         PasteFrom(ClipboardPasteSource::Clipboard),
+        SelectAll,
         ClearScrollback(ScrollbackEraseMode::ScrollbackOnly),
         ClearScrollback(ScrollbackEraseMode::ScrollbackAndViewport),
         QuickSelect,

@@ -1,6 +1,7 @@
 #[cfg(feature = "lua")]
 use luahelper::impl_lua_conversion_dynamic;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use wezterm_dynamic::{FromDynamic, ToDynamic};
 use wezterm_term::StableRowIndex;
 
@@ -49,6 +50,14 @@ pub struct RenderableDimensions {
 impl_lua_conversion_dynamic!(RenderableDimensions);
 
 impl RenderableDimensions {
+    /// The part of a stable row range still in the scrollback or viewport.
+    pub fn available_rows(&self, rows: Range<StableRowIndex>) -> Range<StableRowIndex> {
+        let end = self
+            .physical_top
+            .saturating_add(self.viewport_rows as StableRowIndex);
+        rows.start.max(self.scrollback_top)..rows.end.min(end)
+    }
+
     /// Within the bounds a pane may have (`layout::MAX_PANE_CELLS`), with
     /// every row index sum and difference a client takes over them in range.
     pub fn is_plausible(&self) -> bool {

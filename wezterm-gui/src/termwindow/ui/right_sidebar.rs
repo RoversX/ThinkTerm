@@ -5816,7 +5816,7 @@ impl crate::TermWindow {
         };
         let pressed = Instant::now();
         let id = id.to_string();
-        crate::snippets::text(&id.clone(), run, window, move |_term_window, text| {
+        crate::snippets::text(&id.clone(), run, window, move |term_window, text| {
             if pane.is_dead() {
                 return;
             }
@@ -5827,8 +5827,10 @@ impl crate::TermWindow {
             if run {
                 if let Err(err) = pane.writer().write_all(text.as_bytes()) {
                     log::error!("failed to run snippet {id}: {err:#}");
+                } else if !text.is_empty() {
+                    term_window.typed_into(&pane);
                 }
-            } else if let Err(err) = pane.send_paste(&text) {
+            } else if let Err(err) = term_window.send_paste_to_pane(&pane, &text) {
                 log::error!("failed to paste snippet {id}: {err:#}");
             }
         });
@@ -15622,7 +15624,7 @@ impl crate::TermWindow {
             "{} ",
             config::DroppedFileQuoting::Posix.escape(remote.as_str())
         );
-        if let Err(err) = pane.send_paste(&text) {
+        if let Err(err) = self.send_paste_to_pane(&pane, &text) {
             log::error!(
                 "failed to paste the uploaded path {}: {err:#}",
                 remote.as_str()

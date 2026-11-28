@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bitflags::bitflags;
+use config::keyassignment::ClipboardCopyDestination;
 use config::window::WindowLevel;
 use config::{ConfigHandle, Dimension, GeometryOrigin};
 use promise::Future;
@@ -7,6 +8,7 @@ use std::any::Any;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 use url::Url;
 pub mod bitmaps;
@@ -49,6 +51,77 @@ pub enum Clipboard {
 impl Default for Clipboard {
     fn default() -> Self {
         Self::Clipboard
+    }
+}
+
+/// Claim the requested system clipboards before reading a selection. Each
+/// destination can be superseded independently by any window in the GUI.
+#[derive(Clone, Copy)]
+pub struct ClipboardCopy {
+    clipboard: Option<usize>,
+    primary: Option<usize>,
+}
+
+impl Clipboard {
+    fn generation(self) -> &'static AtomicUsize {
+        static CLIPBOARD: AtomicUsize = AtomicUsize::new(0);
+        static PRIMARY: AtomicUsize = AtomicUsize::new(0);
+        match self {
+            Self::Clipboard => &CLIPBOARD,
+            Self::PrimarySelection => &PRIMARY,
+        }
+    }
+
+    fn claim(self) -> usize {
+        self.generation()
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+}
+
+impl ClipboardCopy {
+    fn new(destination: ClipboardCopyDestination, has_primary: bool) -> Self {
+        use ClipboardCopyDestination::{ClipboardAndPrimarySelection, PrimarySelection};
+        Self {
+            clipboard: (destination != PrimarySelection || !has_primary)
+                .then(|| Clipboard::Clipboard.claim()),
+            primary: (has_primary
+                && matches!(destination, PrimarySelection | ClipboardAndPrimarySelection))
+            .then(|| Clipboard::PrimarySelection.claim()),
+        }
+    }
+
+    fn current_destinations(self) -> impl Iterator<Item = Clipboard> {
+        IntoIterator::into_iter([
+            (Clipboard::Clipboard, self.clipboard),
+            (Clipboard::PrimarySelection, self.primary),
+        ])
+        .filter_map(|(clipboard, claimed)| {
+            (claimed? == clipboard.generation().load(Ordering::Relaxed)).then_some(clipboard)
+        })
+    }
+
+    pub fn is_current(self) -> bool {
+        self.current_destinations().next().is_some()
+    }
+
+    /// Every clipboard this copy claimed, superseded or not.
+    pub fn clipboards(self) -> impl Iterator<Item = Clipboard> {
+        IntoIterator::into_iter([
+            (Clipboard::Clipboard, self.clipboard),
+            (Clipboard::PrimarySelection, self.primary),
+        ])
+        .filter_map(|(clipboard, claimed)| claimed.map(|_| clipboard))
+    }
+
+    pub fn write(self, window: &(impl WindowOps + ?Sized), text: String) {
+        let mut current = self.current_destinations();
+        if let Some(first) = current.next() {
+            for other in current {
+                window.write_clipboard(other, text.clone());
+            }
+            window.write_clipboard(first, text);
+        }
     }
 }
 
@@ -1062,8 +1135,25 @@ pub trait WindowOps {
         future
     }
 
-    /// Set some text in the clipboard
-    fn set_clipboard(&self, clipboard: Clipboard, text: String);
+    fn has_primary_selection(&self) -> bool {
+        !cfg!(any(windows, target_os = "macos"))
+    }
+
+    fn begin_clipboard_copy(&self, destination: ClipboardCopyDestination) -> ClipboardCopy {
+        ClipboardCopy::new(destination, self.has_primary_selection())
+    }
+
+    /// Set text immediately, superseding queued copies to this destination.
+    fn set_clipboard(&self, clipboard: Clipboard, text: String) {
+        let destination = match clipboard {
+            Clipboard::Clipboard => ClipboardCopyDestination::Clipboard,
+            Clipboard::PrimarySelection => ClipboardCopyDestination::PrimarySelection,
+        };
+        self.begin_clipboard_copy(destination).write(self, text);
+    }
+
+    /// Platform implementation for an already claimed clipboard write.
+    fn write_clipboard(&self, clipboard: Clipboard, text: String);
 
     /// Set window level. Depending on the environment and user preferences
     fn set_window_level(&self, _level: WindowLevel) {}
@@ -1181,6 +1271,37 @@ impl ResizeIncrement {
             base_width: 0,
             base_height: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_copy_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_copies_keep_only_the_destinations_they_still_own() {
+        use ClipboardCopyDestination as Dest;
+        let both = ClipboardCopy::new(Dest::ClipboardAndPrimarySelection, true);
+        let regular = ClipboardCopy::new(Dest::Clipboard, true);
+        assert_eq!(
+            both.current_destinations().collect::<Vec<_>>(),
+            [Clipboard::PrimarySelection]
+        );
+        let primary = ClipboardCopy::new(Dest::PrimarySelection, true);
+        assert!(!both.is_current());
+        assert!(regular.is_current());
+        assert!(primary.is_current());
+
+        // On a backend with one clipboard, a primary write supersedes a
+        // regular write and requesting both writes the text once.
+        let both = ClipboardCopy::new(Dest::ClipboardAndPrimarySelection, false);
+        assert_eq!(
+            both.current_destinations().collect::<Vec<_>>(),
+            [Clipboard::Clipboard]
+        );
+        let primary = ClipboardCopy::new(Dest::PrimarySelection, false);
+        assert!(!both.is_current());
+        assert!(primary.is_current());
     }
 }
 

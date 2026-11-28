@@ -17,6 +17,8 @@ in a form that you can copy and paste into your own configuration.
 | `SUPER`     | `v`   | `PasteFrom="Clipboard"`  |
 | `CTRL+SHIFT`     | `c`   | `CopyTo="Clipboard"`  |
 | `CTRL+SHIFT`     | `v`   | `PasteFrom="Clipboard"`  |
+| `SUPER`     | `a`   | `SelectAll`  |
+| `CTRL+SHIFT`     | `a`   | `SelectAll`  |
 |      | `Copy`   | `CopyTo="Clipboard"`  |
 |      | `Paste`   | `PasteFrom="Clipboard"`  |
 | `CTRL`     | `Insert` | `CopyTo="PrimarySelection"` {{since('20210203-095643-70a364eb', inline=True)}} |

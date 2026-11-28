@@ -3430,7 +3430,7 @@ impl super::TermWindow {
                     .quote_dropped_files
                     .escape(&path.to_string_lossy());
                 text.push(' ');
-                if let Err(err) = pane.send_paste(&text) {
+                if let Err(err) = self.send_paste_to_pane(&pane, &text) {
                     log::error!("failed to paste dropped file path: {err:#}");
                 }
             }
@@ -9813,19 +9813,16 @@ impl super::TermWindow {
                 return;
             }
             NativeRightClick::CopyOrPaste => {
+                if self.copy_terminal_selection(
+                    pane,
+                    ClipboardCopyDestination::Clipboard,
+                    super::selection::CopyFeedback::HighlightAndClear,
+                ) {
+                    return;
+                }
                 // A selection of nothing but blank cells copies as nothing:
                 // that is a paste, not a copy that would empty the clipboard.
-                let text = self.selection_text(pane);
-                if text.is_empty() {
-                    vec![KeyAssignment::PasteFrom(ClipboardPasteSource::Clipboard)]
-                } else {
-                    // As other terminals do it: the copy lets the selection
-                    // go, so the next right click pastes. Its block fades out
-                    // with the light rather than vanishing under it.
-                    self.copy_to_clipboard(ClipboardCopyDestination::Clipboard, text);
-                    self.light_up_selection(pane, true);
-                    vec![KeyAssignment::ClearSelection]
-                }
+                vec![KeyAssignment::PasteFrom(ClipboardPasteSource::Clipboard)]
             }
             NativeRightClick::Paste => {
                 vec![KeyAssignment::PasteFrom(ClipboardPasteSource::Clipboard)]

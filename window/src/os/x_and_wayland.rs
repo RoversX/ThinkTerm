@@ -530,11 +530,18 @@ impl WindowOps for Window {
             Self::Wayland(w) => w.get_clipboard_contents(clipboard),
         }
     }
-    fn set_clipboard(&self, clipboard: Clipboard, text: String) {
+    fn has_primary_selection(&self) -> bool {
         match self {
-            Self::X11(x) => x.set_clipboard(clipboard, text),
+            Self::X11(_) => true,
             #[cfg(feature = "wayland")]
-            Self::Wayland(w) => w.set_clipboard(clipboard, text),
+            Self::Wayland(w) => w.has_primary_selection(),
+        }
+    }
+    fn write_clipboard(&self, clipboard: Clipboard, text: String) {
+        match self {
+            Self::X11(x) => x.write_clipboard(clipboard, text),
+            #[cfg(feature = "wayland")]
+            Self::Wayland(w) => w.write_clipboard(clipboard, text),
         }
     }
 }

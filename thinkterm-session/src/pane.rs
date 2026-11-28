@@ -29,6 +29,22 @@ use wezterm_term::{KeyCode, KeyModifiers, Line, MouseEvent, StableRowIndex, Term
 
 type SceneImageKey = (crate::host::ImageDomainKey, [u8; 32]);
 
+async fn fetch_lines(
+    link: &impl PduLink,
+    pane_id: PaneId,
+    lines: Vec<Range<StableRowIndex>>,
+) -> anyhow::Result<codec::SerializedLines> {
+    request(
+        link,
+        Pdu::GetLines(GetLines { pane_id, lines }),
+        |pdu| match pdu {
+            Pdu::GetLinesResponse(response) if response.pane_id == pane_id => Ok(response.lines),
+            other => Err(other),
+        },
+    )
+    .await
+}
+
 /// How long a scene picture that could not be fetched waits before it is
 /// asked for again, unless its metadata changes first. A busy pane or a
 /// dropped link is not the last word, and a static placement's metadata
@@ -480,6 +496,82 @@ impl<H: SessionHost> PaneSession<H> {
     ) -> (StableRowIndex, Vec<Line>) {
         let mut st = self.state();
         self.get_lines_locked(&mut st, lines)
+    }
+
+    /// Read one copy batch without filling or competing with the renderer's
+    /// LRU. A stale, predicted or missing row needs server text, even when
+    /// the renderer has something it can show for it.
+    pub async fn get_lines_for_copy(
+        &self,
+        rows: Range<StableRowIndex>,
+    ) -> anyhow::Result<Vec<Line>> {
+        let (epoch, rows) = {
+            let st = self.state();
+            let rows = st.server_dimensions.available_rows(rows);
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            if st.config.local_echo_threshold_ms.is_none() {
+                let cached: Option<Vec<_>> = rows
+                    .clone()
+                    .map(|row| match st.lines.peek(&row) {
+                        Some(LineEntry::Line(line)) if !line.changed_since(st.seqno) => {
+                            Some(line)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(lines) = cached {
+                    return Ok(lines.into_iter().cloned().collect());
+                }
+            }
+            (st.line_cache_epoch, rows)
+        };
+
+        let reply = self.fetch_lines(vec![rows.clone()]).await?;
+        let (available, screen_top) = {
+            let st = self.state();
+            anyhow::ensure!(
+                st.line_cache_epoch == epoch,
+                "pane geometry changed during copy"
+            );
+            // Output can evict rows while the request is in flight. Use
+            // the latest bounds, even when the server returned a shifted batch.
+            (
+                st.server_dimensions.available_rows(rows),
+                st.server_dimensions.physical_top,
+            )
+        };
+        let sent: Vec<(StableRowIndex, Line)> = reply
+            .extract_data()
+            .0
+            .into_iter()
+            .filter(|(row, _)| available.contains(row))
+            .collect();
+        // A viewer of a share without its history is sent the screen's
+        // rows alone: history it asked for is not to be had, and is left
+        // out as rows already gone are -- not waited on as a batch that
+        // did not all come. Screen rows left out are a batch that did not.
+        let first_sent = sent.first().map_or(available.end, |(row, _)| *row);
+        let mut wanted = if first_sent <= screen_top {
+            first_sent..available.end
+        } else {
+            available
+        };
+        let mut result = Vec::new();
+        for (row, line) in sent {
+            anyhow::ensure!(wanted.next() == Some(row), "incomplete row batch");
+            result.push(line);
+        }
+        anyhow::ensure!(wanted.is_empty(), "incomplete row batch");
+        Ok(result)
+    }
+
+    pub async fn fetch_lines(
+        &self,
+        lines: Vec<Range<StableRowIndex>>,
+    ) -> anyhow::Result<codec::SerializedLines> {
+        fetch_lines(self.host.link(), self.remote_pane_id, lines).await
     }
 
     fn get_lines_locked(
@@ -1127,18 +1219,7 @@ impl<H: SessionHost> PaneSession<H> {
         let weak = Arc::downgrade(self);
 
         self.host.spawner().spawn_detached(Box::pin(async move {
-            let result = request(
-                host.link(),
-                Pdu::GetLines(GetLines {
-                    pane_id: remote_pane_id,
-                    lines: to_fetch.clone().into(),
-                }),
-                |pdu| match pdu {
-                    Pdu::GetLinesResponse(response) => Ok(response),
-                    other => Err(other),
-                },
-            )
-            .await;
+            let result = fetch_lines(host.link(), remote_pane_id, to_fetch.clone().into()).await;
 
             let result = match result {
                 Ok(result) => {
@@ -1153,7 +1234,7 @@ impl<H: SessionHost> PaneSession<H> {
                         return;
                     }
                     let (lines, _) =
-                        hydrate_lines(&*host, &images, remote_pane_id, result.lines, true).await;
+                        hydrate_lines(&*host, &images, remote_pane_id, result, true).await;
                     Ok(lines)
                 }
                 Err(err) => Err(err),
@@ -2058,6 +2139,100 @@ mod tests {
             session.prime_frontend_geometry(size()),
             "every visible row is a Line now"
         );
+    }
+
+    #[test]
+    fn copying_more_rows_than_the_cache_holds_does_not_evict_rendered_rows() {
+        let (host, session) = session_with_cache(&[], 128);
+        *host.link.rows.borrow_mut() = (0..200).map(|row| (row, row.to_string())).collect();
+        {
+            let mut st = session.state();
+            st.server_dimensions.physical_top = 176;
+            st.server_dimensions.scrollback_rows = 200;
+            st.seqno = 1;
+            let line = Line::from_text("199", &CellAttributes::default(), 1, None);
+            st.lines.put(199, LineEntry::Line(line));
+        }
+        let rows = spin_on(session.get_lines_for_copy(0..200)).unwrap();
+        assert_eq!(rows.len(), 200);
+        for (idx, line) in rows.iter().enumerate() {
+            assert_eq!(line.as_str(), idx.to_string());
+        }
+        assert_eq!(session.state().lines.len(), 1);
+        assert_eq!(
+            spin_on(session.get_lines_for_copy(199..200)).unwrap()[0].as_str(),
+            "199"
+        );
+        assert_eq!(*host.link.asked.borrow(), ["GetLines"]);
+    }
+
+    #[test]
+    fn copy_waits_for_server_text_when_all_rows_have_render_fallbacks() {
+        let (host, session) = session(&[(0, "first"), (1, "second")]);
+        {
+            let mut st = session.state();
+            let old = Line::from_text("old", &CellAttributes::default(), 1, None);
+            let token = st.fetch_token(host.clock.now());
+            st.lines.put(0, LineEntry::Stale(old.clone()));
+            st.lines.put(1, LineEntry::LineAndFetching(old, token));
+        }
+        let ready = Rc::new(Cell::new(false));
+        *host.link.line_reply_ready.borrow_mut() = Some(Rc::clone(&ready));
+        let mut copy = Box::pin(session.get_lines_for_copy(0..2));
+        assert!(copy
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        ready.set(true);
+        let rows = spin_on(copy).unwrap();
+        assert_eq!(rows[0].as_str(), "first");
+        assert_eq!(rows[1].as_str(), "second");
+    }
+
+    #[test]
+    fn a_viewer_without_history_copies_the_screen_and_never_waits_for_the_rest() {
+        // The server sends such a viewer the screen's rows alone (rows
+        // 10..12 here), whatever it asks for.
+        let screen_only = |rows: &[(StableRowIndex, &str)]| {
+            let (host, session) = session(rows);
+            {
+                let mut st = session.state();
+                st.server_dimensions.physical_top = 10;
+                st.server_dimensions.viewport_rows = 2;
+                st.server_dimensions.scrollback_rows = 12;
+            }
+            (host, session)
+        };
+        let (_host, session) = screen_only(&[(10, "screen a"), (11, "screen b")]);
+        let rows = spin_on(session.get_lines_for_copy(0..12)).unwrap();
+        let text: Vec<_> = rows.iter().map(|line| line.as_str().to_string()).collect();
+        assert_eq!(text, ["screen a", "screen b"]);
+        assert!(spin_on(session.get_lines_for_copy(0..5)).unwrap().is_empty());
+        // A screen row left out is still a batch that did not all come.
+        let (_host, session) = screen_only(&[(10, "screen a")]);
+        assert!(spin_on(session.get_lines_for_copy(0..12)).is_err());
+    }
+
+    #[test]
+    fn copy_rechecks_eviction_but_rejects_gaps_in_retained_rows() {
+        let (host, session) = session(&[(1, "survived")]);
+        let ready = Rc::new(Cell::new(false));
+        *host.link.line_reply_ready.borrow_mut() = Some(Rc::clone(&ready));
+        let mut copy = Box::pin(session.get_lines_for_copy(0..2));
+        assert!(copy
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        {
+            let mut st = session.state();
+            st.server_dimensions.scrollback_top = 1;
+            st.server_dimensions.physical_top = 1;
+        }
+        ready.set(true);
+        let rows = spin_on(copy).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].as_str(), "survived");
+        assert!(spin_on(session.get_lines_for_copy(1..3)).is_err());
     }
 
     /// R5: a poll completing after the pane is gone still clears the

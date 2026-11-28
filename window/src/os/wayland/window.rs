@@ -272,7 +272,7 @@ enum WaylandWindowEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub struct WaylandWindow(usize);
+pub struct WaylandWindow(usize, bool);
 
 impl WaylandWindow {
     pub async fn new_window<F>(
@@ -424,7 +424,12 @@ impl WaylandWindow {
             gl_state: None,
         }));
 
-        let window_handle = Window::Wayland(WaylandWindow(window_id));
+        let has_primary_selection = conn
+            .wayland_state
+            .borrow()
+            .primary_selection_manager
+            .is_some();
+        let window_handle = Window::Wayland(WaylandWindow(window_id, has_primary_selection));
 
         inner
             .borrow_mut()
@@ -667,7 +672,11 @@ impl WindowOps for WaylandWindow {
         future
     }
 
-    fn set_clipboard(&self, clipboard: Clipboard, text: String) {
+    fn has_primary_selection(&self) -> bool {
+        self.1
+    }
+
+    fn write_clipboard(&self, clipboard: Clipboard, text: String) {
         WaylandConnection::with_window_inner(self.0, move |inner| {
             inner
                 .copy_and_paste

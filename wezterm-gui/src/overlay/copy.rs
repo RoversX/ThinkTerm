@@ -110,6 +110,11 @@ pub struct CopyModeParams {
 }
 
 impl CopyOverlay {
+    /// Its Find field is being typed into.
+    pub fn editing_search(&self) -> bool {
+        self.render.lock().editing_search
+    }
+
     pub fn with_pane(
         term_window: &TermWindow,
         pane: &Arc<dyn Pane>,
@@ -1102,6 +1107,7 @@ impl CopyRenderable {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl Pane for CopyOverlay {
     fn pane_id(&self) -> PaneId {
         self.delegate.pane_id()
@@ -1374,6 +1380,10 @@ impl Pane for CopyOverlay {
 
     fn get_logical_lines(&self, lines: Range<StableRowIndex>) -> Vec<LogicalLine> {
         self.delegate.get_logical_lines(lines)
+    }
+
+    async fn get_lines_for_copy(&self, rows: Range<StableRowIndex>) -> anyhow::Result<Vec<Line>> {
+        self.delegate.get_lines_for_copy(rows).await
     }
 
     fn for_each_logical_line_in_stable_range_mut(

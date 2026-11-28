@@ -4,29 +4,68 @@ use config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource};
 use fluent_bundle::FluentArgs;
 use mux::pane::{Pane, PaneId};
 use mux::Mux;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use window::{Clipboard, ClipboardContents, ClipboardUnavailable, WindowOps};
+use window::{Clipboard, ClipboardContents, ClipboardCopy, ClipboardUnavailable, WindowOps};
 
 /// How long a paste that finds the clipboard taken stays quiet after one
 /// that said so. While another program keeps it for minutes, pressing paste
 /// again and again should not pile notices up.
 const UNAVAILABLE_NOTICE_QUIET: Duration = Duration::from_secs(30);
 
+/// Copies still reading what they copy (a whole remote history comes in
+/// batches), per clipboard and across windows: a paste from that clipboard
+/// waits for them, or it would paste what was there before the copy.
+static COPYING_CLIPBOARD: AtomicUsize = AtomicUsize::new(0);
+static COPYING_PRIMARY: AtomicUsize = AtomicUsize::new(0);
+
+/// The longest a paste waits for those: a little past the most a copy
+/// reads for (`whole_selection_text`).
+const COPY_WAIT_MOST: Duration = Duration::from_secs(25);
+
+fn copying(clipboard: Clipboard) -> &'static AtomicUsize {
+    match clipboard {
+        Clipboard::Clipboard => &COPYING_CLIPBOARD,
+        Clipboard::PrimarySelection => &COPYING_PRIMARY,
+    }
+}
+
+/// A copy on its way to the clipboards it claimed, until dropped: written,
+/// given up, superseded, or gone with its window.
+pub(crate) struct CopyInFlight(Vec<Clipboard>);
+
+impl CopyInFlight {
+    pub(crate) fn new(copy: ClipboardCopy) -> Self {
+        let clipboards: Vec<Clipboard> = copy.clipboards().collect();
+        for clipboard in &clipboards {
+            copying(*clipboard).fetch_add(1, Ordering::SeqCst);
+        }
+        Self(clipboards)
+    }
+}
+
+impl Drop for CopyInFlight {
+    fn drop(&mut self) {
+        for clipboard in &self.0 {
+            copying(*clipboard).fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Once the copies on their way to `clipboard` have landed, or waiting
+/// longer is no use.
+async fn copies_landed(clipboard: Clipboard) {
+    let deadline = Instant::now() + COPY_WAIT_MOST;
+    while copying(clipboard).load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        smol::Timer::after(Duration::from_millis(20)).await;
+    }
+}
+
 impl TermWindow {
     pub fn copy_to_clipboard(&self, clipboard: ClipboardCopyDestination, text: String) {
-        let clipboard = match clipboard {
-            ClipboardCopyDestination::Clipboard => [Some(Clipboard::Clipboard), None],
-            ClipboardCopyDestination::PrimarySelection => [Some(Clipboard::PrimarySelection), None],
-            ClipboardCopyDestination::ClipboardAndPrimarySelection => [
-                Some(Clipboard::Clipboard),
-                Some(Clipboard::PrimarySelection),
-            ],
-        };
-        for &c in &clipboard {
-            if let Some(c) = c {
-                self.window.as_ref().unwrap().set_clipboard(c, text.clone());
-            }
+        if let Some(window) = self.window.as_ref() {
+            window.begin_clipboard_copy(clipboard).write(window, text);
         }
     }
 
@@ -44,9 +83,9 @@ impl TermWindow {
                 // do better than a textual paste when the pane is a remote
                 // session (they upload). Text behaves exactly as before.
                 let paste_target = self.capture_terminal_paste_target(pane);
-                let future = window.get_clipboard_contents(Clipboard::Clipboard);
                 promise::spawn::spawn(async move {
-                    match future.await {
+                    copies_landed(Clipboard::Clipboard).await;
+                    match window.get_clipboard_contents(Clipboard::Clipboard).await {
                         Ok(contents) => {
                             window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
                                 myself.dispatch_pasted_clipboard_contents(paste_target, contents);
@@ -59,9 +98,9 @@ impl TermWindow {
             }
             ClipboardPasteSource::PrimarySelection => {
                 // Middle-click territory: text only, the historical path.
-                let future = window.get_clipboard(Clipboard::PrimarySelection);
                 promise::spawn::spawn(async move {
-                    match future.await {
+                    copies_landed(Clipboard::PrimarySelection).await;
+                    match window.get_clipboard(Clipboard::PrimarySelection).await {
                         Ok(clip) => {
                             window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
                                 myself.paste_text_to_pane(pane_id, &clip);
@@ -141,11 +180,28 @@ impl TermWindow {
     fn deliver_paste(&mut self, pane: &Arc<dyn Pane>, text: &str) {
         // Where the paste goes in, read before it does.
         let cursor = pane.get_cursor_position();
-        if pane.send_paste(text).is_ok() {
+        if self.send_paste_to_pane(pane, text).is_ok() {
             self.light_up_terminal_paste(pane, text, cursor);
             // A slow clipboard can answer after the person has scrolled away.
             self.maybe_scroll_to_bottom_for_input(pane);
         }
+    }
+
+    pub(crate) fn send_paste_to_pane(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        pane.send_paste(text)?;
+        if !text.is_empty()
+            && pane.downcast_ref::<crate::overlay::CopyOverlay>().is_none()
+            && pane
+                .downcast_ref::<crate::overlay::QuickSelectOverlay>()
+                .is_none()
+        {
+            self.typed_into(pane);
+        }
+        Ok(())
     }
 
     /// Ask, in a menu at the text cursor, before pasting `text` where its

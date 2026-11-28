@@ -316,6 +316,7 @@ impl QuickSelectOverlay {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl Pane for QuickSelectOverlay {
     fn pane_id(&self) -> PaneId {
         self.delegate.pane_id()
@@ -513,6 +514,10 @@ impl Pane for QuickSelectOverlay {
 
     fn get_logical_lines(&self, lines: Range<StableRowIndex>) -> Vec<LogicalLine> {
         self.delegate.get_logical_lines(lines)
+    }
+
+    async fn get_lines_for_copy(&self, rows: Range<StableRowIndex>) -> anyhow::Result<Vec<Line>> {
+        self.delegate.get_lines_for_copy(rows).await
     }
 
     fn with_lines_mut(&self, lines: Range<StableRowIndex>, with_lines: &mut dyn WithPaneLines) {
@@ -960,7 +965,7 @@ impl QuickSelectRenderable {
                     if !text.is_empty() {
                         if paste {
                             let cursor = pane.get_cursor_position();
-                            if pane.send_paste(&text).is_ok() {
+                            if term_window.send_paste_to_pane(&pane, &text).is_ok() {
                                 term_window.light_up_paste(&pane, &text, cursor);
                             }
                         }

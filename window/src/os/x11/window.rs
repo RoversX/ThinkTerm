@@ -2892,7 +2892,7 @@ impl WindowOps for XWindow {
     }
 
     /// Set some text in the clipboard
-    fn set_clipboard(&self, clipboard: Clipboard, text: String) {
+    fn write_clipboard(&self, clipboard: Clipboard, text: String) {
         let window_id = self.0;
         XConnection::with_window_inner(window_id, move |inner| {
             log::trace!(

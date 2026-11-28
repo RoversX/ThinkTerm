@@ -4,7 +4,9 @@ use ::window::{
     WindowOps,
 };
 use anyhow::Context;
-use config::keyassignment::{KeyAssignment, KeyTableEntry};
+use config::keyassignment::{
+    ClipboardCopyDestination, ClipboardPasteSource, KeyAssignment, KeyTableEntry,
+};
 use mux::pane::{Pane, PerformAssignmentResult};
 use smol::Timer;
 use std::sync::Arc;
@@ -265,6 +267,80 @@ impl super::TermWindow {
         }
     }
 
+    /// Ctrl with a capital letter, and no Shift down: Ctrl+A as X11 gives
+    /// it with Caps Lock on. Ctrl+Shift+A comes the same way, its Shift gone
+    /// into the letter -- that is how a ⌘ binding's Ctrl+Shift form is
+    /// matched -- but the raw key event before it still has the Shift. Select
+    /// All takes only Ctrl+Shift+A: Ctrl+A is the program's (the shell's
+    /// beginning of line), and goes on to the pane. (The lock's light is not
+    /// to be had everywhere: Xvfb reports none.)
+    fn caps_lock_not_shift(&self, action: &KeyAssignment, key: &KeyCode, mods: Modifiers) -> bool {
+        let (held, _) = self.current_modifier_and_leds;
+        matches!(action, KeyAssignment::SelectAll)
+            && mods.remove_positional_mods() == Modifiers::CTRL
+            && matches!(key, KeyCode::Char(c) if c.is_ascii_uppercase())
+            && !held.contains(Modifiers::SHIFT)
+    }
+
+    /// The inline rename's ⌘A: all of its text selected.
+    fn select_all_in_inline_tab_rename(&mut self) {
+        if let Some(rename) = self.inline_tab_rename.as_mut() {
+            rename.input.caret_select_all();
+            self.update_title_impl();
+            if let Some(window) = self.window.as_ref() {
+                window.invalidate();
+            }
+        }
+    }
+
+    /// The inline rename's ⌘C: what is selected in it, else all of it.
+    fn copy_inline_tab_rename(&self, destination: ClipboardCopyDestination) {
+        if let Some(rename) = self.inline_tab_rename.as_ref() {
+            let text = rename
+                .input
+                .caret_selected_text()
+                .unwrap_or_else(|| rename.input.text().to_string());
+            self.copy_to_clipboard(destination, text);
+        }
+    }
+
+    /// The inline rename's ⌘V: the clipboard into it, once it is read --
+    /// into this edit only, should another have begun meanwhile.
+    fn paste_clipboard_into_inline_tab_rename(&self, source: ClipboardPasteSource) {
+        let edit = self.inline_tab_rename.as_ref().map(|rename| rename.edit);
+        if let (Some(window), Some(edit)) = (self.window.as_ref().cloned(), edit) {
+            let future = window.get_clipboard(match source {
+                ClipboardPasteSource::Clipboard => Clipboard::Clipboard,
+                ClipboardPasteSource::PrimarySelection => Clipboard::PrimarySelection,
+            });
+            promise::spawn::spawn(async move {
+                let text = match future.await {
+                    Ok(text) => text,
+                    Err(err) => return crate::termwindow::clipboard::report_failed_paste(&err),
+                };
+                window.notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
+                    move |term_window| {
+                        term_window.paste_text_into_inline_tab_rename(edit, &text);
+                    },
+                )));
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn handle_inline_rename_assignment(&mut self, assignment: &KeyAssignment) -> bool {
+        if self.inline_tab_rename.is_none() {
+            return false;
+        }
+        match assignment {
+            KeyAssignment::CopyTo(destination) => self.copy_inline_tab_rename(*destination),
+            KeyAssignment::PasteFrom(source) => self.paste_clipboard_into_inline_tab_rename(*source),
+            KeyAssignment::SelectAll => self.select_all_in_inline_tab_rename(),
+            _ => return false,
+        }
+        true
+    }
+
     fn handle_inline_tab_rename_key(
         &mut self,
         window_key: &KeyEvent,
@@ -278,26 +354,24 @@ impl super::TermWindow {
             return true;
         }
 
+        // A logical binding such as Shift+Insert can arrive only here.
+        // The editor consumes this event before the terminal keymap sees it.
+        if let Some(entry) = self.input_map.lookup_key(&window_key.key, window_key.modifiers, None) {
+            if self.handle_inline_rename_assignment(&entry.action) {
+                return true;
+            }
+        }
+
         let edit = crate::ui::EditModifiers::from(window_key.modifiers);
         let shift = edit.shift;
         if edit.command {
             match &window_key.key {
                 KeyCode::Char('a') | KeyCode::Char('A') => {
-                    if let Some(rename) = self.inline_tab_rename.as_mut() {
-                        rename.input.caret_select_all();
-                        self.update_title_impl();
-                        context.invalidate();
-                    }
+                    self.select_all_in_inline_tab_rename();
                     return true;
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
-                    if let Some(rename) = self.inline_tab_rename.as_ref() {
-                        let text = rename
-                            .input
-                            .caret_selected_text()
-                            .unwrap_or_else(|| rename.input.text().to_string());
-                        context.set_clipboard(Clipboard::Clipboard, text);
-                    }
+                    self.copy_inline_tab_rename(ClipboardCopyDestination::Clipboard);
                     return true;
                 }
                 KeyCode::Char('x') | KeyCode::Char('X') => {
@@ -318,24 +392,7 @@ impl super::TermWindow {
                     return true;
                 }
                 KeyCode::Char('v') | KeyCode::Char('V') => {
-                    let edit = self.inline_tab_rename.as_ref().map(|rename| rename.edit);
-                    if let (Some(window), Some(edit)) = (self.window.as_ref().cloned(), edit) {
-                        let future = window.get_clipboard(Clipboard::Clipboard);
-                        promise::spawn::spawn(async move {
-                            let text = match future.await {
-                                Ok(text) => text,
-                                Err(err) => {
-                                    return crate::termwindow::clipboard::report_failed_paste(&err)
-                                }
-                            };
-                            window.notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
-                                move |term_window| {
-                                    term_window.paste_text_into_inline_tab_rename(edit, &text);
-                                },
-                            )));
-                        })
-                        .detach();
-                    }
+                    self.paste_clipboard_into_inline_tab_rename(ClipboardPasteSource::Clipboard);
                     return true;
                 }
                 KeyCode::LeftArrow if cfg!(target_os = "macos") => {
@@ -655,12 +712,10 @@ impl super::TermWindow {
                 }
             }
 
-            if let Some((entry, table_name)) = self.lookup_key(
-                pane,
-                &keycode,
-                raw_modifiers | leader_mod,
-                only_key_bindings,
-            ) {
+            if let Some((entry, table_name)) = self
+                .lookup_key(pane, keycode, raw_modifiers | leader_mod, only_key_bindings)
+                .filter(|(entry, _)| !self.caps_lock_not_shift(&entry.action, keycode, raw_modifiers))
+            {
                 if debug_key_events {
                     log::info!(
                         "{}{:?} {:?} -> perform {:?}",
@@ -769,6 +824,11 @@ impl super::TermWindow {
             if bypass_compose {
                 if let Key::Code(term_key) = self.win_key_code_to_termwiz_key_code(keycode) {
                     let tw_raw_modifiers = raw_modifiers;
+                    // A key for the program (not a modifier pressed alone,
+                    // as ⌘ is on its way to ⌘C) lets a Select All go.
+                    if is_down && !term_key.is_modifier() {
+                        self.typed_into(pane);
+                    }
 
                     let mut did_encode = false;
                     if let Some(key_event) = key_event {
@@ -1374,6 +1434,11 @@ impl super::TermWindow {
                     return;
                 }
 
+                // As in `process_key`: a key for the program lets a Select
+                // All go; a modifier pressed alone does not.
+                if window_key.key_is_down && !key.is_modifier() {
+                    self.typed_into(&pane);
+                }
                 let res = if let Some(encoded) = self.encode_win32_input(&pane, &window_key) {
                     if debug_key_events {
                         log::info!("win32: Encoded input as {:?}", encoded);
@@ -1465,6 +1530,7 @@ impl super::TermWindow {
                 if self.config.debug_key_events {
                     log::info!("send composed text to pane");
                 }
+                self.typed_into(&pane);
                 let stage = crate::input_diagnostics::StageTimer::begin("composed_writer_write");
                 let res = pane.writer().write_all(s.as_bytes());
                 stage.finish(res.is_ok());

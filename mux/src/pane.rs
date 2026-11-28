@@ -338,6 +338,20 @@ pub trait Pane: Downcast + Send + Sync {
     /// the first row in the range.
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>);
 
+    /// Read a batch of terminal rows for copying, omitting rows that have
+    /// scrolled out of the requested range. Mirrored panes await missing
+    /// text and overlays delegate this read to the underlying terminal.
+    async fn get_lines_for_copy(&self, rows: Range<StableRowIndex>) -> anyhow::Result<Vec<Line>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (first, lines) = self.get_lines(rows.clone());
+        Ok(lines.into_iter()
+            .zip(first..)
+            .filter_map(|(line, row)| rows.contains(&row).then_some(line))
+            .collect())
+    }
+
     /// `get_lines`, held to the rows on the screen as they are read. The
     /// screen's bounds and its rows are read together: the two screens
     /// number their rows apart, so bounds read before a switch from one
@@ -924,6 +938,7 @@ mod test {
     use termwiz::surface::SEQ_ZERO;
 
     struct FakePane {
+        first: StableRowIndex,
         lines: Mutex<Vec<Line>>,
     }
 
@@ -954,14 +969,15 @@ mod test {
         ) {
             let mut line_refs = vec![];
             let mut lines = self.lines.lock();
+            let first = stable_range.start.max(self.first);
             for line in lines
                 .iter_mut()
-                .skip(stable_range.start as usize)
+                .skip((first - self.first) as usize)
                 .take((stable_range.end - stable_range.start) as usize)
             {
                 line_refs.push(line);
             }
-            with_lines.with_lines_mut(stable_range.start, &mut line_refs);
+            with_lines.with_lines_mut(first, &mut line_refs);
         }
 
         fn for_each_logical_line_in_stable_range_mut(
@@ -977,17 +993,7 @@ mod test {
         }
 
         fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
-            let first = lines.start;
-            (
-                first,
-                self.lines
-                    .lock()
-                    .iter()
-                    .skip(lines.start as usize)
-                    .take((lines.end - lines.start) as usize)
-                    .cloned()
-                    .collect(),
-            )
+            impl_get_lines_via_with_lines(self, lines)
         }
         fn get_dimensions(&self) -> RenderableDimensions {
             unimplemented!()
@@ -1067,6 +1073,22 @@ mod test {
             .collect::<Vec<_>>()
     }
 
+    #[test]
+    fn copying_a_shifted_batch_ends_at_the_selected_row() {
+        let pane = FakePane {
+            first: 12,
+            lines: Mutex::new(physical_lines_from_text("12\n13\n14\n15", 10)),
+        };
+        let rows = promise::spawn::block_on(pane.get_lines_for_copy(10..14)).unwrap();
+        assert_eq!(
+            rows.iter().map(Line::as_str).collect::<Vec<_>>(),
+            ["12", "13"]
+        );
+        assert!(promise::spawn::block_on(pane.get_lines_for_copy(8..12))
+            .unwrap()
+            .is_empty());
+    }
+
     // A range that ends before it starts is one of those asked about.
     #[allow(clippy::reversed_empty_ranges)]
     #[test]
@@ -1118,6 +1140,7 @@ mod test {
         );
 
         let pane = FakePane {
+            first: 0,
             lines: Mutex::new(physical_lines),
         };
 

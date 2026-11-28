@@ -22,6 +22,11 @@ pub struct Selection {
     /// It was dragged back from where it was begun, by word, line or zone:
     /// those keep `range` in order, so it does not say.
     pub backwards: bool,
+    /// Select All's range, while it is the selection and nothing has been
+    /// typed since: it is the pane's text whatever that now says, and so
+    /// outlives output that changes its rows (a spinner, a status line),
+    /// which lets any other selection go.
+    pub whole: Option<SelectionRange>,
 }
 
 pub use config::keyassignment::SelectionMode;
@@ -31,12 +36,19 @@ impl Selection {
         self.range = None;
         self.origin = None;
         self.backwards = false;
+        self.whole = None;
     }
 
     pub fn begin(&mut self, origin: SelectionCoordinate) {
         self.range = None;
         self.origin = Some(origin);
         self.backwards = false;
+        self.whole = None;
+    }
+
+    /// Select All's range, while that is still what is selected.
+    pub fn whole_range(&self) -> Option<SelectionRange> {
+        self.whole.filter(|whole| self.range == Some(*whole))
     }
 
     pub fn is_empty(&self) -> bool {

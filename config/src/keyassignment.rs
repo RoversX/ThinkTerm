@@ -586,6 +586,9 @@ pub enum KeyAssignment {
     ExtendSelectionToMouseCursor(SelectionMode),
     OpenLinkAtMouseCursor,
     ClearSelection,
+    /// Selects the whole of the current pane's text: its scrollback and
+    /// the screen.
+    SelectAll,
     CompleteSelection(ClipboardCopyDestination),
     CompleteSelectionOrOpenLinkAtMouseCursor(ClipboardCopyDestination),
     StartWindowDrag,

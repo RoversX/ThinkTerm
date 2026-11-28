@@ -4708,27 +4708,25 @@ impl TermWindow {
         }
     }
 
-    /// States that owe frames regardless of focus. The animation gate in
-    /// paint and the unfocused repaint throttle must agree on this set,
-    /// so both read it from here: a state added to one but not the other
-    /// silently strands frames or throttles what must not be throttled.
-    /// A selection was let go of: copied to `dest` while the setting has
-    /// selecting copy, and lit up for it. Otherwise only the primary
-    /// selection follows it where there is one (X11, Wayland), as every
-    /// program there keeps it for the middle button; macOS and Windows have
-    /// none, writing that would reach the clipboard.
+    /// Finish a mouse selection. With copy-on-select disabled, only a
+    /// distinct primary selection follows it. An empty click may open a link.
     fn copy_selection_let_go(
         &mut self,
         pane: &Arc<dyn Pane>,
         dest: config::keyassignment::ClipboardCopyDestination,
-        text: String,
-    ) {
+    ) -> bool {
         use config::keyassignment::ClipboardCopyDestination;
         if crate::native_settings::copy_on_select() {
-            self.copy_to_clipboard(dest, text);
-            self.light_up_selection(pane, false);
-        } else if cfg!(not(any(windows, target_os = "macos"))) {
-            self.copy_to_clipboard(ClipboardCopyDestination::PrimarySelection, text);
+            self.copy_terminal_selection(pane, dest, selection::CopyFeedback::Highlight)
+        } else if self.window.as_ref().is_some_and(WindowOps::has_primary_selection) {
+            self.copy_terminal_selection(
+                pane,
+                ClipboardCopyDestination::PrimarySelection,
+                selection::CopyFeedback::Silent,
+            )
+        } else {
+            let whole = self.selection(pane.pane_id()).whole_range();
+            whole.is_some() || !self.selection_text(pane).is_empty()
         }
     }
 
@@ -6566,7 +6564,7 @@ impl TermWindow {
                     .join(" ")
                     + " ";
                 let cursor = pane.get_cursor_position();
-                pane.send_paste(urls.as_str())?;
+                self.send_paste_to_pane(&pane, urls.as_str())?;
                 self.light_up_terminal_paste(&pane, &urls, cursor);
                 Ok(true)
             }
@@ -6657,7 +6655,7 @@ impl TermWindow {
                     .join(" ")
                     + " ";
                 let cursor = pane.get_cursor_position();
-                pane.send_paste(&paths)?;
+                self.send_paste_to_pane(&pane, &paths)?;
                 self.light_up_terminal_paste(&pane, &paths, cursor);
                 Ok(true)
             }
@@ -9057,6 +9055,49 @@ impl TermWindow {
         }
     }
 
+    /// Select All while something other than the terminal has the
+    /// keyboard: there it is that thing's own ⌘A, as if typed -- a field
+    /// selects its text -- and nothing is selected in the terminal behind a
+    /// view over it. On macOS the key map has ⌘A before any of them does.
+    /// Whether it was so.
+    fn select_all_where_focused(&mut self, pane: &Arc<dyn Pane>) -> bool {
+        use ::termwiz::input::{KeyCode as TermKey, Modifiers as TermMods};
+        let command = if cfg!(target_os = "macos") {
+            TermMods::SUPER
+        } else {
+            TermMods::CTRL
+        };
+        let key = TermKey::Char('a');
+        if let Some(modal) = self.get_modal() {
+            let _ = modal.key_down(key, command, self);
+        } else if self.right_sidebar_has_text_focus() {
+            self.handle_right_sidebar_key(key, command);
+        } else if self.content_view_foreground() {
+            let response = self
+                .active_content_view_mut()
+                .map(|view| view.on_key(key, command));
+            match response {
+                Some(content_view::ContentViewResponse::Ignored) | None => {}
+                Some(response) => self.handle_content_response(response),
+            }
+        } else if let Some(page) = self.plugin_page_in_focus(pane) {
+            self.plugin_page_key(page, key, command);
+        } else if pane
+            .downcast_ref::<CopyOverlay>()
+            .is_some_and(|copy| copy.editing_search())
+        {
+            // The terminal's Find field has the keys, and holds nothing
+            // that can be selected: the history behind it is left alone.
+            return true;
+        } else {
+            return false;
+        }
+        if let Some(window) = self.window.as_ref() {
+            window.invalidate();
+        }
+        true
+    }
+
     fn check_for_dirty_lines_and_invalidate_selection(&mut self, pane: &Arc<dyn Pane>) {
         let dims = pane.get_dimensions();
         let viewport = self
@@ -9069,6 +9110,11 @@ impl TermWindow {
         if dirty.is_empty() {
             return;
         }
+        // Select All follows the pane: what came out since is in it, and
+        // it is the other screen's rows once that is the one on show.
+        if self.refresh_whole_selection(pane).is_some() {
+            return;
+        }
         if pane.downcast_ref::<CopyOverlay>().is_none()
             && pane.downcast_ref::<QuickSelectOverlay>().is_none()
         {
@@ -9079,13 +9125,18 @@ impl TermWindow {
             // highlighting purpose but also manipulates the selection
             // and we want to allow it to retain the selection it made!
 
-            let clear_selection =
-                if let Some(selection_range) = self.selection(pane.pane_id()).range.as_ref() {
-                    let selection_rows = selection_range.rows();
-                    selection_rows.into_iter().any(|row| dirty.contains(row))
-                } else {
-                    false
-                };
+            let clear_selection = {
+                let selection = self.selection(pane.pane_id());
+                match selection.range.as_ref() {
+                    // Select All stays through output: it is the pane's text.
+                    Some(_) if selection.whole_range().is_some() => false,
+                    Some(selection_range) => {
+                        let selection_rows = selection_range.rows();
+                        selection_rows.into_iter().any(|row| dirty.contains(row))
+                    }
+                    None => false,
+                }
+            };
 
             if clear_selection {
                 self.selection(pane.pane_id()).range.take();
@@ -12467,6 +12518,17 @@ impl TermWindow {
             }
         }
 
+        // A thread, tab or Space being renamed has the keyboard. On macOS
+        // ⌘C, ⌘V and ⌘A come here by the menus and the key map, ahead of
+        // the keys the rename takes as typed: they are its own, not the
+        // terminal's -- where ⌘V would paste into the shell.
+        if self.handle_inline_rename_assignment(assignment) {
+            return Ok(PerformAssignmentResult::Handled);
+        }
+        if matches!(assignment, SelectAll) && self.select_all_where_focused(pane) {
+            return Ok(PerformAssignmentResult::Handled);
+        }
+
         if self.right_sidebar_has_text_focus() {
             match assignment {
                 CopyTo(destination) => {
@@ -12531,10 +12593,7 @@ impl TermWindow {
         }
 
         if let CopyTo(destination) = assignment {
-            let text = self.selection_text(pane);
-            if !text.is_empty() {
-                self.copy_to_clipboard(*destination, text);
-                self.light_up_selection(pane, false);
+            if self.copy_terminal_selection(pane, *destination, selection::CopyFeedback::Highlight) {
                 return Ok(PerformAssignmentResult::Handled);
             }
             if let Some(text) = self.right_sidebar_file_preview_selected_text() {
@@ -12673,10 +12732,7 @@ impl TermWindow {
                 let window = self.window.clone().unwrap();
                 window.set_window_level(level.clone());
             }
-            CopyTo(dest) => {
-                let text = self.selection_text(pane);
-                self.copy_to_clipboard(*dest, text);
-            }
+            CopyTo(_) => {} // The copy handlers above found nothing selected.
             CopyTextTo { text, destination } => {
                 self.copy_to_clipboard(*destination, text.clone());
             }
@@ -12710,7 +12766,12 @@ impl TermWindow {
             ActivateWindowRelativeNoWrap(n) => {
                 self.activate_window_relative(*n, false)?;
             }
-            SendString(s) => pane.writer().write_all(s.as_bytes())?,
+            SendString(s) => {
+                pane.writer().write_all(s.as_bytes())?;
+                if !s.is_empty() {
+                    self.typed_into(pane);
+                }
+            }
             SendKey(key) => {
                 use keyevent::Key;
                 let mods = key.mods;
@@ -12718,6 +12779,9 @@ impl TermWindow {
                     &key.key.resolve(self.config.key_map_preference),
                 ) {
                     pane.key_down(key, mods)?;
+                    if !key.is_modifier() {
+                        self.typed_into(pane);
+                    }
                 }
             }
             Hide => {
@@ -12973,6 +13037,7 @@ impl TermWindow {
             ClearSelection => {
                 self.clear_selection(pane);
             }
+            SelectAll => self.select_all(pane),
             StartWindowDrag => {
                 self.window_drag_position = self.current_mouse_event.clone();
             }
@@ -12988,9 +13053,7 @@ impl TermWindow {
                 // the `CopyTo` handling above). We deliberately do not auto-copy
                 // it on mouse release here — on macOS that would clobber the
                 // system clipboard just from selecting/clicking.
-                let text = self.selection_text(pane);
-                if !text.is_empty() {
-                    self.copy_selection_let_go(pane, *dest, text);
+                if self.copy_selection_let_go(pane, *dest) {
                     let window = self.window.as_ref().unwrap();
                     window.invalidate();
                 } else {
@@ -12998,9 +13061,7 @@ impl TermWindow {
                 }
             }
             CompleteSelection(dest) => {
-                let text = self.selection_text(pane);
-                if !text.is_empty() {
-                    self.copy_selection_let_go(pane, *dest, text);
+                if self.copy_selection_let_go(pane, *dest) {
                     let window = self.window.as_ref().unwrap();
                     window.invalidate();
                 }
@@ -14177,6 +14238,12 @@ impl TermWindow {
             Pattern::CaseInSensitiveString(s) => MuxPattern::CaseInSensitiveString(s),
             Pattern::Regex(s) => MuxPattern::Regex(s),
             Pattern::CurrentSelectionOrEmptyString => {
+                // Select All is the whole history: read for its first line,
+                // a long pane froze the window (and a remote one fetched it
+                // all). Find opens empty instead.
+                if self.selection(pane.pane_id()).whole_range().is_some() {
+                    return MuxPattern::CaseSensitiveString(String::new());
+                }
                 let text = self.selection_text(pane);
                 let first_line = text
                     .lines()

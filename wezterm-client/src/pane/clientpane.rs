@@ -524,15 +524,7 @@ impl ClientPane {
         &self,
         lines: Vec<Range<StableRowIndex>>,
     ) -> anyhow::Result<SerializedLines> {
-        let response = self
-            .client
-            .client
-            .get_lines(GetLines {
-                pane_id: self.remote_pane_id,
-                lines,
-            })
-            .await?;
-        Ok(response.lines)
+        self.session.fetch_lines(lines).await
     }
 
     pub fn remote_viewport_state(&self) -> Option<codec::ClientViewportState> {
@@ -892,6 +884,10 @@ impl Pane for ClientPane {
 
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
         self.session.get_lines(lines)
+    }
+
+    async fn get_lines_for_copy(&self, rows: Range<StableRowIndex>) -> anyhow::Result<Vec<Line>> {
+        self.session.get_lines_for_copy(rows).await
     }
 
     fn get_logical_lines(&self, lines: Range<StableRowIndex>) -> Vec<LogicalLine> {

@@ -73,6 +73,7 @@ pub(crate) fn is_about_a_terminal(assignment: &KeyAssignment) -> bool {
             | SendString(_)
             | SendKey(_)
             | ResetTerminal
+            | SelectAll
     )
 }
 

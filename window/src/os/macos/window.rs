@@ -1724,7 +1724,7 @@ impl WindowOps for Window {
         )
     }
 
-    fn set_clipboard(&self, _clipboard: Clipboard, text: String) {
+    fn write_clipboard(&self, _clipboard: Clipboard, text: String) {
         ClipboardContext::new().write(text).ok();
     }
 
