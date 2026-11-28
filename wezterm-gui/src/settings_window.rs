@@ -7276,7 +7276,8 @@ impl SettingsWindow {
                 "settings-sidebar-shade",
                 localized_shade_label(shade),
                 |appearance| {
-                    appearance.sidebar_shade = crate::native_settings::NativeSidebarShade::of(shade)
+                    appearance.sidebar_shade =
+                        Some(crate::native_settings::NativeSidebarShade::of(shade))
                 },
             ),
             SettingsAction::SetWindowTabs(mode) => self.apply_window_tabs(mode),
@@ -7301,7 +7302,7 @@ impl SettingsWindow {
             SettingsAction::SetTerminalShade(shade) => self.apply_window_areas(
                 "settings-terminal-shade",
                 localized_shade_label(shade),
-                |appearance| appearance.terminal_shade = shade,
+                |appearance| appearance.terminal_shade = Some(shade),
             ),
             SettingsAction::SetThreadIcons(layout) => self.apply_window_areas(
                 "settings-thread-icons",
@@ -10055,15 +10056,17 @@ impl SettingsWindow {
             // Only where Settings can make the window see-through.
             if crate::native_settings::window_opacity_supported() {
                 let appearance = &this.native_settings.appearance;
+                // Unchosen, what the interface on show gives them.
+                let light = !palette.is_dark;
                 let shades = [
                     (
                         "settings-sidebar-shade",
-                        appearance.sidebar_shade.shade(),
+                        appearance.sidebar_shade_in(light),
                         SettingsAction::SetSidebarShade as fn(_) -> SettingsAction,
                     ),
                     (
                         "settings-terminal-shade",
-                        appearance.terminal_shade,
+                        appearance.terminal_shade_in(light),
                         SettingsAction::SetTerminalShade as fn(_) -> SettingsAction,
                     ),
                 ];

@@ -464,6 +464,41 @@ where
     })
 }
 
+/// `choice_or_default` for a choice that may be left unmade: none for one
+/// not made (null), and for one this build does not know.
+fn optional_choice<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    Ok(T::deserialize(&raw).map(Some).unwrap_or_else(|_| {
+        log::warn!("unknown choice {raw} in the settings; using the default");
+        None
+    }))
+}
+
+impl NativeAppearanceSettings {
+    /// The sidebars' shade in an interface `light` or not: as asked, else
+    /// the side of the interface's own colours an opaque window gives them
+    /// -- in the dark the lighter of the two, in the light the darker.
+    pub(crate) fn sidebar_shade_in(&self, light: bool) -> NativeShade {
+        self.sidebar_shade
+            .map(NativeSidebarShade::shade)
+            .unwrap_or(if light { NativeShade::Dark } else { NativeShade::Light })
+    }
+
+    /// The terminal's shade, the tab bars' too, in an interface `light` or
+    /// not: as asked, else the other side from the sidebars'.
+    pub(crate) fn terminal_shade_in(&self, light: bool) -> NativeShade {
+        self.terminal_shade
+            .unwrap_or(if light { NativeShade::Light } else { NativeShade::Dark })
+    }
+}
+
 /// The same for any of the plain choices: one this build cannot read (a
 /// newer build's, or a typo) reads as its default, and the file is kept.
 fn choice_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -569,13 +604,14 @@ pub(crate) struct NativeAppearanceSettings {
     /// On macOS, what a see-through window shows behind it.
     #[serde(deserialize_with = "choice_or_default")]
     pub(crate) mac_glass: NativeMacGlass,
-    /// The sidebars' shade.
-    #[serde(deserialize_with = "choice_or_default")]
-    pub(crate) sidebar_shade: NativeSidebarShade,
-    /// The terminal's shade, which the tab bars take too. A
-    /// `tab_bar_shade` an older build saved is ignored.
-    #[serde(deserialize_with = "choice_or_default")]
-    pub(crate) terminal_shade: NativeShade,
+    /// The sidebars' shade; none, the interface's own (`sidebar_shade_in`).
+    #[serde(deserialize_with = "optional_choice", skip_serializing_if = "Option::is_none")]
+    pub(crate) sidebar_shade: Option<NativeSidebarShade>,
+    /// The terminal's shade, which the tab bars take too; none, the
+    /// interface's own (`terminal_shade_in`). A `tab_bar_shade` an older
+    /// build saved is ignored.
+    #[serde(deserialize_with = "optional_choice", skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_shade: Option<NativeShade>,
     /// How a sidebar thread row draws the programs its panes run.
     #[serde(deserialize_with = "choice_or_default")]
     pub(crate) sidebar_thread_icons: NativeThreadIcons,
@@ -692,9 +728,9 @@ impl NativeShade {
     pub(crate) const ALL: [Self; 3] = [Self::Dark, Self::Mid, Self::Light];
 }
 
-/// `NativeShade`, for the sidebars, which are light unless asked otherwise:
-/// in a see-through window they stand lighter than the tab bars and the
-/// terminal beside them.
+/// `NativeShade`, for the sidebars. Unchosen, they are the other side from
+/// the terminal (`NativeAppearanceSettings::sidebar_shade_in`): lighter in
+/// a dark interface, darker in a light one, as an opaque window has them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NativeSidebarShade {
@@ -780,9 +816,11 @@ pub(crate) fn apply_area_shades(
         NativeShade::Light => light,
     };
     let appearance = &settings.appearance;
-    palette.workspace_sidebar_bg = pick(appearance.sidebar_shade.shade());
-    let terminal = (appearance.terminal_shade != NativeShade::Light && scheme_on_interface_side)
-        .then(|| pick(appearance.terminal_shade));
+    let light_interface = !palette.is_dark();
+    let terminal_shade = appearance.terminal_shade_in(light_interface);
+    palette.workspace_sidebar_bg = pick(appearance.sidebar_shade_in(light_interface));
+    let terminal = (terminal_shade != NativeShade::Light && scheme_on_interface_side)
+        .then(|| pick(terminal_shade));
     // Light is the tab bars' own colour, so this is pick(terminal_shade)
     // wherever the terminal is shaded.
     palette.header_bg = terminal.unwrap_or(palette.header_bg);
@@ -816,10 +854,11 @@ pub(crate) fn window_chrome_palette(
     };
     let scheme_on_interface_side =
         dark(crate::ui::UiPalette::appearance_of(ground)) == dark(appearance);
+    let light_interface = !palette.is_dark();
     let (palette, terminal) = apply_area_shades(&settings, palette, scheme_on_interface_side);
     let shades = AreaShades {
-        sidebar: settings.appearance.sidebar_shade.shade(),
-        terminal: settings.appearance.terminal_shade,
+        sidebar: settings.appearance.sidebar_shade_in(light_interface),
+        terminal: settings.appearance.terminal_shade_in(light_interface),
     };
     (palette, terminal, Some(shades))
 }
@@ -4218,19 +4257,27 @@ mod tests {
         let palette = crate::ui::UiPalette::for_appearance(Appearance::Dark);
         let (dark, light) = (palette.workspace_sidebar_bg, palette.header_bg);
         let mut settings = ThinkTermNativeSettings::default();
-        // Unless asked otherwise, the sidebars are light, and the tab bars
-        // and the terminal dark.
+        // Unless asked otherwise, in a dark interface the sidebars are
+        // light, and the tab bars and the terminal dark.
         let (shaded, terminal) = apply_area_shades(&settings, palette, true);
         assert_eq!(shaded.workspace_sidebar_bg, light);
         assert_eq!(shaded.header_bg, dark);
         assert_eq!(terminal, Some(dark));
+        // In a light one the other way about, which is as it is designed:
+        // the sidebars the darker, the terminal its own light ground.
+        let light_palette = crate::ui::UiPalette::for_appearance(Appearance::Light);
+        assert_eq!(apply_area_shades(&settings, light_palette, true), (light_palette, None));
+        assert_eq!(settings.appearance.sidebar_shade_in(true), NativeShade::Dark);
+        assert_eq!(settings.appearance.terminal_shade_in(true), NativeShade::Light);
         // As designed when asked for.
-        settings.appearance.sidebar_shade = NativeSidebarShade::Dark;
-        settings.appearance.terminal_shade = NativeShade::Light;
+        settings.appearance.sidebar_shade = Some(NativeSidebarShade::Dark);
+        settings.appearance.terminal_shade = Some(NativeShade::Light);
         assert_eq!(apply_area_shades(&settings, palette, true), (palette, None));
+        // A choice holds in either interface.
+        assert_eq!(settings.appearance.terminal_shade_in(false), NativeShade::Light);
         // The tab bars take the terminal's shade, whichever it is.
-        settings.appearance.sidebar_shade = NativeSidebarShade::Light;
-        settings.appearance.terminal_shade = NativeShade::Mid;
+        settings.appearance.sidebar_shade = Some(NativeSidebarShade::Light);
+        settings.appearance.terminal_shade = Some(NativeShade::Mid);
         let (shaded, terminal) = apply_area_shades(&settings, palette, true);
         assert_eq!(shaded.workspace_sidebar_bg, light);
         let mid = terminal.expect("a mid terminal is asked for");
@@ -4256,12 +4303,17 @@ mod tests {
         for shade in NativeShade::ALL {
             assert_eq!(shade_opacity(shade, true, 1.0), 1.0);
         }
-        // An unknown choice falls back to the default, and the tab bars'
-        // own shade an older build saved is ignored.
+        // An unknown choice is none made, and the tab bars' own shade an
+        // older build saved is ignored.
         let text = r#"{"appearance":{"sidebar_shade":"something_new","tab_bar_shade":"dark","terminal_shade":"light"}}"#;
         let settings: ThinkTermNativeSettings = serde_json::from_str(text).unwrap();
-        assert_eq!(settings.appearance.sidebar_shade, NativeSidebarShade::Light);
-        assert_eq!(settings.appearance.terminal_shade, NativeShade::Light);
+        assert_eq!(settings.appearance.sidebar_shade, None);
+        assert_eq!(settings.appearance.terminal_shade, Some(NativeShade::Light));
+        // One not made is not written, and reads back as not made.
+        let written = serde_json::to_string(&ThinkTermNativeSettings::default()).unwrap();
+        assert!(!written.contains("sidebar_shade") && !written.contains("terminal_shade"), "{written}");
+        let back: ThinkTermNativeSettings = serde_json::from_str(&written).unwrap();
+        assert_eq!((back.appearance.sidebar_shade, back.appearance.terminal_shade), (None, None));
         let (shaded, _) = apply_area_shades(&settings, palette, true);
         assert_eq!(shaded.header_bg, light);
     }
