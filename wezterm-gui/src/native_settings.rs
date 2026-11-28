@@ -678,14 +678,14 @@ impl NativeThreadStatus {
 
 /// What a see-through window shows behind it on macOS: the plain blur, the
 /// system's frosted material, or Liquid Glass (see
-/// `config::MacosWindowGlass`).
+/// `config::MacosWindowGlass`). Unchosen, the frosted material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NativeMacGlass {
-    #[default]
     Blur,
     /// Clear glass over the material was offered once; the material is
     /// what is left of it.
+    #[default]
     #[serde(alias = "clear_over_blur")]
     Frosted,
     Regular,
@@ -4191,7 +4191,7 @@ mod tests {
             glass,
             (
                 "macos_window_glass",
-                cfg!(target_os = "macos").then(|| config::MacosWindowGlass::Blur.to_dynamic())
+                cfg!(target_os = "macos").then(|| config::MacosWindowGlass::Frosted.to_dynamic())
             )
         );
         settings.appearance.window_opacity = Some(80);
@@ -4230,12 +4230,11 @@ mod tests {
     fn the_mac_glass_is_asked_for_on_macos_and_read_whatever_was_written() {
         use wezterm_dynamic::ToDynamic;
         let mut settings = ThinkTermNativeSettings::default();
-        settings.appearance.mac_glass = NativeMacGlass::Frosted;
+        settings.appearance.mac_glass = NativeMacGlass::Blur;
         let [.., glass] = window_opacity_overrides(&settings);
         assert_eq!(
             glass.1,
-            cfg!(target_os = "macos")
-                .then(|| config::MacosWindowGlass::Frosted.to_dynamic())
+            cfg!(target_os = "macos").then(|| config::MacosWindowGlass::Blur.to_dynamic())
         );
         let read = |written: &str| {
             let text = format!(r#"{{"appearance":{{"mac_glass":{written}}}}}"#);
@@ -4244,12 +4243,19 @@ mod tests {
                 .appearance
                 .mac_glass
         };
+        assert_eq!(read(r#""blur""#), NativeMacGlass::Blur);
         assert_eq!(read(r#""frosted""#), NativeMacGlass::Frosted);
-        // Clear glass over the blur became the blur on its own.
+        // Clear glass over the blur became the material on its own.
         assert_eq!(read(r#""clear_over_blur""#), NativeMacGlass::Frosted);
-        // A look tried and dropped reads as the blur.
-        assert_eq!(read(r#""regular_over_blur""#), NativeMacGlass::Blur);
-        assert_eq!(read(r#""something_new""#), NativeMacGlass::Blur);
+        // A look tried and dropped reads as the default, the material.
+        assert_eq!(read(r#""regular_over_blur""#), NativeMacGlass::Frosted);
+        assert_eq!(read(r#""something_new""#), NativeMacGlass::Frosted);
+        // Never chosen, too.
+        let unchosen = serde_json::from_str::<ThinkTermNativeSettings>(r#"{"appearance":{}}"#);
+        assert_eq!(
+            unchosen.unwrap().appearance.mac_glass,
+            NativeMacGlass::Frosted
+        );
     }
 
     #[test]
