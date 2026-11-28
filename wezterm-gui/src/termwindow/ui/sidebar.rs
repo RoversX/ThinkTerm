@@ -2421,23 +2421,37 @@ impl crate::TermWindow {
                         foreground,
                     )?;
                     let text_right = if shows_actions { pin_x } else { marks_right };
-                    let title = self.sidebar_thread_title(&session.id, &session.name);
-                    self.paint_thread_row_name(
+                    let name_width =
+                        text_right.saturating_sub(pinned_text_x + self.ui_px(SIDEBAR_INSET));
+                    if !self.paint_thread_rename_field(
                         layers,
                         &ui_font,
                         ui_metrics,
-                        &title,
+                        chrome,
+                        &session.id,
                         pinned_text_x,
-                        text_y,
-                        text_right.saturating_sub(pinned_text_x + self.ui_px(SIDEBAR_INSET)),
-                        if is_selected { active_fg } else { foreground },
-                        number,
-                        row_end,
                         y,
+                        name_width,
                         session_row_height,
-                        is_selected,
-                        &chrome,
-                    )?;
+                    )? {
+                        let title = self.sidebar_thread_title(&session.id, &session.name);
+                        self.paint_thread_row_name(
+                            layers,
+                            &ui_font,
+                            ui_metrics,
+                            &title,
+                            pinned_text_x,
+                            text_y,
+                            name_width,
+                            if is_selected { active_fg } else { foreground },
+                            number,
+                            row_end,
+                            y,
+                            session_row_height,
+                            is_selected,
+                            &chrome,
+                        )?;
+                    }
 
                     if shows_actions {
                         let affordances = vec![
@@ -2923,24 +2937,36 @@ impl crate::TermWindow {
                             let text_right = if shows_actions { pin_x } else { marks_right };
                             let text_width = text_right
                                 .saturating_sub(session_text_x + self.ui_px(SIDEBAR_INSET));
-                            let session_title =
-                                self.sidebar_thread_title(&session.id, &session.name);
-                            self.paint_thread_row_name(
+                            if !self.paint_thread_rename_field(
                                 layers,
                                 &ui_font,
                                 ui_metrics,
-                                &session_title,
+                                chrome,
+                                &session.id,
                                 session_text_x,
-                                text_y,
-                                text_width,
-                                if is_selected { active_fg } else { foreground },
-                                number,
-                                row_end,
                                 y,
+                                text_width,
                                 session_row_height,
-                                is_selected,
-                                &chrome,
-                            )?;
+                            )? {
+                                let session_title =
+                                    self.sidebar_thread_title(&session.id, &session.name);
+                                self.paint_thread_row_name(
+                                    layers,
+                                    &ui_font,
+                                    ui_metrics,
+                                    &session_title,
+                                    session_text_x,
+                                    text_y,
+                                    text_width,
+                                    if is_selected { active_fg } else { foreground },
+                                    number,
+                                    row_end,
+                                    y,
+                                    session_row_height,
+                                    is_selected,
+                                    &chrome,
+                                )?;
+                            }
                             if shows_actions {
                                 let pin_icon = if session.is_pinned {
                                     SvgIcon::PinOff
@@ -3405,22 +3431,37 @@ impl crate::TermWindow {
                         } else {
                             foreground
                         };
-                        self.paint_thread_row_name(
+                        // Rename acts on the real thread from here too.
+                        let name_width =
+                            text_right.saturating_sub(session_text_x + self.ui_px(SIDEBAR_INSET));
+                        if !self.paint_thread_rename_field(
                             layers,
                             &ui_font,
                             ui_metrics,
-                            &session.name,
+                            chrome,
+                            &session.id,
                             session_text_x,
-                            text_y,
-                            text_right.saturating_sub(session_text_x + self.ui_px(SIDEBAR_INSET)),
-                            text_fg,
-                            number,
-                            row_end,
                             y,
+                            name_width,
                             session_row_height,
-                            is_selected,
-                            &chrome,
-                        )?;
+                        )? {
+                            self.paint_thread_row_name(
+                                layers,
+                                &ui_font,
+                                ui_metrics,
+                                &session.name,
+                                session_text_x,
+                                text_y,
+                                name_width,
+                                text_fg,
+                                number,
+                                row_end,
+                                y,
+                                session_row_height,
+                                is_selected,
+                                &chrome,
+                            )?;
+                        }
 
                         if removable {
                             // An X, not a trash can: removing a reference
@@ -4549,6 +4590,63 @@ impl crate::TermWindow {
             strength,
             hovered,
         )
+    }
+
+    /// While the thread `thread_id` is being renamed, its row's name is the
+    /// field it is renamed in, as a file row's is: the name in a box, what is
+    /// selected lit, and the caret. Drawn as the name alone, the rename
+    /// looked like nothing had happened -- it begins with the whole name
+    /// selected, which plain text cannot show. Whether it drew the field.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_thread_rename_field(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator,
+        ui_font: &Rc<LoadedFont>,
+        ui_metrics: RenderMetrics,
+        chrome: UiPalette,
+        thread_id: &str,
+        x: usize,
+        row_y: usize,
+        width: usize,
+        row_height: usize,
+    ) -> anyhow::Result<bool> {
+        let Some(input) = self.sidebar_thread_rename_input(thread_id).cloned() else {
+            return Ok(false);
+        };
+        let height = row_height.saturating_sub(self.ui_px(4));
+        // No room for a field: the name as it was, rather than nothing.
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        // Ringed, and what is selected lit, in the accent: the dark's
+        // selected grey hardly showed on the row it is drawn over. (The
+        // light's selected colour is the accent already.)
+        let field = UiPalette {
+            selected_bg: chrome.accent,
+            ..chrome
+        };
+        // Drawn only: a click in it is the row's, whose target is kept to
+        // the list where the row is scrolled under the toolbar.
+        self.paint_text_box(
+            layers,
+            1,
+            ui_font,
+            ui_metrics,
+            field,
+            chrome.muted_text,
+            x,
+            row_y + self.ui_px(2),
+            width,
+            height,
+            None,
+            "",
+            &input,
+            true,
+            UIItemType::WorkspaceThread(thread_id.to_string()),
+            false,
+            false,
+        )?;
+        Ok(true)
     }
 
     /// A search field on a sidebar: glass as New Thread is

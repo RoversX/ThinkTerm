@@ -21180,6 +21180,52 @@ impl crate::TermWindow {
         item_type: UIItemType,
         multiline: bool,
     ) -> anyhow::Result<()> {
+        self.paint_text_box(
+            layers,
+            layer_num,
+            ui_font,
+            ui_metrics,
+            chrome,
+            muted_fg,
+            x,
+            y,
+            width,
+            height,
+            icon,
+            placeholder,
+            input,
+            focused,
+            item_type,
+            multiline,
+            true,
+        )
+    }
+
+    /// `paint_snippet_text_box`; with `register` false, only drawn: no
+    /// click target and no layout kept for one (the right sidebar's, read
+    /// back for clicks in its fields and cleared only as it is painted).
+    /// What draws a field on a surface of its own takes its clicks there.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_text_box(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        ui_font: &Rc<LoadedFont>,
+        ui_metrics: RenderMetrics,
+        chrome: UiPalette,
+        muted_fg: LinearRgba,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        icon: Option<SvgIcon>,
+        placeholder: &str,
+        input: &TextInputState,
+        focused: bool,
+        item_type: UIItemType,
+        multiline: bool,
+        register: bool,
+    ) -> anyhow::Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -21212,13 +21258,15 @@ impl crate::TermWindow {
             )
             .context("right sidebar snippet text box")?;
         }
-        self.ui_items.push(UIItem {
-            x,
-            y,
-            width,
-            height,
-            item_type: item_type.clone(),
-        });
+        if register {
+            self.ui_items.push(UIItem {
+                x,
+                y,
+                width,
+                height,
+                item_type: item_type.clone(),
+            });
+        }
 
         let text_pad = self.ui_px(SIDEBAR_INSET) + 2;
         let mut text_x = x + text_pad;
@@ -21305,34 +21353,38 @@ impl crate::TermWindow {
                     text_color,
                 )?;
             } else {
-                let chars: Vec<char> = input.text().chars().collect();
-                let cursor = input.cursor.min(chars.len());
+                let bytes: Vec<_> = text
+                    .char_indices()
+                    .map(|(byte, _)| byte)
+                    .chain(std::iter::once(text.len()))
+                    .collect();
+                let char_count = bytes.len() - 1;
+                let cursor = input.cursor.min(char_count);
                 let avail = text_area_width as f32;
                 let caret_margin = self.ui_f32(SNIPPET_CARET_WIDTH) + 2.0;
 
-                // Horizontal scroll: push the first visible char forward until
-                // the caret is back inside the field.
-                let mut first = 0usize;
-                if focused {
-                    while first < cursor {
-                        let prefix: String = chars[first..cursor].iter().collect();
-                        let prefix_w = self.sidebar_text_width(ui_font, &prefix)?;
-                        if prefix_w <= (avail - caret_margin).max(0.0) {
-                            break;
-                        }
-                        first += 1;
-                    }
-                }
+                let first = if focused {
+                    let budget = (avail - caret_margin).max(0.0);
+                    first_visible_input_char(cursor, |first| {
+                        Ok(
+                            self.sidebar_text_width(ui_font, &text[bytes[first]..bytes[cursor]])?
+                                <= budget,
+                        )
+                    })?
+                } else {
+                    0
+                };
 
                 // Selection highlight, behind the glyphs.
                 if let Some((sel_start, sel_end)) = input.caret_selection_range() {
-                    let vis_start = sel_start.max(first).min(chars.len());
-                    let vis_end = sel_end.max(first).min(chars.len());
+                    let vis_start = sel_start.clamp(first, char_count);
+                    let vis_end = sel_end.clamp(first, char_count);
                     if vis_end > vis_start {
-                        let start_prefix: String = chars[first..vis_start].iter().collect();
-                        let end_prefix: String = chars[first..vis_end].iter().collect();
-                        let start_w = self.sidebar_text_width(ui_font, &start_prefix)?;
-                        let end_w = self.sidebar_text_width(ui_font, &end_prefix)?.min(avail);
+                        let start_w = self
+                            .sidebar_text_width(ui_font, &text[bytes[first]..bytes[vis_start]])?;
+                        let end_w = self
+                            .sidebar_text_width(ui_font, &text[bytes[first]..bytes[vis_end]])?
+                            .min(avail);
                         let sel_w = (end_w - start_w).max(0.0);
                         if sel_w > 0.0 {
                             self.filled_rectangle(
@@ -21352,12 +21404,11 @@ impl crate::TermWindow {
                 }
 
                 // Visible text, clipped to the field (no ellipsis).
-                let visible: String = chars[first..].iter().collect();
                 self.paint_ui_title_text(
                     layers,
                     ui_font,
                     &ui_metrics,
-                    &visible,
+                    &text[bytes[first]..],
                     text_x,
                     baseline_y,
                     text_area_width,
@@ -21369,8 +21420,9 @@ impl crate::TermWindow {
                     && input.caret_selection_range().is_none()
                     && self.right_sidebar_snippet_cursor_on()
                 {
-                    let prefix: String = chars[first..cursor].iter().collect();
-                    let caret_offset = self.sidebar_text_width(ui_font, &prefix)?.min(avail);
+                    let caret_offset = self
+                        .sidebar_text_width(ui_font, &text[bytes[first]..bytes[cursor]])?
+                        .min(avail);
                     self.filled_rectangle(
                         layers,
                         2,
@@ -21385,14 +21437,16 @@ impl crate::TermWindow {
                     .context("right sidebar input caret")?;
                 }
 
-                self.right_sidebar_input_layouts
-                    .push(RightSidebarInputLayout {
-                        item_type: item_type.clone(),
-                        text_x: text_x as f32,
-                        text_width: text_area_width as f32,
-                        first_char: first,
-                        font: ui_font.clone(),
-                    });
+                if register {
+                    self.right_sidebar_input_layouts
+                        .push(RightSidebarInputLayout {
+                            item_type: item_type.clone(),
+                            text_x: text_x as f32,
+                            text_width: text_area_width as f32,
+                            first_char: first,
+                            font: ui_font.clone(),
+                        });
+                }
             }
         }
         Ok(())
@@ -22018,6 +22072,36 @@ fn file_preview_unmeasured_chars(
         }
     }
     unmeasured.into_iter().collect()
+}
+
+/// Find the longest suffix before the caret that fits. Probe outwards from
+/// the caret so a long paste into a narrow field only shapes short strings.
+fn first_visible_input_char(
+    cursor: usize,
+    mut fits: impl FnMut(usize) -> anyhow::Result<bool>,
+) -> anyhow::Result<usize> {
+    let mut first_fit = cursor;
+    let mut distance = 16usize;
+    loop {
+        let probe = cursor.saturating_sub(distance);
+        if !fits(probe)? {
+            let mut low = probe + 1;
+            while low < first_fit {
+                let mid = low + (first_fit - low) / 2;
+                if fits(mid)? {
+                    first_fit = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            return Ok(first_fit);
+        }
+        if probe == 0 {
+            return Ok(0);
+        }
+        first_fit = probe;
+        distance = distance.saturating_mul(2);
+    }
 }
 
 /// How far into a shaped run (`(cluster, advance)` per glyph) the character at
@@ -24610,6 +24694,26 @@ fn snippet_cursor_visible(now_ms: u128, blink_ms: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_rename_only_measures_suffixes_near_the_caret() {
+        let cursor = 100_000;
+        let mut probes = 0;
+        let first = super::first_visible_input_char(cursor, |start| {
+            probes += 1;
+            let length = cursor - start;
+            assert!(length <= 32);
+            Ok(length <= 25)
+        })
+        .unwrap();
+        assert_eq!(first, cursor - 25);
+        assert!(probes <= 12);
+        assert_eq!(super::first_visible_input_char(4, |_| Ok(true)).unwrap(), 0);
+        assert_eq!(
+            super::first_visible_input_char(4, |first| Ok(first == 4)).unwrap(),
+            4
+        );
+    }
+
     use super::{
         build_right_sidebar_file_index, clip_note_texture, copy_entries_blocking,
         copy_file_chunked, dir_load_changes_cache, download_name_candidates,

@@ -11975,6 +11975,14 @@ impl TermWindow {
             .unwrap_or_else(|| name.to_string())
     }
 
+    /// The field the thread `thread_id` is being renamed in, while it is.
+    pub(crate) fn sidebar_thread_rename_input(&self, thread_id: &str) -> Option<&TextInputState> {
+        self.inline_tab_rename
+            .as_ref()
+            .filter(|rename| matches!(&rename.target, InlineTabRenameTarget::WorkspaceThread(id) if id == thread_id))
+            .map(|rename| &rename.input)
+    }
+
     pub fn is_renaming_sidebar_thread(&self, thread_id: &str) -> bool {
         self.inline_tab_rename.as_ref().is_some_and(
             |rename| matches!(&rename.target, InlineTabRenameTarget::WorkspaceThread(id) if id == thread_id),

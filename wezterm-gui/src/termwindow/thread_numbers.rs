@@ -294,7 +294,10 @@ impl TermWindow {
     /// Nothing is holding the keyboard for itself. Mac menus take the number
     /// keys ahead of whatever is, so that has to be asked here too.
     fn thread_keys_free(&self) -> bool {
-        self.command_palette.is_none()
+        // A rename has the keyboard: ⌘ held for its ⌘A or ⌘V is not for
+        // these, which drew no number on the row it is in.
+        self.inline_tab_rename.is_none()
+            && self.command_palette.is_none()
             && !self.menu_or_overlay_open()
             && !self.recording_overlay.owns_keyboard()
             && !self.share_panel_open()
