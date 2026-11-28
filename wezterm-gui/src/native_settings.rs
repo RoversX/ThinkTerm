@@ -2474,8 +2474,52 @@ impl ThinkTermNativeSettings {
     fn for_new_install() -> Self {
         let mut settings = Self::default();
         settings.workspaces.local_sessions_via_mux = true;
+        settings.appearance.window_opacity =
+            new_install_window_opacity(config::configuration().window_background_opacity);
         settings
     }
+}
+
+/// How see-through a new install's window is, in percent.
+const NEW_INSTALL_WINDOW_OPACITY: u8 = 70;
+
+/// A new install's window opacity: see-through, where Settings can make it
+/// so -- unless the configuration, opaque by default, already says how
+/// see-through the window is, which is then followed.
+fn new_install_window_opacity(configured: f32) -> Option<u8> {
+    (window_opacity_supported() && configured >= 1.0).then_some(NEW_INSTALL_WINDOW_OPACITY)
+}
+
+/// Called once the configuration is loaded. Settings read before it -- a
+/// string looked up early -- had only its defaults to go by, and a new
+/// install took the window as opaque in it: follow what the configuration
+/// says after all. Settings not read yet see the configuration when they
+/// are, and a file on disk is no new install.
+pub(crate) fn configuration_loaded() {
+    let Some(store) = SETTINGS_STORE.get() else {
+        return;
+    };
+    if store.ledger.lock().known.is_some() {
+        return;
+    }
+    let configured = config::configuration().window_background_opacity;
+    let mut cache = store.settings.lock();
+    let mut settings = (**cache).clone();
+    if settle_new_install_opacity(&mut settings, configured) {
+        *cache = Arc::new(settings);
+    }
+}
+
+/// `configuration_loaded` for a new install's `settings`, with the
+/// configuration asking for `configured`: whether they changed.
+fn settle_new_install_opacity(settings: &mut ThinkTermNativeSettings, configured: f32) -> bool {
+    let unread = new_install_window_opacity(1.0);
+    let settled = new_install_window_opacity(configured);
+    if settings.appearance.window_opacity != unread || settled == unread {
+        return false;
+    }
+    settings.appearance.window_opacity = settled;
+    true
 }
 
 pub(crate) fn remote_sftp_idle_minutes() -> u32 {
@@ -5083,6 +5127,45 @@ mod tests {
         let encoded = serde_json::to_string(&settings).unwrap();
         let decoded: ThinkTermNativeSettings = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.workspaces.local_sessions_via_mux);
+    }
+
+    #[test]
+    fn a_new_install_is_see_through_and_an_existing_file_keeps_what_it_says() {
+        let fresh = window_opacity_supported().then_some(NEW_INSTALL_WINDOW_OPACITY);
+        assert_eq!(new_install_window_opacity(1.0), fresh);
+        // A configuration that makes the window see-through itself is
+        // followed.
+        assert_eq!(new_install_window_opacity(0.85), None);
+
+        let encoded = serde_json::to_string(&ThinkTermNativeSettings::for_new_install()).unwrap();
+        let decoded: ThinkTermNativeSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.appearance.window_opacity, fresh);
+
+        // Read before the configuration was, as opaque: a configuration
+        // making the window see-through itself is followed once loaded.
+        let mut early = ThinkTermNativeSettings::default();
+        early.appearance.window_opacity = new_install_window_opacity(1.0);
+        assert!(!settle_new_install_opacity(&mut early.clone(), 1.0));
+        assert_eq!(
+            settle_new_install_opacity(&mut early, 0.85),
+            window_opacity_supported()
+        );
+        assert_eq!(early.appearance.window_opacity, None);
+        // One chosen since is left alone.
+        let mut chosen = ThinkTermNativeSettings::default();
+        chosen.appearance.window_opacity = Some(55);
+        assert!(!settle_new_install_opacity(&mut chosen, 0.85));
+
+        // A file there already is no new install: following the
+        // configuration, as written or by leaving it out, stays so.
+        for json in [
+            r#"{"appearance":{"window_opacity":null}}"#,
+            r#"{"appearance":{}}"#,
+            r#"{"version":1}"#,
+        ] {
+            let settings: ThinkTermNativeSettings = serde_json::from_str(json).unwrap();
+            assert_eq!(settings.appearance.window_opacity, None, "{json}");
+        }
     }
 
     #[test]
