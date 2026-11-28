@@ -511,6 +511,7 @@ struct TerminalScreen: View {
                     .accessibilityLabel(tr("done"))
             } else {
                 tabStrip.frame(maxWidth: .infinity, alignment: .leading)
+                if wide { splitButton }
                 Button { openRight() } label: { barIcon("sidebar.right") }
                     .buttonStyle(.plain)
                     .glassCircle()
@@ -581,7 +582,13 @@ struct TerminalScreen: View {
                     // keyboard down they sit on the home indicator's
                     // inset; with it up, on the keyboard.
                     VStack(spacing: 8) {
-                        PaneSwitcher(model: model) { showPanes = true }
+                        // A wide screen shows the split's panes side by
+                        // side, each stack in its bar: the switcher only
+                        // where no bars are drawn (turned off, or one frame
+                        // alone, perhaps with panes stacked in it).
+                        if !wide || !(settings.paneBars && model.navs.count > 1) {
+                            PaneSwitcher(model: model) { showPanes = true }
+                        }
                         KeyBar(model: model, keyboardUp: keyboardUp)
                     }
                     .padding(.top, 6)
@@ -996,17 +1003,46 @@ struct TerminalScreen: View {
         .buttonStyle(.plain)
     }
 
-    /// "+" opens a tab; held, it offers the splits too.
+    /// "+" opens a tab; held, it offers the splits too. A menu with a
+    /// primary action rather than a context menu: the button's own long
+    /// press, which the interactive glass round it does not take.
     private var newTabButton: some View {
-        Button { model.chromeClick("new-tab") } label: { barIcon("plus") }
-            .buttonStyle(.plain)
-            .glassCircle()
-            .accessibilityLabel(tr("newtab"))
-            .contextMenu {
-                Button(tr("newtab")) { model.chromeClick("new-tab") }
-                Button(tr("split.right")) { model.chromeClick("split-right") }
-                Button(tr("split.below")) { model.chromeClick("split-below") }
-            }
+        Menu {
+            Button(tr("newtab")) { model.chromeClick("new-tab") }
+            splitItems
+        } label: {
+            barIcon("plus")
+        } primaryAction: {
+            model.chromeClick("new-tab")
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .glassCircle()
+        .accessibilityLabel(tr("newtab"))
+    }
+
+    /// The splits in a button of their own, on a screen wide enough to
+    /// show a split's panes side by side; a tap opens them.
+    private var splitButton: some View {
+        Menu {
+            splitItems
+        } label: {
+            barIcon("rectangle.split.2x1")
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .glassCircle()
+        .accessibilityLabel(tr("split"))
+    }
+
+    @ViewBuilder
+    private var splitItems: some View {
+        Button { model.chromeClick("split-right") } label: {
+            Label(tr("split.right"), systemImage: "rectangle.righthalf.inset.filled")
+        }
+        Button { model.chromeClick("split-below") } label: {
+            Label(tr("split.below"), systemImage: "rectangle.bottomhalf.inset.filled")
+        }
     }
 
     // MARK: the overview
@@ -1366,68 +1402,145 @@ struct TerminalScreen: View {
     }
 
     /// The App leaves rows above each pane for its bar; these draw it,
-    /// where the App says (points, from the terminal's origin).
+    /// where the App says (points, from the terminal's origin), and the
+    /// lines between the panes: the App's own, in the scheme's split
+    /// colour, can be next to invisible on a phone (one pixel, nearly the
+    /// ground).
     private var navBars: some View {
         // A GeometryReader takes the terminal's box and never grows with
         // its children: a bar the App sizes to a wider tab (the server's,
         // until this phone's claim lands) must not widen the surface, or
         // the surface, the grid and the bars chase each other forever.
         GeometryReader { geo in
-            ForEach(model.navs) { nav in
+            let navs = model.navs
+            Canvas { ctx, size in
+                let line = GraphicsContext.Shading.color(model.ink.opacity(0.2))
+                for nav in navs {
+                    let r = nav.rect
+                    // Each pane draws the divider at its left and the one
+                    // above it: a bar starts at the middle of the divider
+                    // before it.
+                    let left = CGFloat(r.left)
+                    let top = CGFloat(r.top)
+                    let below: CGFloat? = navs.map(\.rect)
+                        .filter { $0.top > r.top + 1 && $0.left < r.left + r.width - 1 && $0.left + $0.width > r.left + 1 }
+                        .map { CGFloat($0.top) }
+                        .min()
+                    let bottom = below ?? size.height
+                    if r.left > 0.5 {
+                        ctx.fill(Path(CGRect(x: left - 0.5, y: top, width: 1, height: max(bottom - top, 0))), with: line)
+                    }
+                    if r.top > 0.5 {
+                        ctx.fill(Path(CGRect(x: left, y: top - 1, width: CGFloat(r.width), height: 1)), with: line)
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+            ForEach(navs) { nav in
                 navBar(nav, maxWidth: max(geo.size.width - nav.rect.left, 0))
             }
         }
     }
 
     private func navBar(_ nav: NavView, maxWidth: CGFloat) -> some View {
-        HStack(spacing: 6) {
+        navBarContent(nav)
+            .frame(width: min(nav.rect.width, maxWidth), height: nav.rect.height, alignment: .leading)
+            // The bar's height is the core's: its text grows only so far.
+            .dynamicTypeSize(...DynamicTypeSize.large)
+            .background(model.background)
+            // A line under it parts it from the rows.
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(model.ink.opacity(0.14)).frame(height: 1)
+            }
+            .contentShape(Rectangle())
+            .contextMenu {
+                AppMenuItems(model: model, kind: "pane", id: String(nav.rect.pane))
+            }
+            .gesture(barDragGesture(nav))
+            .offset(x: nav.rect.left, y: nav.rect.top)
+    }
+
+    /// A pane's bar, laid out as the tab strip above: the panes stacked in
+    /// it, each a capsule of glass with the card of what it runs and its
+    /// name, the one on show lit and with its ×; a new pane in the stack
+    /// after them; at the far end the pane's menu (what a long press gives
+    /// too). The Android app draws the same.
+    private func navBarContent(_ nav: NavView) -> some View {
+        let buttons = model.ink.opacity(nav.focused ? 0.8 : 0.45)
+        return HStack(spacing: 4) {
             ForEach(nav.members) { member in
+                let lit = member.current
+                let tint = lit && nav.focused ? model.ink : model.ink.opacity(0.55)
                 Button {
                     model.chromeClick("pane", pane: member.pane)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
                         if member.icon != nil {
                             TabIconCard(
-                                core: model.core, id: member.icon, size: 15, busy: member.busy,
+                                core: model.core, id: member.icon, size: 18, busy: member.busy,
                                 revision: model.iconsRevision
                             )
                         } else if member.busy {
-                            ProgressView().controlSize(.mini)
+                            ProgressView().controlSize(.mini).frame(width: 18, height: 18)
+                        } else {
+                            Image(systemName: "apple.terminal")
+                                .font(.system(size: 11, weight: .medium))
+                                .frame(width: 18, height: 18)
                         }
                         Text(member.title.isEmpty ? "shell" : member.title)
                             .lineLimit(1)
-                            .font(.caption2.weight(member.current ? .semibold : .regular))
+                            .font(.system(size: 12, weight: lit ? .semibold : .regular))
+                        if lit {
+                            // As the tab strip's tab on show carries its ×.
+                            Button {
+                                model.chromeClick("close-pane", pane: member.pane)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .opacity(0.8)
+                                    .frame(width: 20, height: 20)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(member.current ? model.ink.opacity(nav.focused ? 0.22 : 0.12) : Color.clear)
-                    .clipShape(Capsule())
+                    .foregroundStyle(tint)
+                    .padding(.leading, 3)
+                    .padding(.trailing, lit ? 2 : 10)
+                    .frame(height: 24)
+                    .contentShape(Capsule())
+                    .glassPill(lit: lit && nav.focused, ink: model.ink)
                 }
                 .buttonStyle(.plain)
             }
+            barButton("plus", tint: buttons) { model.chromeClick("new-pane", pane: nav.rect.pane) }
             Spacer(minLength: 0)
-            Button { model.chromeClick("new-pane", pane: nav.rect.pane) } label: {
-                Image(systemName: "plus").font(.system(size: 11))
+            Menu {
+                AppMenuItems(model: model, kind: "pane", id: String(nav.rect.pane))
+            } label: {
+                barButtonLabel("ellipsis", tint: buttons)
             }
-            .buttonStyle(.plain)
-            Button { model.chromeClick("close-pane", pane: nav.rect.pane) } label: {
-                Image(systemName: "xmark").font(.system(size: 11))
-            }
+            .menuStyle(.button)
             .buttonStyle(.plain)
         }
-        .foregroundColor(nav.focused ? model.ink : .gray)
-        .padding(.horizontal, 6)
-        .frame(width: min(nav.rect.width, maxWidth), height: nav.rect.height, alignment: .leading)
-        // The bar's height is the core's: its text grows only so far.
-        .dynamicTypeSize(...DynamicTypeSize.large)
-        .background(model.background)
-        .background(model.ink.opacity(nav.focused ? 0.1 : 0.04))
-        .contentShape(Rectangle())
-        .contextMenu {
-            AppMenuItems(model: model, kind: "pane", id: String(nav.rect.pane))
-        }
-        .gesture(barDragGesture(nav))
-        .offset(x: nav.rect.left, y: nav.rect.top)
+        .padding(.leading, 4)
+        .padding(.trailing, 2)
+        .glassGroup(spacing: 4)
+    }
+
+    /// One of a pane bar's round buttons, in glass as the tabs are.
+    private func barButton(_ symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) { barButtonLabel(symbol, tint: tint) }
+            .buttonStyle(.plain)
+    }
+
+    private func barButtonLabel(_ symbol: String, tint: Color) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: 24, height: 24)
+            .contentShape(Circle())
+            .glassCircle()
     }
 
     /// Dragging a bar drags the divider it sits under (or beside, for a

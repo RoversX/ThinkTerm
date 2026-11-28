@@ -36,6 +36,8 @@ EXTRA = {
     "p.layout": ["Layout", "布局", "レイアウト", "Disposition", "Layout"],
     "project.new": ["New project", "新建项目", "新規プロジェクト", "Nouveau projet", "Neues Projekt"],
     "sidebar": ["Sidebar", "侧栏", "サイドバー", "Barre latérale", "Seitenleiste"],
+    # The top bar's split button on a wide screen
+    "split": ["Split", "分屏", "分割", "Diviser", "Teilen"],
     # The chat's way to the terminal under it
     "chat.terminal": ["Show the terminal", "显示终端", "ターミナルを表示", "Afficher le terminal", "Terminal anzeigen"],
     # The model sheet's title
