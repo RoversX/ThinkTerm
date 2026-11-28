@@ -80,6 +80,9 @@ struct AgentRow: Decodable, Hashable, Identifiable {
     var state_label: String
     /// "Project · Thread", or the workspace when no thread claims it.
     var place: String
+    /// The id of the thread whose tabs hold it: a chat switches between
+    /// its thread's agents.
+    var thread: String?
     var pane_card: String?
     var kind: String?
     var said: String?

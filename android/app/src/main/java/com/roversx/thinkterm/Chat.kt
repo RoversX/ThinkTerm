@@ -697,6 +697,22 @@ private val Resting = Color(0xFF8E8E93)
 private val Added = Color(0xFF30D158)
 private val Removed = Color(0xFFFF6961)
 
+/// A state's dot: working, waiting on you, or at rest.
+private fun stateDot(state: String?): Color = when (state) {
+    "working" -> Working
+    "blocked" -> Waiting
+    else -> Resting
+}
+
+/// The agents a chat can be had with in the thread of the one on show,
+/// that one among them, in the Agents panel's order; none when the
+/// thread is not known.
+private fun chatSiblings(model: TerminalModel, target: TerminalModel.ChatTarget): List<AgentRow> {
+    val rows = model.agents?.rows ?: return emptyList()
+    val thread = rows.firstOrNull { it.pane == target.pane }?.thread ?: return emptyList()
+    return rows.filter { it.chat && it.thread == thread }
+}
+
 /// The chat with the agent of a pane, over that pane's terminal: what it
 /// said and did, what it asks, and a field to say something. It is the
 /// thread's view as its terminal is: the button at its top left brings out
@@ -1004,15 +1020,62 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                 ) {
                     DesktopIcon("panel-left", size = 20.dp, tint = chrome.ink)
                 }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(target.place, fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = chrome.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val dot = when (chat?.state) {
-                            "working" -> Working
-                            "blocked" -> Waiting
-                            else -> Resting
+                // The other agents of its thread a chat can be had with: the
+                // title then switches between them.
+                val others = chatSiblings(model, target)
+                var picking by remember(target.pane) { mutableStateOf(false) }
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .then(if (others.size > 1) Modifier.clickable(role = Role.Button) { picking = true } else Modifier),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            target.place,
+                            fontSize = 16.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = chrome.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (others.size > 1) DesktopIcon("chevrons-up-down", size = 14.dp, tint = secondary)
+                    }
+                    DropdownMenu(expanded = picking, onDismissRequest = { picking = false }) {
+                        for (row in others) {
+                            val shown = row.pane == target.pane && row.agentId == target.agent
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(row.name, fontWeight = if (shown) FontWeight.SemiBold else FontWeight.Normal)
+                                        Text(
+                                            listOf(row.stateLabel, row.title).filter { it.isNotEmpty() }.joinToString(" · "),
+                                            fontSize = 12.sp,
+                                            color = secondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                },
+                                leadingIcon = {
+                                    Box(Modifier.size(8.dp).clip(CircleShape).background(stateDot(row.state)))
+                                },
+                                trailingIcon = if (shown) {
+                                    { DesktopIcon("check", size = 16.dp, tint = chrome.ink) }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    picking = false
+                                    if (!shown) model.openChat(row)
+                                },
+                            )
                         }
-                        Box(Modifier.size(7.dp).clip(CircleShape).background(dot))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(stateDot(chat?.state)))
                         val who = chat?.agent?.takeIf { it.isNotEmpty() } ?: target.agent
                         val said = listOfNotNull(who, chat?.stateLabel?.takeIf { it.isNotEmpty() }, chat?.title?.takeIf { it.isNotEmpty() })
                         Text(said.joinToString(" · "), fontSize = 12.5.sp, lineHeight = 16.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)

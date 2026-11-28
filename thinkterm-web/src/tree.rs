@@ -240,19 +240,20 @@ impl TreeModel {
         })
     }
 
-    /// Where a pane is: "Project · Thread" and its window, from the
-    /// thread whose tabs hold it; a window's workspace otherwise.
-    pub fn place_of_pane(&self, pane: PaneId) -> (String, Option<WindowId>) {
+    /// Where a pane is: "Project · Thread", its window and the thread's
+    /// id, from the thread whose tabs hold it; a window's workspace
+    /// otherwise.
+    pub fn place_of_pane(&self, pane: PaneId) -> (String, Option<WindowId>, Option<String>) {
         if let Some(session) = &self.session {
             for project in &session.projects {
                 for thread in &project.threads {
                     if let Some(tab) = thread.tabs.iter().find(|t| t.pane_ids.contains(&pane)) {
-                        return (format!("{} · {}", project.name, thread.name), Some(tab.window_id));
+                        return (format!("{} · {}", project.name, thread.name), Some(tab.window_id), Some(thread.id.clone()));
                     }
                 }
             }
         }
-        (String::new(), None)
+        (String::new(), None, None)
     }
 
     /// The title the server reported with an agent's status, when it did.

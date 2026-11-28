@@ -22,6 +22,10 @@ pub struct AgentRow {
     pub state_label: String,
     /// "Project · Thread", or the workspace when no thread claims it.
     pub place: String,
+    /// The id of the thread whose tabs hold it: the agents a chat can
+    /// switch between are its thread's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
     /// The brand or fallback icon the page draws.
     pub icon: &'static str,
     /// For a program with no logo: the card its tab shows, which the page
@@ -264,7 +268,7 @@ pub fn rows(
     let mut rows: Vec<AgentRow> = tree
         .agent_entries()
         .map(|(pane, agent_id, state, title)| {
-            let (place, window) = tree.place_of_pane(pane);
+            let (place, window, thread) = tree.place_of_pane(pane);
             let report = tree.agent_report(pane);
             // A result nobody has seen is its own word, not merely idle.
             let (state_name, state_label) = match (state, report.map(|r| r.state)) {
@@ -283,6 +287,7 @@ pub fn rows(
                 state: state_name,
                 state_label: tr(state_label),
                 place,
+                thread,
                 icon: icon(agent_id),
                 card: if icon(agent_id) == FALLBACK_ICON { card_of(pane) } else { None },
                 pane_card: card_of(pane),
@@ -373,6 +378,7 @@ mod tests {
             state,
             state_label: String::new(),
             place: place.into(),
+            thread: None,
             icon: icon(agent),
             card: None,
             pane_card: None,

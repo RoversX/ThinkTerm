@@ -816,17 +816,31 @@ struct ChatPage: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(tr("sidebar"))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(target?.place ?? "")
-                    .font(.system(size: 16, weight: .semibold))
-                    .lineLimit(1)
-                HStack(spacing: 5) {
-                    Circle().fill(dot).frame(width: 6, height: 6)
-                    Text(said)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            // The other agents of its thread a chat can be had with: the
+            // title then switches between them.
+            let others = chatSiblings(target)
+            if others.count > 1 {
+                Menu {
+                    ForEach(others) { row in
+                        let shown = row.pane == target?.pane && row.agent_id == target?.agent
+                        Button {
+                            if !shown { model.openChat(row) }
+                        } label: {
+                            if shown {
+                                Label(row.name, systemImage: "checkmark")
+                            } else {
+                                Text(row.name)
+                            }
+                            Text([row.state_label, row.title].filter { !$0.isEmpty }.joined(separator: " · "))
+                        }
+                    }
+                } label: {
+                    title(target?.place ?? "", said: said, dot: dot, switchable: true)
                 }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+            } else {
+                title(target?.place ?? "", said: said, dot: dot, switchable: false)
             }
             Spacer(minLength: 0)
             if let context = chat?.context {
@@ -849,6 +863,42 @@ struct ChatPage: View {
         }
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
+    }
+
+    /// Whom the chat is with: the thread, then the agent and how it is.
+    /// One its title switches between agents with says so.
+    private func title(_ place: String, said: String, dot: Color, switchable: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 4) {
+                Text(place)
+                    .font(.system(size: 16, weight: .semibold))
+                    .lineLimit(1)
+                if switchable {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 5) {
+                Circle().fill(dot).frame(width: 6, height: 6)
+                Text(said)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .foregroundStyle(.primary)
+        .contentShape(Rectangle())
+    }
+
+    /// The agents a chat can be had with in the thread of the one on
+    /// show, that one among them, in the Agents panel's order; none when
+    /// the thread is not known.
+    private func chatSiblings(_ target: TerminalModel.ChatTarget?) -> [AgentRow] {
+        guard let target, let rows = model.agents?.rows,
+              let thread = rows.first(where: { $0.pane == target.pane })?.thread
+        else { return [] }
+        return rows.filter { $0.chat == true && $0.thread == thread }
     }
 
     /// How full the context is: a ring in a glass circle. A tap raises

@@ -64,6 +64,9 @@ data class AgentRow(
     val state: String,
     val stateLabel: String,
     val place: String,
+    /// The id of the thread whose tabs hold it: a chat switches between
+    /// its thread's agents.
+    val thread: String?,
     val paneCard: String?,
     val kind: String?,
     val said: String?,
@@ -408,6 +411,7 @@ object Views {
                     state = r.optString("state"),
                     stateLabel = r.optString("state_label"),
                     place = r.optString("place"),
+                    thread = optString(r, "thread"),
                     paneCard = optString(r, "pane_card"),
                     kind = optString(r, "kind"),
                     said = optString(r, "said"),
