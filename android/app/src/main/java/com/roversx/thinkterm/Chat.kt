@@ -3,6 +3,7 @@ package com.roversx.thinkterm
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -101,6 +102,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -2761,6 +2766,19 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         field = TextFieldValue("")
         onSend()
     }
+    val send = { said: String ->
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        model.chatSend(said.trim())
+        emptied()
+    }
+    // Whether `said` can go now, read when asked: a key comes between
+    // compositions, when what was read above may be a frame old.
+    fun sendableNow(said: String): Boolean {
+        val now = model.chatFiles
+        val held = now.any { it.path == null && it.error == null }
+        val picked = now.any { it.path != null }
+        return model.chat?.canSend == true && !held && (said.isNotBlank() || picked)
+    }
     val pick = { command: ChatCommand, from: Int ->
         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (command.args == null && from == 0) {
@@ -2811,7 +2829,32 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                 textStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp),
                 cursorBrush = SolidColor(LeadBlue),
                 maxLines = 6,
-                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // Return on a keyboard sends, as on the desktop; Shift+Return
+                    // breaks the line, which the field does not do itself.
+                    .onPreviewKeyEvent { e ->
+                        if (!keyboardReturn(e)) return@onPreviewKeyEvent false
+                        if (e.type == KeyEventType.KeyDown) {
+                            // The field as it is now, not as last drawn: the
+                            // last letter may have come a moment before.
+                            val now = field.text
+                            val breakLine = {
+                                val at = field.selection
+                                field = TextFieldValue(now.substring(0, at.min) + "\n" + now.substring(at.max), TextRange(at.min + 1))
+                            }
+                            when {
+                                e.nativeKeyEvent.isShiftPressed -> breakLine()
+                                e.nativeKeyEvent.repeatCount > 0 -> {}
+                                sendableNow(now) -> send(now)
+                                // Nothing that can go yet (a picture on its
+                                // way): the line breaks, as it did before.
+                                now.isNotBlank() -> breakLine()
+                            }
+                        }
+                        true
+                    }
+                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 2.dp),
                 decorationBox = { inner ->
                     Box {
                         if (text.isEmpty()) {
@@ -2846,14 +2889,22 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         model.chatInterrupt()
                     } else {
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        model.chatSend(text.trim())
-                        emptied()
+                        send(text)
                     }
                 }
             }
         }
     }
+}
+
+/// Return from a keyboard -- not the screen's, whose Return breaks the
+/// line, with send a tap away. A language's keyboard that is still putting
+/// a word together takes its Return first.
+private fun keyboardReturn(e: KeyEvent): Boolean {
+    val key = e.nativeKeyEvent
+    if (key.keyCode != AndroidKeyEvent.KEYCODE_ENTER && key.keyCode != AndroidKeyEvent.KEYCODE_NUMPAD_ENTER) return false
+    val device = key.device ?: return false
+    return !device.isVirtual
 }
 
 /// Stop, beside send while something is typed: the agent can be stopped

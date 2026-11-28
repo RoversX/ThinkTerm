@@ -1,3 +1,4 @@
+import GameController
 import PhotosUI
 import SwiftUI
 
@@ -1456,7 +1457,17 @@ private struct ChatComposer: View, Equatable {
     var body: some View {
         field
             .onAppear { if text.isEmpty { text = model.chatDrafts[pane] ?? "" } }
-            .onChange(of: text) { _, now in model.chatDrafts[pane] = now.isEmpty ? nil : now }
+            .onAppear { KeyboardReturn.watch() }
+            .onChange(of: text) { was, now in
+                // Return on a keyboard sends, as on the desktop; Shift+Return
+                // breaks the line. The field has put the line break in by
+                // now: if the keyboard's Return put it there, it comes out
+                // again and what was typed goes.
+                if Self.returnTyped(was, now) && GCKeyboard.coalesced != nil {
+                    sendOnReturn(was: was, now: now, tries: 4)
+                }
+                model.chatDrafts[pane] = now.isEmpty ? nil : now
+            }
             .onChange(of: notice?.seq) { _, _ in
                 if let kept = notice?.kept, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = kept }
             }
@@ -1482,10 +1493,7 @@ private struct ChatComposer: View, Equatable {
     /// the commands the agent takes.
     private var field: some View {
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        // What is picked goes when all of it is there.
-        let waiting = files.contains { $0.path == nil && $0.error == nil }
-        let ready = files.contains { $0.path != nil }
-        let sendable = canSend && !waiting && (!blank || ready)
+        let sendable = self.sendable
         let stop = canStop && blank && files.isEmpty
         let offer = commandOffer(commands, text: text)
         let card = RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -1546,6 +1554,57 @@ private struct ChatComposer: View, Equatable {
         .animation(.snappy(duration: 0.22), value: files.count)
     }
 
+    /// Something to send, and the agent there to take it: what is picked
+    /// goes when all of it is there.
+    private var sendable: Bool {
+        let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let waiting = files.contains { $0.path == nil && $0.error == nil }
+        let ready = files.contains { $0.path != nil }
+        return canSend && !waiting && (!blank || ready)
+    }
+
+    private func send(_ said: String) {
+        model.chatSend(said.trimmingCharacters(in: .whitespacesAndNewlines))
+        text = ""
+        onSent()
+        sent += 1
+    }
+
+    /// `now` is `was` with one line break put in where the caret was, or
+    /// over what was selected: what Return does. A word a keyboard's
+    /// language commits on Return puts in no line break.
+    static func returnTyped(_ was: String, _ now: String) -> Bool {
+        let w = Array(was)
+        let n = Array(now)
+        var head = 0
+        while head < w.count, head < n.count, w[head] == n[head] { head += 1 }
+        var tail = 0
+        while tail < w.count - head, tail < n.count - head, w[w.count - 1 - tail] == n[n.count - 1 - tail] {
+            tail += 1
+        }
+        return Array(n[head..<(n.count - tail)]) == ["\n"]
+    }
+
+    /// A line break came in with a keyboard attached: sent if the
+    /// keyboard's own Return put it there -- the keyboard may say so a
+    /// moment after the field took it. Shift+Return, a paste, and the
+    /// screen's keyboard leave it in.
+    private func sendOnReturn(was: String, now: String, tries: Int) {
+        guard text == now else { return }
+        switch KeyboardReturn.take() {
+        case .some(false):
+            text = was
+            if sendable { send(was) }
+        case .some(true):
+            return
+        case .none:
+            guard tries > 0 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                sendOnReturn(was: was, now: now, tries: tries - 1)
+            }
+        }
+    }
+
     /// A command picked: one that runs as it is goes now, as typed; one
     /// followed by more is put in the field for it.
     private func pick(_ command: ChatCommand, from: String.Index) {
@@ -1585,10 +1644,7 @@ private struct ChatComposer: View, Equatable {
                 model.chatInterrupt()
                 sent += 1
             } else {
-                model.chatSend(text.trimmingCharacters(in: .whitespacesAndNewlines))
-                text = ""
-                onSent()
-                sent += 1
+                send(text)
             }
         } label: {
             Image(systemName: stop ? "stop.fill" : "arrow.up")
@@ -2935,6 +2991,41 @@ private func codeColour(_ kind: String?, dark: Bool) -> Color? {
     case "type", "module": return rgb(dark ? 0x5DD8FF : 0x0B4F79)
     case "property", "attribute", "label", "tag": return rgb(dark ? 0xA167E6 : 0x6C36A9)
     default: return nil
+    }
+}
+
+/// A keyboard's Return as the keyboard itself reports it going down:
+/// what tells a Return typed from a line break pasted, or put in by the
+/// screen's keyboard, which reports nothing here.
+enum KeyboardReturn {
+    private static var downAt: TimeInterval = -1
+    private static var shifted = false
+    private static var watching = false
+
+    /// Watch the keyboard there is, and any connected later.
+    static func watch() {
+        guard !watching else { return }
+        watching = true
+        hook(GCKeyboard.coalesced)
+        NotificationCenter.default.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { note in
+            hook(note.object as? GCKeyboard)
+        }
+    }
+
+    private static func hook(_ keyboard: GCKeyboard?) {
+        keyboard?.keyboardInput?.keyChangedHandler = { input, _, key, pressed in
+            guard pressed, key == .returnOrEnter || key == .keypadEnter else { return }
+            downAt = ProcessInfo.processInfo.systemUptime
+            shifted = [GCKeyCode.leftShift, .rightShift].contains { input.button(forKeyCode: $0)?.isPressed == true }
+        }
+    }
+
+    /// Whether Shift was down with a Return that went down just now; nil
+    /// when none did. Taken once.
+    static func take() -> Bool? {
+        guard downAt >= 0, ProcessInfo.processInfo.systemUptime - downAt < 0.5 else { return nil }
+        downAt = -1
+        return shifted
     }
 }
 
