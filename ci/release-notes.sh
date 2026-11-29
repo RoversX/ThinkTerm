@@ -55,11 +55,13 @@ links_by_arch() {
   printf '%s\n' "$out"
 }
 
-# The same header on every release, from main: the tag does not exist until
-# the draft is published, so a link through it would show broken in the draft.
+# The release's own header, with its version on it (ci/release-header.py),
+# uploaded beside the packages. The tag does not exist until the draft is
+# published, so in the draft this picture shows broken; it appears then.
+# Releases before this kept assets/release-header.jpg, so that file stays.
 echo "## $version"
 echo
-echo "![ThinkTerm](https://raw.githubusercontent.com/RoversX/thinkterm/main/assets/release-header.jpg)"
+echo "![ThinkTerm $version]($base/ThinkTerm-release-header-$version.jpg)"
 echo
 echo "🍺 Homebrew (macOS):"
 echo

@@ -927,6 +927,20 @@ jobs:
             || { echo "::error::no artifacts to publish"; exit 1; }
           ls -l dist
 
+      # The header the release notes show (ci/release-notes.sh): the Figma
+      # picture in assets/release-header with this version written on it.
+      # Pillow from PyPI, as its wheels carry the text layout (raqm) the
+      # tabular figures need; the system Python takes no packages.
+      - name: Make the release header
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/header"
+          bash ci/retry.sh "$RUNNER_TEMP/header/bin/pip" install --quiet 'pillow>=11,<13'
+          "$RUNNER_TEMP/header/bin/python" ci/release-header.py "$VERSION" "dist/ThinkTerm-release-header-$VERSION.jpg"
+          ls -l "dist/ThinkTerm-release-header-$VERSION.jpg"
+
       # The tag reaches these steps through env rather than a ${{ }} splice into
       # the script body. It derives from free text typed into the Run workflow
       # form -- spliced inline, a value containing quotes or $(...) would run
