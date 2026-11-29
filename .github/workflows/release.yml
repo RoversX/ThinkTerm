@@ -274,6 +274,8 @@ jobs:
       - name: Test the page
         run: npm test --prefix thinkterm-web/ui
 
+      # ci/wait-web-bundle.js watches for this step, by this job's name and
+      # this step's: rename either there too.
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
@@ -284,7 +286,11 @@ jobs:
 
   macos:
     name: macos ${{ matrix.arch }}
-    needs: [prepare, web]
+    needs: prepare
+    # Read the run's jobs, to wait for the browser bundle (ci/wait-web-bundle.js).
+    permissions:
+      contents: read
+      actions: read
     if: needs.prepare.outputs.macos_matrix != '[]'
     strategy:
       fail-fast: false
@@ -367,6 +373,13 @@ jobs:
             -p thinkterm-tailnet-node \
             -p strip-ansi-escapes
 
+      # The bundle is built beside this job rather than before it, so wait
+      # for its upload here, once the build no longer needs to come first.
+      - name: Wait for the browser bundle
+        uses: actions/github-script@v9
+        with:
+          script: return await require('./ci/wait-web-bundle.js')({ github, context, core })
+
       - name: Fetch the browser bundle
         uses: actions/download-artifact@v8
         with:
@@ -418,7 +431,11 @@ jobs:
 
   windows:
     name: windows ${{ matrix.arch }}
-    needs: [prepare, web]
+    needs: prepare
+    # Read the run's jobs, to wait for the browser bundle (ci/wait-web-bundle.js).
+    permissions:
+      contents: read
+      actions: read
     if: needs.prepare.outputs.windows_matrix != '[]'
     strategy:
       fail-fast: false
@@ -502,6 +519,13 @@ jobs:
           PATH C:\Strawberry\perl\bin;%PATH%
           cargo build --profile %CARGO_PROFILE% -p wezterm -p wezterm-gui -p thinkterm-connect-auth -p wezterm-mux-server -p thinkterm-plugin-server -p thinkterm-tailnet-node -p strip-ansi-escapes
 
+      # The bundle is built beside this job rather than before it, so wait
+      # for its upload here, once the build no longer needs to come first.
+      - name: Wait for the browser bundle
+        uses: actions/github-script@v9
+        with:
+          script: return await require('./ci/wait-web-bundle.js')({ github, context, core })
+
       - name: Fetch the browser bundle
         uses: actions/download-artifact@v8
         with:
@@ -537,7 +561,11 @@ jobs:
   # against that distro's glibc, and the arch comes from the runner underneath.
   linux:
     name: ${{ matrix.name }} ${{ matrix.arch }}
-    needs: [prepare, web]
+    needs: prepare
+    # Read the run's jobs, to wait for the browser bundle (ci/wait-web-bundle.js).
+    permissions:
+      contents: read
+      actions: read
     if: needs.prepare.outputs.linux_matrix != '[]'
     strategy:
       fail-fast: false
@@ -662,6 +690,13 @@ jobs:
         if: startsWith(matrix.name, 'ubuntu')
         run: bash ci/check-glibc.sh "target/$CARGO_PROFILE" ${OLD_GLIBC_SERVER:+old-server}
 
+      # The bundle is built beside this job rather than before it, so wait
+      # for its upload here, once the build no longer needs to come first.
+      - name: Wait for the browser bundle
+        uses: actions/github-script@v9
+        with:
+          script: return await require('./ci/wait-web-bundle.js')({ github, context, core })
+
       - name: Fetch the browser bundle
         uses: actions/download-artifact@v8
         with:
@@ -704,7 +739,11 @@ jobs:
   # it was built from, so it shares the servers' commit and version.
   android:
     name: android arm64
-    needs: [prepare, web]
+    needs: prepare
+    # Read the run's jobs, to wait for the browser bundle (ci/wait-web-bundle.js).
+    permissions:
+      contents: read
+      actions: read
     if: inputs.android_arm64
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -790,6 +829,20 @@ jobs:
           yes | "$sdkmanager" --licenses >/dev/null
           "$sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      # The Rust core is most of this job and needs nothing from the browser
+      # bundle, so it is built before the wait; Build below finds it done.
+      - name: Build the core
+        env:
+          THINKTERM_ANDROID_CORE_ONLY: '1'
+        run: android/build.sh release "$TAG_NAME"
+
+      # The bundle is built beside this job rather than before it, so wait
+      # for its upload here, once the build no longer needs to come first.
+      - name: Wait for the browser bundle
+        uses: actions/github-script@v9
+        with:
+          script: return await require('./ci/wait-web-bundle.js')({ github, context, core })
 
       # The colour schemes the app lists come from the browser bundle.
       - name: Fetch the browser bundle

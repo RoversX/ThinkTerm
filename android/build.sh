@@ -68,6 +68,14 @@ if [ "$MODE" = release ]; then
     --strip-all "$JNILIBS/arm64-v8a/libthinkterm_mobile.so"
 fi
 
+# The release workflow builds this much first, while the browser bundle the
+# assets take schemes.json from is still being made, then runs the script
+# again for the rest: cargo finds the core built and goes straight on.
+if [ "${THINKTERM_ANDROID_CORE_ONLY:-}" = 1 ]; then
+  echo "== core built; assets and the APK are left for the next run"
+  exit 0
+fi
+
 echo "== assets"
 mkdir -p android/app/src/main/assets
 # The desktop's icons (third_party/lucide, as wezterm-gui's icons.rs names
