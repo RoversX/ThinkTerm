@@ -5,10 +5,13 @@
 name: ThinkTerm
 options:
   bundleIdPrefix: com.roversx.thinkterm
-  # iOS 26: the liquid-glass look is the app's own from there on, and one
-  # system is what the app is tried on.
+  # iOS 18 and later. The look is the system's Liquid Glass from iOS 26;
+  # before it, each glass piece has a material or a fade in its place,
+  # behind an `#available(iOS 26.0, *)` check (most of them the helpers
+  # in Sources/Sidebar.swift). A call to an iOS 26 API outside such a
+  # check is an error to the build, not a crash on an older phone.
   deploymentTarget:
-    iOS: "26.0"
+    iOS: "18.0"
   createIntermediateGroups: true
 configFiles:
   # The developer's own signing team, untracked; see ios/build.sh.

@@ -169,6 +169,12 @@ struct SidebarRow: View {
 }
 
 extension Color {
+    /// Laid over a glass piece's material before iOS 26 where the piece
+    /// sits on a flat colour (`glassBackground`'s `lifted`): whiter than
+    /// the ground in the light, a little lighter in the dark.
+    static let fadeLift = Color(UIColor { traits in
+        UIColor(white: 1, alpha: traits.userInterfaceStyle == .dark ? 0.08 : 0.6)
+    })
     /// The ground of the app's own lists -- the threads, the sidebar --
     /// in the system's appearance.
     static let chromeBackdrop = Color(UIColor { traits in
@@ -307,6 +313,114 @@ extension View {
             background(ink.opacity(lit ? 0.18 : 0.06), in: Capsule())
         }
     }
+
+    /// The system's Liquid Glass in any shape, from iOS 26; `fallback`, a
+    /// material unless said, in the same shape before it. `lifted`, for a
+    /// piece in a bar's fade (`glassBar`): a material over a flat colour
+    /// hardly shows, so before iOS 26 it is lifted off it, as a grouped
+    /// list's card is off its ground.
+    @ViewBuilder
+    func glassBackground<S: Shape>(
+        in shape: S,
+        interactive: Bool = false,
+        fallback: AnyShapeStyle = AnyShapeStyle(.regularMaterial),
+        lifted: Bool = false
+    ) -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        } else if lifted {
+            background(Color.fadeLift, in: shape).background(fallback, in: shape)
+        } else {
+            background(fallback, in: shape)
+        }
+    }
+
+    /// The system's glass button from iOS 26 (`prominent`: the one that
+    /// leads, in the accent colour); a bordered capsule before it.
+    @ViewBuilder
+    func glassButton(prominent: Bool = false) -> some View {
+        if #available(iOS 26.0, *) {
+            if prominent {
+                buttonStyle(.glassProminent)
+            } else {
+                buttonStyle(.glass)
+            }
+        } else if prominent {
+            buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        } else {
+            buttonStyle(.bordered).buttonBorderShape(.capsule)
+        }
+    }
+
+    /// What scrolls under anything at any edge of a list blurs and fades
+    /// into it, softly, from iOS 26; nothing before it, where a
+    /// `glassBar` fades by itself.
+    @ViewBuilder
+    func softScrollEdges() -> some View {
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectStyle(.soft, for: .all)
+        } else {
+            self
+        }
+    }
+
+    /// A bar along one end of a list that the list runs under: the
+    /// system's bar from iOS 26, what scrolls under it fading softly;
+    /// before it, the bar over a fade into `color`, as a `floatingBar`
+    /// has. Its touches are the bar's pieces' own: the rest of it passes
+    /// them to the list, as the system's bar does.
+    @ViewBuilder
+    func glassBar<Bar: View>(
+        edge: VerticalEdge, spacing: CGFloat? = nil, fading color: Color, @ViewBuilder _ bar: () -> Bar
+    ) -> some View {
+        let shown = bar()
+        if #available(iOS 26.0, *) {
+            // On the list alone, not the bar: a list in the bar keeps its own.
+            scrollEdgeEffectStyle(.soft, for: edge == .top ? .top : .bottom)
+                .safeAreaBar(edge: edge, spacing: spacing) { shown }
+        } else {
+            safeAreaInset(edge: edge, spacing: spacing) {
+                shown.fading(into: color, from: edge, catchesTouches: false)
+            }
+        }
+    }
+}
+
+/// Glass shapes side by side drawn together, as `glassGroup` has them:
+/// in a `GlassEffectContainer` from iOS 26, as they are before it.
+struct GlassGroup<Content: View>: View {
+    let spacing: CGFloat
+    let content: Content
+
+    init(spacing: CGFloat, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        content.glassGroup(spacing: spacing)
+    }
+}
+
+private extension View {
+    /// Over `color`, solid at the screen's `edge` and clear at the inner
+    /// one: a bar that the list under it fades into. Unless it
+    /// `catchesTouches`, a touch on the fade goes to what is under it.
+    func fading(into color: Color, from edge: VerticalEdge, catchesTouches: Bool = true) -> some View {
+        background(
+            LinearGradient(
+                stops: [
+                    .init(color: color, location: 0),
+                    .init(color: color, location: 0.7),
+                    .init(color: color.opacity(0), location: 1),
+                ],
+                startPoint: edge == .top ? .top : .bottom,
+                endPoint: edge == .top ? .bottom : .top
+            )
+            .ignoresSafeArea(edges: edge == .top ? .top : .bottom)
+            .allowsHitTesting(catchesTouches)
+        )
+    }
 }
 
 private struct FloatingBar<Bar: View>: ViewModifier {
@@ -333,21 +447,8 @@ private struct FloatingBar<Bar: View>: ViewModifier {
         if scrim { faded } else { bar }
     }
 
-    /// The bar over `color`, solid at the screen's edge and clear at the
-    /// bar's inner one.
     private var faded: some View {
-        bar.background(
-            LinearGradient(
-                stops: [
-                    .init(color: color, location: 0),
-                    .init(color: color, location: 0.7),
-                    .init(color: color.opacity(0), location: 1),
-                ],
-                startPoint: edge == .top ? .top : .bottom,
-                endPoint: edge == .top ? .bottom : .top
-            )
-            .ignoresSafeArea(edges: edges)
-        )
+        bar.fading(into: color, from: edge)
     }
 }
 

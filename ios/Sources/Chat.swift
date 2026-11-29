@@ -529,7 +529,7 @@ struct ChatPage: View {
                             } else {
                                 Button(chat.more_label) { model.chatOlder() }
                                     .font(.footnote)
-                                    .buttonStyle(.glass)
+                                    .glassButton()
                             }
                             Spacer()
                         }
@@ -639,7 +639,7 @@ struct ChatPage: View {
             // What scrolls under the bars blurs and fades into them, softly:
             // a hard edge drew a line across and a band of frost over the
             // field.
-            .scrollEdgeEffectStyle(.soft, for: .all)
+            .softScrollEdges()
             .defaultScrollAnchor(.bottom)
             // Scrolled up to read: a way back down to what comes now. Over
             // the list, inside the bars, where a tap reaches it -- pushed
@@ -658,7 +658,7 @@ struct ChatPage: View {
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.primary)
                                 .frame(width: 40, height: 40)
-                                .glassEffect(.regular.interactive(), in: .circle)
+                                .glassCircle()
                                 .frame(width: 46, height: 46)
                                 .contentShape(Rectangle())
                         }
@@ -670,8 +670,8 @@ struct ChatPage: View {
                 }
                 .animation(.snappy(duration: 0.16), value: atEnd)
             }
-            .safeAreaBar(edge: .top, spacing: 0) { header(chat) }
-            .safeAreaBar(edge: .bottom, spacing: 0) { foot(chat) }
+            .glassBar(edge: .top, spacing: 0, fading: Color.chromeBackdrop) { header(chat) }
+            .glassBar(edge: .bottom, spacing: 0, fading: Color.chromeBackdrop) { foot(chat) }
             // Whether the person reads the end: as their last scroll (or
             // the last one made here) left the list, once it came to rest.
             // What comes in below does not change it: rows that came in a
@@ -811,7 +811,7 @@ struct ChatPage: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 40, height: 40)
-                    .glassEffect(.regular.interactive(), in: .circle)
+                    .glassBackground(in: .circle, interactive: true, lifted: true)
                     .frame(width: 46, height: 46)
                     .contentShape(Rectangle())
             }
@@ -855,7 +855,7 @@ struct ChatPage: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 40, height: 40)
-                    .glassEffect(.regular.interactive(), in: .circle)
+                    .glassBackground(in: .circle, interactive: true, lifted: true)
                     .frame(width: 46, height: 46)
                     .contentShape(Rectangle())
             }
@@ -926,7 +926,7 @@ struct ChatPage: View {
             .frame(width: 28, height: 28)
             .animation(.smooth(duration: 0.5), value: fill)
             .frame(width: 40, height: 40)
-            .glassEffect(.regular.interactive(), in: .circle)
+            .glassBackground(in: .circle, interactive: true, lifted: true)
             .frame(width: 46, height: 46)
             .contentShape(Rectangle())
         }
@@ -1043,7 +1043,7 @@ struct ChatPage: View {
     private func foot(_ chat: ChatState?) -> some View {
         // Glass pieces sample together, each keeping its own shape: the
         // commands over the field are two pieces, not one blob.
-        GlassEffectContainer(spacing: 2) {
+        GlassGroup(spacing: 2) {
             VStack(spacing: 10) {
                 if let notice {
                     Text(notice.text)
@@ -1051,7 +1051,7 @@ struct ChatPage: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
+                        .glassBackground(in: .capsule, lifted: true)
                         .transition(.opacity)
                 }
                 // Cards over the field rise in and drop away.
@@ -1135,7 +1135,7 @@ struct ChatPage: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                 }
-                .buttonStyle(.glassProminent)
+                .glassButton(prominent: true)
                 .padding(.top, 2)
             }
             if questions.isEmpty, let lead = ask.choices.first(where: { $0.lead }) {
@@ -1147,7 +1147,7 @@ struct ChatPage: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                 }
-                .buttonStyle(.glassProminent)
+                .glassButton(prominent: true)
                 .padding(.top, 2)
             }
             let others = ask.choices.filter { !$0.lead }
@@ -1163,13 +1163,13 @@ struct ChatPage: View {
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 32)
                         }
-                        .buttonStyle(.glass)
+                        .glassButton()
                     }
                 }
             }
         }
         .padding(16)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .glassBackground(in: RoundedRectangle(cornerRadius: 28, style: .continuous), lifted: true)
         .overlay {
             RoundedRectangle(cornerRadius: 28, style: .continuous)
                 .strokeBorder(waiting.opacity(0.4), lineWidth: 1)
@@ -1187,12 +1187,12 @@ struct ChatPage: View {
             Spacer(minLength: 0)
             Button(outdated.action.label) { model.chatAction(outdated.action.id) }
                 .font(.system(size: 13.5, weight: .semibold))
-                .buttonStyle(.glassProminent)
+                .glassButton(prominent: true)
         }
         .padding(.leading, 14)
         .padding(.trailing, 6)
         .padding(.vertical, 6)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .glassBackground(in: RoundedRectangle(cornerRadius: 18, style: .continuous), lifted: true)
     }
 
     private func problemCard(_ problem: ChatProblem) -> some View {
@@ -1226,12 +1226,12 @@ struct ChatPage: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 32)
                 }
-                .buttonStyle(.glassProminent)
+                .glassButton(prominent: true)
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .glassBackground(in: RoundedRectangle(cornerRadius: 24, style: .continuous), lifted: true)
     }
 }
 
@@ -1388,7 +1388,7 @@ private struct ContextSheet: View {
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 44)
                         }
-                        .buttonStyle(.glass)
+                        .glassButton()
                     }
                 }
                 .padding(.horizontal, 20)
@@ -1547,7 +1547,7 @@ private struct ChatComposer: View, Equatable {
             }
             // Glass, floating over the chat: what passes under it is blurred
             // and faded by the scroll edge.
-            .glassEffect(.regular, in: card)
+            .glassBackground(in: card, lifted: true)
             .overlay { card.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5) }
         }
         .animation(.snappy(duration: 0.18), value: offer?.commands.map(\.name))
@@ -1975,7 +1975,7 @@ private struct CommandPalette: View {
             // A new word offers from its top.
             .onChange(of: commands.first?.id) { proxy.scrollTo("top", anchor: .top) }
         }
-        .glassEffect(.regular, in: shape)
+        .glassBackground(in: shape, lifted: true)
         .overlay { shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5) }
     }
 }
@@ -2674,7 +2674,7 @@ private struct PictureView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: .circle)
+                        .glassBackground(in: .circle, interactive: true, fallback: overPicture)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(tr("close"))
@@ -2712,7 +2712,13 @@ private struct PictureView: View {
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: 44, height: 44)
-            .glassEffect(.regular.interactive(), in: .circle)
+            .glassBackground(in: .circle, interactive: true, fallback: overPicture)
+    }
+
+    /// The buttons' round before iOS 26, faint over the black page: a
+    /// material there would be pale under their white symbols.
+    private var overPicture: AnyShapeStyle {
+        AnyShapeStyle(Color.white.opacity(0.16))
     }
 }
 
@@ -3621,7 +3627,7 @@ struct QuestionPicks: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                 }
-                .buttonStyle(.glassProminent)
+                .glassButton(prominent: true)
                 .disabled(!ready)
                 .padding(.top, 2)
             }

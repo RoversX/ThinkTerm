@@ -62,7 +62,7 @@ fi
 # Only the static library: the crate's cdylib is for Android, and its
 # link fails on the iPhone target. The deployment target keeps rustc and
 # ring's C objects on the same iOS version as the app.
-export IPHONEOS_DEPLOYMENT_TARGET=26.0
+export IPHONEOS_DEPLOYMENT_TARGET=18.0
 # The paths rustc writes into the library (panic messages, debug info) as
 # ~ and . rather than this machine's: the app goes to other people. Only
 # for the iPhone targets (with --target, RUSTFLAGS leave build scripts and
