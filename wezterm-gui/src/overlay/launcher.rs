@@ -732,6 +732,8 @@ mod tests {
 
     #[test]
     fn pane_search_includes_hidden_and_renamed_panes_across_tabs_in_one_window() {
+        // Window builders schedule cleanup even without a running GUI loop.
+        let _executor = promise::spawn::SimpleExecutor::new();
         let mux = Arc::new(Mux::new(None));
         Mux::set_mux(&mux);
         let window = mux.new_empty_window(None, None);
