@@ -1098,6 +1098,51 @@ mod tests {
     }
 
     #[test]
+    fn pane_shortcuts_can_be_overridden_and_disabled_in_the_config_file() {
+        let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+        let config = ConfigHandle::default_config().adjusted(|config| {
+            config.keys = vec![
+                config::Key {
+                    key: config::KeyNoAction {
+                        key: config::DeferredKeyCode::KeyCode(KeyCode::PageUp),
+                        mods: ctrl_alt,
+                    },
+                    action: KeyAssignment::Nop,
+                },
+                config::Key {
+                    key: config::KeyNoAction {
+                        key: config::DeferredKeyCode::KeyCode(KeyCode::PageDown),
+                        mods: ctrl_alt,
+                    },
+                    action: KeyAssignment::DisableDefaultAssignment,
+                },
+                config::Key {
+                    key: config::KeyNoAction {
+                        key: config::DeferredKeyCode::KeyCode(KeyCode::Char('n')),
+                        mods: ctrl_alt,
+                    },
+                    action: KeyAssignment::ActivatePaneInStackRelative(1),
+                },
+            ];
+        });
+        let map = InputMap::with_keymap(&config, &[]);
+        assert_eq!(
+            map.lookup_key(&KeyCode::PageUp, ctrl_alt, None)
+                .map(|entry| entry.action),
+            Some(KeyAssignment::Nop)
+        );
+        assert!(map.lookup_key(&KeyCode::PageDown, ctrl_alt, None).is_none());
+        assert_eq!(
+            action_for(&map, 'n', ctrl_alt),
+            Some(KeyAssignment::ActivatePaneInStackRelative(1))
+        );
+        assert_eq!(
+            action_for(&map, 'p', ctrl_alt),
+            Some(KeyAssignment::ShowPaneNavigator)
+        );
+    }
+
+    #[test]
     fn the_keymap_layer_wins_over_the_defaults() {
         let config = ConfigHandle::default_config();
         let stock = InputMap::with_keymap(&config, &[]);

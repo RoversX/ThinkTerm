@@ -29,6 +29,11 @@ an empty launcher:
   When you use the `"FUZZY"` flag, the launcher activates directly in fuzzy filtering
   mode.
 * `"TABS"` - include the list of tabs from the current window
+* `"PANES"` - include panes from every tab in the current window, including
+  hidden stack entries and custom pane names. Selecting a result switches to
+  its tab and activates that pane. Use `"FUZZY|PANES"` to search pane names, or
+  [ShowPaneNavigator](../../../thinkterm/pane-stacks.md#search-pane-names-across-tabs)
+  for the default pane search.
 * `"LAUNCH_MENU_ITEMS"` - include the [launch_menu](../config/launch_menu.md) items
 * `"DOMAINS"` - include multiplexing domains
 * `"KEY_ASSIGNMENTS"` - include items taken from your key assignments

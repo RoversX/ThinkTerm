@@ -35,6 +35,39 @@ struct Entry {
     pub action: KeyAssignment,
 }
 
+fn pane_entries(mux: &Mux, window_id: WindowId) -> Vec<Entry> {
+    let Some(window) = mux.get_window(window_id) else {
+        return vec![];
+    };
+    let mut entries = vec![];
+    for (tab_idx, tab) in window.iter().enumerate() {
+        let tab_title = tab.get_title();
+        let tab_title = if tab_title.is_empty() {
+            tab.get_active_pane()
+                .map(|pane| pane.title_without_waiting())
+                .unwrap_or_default()
+        } else {
+            tab_title
+        };
+        for (pane_idx, pane) in tab.iter_all_panes().into_iter().enumerate() {
+            let pane_id = pane.pane_id();
+            let title = mux.pane_label(pane_id).unwrap_or_else(|| {
+                crate::termwindow::ui::terminal_title_for_display(&pane.title_without_waiting())
+                    .to_string()
+            });
+            entries.push(Entry {
+                label: format!(
+                    "{title} (Tab {}: {tab_title}, Pane {})",
+                    tab_idx + 1,
+                    pane_idx + 1
+                ),
+                action: KeyAssignment::ActivatePaneById(pane_id),
+            });
+        }
+    }
+    entries
+}
+
 pub struct LauncherTabEntry {
     pub title: String,
     pub tab_idx: usize,
@@ -53,6 +86,7 @@ pub struct LauncherArgs {
     flags: LauncherFlags,
     domains: Vec<LauncherDomainEntry>,
     tabs: Vec<LauncherTabEntry>,
+    panes: Vec<Entry>,
     pane_id: PaneId,
     domain_id_of_current_tab: DomainId,
     title: String,
@@ -116,6 +150,12 @@ impl LauncherArgs {
             vec![]
         };
 
+        let panes = if flags.contains(LauncherFlags::PANES) {
+            pane_entries(&mux, mux_window_id)
+        } else {
+            vec![]
+        };
+
         let domains = if flags.contains(LauncherFlags::DOMAINS) {
             let mut domains = mux.iter_domains();
             domains.sort_by(|a, b| {
@@ -157,6 +197,7 @@ impl LauncherArgs {
             flags,
             domains,
             tabs,
+            panes,
             pane_id,
             domain_id_of_current_tab,
             title: title.to_string(),
@@ -303,6 +344,8 @@ impl LauncherState {
                 action: KeyAssignment::ActivateTab(tab.tab_idx as isize),
             });
         }
+
+        self.entries.extend(args.panes);
 
         if args.flags.contains(LauncherFlags::COMMANDS) {
             let commands = crate::commands::CommandDef::expanded_commands(&config);
@@ -496,7 +539,7 @@ impl LauncherState {
     }
 
     fn move_down(&mut self) {
-        self.active_idx = (self.active_idx + 1).min(self.filtered_entries.len() - 1);
+        self.active_idx = (self.active_idx + 1).min(self.filtered_entries.len().saturating_sub(1));
         if self.active_idx > self.top_row + self.max_items {
             self.top_row = self.active_idx.saturating_sub(self.max_items);
         }
@@ -675,4 +718,79 @@ pub fn launcher(
     state.update_filter();
     state.render(&mut term)?;
     state.run_loop(&mut term)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mux::pagepane::PagePane;
+    use mux::pane::Pane;
+    use mux::tab::Tab;
+    use std::sync::Arc;
+    use thinkterm_proto::PageSpec;
+    use wezterm_term::TerminalSize;
+
+    #[test]
+    fn pane_search_includes_hidden_and_renamed_panes_across_tabs_in_one_window() {
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let window = mux.new_empty_window(None, None);
+        let other_window = mux.new_empty_window(None, None);
+        let size = TerminalSize::default();
+        let new_pane = |id, title: &str| -> Arc<dyn Pane> {
+            Arc::new(PagePane::new(
+                id,
+                0,
+                size,
+                PageSpec {
+                    title: title.to_string(),
+                    ..Default::default()
+                },
+            ))
+        };
+        let first = Arc::new(Tab::new(&size));
+        first.assign_pane(&new_pane(100, "hidden process"));
+        first
+            .add_pane_to_stack(100, new_pane(101, "visible process"))
+            .unwrap();
+        first.set_title("Work");
+        first.set_zoomed(true);
+        let second = Arc::new(Tab::new(&size));
+        second.assign_pane(&new_pane(102, "hidden process"));
+        second.set_title("Logs");
+        let outside = Arc::new(Tab::new(&size));
+        outside.assign_pane(&new_pane(103, "another window"));
+
+        for tab in [&first, &second, &outside] {
+            mux.add_tab_no_panes(tab);
+            for pane in tab.iter_all_panes() {
+                mux.add_pane(&pane).unwrap();
+            }
+        }
+        mux.add_tab_to_window(&first, *window).unwrap();
+        mux.add_tab_to_window(&second, *window).unwrap();
+        mux.add_tab_to_window(&outside, *other_window).unwrap();
+        assert!(mux.set_pane_label(100, Some("Build server")));
+
+        let entries = pane_entries(&mux, *window);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].label, "Build server (Tab 1: Work, Pane 1)");
+        assert_eq!(entries[0].action, KeyAssignment::ActivatePaneById(100));
+        assert_eq!(entries[1].action, KeyAssignment::ActivatePaneById(101));
+        assert_eq!(entries[2].label, "hidden process (Tab 2: Logs, Pane 1)");
+        assert_eq!(entries[2].action, KeyAssignment::ActivatePaneById(102));
+        let pattern = matcher_pattern("BUILD SERVER");
+        assert!(matcher_score(&pattern, &entries[0].label).is_some());
+        assert!(matcher_score(&pattern, &entries[2].label).is_none());
+
+        // Reordering tabs after opening the picker must still select the same pane.
+        mux.get_window_mut(*window).unwrap().remove_by_idx(0);
+        let KeyAssignment::ActivatePaneById(pane_id) = &entries[2].action else {
+            panic!("expected pane activation");
+        };
+        assert_eq!(
+            mux.resolve_pane_id(*pane_id),
+            Some((0, *window, second.tab_id()))
+        );
+    }
 }
