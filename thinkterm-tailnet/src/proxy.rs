@@ -69,21 +69,21 @@ struct Request {
 /// Gives a local socket the room SOCKET_BUFFER says. Best effort: one
 /// that keeps the system's default still works, only slower.
 #[cfg(unix)]
-pub(crate) fn widen(socket: &impl std::os::fd::AsFd) {
+pub fn widen(socket: &impl std::os::fd::AsFd) {
     let socket = socket2::SockRef::from(socket);
     let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
     let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
 }
 
 #[cfg(windows)]
-pub(crate) fn widen(socket: &impl std::os::windows::io::AsSocket) {
+pub fn widen(socket: &impl std::os::windows::io::AsSocket) {
     let socket = socket2::SockRef::from(socket);
     let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
     let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
 }
 
 /// What asking the holder of the node came to.
-pub(crate) enum Asked {
+pub enum Asked {
     /// Nobody listens at `path`: no process here holds a node.
     Nobody,
     /// The holder went without answering, as one does whose node is on its
@@ -113,16 +113,29 @@ pub(crate) fn ask(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Asked {
-    let Some(mut stream) = connect_within(path, CONNECT_WAIT) else {
-        return Asked::Nobody;
-    };
     let request = Request {
         host: host.to_string(),
         port,
         family,
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
     };
-    let Ok(mut line) = serde_json::to_vec(&request) else {
+    ask_with(path, &request, timeout, cancelled)
+}
+
+/// A connection asked of the process listening at `path` with `request`,
+/// a line of JSON, answered the way the node answers (see `ask`): what a
+/// WireGuard tunnel held by the same process is asked with too, on a
+/// socket of its own.
+pub fn ask_with(
+    path: &Path,
+    request: &impl Serialize,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Asked {
+    let Some(mut stream) = connect_within(path, CONNECT_WAIT) else {
+        return Asked::Nobody;
+    };
+    let Ok(mut line) = serde_json::to_vec(request) else {
         return Asked::Answered(None);
     };
     line.push(b'\n');
@@ -141,7 +154,7 @@ pub(crate) fn ask(
         "none" => None,
         "ok" => {
             widen(&stream);
-            Some(into_socket(stream).context("taking over the tailnet's connection"))
+            Some(into_socket(stream).context("taking over the connection"))
         }
         answer => Some(Err(anyhow!(
             "{}",
@@ -153,7 +166,7 @@ pub(crate) fn ask(
 /// A stream to the socket at `path`, if something listens there and takes
 /// it within `wait`.
 #[cfg(unix)]
-fn connect_within(path: &Path, wait: Duration) -> Option<UnixStream> {
+pub(crate) fn connect_within(path: &Path, wait: Duration) -> Option<UnixStream> {
     let address = socket2::SockAddr::unix(path).ok()?;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).ok()?;
     socket.connect_timeout(&address, wait).ok()?;
@@ -164,7 +177,7 @@ fn connect_within(path: &Path, wait: Duration) -> Option<UnixStream> {
 /// Windows refuses a connection that a listener has no room for at once,
 /// rather than keeping it waiting for room, so there is no wait to bound.
 #[cfg(windows)]
-fn connect_within(path: &Path, wait: Duration) -> Option<UnixStream> {
+pub(crate) fn connect_within(path: &Path, wait: Duration) -> Option<UnixStream> {
     let _ = wait;
     UnixStream::connect_without_waiting(path).ok()
 }

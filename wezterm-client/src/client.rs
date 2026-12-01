@@ -2251,7 +2251,7 @@ impl Reconnectable {
         // we can connect using those same credentials and avoid running through
         // the SSH authentication flow.
         if let Some(Ok(_)) = tls_client.ssh_parameters() {
-            match self.try_connect(&tls_client, ui, network) {
+            match self.try_connect(&tls_client, ui, network.clone()) {
                 Ok(stream) => {
                     self.stream.replace(stream);
                     return Ok(());
@@ -2472,7 +2472,7 @@ pub(crate) fn tls_stream(
     // than the OS network -- through an embedded tailnet -- is reached
     // that way here too.
     let (host, port) = split_host_port(remote_address).context("invalid TLS remote address")?;
-    let registered = wezterm_ssh::dial_registered(way.network, host, port, None);
+    let registered = wezterm_ssh::dial_registered(&way.network, host, port, None);
     let stream = match registered {
         Some(dialed) => {
             let stream =

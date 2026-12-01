@@ -1,5 +1,6 @@
 //! What the crate needs of Windows itself: whether a process still runs,
-//! and whose process is at the other end of the node's socket.
+//! and whose process is at the other end of the node's socket -- or of the
+//! WireGuard tunnels' beside it, which thinkterm-wireguard asks it of.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 
@@ -27,8 +28,7 @@ pub(crate) fn process_is_running(pid: u32) -> bool {
 /// A sandboxed process of the same user (low integrity, an app container)
 /// is turned away, as is one that cannot be looked at. The same check as
 /// the peer's uid on unix, where the socket's mode says so too.
-#[cfg(feature = "node")]
-pub(crate) fn is_this_users(stream: &wezterm_uds::UnixStream) -> bool {
+pub fn is_this_users(stream: &wezterm_uds::UnixStream) -> bool {
     match peer_is_this_users(stream) {
         Ok(true) => true,
         Ok(false) => {
@@ -42,7 +42,6 @@ pub(crate) fn is_this_users(stream: &wezterm_uds::UnixStream) -> bool {
     }
 }
 
-#[cfg(feature = "node")]
 fn peer_is_this_users(stream: &wezterm_uds::UnixStream) -> anyhow::Result<bool> {
     use anyhow::Context;
     use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcess};
@@ -62,7 +61,6 @@ fn peer_is_this_users(stream: &wezterm_uds::UnixStream) -> anyhow::Result<bool> 
 
 /// The pid of the process at the other end of an AF_UNIX stream: the one
 /// that connected, which waits on it for its answer.
-#[cfg(feature = "node")]
 fn peer_pid(stream: &wezterm_uds::UnixStream) -> anyhow::Result<u32> {
     use std::os::windows::io::AsRawSocket;
     use winapi::um::winsock2::{WSAGetLastError, WSAIoctl, SOCKET};
@@ -93,7 +91,6 @@ fn peer_pid(stream: &wezterm_uds::UnixStream) -> anyhow::Result<u32> {
 }
 
 /// Who a process runs as: its user's SID, and its integrity level.
-#[cfg(feature = "node")]
 fn token_identity(process: RawHandle) -> anyhow::Result<(Vec<u8>, u32)> {
     use anyhow::Context;
     use winapi::um::processthreadsapi::OpenProcessToken;

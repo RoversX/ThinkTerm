@@ -1,8 +1,57 @@
 # Native WireGuard
 
-**Status:** Researched, not started
+**Status:** Built for the desktop (macOS, Linux, Windows); the phones not
+yet. How to use it: [wireguard.md](wireguard.md).
 
-**Decision:** Parked (2026-11-26)
+**Decision:** Parked (2026-11-26); the desktop taken up (2026-11-29).
+
+## What was built
+
+The desktop half of the plan below, with these differences from it:
+
+- The engine (`thinkterm-wireguard`, feature `engine`) drives `ts_tunnel`
+  itself rather than through `ts_dataplane`: with one UDP socket per family
+  and a handful of peers, the routing (`AllowedIPs`, narrowest first), the
+  inbound source check and the 16-byte padding are a few lines each, and
+  `ts_dataplane`'s disco and STUN sorting and packet filter have nothing to
+  do here.
+- A server that stops answering is noticed by the engine: data sent with
+  nothing back for 15 s, as the kernel waits, starts a new handshake (the
+  peer is replaced, which drops its session). Not sooner: a live server
+  whose host does not answer sends only its passive keepalive, after 10 s,
+  and the session its other connections use must outlast that. A restarted
+  server is reached again once TCP next retries after that. A handshake
+  left unanswered for 15 s -- a keepalive's or a rekey's, with no data
+  waiting -- shows the server as not answering, and `thinkterm wireguard up`
+  on a tunnel already on starts a new handshake with each server.
+- A connection asks the holder for the configuration it was dialled with
+  (the revision of its last import, which turning the tunnel on, off or up
+  leaves alone): after an import that changes it, one in flight is refused
+  rather than made through the new one.
+- The tunnels are held by `thinkterm-tailnet`, beside the tailnet's node,
+  under a lock of their own (`wireguard-tunnels.lock`) and on a socket of
+  their own (`wireguard.sock`), asked with the same line protocol as the
+  node's. The mux server keeps the program running while the tailnet or a
+  tunnel is on (`keep_node_also_while`).
+- A host selects a tunnel by name: `thinkterm_network wireguard` with
+  `thinkterm_wireguard <name>`. Hosts are not matched to tunnels by address,
+  as the plan had it for phones.
+- Several configurations, each by name. No QR codes and no DNS yet; a key
+  pair is made with `thinkterm wireguard genkey`, not in the app.
+
+Tested against the Linux kernel's WireGuard in a user and network namespace
+of the test's own (`thinkterm-wireguard/tests/kernel.rs`, configuring the
+kernel side over netlink rather than with `wg`): TCP both ways over IPv4 and
+IPv6 with the server's MTU above the tunnel's, a pre-shared key that matches
+and one that does not, a persistent keepalive, a server that restarts, and
+(with `--ignored`) a connection kept across the key renewal after two
+minutes. `thinkterm-tailnet-node/tests/wireguard.rs` runs the whole way: a
+tunnel saved in the settings, brought up by `thinkterm-tailnet`, and a
+connection asked of it as an SSH session asks.
+
+Not yet: the phones (`thinkterm-mobile`), QR import, DNS, roaming of the
+tunnel's own address, and a check on macOS and Windows themselves (Windows
+is cross-compiled only).
 
 ## Summary
 

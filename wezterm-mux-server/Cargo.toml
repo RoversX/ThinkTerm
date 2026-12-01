@@ -20,7 +20,7 @@ default = ["tailnet"]
 # Joining a tailnet with no Tailscale app installed (thinkterm-tailnet): the
 # server keeps `thinkterm-tailnet` running, which holds the machine's node in
 # a process of its own (see thinkterm-tailnet-node).
-tailnet = ["dep:thinkterm-tailnet"]
+tailnet = ["dep:thinkterm-tailnet", "dep:thinkterm-wireguard"]
 # OpenSSL built in rather than the host's: the Linux server made for hosts
 # whose own is 1.1 (see install.sh). Cargo unifies features, so everything
 # built alongside this server in one `cargo build` gets the same OpenSSL.
@@ -28,6 +28,8 @@ vendored-openssl = ["openssl/vendored"]
 
 [dependencies]
 thinkterm-tailnet = { workspace = true, optional = true }
+# WireGuard tunnels, held by the same thinkterm-tailnet.
+thinkterm-wireguard = { workspace = true, optional = true }
 thinkterm-import-herdr.workspace = true
 thinkterm-import.workspace = true
 anyhow.workspace = true

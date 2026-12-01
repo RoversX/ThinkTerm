@@ -1197,6 +1197,7 @@ impl SettingsSection {
                 "Tailscale",
                 "Tailnet",
                 "Headscale",
+                "WireGuard",
                 "VPN",
                 "Auth Key",
                 "Control Server",

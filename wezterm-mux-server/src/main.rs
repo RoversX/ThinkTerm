@@ -489,8 +489,10 @@ async fn async_run(
     // machines wait for this server's own (see keep_tailnet_node).
     #[cfg(feature = "tailnet")]
     {
-        // Through the node of whichever process here holds it.
+        // Through the node of whichever process here holds it, and its
+        // WireGuard tunnels.
         thinkterm_tailnet::use_for_ssh_in_server();
+        thinkterm_wireguard::use_for_ssh_in_server();
         if took_over {
             thinkterm_tailnet::will_hold();
         }
@@ -669,6 +671,8 @@ async fn async_run(
 /// tailnet up` said to.
 #[cfg(feature = "tailnet")]
 fn keep_tailnet_node() {
+    // It holds the WireGuard tunnels too, and runs while any is on.
+    thinkterm_tailnet::keep_node_also_while(thinkterm_wireguard::wanted);
     thinkterm_tailnet::keep_node();
 }
 

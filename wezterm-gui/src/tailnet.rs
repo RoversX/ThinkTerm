@@ -249,6 +249,21 @@ mod imp {
         thinkterm_tailnet::SUPPORTED
     }
 
+    /// The ways SSH connections go over the tailnet and through the
+    /// WireGuard tunnels, and where the tunnels' configurations are read
+    /// (`thinkterm_wireguard::use_for_ssh`). Before any saved host's domain
+    /// is made (`register_saved_hosts`): one made before them would keep
+    /// the passwords of a host on a tunnel for no configuration of it, and
+    /// none would ever be given. Nothing starts with them; `start` does
+    /// that, later.
+    pub fn register_ssh_ways() {
+        if !available() {
+            return;
+        }
+        thinkterm_tailnet::use_for_ssh();
+        thinkterm_wireguard::use_for_ssh();
+    }
+
     /// From now on: try the tailnet first for every new SSH connection, and
     /// keep a mux server running to hold the node while the tailnet is on.
     /// A host that is not one of the tailnet's machines, or one asked for
@@ -257,13 +272,16 @@ mod imp {
         if !available() {
             return;
         }
-        thinkterm_tailnet::use_for_ssh();
+        register_ssh_ways();
         let spawned = std::thread::Builder::new()
             .name("tailnet-launch".into())
             .spawn(|| {
                 seed_settings();
                 std::thread::sleep(LAUNCH_WAIT);
-                if thinkterm_tailnet::load_summary().is_ok_and(|settings| settings.enabled) {
+                // The same program holds the WireGuard tunnels.
+                if thinkterm_tailnet::load_summary().is_ok_and(|settings| settings.enabled)
+                    || thinkterm_wireguard::wanted()
+                {
                     ensure_server();
                 }
             });
@@ -291,7 +309,7 @@ mod imp {
     /// local sessions start theirs; tried at most every SERVER_RETRY. One
     /// started here is not this app's to stop: it holds the node for every
     /// ThinkTerm process on the machine.
-    fn ensure_server() {
+    pub fn ensure_server() {
         static TRIED: Mutex<Option<Instant>> = Mutex::new(None);
         {
             let mut tried = TRIED.lock().unwrap();
@@ -693,6 +711,7 @@ mod imp {
     pub fn available() -> bool {
         false
     }
+    pub fn register_ssh_ways() {}
     pub fn start() {}
     pub fn view() -> View {
         View::default()

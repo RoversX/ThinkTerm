@@ -2,9 +2,10 @@
 
 ThinkTerm can join a tailnet by itself, Tailscale's or a Headscale server's,
 without the Tailscale app: `thinkterm tailnet up`, or the Tailscale group in
-Remote Hosts. It runs in `thinkterm-tailnet`, a background program of its own,
-as your user, without administrator rights. This page says what it keeps, what
-it lets in, and where it differs from Tailscale's own client.
+Remote Hosts. It runs in `thinkterm-tailnet`, the background program that also
+holds the [WireGuard tunnels](wireguard.md), as your user, without
+administrator rights. This page says what it keeps, what it lets in, and where
+it differs from Tailscale's own client.
 
 ## What it keeps
 

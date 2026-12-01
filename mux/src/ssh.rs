@@ -127,8 +127,20 @@ pub fn way_of(config: &ConfigMap) -> Option<Vec<String>> {
     }
     let dialed = hops.first().unwrap_or(config);
     let get = |key: &str| dialed.get(key).map(String::as_str);
+    let network = match get(wezterm_ssh::NETWORK).unwrap_or("system") {
+        // The same name through another tunnel can be another machine, and
+        // so can the same tunnel set up again for another server: its
+        // configuration counts, as the dial holds to it. One not known --
+        // no such tunnel, or none read -- is no way passwords are kept for.
+        "wireguard" => format!(
+            "wireguard {} {}",
+            get(wezterm_ssh::WIREGUARD_TUNNEL).map_or("", str::trim),
+            wezterm_ssh::wireguard_revision(dialed)?
+        ),
+        network => network.to_string(),
+    };
     let mut way = vec![
-        format!("network {}", get(wezterm_ssh::NETWORK).unwrap_or("system")),
+        format!("network {network}"),
         format!("proxycommand {}", get("proxycommand").unwrap_or("none")),
     ];
     way.extend(hops.iter().map(resolved_endpoint));
@@ -680,6 +692,9 @@ fn dialing_config(ssh_dom: &SshDomain, backend: &str) -> anyhow::Result<ConfigMa
         }
         wezterm_ssh::set_jump_hosts(&mut config, &chain);
     }
+    // A tunnel's configuration as it is now: what passwords are kept for
+    // names it (`way_of`), and the dial goes through it alone.
+    wezterm_ssh::pin_wireguard_revisions(&mut config);
     Ok(config)
 }
 
@@ -2189,6 +2204,46 @@ mod tests {
             let given = kept.clone().for_attempt(&moved);
             assert_eq!(given.for_prompt(None), None, "{option} {value}");
         }
+
+        // Through a tunnel, they go only through the configuration of it
+        // they were kept for: set up again for another server under the
+        // same name, it is another way.
+        let tunnel = |revision: &str| {
+            let mut config = attempt.clone();
+            config.remove("proxycommand");
+            for (key, value) in [
+                (wezterm_ssh::NETWORK, "wireguard"),
+                (wezterm_ssh::WIREGUARD_TUNNEL, "home"),
+                (wezterm_ssh::WIREGUARD_REVISION, revision),
+            ] {
+                config.insert(key.to_string(), value.to_string());
+            }
+            config
+        };
+        let through = StoredPasswords {
+            way: way_of(&tunnel("3")),
+            ..kept.clone()
+        };
+        assert_eq!(
+            through.clone().for_attempt(&tunnel("3")).for_prompt(None),
+            Some("host secret")
+        );
+        assert_eq!(through.for_attempt(&tunnel("4")).for_prompt(None), None);
+        // A tunnel whose configuration is not known -- none such, none read -- is no way
+        // passwords are kept for: none is given, there or anywhere.
+        let mut unknown = tunnel("3");
+        unknown.remove(wezterm_ssh::WIREGUARD_REVISION);
+        assert_eq!(way_of(&unknown), None);
+        let unbound = StoredPasswords {
+            way: way_of(&unknown),
+            ..kept.clone()
+        };
+        assert_eq!(unbound.clone().for_attempt(&unknown).for_prompt(None), None);
+        unknown.insert(
+            wezterm_ssh::WIREGUARD_REVISION.to_string(),
+            "garbled".to_string(),
+        );
+        assert_eq!(way_of(&unknown), None);
 
         // Kept for a way that could not be worked out, they go no way.
         let nowhere = StoredPasswords {

@@ -45,12 +45,29 @@ mod proxy;
 ))]
 pub use holder::{follow, is_following, is_off};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub use keeper::{keep_node, will_hold};
+pub use keeper::{keep_node, keep_node_also_while, will_hold};
 pub use settings::{
     load, load_summary, served_ports, Settings, Summary, MAX_SERVED_PORTS, SSH_PORT,
 };
-pub(crate) use status::Family;
+pub use status::Family;
 pub use status::{read_live_report, Peer, Report, Status};
+
+/// What the machine's other networks share with the tailnet: WireGuard's
+/// tunnels (thinkterm-wireguard) are held by the same process, reached the
+/// same way, on a socket of their own beside the tailnet's, and kept in
+/// files beside its settings, private to this user the same way.
+pub mod shared {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub use crate::keeper::wait_out_takeover;
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub use crate::proxy::{ask_with, widen, Asked};
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub use crate::settings::{stamp, Stamp};
+    pub use crate::settings::{check_writer_of, create_private_dir, write_private};
+    pub use crate::status::{family, process_is_running, socket_answers};
+    #[cfg(windows)]
+    pub use crate::windows::is_this_users;
+}
 
 /// Nothing to hold where the library does not run.
 #[cfg(all(
@@ -82,6 +99,12 @@ pub fn is_following() -> bool {
 /// Nothing to keep running where the library does not run.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn keep_node() {}
+
+/// Nothing else to keep running for where the library does not run.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn keep_node_also_while(wanted: fn() -> bool) {
+    let _ = wanted;
+}
 
 /// Nothing to take over where the library does not run.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

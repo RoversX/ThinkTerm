@@ -23,9 +23,11 @@ use std::sync::Arc;
 use wezterm_ssh::{Session, SessionEvent};
 
 pub use thinkterm_core::ssh_hosts::{
-    default_mosh_server_command, parse_other_addresses, HostIcon, ShellIntegrationFailure,
-    SshHostEntry, SshHostId, SshHostSource, SshHostSpec, SshNetwork, DEFAULT_MOSH_SERVER_COMMAND,
+    connect_domain_name, default_mosh_server_command, parse_other_addresses, HostIcon,
+    ShellIntegrationFailure, SshHostEntry, SshHostId, SshHostSource, SshHostSpec, SshNetwork,
+    DEFAULT_MOSH_SERVER_COMMAND,
 };
+use thinkterm_core::ssh_hosts::{TAILNET_CONNECT_PREFIX, WIREGUARD_CONNECT_PREFIX};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct SshHostRecord {
@@ -583,16 +585,46 @@ pub fn build_mosh_args(spec: &SshHostSpec) -> Vec<String> {
     args
 }
 
+/// The network ~/.ssh/config keeps a host of its own to, and the tunnel
+/// with WireGuard's: what a saved copy of it is to go by, since a saved
+/// host goes by its form alone. The system's when it says none; an error
+/// when it names one that cannot be followed -- an unknown network, a
+/// tunnel with no name -- or cannot be read, as the host itself would not
+/// connect then, and its copy is not to go another way.
+pub fn network_in_ssh_config(spec: &SshHostSpec) -> Result<(SshNetwork, Option<String>)> {
+    let config =
+        mux::ssh::ssh_domain_to_ssh_config(&thinkterm_core::ssh_hosts::build_ssh_domain(spec))?;
+    network_of(&config)
+}
+
+/// The network a resolved ssh config names (`thinkterm_network`), and the
+/// tunnel (`thinkterm_wireguard`).
+fn network_of(config: &wezterm_ssh::ConfigMap) -> Result<(SshNetwork, Option<String>)> {
+    Ok(match wezterm_ssh::Network::from_config(config)? {
+        wezterm_ssh::Network::System => (SshNetwork::System, None),
+        wezterm_ssh::Network::Tailnet => (SshNetwork::Tailnet, None),
+        wezterm_ssh::Network::WireGuard(tunnel) => (SshNetwork::WireGuard, Some(tunnel)),
+    })
+}
+
 fn check_mosh_network(spec: &SshHostSpec) -> Result<()> {
-    if spec.network == SshNetwork::Tailnet {
+    let config =
+        mux::ssh::ssh_domain_to_ssh_config(&thinkterm_core::ssh_hosts::build_ssh_domain(spec))
+            .context("resolving the network for Mosh")?;
+    // The network picked here, or the one the ssh config keeps the host to.
+    let network = config.get(wezterm_ssh::NETWORK).map(String::as_str);
+    if spec.network == SshNetwork::Tailnet || network == Some("tailnet") {
         bail!(crate::i18n::tr("ssh-error-tailnet-mosh"));
+    }
+    // mosh-client would reach the host's address over the system network,
+    // outside the tunnel the host is kept to.
+    if spec.network == SshNetwork::WireGuard || network == Some("wireguard") {
+        bail!(crate::i18n::tr("ssh-error-wireguard-mosh"));
     }
     // mosh-client reaches the host itself over UDP: no jump host carries
     // it, whether picked here or named by the ssh config or the host's own
     // options.
-    let through = spec.jump_host.is_some()
-        || mux::ssh::ssh_domain_to_ssh_config(&thinkterm_core::ssh_hosts::build_ssh_domain(spec))
-            .is_ok_and(|config| wezterm_ssh::has_jump_hosts(&config));
+    let through = spec.jump_host.is_some() || wezterm_ssh::has_jump_hosts(&config);
     if through {
         bail!(crate::i18n::tr("ssh-error-jump-mosh"));
     }
@@ -948,6 +980,11 @@ fn refresh_ssh_domain_among(spec: &SshHostSpec, hosts: &[SshHostEntry]) -> Resul
 /// connection is established lazily by the domain's `spawn_pane`, so this is
 /// cheap and does not block on the network.
 pub fn ensure_ssh_domain_registered(spec: &SshHostSpec) -> Result<String> {
+    if spec.from_ssh_config {
+        // One whose network cannot be followed goes no way, rather than
+        // into a domain of the same name that goes the system's.
+        network_in_ssh_config(spec).with_context(|| format!("{} in ~/.ssh/config", spec.label))?;
+    }
     let name = ssh_domain_name(spec);
     if spec.jump_host.is_some() {
         // The way there as the saved hosts have it now: one registered
@@ -983,23 +1020,14 @@ pub fn register_saved_hosts() {
     }
 }
 
-/// What a host on the embedded tailnet names its ThinkTerm Connect domain
-/// after: its address, so that saving it on the other network makes a new
-/// domain rather than finding the old one, connected the old way.
-const TAILNET_CONNECT_PREFIX: &str = "tailnet:";
-
-pub fn connect_domain_name(spec: &SshHostSpec) -> String {
-    match spec.network {
-        SshNetwork::System => spec.label.clone(),
-        SshNetwork::Tailnet => format!("{TAILNET_CONNECT_PREFIX}{}", endpoint(spec)),
-    }
-}
-
 /// What a ThinkTerm Connect domain is called on screen: the name of the host
-/// it belongs to. Only a domain of the embedded tailnet is named otherwise,
-/// and only a host saved here can be on it -- `~/.ssh/config` has none.
+/// it belongs to. Only a domain of the embedded tailnet or a WireGuard
+/// tunnel is named otherwise, and only a host saved here can be on one --
+/// `~/.ssh/config` has none.
 pub fn connect_domain_label(domain_name: &str) -> String {
-    if domain_name.starts_with(TAILNET_CONNECT_PREFIX) {
+    if domain_name.starts_with(TAILNET_CONNECT_PREFIX)
+        || domain_name.starts_with(WIREGUARD_CONNECT_PREFIX)
+    {
         if let Ok(store) = host_store() {
             let specs = store.hosts.iter().map(|record| &record.spec);
             if let Some(label) = label_for_connect_domain(specs, domain_name) {
@@ -1313,13 +1341,36 @@ fn system_ssh_config_path() -> PathBuf {
 pub fn list_system_hosts() -> Vec<SshHostEntry> {
     let path = system_ssh_config_path();
     match parse_system_ssh_config(&path) {
-        Ok(hosts) => hosts,
+        Ok(mut hosts) => {
+            keep_to_their_networks(&mut hosts);
+            hosts
+        }
         Err(err) => {
             log::debug!(
                 "failed to read system SSH config {}: {err:#}",
                 path.display()
             );
             vec![]
+        }
+    }
+}
+
+/// Each of `~/.ssh/config`'s hosts with the network its block keeps it to
+/// (`thinkterm_network`, `thinkterm_wireguard`), read once for them all: a
+/// host on a tunnel is named for it (`ssh_domain_name`), and so is never
+/// taken for a saved host of the same name on the system's network, whose
+/// domain would carry it there. One whose network cannot be followed stays
+/// on none, and is refused when opened (`ensure_ssh_domain_registered`).
+fn keep_to_their_networks(hosts: &mut [SshHostEntry]) {
+    if hosts.is_empty() {
+        return;
+    }
+    let mut ssh_config = wezterm_ssh::Config::new();
+    ssh_config.add_default_config_files();
+    for entry in hosts {
+        if let Ok((network, tunnel)) = network_of(&ssh_config.for_host(&entry.spec.host)) {
+            entry.spec.network = network;
+            entry.spec.wireguard_tunnel = tunnel;
         }
     }
 }
@@ -1357,6 +1408,7 @@ fn parse_system_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
                 port: block.port,
                 other_addresses: Vec::new(),
                 network: Default::default(),
+                wireguard_tunnel: None,
                 username: block.user.clone(),
                 identity_file: block.identity_file.clone(),
                 password: None,
@@ -1374,6 +1426,7 @@ fn parse_system_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
                 files_auto_connect: false,
                 icon: None,
                 jump_host: None,
+                from_ssh_config: true,
             };
             out.push(SshHostEntry {
                 id: system_host_id(&alias),
@@ -1476,6 +1529,10 @@ pub fn host_id_for_host(spec: &SshHostSpec) -> SshHostId {
     let key = match spec.network {
         SshNetwork::System => key,
         SshNetwork::Tailnet => format!("tailnet:{key}"),
+        SshNetwork::WireGuard => format!(
+            "wireguard:{}:{key}",
+            spec.wireguard_tunnel.as_deref().unwrap_or("")
+        ),
     };
     format!("ssh-{:x}", fnv1a(&key))
 }
@@ -1687,6 +1744,116 @@ mod tests {
     }
 
     #[test]
+    fn a_host_kept_to_a_tunnel_in_the_ssh_config_says_which() {
+        let config = |pairs: &[(&str, &str)]| -> wezterm_ssh::ConfigMap {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            super::network_of(&config(&[
+                (wezterm_ssh::NETWORK, "wireguard"),
+                (wezterm_ssh::WIREGUARD_TUNNEL, " home "),
+            ]))
+            .unwrap(),
+            (SshNetwork::WireGuard, Some("home".to_string()))
+        );
+        assert_eq!(
+            super::network_of(&config(&[(wezterm_ssh::NETWORK, "tailnet")])).unwrap(),
+            (SshNetwork::Tailnet, None)
+        );
+        assert_eq!(
+            super::network_of(&config(&[])).unwrap(),
+            (SshNetwork::System, None)
+        );
+        // One that cannot be followed is not taken for the system's: a
+        // copy of the host would go a way the host itself never does.
+        for broken in [
+            config(&[(wezterm_ssh::NETWORK, "wiregaurd")]),
+            config(&[(wezterm_ssh::NETWORK, "wireguard")]),
+        ] {
+            assert!(super::network_of(&broken).is_err(), "{:?}", broken);
+        }
+    }
+
+    /// A saved host on a tunnel gives its password over the tunnel's
+    /// configuration it was bound to. Set up again, the tunnel gets a new
+    /// one, and the password is held back from it -- by a connection made
+    /// before and a new one alike -- until the host is saved again (or
+    /// ThinkTerm starts again), as from any way there that changed.
+    #[test]
+    fn a_tunnel_set_up_again_holds_its_hosts_password_back_until_saved() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static REVISION: AtomicU64 = AtomicU64::new(7);
+        wezterm_ssh::set_wireguard_revisions(Some(std::sync::Arc::new(|name: &str| {
+            (name == "rebound").then(|| REVISION.load(Ordering::SeqCst))
+        })));
+        // The resolver is the process's: gone with the test, however it ends, so that no other
+        // test meets it.
+        struct Unset;
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                wezterm_ssh::set_wireguard_revisions(None);
+            }
+        }
+        let _unset = Unset;
+        let mut spec = spec_with_options(HashMap::new());
+        spec.host = "10.0.0.5".into();
+        spec.network = SshNetwork::WireGuard;
+        spec.wireguard_tunnel = Some("rebound".into());
+        spec.password = Some("pw".into());
+        let hosts = vec![SshHostEntry {
+            id: "ssh-rebound-test".into(),
+            source: SshHostSource::ThinkTerm,
+            spec: spec.clone(),
+        }];
+        let given = |connection: &SshConnectionConfig| {
+            let (_, passwords) = connection.resolve_attempt().unwrap();
+            passwords.for_prompt(None).map(str::to_string)
+        };
+        let before = connection_among(&spec, &hosts).unwrap();
+        assert_eq!(given(&before).as_deref(), Some("pw"));
+
+        REVISION.store(8, Ordering::SeqCst);
+        assert_eq!(given(&before), None, "made before");
+        let after = connection_among(&spec, &hosts).unwrap();
+        assert_eq!(given(&after), None, "made after, until saved again");
+
+        rebind_saved_passwords("ssh-rebound-test", "ssh-rebound-test", &hosts);
+        let saved = connection_among(&spec, &hosts).unwrap();
+        assert_eq!(
+            given(&saved).as_deref(),
+            Some("pw"),
+            "saved again, bound afresh"
+        );
+        rebind_saved_passwords("ssh-rebound-test", "ssh-rebound-test", &hosts);
+    }
+
+    /// A host `~/.ssh/config` keeps to a tunnel is named for it: never the
+    /// domain of a saved host of the same name on the system's network.
+    #[test]
+    fn a_tunnel_s_host_in_the_ssh_config_is_its_own_domain() {
+        let saved = spec_with_options(HashMap::new());
+        let mut alias = saved.clone();
+        alias.from_ssh_config = true;
+        alias.network = SshNetwork::WireGuard;
+        alias.wireguard_tunnel = Some("home".into());
+        assert_ne!(ssh_domain_name(&alias), ssh_domain_name(&saved));
+    }
+
+    #[test]
+    fn mosh_fallback_requires_a_resolved_route() {
+        let mut spec = spec_with_options(HashMap::new());
+        spec.host = "mosh-route.invalid".into();
+        assert!(build_mosh_fallback_spawn(&spec).is_ok());
+        spec.ssh_options
+            .insert("proxyjump".into(), "jump:invalid-port".into());
+        let error = build_mosh_fallback_spawn(&spec).unwrap_err();
+        assert!(format!("{error:#}").contains("resolving the network for Mosh"));
+    }
+
+    #[test]
     fn a_tailnet_connect_domain_is_shown_by_its_hosts_name() {
         let mut spec = spec_with_options(HashMap::new());
         spec.label = "server-a".into();
@@ -1862,6 +2029,7 @@ mod tests {
             id: id.into(),
             spec: SshHostSpec {
                 jump_host: jump_host.map(str::to_string),
+                from_ssh_config: false,
                 ..spec_with_options(HashMap::new())
             },
         };
@@ -2044,6 +2212,7 @@ Host prod *.internal
             port: None,
             other_addresses: Vec::new(),
             network: Default::default(),
+            wireguard_tunnel: None,
             username: None,
             identity_file: None,
             password: None,
@@ -2061,6 +2230,7 @@ Host prod *.internal
             files_auto_connect: false,
             icon: None,
             jump_host: None,
+            from_ssh_config: false,
         }
     }
 

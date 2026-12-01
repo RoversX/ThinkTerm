@@ -19,6 +19,8 @@ doc = false
 config.workspace = true
 log = { workspace = true, features = ["std"] }
 thinkterm-tailnet = { workspace = true, features = ["node"] }
+# The machine's WireGuard tunnels, held here beside the node.
+thinkterm-wireguard = { workspace = true, features = ["engine"] }
 
 # Watching the process it ends with (see main.rs).
 [target.'cfg(windows)'.dependencies]
@@ -34,6 +36,10 @@ winapi = { workspace = true, features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+wezterm-ssh.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = ["signal"] }

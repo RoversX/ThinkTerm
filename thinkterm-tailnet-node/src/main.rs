@@ -1,12 +1,16 @@
-//! `thinkterm-tailnet`: the machine's node in the tailnet, in a process of its
-//! own. The mux server starts it while the settings turn the tailnet on (see
+//! `thinkterm-tailnet`: the machine's node in the tailnet, and its WireGuard
+//! tunnels, in a process of its own. The mux server starts it while the
+//! settings turn the tailnet or a tunnel on (see
 //! `thinkterm_tailnet::keep_node`), and it holds the node the way the server
 //! once did itself (see `thinkterm_tailnet::follow`): by the node's lock, one
 //! process at a time, answering the machine's other processes on the
-//! tailnet's socket and writing the report they read.
+//! tailnet's socket and writing the report they read. It holds the tunnels
+//! the same way, by a lock and on a socket of their own
+//! (`thinkterm_wireguard::follow`).
 //!
-//! It ends with the process that started it, and once the settings turn the
-//! tailnet off; the server starts it again when the tailnet is on.
+//! It ends with the process that started it, and once the settings turn
+//! the tailnet and every tunnel off; the server starts it again when one is
+//! on.
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::time::Duration;
@@ -28,8 +32,9 @@ fn main() {
     };
     #[cfg(windows)]
     let watched = windows::Parent::watch(parent);
-    log::info!("holding the tailnet's node for process {parent}");
+    log::info!("holding the tailnet's node and the WireGuard tunnels for process {parent}");
     thinkterm_tailnet::follow(|| {});
+    thinkterm_wireguard::follow();
     loop {
         // Already gone by the time this looks is gone all the same: the
         // process is handed to another parent as its own ends.
@@ -42,14 +47,14 @@ fn main() {
             log::info!("process {parent}, which started this, has gone");
             break;
         }
-        if thinkterm_tailnet::is_off() {
-            log::info!("the tailnet is off");
+        if thinkterm_tailnet::is_off() && thinkterm_wireguard::is_off() {
+            log::info!("the tailnet and every WireGuard tunnel are off");
             break;
         }
         // Ended for good: nothing acts on the settings any more. Started
         // anew by the mux server, it does again.
-        if !thinkterm_tailnet::is_following() {
-            log::error!("the thread that follows the settings has ended");
+        if !thinkterm_tailnet::is_following() || !thinkterm_wireguard::is_following() {
+            log::error!("a thread that follows the settings has ended");
             std::process::exit(1);
         }
         std::thread::sleep(WATCH);

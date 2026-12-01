@@ -13,6 +13,8 @@ pub type SshHostId = String;
 /// wezterm-ssh's `OTHER_ADDRESSES`.
 pub const OTHER_ADDRESSES_OPTION: &str = "thinkterm_other_addresses";
 pub const NETWORK_OPTION: &str = "thinkterm_network";
+/// With the WireGuard network: which tunnel, by name.
+pub const WIREGUARD_OPTION: &str = "thinkterm_wireguard";
 pub const DEFAULT_MOSH_SERVER_COMMAND: &str = "mosh-server new -s -l LANG=en_US.UTF-8";
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -21,6 +23,10 @@ pub enum SshNetwork {
     #[default]
     System,
     Tailnet,
+    /// A WireGuard tunnel of ThinkTerm's own: which one is the host's
+    /// `wireguard_tunnel`.
+    #[serde(rename = "wireguard")]
+    WireGuard,
 }
 
 impl SshNetwork {
@@ -28,6 +34,7 @@ impl SshNetwork {
         match self {
             Self::System => "system",
             Self::Tailnet => "tailnet",
+            Self::WireGuard => "wireguard",
         }
     }
 }
@@ -104,6 +111,10 @@ pub struct SshHostSpec {
     pub host: String,
     #[serde(default)]
     pub network: SshNetwork,
+    /// The WireGuard tunnel the host is reached through, by name, when its
+    /// network is WireGuard's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_tunnel: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
     /// Other addresses the host answers at -- a LAN name, a Tailscale name,
@@ -171,6 +182,11 @@ pub struct SshHostSpec {
     /// host sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_host: Option<SshHostId>,
+    /// Read from ~/.ssh/config rather than saved here: the network is its
+    /// block's there to pick (`thinkterm_network`), and nothing is written
+    /// over it. Never stored.
+    #[serde(skip)]
+    pub from_ssh_config: bool,
 }
 
 /// Why setting a host's shell integration up failed.
@@ -295,6 +311,7 @@ pub fn parse_system_ssh_config(content: &str) -> Vec<SshHostEntry> {
                     port: block.port,
                     other_addresses: Vec::new(),
                     network: Default::default(),
+                    wireguard_tunnel: None,
                     username: block.user.clone(),
                     identity_file: block.identity_file.clone(),
                     password: None,
@@ -312,6 +329,7 @@ pub fn parse_system_ssh_config(content: &str) -> Vec<SshHostEntry> {
                     files_auto_connect: false,
                     icon: None,
                     jump_host: None,
+                    from_ssh_config: true,
                 },
             });
         }
@@ -401,6 +419,37 @@ pub fn ssh_domain_name(spec: &SshHostSpec) -> String {
     match spec.network {
         SshNetwork::System => format!("ssh:{}", endpoint(spec)),
         SshNetwork::Tailnet => format!("ssh:tailnet:{}", endpoint(spec)),
+        SshNetwork::WireGuard => format!(
+            "ssh:wireguard:{}:{}",
+            spec.wireguard_tunnel.as_deref().unwrap_or(""),
+            endpoint(spec)
+        ),
+    }
+}
+
+/// What a host on the embedded tailnet names its ThinkTerm Connect domain
+/// after: its address, so that saving it on the other network makes a new
+/// domain rather than finding the old one, connected the old way.
+pub const TAILNET_CONNECT_PREFIX: &str = "tailnet:";
+
+/// The same for a host reached through a WireGuard tunnel: the tunnel's
+/// name and the host's address, as two tunnels can reach two machines at
+/// one address.
+pub const WIREGUARD_CONNECT_PREFIX: &str = "wireguard:";
+
+/// The name of a host's ThinkTerm Connect domain: its label on the system's
+/// network, else its network's and its address (above). The desktop and
+/// the TUI name them alike, so that hosts on two tunnels at one address are
+/// two domains in both.
+pub fn connect_domain_name(spec: &SshHostSpec) -> String {
+    match spec.network {
+        SshNetwork::System => spec.label.clone(),
+        SshNetwork::Tailnet => format!("{TAILNET_CONNECT_PREFIX}{}", endpoint(spec)),
+        SshNetwork::WireGuard => format!(
+            "{WIREGUARD_CONNECT_PREFIX}{}:{}",
+            spec.wireguard_tunnel.as_deref().unwrap_or(""),
+            endpoint(spec)
+        ),
     }
 }
 
@@ -432,7 +481,20 @@ pub fn build_ssh_domain(spec: &SshHostSpec) -> SshDomain {
         .iter()
         .map(|(key, value)| (key.to_lowercase(), value.clone()))
         .collect::<HashMap<_, _>>();
-    ssh_option.insert(NETWORK_OPTION.into(), spec.network.as_str().into());
+    // A saved host goes the way its Network picker says, the system's
+    // included, over a `Host *` line in the ssh config or one typed into
+    // its options (the form refuses those). A host from ~/.ssh/config goes
+    // the way its block there says: one kept to a tunnel stays on it.
+    if !spec.from_ssh_config {
+        ssh_option.remove(NETWORK_OPTION);
+        ssh_option.remove(WIREGUARD_OPTION);
+        ssh_option.insert(NETWORK_OPTION.into(), spec.network.as_str().into());
+        if spec.network == SshNetwork::WireGuard {
+            if let Some(tunnel) = &spec.wireguard_tunnel {
+                ssh_option.insert(WIREGUARD_OPTION.into(), tunnel.clone());
+            }
+        }
+    }
     if let Some(identity) = &spec.identity_file {
         if !identity.trim().is_empty() {
             ssh_option.insert("identityfile".into(), identity.clone());
@@ -597,6 +659,26 @@ mod tests {
         }
     }
 
+    /// Two hosts at one address on two tunnels, saved under one name, are
+    /// two Connect domains, where the desktop and the TUI name them alike.
+    #[test]
+    fn hosts_at_one_address_on_two_tunnels_are_two_domains() {
+        let on = |tunnel: &str| {
+            let mut spec = entry("lab", "10.0.0.5", None).spec;
+            spec.network = SshNetwork::WireGuard;
+            spec.wireguard_tunnel = Some(tunnel.to_string());
+            spec
+        };
+        assert_ne!(
+            connect_domain_name(&on("home")),
+            connect_domain_name(&on("work"))
+        );
+        assert_eq!(
+            connect_domain_name(&entry("lab", "10.0.0.5", None).spec),
+            "lab"
+        );
+    }
+
     #[test]
     fn the_jump_host_limit_is_the_connections() {
         assert_eq!(MAX_JUMP_HOSTS, wezterm_ssh::MAX_JUMP_HOSTS);
@@ -686,6 +768,30 @@ mod tests {
     }
 
     #[test]
+    fn a_host_on_wireguard_names_its_tunnel_and_only_then() {
+        let mut spec = serde_json::from_value::<SshHostSpec>(
+            serde_json::json!({"label": "box", "host": "10.0.0.5"}),
+        )
+        .unwrap();
+        spec.network = SshNetwork::WireGuard;
+        spec.wireguard_tunnel = Some("home".into());
+        let dom = build_ssh_domain(&spec);
+        assert_eq!(dom.ssh_option[NETWORK_OPTION], "wireguard");
+        assert_eq!(dom.ssh_option[WIREGUARD_OPTION], "home");
+        assert_eq!(WIREGUARD_OPTION, wezterm_ssh::WIREGUARD_TUNNEL);
+        assert_eq!(ssh_domain_name(&spec), "ssh:wireguard:home:10.0.0.5");
+        let saved = serde_json::to_string(&spec).unwrap();
+        assert!(saved.contains(r#""network":"wireguard""#), "{saved}");
+        assert_eq!(serde_json::from_str::<SshHostSpec>(&saved).unwrap(), spec);
+        // Moved back to the system network, a tunnel typed by hand goes.
+        spec.network = SshNetwork::System;
+        spec.ssh_options
+            .insert(WIREGUARD_OPTION.into(), "home".into());
+        let dom = build_ssh_domain(&spec);
+        assert!(!dom.ssh_option.contains_key(WIREGUARD_OPTION));
+    }
+
+    #[test]
     fn a_saved_host_selects_one_network_for_all_its_addresses() {
         assert_eq!(NETWORK_OPTION, wezterm_ssh::NETWORK);
         let mut spec: SshHostSpec = serde_json::from_value(serde_json::json!({
@@ -693,8 +799,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(spec.network, SshNetwork::System);
+        // The system's network is picked too, over one typed into its
+        // options or a `Host *` line in the ssh config.
+        spec.ssh_options
+            .insert(NETWORK_OPTION.into(), "tailnet".into());
         let system = build_ssh_domain(&spec);
         assert_eq!(system.ssh_option[NETWORK_OPTION], "system");
+        // A host from ~/.ssh/config goes the way its block there says.
+        let mut listed = spec.clone();
+        listed.ssh_options.clear();
+        listed.from_ssh_config = true;
+        assert!(!build_ssh_domain(&listed)
+            .ssh_option
+            .contains_key(NETWORK_OPTION));
+        assert!(
+            parse_system_ssh_config("Host lab\n  HostName 10.0.0.5\n")[0]
+                .spec
+                .from_ssh_config
+        );
         spec.network = SshNetwork::Tailnet;
         spec.other_addresses.push("server-a.example.ts.net".into());
         spec.ssh_options
@@ -805,6 +927,7 @@ mod tests {
             port: Some(22),
             other_addresses: Vec::new(),
             network: Default::default(),
+            wireguard_tunnel: None,
             username: Some("root".into()),
             identity_file: None,
             password: None,
@@ -822,6 +945,7 @@ mod tests {
             files_auto_connect: false,
             icon: None,
             jump_host: None,
+            from_ssh_config: false,
         };
         assert_eq!(ssh_domain_name(&spec), "ssh:root@example.test");
         assert_eq!(build_ssh_domain(&spec).remote_address, "example.test:22");

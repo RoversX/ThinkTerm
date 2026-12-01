@@ -452,29 +452,40 @@ impl SessionInner {
         }
         let hops = crate::jump::hops_for(&self.config)?;
         if !hops.is_empty() {
-            // Over the embedded tailnet alone means all the way there, and
-            // only the first hop is dialed: each one after it is reached
-            // through the one before, over that one's own network. Seen to
-            // for the whole way before anything is dialed.
-            let kept_to_tailnet = |config: &ConfigMap| {
-                config.get(crate::through::NETWORK).map(String::as_str) == Some("tailnet")
+            // Over the embedded tailnet, or a WireGuard tunnel, alone means
+            // all the way there, and only the first hop is dialed: each one
+            // after it is reached through the one before, over that one's
+            // own network. Seen to for the whole way before anything is
+            // dialed.
+            let kept_to = |config: &ConfigMap| match config
+                .get(crate::through::NETWORK)
+                .map(String::as_str)
+            {
+                Some("tailnet") => Some("the built-in tailnet".to_string()),
+                Some("wireguard") => Some(format!(
+                    "the WireGuard tunnel {}",
+                    config
+                        .get(crate::through::WIREGUARD_TUNNEL)
+                        .map_or("", String::as_str)
+                )),
+                _ => None,
             };
-            if kept_to_tailnet(&self.config) {
+            if let Some(network) = kept_to(&self.config) {
                 anyhow::bail!(
-                    "{hostname} is to be reached over the built-in tailnet, which no jump host \
-                     on the way would keep to; reach it directly, or over the system network"
+                    "{hostname} is to be reached over {network}, which no jump host on the \
+                     way would keep to; reach it directly, or over the system network"
                 );
             }
-            if let Some((index, hop)) = hops
+            if let Some((index, network)) = hops
                 .iter()
                 .enumerate()
                 .skip(1)
-                .find(|(_, hop)| kept_to_tailnet(hop))
+                .find_map(|(index, hop)| kept_to(hop).map(|network| (index, network)))
             {
                 anyhow::bail!(
-                    "jump host {} is to be reached over the built-in tailnet, which the jump \
-                     host before it would not keep to",
-                    JumpHop::new(index, hop)
+                    "jump host {} is to be reached over {network}, which the jump host before \
+                     it would not keep to",
+                    JumpHop::new(index, &hops[index])
                 );
             }
             let (socket, chain, reached) =

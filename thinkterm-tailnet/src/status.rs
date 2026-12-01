@@ -8,7 +8,7 @@ use std::path::PathBuf;
 pub use thinkterm_tailnet_engine::{Family, Peer, Status};
 
 /// AddressFamily in the SSH config, as the node takes it.
-pub(crate) fn family(family: wezterm_ssh::AddressFamily) -> Family {
+pub fn family(family: wezterm_ssh::AddressFamily) -> Family {
     match family {
         wezterm_ssh::AddressFamily::Any => Family::Any,
         wezterm_ssh::AddressFamily::Inet => Family::V4,
@@ -43,7 +43,10 @@ pub struct Report {
 }
 
 /// Scoped to the build profile like the mux server's socket, so a debug
-/// build's report never stands in for the release server's.
+/// build's report never stands in for the release server's. The name the
+/// releases before have, so that an app and a server from either side of
+/// an update read each other's: the runtime folder is not the one the
+/// settings' `tailnet.json` is in.
 pub(crate) fn report_path() -> PathBuf {
     config::RUNTIME_DIR.join(config::runtime_file_name("tailnet.json"))
 }
@@ -76,15 +79,9 @@ fn holds_node(status: &Status) -> bool {
 /// Whether the process holding the node listens on its socket (see
 /// crate::proxy), which it does for as long as it holds it.
 fn node_answers() -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        crate::settings::socket_path()
-            .is_ok_and(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
-    }
-    #[cfg(windows)]
-    {
-        crate::settings::socket_path()
-            .is_ok_and(|path| wezterm_uds::UnixStream::connect(path).is_ok())
+        crate::settings::socket_path().is_ok_and(|path| socket_answers(&path))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -92,7 +89,26 @@ fn node_answers() -> bool {
     }
 }
 
-fn process_is_running(pid: u32) -> bool {
+/// Whether a holder accepts connections on its local socket, within a
+/// second: one whose backlog is full, as when it stopped taking them, is
+/// taken not to.
+pub fn socket_answers(path: &std::path::Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        crate::proxy::connect_within(path, std::time::Duration::from_secs(1)).is_some()
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn process_is_running(pid: u32) -> bool {
     #[cfg(unix)]
     {
         use nix::errno::Errno;

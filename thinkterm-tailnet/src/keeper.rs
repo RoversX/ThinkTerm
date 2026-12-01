@@ -48,6 +48,22 @@ static TAKING_OVER: AtomicBool = AtomicBool::new(false);
 
 static KEEPING: OnceLock<()> = OnceLock::new();
 
+/// What else keeps the program running: the machine's WireGuard tunnels,
+/// which it holds too (see [`keep_node_also_while`]).
+static ALSO: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Keeps `thinkterm-tailnet` running while `wanted` says to as well as
+/// while the tailnet is on: another network it holds -- WireGuard's
+/// tunnels. Called before [`keep_node`]; only the first call counts.
+pub fn keep_node_also_while(wanted: fn() -> bool) {
+    let _ = ALSO.set(wanted);
+}
+
+/// Whether anything other than the tailnet wants the program running.
+fn also_wanted() -> bool {
+    ALSO.get().is_some_and(|wanted| wanted())
+}
+
 /// This server takes over from a predecessor, whose `thinkterm-tailnet`
 /// holds the node until the predecessor exits, and calls [`keep_node`]
 /// after that: connections to the tailnet's machines meanwhile wait for the
@@ -59,7 +75,8 @@ pub fn will_hold() {
 }
 
 /// Keeps `thinkterm-tailnet` running while the settings turn the tailnet on,
-/// from a thread of its own. Calling it again does nothing.
+/// or [`keep_node_also_while`] wants it, from a thread of its own. Calling
+/// it again does nothing.
 pub fn keep_node() {
     if KEEPING.set(()).is_err() {
         return;
@@ -87,13 +104,14 @@ pub fn keep_node() {
             let started = Instant::now();
             // Read again only once the file has changed.
             let mut seen = None;
-            let mut enabled = false;
+            let mut tailnet = false;
             loop {
                 let stamp = settings::stamp(&path);
                 if seen != Some(stamp) {
                     seen = Some(stamp);
-                    enabled = settings::load_summary().is_ok_and(|settings| settings.enabled);
+                    tailnet = settings::load_summary().is_ok_and(|settings| settings.enabled);
                 }
+                let enabled = tailnet || also_wanted();
                 keeper.step(enabled, Instant::now());
                 if !enabled || started.elapsed() >= PREDECESSOR_ENDS {
                     TAKING_OVER.store(false, Ordering::SeqCst);
@@ -112,7 +130,7 @@ pub fn keep_node() {
 /// predecessor's node to have gone, for up to TAKEOVER_WAIT of `timeout`.
 /// False when the session is closed meanwhile, or the wait runs out: the
 /// connection fails rather than go through the predecessor's node.
-pub(crate) fn wait_out_takeover(timeout: Duration, cancelled: &dyn Fn() -> bool) -> bool {
+pub fn wait_out_takeover(timeout: Duration, cancelled: &dyn Fn() -> bool) -> bool {
     wait_while(&TAKING_OVER, timeout.min(TAKEOVER_WAIT), cancelled)
 }
 

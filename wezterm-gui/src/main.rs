@@ -90,6 +90,7 @@ mod unicode_names;
 mod uniforms;
 mod update;
 mod utilsprites;
+mod wireguard;
 mod workspace_threads;
 
 #[cfg(feature = "dhat-heap")]
@@ -536,7 +537,9 @@ pub(crate) fn connect_domain_from_ssh_host(name: &str) -> anyhow::Result<Arc<dyn
     })?;
     let domain_name = match entry.spec.network {
         crate::ssh_hosts::SshNetwork::System => name.to_string(),
-        crate::ssh_hosts::SshNetwork::Tailnet => crate::ssh_hosts::connect_domain_name(&entry.spec),
+        crate::ssh_hosts::SshNetwork::Tailnet | crate::ssh_hosts::SshNetwork::WireGuard => {
+            crate::ssh_hosts::connect_domain_name(&entry.spec)
+        }
     };
     add_ssh_host_client_domain(&entry.spec, domain_name)
 }
@@ -1617,6 +1620,9 @@ fn setup_mux(
     update_mux_domains(config)?;
     // Register ThinkTerm's saved SSH hosts as runtime mux domains so that
     // reconnecting / restoring remote sessions can resolve them by name.
+    // The tunnels' configurations are readable first: the passwords of a
+    // host on one are kept for the configuration it goes through.
+    crate::tailnet::register_ssh_ways();
     crate::ssh_hosts::register_saved_hosts();
     crate::ssh_hosts::move_spaces_off_record_ids();
     // Both sources of domain names are registered by now, so a Space naming

@@ -562,7 +562,12 @@ async fn run_async(config: ConfigHandle, options: TuiOptions) -> Result<()> {
     if available.is_empty() {
         anyhow::bail!("no mux client domains or multiplexed ThinkTerm SSH hosts are configured");
     }
-    let configs = select_domain_configs(&available, &options.domains, &catalog.local.name)?;
+    let configs = select_domain_configs(
+        &available,
+        &options.domains,
+        &catalog.local.name,
+        &saved_host_aliases(),
+    )?;
     let has_initial_configs = !configs.is_empty();
     let domain_configs = available
         .iter()
@@ -766,7 +771,9 @@ fn all_client_domain_configs(
                 for (jump, via) in ssh.jump_hosts.iter_mut().zip(chain) {
                     jump.stored_password = revealed(&via.spec);
                 }
-                ssh.name = entry.spec.label.clone();
+                // Named as the desktop names it: two hosts at one address on
+                // two tunnels are two domains, not one dropped as a repeat.
+                ssh.name = thinkterm_core::ssh_hosts::connect_domain_name(&entry.spec);
                 ssh.multiplexing = SshMultiplexing::WezTerm;
                 ssh.stored_password = revealed(&entry.spec);
                 if existing.insert(ssh.name.clone()) {
@@ -779,10 +786,27 @@ fn all_client_domain_configs(
     Ok(DomainCatalog { domains, local })
 }
 
+/// The saved hosts' own names, each with the name of its domain where that is another: a host
+/// on the tailnet or a WireGuard tunnel is named for the way there (`connect_domain_name`),
+/// and is still asked for by its own name (`thinkterm tui lab`).
+fn saved_host_aliases() -> Vec<(String, String)> {
+    thinkterm_core::ssh_hosts::list_all_hosts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.spec.multiplexing && !entry.spec.use_mosh)
+        .map(|entry| {
+            let domain = thinkterm_core::ssh_hosts::connect_domain_name(&entry.spec);
+            (entry.spec.label, domain)
+        })
+        .filter(|(label, domain)| label != domain)
+        .collect()
+}
+
 fn select_domain_configs(
     available: &[ClientDomainConfig],
     requested: &[String],
     local_domain_name: &str,
+    aliases: &[(String, String)],
 ) -> Result<Vec<ClientDomainConfig>> {
     let names = || {
         available
@@ -798,16 +822,37 @@ fn select_domain_configs(
             if !seen.insert(name) {
                 continue;
             }
-            let domain = available
-                .iter()
-                .find(|domain| domain.name() == name)
-                .cloned()
-                .with_context(|| {
-                    format!(
-                        "no mux client domain named {name:?}; available: {}",
-                        names()
-                    )
-                })?;
+            let domain = match available.iter().find(|domain| domain.name() == name) {
+                Some(domain) => domain.clone(),
+                // A saved host's own name, its domain named for the way there; one name
+                // for several hosts (on two tunnels, say) says which there are.
+                None => {
+                    let named: Vec<&ClientDomainConfig> = available
+                        .iter()
+                        .filter(|domain| {
+                            aliases
+                                .iter()
+                                .any(|(label, aka)| label == name && aka == domain.name())
+                        })
+                        .collect();
+                    match named.as_slice() {
+                        [one] => (*one).clone(),
+                        [] => anyhow::bail!(
+                            "no mux client domain named {name:?}; available: {}",
+                            names()
+                        ),
+                        several => anyhow::bail!(
+                            "{name:?} names {} hosts: {}; give one of those",
+                            several.len(),
+                            several
+                                .iter()
+                                .map(|domain| domain.name())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    }
+                }
+            };
             selected.push(domain);
         }
         return Ok(selected);
@@ -838,6 +883,18 @@ fn connection_catalog(
     available: &[ClientDomainConfig],
     local_domain_name: &str,
 ) -> Vec<ConnectionItem> {
+    let saved = thinkterm_core::ssh_hosts::list_all_hosts().unwrap_or_default();
+    // A saved host off the system's network is named for its network and
+    // address (`connect_domain_name`); it is shown by its own name.
+    let shown_as = |name: &str| {
+        saved
+            .iter()
+            .find(|entry| {
+                entry.spec.network != thinkterm_core::ssh_hosts::SshNetwork::System
+                    && thinkterm_core::ssh_hosts::connect_domain_name(&entry.spec) == name
+            })
+            .map_or_else(|| name.to_string(), |entry| entry.spec.label.clone())
+    };
     let mut items = available
         .iter()
         .map(|domain| ConnectionItem {
@@ -847,7 +904,7 @@ fn connection_catalog(
             {
                 "Local".to_string()
             } else {
-                domain.name().to_string()
+                shown_as(domain.name())
             },
             detail: if matches!(domain, ClientDomainConfig::Unix(_))
                 && domain.name() == local_domain_name
@@ -860,7 +917,8 @@ fn connection_catalog(
             connectable: true,
         })
         .collect::<Vec<_>>();
-    if let Ok(hosts) = thinkterm_core::ssh_hosts::list_all_hosts() {
+    {
+        let hosts = saved;
         let known = items
             .iter()
             .map(|item| item.name.clone())
@@ -6832,6 +6890,49 @@ fn mouse_transition(prior: &MouseButtons, current: &MouseButtons) -> (MouseEvent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A saved host on the tailnet or a tunnel is asked for by its own name,
+    /// as before its domain was named for the way there; a name two hosts
+    /// share says which there are.
+    #[test]
+    fn a_saved_host_is_selected_by_its_own_name() {
+        let ssh = |name: &str| {
+            ClientDomainConfig::Ssh(config::SshDomain {
+                name: name.to_string(),
+                ..Default::default()
+            })
+        };
+        let available = vec![
+            ssh("plain"),
+            ssh("wireguard:home:me@10.0.0.5"),
+            ssh("wireguard:work:me@10.0.0.5"),
+            ssh("tailnet:me@nas"),
+        ];
+        let aliases: Vec<(String, String)> = [
+            ("lab", "wireguard:home:me@10.0.0.5"),
+            ("lab", "wireguard:work:me@10.0.0.5"),
+            ("nas", "tailnet:me@nas"),
+        ]
+        .iter()
+        .map(|(label, domain)| (label.to_string(), domain.to_string()))
+        .collect();
+        let pick = |name: &str| {
+            select_domain_configs(&available, &[name.to_string()], "local", &aliases)
+                .map(|picked| picked[0].name().to_string())
+        };
+        assert_eq!(pick("nas").unwrap(), "tailnet:me@nas");
+        assert_eq!(pick("plain").unwrap(), "plain");
+        assert_eq!(
+            pick("wireguard:work:me@10.0.0.5").unwrap(),
+            "wireguard:work:me@10.0.0.5"
+        );
+        let both = format!("{:#}", pick("lab").unwrap_err());
+        assert!(
+            both.contains("2 hosts") && both.contains("wireguard:home:me@10.0.0.5"),
+            "{both}"
+        );
+        assert!(pick("nothing").is_err());
+    }
 
     #[test]
     fn takeover_epochs_are_scoped_to_domain_and_top_level_tab() {

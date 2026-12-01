@@ -34,7 +34,11 @@ pub use session::*;
 pub use sftp::error::*;
 pub use sftp::types::*;
 pub use sftp::*;
-pub use through::{dial_registered, set_dialer, AddressFamily, Dialer, Network, NETWORK};
+pub use through::{
+    dial_registered, pin_wireguard_revisions, set_dialer, set_wireguard_dialer,
+    set_wireguard_revisions, wireguard_revision, AddressFamily, Dialer, Network, TunnelDialer,
+    TunnelRevisions, NETWORK, WIREGUARD_REVISION, WIREGUARD_TUNNEL,
+};
 
 // NOTE: Re-exported as is exposed in a public API of this crate
 pub use camino::{Utf8Path, Utf8PathBuf};

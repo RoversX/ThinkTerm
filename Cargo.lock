@@ -9751,10 +9751,13 @@ name = "thinkterm-tailnet-node"
 version = "0.1.0"
 dependencies = [
  "config",
+ "libc",
  "log",
  "nix 0.29.0",
  "tempfile",
  "thinkterm-tailnet",
+ "thinkterm-wireguard",
+ "wezterm-ssh",
  "winapi",
 ]
 
@@ -9842,6 +9845,34 @@ dependencies = [
  "wezterm-color-types 0.3.0",
  "wezterm-term",
  "wgpu",
+]
+
+[[package]]
+name = "thinkterm-wireguard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-io",
+ "base64 0.22.1",
+ "config",
+ "getrandom 0.3.4",
+ "libc",
+ "log",
+ "nix 0.29.0",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "tempfile",
+ "thinkterm-core",
+ "thinkterm-tailnet",
+ "tokio",
+ "tokio-util",
+ "ts_keys",
+ "ts_netstack_smoltcp",
+ "ts_packet",
+ "ts_tunnel",
+ "wezterm-ssh",
+ "wezterm-uds",
 ]
 
 [[package]]
@@ -11819,6 +11850,7 @@ dependencies = [
  "thinkterm-tailnet",
  "thinkterm-tui",
  "thinkterm-update",
+ "thinkterm-wireguard",
  "umask",
  "url",
  "wezterm-client",
@@ -12183,6 +12215,7 @@ dependencies = [
  "thinkterm-tab-icons",
  "thinkterm-tailnet",
  "thinkterm-update",
+ "thinkterm-wireguard",
  "thiserror 1.0.69",
  "tiny-skia",
  "trash",
@@ -12273,6 +12306,7 @@ dependencies = [
  "thinkterm-import",
  "thinkterm-import-herdr",
  "thinkterm-tailnet",
+ "thinkterm-wireguard",
  "umask",
  "wezterm-blob-leases 0.1.1",
  "wezterm-gui-subcommands",

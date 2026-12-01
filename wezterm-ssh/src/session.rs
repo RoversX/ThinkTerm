@@ -203,9 +203,10 @@ impl Session {
     }
 
     fn start(
-        config: ConfigMap,
+        mut config: ConfigMap,
         transport: Option<Socket>,
     ) -> anyhow::Result<(Self, Receiver<SessionEvent>)> {
+        crate::through::keep_tunnel_keys_apart(&mut config);
         // Room for what a sign-in says unasked -- banners, mostly -- before
         // whoever connects starts reading: a session reached through jump
         // hosts passes theirs on too, up to `MAX_JUMP_HOSTS` sessions' worth,

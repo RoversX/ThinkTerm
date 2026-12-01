@@ -401,6 +401,34 @@ fn a_host_kept_to_the_tailnet_is_not_reached_through_a_jump_host() {
     })
 }
 
+#[test]
+fn a_host_kept_to_a_wireguard_tunnel_is_not_reached_through_a_jump_host() {
+    // Refused before anything is dialed, as for the tailnet.
+    let mut hop = ConfigMap::new();
+    hop.insert("hostname".to_string(), "127.0.0.1".to_string());
+    hop.insert("port".to_string(), "9".to_string());
+    hop.insert("user".to_string(), "nobody".to_string());
+    let mut config = ConfigMap::new();
+    config.insert("hostname".to_string(), "10.0.0.5".to_string());
+    config.insert("port".to_string(), "22".to_string());
+    config.insert("user".to_string(), "nobody".to_string());
+    config.insert(
+        "wezterm_ssh_backend".to_string(),
+        some_backend().to_string(),
+    );
+    config.insert(wezterm_ssh::NETWORK.to_string(), "wireguard".to_string());
+    config.insert(
+        wezterm_ssh::WIREGUARD_TUNNEL.to_string(),
+        "home".to_string(),
+    );
+    set_jump_hosts(&mut config, &[hop]);
+    smol::block_on(async {
+        let (_session, events) = Session::connect(config).unwrap();
+        let err = sign_in(&events).await.unwrap_err();
+        assert!(err.contains("WireGuard tunnel home"), "{}", err);
+    })
+}
+
 #[rstest]
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 fn an_address_that_times_out_through_the_jump_host_leaves_the_others_to_try() {

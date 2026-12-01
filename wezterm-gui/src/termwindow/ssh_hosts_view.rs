@@ -261,7 +261,28 @@ enum SshViewAction {
     CopyTailnetLogin,
     FocusTailnetField(usize),
     TailnetLogout,
+    /// The WireGuard group's caption: folds the group away, or back.
+    ToggleWireguardGroup,
+    /// Import, by that caption or on the card the group shows without
+    /// tunnels: a `.conf` to pick.
+    ImportWireguard,
+    /// A tunnel, by its place in the group as painted: its panel.
+    WireguardTunnel(usize),
+    /// The switch in a tunnel's panel.
+    ToggleWireguardTunnel,
+    /// Remove, in a tunnel's panel: the first click asks, the second does.
+    RemoveWireguardTunnel,
+    CopyWireguardKey,
+    /// Puts away what the last import said.
+    DismissWireguardNotice,
+    /// In a host's form, with WireGuard picked: the tunnel it goes
+    /// through, by its place in the group as painted.
+    SetWireguardTunnel(usize),
 }
+
+/// How many tunnels' buttons a row of the host form holds, with WireGuard
+/// picked as the host's network.
+const TUNNELS_PER_ROW: usize = 3;
 
 /// How a host is reached, as the form offers it: one choice of three where
 /// the spec keeps two flags.
@@ -290,7 +311,8 @@ impl HostMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostChoice {
     Icon(Option<HostIcon>),
-    Network(SshNetwork),
+    /// The network, and with WireGuard's the tunnel, by name.
+    Network(SshNetwork, Option<String>),
     Mode(HostMode),
     DetectOs(bool),
     ShellIntegration(bool),
@@ -304,7 +326,10 @@ impl HostChoice {
     fn apply_to(&self, spec: &mut SshHostSpec) {
         match *self {
             Self::Icon(icon) => spec.icon = icon,
-            Self::Network(network) => spec.network = network,
+            Self::Network(network, ref tunnel) => {
+                spec.network = network;
+                spec.wireguard_tunnel = tunnel.clone().filter(|_| network == SshNetwork::WireGuard);
+            }
             Self::Mode(mode) => {
                 // Mosh and ThinkTerm Connect are alternative transports;
                 // only one can drive the connection.
@@ -326,7 +351,10 @@ impl HostChoice {
     fn show_saved(&self, saved: &SshHostSpec, form: &mut HostForm) {
         match self {
             Self::Icon(_) => form.icon = saved.icon,
-            Self::Network(_) => form.network = saved.network,
+            Self::Network(..) => {
+                form.network = saved.network;
+                form.wireguard_tunnel = saved.wireguard_tunnel.clone();
+            }
             Self::Mode(_) => {
                 form.use_mosh = saved.use_mosh;
                 form.multiplexing = saved.multiplexing;
@@ -447,6 +475,21 @@ struct TailnetGroup {
     copied_until: Option<Instant>,
 }
 
+/// The WireGuard group: the machine's tunnels, and the panel of one.
+#[derive(Default)]
+struct WireguardGroup {
+    collapsed: bool,
+    /// The tunnel whose panel shows in the inspector, by name.
+    panel: Option<String>,
+    /// The tunnels as painted: cards and the form's buttons name one by its
+    /// place here.
+    tunnels: Vec<crate::wireguard::Tunnel>,
+    /// Remove was clicked once: the next click removes.
+    confirm_remove: bool,
+    /// The key's button says "Copied" until then.
+    copied_until: Option<Instant>,
+}
+
 /// What the Tailscale group holds under its caption.
 enum TailnetBody {
     /// Nothing yet: the page has not read how the tailnet is.
@@ -478,6 +521,8 @@ struct HostForm {
     advanced_open: bool,
     icon: Option<HostIcon>,
     network: SshNetwork,
+    /// With WireGuard's network: the tunnel, by name.
+    wireguard_tunnel: Option<String>,
     detect_os: bool,
     use_mosh: bool,
     multiplexing: bool,
@@ -486,6 +531,11 @@ struct HostForm {
     /// The host it is reached through, by id (see `SshHostSpec::jump_host`).
     jump_host: Option<String>,
     error: Option<String>,
+    /// A copy of a host from `~/.ssh/config` whose block names a network
+    /// that cannot be followed: why. Saved, it would go the system's, a
+    /// way the host itself never goes; it is not saved until a network is
+    /// picked here.
+    route_error: Option<String>,
 }
 
 /// How the host list fades out at its ends: towards each end it goes on
@@ -588,6 +638,7 @@ pub(crate) struct SshHostsView {
     window: Option<Window>,
     tailnet: TailnetGroup,
     _tailnet_page: crate::tailnet::Page,
+    wireguard: WireguardGroup,
     /// How solid the page's ground is: as solid as the terminal's, which is
     /// less than whole in a see-through window (`set_ground_opacity`).
     ground_opacity: f32,
@@ -638,6 +689,7 @@ impl SshHostsView {
             window: None,
             tailnet: TailnetGroup::default(),
             _tailnet_page: crate::tailnet::Page::open(),
+            wireguard: WireguardGroup::default(),
             ground_opacity: 1.0,
             terminal_ground: None,
         };
@@ -722,6 +774,7 @@ impl SshHostsView {
 
     fn open_new_form(&mut self) {
         self.close_tailnet_panel();
+        self.close_wireguard_panel();
         self.tailnet.selected = None;
         self.password_visible = false;
         let mut form = HostForm::default();
@@ -760,6 +813,23 @@ impl SshHostsView {
             if let Some(identity) = &spec.identity_file {
                 form.fields[FIELD_IDENTITY].set_text_end(identity.clone());
             }
+            // Saved, it goes by its form alone: on the network its block
+            // in ~/.ssh/config keeps it to, not the system's by default. One
+            // that names a network that cannot be followed says why, and is
+            // not saved until one is picked here.
+            if spec.from_ssh_config {
+                match ssh_hosts::network_in_ssh_config(spec) {
+                    Ok((network, tunnel)) => {
+                        form.network = network;
+                        form.wireguard_tunnel = tunnel;
+                    }
+                    Err(err) => {
+                        let why = ssh_error("ssh-error-config-network", format!("{err:#}"));
+                        form.error = Some(why.clone());
+                        form.route_error = Some(why);
+                    }
+                }
+            }
         }
     }
 
@@ -783,6 +853,7 @@ impl SshHostsView {
     /// it.
     fn open_form_for(&mut self, project_id: &str, spec: SshHostSpec) {
         self.close_tailnet_panel();
+        self.close_wireguard_panel();
         // Revealing a password is a decision about one host. Carrying it into
         // the next one would put a stored password on screen unasked.
         self.password_visible = false;
@@ -807,6 +878,7 @@ impl SshHostsView {
         });
         let icon = spec.icon;
         let network = spec.network;
+        let wireguard_tunnel = spec.wireguard_tunnel.clone();
         let detect_os = spec.detect_os;
         let use_mosh = spec.use_mosh;
         let multiplexing = spec.multiplexing;
@@ -834,6 +906,7 @@ impl SshHostsView {
             advanced_open,
             icon,
             network,
+            wireguard_tunnel,
             detect_os,
             use_mosh,
             multiplexing,
@@ -841,6 +914,7 @@ impl SshHostsView {
             files_auto_connect,
             jump_host,
             error: None,
+            route_error: None,
         });
         self.focus = Focus::Field(FIELD_HOST);
         self.reset_form_scroll();
@@ -868,12 +942,34 @@ impl SshHostsView {
     fn persist_form(&mut self) -> Option<String> {
         let mut hosts = self.all_hosts();
         let form = self.form.as_mut()?;
+        if let Some(why) = &form.route_error {
+            form.error = Some(why.clone());
+            return None;
+        }
         if form.network == SshNetwork::Tailnet && form.use_mosh {
             form.error = Some(crate::i18n::tr("ssh-error-tailnet-mosh"));
             return None;
         }
+        if form.network == SshNetwork::WireGuard && form.use_mosh {
+            form.error = Some(crate::i18n::tr("ssh-error-wireguard-mosh"));
+            return None;
+        }
+        if form.network == SshNetwork::WireGuard && form.wireguard_tunnel.is_none() {
+            form.error = Some(crate::i18n::tr("ssh-error-wireguard-pick"));
+            return None;
+        }
         if let Some(error) = Self::jump_host_conflict(form) {
             form.error = Some(crate::i18n::tr(error));
+            return None;
+        }
+        // The Network buttons pick the network; such a row would be dropped.
+        if form.options.iter().any(|(key, _)| {
+            let key = key.text();
+            let key = key.trim();
+            key.eq_ignore_ascii_case(thinkterm_core::ssh_hosts::NETWORK_OPTION)
+                || key.eq_ignore_ascii_case(thinkterm_core::ssh_hosts::WIREGUARD_OPTION)
+        }) {
+            form.error = Some(crate::i18n::tr("ssh-error-network-option"));
             return None;
         }
         let host = form.fields[FIELD_HOST].text().trim().to_string();
@@ -903,6 +999,7 @@ impl SshHostsView {
             port,
             other_addresses: Vec::new(),
             network: Default::default(),
+            wireguard_tunnel: None,
             username: None,
             identity_file: None,
             password: None,
@@ -920,12 +1017,17 @@ impl SshHostsView {
             files_auto_connect: false,
             icon: None,
             jump_host: None,
+            from_ssh_config: false,
         });
         spec.label = label;
         spec.host = host;
         spec.port = port;
         spec.icon = form.icon;
         spec.network = form.network;
+        spec.wireguard_tunnel = form
+            .wireguard_tunnel
+            .clone()
+            .filter(|_| form.network == SshNetwork::WireGuard);
         spec.other_addresses =
             ssh_hosts::parse_other_addresses(&form.fields[FIELD_OTHER_ADDRESSES].text());
         spec.username = opt(&form.fields[FIELD_USER].text());
@@ -960,6 +1062,8 @@ impl SshHostsView {
         spec.shell_integration = form.shell_integration;
         spec.files_auto_connect = form.files_auto_connect;
         spec.jump_host = form.jump_host.clone();
+        // Saved here now, even when copied from a host in ~/.ssh/config.
+        spec.from_ssh_config = false;
         // The menu offers no host that would lead back here; one saved since
         // could, or one deleted since leaves nothing to go through. Followed
         // with this host as it is about to be saved, so that a way leading
@@ -1331,6 +1435,13 @@ impl SshHostsView {
             SshViewAction::PickJumpHost => self.jump_host_menu(),
             SshViewAction::SetNetwork(network) => {
                 let tailnet_on = self.tailnet_on;
+                let tunnels: Vec<String> = self
+                    .wireguard
+                    .tunnels
+                    .iter()
+                    .map(|tunnel| tunnel.name.clone())
+                    .collect();
+                let mut tunnel = None;
                 if let Some(form) = self.form.as_mut() {
                     // Greyed out until Tailscale is turned on on this page.
                     if network == SshNetwork::Tailnet
@@ -1347,10 +1458,69 @@ impl SshHostsView {
                         form.error = Some(crate::i18n::tr("ssh-error-jump-tailnet"));
                         return ContentViewResponse::Redraw;
                     }
+                    if network == SshNetwork::WireGuard {
+                        if form.use_mosh {
+                            form.error = Some(crate::i18n::tr("ssh-error-wireguard-mosh"));
+                            return ContentViewResponse::Redraw;
+                        }
+                        if form.jump_host.is_some() {
+                            form.error = Some(crate::i18n::tr("ssh-error-jump-wireguard"));
+                            return ContentViewResponse::Redraw;
+                        }
+                        if tunnels.is_empty() {
+                            form.error = Some(crate::i18n::tr("ssh-error-wireguard-none"));
+                            return ContentViewResponse::Redraw;
+                        }
+                        if form.editing.is_some()
+                            && (form.network != SshNetwork::WireGuard
+                                || form.wireguard_tunnel.is_none())
+                        {
+                            // Show the tunnel picker before changing the saved endpoint.
+                            form.network = network;
+                            form.wireguard_tunnel = None;
+                            form.error = None;
+                            return ContentViewResponse::Redraw;
+                        }
+                        let named = form.wireguard_tunnel.clone();
+                        let kept = named.clone().filter(|name| tunnels.contains(name));
+                        if kept.is_none()
+                            && named.is_some()
+                            && form.network == SshNetwork::WireGuard
+                        {
+                            // Its tunnel was removed: which one it goes
+                            // through now is for the person to pick, under
+                            // the networks, and nothing is saved meanwhile.
+                            form.error = Some(crate::i18n::tr("ssh-error-wireguard-pick"));
+                            return ContentViewResponse::Redraw;
+                        }
+                        // The tunnel it had; else the first, which the
+                        // buttons under the network change.
+                        form.wireguard_tunnel = kept.or_else(|| tunnels.first().cloned());
+                        tunnel = form.wireguard_tunnel.clone();
+                    }
                     form.network = network;
                     form.error = None;
+                    form.route_error = None;
                 }
-                self.save_choice(HostChoice::Network(network));
+                self.save_choice(HostChoice::Network(network, tunnel));
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::SetWireguardTunnel(index) => {
+                let Some(name) = self
+                    .wireguard
+                    .tunnels
+                    .get(index)
+                    .map(|tunnel| tunnel.name.clone())
+                else {
+                    return ContentViewResponse::Redraw;
+                };
+                if let Some(form) = self.form.as_mut() {
+                    form.network = SshNetwork::WireGuard;
+                    form.wireguard_tunnel = Some(name.clone());
+                    form.error = None;
+                    form.route_error = None;
+                }
+                self.save_choice(HostChoice::Network(SshNetwork::WireGuard, Some(name)));
                 ContentViewResponse::Redraw
             }
             SshViewAction::ToggleDetect => {
@@ -1365,6 +1535,10 @@ impl SshHostsView {
                 if let Some(form) = self.form.as_mut() {
                     if mode == HostMode::Mosh && form.network == SshNetwork::Tailnet {
                         form.error = Some(crate::i18n::tr("ssh-error-mosh-tailnet"));
+                        return ContentViewResponse::Redraw;
+                    }
+                    if mode == HostMode::Mosh && form.network == SshNetwork::WireGuard {
+                        form.error = Some(crate::i18n::tr("ssh-error-mosh-wireguard"));
                         return ContentViewResponse::Redraw;
                     }
                     if mode == HostMode::Mosh && form.jump_host.is_some() {
@@ -1531,7 +1705,118 @@ impl SshHostsView {
                 crate::tailnet::logout();
                 ContentViewResponse::Redraw
             }
+            SshViewAction::ToggleWireguardGroup => {
+                self.wireguard.collapsed = !self.wireguard.collapsed;
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::ImportWireguard => self.pick_wireguard_conf(),
+            SshViewAction::WireguardTunnel(index) => {
+                let Some(name) = self
+                    .wireguard
+                    .tunnels
+                    .get(index)
+                    .map(|tunnel| tunnel.name.clone())
+                else {
+                    return ContentViewResponse::Redraw;
+                };
+                if self.wireguard.panel.as_deref() == Some(name.as_str()) {
+                    self.close_wireguard_panel();
+                } else {
+                    self.open_wireguard_panel(name);
+                }
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::ToggleWireguardTunnel => {
+                let Some(tunnel) = self.panel_tunnel() else {
+                    return ContentViewResponse::Redraw;
+                };
+                crate::wireguard::set_enabled(&tunnel.name, !tunnel.enabled, self.window.clone());
+                self.wireguard.tunnels = crate::wireguard::tunnels(self.window.as_ref());
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::RemoveWireguardTunnel => {
+                let Some(tunnel) = self.panel_tunnel() else {
+                    return ContentViewResponse::Redraw;
+                };
+                if !self.wireguard.confirm_remove {
+                    self.wireguard.confirm_remove = true;
+                    return ContentViewResponse::Redraw;
+                }
+                crate::wireguard::remove(&tunnel.name, self.window.clone());
+                self.close_wireguard_panel();
+                self.wireguard.tunnels = crate::wireguard::tunnels(self.window.as_ref());
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::CopyWireguardKey => {
+                let Some(tunnel) = self.panel_tunnel() else {
+                    return ContentViewResponse::Redraw;
+                };
+                self.wireguard.copied_until = Some(Instant::now() + COPIED_FOR);
+                ContentViewResponse::Run(Box::new(move |term_window| {
+                    term_window.copy_to_clipboard(
+                        config::keyassignment::ClipboardCopyDestination::Clipboard,
+                        tunnel.public_key,
+                    );
+                    term_window.invalidate_window();
+                }))
+            }
+            SshViewAction::DismissWireguardNotice => {
+                crate::wireguard::dismiss_notice();
+                ContentViewResponse::Redraw
+            }
         }
+    }
+
+    /// The tunnel whose panel is open, as last painted.
+    fn panel_tunnel(&self) -> Option<crate::wireguard::Tunnel> {
+        let name = self.wireguard.panel.as_deref()?;
+        self.wireguard
+            .tunnels
+            .iter()
+            .find(|tunnel| tunnel.name == name)
+            .cloned()
+    }
+
+    fn open_wireguard_panel(&mut self, name: String) {
+        // One inspector: a host's form and the Tailscale panel give way.
+        self.close_form();
+        self.close_tailnet_panel();
+        self.wireguard.panel = Some(name);
+        self.wireguard.confirm_remove = false;
+        crate::wireguard::clear_change_error();
+        self.reset_form_scroll();
+    }
+
+    fn close_wireguard_panel(&mut self) {
+        if self.wireguard.panel.take().is_some() {
+            self.wireguard.confirm_remove = false;
+            crate::wireguard::clear_change_error();
+            self.reset_form_scroll();
+        }
+    }
+
+    /// A `.conf` to import, from the system's file picker.
+    fn pick_wireguard_conf(&mut self) -> ContentViewResponse {
+        use window::WindowOps as _;
+        let Some(window) = self.window.clone() else {
+            return ContentViewResponse::Redraw;
+        };
+        let repaint = window.clone();
+        window.pick_file_async_with_options(
+            window::FilePickerOptions {
+                title: crate::i18n::tr("ssh-wireguard-picker-title"),
+                prompt: crate::i18n::tr("common-choose"),
+                extension: "conf".to_string(),
+                kind: "WireGuard".to_string(),
+                directory: None,
+            },
+            Box::new(move |path| {
+                if let Some(path) = path {
+                    crate::wireguard::import(path, Some(repaint));
+                }
+            }),
+        );
+        ContentViewResponse::Redraw
     }
 
     /// Show a host in the inspector. A host that came from `~/.ssh/config`
@@ -1654,6 +1939,11 @@ impl SshHostsView {
             form.files_auto_connect = spec.files_auto_connect;
             form.icon = spec.icon;
             form.jump_host = spec.jump_host.clone();
+            // The same way there: a copy on another address of the same
+            // tunnel's network goes through that tunnel, as its credentials
+            // were kept for.
+            form.network = spec.network;
+            form.wireguard_tunnel = spec.wireguard_tunnel.clone();
             form.options = spec
                 .ssh_options
                 .iter()
@@ -1718,6 +2008,8 @@ impl SshHostsView {
             Some("ssh-error-jump-mosh")
         } else if form.network == SshNetwork::Tailnet {
             Some("ssh-error-jump-tailnet")
+        } else if form.network == SshNetwork::WireGuard {
+            Some("ssh-error-jump-wireguard")
         } else {
             None
         }
@@ -1866,6 +2158,10 @@ impl SshHostsView {
             }
         }
 
+        if self.wireguard.panel.is_some() && matches!(key, KeyCode::Escape) {
+            self.close_wireguard_panel();
+            return ContentViewResponse::Redraw;
+        }
         if self.tailnet.panel_open {
             if matches!(key, KeyCode::Escape) {
                 // Leaving without sending what was typed: a half-typed key
@@ -2424,11 +2720,12 @@ impl SshHostsView {
         // form floating in the middle of the page.
         let inspector_room = ((w - pad * 2.0) * 0.6).max(0.0);
         self.inspector_max_width = inspector_room / self.last_ui_scale;
-        let inspector_w = if self.form.is_some() || self.tailnet.panel_open {
-            ctx.px(self.inspector_width).min(inspector_room)
-        } else {
-            0.0
-        };
+        let inspector_w =
+            if self.form.is_some() || self.tailnet.panel_open || self.wireguard.panel.is_some() {
+                ctx.px(self.inspector_width).min(inspector_room)
+            } else {
+                0.0
+            };
         let inspector_gap = if inspector_w > 0.0 {
             ctx.px(INSPECTOR_GAP)
         } else {
@@ -2535,7 +2832,20 @@ impl SshHostsView {
                 inspector_w,
                 (h - pad).max(0.0),
             );
-            if self.tailnet.panel_open {
+            if self.wireguard.panel.is_some() {
+                self.paint_wireguard_panel(
+                    &card_ctx,
+                    &title_ctx,
+                    &section_ctx,
+                    layers,
+                    font,
+                    title_font,
+                    section_font,
+                    palette,
+                    tokens,
+                    inspector,
+                )?;
+            } else if self.tailnet.panel_open {
                 self.paint_tailnet_panel(
                     &card_ctx,
                     &title_ctx,
@@ -2725,10 +3035,40 @@ impl SshHostsView {
         );
         let tailnet_body = self.tailnet_body(tailnet);
         self.tailnet.notice = None;
+        // The WireGuard group shows wherever tunnels can run, with none yet
+        // too: its caption is where one is imported. A search shows it only
+        // with tunnels it finds.
+        let wireguard_available = crate::wireguard::available();
+        if wireguard_available {
+            self.wireguard.tunnels = crate::wireguard::tunnels(self.window.as_ref());
+            // A tunnel removed from elsewhere takes its panel with it.
+            let gone = self.wireguard.panel.as_ref().is_some_and(|name| {
+                !self
+                    .wireguard
+                    .tunnels
+                    .iter()
+                    .any(|tunnel| &tunnel.name == name)
+            });
+            if gone {
+                self.close_wireguard_panel();
+            }
+        }
+        let needle = self.search.text().trim().to_ascii_lowercase();
+        let shown_tunnels: Vec<usize> = self
+            .wireguard
+            .tunnels
+            .iter()
+            .enumerate()
+            .filter(|(_, tunnel)| needle.is_empty() || tunnel_matches(tunnel, &needle))
+            .map(|(index, _)| index)
+            .collect();
+        let wireguard = wireguard_available && (needle.is_empty() || !shown_tunnels.is_empty());
+        let wireguard_notice = crate::wireguard::notice().filter(|_| wireguard);
         let tip = self.connect_tip_shown();
         if self.filtered.is_empty()
             && self.system_host_count == 0
             && tailnet_body.is_none()
+            && !wireguard
             && !tip
         {
             self.scroll.set_extents(viewport.size.height, 0.0);
@@ -2740,13 +3080,18 @@ impl SshHostsView {
         // the captions earn their place once there is a second group to tell
         // apart from the first -- and the Tailscale group always has one, for
         // its caption carries the tailnet's state and its gear.
-        let grouped = self.system_host_count > 0 || tailnet_body.is_some();
+        let grouped = self.system_host_count > 0 || tailnet_body.is_some() || wireguard;
         // Its cards, while it shows them.
         let machines = match &tailnet_body {
             Some(TailnetBody::Machines) if !self.tailnet.collapsed => self.tailnet.machines.len(),
             _ => 0,
         };
-        let counts = [own.len(), machines, system.len()];
+        let tunnel_cards = if wireguard && !self.wireguard.collapsed {
+            shown_tunnels.len()
+        } else {
+            0
+        };
+        let counts = [own.len(), machines, tunnel_cards, system.len()];
         let columns = Self::card_columns(ctx, &counts, content_w);
         let gap = ctx.px(CARD_GAP);
         let card_h = Self::card_height(ctx);
@@ -2755,6 +3100,7 @@ impl SshHostsView {
 
         let own_grid = card_grid(own.len(), content_w, columns, max_w, gap, card_h);
         let tailnet_grid = card_grid(machines, content_w, columns, max_w, gap, card_h);
+        let wireguard_grid = card_grid(tunnel_cards, content_w, columns, max_w, gap, card_h);
         let system_grid = card_grid(system.len(), content_w, columns, max_w, gap, card_h);
 
         let title_gap = ctx.px(GROUP_TITLE_GAP);
@@ -2778,6 +3124,18 @@ impl SshHostsView {
             )
         });
         let tip_h = tip.as_ref().map_or(0.0, |tip| tip.height);
+        let notice_lines = wireguard_notice.as_ref().map_or_else(Vec::new, |notice| {
+            Self::wireguard_notice_lines(ctx, font, &notice.text, content_w)
+        });
+        let notice_h = Self::wireguard_notice_height(ctx, &notice_lines);
+        let empty_lines = Self::wireguard_empty_lines(ctx, font, content_w);
+        let wireguard_h = if !wireguard || self.wireguard.collapsed {
+            0.0
+        } else if self.wireguard.tunnels.is_empty() {
+            notice_h + Self::wireguard_empty_height(ctx, &empty_lines)
+        } else {
+            notice_h + wireguard_grid.height(gap)
+        };
         let mut blocks = Vec::new();
         if tip.is_some() {
             blocks.push(tip_h);
@@ -2787,6 +3145,9 @@ impl SshHostsView {
         }
         if tailnet_body.is_some() {
             blocks.push(caption_h + tailnet_h);
+        }
+        if wireguard {
+            blocks.push(caption_h + wireguard_h);
         }
         if self.system_host_count > 0 {
             blocks.push(caption_h + system_grid.height(gap));
@@ -2913,6 +3274,136 @@ impl SshHostsView {
                     TailnetBody::Pending => {}
                 }
                 y += tailnet_h;
+            }
+        }
+
+        if wireguard {
+            if !std::mem::take(&mut first) {
+                y += ctx.px(GROUP_GAP);
+            }
+            let count = shown_tunnels.len();
+            let label = if count == 0 {
+                crate::i18n::tr("ssh-group-wireguard")
+            } else {
+                let mut args = FluentArgs::new();
+                args.set("count", count);
+                crate::i18n::tr_args("ssh-group-wireguard-count", &args)
+            };
+            // Import, at the caption's right end, as quiet as the
+            // Tailscale caption's gear: a mark and a word, lit on hover.
+            let import = crate::i18n::tr("ssh-wireguard-import");
+            let glyph = ctx.px(22.0);
+            let import_w =
+                glyph + ctx.px(6.0) + ctx.measure_text_width(font, &import) + ctx.px(20.0);
+            self.paint_group_header(
+                section_ctx,
+                layers,
+                section_font,
+                palette,
+                &label,
+                Some((
+                    SshViewAction::ToggleWireguardGroup,
+                    !self.wireguard.collapsed,
+                )),
+                content_x,
+                y,
+                content_w,
+                import_w + ctx.px(10.0),
+                viewport,
+            )?;
+            if row_visible(y, header_h, viewport) {
+                let widgets_start = self.widgets.len();
+                let action = SshViewAction::ImportWireguard;
+                let hit = rect(content_x + content_w - import_w, y, import_w, header_h);
+                self.widgets.push(hit, WidgetKind::Button, action);
+                let hovered = self.button_state(action) != ControlState::Normal;
+                if hovered {
+                    ctx.draw_rounded_rect(
+                        layers,
+                        0,
+                        hit.origin.x,
+                        hit.origin.y,
+                        hit.size.width,
+                        hit.size.height,
+                        palette.control_hover_bg,
+                        ctx.px(8.0),
+                    )?;
+                }
+                let color = if hovered {
+                    palette.text
+                } else {
+                    palette.secondary_text
+                };
+                let line_h = ctx.metrics.cell_size.height as f32;
+                let icon_x = hit.origin.x + ctx.px(10.0);
+                ctx.draw_svg_icon(
+                    layers,
+                    SvgIcon::Plus,
+                    icon_x,
+                    y + (header_h - glyph) / 2.0,
+                    glyph,
+                    color,
+                )?;
+                let text_x = icon_x + glyph + ctx.px(6.0);
+                ctx.draw_text(
+                    layers,
+                    font,
+                    text_x,
+                    y + ((header_h - line_h) / 2.0).max(0.0),
+                    &import,
+                    color,
+                    (hit.max_x() - text_x).max(0.0),
+                )?;
+                self.widgets.clip_since(widgets_start, viewport);
+            }
+            y += header_h + title_gap;
+            if !self.wireguard.collapsed {
+                if let Some(notice) = &wireguard_notice {
+                    let card = rect(content_x, y, content_w, notice_h - gap);
+                    self.paint_wireguard_notice(
+                        ctx,
+                        layers,
+                        font,
+                        palette,
+                        &notice_lines,
+                        notice.error,
+                        card,
+                        viewport,
+                    )?;
+                    y += notice_h;
+                }
+                if self.wireguard.tunnels.is_empty() {
+                    let empty_h = Self::wireguard_empty_height(ctx, &empty_lines);
+                    self.paint_wireguard_empty(
+                        ctx,
+                        layers,
+                        font,
+                        palette,
+                        &empty_lines,
+                        rect(content_x, y, content_w, empty_h),
+                        viewport,
+                    )?;
+                    y += empty_h;
+                } else {
+                    for (slot, &index) in shown_tunnels.iter().enumerate() {
+                        let card = card_rect(
+                            slot,
+                            tunnel_cards,
+                            wireguard_grid,
+                            content_x,
+                            content_w,
+                            y,
+                            gap,
+                            RowAlign::Justify,
+                        );
+                        if card_is_warm(card, viewport, 0.0) {
+                            self.paint_wireguard_card(
+                                ctx, layers, font, palette, index, card, viewport,
+                            )?;
+                        }
+                    }
+                    y += wireguard_grid.height(gap);
+                }
             }
         }
 
@@ -4113,6 +4604,7 @@ impl SshHostsView {
         let editing = form.editing.clone();
         let icon = form.icon;
         let network = form.network;
+        let wireguard_tunnel = form.wireguard_tunnel.clone();
         let detect_os = form.detect_os;
         let use_mosh = form.use_mosh;
         let multiplexing = form.multiplexing;
@@ -4294,13 +4786,29 @@ impl SshHostsView {
             } else {
                 ctx.px(6.0) + caption_h * jump_note.len() as f32
             };
+            // With WireGuard picked, its tunnels under the networks, three
+            // to a row: the one the host goes through lit.
+            let wireguard = crate::wireguard::available();
+            let tunnels: Vec<String> = self
+                .wireguard
+                .tunnels
+                .iter()
+                .map(|tunnel| tunnel.name.clone())
+                .collect();
+            let tunnel_rows = if network == SshNetwork::WireGuard {
+                tunnels.len().div_ceil(TUNNELS_PER_ROW)
+            } else {
+                0
+            };
+            let tunnel_row_h = ctx.px(INPUT_H) + ctx.px(6.0);
+            let tunnels_h = tunnel_rows as f32 * tunnel_row_h;
             let conn_h = Self::inspector_card_height(
                 ctx,
                 section_h,
                 &[
                     field_h,
                     field_h,
-                    field_h + lock_note_h,
+                    field_h + lock_note_h + tunnels_h,
                     field_h + jump_note_h,
                     field_h,
                     field_h,
@@ -4350,15 +4858,30 @@ impl SshHostsView {
                 palette.text,
                 inner,
             )?;
-            let each = (inner - ctx.px(8.0)) / 2.0;
-            for (index, (choice, label)) in [
+            let mut choices = vec![
                 (SshNetwork::System, "ssh-network-system"),
                 (SshNetwork::Tailnet, "ssh-network-tailnet"),
-            ]
-            .iter()
-            .copied()
-            .enumerate()
-            {
+            ];
+            if wireguard || network == SshNetwork::WireGuard {
+                choices.push((SshNetwork::WireGuard, "ssh-network-wireguard"));
+            }
+            // Each as wide as its word, the room left shared out, so that
+            // three fit a narrow inspector whole; the same width each where
+            // even that does not fit.
+            let count = choices.len() as f32;
+            let gaps = ctx.px(8.0) * (count - 1.0);
+            let words: Vec<f32> = choices
+                .iter()
+                .map(|(_, label)| ctx.measure_text_width(font, &crate::i18n::tr(label)))
+                .collect();
+            let spare = (inner - gaps - words.iter().sum::<f32>()) / count;
+            let widths: Vec<f32> = if spare >= ctx.px(28.0) {
+                words.iter().map(|word| word + spare).collect()
+            } else {
+                vec![(inner - gaps) / count; choices.len()]
+            };
+            let mut button_x = x + pad;
+            for (index, (choice, label)) in choices.iter().copied().enumerate() {
                 let action = SshViewAction::SetNetwork(choice);
                 let state = if choice == SshNetwork::Tailnet && tailnet_locked {
                     ControlState::Disabled
@@ -4375,9 +4898,9 @@ impl SshHostsView {
                         label: &crate::i18n::tr(label),
                         action,
                         rect: rect(
-                            x + pad + index as f32 * (each + ctx.px(8.0)),
+                            button_x,
                             fy + line_h + ctx.px(LABEL_GAP),
-                            each,
+                            widths[index],
                             ctx.px(INPUT_H),
                         ),
                         state,
@@ -4389,6 +4912,7 @@ impl SshHostsView {
                         },
                     },
                 )?;
+                button_x += widths[index] + ctx.px(8.0);
             }
             let mut note_y = fy + line_h + ctx.px(LABEL_GAP) + ctx.px(INPUT_H) + ctx.px(6.0);
             for line in &lock_note {
@@ -4403,7 +4927,41 @@ impl SshHostsView {
                 )?;
                 note_y += caption_h;
             }
-            fy += field_h + lock_note_h + gap;
+            if tunnel_rows > 0 {
+                let per_row = TUNNELS_PER_ROW as f32;
+                let tunnel_w = (inner - ctx.px(8.0) * (per_row - 1.0)) / per_row;
+                for (index, name) in tunnels.iter().enumerate() {
+                    let column = (index % TUNNELS_PER_ROW) as f32;
+                    let row = (index / TUNNELS_PER_ROW) as f32;
+                    let action = SshViewAction::SetWireguardTunnel(index);
+                    let state = self.button_state(action);
+                    draw_button(
+                        ctx,
+                        &mut body_layers,
+                        font,
+                        &mut self.widgets,
+                        palette,
+                        ButtonSpec {
+                            label: name,
+                            action,
+                            rect: rect(
+                                x + pad + column * (tunnel_w + ctx.px(8.0)),
+                                note_y + row * tunnel_row_h,
+                                tunnel_w,
+                                ctx.px(INPUT_H),
+                            ),
+                            state,
+                            kind: WidgetKind::Button,
+                            variant: if wireguard_tunnel.as_deref() == Some(name.as_str()) {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Glass
+                            },
+                        },
+                    )?;
+                }
+            }
+            fy += field_h + lock_note_h + tunnels_h + gap;
             self.paint_jump_host_row(
                 ctx,
                 &mut body_layers,
@@ -5248,6 +5806,70 @@ fn tailnet_state_text(view: &TailnetView) -> String {
     }
 }
 
+/// A tunnel in a word or two, for its card, and its dot's tone.
+fn wireguard_status(tunnel: &crate::wireguard::Tunnel) -> (&'static str, Tone) {
+    use crate::wireguard::State;
+    match &tunnel.state {
+        State::Off => ("ssh-wireguard-off", Tone::Off),
+        State::NotRunning => ("ssh-wireguard-not-running", Tone::Waiting),
+        State::Starting => ("ssh-wireguard-starting", Tone::Waiting),
+        State::Up => ("ssh-wireguard-up", Tone::Up),
+        State::Waiting => ("ssh-wireguard-waiting", Tone::Waiting),
+        State::Failed(_) => ("ssh-wireguard-failed", Tone::Trouble),
+        State::HeldElsewhere => ("ssh-wireguard-elsewhere", Tone::Waiting),
+        State::Unreadable => ("ssh-wireguard-unreadable", Tone::Trouble),
+    }
+}
+
+/// The panel's account of a tunnel: how it is, and why, when it is not up.
+fn wireguard_state_text(tunnel: &crate::wireguard::Tunnel) -> String {
+    use crate::wireguard::State;
+    let tr = crate::i18n::tr;
+    match &tunnel.state {
+        State::Off => tr("ssh-wireguard-state-off"),
+        State::NotRunning => tr("ssh-wireguard-state-not-running"),
+        State::Starting => tr("ssh-wireguard-state-starting"),
+        State::Up => tr("ssh-wireguard-state-up"),
+        State::Waiting => match tunnel
+            .servers
+            .iter()
+            .find_map(|server| server.problem.clone())
+        {
+            Some(error) => tr_named("ssh-wireguard-state-problem", &[("error", error)]),
+            None => tr("ssh-wireguard-state-waiting"),
+        },
+        State::Failed(error) => tr_named("ssh-wireguard-state-failed", &[("error", error.clone())]),
+        State::HeldElsewhere => tr("ssh-wireguard-state-elsewhere"),
+        State::Unreadable => tr("ssh-wireguard-state-unreadable"),
+    }
+}
+
+/// Whether a search finds a tunnel: by its name, or a server's address.
+fn tunnel_matches(tunnel: &crate::wireguard::Tunnel, needle: &str) -> bool {
+    std::iter::once(tunnel.name.as_str())
+        .chain(tunnel.servers.iter().map(|server| server.endpoint.as_str()))
+        .any(|text| text.to_ascii_lowercase().contains(needle))
+}
+
+/// A tunnel's servers on its card: the first, and how many more.
+fn wireguard_servers(tunnel: &crate::wireguard::Tunnel) -> String {
+    match tunnel.servers.as_slice() {
+        [] => String::new(),
+        [one] => one.endpoint.clone(),
+        [first, rest @ ..] => format!("{} +{}", first.endpoint, rest.len()),
+    }
+}
+
+/// A count of bytes as people read one.
+fn traffic_size(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
+        n => format!("{n} B"),
+    }
+}
+
 fn tr_named(id: &str, named: &[(&str, String)]) -> String {
     let mut args = FluentArgs::new();
     for (name, value) in named {
@@ -5419,6 +6041,7 @@ impl SshHostsView {
         // One inspector: a host's form gives way, as it does to another
         // host's.
         self.close_form();
+        self.close_wireguard_panel();
         self.tailnet.panel_open = true;
         self.reset_form_scroll();
     }
@@ -6472,6 +7095,716 @@ impl SshHostsView {
     }
 }
 
+impl SshHostsView {
+    /// What the last import said, wrapped to the group's width less the
+    /// card's padding and its dismiss button.
+    fn wireguard_notice_lines(
+        ctx: &DrawContext,
+        font: &Rc<LoadedFont>,
+        text: &str,
+        width: f32,
+    ) -> Vec<String> {
+        let room = (width - ctx.px(CARD_PAD) * 2.0 - ctx.px(40.0)).max(1.0);
+        text.lines()
+            .flat_map(|line| {
+                wrap_snippet_text_for_width(line, 4, false, |segment| {
+                    ctx.measure_text_width(font, segment) / room
+                })
+            })
+            .collect()
+    }
+
+    /// The notice's card and the gap under it: nothing without one.
+    fn wireguard_notice_height(ctx: &DrawContext, lines: &[String]) -> f32 {
+        if lines.is_empty() {
+            return 0.0;
+        }
+        let line_h = ctx.metrics.cell_size.height as f32;
+        lines.len() as f32 * line_h + ctx.px(18.0) * 2.0 + ctx.px(CARD_GAP)
+    }
+
+    /// The card the group shows without tunnels: what one is for, beside
+    /// the button that imports one.
+    fn wireguard_empty_lines(ctx: &DrawContext, font: &Rc<LoadedFont>, width: f32) -> Vec<String> {
+        let button =
+            ctx.measure_text_width(font, &crate::i18n::tr("ssh-wireguard-import")) + ctx.px(28.0);
+        let room = (width - ctx.px(CARD_PAD) * 2.0 - button - ctx.px(16.0)).max(1.0);
+        wrap_snippet_text_for_width(
+            &crate::i18n::tr("ssh-wireguard-empty"),
+            4,
+            false,
+            |segment| ctx.measure_text_width(font, segment) / room,
+        )
+    }
+
+    fn wireguard_empty_height(ctx: &DrawContext, lines: &[String]) -> f32 {
+        let line_h = ctx.metrics.cell_size.height as f32;
+        (lines.len() as f32 * line_h).max(ctx.px(44.0)) + ctx.px(20.0) * 2.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wireguard_notice(
+        &mut self,
+        ctx: &DrawContext,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        font: &Rc<LoadedFont>,
+        palette: UiPalette,
+        lines: &[String],
+        error: bool,
+        card: RectF,
+        viewport: RectF,
+    ) -> anyhow::Result<()> {
+        if card.intersection(&viewport).is_none() {
+            return Ok(());
+        }
+        ctx.draw_rounded_frame(
+            layers,
+            0,
+            card.origin.x,
+            card.origin.y,
+            card.size.width,
+            card.size.height,
+            palette.card_bg,
+            if error {
+                palette.danger
+            } else {
+                palette.separator
+            },
+            ctx.px(18.0),
+        )?;
+        let line_h = ctx.metrics.cell_size.height as f32;
+        let pad = ctx.px(CARD_PAD);
+        let mut y = card.origin.y + ctx.px(18.0);
+        for line in lines {
+            ctx.draw_text(
+                layers,
+                font,
+                card.origin.x + pad,
+                y,
+                line,
+                if error { palette.danger } else { palette.text },
+                (card.size.width - pad * 2.0 - ctx.px(40.0)).max(0.0),
+            )?;
+            y += line_h;
+        }
+        let widgets_start = self.widgets.len();
+        let size = ctx.px(28.0);
+        let action = SshViewAction::DismissWireguardNotice;
+        let at = rect(
+            card.max_x() - pad / 2.0 - size,
+            card.origin.y + ctx.px(12.0),
+            size,
+            size,
+        );
+        self.widgets.push(at, WidgetKind::Button, action);
+        if self.button_state(action) != ControlState::Normal {
+            ctx.draw_rounded_rect(
+                layers,
+                0,
+                at.origin.x,
+                at.origin.y,
+                size,
+                size,
+                palette.control_hover_bg,
+                ctx.px(8.0),
+            )?;
+        }
+        let glyph = ctx.px(16.0);
+        ctx.draw_svg_icon(
+            layers,
+            SvgIcon::X,
+            at.origin.x + (size - glyph) / 2.0,
+            at.origin.y + (size - glyph) / 2.0,
+            glyph,
+            palette.muted_text,
+        )?;
+        self.widgets.clip_since(widgets_start, viewport);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wireguard_empty(
+        &mut self,
+        ctx: &DrawContext,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        font: &Rc<LoadedFont>,
+        palette: UiPalette,
+        lines: &[String],
+        card: RectF,
+        viewport: RectF,
+    ) -> anyhow::Result<()> {
+        if card.intersection(&viewport).is_none() {
+            return Ok(());
+        }
+        ctx.draw_rounded_frame(
+            layers,
+            0,
+            card.origin.x,
+            card.origin.y,
+            card.size.width,
+            card.size.height,
+            palette.card_bg,
+            palette.separator,
+            ctx.px(CARD_RADIUS).min(card.size.height / 2.0),
+        )?;
+        let line_h = ctx.metrics.cell_size.height as f32;
+        let pad = ctx.px(CARD_PAD);
+        let label = crate::i18n::tr("ssh-wireguard-import");
+        let button_w = ctx.measure_text_width(font, &label) + ctx.px(56.0);
+        let mut y = card.origin.y + (card.size.height - lines.len() as f32 * line_h) / 2.0;
+        for line in lines {
+            ctx.draw_text(
+                layers,
+                font,
+                card.origin.x + pad,
+                y,
+                line,
+                palette.secondary_text,
+                (card.size.width - pad * 2.0 - button_w - ctx.px(16.0)).max(0.0),
+            )?;
+            y += line_h;
+        }
+        let widgets_start = self.widgets.len();
+        let action = SshViewAction::ImportWireguard;
+        let button_h = ctx.px(44.0);
+        let state = self.button_state(action);
+        draw_button(
+            ctx,
+            layers,
+            font,
+            &mut self.widgets,
+            palette,
+            ButtonSpec {
+                label: &label,
+                action,
+                rect: rect(
+                    card.max_x() - pad - button_w,
+                    card.origin.y + (card.size.height - button_h) / 2.0,
+                    button_w,
+                    button_h,
+                ),
+                state,
+                kind: WidgetKind::Button,
+                variant: ButtonVariant::Primary,
+            },
+        )?;
+        self.widgets.clip_since(widgets_start, viewport);
+        Ok(())
+    }
+
+    /// One tunnel: its mark, its name, and how its servers are doing.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wireguard_card(
+        &mut self,
+        ctx: &DrawContext,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        font: &Rc<LoadedFont>,
+        palette: UiPalette,
+        index: usize,
+        card: RectF,
+        viewport: RectF,
+    ) -> anyhow::Result<()> {
+        let Some(tunnel) = self.wireguard.tunnels.get(index).cloned() else {
+            return Ok(());
+        };
+        let action = SshViewAction::WireguardTunnel(index);
+        let Some(visible) = card.intersection(&viewport) else {
+            return Ok(());
+        };
+        self.widgets.push(visible, WidgetKind::SidebarRow, action);
+        let hovered = self.interaction.hovered == Some(action);
+        let selected = self.wireguard.panel.as_deref() == Some(tunnel.name.as_str());
+        let bg = if hovered {
+            palette.sidebar_row_hover_bg
+        } else {
+            palette.card_bg
+        };
+        ctx.draw_rounded_frame(
+            layers,
+            0,
+            card.origin.x,
+            card.origin.y,
+            card.size.width,
+            card.size.height,
+            bg,
+            if selected {
+                palette.accent
+            } else {
+                palette.separator
+            },
+            ctx.px(CARD_RADIUS),
+        )?;
+        let (status, tone) = wireguard_status(&tunnel);
+        let off = tone == Tone::Off;
+        let pad = ctx.px(CARD_PAD);
+        let line_h = ctx.metrics.cell_size.height as f32;
+        let icon = (line_h * 2.2).clamp(ctx.px(50.0), ctx.px(64.0));
+        let icon_x = card.origin.x + pad;
+        let icon_y = card.origin.y + (card.size.height - icon) / 2.0;
+        ctx.draw_svg_icon(
+            layers,
+            SvgIcon::Shield,
+            icon_x,
+            icon_y,
+            icon,
+            if off {
+                palette.muted_text
+            } else {
+                palette.secondary_text
+            },
+        )?;
+        let text_x = icon_x + icon + ctx.px(14.0);
+        let right = card.max_x() - pad;
+        let stack = line_h * 2.0 + ctx.px(4.0);
+        let title_y = card.origin.y + ((card.size.height - stack) / 2.0).max(ctx.px(8.0));
+        ctx.draw_text(
+            layers,
+            font,
+            text_x,
+            title_y,
+            &tunnel.name,
+            if off {
+                palette.secondary_text
+            } else {
+                palette.text
+            },
+            (right - text_x).max(0.0),
+        )?;
+        let subtitle_y = title_y + line_h + ctx.px(4.0);
+        let dot = ctx.px(8.0);
+        ctx.draw_disc(
+            layers,
+            1,
+            text_x + dot / 2.0,
+            subtitle_y + line_h / 2.0,
+            dot,
+            tone.color(palette),
+        )?;
+        let subtitle_x = text_x + dot + ctx.px(7.0);
+        let servers = wireguard_servers(&tunnel);
+        let status = crate::i18n::tr(status);
+        let subtitle = if servers.is_empty() {
+            status
+        } else {
+            format!("{status} \u{b7} {servers}")
+        };
+        ctx.draw_text(
+            layers,
+            font,
+            subtitle_x,
+            subtitle_y,
+            &subtitle,
+            if tone == Tone::Trouble {
+                palette.danger
+            } else {
+                palette.muted_text
+            },
+            (right - subtitle_x).max(0.0),
+        )?;
+        Ok(())
+    }
+
+    /// A tunnel's panel: how it is, its key for the server, its servers,
+    /// and the switch in its header.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wireguard_panel(
+        &mut self,
+        ctx: &DrawContext,
+        title_ctx: &DrawContext,
+        section_ctx: &DrawContext,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        font: &Rc<LoadedFont>,
+        title_font: &Rc<LoadedFont>,
+        section_font: &Rc<LoadedFont>,
+        palette: UiPalette,
+        tokens: UiTokens,
+        area: RectF,
+    ) -> anyhow::Result<()> {
+        let tr = crate::i18n::tr;
+        let Some(tunnel) = self.panel_tunnel() else {
+            return Ok(());
+        };
+        self.form_area = area;
+        let x = area.origin.x;
+        let w = area.size.width;
+        let pad = ctx.px(20.0);
+        let inner = (w - pad * 2.0).max(0.0);
+        let line_h = ctx.metrics.cell_size.height as f32;
+        let section_h = section_ctx.metrics.cell_size.height as f32;
+        let title_h = title_ctx.metrics.cell_size.height as f32;
+        let card_gap = ctx.px(INSPECTOR_CARD_GAP);
+        let toggle_w = ctx.px(64.0);
+        let toggle_h = ctx.px(36.0);
+        let band = title_h.max(toggle_h);
+        let header_h = band + ctx.px(18.0);
+        let body_top = area.origin.y + header_h;
+        let body_height = (area.max_y() - body_top).max(0.0);
+        self.form_scroll
+            .set_extents(body_height, self.form_content_h);
+        let top = body_top - self.form_scroll.offset;
+        let mut y = top;
+        let wrap = |text: &str, width: f32| -> Vec<String> {
+            if width <= 0.0 {
+                return Vec::new();
+            }
+            wrap_snippet_text_for_width(text, 6, false, |segment| {
+                ctx.measure_text_width(font, segment) / width
+            })
+        };
+        let (_, tone) = wireguard_status(&tunnel);
+        let dot = ctx.px(9.0);
+        let dot_room = dot + ctx.px(8.0);
+        let state_lines = wrap(&wireguard_state_text(&tunnel), inner - dot_room);
+        let mut server_lines: Vec<String> = Vec::new();
+        if tunnel.enabled {
+            for server in &tunnel.servers {
+                let handshake = match server.handshake_ago {
+                    Some(seconds) => tr_named(
+                        "ssh-wireguard-handshake",
+                        &[("seconds", seconds.to_string())],
+                    ),
+                    None => tr("ssh-wireguard-no-handshake"),
+                };
+                server_lines.push(format!("{}: {handshake}", server.endpoint));
+                server_lines.push(tr_named(
+                    "ssh-wireguard-traffic",
+                    &[
+                        ("received", traffic_size(server.rx_bytes)),
+                        ("sent", traffic_size(server.tx_bytes)),
+                    ],
+                ));
+            }
+        }
+        let error_lines = crate::wireguard::change_error().map_or_else(Vec::new, |error| {
+            wrap(
+                &tr_named("ssh-wireguard-save-error", &[("error", error)]),
+                inner,
+            )
+        });
+        let note_gap = ctx.px(6.0);
+        let status_rows = state_lines.len() as f32 * line_h
+            + if server_lines.is_empty() {
+                0.0
+            } else {
+                note_gap + server_lines.len() as f32 * line_h
+            }
+            + if error_lines.is_empty() {
+                0.0
+            } else {
+                note_gap + error_lines.len() as f32 * line_h
+            };
+        let key_lines = wrap(&tunnel.public_key, inner);
+        let key_note = wrap(&tr("ssh-wireguard-key-note"), inner);
+        let addresses = wrap(
+            &tr_named(
+                "ssh-wireguard-addresses",
+                &[("addresses", tunnel.addresses.join(", "))],
+            ),
+            inner,
+        );
+        let button_h = ctx.px(INPUT_H);
+        let key_rows = key_lines.len() as f32 * line_h
+            + note_gap
+            + button_h
+            + note_gap
+            + (key_note.len() + addresses.len()) as f32 * line_h;
+        let servers: Vec<(Vec<String>, Vec<String>)> = tunnel
+            .servers
+            .iter()
+            .map(|server| {
+                (
+                    wrap(&server.endpoint, inner),
+                    wrap(
+                        &tr_named(
+                            "ssh-wireguard-carries",
+                            &[("ranges", server.allowed_ips.join(", "))],
+                        ),
+                        inner,
+                    ),
+                )
+            })
+            .collect();
+        let server_rows: f32 = servers
+            .iter()
+            .map(|(endpoint, carries)| (endpoint.len() + carries.len()) as f32 * line_h)
+            .sum::<f32>()
+            + note_gap * servers.len().saturating_sub(1) as f32;
+        let remove_lines = wrap(&tr("ssh-wireguard-remove-description"), inner);
+        let copied = self
+            .wireguard
+            .copied_until
+            .is_some_and(|until| Instant::now() < until);
+
+        let mut heap = HeapQuadAllocator::default();
+        let body_widgets_start = self.widgets.len();
+        {
+            let mut body_layers = TripleLayerQuadAllocator::Heap(&mut heap);
+
+            // ---- Status
+            let status_h = Self::inspector_card_height(ctx, section_h, &[status_rows]);
+            let mut fy = Self::paint_inspector_card(
+                ctx,
+                section_ctx,
+                &mut body_layers,
+                section_font,
+                palette,
+                tokens,
+                &tr("ssh-wireguard-status"),
+                rect(x, y, w, status_h),
+            )?;
+            ctx.draw_disc(
+                &mut body_layers,
+                1,
+                x + pad + dot / 2.0,
+                fy + line_h / 2.0,
+                dot,
+                tone.color(palette),
+            )?;
+            for line in &state_lines {
+                ctx.draw_text(
+                    &mut body_layers,
+                    font,
+                    x + pad + dot_room,
+                    fy,
+                    line,
+                    palette.text,
+                    inner - dot_room,
+                )?;
+                fy += line_h;
+            }
+            if !server_lines.is_empty() {
+                fy += note_gap;
+                for line in &server_lines {
+                    ctx.draw_text(
+                        &mut body_layers,
+                        font,
+                        x + pad,
+                        fy,
+                        line,
+                        palette.muted_text,
+                        inner,
+                    )?;
+                    fy += line_h;
+                }
+            }
+            if !error_lines.is_empty() {
+                fy += note_gap;
+                for line in &error_lines {
+                    ctx.draw_text(
+                        &mut body_layers,
+                        font,
+                        x + pad,
+                        fy,
+                        line,
+                        palette.danger,
+                        inner,
+                    )?;
+                    fy += line_h;
+                }
+            }
+            y += status_h + card_gap;
+
+            // ---- This tunnel: the key its server lists it by
+            let key_h = Self::inspector_card_height(ctx, section_h, &[key_rows]);
+            let mut fy = Self::paint_inspector_card(
+                ctx,
+                section_ctx,
+                &mut body_layers,
+                section_font,
+                palette,
+                tokens,
+                &tr("ssh-wireguard-public-key"),
+                rect(x, y, w, key_h),
+            )?;
+            for line in &key_lines {
+                ctx.draw_text(
+                    &mut body_layers,
+                    font,
+                    x + pad,
+                    fy,
+                    line,
+                    palette.text,
+                    inner,
+                )?;
+                fy += line_h;
+            }
+            fy += note_gap;
+            let action = SshViewAction::CopyWireguardKey;
+            let state = self.button_state(action);
+            draw_button(
+                ctx,
+                &mut body_layers,
+                font,
+                &mut self.widgets,
+                palette,
+                ButtonSpec {
+                    label: &tr(if copied {
+                        "ssh-wireguard-copied"
+                    } else {
+                        "ssh-wireguard-copy-key"
+                    }),
+                    action,
+                    rect: rect(x + pad, fy, inner, button_h),
+                    state,
+                    kind: WidgetKind::Button,
+                    variant: ButtonVariant::Glass,
+                },
+            )?;
+            fy += button_h + note_gap;
+            for line in key_note.iter().chain(&addresses) {
+                ctx.draw_text(
+                    &mut body_layers,
+                    font,
+                    x + pad,
+                    fy,
+                    line,
+                    palette.muted_text,
+                    inner,
+                )?;
+                fy += line_h;
+            }
+            y += key_h + card_gap;
+
+            // ---- Servers
+            let servers_h = Self::inspector_card_height(ctx, section_h, &[server_rows]);
+            let mut fy = Self::paint_inspector_card(
+                ctx,
+                section_ctx,
+                &mut body_layers,
+                section_font,
+                palette,
+                tokens,
+                &tr("ssh-wireguard-servers"),
+                rect(x, y, w, servers_h),
+            )?;
+            for (index, (endpoint, carries)) in servers.iter().enumerate() {
+                if index > 0 {
+                    fy += note_gap;
+                }
+                for line in endpoint {
+                    ctx.draw_text(
+                        &mut body_layers,
+                        font,
+                        x + pad,
+                        fy,
+                        line,
+                        palette.text,
+                        inner,
+                    )?;
+                    fy += line_h;
+                }
+                for line in carries {
+                    ctx.draw_text(
+                        &mut body_layers,
+                        font,
+                        x + pad,
+                        fy,
+                        line,
+                        palette.muted_text,
+                        inner,
+                    )?;
+                    fy += line_h;
+                }
+            }
+            y += servers_h + card_gap;
+
+            // ---- Remove: asks first
+            let label = tr(if self.wireguard.confirm_remove {
+                "ssh-wireguard-remove-confirm"
+            } else {
+                "ssh-wireguard-remove"
+            });
+            let label_pad = ctx.px(12.0);
+            let label_w = ctx.measure_text_width(font, &label);
+            let action = SshViewAction::RemoveWireguardTunnel;
+            let hit = rect(
+                x,
+                y,
+                (label_w + label_pad * 2.0).min(w),
+                line_h + ctx.px(14.0),
+            );
+            self.widgets.push(hit, WidgetKind::Button, action);
+            if self.button_state(action) != ControlState::Normal {
+                ctx.draw_rounded_rect(
+                    &mut body_layers,
+                    0,
+                    hit.origin.x,
+                    hit.origin.y,
+                    hit.size.width,
+                    hit.size.height,
+                    palette.control_hover_bg,
+                    ctx.px(8.0),
+                )?;
+            }
+            ctx.draw_text(
+                &mut body_layers,
+                font,
+                x + label_pad,
+                y + ctx.px(7.0),
+                &label,
+                palette.danger,
+                label_w,
+            )?;
+            y += hit.size.height + ctx.px(4.0);
+            for line in &remove_lines {
+                ctx.draw_text(
+                    &mut body_layers,
+                    font,
+                    x + label_pad,
+                    y,
+                    line,
+                    palette.muted_text,
+                    inner,
+                )?;
+                y += line_h;
+            }
+            y += ctx.px(PAD);
+        }
+        self.form_content_h = y - top;
+        let clip = QuadClipRect::from_top_left_pixels(
+            area.origin.x,
+            body_top,
+            area.max_x(),
+            area.max_y(),
+            &ctx.dimensions,
+        );
+        self.widgets.clip_since(
+            body_widgets_start,
+            rect(area.origin.x, body_top, area.size.width, body_height),
+        );
+        heap.apply_to_clipped(layers, clip, 1.0)?;
+
+        // The header: the tunnel's name, and its switch.
+        let hy = area.origin.y;
+        title_ctx.draw_text_on_layer(
+            layers,
+            2,
+            title_font,
+            x,
+            hy + (band - title_h) / 2.0,
+            &tunnel.name,
+            palette.text,
+            (w - toggle_w - ctx.px(12.0)).max(0.0),
+        )?;
+        draw_toggle(
+            ctx,
+            layers,
+            &mut self.widgets,
+            &self.interaction,
+            palette,
+            rect(
+                x + w - toggle_w,
+                hy + (band - toggle_h) / 2.0,
+                toggle_w,
+                toggle_h,
+            ),
+            tunnel.enabled,
+            SshViewAction::ToggleWireguardTunnel,
+        )?;
+        Ok(())
+    }
+}
+
 /// Close the view and open a disconnected remote thread on the main window.
 fn open_thread_response(project_id: String) -> ContentViewResponse {
     ContentViewResponse::Run(Box::new(move |tw: &mut TermWindow| {
@@ -6611,6 +7944,8 @@ impl ContentView for SshHostsView {
         let copied = self
             .tailnet
             .copied_until
+            .into_iter()
+            .chain(self.wireguard.copied_until)
             .filter(|until| *until > now);
         poll.into_iter().chain(copied).chain(scrollbar).min()
     }
@@ -6684,6 +8019,7 @@ mod tests {
             port: Some(2222),
             other_addresses: Vec::new(),
             network: Default::default(),
+            wireguard_tunnel: None,
             username: Some("deploy".to_string()),
             identity_file: Some("~/.ssh/id_ed25519".to_string()),
             password: None,
@@ -6701,6 +8037,7 @@ mod tests {
             files_auto_connect: false,
             icon: None,
             jump_host: None,
+            from_ssh_config: false,
         }
     }
 
@@ -6843,6 +8180,46 @@ mod tests {
         assert_eq!(form.fields[FIELD_HOST].text(), "");
         assert_eq!(view.focus, Focus::Field(FIELD_HOST));
         assert_eq!(form.icon, Some(crate::ssh_hosts::HostIcon::Cloud));
+    }
+
+    /// A copy of a host on a tunnel goes through the same tunnel: its
+    /// credentials are not to go the system's network to another address.
+    #[test]
+    fn a_duplicate_keeps_the_hosts_tunnel() {
+        let mut view = SshHostsView::new();
+        view.filtered = vec![SshHostEntry {
+            id: "ssh-lab".to_string(),
+            source: SshHostSource::ThinkTerm,
+            spec: SshHostSpec {
+                network: SshNetwork::WireGuard,
+                wireguard_tunnel: Some("home".into()),
+                ..spec("lab", "10.0.0.5")
+            },
+        }];
+        view.run_host_command("ssh-lab", RemoteHostCommand::Duplicate);
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(form.network, SshNetwork::WireGuard);
+        assert_eq!(form.wireguard_tunnel.as_deref(), Some("home"));
+    }
+
+    /// A copy of a host whose ~/.ssh/config block names a network that
+    /// cannot be followed says so, and is not saved on the system's.
+    #[test]
+    fn a_copy_whose_config_network_cannot_be_followed_is_not_saved() {
+        let mut view = SshHostsView::new();
+        let mut system = spec("lab-copy", "10.0.0.6");
+        system.from_ssh_config = true;
+        system
+            .ssh_options
+            .insert(wezterm_ssh::NETWORK.to_string(), "wiregaurd".to_string());
+        view.open_connect_form_from(&system);
+        let form = view.form.as_ref().unwrap();
+        assert!(form.route_error.is_some());
+        assert!(form.error.is_some());
+        assert_eq!(view.persist_form(), None, "nothing saved");
+        // Picking the network here is the person's say.
+        view.apply(super::SshViewAction::SetNetwork(SshNetwork::System));
+        assert!(view.form.as_ref().unwrap().route_error.is_none());
     }
 
     fn row(key: &str, value: &str) -> (super::TextInputState, super::TextInputState) {
@@ -6994,6 +8371,7 @@ mod tests {
             source: SshHostSource::ThinkTerm,
             spec: SshHostSpec {
                 jump_host: jump_host.map(str::to_string),
+                from_ssh_config: false,
                 ..spec(id, &format!("{id}.example"))
             },
         }
@@ -7096,6 +8474,106 @@ mod tests {
     }
 
     #[test]
+    fn the_network_is_picked_with_its_buttons_not_an_option_row() {
+        let mut view = SshHostsView::new();
+        view.open_new_form();
+        let form = view.form.as_mut().unwrap();
+        form.fields[super::FIELD_HOST].set_text_end("10.0.0.5".into());
+        form.options.push((
+            text_input_with("Thinkterm_Network".into()),
+            text_input_with("wireguard".into()),
+        ));
+        assert_eq!(view.persist_form(), None);
+        assert_eq!(
+            view.form.as_ref().unwrap().error,
+            Some(crate::i18n::tr("ssh-error-network-option"))
+        );
+    }
+
+    #[test]
+    fn a_host_on_wireguard_goes_through_a_tunnel_there_is() {
+        let tunnel = |name: &str| crate::wireguard::Tunnel {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        let mut view = SshHostsView::new();
+        view.open_new_form();
+        // None yet: it says where to import one.
+        view.wireguard.tunnels.clear();
+        view.apply(super::SshViewAction::SetNetwork(SshNetwork::WireGuard));
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(form.network, SshNetwork::System);
+        assert_eq!(
+            form.error,
+            Some(crate::i18n::tr("ssh-error-wireguard-none"))
+        );
+        // The first, and then the one picked under the networks.
+        view.wireguard.tunnels = vec![tunnel("home"), tunnel("lab")];
+        view.apply(super::SshViewAction::SetNetwork(SshNetwork::WireGuard));
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(form.network, SshNetwork::WireGuard);
+        assert_eq!(form.wireguard_tunnel.as_deref(), Some("home"));
+        assert_eq!(form.error, None);
+        view.apply(super::SshViewAction::SetWireguardTunnel(1));
+        assert_eq!(
+            view.form.as_ref().unwrap().wireguard_tunnel.as_deref(),
+            Some("lab")
+        );
+        // Its tunnel removed, it is not moved to another without asking.
+        view.wireguard.tunnels = vec![tunnel("home"), tunnel("work")];
+        view.apply(super::SshViewAction::SetNetwork(SshNetwork::WireGuard));
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(form.wireguard_tunnel.as_deref(), Some("lab"));
+        assert_eq!(
+            form.error,
+            Some(crate::i18n::tr("ssh-error-wireguard-pick"))
+        );
+        view.apply(super::SshViewAction::SetWireguardTunnel(1));
+        assert_eq!(
+            view.form.as_ref().unwrap().wireguard_tunnel.as_deref(),
+            Some("work")
+        );
+        view.wireguard.tunnels = vec![tunnel("home"), tunnel("lab")];
+        view.apply(super::SshViewAction::SetWireguardTunnel(1));
+        // Mosh goes over the system network, which a tunnel's host keeps off.
+        view.apply(super::SshViewAction::SetMode(super::HostMode::Mosh));
+        let form = view.form.as_ref().unwrap();
+        assert!(!form.use_mosh);
+        assert_eq!(
+            form.error,
+            Some(crate::i18n::tr("ssh-error-mosh-wireguard"))
+        );
+        // What is saved names the tunnel, and only on WireGuard's network.
+        let mut spec: SshHostSpec =
+            serde_json::from_value(serde_json::json!({"label": "box", "host": "10.0.0.5"}))
+                .unwrap();
+        super::HostChoice::Network(SshNetwork::WireGuard, Some("lab".into())).apply_to(&mut spec);
+        assert_eq!(spec.wireguard_tunnel.as_deref(), Some("lab"));
+        super::HostChoice::Network(SshNetwork::System, Some("lab".into())).apply_to(&mut spec);
+        assert_eq!(spec.wireguard_tunnel, None);
+    }
+
+    #[test]
+    fn switching_a_saved_host_to_wireguard_waits_for_its_tunnel() {
+        let mut view = SshHostsView::new();
+        view.open_new_form();
+        view.form.as_mut().unwrap().editing = Some("saved-host".into());
+        view.wireguard.tunnels = ["home", "lab"]
+            .map(|name| crate::wireguard::Tunnel {
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .into();
+        for _ in 0..2 {
+            view.apply(super::SshViewAction::SetNetwork(SshNetwork::WireGuard));
+            let form = view.form.as_ref().unwrap();
+            assert_eq!(form.network, SshNetwork::WireGuard);
+            assert_eq!(form.wireguard_tunnel, None);
+            assert_eq!(form.error, None);
+        }
+    }
+
+    #[test]
     fn a_new_host_uses_the_system_until_its_network_is_selected() {
         let mut view = SshHostsView::new();
         view.open_new_form();
@@ -7188,7 +8666,7 @@ mod tests {
         let saved = spec("server-a", "192.0.2.10");
 
         let mut moved = saved.clone();
-        HostChoice::Network(SshNetwork::Tailnet).apply_to(&mut moved);
+        HostChoice::Network(SshNetwork::Tailnet, None).apply_to(&mut moved);
         assert_eq!(moved.network, SshNetwork::Tailnet);
         // Nothing else of the host goes with it.
         moved.network = saved.network;
@@ -7228,7 +8706,7 @@ mod tests {
         form.network = SshNetwork::Tailnet;
         form.use_mosh = true;
         form.detect_os = false;
-        HostChoice::Network(SshNetwork::Tailnet).show_saved(&saved, &mut form);
+        HostChoice::Network(SshNetwork::Tailnet, None).show_saved(&saved, &mut form);
         HostChoice::Mode(HostMode::Mosh).show_saved(&saved, &mut form);
         HostChoice::DetectOs(false).show_saved(&saved, &mut form);
         assert_eq!(form.network, SshNetwork::System);

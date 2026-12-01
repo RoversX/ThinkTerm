@@ -23,6 +23,8 @@ mod plugin;
 mod skill;
 #[cfg(feature = "tailnet")]
 mod tailnet;
+#[cfg(feature = "tailnet")]
+mod wireguard;
 
 //    let message = "; ❤ 😍🤢\n\x1b[91;mw00t\n\x1b[37;104;m bleet\x1b[0;m.";
 
@@ -286,6 +288,13 @@ enum SubCommand {
         about = "Join a tailnet without the Tailscale app, for this machine's mux server"
     )]
     Tailnet(tailnet::TailnetCommand),
+
+    #[cfg(feature = "tailnet")]
+    #[command(
+        name = "wireguard",
+        about = "Reach hosts through WireGuard tunnels of ThinkTerm's own, from a .conf"
+    )]
+    Wireguard(wireguard::WireguardCommand),
 
     /// Write a project's file listing for search. The desktop runs this on a
     /// remote host over ssh; it is not meant to be run by hand.
@@ -1264,11 +1273,16 @@ fn run() -> anyhow::Result<()> {
         SubCommand::Skill(cmd) => cmd.run(),
         #[cfg(feature = "tailnet")]
         SubCommand::Tailnet(cmd) => cmd.run(),
+        #[cfg(feature = "tailnet")]
+        SubCommand::Wireguard(cmd) => cmd.run(),
         SubCommand::ListFiles(cmd) => cmd.run(),
         SubCommand::Tui(cmd) => {
             // Its SSH domains connect from this process.
             #[cfg(feature = "tailnet")]
-            thinkterm_tailnet::use_for_ssh();
+            {
+                thinkterm_tailnet::use_for_ssh();
+                thinkterm_wireguard::use_for_ssh();
+            }
             thinkterm_tui::run(
                 init_config(&opts)?,
                 thinkterm_tui::TuiOptions {

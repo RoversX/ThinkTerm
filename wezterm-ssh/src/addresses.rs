@@ -114,6 +114,8 @@ pub fn forget_reached(hostname: &str, port: u16) {
 /// be done off the session's thread.
 pub struct Dialer {
     network: Network,
+    /// The tunnel's configuration to hold to (`WIREGUARD_REVISION`).
+    revision: Option<u64>,
     family: AddressFamily,
     bind: Option<String>,
     timeout: Option<Duration>,
@@ -123,6 +125,7 @@ impl Dialer {
     pub fn from_config(config: &ConfigMap) -> anyhow::Result<Self> {
         Ok(Self {
             network: Network::from_config(config)?,
+            revision: crate::through::wireguard_revision(config),
             family: match config.get("addressfamily").map(String::as_str) {
                 Some("inet") => AddressFamily::Inet,
                 Some("inet6") => AddressFamily::Inet6,
@@ -162,6 +165,21 @@ impl Dialer {
             let sock = crate::through::dial(host, port, self.family, self.timeout, closed)?;
             if verbose {
                 log::info!("{host}:{port} reached through the embedded tailnet");
+            }
+            return Ok(sock);
+        }
+        if let Network::WireGuard(tunnel) = &self.network {
+            let sock = crate::through::dial_wireguard(
+                tunnel,
+                self.revision,
+                host,
+                port,
+                self.family,
+                self.timeout,
+                closed,
+            )?;
+            if verbose {
+                log::info!("{host}:{port} reached through the WireGuard tunnel {tunnel}");
             }
             return Ok(sock);
         }
@@ -477,7 +495,7 @@ mod tests {
                 .dial_with(host, port, false, &|| false, |_| Ok(()))
                 .unwrap();
         }
-        assert!(crate::dial_registered(Network::System, "localhost", port, None).is_none());
+        assert!(crate::dial_registered(&Network::System, "localhost", port, None).is_none());
         crate::through::set_dialer(None);
     }
 
@@ -498,7 +516,7 @@ mod tests {
                     .is_err());
             }
             assert!(
-                crate::dial_registered(Network::Tailnet, "localhost", port, None)
+                crate::dial_registered(&Network::Tailnet, "localhost", port, None)
                     .unwrap()
                     .is_err()
             );
@@ -525,6 +543,71 @@ mod tests {
         }
         let config = ConfigMap::from([(crate::NETWORK.into(), "unknown".into())]);
         assert!(Dialer::from_config(&config).is_err());
+    }
+
+    #[test]
+    fn a_wireguard_host_goes_through_its_own_tunnel_alone() {
+        let _one = DIALER_TESTS.lock().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A tunnel is named, and no system routing option goes with it.
+        let unnamed = ConfigMap::from([(crate::NETWORK.into(), "wireguard".into())]);
+        let err = format!("{:#}", Dialer::from_config(&unnamed).err().unwrap());
+        assert!(err.contains(crate::WIREGUARD_TUNNEL), "{}", err);
+        let config = ConfigMap::from([
+            (crate::NETWORK.into(), "wireguard".into()),
+            (crate::WIREGUARD_TUNNEL.into(), "home".into()),
+        ]);
+        assert_eq!(
+            Network::from_config(&config).unwrap(),
+            Network::WireGuard("home".into())
+        );
+        let mut routed = config.clone();
+        routed.insert("proxycommand".into(), "example".into());
+        assert!(Dialer::from_config(&routed).is_err());
+
+        let asked = std::sync::Arc::new(Mutex::new(vec![]));
+        crate::through::set_wireguard_dialer(Some(std::sync::Arc::new({
+            let asked = std::sync::Arc::clone(&asked);
+            move |tunnel: &str,
+                  _revision,
+                  host: &str,
+                  _port,
+                  _family,
+                  _timeout,
+                  _closed: &dyn Fn() -> bool| {
+                asked
+                    .lock()
+                    .unwrap()
+                    .push((tunnel.to_string(), host.to_string()));
+                Err(anyhow::anyhow!("no route"))
+            }
+        })));
+        let dialer = Dialer::from_config(&config).unwrap();
+        let err = format!(
+            "{:#}",
+            dialer
+                .dial_with("127.0.0.1", port, false, &|| false, |_| Ok(()))
+                .unwrap_err()
+        );
+        assert!(err.contains("WireGuard tunnel home"), "{}", err);
+        let registered =
+            crate::dial_registered(&Network::WireGuard("home".into()), "a", port, None);
+        assert!(registered.unwrap().is_err());
+        crate::through::set_wireguard_dialer(None);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                ("home".to_string(), "127.0.0.1".to_string()),
+                ("home".to_string(), "a".to_string())
+            ]
+        );
+        // The address answers on the system network: it was never tried.
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

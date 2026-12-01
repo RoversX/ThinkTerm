@@ -215,29 +215,36 @@ pub(crate) fn socket_path() -> Result<PathBuf> {
 /// wrong user: run with sudo, which on macOS keeps the user's HOME -- root
 /// would leave the user files they cannot change or remove -- and elsewhere
 /// writes root's own settings, which the user's mux server never reads.
+pub fn check_writer() -> Result<()> {
+    check_writer_of("the tailnet settings")
+}
+
+/// [`check_writer`] for `what`, kept beside the tailnet's settings: the
+/// WireGuard tunnels' too.
 #[cfg(unix)]
-pub(crate) fn check_writer() -> Result<()> {
+pub fn check_writer_of(what: &str) -> Result<()> {
     if !nix::unistd::geteuid().is_root() {
         return Ok(());
     }
     if std::env::var_os("SUDO_USER").is_some() {
         anyhow::bail!(
-            "not changing the tailnet settings as root: run it without sudo, as the user \
-             whose mux server holds the node"
+            "not changing {what} as root: run it without sudo, as the user whose mux server \
+             holds them"
         );
     }
-    check_owner(&path()?, 0)
+    check_owner(&path()?, 0, what)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn check_writer() -> Result<()> {
+pub fn check_writer_of(what: &str) -> Result<()> {
+    let _ = what;
     Ok(())
 }
 
 /// Whether `uid` may write the settings at `path`: the nearest folder of it
 /// that exists has to be its own.
 #[cfg(unix)]
-fn check_owner(path: &Path, uid: u32) -> Result<()> {
+fn check_owner(path: &Path, uid: u32, what: &str) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let owner = path
         .ancestors()
@@ -245,7 +252,7 @@ fn check_owner(path: &Path, uid: u32) -> Result<()> {
         .find_map(|dir| std::fs::metadata(dir).ok().map(|meta| (dir, meta.uid())));
     match owner {
         Some((dir, owner)) if owner != uid => anyhow::bail!(
-            "not changing the tailnet settings in {} as root: they belong to another user",
+            "not changing {what} in {} as root: they belong to another user",
             dir.display()
         ),
         _ => Ok(()),
@@ -283,7 +290,7 @@ pub(crate) fn try_hold_node() -> Result<Option<File>> {
 /// Creates `dir`, and the folders it is in, open to this user alone where
 /// they are new: the files in it are this user's alone, and so are their
 /// names.
-pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
+pub fn create_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     let created = {
         use std::os::unix::fs::DirBuilderExt;
@@ -317,7 +324,7 @@ fn open_lock(name: &str) -> Result<File> {
 /// ids; the file is small, so what it says tells instead.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     modified: Option<std::time::SystemTime>,
     len: u64,
     #[cfg(unix)]
@@ -328,7 +335,7 @@ pub(crate) struct Stamp {
 
 /// None while there is no file.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
-pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+pub fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some(Stamp {
         modified: meta.modified().ok(),
@@ -432,7 +439,7 @@ pub(crate) fn save_to(
 /// put a whole file in place, rather than one file made of both. `durable`
 /// waits for the disk too, which a file that is only ever this moment's
 /// news does not need.
-pub(crate) fn write_private(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
@@ -478,8 +485,8 @@ mod tests {
         // Not made yet: the nearest folder that is says whose they are.
         let path = dir.path().join("ThinkTerm").join("tailnet.json");
         let me = nix::unistd::getuid().as_raw();
-        assert!(check_owner(&path, me).is_ok());
-        assert!(check_owner(&path, me.wrapping_add(1)).is_err());
+        assert!(check_owner(&path, me, "the tailnet settings").is_ok());
+        assert!(check_owner(&path, me.wrapping_add(1), "the tailnet settings").is_err());
     }
 
     // Stand-ins for `secret`, which would read the real key under the

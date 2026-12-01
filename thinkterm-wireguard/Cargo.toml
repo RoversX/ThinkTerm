@@ -1,0 +1,62 @@
+[package]
+name = "thinkterm-wireguard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Plain WireGuard tunnels beside the built-in tailnet: a standard `.conf`,
+# no control server, no relay, carried in user space for ThinkTerm's own
+# connections only (see docs/thinkterm/native-wireguard.md). Without the
+# `engine` feature this crate reads and checks configurations, stores them,
+# reads what the tunnels report and asks for connections through them -- all
+# the app, `thinkterm` and the mux server need. The tunnels themselves run in
+# `thinkterm-tailnet` (thinkterm-tailnet-node), the one process on the
+# machine that holds them, as it holds the tailnet's node.
+
+[features]
+engine = ["dep:tokio", "dep:ts_tunnel", "dep:ts_packet", "dep:ts_netstack_smoltcp", "dep:getrandom", "dep:async-io", "dep:tokio-util"]
+
+[dependencies]
+anyhow.workspace = true
+# The runtime folder the report goes to.
+config.workspace = true
+base64 = { workspace = true, features = ["std"] }
+log.workspace = true
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json.workspace = true
+socket2.workspace = true
+thinkterm-core.workspace = true
+# Where the tunnels' files go and how the machine's processes reach the
+# one holding them: the tailnet's, shared.
+thinkterm-tailnet.workspace = true
+ts_keys = "0.7.1"
+# Only for the dialer a process registers with it (see use_for_ssh).
+wezterm-ssh.workspace = true
+
+getrandom = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+ts_netstack_smoltcp = { version = "0.7.1", optional = true, features = ["tokio"] }
+ts_packet = { version = "0.7.1", optional = true }
+ts_tunnel = { version = "0.7.1", optional = true }
+# Stopping a tunnel, and the connections through it with it.
+tokio-util = { version = "0.7", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
+[target.'cfg(windows)'.dependencies]
+wezterm-uds.workspace = true
+async-io = { workspace = true, optional = true }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "io-util"] }
+
+# Against the kernel's WireGuard, in a namespace of the test's own.
+[[test]]
+name = "kernel"
+required-features = ["engine"]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
