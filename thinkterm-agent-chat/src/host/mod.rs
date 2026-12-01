@@ -8,6 +8,8 @@ mod claude;
 mod codex;
 mod files;
 mod http;
+#[cfg(target_os = "macos")]
+mod macos;
 mod opencode;
 pub mod pi;
 mod rollout;
@@ -126,9 +128,10 @@ pub(crate) fn fit_history(items: Vec<crate::Item>) -> (Vec<crate::Item>, bool) {
     (page, !held.is_empty())
 }
 
-/// A process of the pane's, as `/proc` tells it (Linux).
+/// A process of the pane's, as `/proc` tells it (Linux), or the kernel
+/// (macOS).
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) struct PaneProc {
     pub pid: u32,
     pub argv: Vec<String>,
@@ -146,6 +149,13 @@ impl PaneProc {
     }
 
     /// Its parent's pid.
+    #[cfg(target_os = "macos")]
+    pub fn parent(&self) -> Option<u32> {
+        macos::parent(self.pid)
+    }
+
+    /// Its parent's pid.
+    #[cfg(not(target_os = "macos"))]
     pub fn parent(&self) -> Option<u32> {
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
         // After the name, which is in parentheses and may hold anything.
@@ -160,7 +170,6 @@ impl PaneProc {
 #[cfg(target_os = "linux")]
 pub(crate) fn pane_procs(target: &Target, programs: &[&str]) -> Vec<PaneProc> {
     use std::os::unix::fs::MetadataExt;
-    let pane = target.pane.to_string();
     let me = unsafe { libc::getuid() };
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -197,27 +206,76 @@ pub(crate) fn pane_procs(target: &Target, programs: &[&str]) -> Vec<PaneProc> {
                 .unwrap_or_default(),
             environ,
         };
-        if proc.var("WEZTERM_PANE").as_deref() != Some(pane.as_str()) {
-            continue;
+        if of_pane(&proc, target) {
+            found.push(proc);
         }
-        if let Some(mux) = target.mux_socket.as_deref() {
-            if !proc.var("WEZTERM_UNIX_SOCKET").is_some_and(|theirs| same_path(&theirs, mux)) {
-                continue;
-            }
-        }
-        found.push(proc);
     }
     found
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The user's processes named one of `programs` that run in the target's
+/// pane, as on Linux.
+#[cfg(target_os = "macos")]
+pub(crate) fn pane_procs(target: &Target, programs: &[&str]) -> Vec<PaneProc> {
+    procs_from(macos::named(programs), target)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn pane_procs(_target: &Target, _programs: &[&str]) -> Vec<PaneProc> {
     Vec::new()
 }
 
+/// Whether a process runs in the target's pane, as its environment says.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn of_pane(proc: &PaneProc, target: &Target) -> bool {
+    if proc.var("WEZTERM_PANE") != Some(target.pane.to_string()) {
+        return false;
+    }
+    match target.mux_socket.as_deref() {
+        Some(mux) => proc.var("WEZTERM_UNIX_SOCKET").is_some_and(|theirs| same_path(&theirs, mux)),
+        None => true,
+    }
+}
+
+/// Those of `found` (each a pid, with its arguments and environment as
+/// macOS gives them) that run in the target's pane.
+#[cfg(any(target_os = "macos", test))]
+fn procs_from(found: Vec<(u32, Vec<u8>)>, target: &Target) -> Vec<PaneProc> {
+    found
+        .into_iter()
+        .filter_map(|(pid, args)| {
+            let (argv, environ) = parse_procargs(&args)?;
+            let proc = PaneProc { pid, argv, environ };
+            of_pane(&proc, target).then_some(proc)
+        })
+        .collect()
+}
+
+/// A process's arguments and environment out of what macOS's
+/// `KERN_PROCARGS2` gives: the count of arguments, the program's path and
+/// the NULs padding it, then the arguments and the environment, each ended
+/// by a NUL, the environment by an empty one. The environment is kept as
+/// `/proc` gives it: each variable ended by a NUL.
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs(args: &[u8]) -> Option<(Vec<String>, Vec<u8>)> {
+    let argc = usize::try_from(i32::from_ne_bytes(args.get(..4)?.try_into().ok()?)).ok()?;
+    let rest = &args[4..];
+    let path_end = rest.iter().position(|&b| b == 0)?;
+    let rest = &rest[path_end..];
+    let start = rest.iter().position(|&b| b != 0).unwrap_or(rest.len());
+    let mut strings = rest[start..].split(|&b| b == 0);
+    let argv = strings.by_ref().take(argc).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect();
+    let mut environ = Vec::new();
+    for var in strings.take_while(|var| !var.is_empty()) {
+        environ.extend_from_slice(var);
+        environ.push(0);
+    }
+    Some((argv, environ))
+}
+
 /// A variable as the agent in the pane has it, where that can be read
-/// (Linux): the bridge runs with ssh's environment, not the pane's, and
-/// an agent's own folder (`CODEX_HOME`) may be set only in the pane's
+/// (Linux, macOS): the bridge runs with ssh's environment, not the pane's,
+/// and an agent's own folder (`CODEX_HOME`) may be set only in the pane's
 /// shell. `None` when no process of the pane's names it.
 pub(crate) fn pane_env(target: &Target, programs: &[&str], name: &str) -> Option<String> {
     // Another program of the pane (a server run in it with node) may not
@@ -226,7 +284,7 @@ pub(crate) fn pane_env(target: &Target, programs: &[&str], name: &str) -> Option
 }
 
 /// The ports a process listens on for TCP, where that can be read
-/// (Linux).
+/// (Linux, macOS).
 pub(crate) fn listening_ports(pid: u32) -> Vec<u16> {
     let mut ports = Vec::new();
     for socket in tcp_sockets(pid).into_iter().filter(|s| s.listening) {
@@ -238,7 +296,7 @@ pub(crate) fn listening_ports(pid: u32) -> Vec<u16> {
 }
 
 /// The ports a process is connected to over TCP (the other end's), where
-/// that can be read (Linux).
+/// that can be read (Linux, macOS).
 pub(crate) fn connected_ports(pid: u32) -> Vec<u16> {
     let mut ports = Vec::new();
     for socket in tcp_sockets(pid).into_iter().filter(|s| s.connected) {
@@ -250,7 +308,8 @@ pub(crate) fn connected_ports(pid: u32) -> Vec<u16> {
 }
 
 /// A TCP socket of a process's.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 struct TcpSocket {
     listening: bool,
     connected: bool,
@@ -302,9 +361,59 @@ fn tcp_sockets(pid: u32) -> Vec<TcpSocket> {
     sockets
 }
 
-#[cfg(not(target_os = "linux"))]
+/// A process's TCP sockets, as `lsof` tells them (macOS).
+#[cfg(target_os = "macos")]
+fn tcp_sockets(pid: u32) -> Vec<TcpSocket> {
+    let pid = pid.to_string();
+    for lsof in ["/usr/sbin/lsof", "lsof"] {
+        let out = std::process::Command::new(lsof)
+            .args(["-w", "-nP", "-a", "-p", &pid, "-iTCP", "-FnT"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        if let Ok(out) = out {
+            return parse_lsof(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn tcp_sockets(_pid: u32) -> Vec<TcpSocket> {
     Vec::new()
+}
+
+/// TCP sockets out of `lsof -F nT`: for each descriptor (`f…`) its
+/// addresses (`n127.0.0.1:5000`, `n127.0.0.1:5000->127.0.0.1:6000` once
+/// connected) and its state (`TST=LISTEN`).
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof(text: &str) -> Vec<TcpSocket> {
+    let mut found: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('f') {
+            found.push((None, None));
+        } else if let (Some(name), Some(last)) = (line.strip_prefix('n'), found.last_mut()) {
+            last.0 = Some(name);
+        } else if let (Some(state), Some(last)) = (line.strip_prefix("TST="), found.last_mut()) {
+            last.1 = Some(state);
+        }
+    }
+    let port = |address: &str| address.rsplit(':').next().and_then(|port| port.parse::<u16>().ok());
+    found
+        .into_iter()
+        .filter_map(|(name, state)| {
+            let (local, remote) = match name?.split_once("->") {
+                Some((local, remote)) => (local, port(remote)),
+                None => (name?, None),
+            };
+            Some(TcpSocket {
+                listening: state == Some("LISTEN"),
+                connected: state == Some("ESTABLISHED"),
+                local: port(local)?,
+                remote: remote.unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 /// The same file, however its path is written.
@@ -531,6 +640,98 @@ pub(crate) fn head(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What macOS's `KERN_PROCARGS2` gives of a process.
+    fn procargs(argv: &[&str], env: &[&str]) -> Vec<u8> {
+        let mut args = (argv.len() as i32).to_ne_bytes().to_vec();
+        args.extend_from_slice(b"/opt/bin/codex\0\0\0\0");
+        for string in argv.iter().chain(env) {
+            args.extend_from_slice(string.as_bytes());
+            args.push(0);
+        }
+        // The environment ends with an empty string; what follows is the
+        // kernel's own.
+        args.extend_from_slice(b"\0ptr_munge=\0\0\0");
+        args
+    }
+
+    #[test]
+    fn a_macos_process_has_its_arguments_and_environment_read() {
+        let args = procargs(&["codex", "--yolo"], &["WEZTERM_PANE=5", "HOME=/Users/me"]);
+        let (argv, environ) = parse_procargs(&args).unwrap();
+        assert_eq!(argv, ["codex", "--yolo"]);
+        let proc = PaneProc { pid: 1, argv, environ };
+        assert_eq!(proc.var("WEZTERM_PANE").as_deref(), Some("5"));
+        assert_eq!(proc.var("HOME").as_deref(), Some("/Users/me"));
+        assert_eq!(proc.var("ptr_munge"), None);
+        assert_eq!(parse_procargs(&[1, 0]), None);
+    }
+
+    #[test]
+    fn a_macos_process_is_the_panes_by_its_environment() {
+        let target = Target {
+            pane: 5,
+            agent: "codex".into(),
+            cwd: None,
+            mux_socket: Some("/tmp/mux.sock".into()),
+        };
+        let found = vec![
+            (10, procargs(&["codex"], &["WEZTERM_PANE=5", "WEZTERM_UNIX_SOCKET=/tmp/mux.sock"])),
+            // Another pane's, and the same pane number of another mux's.
+            (11, procargs(&["codex"], &["WEZTERM_PANE=6", "WEZTERM_UNIX_SOCKET=/tmp/mux.sock"])),
+            (12, procargs(&["codex"], &["WEZTERM_PANE=5", "WEZTERM_UNIX_SOCKET=/tmp/other.sock"])),
+        ];
+        let pids: Vec<u32> = procs_from(found, &target).iter().map(|proc| proc.pid).collect();
+        assert_eq!(pids, [10]);
+    }
+
+    #[test]
+    fn lsof_tells_the_sockets_listening_and_connected() {
+        let text = "p42\nf3\nn127.0.0.1:33965\nTST=LISTEN\nTQR=0\nTQS=0\nf4\nn127.0.0.1:44464->127.0.0.1:33965\n\
+                    TST=ESTABLISHED\nf6\nn[::1]:35009\nTST=LISTEN\nf7\nn*:8080\nTST=LISTEN\nf8\nn127.0.0.1:5000->127.0.0.1:6000\nTST=CLOSE_WAIT\n";
+        let socket = |listening, connected, local, remote| TcpSocket {
+            listening,
+            connected,
+            local,
+            remote,
+        };
+        assert_eq!(
+            parse_lsof(text),
+            [
+                socket(true, false, 33965, 0),
+                socket(false, true, 44464, 33965),
+                socket(true, false, 35009, 0),
+                socket(true, false, 8080, 0),
+                socket(false, false, 5000, 6000),
+            ]
+        );
+    }
+
+    /// What `lsof` tells of a socket of this process's is what `/proc`
+    /// does, where both can be asked (the format is macOS's too).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lsof_and_proc_agree() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pid = std::process::id().to_string();
+        let Ok(out) = std::process::Command::new("lsof")
+            .args(["-w", "-nP", "-a", "-p", &pid, "-iTCP", "-FnT"])
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            eprintln!("no lsof here");
+            return;
+        };
+        let told = parse_lsof(&String::from_utf8_lossy(&out.stdout));
+        assert!(told.contains(&TcpSocket {
+            listening: true,
+            connected: false,
+            local: port,
+            remote: 0,
+        }));
+        assert!(listening_ports(std::process::id()).contains(&port));
+    }
 
     #[test]
     fn lines_are_read_whole_and_bounded() {

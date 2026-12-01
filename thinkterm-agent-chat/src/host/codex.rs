@@ -35,6 +35,13 @@ const TEXT_KEPT: usize = 256 << 10;
 const ASK_KEPT: usize = 16 << 10;
 /// The loaded threads looked at, at most: each costs a call.
 const THREADS_LOOKED_AT: usize = 64;
+/// The MCP server Codex's terminal UI gives each thread it starts or
+/// resumes: its own, on a port the UI listens on. Which UI a thread is
+/// with, then, however many share its folder.
+const UI_SERVER: &str = "codex_tui";
+/// How long the daemon may take, all told, to say where the threads' UIs
+/// listen.
+const OWNERS_WAIT: Duration = Duration::from_secs(5);
 /// What is shown of a skill's description.
 const DESCRIPTION_KEPT: usize = 300;
 /// How often what the agent is writing is sent as it grows.
@@ -122,6 +129,36 @@ impl Daemon {
         }
     }
 
+    /// Sends requests together and waits for their answers until `wait`
+    /// passes: each the result, `None` for one refused or not answered in
+    /// time (whose answer, coming later, goes unused).
+    fn call_all(&mut self, calls: Vec<(&str, Value)>, wait: Duration) -> Result<Vec<Option<Value>>> {
+        let mut waiting = HashMap::new();
+        for (at, (method, params)) in calls.into_iter().enumerate() {
+            waiting.insert(self.request(method, params)?, at);
+        }
+        let mut answers = vec![None; waiting.len()];
+        let deadline = Instant::now() + wait;
+        while !waiting.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(input) = self.rx.recv_timeout(left) else {
+                break;
+            };
+            match input {
+                Input::Agent(message) if message.get("method").is_none() => {
+                    match message.get("id").and_then(Value::as_u64).and_then(|id| waiting.remove(&id)) {
+                        Some(at) if message.get("error").is_none() => answers[at] = message.get("result").cloned(),
+                        Some(_) => {}
+                        None => self.later.push_back(Input::Agent(message)),
+                    }
+                }
+                Input::AgentGone(why) => return Err(anyhow!("the Codex daemon went away: {why}")),
+                other => self.later.push_back(other),
+            }
+        }
+        Ok(answers)
+    }
+
     /// The next input; `Some(None)` when `wait` (if given) passes first,
     /// `None` once nothing more can come.
     fn next(&mut self, wait: Option<Duration>) -> Option<Option<Input<Value>>> {
@@ -195,8 +232,9 @@ fn connect(target: &Target, input: impl BufRead + Send + 'static, out: &Out) -> 
     Ok(daemon)
 }
 
-/// The pane's thread: a loaded one, not a sub-agent's, started where the
-/// pane is. Among several the one working, else the one last active.
+/// The pane's thread: a loaded one, not a sub-agent's, that the pane's
+/// Codex serves (see [`pick`]).
+#[derive(Debug)]
 struct Found {
     id: String,
     name: Option<String>,
@@ -206,7 +244,59 @@ struct Found {
     path: Option<PathBuf>,
 }
 
-fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>) -> Result<Option<Found>> {
+/// The ports the pane's Codex listens on, where that can be read (Linux,
+/// macOS): its terminal UI serves the threads it is with on one of them
+/// ([`UI_SERVER`]).
+fn ui_ports(target: &Target) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for proc in super::pane_procs(target, &["codex"]) {
+        for port in super::listening_ports(proc.pid) {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
+/// Whose a thread is, as the port its UI's server listens on tells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Owner {
+    /// The pane's Codex.
+    Pane,
+    /// Another Codex's.
+    Other,
+    /// Not told: no UI serves it (another kind of client started it, or a
+    /// Codex from before such servers), or the daemon did not say.
+    Unknown,
+}
+
+/// Whose a thread is, from the daemon's `mcpServerStatus/list` of the
+/// thread's UI server, against the ports the pane's Codex listens on.
+fn owner_of(listed: Option<&Value>, ports: &[u16]) -> Owner {
+    let origin = listed
+        .and_then(|listed| listed["data"].as_array())
+        .into_iter()
+        .flatten()
+        .find(|server| server["name"].as_str() == Some(UI_SERVER))
+        .and_then(|server| server["httpOrigin"].as_str());
+    match origin.and_then(local_port) {
+        Some(port) if ports.contains(&port) => Owner::Pane,
+        Some(_) => Owner::Other,
+        None => Owner::Unknown,
+    }
+}
+
+/// The port of an origin on this machine (`http://127.0.0.1:34991`); none
+/// for another machine's, which this one's ports say nothing of.
+fn local_port(origin: &str) -> Option<u16> {
+    let rest = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))?;
+    let (host, port) = rest.trim_end_matches('/').rsplit_once(':')?;
+    let here = host == "localhost" || host == "[::1]" || host.starts_with("127.");
+    here.then(|| port.parse().ok()).flatten()
+}
+
+fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>, ports: &[u16]) -> Result<Option<Found>> {
     let mut ids = Vec::new();
     let mut cursor = Value::Null;
     loop {
@@ -223,7 +313,7 @@ fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>) -> Result<Option<Found>>
             break;
         }
     }
-    let mut candidates = Vec::new();
+    let mut threads = Vec::new();
     for id in ids.into_iter().take(THREADS_LOOKED_AT) {
         let Ok(read) = daemon.call("thread/read", json!({ "threadId": id })) else {
             continue;
@@ -233,27 +323,73 @@ fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>) -> Result<Option<Found>>
         if thread["source"].is_object() || thread["ephemeral"].as_bool() == Some(true) {
             continue;
         }
-        let here = match (cwd, thread["cwd"].as_str()) {
-            (Some(cwd), Some(theirs)) => same_dir(cwd, Path::new(theirs)),
-            (None, _) => true,
-            (Some(_), None) => false,
-        };
-        if here {
-            candidates.push(thread.clone());
+        threads.push(thread.clone());
+    }
+    // Whose each is, where the pane's Codex can be told by its ports.
+    let owners = if ports.is_empty() || threads.is_empty() {
+        Vec::new()
+    } else {
+        let calls = threads
+            .iter()
+            .map(|thread| {
+                let params = json!({ "threadId": thread["id"], "serverName": UI_SERVER, "detail": "toolsAndAuthOnly" });
+                ("mcpServerStatus/list", params)
+            })
+            .collect();
+        let listed = daemon.call_all(calls, OWNERS_WAIT)?;
+        listed.iter().map(|listed| owner_of(listed.as_ref(), ports)).collect()
+    };
+    Ok(pick(threads, &owners, cwd))
+}
+
+/// The pane's thread among the loaded ones, given whose each is (`owners`,
+/// in the same order; empty when that cannot be told): the one the pane's
+/// Codex serves; else, as a guess, one started where the pane is that no
+/// other Codex serves. Among several the one working, else the one last
+/// active.
+fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Found> {
+    let owner = |at: usize| owners.get(at).copied().unwrap_or(Owner::Unknown);
+    let mut served = Vec::new();
+    let mut here = Vec::new();
+    for (at, thread) in threads.into_iter().enumerate() {
+        match owner(at) {
+            Owner::Pane => served.push(thread),
+            Owner::Other => {}
+            Owner::Unknown => {
+                let started_here = match (cwd, thread["cwd"].as_str()) {
+                    (Some(cwd), Some(theirs)) => same_dir(cwd, Path::new(theirs)),
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if started_here {
+                    here.push(thread);
+                }
+            }
         }
     }
+    let (mut candidates, guessed) = if served.is_empty() {
+        // Not knowing where the pane is, any one found is a guess; so is
+        // any found where the pane's Codex could have been seen to serve
+        // its thread and was not.
+        let told = owners.iter().any(|owner| *owner != Owner::Unknown);
+        let guessed = here.len() > 1 || cwd.is_none() || told;
+        (here, guessed)
+    } else {
+        // A thread it left (`/new`, `/resume`) stays loaded a while, and
+        // still names it.
+        let guessed = served.len() > 1;
+        (served, guessed)
+    };
     let working = |thread: &Value| thread["status"]["type"].as_str() == Some("active");
     let updated = |thread: &Value| thread["updatedAt"].as_i64().unwrap_or(0);
     candidates.sort_by(|a, b| working(b).cmp(&working(a)).then(updated(b).cmp(&updated(a))));
-    // Not knowing where the pane is, any one found is a guess.
-    let guessed = candidates.len() > 1 || cwd.is_none();
-    Ok(candidates.into_iter().next().map(|thread| Found {
+    candidates.into_iter().next().map(|thread| Found {
         id: thread["id"].as_str().unwrap_or_default().to_string(),
         name: thread["name"].as_str().map(str::to_string),
         status: thread["status"].clone(),
         guessed,
         path: thread["path"].as_str().map(PathBuf::from),
-    }))
+    })
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -578,7 +714,7 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
             return Ok(());
         }
     };
-    let found = match find_thread(&mut daemon, target.cwd.as_deref()) {
+    let found = match find_thread(&mut daemon, target.cwd.as_deref(), &ui_ports(target)) {
         Ok(Some(found)) => found,
         Ok(None) => {
             out.error(
@@ -1872,6 +2008,187 @@ mod tests {
         assert_eq!(turns.running, None);
         let running = json!({"data": [{"id":"t3","status":"inProgress","items":[]}]});
         assert_eq!(turns_to_items(&running).running.as_deref(), Some("t3"));
+    }
+
+    #[test]
+    fn a_ui_server_on_this_machine_gives_its_port() {
+        assert_eq!(local_port("http://127.0.0.1:34991"), Some(34991));
+        assert_eq!(local_port("http://localhost:8080/"), Some(8080));
+        assert_eq!(local_port("http://[::1]:5000"), Some(5000));
+        assert_eq!(local_port("http://10.0.0.2:5000"), None);
+        assert_eq!(local_port("http://127.0.0.1"), None);
+        assert_eq!(local_port("unix:///tmp/ui.sock"), None);
+    }
+
+    #[test]
+    fn a_thread_is_the_panes_when_its_ui_listens_on_a_port_of_the_panes() {
+        let listed = |name: &str, origin: &str| json!({"data": [{"name": name, "httpOrigin": origin}]});
+        let ports = [34991];
+        assert_eq!(owner_of(Some(&listed(UI_SERVER, "http://127.0.0.1:34991")), &ports), Owner::Pane);
+        assert_eq!(owner_of(Some(&listed(UI_SERVER, "http://127.0.0.1:34209")), &ports), Owner::Other);
+        // Another server on the port says nothing of whose the thread is.
+        assert_eq!(owner_of(Some(&listed("blender", "http://127.0.0.1:34991")), &ports), Owner::Unknown);
+        assert_eq!(owner_of(Some(&json!({"data": []})), &ports), Owner::Unknown);
+        assert_eq!(owner_of(None, &ports), Owner::Unknown);
+    }
+
+    fn thread_in(cwd: &Path, id: &str, updated: i64, status: &str) -> Value {
+        json!({"id": id, "cwd": cwd, "updatedAt": updated, "status": {"type": status}})
+    }
+
+    #[test]
+    fn of_two_codex_in_one_folder_the_panes_own_is_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path();
+        // The other one is working, and was active last: still not the pane's.
+        let threads = vec![thread_in(here, "mine", 1, "idle"), thread_in(here, "other", 2, "active")];
+        let found = pick(threads, &[Owner::Pane, Owner::Other], Some(here)).unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
+        // Its own, wherever it was started.
+        let threads = vec![thread_in(Path::new("/elsewhere"), "mine", 1, "idle"), thread_in(here, "other", 2, "idle")];
+        let found = pick(threads, &[Owner::Pane, Owner::Unknown], Some(here)).unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
+        // Two it serves, one of them left with /new: the latest, as a guess.
+        let threads = vec![thread_in(here, "left", 1, "idle"), thread_in(here, "new", 3, "idle")];
+        let found = pick(threads, &[Owner::Pane, Owner::Pane], Some(here)).unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("new", true));
+    }
+
+    #[test]
+    fn untold_the_folder_is_what_a_thread_is_guessed_by() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path();
+        let two = vec![thread_in(here, "a", 1, "idle"), thread_in(here, "b", 2, "idle")];
+        // Nothing told (the pane's ports unread, as on Windows): as before.
+        let found = pick(two.clone(), &[], Some(here)).unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("b", true));
+        let found = pick(vec![thread_in(here, "a", 1, "idle")], &[], Some(here)).unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("a", false));
+        assert!(pick(vec![thread_in(Path::new("/elsewhere"), "x", 1, "idle")], &[], Some(here)).is_none());
+        // Another Codex's is never taken; one no UI serves is, as a guess.
+        let found = pick(two.clone(), &[Owner::Unknown, Owner::Other], Some(here)).unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("a", true));
+        assert!(pick(two, &[Owner::Other, Owner::Other], Some(here)).is_none());
+    }
+
+    /// A daemon of the test's on a Unix socket: each request is answered
+    /// with what `answer` gives for its method and params, or not at all.
+    fn fake_daemon(answer: impl Fn(&str, &Value) -> Option<Value> + Send + 'static) -> (tempfile::TempDir, Daemon) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .unwrap();
+            loop {
+                let mut start = [0u8; 2];
+                if stream.read_exact(&mut start).is_err() {
+                    return;
+                }
+                let len = match start[1] & 0x7F {
+                    126 => {
+                        let mut len = [0u8; 2];
+                        stream.read_exact(&mut len).unwrap();
+                        u16::from_be_bytes(len) as usize
+                    }
+                    127 => {
+                        let mut len = [0u8; 8];
+                        stream.read_exact(&mut len).unwrap();
+                        u64::from_be_bytes(len) as usize
+                    }
+                    len => len as usize,
+                };
+                let mut mask = [0u8; 4];
+                stream.read_exact(&mut mask).unwrap();
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload).unwrap();
+                payload.iter_mut().enumerate().for_each(|(i, b)| *b ^= mask[i % 4]);
+                if start[0] & 0x0F == 0x8 {
+                    return;
+                }
+                let message: Value = serde_json::from_slice(&payload).unwrap();
+                let (Some(id), Some(method)) = (message.get("id"), message["method"].as_str()) else {
+                    continue;
+                };
+                let Some(result) = answer(method, &message["params"]) else {
+                    continue;
+                };
+                let text = json!({ "id": id, "result": result }).to_string();
+                let mut frame = vec![0x81];
+                if text.len() < 126 {
+                    frame.push(text.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(text.as_bytes());
+                stream.write_all(&frame).unwrap();
+            }
+        });
+        let (mut reader, writer) = ws::connect(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(ws::Message::Text(text)) = reader.next() {
+                if tx.send(Input::Agent(serde_json::from_str(&text).unwrap())).is_err() {
+                    return;
+                }
+            }
+        });
+        let daemon = Daemon {
+            writer: Arc::new(Mutex::new(writer)),
+            rx,
+            later: VecDeque::new(),
+            next_id: 0,
+        };
+        (dir, daemon)
+    }
+
+    #[test]
+    fn the_pane_s_thread_is_found_by_the_port_its_ui_serves_it_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let here = folder.path().to_path_buf();
+        let (_dir, mut daemon) = fake_daemon(move |method, params| {
+            let id = params["threadId"].as_str().unwrap_or_default();
+            match method {
+                "thread/loaded/list" => Some(json!({ "data": ["mine", "other", "helper"] })),
+                "thread/read" => Some(json!({ "thread": match id {
+                    "mine" => thread_in(&here, "mine", 1, "idle"),
+                    "other" => thread_in(&here, "other", 2, "active"),
+                    // A sub-agent's.
+                    _ => json!({"id": id, "cwd": here, "source": {"subAgent": {}}, "status": {"type": "active"}}),
+                }})),
+                "mcpServerStatus/list" => {
+                    let port = if id == "mine" { 4001 } else { 4002 };
+                    let origin = format!("http://127.0.0.1:{port}");
+                    Some(json!({ "data": [{ "name": params["serverName"], "httpOrigin": origin }] }))
+                }
+                _ => None,
+            }
+        });
+        let found = find_thread(&mut daemon, Some(folder.path()), &[4001]).unwrap().unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
+        // Without the pane's ports, the one working there, as a guess.
+        let found = find_thread(&mut daemon, Some(folder.path()), &[]).unwrap().unwrap();
+        assert_eq!((found.id.as_str(), found.guessed), ("other", true));
+    }
+
+    #[test]
+    fn an_answer_not_come_in_time_is_none() {
+        let (_dir, mut daemon) = fake_daemon(|method, _| (method == "fast").then(|| json!({"ok": true})));
+        let answers = daemon
+            .call_all(vec![("fast", json!({})), ("slow", json!({}))], Duration::from_millis(200))
+            .unwrap();
+        assert_eq!(answers, [Some(json!({"ok": true})), None]);
     }
 
     #[test]
