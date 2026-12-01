@@ -257,9 +257,15 @@ impl Netstack {
 
                     tracing::trace!("accept socket accepted, returning");
                     let remote = sock.remote_endpoint().unwrap();
+                    // ThinkTerm (listener limits): the stack's until the caller takes it, as a
+                    // connect's is (cancelled connects): an accept given up after its reply was
+                    // queued leaves no socket behind.
+                    let (claim, claimed) = flume::bounded(1);
+                    self.unclaimed_tcp.push((accept, claimed));
                     return TcpListenResponse::Accepted {
                         handle: accept,
                         remote: SocketAddr::new(remote.addr.into(), remote.port),
+                        claim,
                     }
                     .into();
                 }

@@ -52,6 +52,8 @@ pub enum Response {
         remote: SocketAddr,
         /// Handle of the new TCP connection.
         handle: SocketHandle,
+        /// ThinkTerm (listener limits). Acknowledge delivery when taking ownership.
+        claim: flume::Sender<()>,
     },
 }
 

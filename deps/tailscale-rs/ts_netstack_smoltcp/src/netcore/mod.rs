@@ -58,7 +58,8 @@ pub struct Netstack {
     pending_tcp_closes: Vec<SocketHandle>,
 
     /// ThinkTerm (cancelled connects). A reply may still be buffered when the dial is cancelled.
-    /// Each socket stays ours until the caller takes its handle.
+    /// Each socket stays ours until the caller takes its handle. So does each accepted one
+    /// (listener limits).
     unclaimed_tcp: Vec<(SocketHandle, flume::Receiver<()>)>,
 
     /// Active TCP listeners.
@@ -239,18 +240,10 @@ impl Netstack {
                 }
 
                 if let Err(resp) = resp.send(otherwise) {
-                    tracing::debug!(resp = ?resp.0, "response channel closed");
                     // ThinkTerm (listener limits): a connection accepted for a caller gone by
-                    // the time it is handed over belongs to no one: reset and removed, rather
-                    // than left in the stack with its buffers for good.
-                    if let Response::TcpListen(tcp::listen::Response::Accepted { handle, .. }) =
-                        resp.0
-                    {
-                        self.socket_set
-                            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
-                            .abort();
-                        self.pending_tcp_closes.push(handle);
-                    }
+                    // the time it is handed over is never claimed, and so reset and removed
+                    // (`pump_waiters`), as one whose reply nobody reads.
+                    tracing::debug!(resp = ?resp.0, "response channel closed");
                 }
             }
         }

@@ -246,16 +246,66 @@ mod tests {
     }
 
     // ThinkTerm (listener limits): the remote ports of every connection an accept hands over,
-    // in order, until there is none.
+    // in order, until there is none; each taken, as a caller takes it.
     fn accept_all(stack: &mut Netstack, listener: super::ListenerHandle) -> Vec<u16> {
         use crate::netcore::{Response, command::tcp::listen};
         let mut ports = Vec::new();
-        while let Response::TcpListen(listen::Response::Accepted { remote, .. }) =
+        while let Response::TcpListen(listen::Response::Accepted { remote, claim, .. }) =
             stack.process_tcp_listen(TcpListenCommand::Accept { handle: listener }, None)
         {
+            claim.send(()).unwrap();
             ports.push(remote.port());
         }
         ports
+    }
+
+    // ThinkTerm (listener limits): an accepted connection whose reply was queued for a caller
+    // gone before it took it is reset and removed, as a connect's is; one taken stays.
+    #[test]
+    fn an_accept_given_up_after_its_reply_leaves_no_socket() {
+        use crate::netcore::{Response, command::tcp::listen};
+        use smoltcp::phy::{Loopback, Medium};
+
+        for take_stream in [false, true] {
+            let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+            let local = addr("192.0.2.1:22");
+            let listener = listen_on(&mut stack, local);
+            let mut dev = Loopback::new(Medium::Ip);
+            let mut now = Instant::ZERO;
+            let _caller = connect_from(&mut stack, &mut dev, now, local, 40000);
+            finish_handshakes(&mut stack, &mut dev, &mut now);
+
+            let (resp, waiting) = flume::bounded(1);
+            stack.process_one_cmd(crate::netcore::Request {
+                command: TcpListenCommand::Accept { handle: listener }.into(),
+                handle: None,
+                resp,
+                complete_if_channel_dropped: false,
+            });
+            assert!(!waiting.is_empty(), "the accept's reply is queued");
+            let handle = if take_stream {
+                let Response::TcpListen(listen::Response::Accepted { handle, claim, .. }) =
+                    waiting.try_recv().unwrap()
+                else {
+                    panic!("expected an accepted connection")
+                };
+                claim.send(()).unwrap();
+                handle
+            } else {
+                let Some(Response::TcpListen(listen::Response::Accepted { handle, .. })) =
+                    waiting.drain().next()
+                else {
+                    panic!("expected an accepted connection")
+                };
+                handle
+            };
+            drop(waiting);
+            let held = |stack: &Netstack| stack.socket_set.iter().any(|(h, _)| h == handle);
+            stack.pump_waiters();
+            assert!(held(&stack), "kept until its reset is out");
+            finish_handshakes(&mut stack, &mut dev, &mut now);
+            assert_eq!(held(&stack), take_stream);
+        }
     }
 
     // ThinkTerm (listener limits): a bare SYN to `local` from `port` of an address that is not
@@ -450,10 +500,13 @@ mod tests {
             .map(|n| connect_from(&mut stack, &mut dev, now, local, 40000 + n as u16))
             .collect();
         finish_handshakes(&mut stack, &mut dev, &mut now);
-        assert!(matches!(
-            stack.process_tcp_listen(TcpListenCommand::Accept { handle: listener }, None),
-            crate::netcore::Response::TcpListen(crate::netcore::command::tcp::listen::Response::Accepted { .. })
-        ));
+        let crate::netcore::Response::TcpListen(
+            crate::netcore::command::tcp::listen::Response::Accepted { claim, .. },
+        ) = stack.process_tcp_listen(TcpListenCommand::Accept { handle: listener }, None)
+        else {
+            panic!("expected an accepted connection")
+        };
+        claim.send(()).unwrap();
         assert_eq!(stack.tcp_listeners[&listener].unaccepted(), MAX_HALF_OPEN - 1);
 
         // Their callers give up: each end is reset, the listener's side closed.
@@ -497,10 +550,11 @@ mod tests {
         let accept = |stack: &mut Netstack| {
             let accepted =
                 stack.process_tcp_listen(TcpListenCommand::Accept { handle: listener }, None);
-            assert!(matches!(
-                accepted,
-                Response::TcpListen(listen::Response::Accepted { .. })
-            ));
+            let Response::TcpListen(listen::Response::Accepted { claim, .. }) = accepted else {
+                panic!("expected an accepted connection")
+            };
+            // Taken, as a caller takes it.
+            claim.send(()).unwrap();
         };
         assert_eq!(MAX_HALF_OPEN, MAX_UNACCEPTED, "the counts below take them as one");
 

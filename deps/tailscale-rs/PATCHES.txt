@@ -247,9 +247,11 @@ listener limits (ts_netstack_smoltcp)
     every one kept has finished and waits for an accept, and one an accept would move past
     MAX_UNACCEPTED is reset too. Connections their peers reset or closed before anyone accepted
     them are closed and let go of before the counting. A half-open connection found timed out
-    or reset when an accept looks at it is reset and removed, and so is a connection accepted
-    for a caller gone by the time it was handed over. A socket reset so is removed once its RST
-    has gone out (drain_tcp_closes waits for smoltcp to forget the peer).
+    or reset when an accept looks at it is reset and removed. An accepted connection stays the
+    stack's until the caller takes it, as a connect's does (cancelled connects: Accepted
+    carries a claim the listener's accept sends): one whose caller went before taking it, its
+    reply queued or not, is reset and removed. A socket reset so is removed once its RST has
+    gone out (drain_tcp_closes waits for smoltcp to forget the peer).
     Used by: the ports the tailnet's node serves (SSH with --serve-ssh, `thinkterm tailnet
     serve add`).
     Drop when: upstream bounds its listeners' queues and removes the sockets it drops.
@@ -335,7 +337,8 @@ build. The changes in behaviour have tests:
     listener limits netcore::socket_impl::tcp::tests (bare SYNs past the most, then a real
                     connection; connections nobody accepts, past the most; ones an
                     accept would add to those waiting, past the most; ones gone
-                    before an accept; a reset kept while it cannot go out)
+                    before an accept; a reset kept while it cannot go out; an
+                    accept given up after its reply was queued)
     local ports     netcore::socket_impl::tcp::tests (a port held open, one in TIME-WAIT,
                     going round the range, another endpoint keeping the port)
     handshake replay
