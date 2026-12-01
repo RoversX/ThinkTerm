@@ -252,6 +252,15 @@ impl Shared {
         )
     }
 
+    /// Whether `host` is a name under the tailnet's own domain, or under
+    /// Tailscale's (`ts.net`): one only a tailnet resolves. One the node does
+    /// not know -- not signed in yet, a machine not there -- is not to be
+    /// asked of the system's resolver: that would tell the network's DNS
+    /// server the tailnet's name and the machine's.
+    pub fn is_tailnet_name(&self, host: &str) -> bool {
+        is_tailnet_name(host, self.domain.lock().unwrap().as_deref())
+    }
+
     /// From inside the node's runtime: a stream to `to` through the
     /// tailnet.
     pub async fn tcp_connect(&self, to: SocketAddr, timeout: Duration) -> Result<TcpStream> {
@@ -343,6 +352,17 @@ fn resolve_with(
 /// own before one shared into it from another tailnet. None when only
 /// others share it -- which one is meant cannot be told, and their full
 /// names can say.
+/// `Shared::is_tailnet_name`, with the tailnet's domain as known, if it is:
+/// with none, a name under `ts.net`, which only a tailnet resolves.
+pub fn is_tailnet_name(host: &str, domain: Option<&str>) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let under = |domain: &str| {
+        let domain = domain.trim_matches('.').to_ascii_lowercase();
+        !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    };
+    under("ts.net") || domain.is_some_and(under)
+}
+
 fn one_named(mut named: Vec<Peer>, domain: Option<&str>) -> Option<Peer> {
     let own = domain.and_then(|domain| named.iter().position(|peer| peer.in_domain(domain)));
     if let Some(at) = own {
@@ -714,14 +734,30 @@ async fn authorized_snapshot<T>(
             .ok_or(Status::Starting)?
         {
             AuthState::Authorized => snapshot.await.map_err(&failed)?.ok_or(Status::Starting),
-            AuthState::NotAuthorized(url) => Err(Status::NeedsLogin {
-                url: url.to_string(),
-            }),
+            AuthState::NotAuthorized(url) => Err(login_status(&url)),
         }
     };
     tokio::time::timeout(wait, read)
         .await
         .unwrap_or(Err(Status::Starting))
+}
+
+/// A node its control server wants signed in at `url`: a page for a browser, or nothing to
+/// open. A control server's word is followed only that far: the systems open a link to a file,
+/// a share or another program's scheme all the same, and the apps and the desktop open what
+/// they are given (`NeedsLogin`), so one is not given that.
+fn login_status(url: &url::Url) -> Status {
+    match url.scheme() {
+        "https" | "http" => Status::NeedsLogin {
+            url: url.to_string(),
+        },
+        scheme => Status::Failed {
+            error: format!(
+                "the control server asked for a sign-in at a {scheme}: address, which is not a \
+                 web page, and is not opened"
+            ),
+        },
+    }
 }
 
 /// The answer to a question for the library, asked in a task kept in
@@ -1375,6 +1411,67 @@ mod tests {
             )
             .await,
             Ok("after")
+        );
+    }
+
+    #[test]
+    fn a_tailnet_s_names_are_known_as_such() {
+        let own = Some("example.org");
+        for name in [
+            "nas.tail1234.ts.net",
+            "NAS.tail1234.TS.NET.",
+            "server.example.org",
+        ] {
+            assert!(is_tailnet_name(name, own), "{name}");
+        }
+        for name in [
+            "nas",
+            "example.com",
+            "ts.network",
+            "evilts.net",
+            "server.example.org.evil",
+        ] {
+            assert!(!is_tailnet_name(name, own), "{name}");
+        }
+        assert!(!is_tailnet_name("server.example.org", None));
+    }
+
+    /// A sign-in link to anything but a web page is not passed on to be
+    /// opened.
+    #[tokio::test]
+    async fn only_a_web_page_is_offered_for_signing_in() {
+        let wait = Duration::from_millis(20);
+        for link in [
+            "file:///Applications/Calculator.app",
+            "smb://host/share/x.exe",
+            "javascript:alert(1)",
+            "tel:123",
+        ] {
+            let status = authorized_snapshot(
+                async { Ok(Some(AuthState::NotAuthorized(link.parse().unwrap()))) },
+                std::future::pending::<Result<Option<()>>>(),
+                wait,
+            )
+            .await;
+            match status {
+                Err(Status::Failed { error }) => {
+                    assert!(error.contains("not a web page"), "{error}")
+                }
+                other => panic!("{link}: {other:?}"),
+            }
+        }
+        let web = "HTTP://login.example.com/node";
+        let status = authorized_snapshot(
+            async { Ok(Some(AuthState::NotAuthorized(web.parse().unwrap()))) },
+            std::future::pending::<Result<Option<()>>>(),
+            wait,
+        )
+        .await;
+        assert_eq!(
+            status,
+            Err(Status::NeedsLogin {
+                url: "http://login.example.com/node".into()
+            })
         );
     }
 

@@ -1,0 +1,55 @@
+# The built-in tailnet
+
+ThinkTerm can join a tailnet by itself, Tailscale's or a Headscale server's,
+without the Tailscale app: `thinkterm tailnet up`, or the Tailscale group in
+Remote Hosts. It runs in `thinkterm-tailnet`, a background program of its own,
+as your user, without administrator rights. This page says what it keeps, what
+it lets in, and where it differs from Tailscale's own client.
+
+## What it keeps
+
+The node's keys, and an auth key if you gave one, are in `tailnet.json` beside
+the SSH host catalog, encrypted. Only you can open that folder and its files. An auth key is read from standard input
+(`thinkterm tailnet up --auth-key-stdin < FILE`), never from the command line,
+where other programs and your shell's history would see it. The phone apps keep
+theirs in the system keychain.
+
+The control server is reached over HTTPS only, and a sign-in link it sends is
+opened only if it is a web page.
+
+## What it lets in
+
+Nothing, unless you ask:
+
+- `thinkterm tailnet up --serve-ssh` lets machines of the tailnet reach this
+  machine's SSH server, port 22;
+- `thinkterm tailnet serve add PORT` lets them reach another port.
+
+The tailnet's access rules decide which machines may. What listens on the port
+sees each connection come from 127.0.0.1 or ::1, so it applies its rules for
+local connections: keep its own password or keys on.
+
+Ports opened with `serve add` close when the node joins another tailnet or
+becomes another node. SSH opened with `--serve-ssh` stays open, as with
+Tailscale's `tailscale up --ssh`: signed in to another tailnet, that tailnet's
+rules decide who reaches it.
+
+OpenSSH 9.8 and later penalize an address that keeps failing to sign in
+(`PerSourcePenalties`). As every connection from the tailnet comes from
+127.0.0.1, one machine's failures can lock all of them out. If you serve SSH to
+the tailnet, check that the loopback addresses are exempt, with
+`PerSourcePenaltyExemptList 127.0.0.1,::1` in `sshd_config`.
+
+The answers to the node's own connections come in whatever the access rules
+say, as with Tailscale's client: the rules are for connections made to it.
+
+## Where it differs from Tailscale's client
+
+- **Tailnet Lock.** The node does not check the signatures Tailnet Lock puts on
+  node keys. The SSH host key of each machine is still checked.
+- **Names.** On a phone, while the app's own tailnet is on, a name under
+  `ts.net` or the tailnet's own domain that its node does not know, or cannot
+  be asked because it is not running, is not looked up on the network's DNS
+  server, which would learn the tailnet's name from it. That includes another
+  tailnet's names that the Tailscale app would resolve: reach those machines
+  by their 100.x address while the app's own tailnet is on.

@@ -357,9 +357,10 @@ mod held {
         let mut again = false;
         loop {
             let node = loop {
-                let (node, coming) = {
+                let (node, wanted, coming) = {
                     let state = STATE.lock().unwrap();
-                    (state.node.clone(), state.wanted.is_some() && state.error.is_none())
+                    let wanted = state.wanted.is_some();
+                    (state.node.clone(), wanted, wanted && state.error.is_none())
                 };
                 match node {
                     Some(node) if !node.shared().is_going() => break node,
@@ -367,6 +368,15 @@ mod held {
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await
                     }
                     _ if again => return Some(Err(anyhow!("the tailnet's node stopped"))),
+                    // The tailnet asked for and its node not there -- it could not start, or is
+                    // still starting after the wait: a name only a tailnet resolves is not asked
+                    // of the network's DNS server either (see below).
+                    _ if wanted && node::is_tailnet_name(host, None) => {
+                        return Some(Err(anyhow!(
+                            "{host} is a name of the tailnet, whose node on this device is not \
+                             running: it is not looked up anywhere else"
+                        )))
+                    }
                     _ => return None,
                 }
             };
@@ -393,6 +403,16 @@ mod held {
                 Ok(None) if shared.is_going() && !again => {
                     again = true;
                     continue;
+                }
+                // A name only a tailnet resolves, which the node in place
+                // does not know -- not signed in yet, the machine not there:
+                // not asked of the network's DNS server, which would learn
+                // the tailnet's name and the machine's from it.
+                Ok(None) if !shared.is_going() && shared.is_tailnet_name(host) => {
+                    return Some(Err(anyhow!(
+                        "{host} is a name of the tailnet, which this device's node does not know \
+                         (yet): it is not looked up anywhere else"
+                    )))
                 }
                 // A node in place that knows no such machine: not the
                 // tailnet's, whichever node was asked first.

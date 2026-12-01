@@ -1499,7 +1499,12 @@ impl SshHostsView {
                 ContentViewResponse::Redraw
             }
             SshViewAction::OpenTailnetLogin => {
-                if let Some(url) = self.tailnet.login_url.as_deref() {
+                // A web page only (the node gives no other): the system would open
+                // anything else it is handed as well.
+                if let Some(url) = self.tailnet.login_url.as_deref().filter(|url| {
+                    let url = url.to_ascii_lowercase();
+                    url.starts_with("https://") || url.starts_with("http://")
+                }) {
                     wezterm_open_url::open_url(url);
                 }
                 ContentViewResponse::Redraw
