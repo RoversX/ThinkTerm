@@ -284,8 +284,11 @@ pub(crate) fn dial_wireguard(
 /// The registered dialer's connection to `host:port` for a connection that
 /// is no SSH session's -- the TLS one a domain bootstrapped over SSH makes
 /// to the same machine. None only when the system network was selected.
+/// Through a tunnel, `revision` is the configuration of it to hold to, as
+/// the SSH session that bootstrapped it held to it (`wireguard_revision`).
 pub fn dial_registered(
     network: &Network,
+    revision: Option<u64>,
     host: &str,
     port: u16,
     timeout: Option<Duration>,
@@ -295,7 +298,7 @@ pub fn dial_registered(
         Network::Tailnet => Some(dial(host, port, AddressFamily::Any, timeout, &|| false)),
         Network::WireGuard(tunnel) => Some(dial_wireguard(
             tunnel,
-            None,
+            revision,
             host,
             port,
             AddressFamily::Any,

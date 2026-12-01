@@ -517,6 +517,7 @@ mod tests {
             creds_cert: Some(pem.clone()),
             creds_ca: None,
             network: wezterm_ssh::Network::System,
+            revision: None,
         });
         let link = PluginLink::open(way, move |what| {
             let _ = tx.send(what);

@@ -2237,21 +2237,32 @@ impl Reconnectable {
     ) -> anyhow::Result<()> {
         openssl::init();
 
-        let network = match tls_client.ssh_parameters().transpose()? {
+        // The host's SSH configuration, with the configuration of a WireGuard tunnel it goes
+        // through pinned as it is now: the SSH session that fetches the credentials and the TLS
+        // connection after it hold to that one, and a tunnel set up again under its name
+        // meanwhile -- to another server -- is refused rather than used.
+        let pinned = match tls_client.ssh_parameters().transpose()? {
             Some(params) => {
                 let mut config = wezterm_ssh::Config::new();
                 config.add_default_config_files();
                 let host = params.host_and_port.split(':').next().unwrap_or("");
-                wezterm_ssh::Network::from_config(&config.for_host(host))?
+                let mut pinned = config.for_host(host);
+                wezterm_ssh::pin_wireguard_revisions(&mut pinned);
+                Some(pinned)
             }
+            None => None,
+        };
+        let network = match &pinned {
+            Some(config) => wezterm_ssh::Network::from_config(config)?,
             None => wezterm_ssh::Network::System,
         };
+        let revision = pinned.as_ref().and_then(wezterm_ssh::wireguard_revision);
 
         // If we are reconnecting and already bootstrapped via SSH, let's see if
         // we can connect using those same credentials and avoid running through
         // the SSH authentication flow.
         if let Some(Ok(_)) = tls_client.ssh_parameters() {
-            match self.try_connect(&tls_client, ui, network.clone()) {
+            match self.try_connect(&tls_client, ui, network.clone(), revision) {
                 Ok(stream) => {
                     self.stream.replace(stream);
                     return Ok(());
@@ -2283,16 +2294,20 @@ impl Reconnectable {
             if self.tls_creds.is_none() {
                 // We need to bootstrap via an ssh session
 
-                let mut ssh_config = wezterm_ssh::Config::new();
-                ssh_config.add_default_config_files();
-
                 let mut fields = ssh_params.host_and_port.split(':');
                 let host = fields
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("no host component somehow"))?;
                 let port = fields.next();
 
-                let mut ssh_config = ssh_config.for_host(host);
+                let mut ssh_config = match &pinned {
+                    Some(pinned) => pinned.clone(),
+                    None => {
+                        let mut ssh_config = wezterm_ssh::Config::new();
+                        ssh_config.add_default_config_files();
+                        ssh_config.for_host(host)
+                    }
+                };
                 if let Some(username) = &ssh_params.username {
                     ssh_config.insert("user".to_string(), username.to_string());
                 }
@@ -2356,7 +2371,7 @@ impl Reconnectable {
 
         let cloned_ui = ui.clone();
         let stream = cloned_ui.run_and_log_error({
-            || self.try_connect(&tls_client, ui, network)
+            || self.try_connect(&tls_client, ui, network, revision)
         })?;
         self.stream.replace(stream);
         Ok(())
@@ -2367,12 +2382,14 @@ impl Reconnectable {
         tls_client: &TlsDomainClient,
         ui: &mut ConnectionUI,
         network: wezterm_ssh::Network,
+        revision: Option<u64>,
     ) -> anyhow::Result<Box<dyn AsyncReadAndWrite>> {
         let way = TlsWay {
             client: tls_client.clone(),
             creds_cert: self.tls_creds_cert_path().ok(),
             creds_ca: self.tls_creds_ca_path().ok(),
             network,
+            revision,
         };
         let stream = tls_stream(&way, &mut |said| ui.output_str(said))?;
         // Another connection made the same way reaches the same server.
@@ -2390,6 +2407,9 @@ pub struct TlsWay {
     pub(crate) creds_cert: Option<PathBuf>,
     pub(crate) creds_ca: Option<PathBuf>,
     pub(crate) network: wezterm_ssh::Network,
+    /// Through a WireGuard tunnel: the configuration of it the connection
+    /// was set up with (`wezterm_ssh::WIREGUARD_REVISION`).
+    pub(crate) revision: Option<u64>,
 }
 
 /// A TLS connection made by `way`, telling `said` how far it got.
@@ -2472,7 +2492,7 @@ pub(crate) fn tls_stream(
     // than the OS network -- through an embedded tailnet -- is reached
     // that way here too.
     let (host, port) = split_host_port(remote_address).context("invalid TLS remote address")?;
-    let registered = wezterm_ssh::dial_registered(&way.network, host, port, None);
+    let registered = wezterm_ssh::dial_registered(&way.network, way.revision, host, port, None);
     let stream = match registered {
         Some(dialed) => {
             let stream =

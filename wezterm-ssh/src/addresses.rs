@@ -504,7 +504,7 @@ mod tests {
                 .dial_with(host, port, false, &|| false, |_| Ok(()))
                 .unwrap();
         }
-        assert!(crate::dial_registered(&Network::System, "localhost", port, None).is_none());
+        assert!(crate::dial_registered(&Network::System, None, "localhost", port, None).is_none());
         crate::through::set_dialer(None);
     }
 
@@ -525,7 +525,7 @@ mod tests {
                     .is_err());
             }
             assert!(
-                crate::dial_registered(&Network::Tailnet, "localhost", port, None)
+                crate::dial_registered(&Network::Tailnet, None, "localhost", port, None)
                     .unwrap()
                     .is_err()
             );
@@ -579,7 +579,7 @@ mod tests {
         crate::through::set_wireguard_dialer(Some(std::sync::Arc::new({
             let asked = std::sync::Arc::clone(&asked);
             move |tunnel: &str,
-                  _revision,
+                  revision: Option<u64>,
                   host: &str,
                   _port,
                   _family,
@@ -588,7 +588,7 @@ mod tests {
                 asked
                     .lock()
                     .unwrap()
-                    .push((tunnel.to_string(), host.to_string()));
+                    .push((tunnel.to_string(), revision, host.to_string()));
                 Err(anyhow::anyhow!("no route"))
             }
         })));
@@ -601,14 +601,16 @@ mod tests {
         );
         assert!(err.contains("WireGuard tunnel home"), "{}", err);
         let registered =
-            crate::dial_registered(&Network::WireGuard("home".into()), "a", port, None);
+            crate::dial_registered(&Network::WireGuard("home".into()), Some(7), "a", port, None);
         assert!(registered.unwrap().is_err());
         crate::through::set_wireguard_dialer(None);
+        // The TLS dial holds to the configuration it was given, as the SSH
+        // session that bootstrapped it held to it.
         assert_eq!(
             *asked.lock().unwrap(),
             [
-                ("home".to_string(), "127.0.0.1".to_string()),
-                ("home".to_string(), "a".to_string())
+                ("home".to_string(), None, "127.0.0.1".to_string()),
+                ("home".to_string(), Some(7), "a".to_string())
             ]
         );
         // The address answers on the system network: it was never tried.
