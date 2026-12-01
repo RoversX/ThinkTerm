@@ -316,6 +316,95 @@ fn a_tunnel_carries_each_way_until_that_way_ends(#[case] backend: &str) {
     server.join().unwrap();
 }
 
+/// With the ssh2 backend, a host's key is checked even when no known_hosts
+/// file is there yet: the file is made, in a folder only its owner opens,
+/// and the key asked about; one that cannot be made -- or that ThinkTerm
+/// does not make, outside a .ssh folder -- stops the connection before it
+/// signs in.
+#[rstest]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+fn ssh2_checks_the_host_key_with_no_known_hosts_file_there() {
+    if !sshd_available() || !compiled("ssh2") {
+        return;
+    }
+    let target = sshd_named("target");
+    // A home with no .ssh folder yet.
+    let fresh = target
+        .tmp
+        .path()
+        .join("home")
+        .join(".ssh")
+        .join("known_hosts");
+    let config = |known_hosts: &std::path::Path| {
+        let mut config = target.client_config(&Config::new());
+        config.insert("wezterm_ssh_backend".to_string(), "ssh2".to_string());
+        config.insert(
+            "userknownhostsfile".to_string(),
+            known_hosts.display().to_string(),
+        );
+        config
+    };
+    smol::block_on(async {
+        let (session, events) = Session::connect(config(&fresh)).unwrap();
+        let seen = sign_in(&events).await.unwrap();
+        assert_eq!(seen.host_keys.len(), 1, "the key is asked about");
+        assert_eq!(run(&session, "echo $WHICH_SSHD").await, "target");
+    });
+    assert!(
+        std::fs::read_to_string(&fresh).unwrap().contains("ssh-"),
+        "and kept"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&fresh), 0o600);
+        assert_eq!(mode(fresh.parent().unwrap()), 0o700);
+    }
+
+    // Where no file can be made -- the .ssh folder is a file -- or none is
+    // made, outside a .ssh folder, the connection stops before anything is
+    // sent to sign in.
+    let blocked = target.tmp.path().join("blocked").join(".ssh");
+    std::fs::create_dir(blocked.parent().unwrap()).unwrap();
+    std::fs::write(&blocked, "").unwrap();
+    let elsewhere = target.tmp.path().join("elsewhere").join("known_hosts");
+    for known_hosts in [blocked.join("known_hosts"), elsewhere.clone()] {
+        stops_before_signing_in(config(&known_hosts));
+    }
+    assert!(!elsewhere.exists());
+}
+
+/// A connection made with `config` that stops, saying the host's key cannot
+/// be checked, before it asks about the key or signs in.
+fn stops_before_signing_in(config: ConfigMap) {
+    smol::block_on(async {
+        let (_session, events) = Session::connect(config).unwrap();
+        let mut asked = 0;
+        let mut failed = None;
+        while let Ok(event) = events.recv().await {
+            match event {
+                SessionEvent::Banner(_) => {}
+                SessionEvent::HostVerify(verify) => {
+                    asked += 1;
+                    verify.answer(true).await.unwrap();
+                }
+                SessionEvent::Authenticate(_) => panic!("asked to sign in to an unchecked host"),
+                SessionEvent::Authenticated => panic!("signed in to an unchecked host"),
+                SessionEvent::Error(err) => {
+                    failed = Some(err);
+                    break;
+                }
+                other => panic!("{:?}", other),
+            }
+        }
+        assert_eq!(asked, 0);
+        let failed = failed.expect("the connection stops");
+        assert!(failed.contains("cannot be checked"), "{}", failed);
+    });
+}
+
 #[rstest]
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 fn the_hosts_other_addresses_are_tried_through_its_jump_host() {

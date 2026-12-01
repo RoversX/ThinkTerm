@@ -676,7 +676,7 @@ impl Config {
     fn should_expand_tokens(&self, key: &str) -> Option<&[&str]> {
         match key {
             "certificatefile" | "controlpath" | "identityagent" | "identityfile"
-            | "localforward" | "remotecommand" | "remoteforward" | "userknownkostsfile" => {
+            | "localforward" | "remotecommand" | "remoteforward" | "userknownhostsfile" => {
                 Some(&["%C", "%d", "%h", "%i", "%L", "%l", "%n", "%p", "%r", "%u"])
             }
             "hostname" => Some(&["%h"]),
@@ -885,6 +885,29 @@ mod test {
     "userknownhostsfile": "/home/me/.ssh/known_hosts /home/me/.ssh/known_hosts2",
 }
 "#
+        );
+    }
+
+    // ThinkTerm: as `ssh` does, a UserKnownHostsFile written with `~` or `%d` names the file in
+    // the home folder, not one under wherever the program was started.
+    #[test]
+    fn user_known_hosts_files_are_expanded() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+        Host foo
+            UserKnownHostsFile ~/.ssh/known_hosts %d/.ssh/known_hosts_%h
+            "#,
+        );
+        let mut fake_env = ConfigMap::new();
+        fake_env.insert("HOME".to_string(), "/home/me".to_string());
+        fake_env.insert("USER".to_string(), "me".to_string());
+        config.assign_environment(fake_env);
+
+        let opts = config.for_host("foo");
+        assert_eq!(
+            opts.get("userknownhostsfile").map(String::as_str),
+            Some("/home/me/.ssh/known_hosts /home/me/.ssh/known_hosts_foo")
         );
     }
 

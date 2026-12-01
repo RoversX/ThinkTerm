@@ -145,12 +145,25 @@ impl crate::sessioninner::SessionInner {
 
         let mut known_hosts = sess.known_hosts().context("preparing known hosts")?;
 
-        let known_hosts_files = self
+        let known_hosts_files: Vec<String> = self
             .config
             .get("userknownhostsfile")
-            .unwrap()
-            .split_whitespace()
-            .map(|s| s.to_string());
+            .map(|files| files.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
+        // The host's key is always checked. With none of the files there, nothing would be,
+        // and the session would go on to sign in to a host it never verified: the first is
+        // made, in a folder only its owner opens, so that the key is asked about and kept
+        // there. When it cannot be, the connection stops here, before anything is sent.
+        if !known_hosts_files
+            .iter()
+            .any(|file| Path::new(file).exists())
+        {
+            let Some(first) = known_hosts_files.first() else {
+                anyhow::bail!("no known_hosts file is set, so the host's key cannot be checked");
+            };
+            crate::through::make_known_hosts_file(Path::new(first))
+                .with_context(|| format!("the host's key cannot be checked: making {first}"))?;
+        }
 
         let mut verified = false;
         for file in known_hosts_files {
@@ -248,6 +261,11 @@ impl crate::sessioninner::SessionInner {
             }
         }
 
+        // Not one file read after all -- each gone since it was found there: the key was never
+        // checked, and nothing is to be sent to the host.
+        if !verified {
+            anyhow::bail!("the host's key was not checked: no known_hosts file could be read");
+        }
         Ok(verified)
     }
 }
