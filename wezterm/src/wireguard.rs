@@ -340,9 +340,9 @@ fn genkey(output: Option<&std::path::Path>) -> anyhow::Result<()> {
 }
 
 /// A new file at `path` holding `text`, keys and all, that only its owner reads: on Unix by
-/// its mode. On Windows a new file takes the permissions of the folder it is made in, so it is
-/// made only inside the user's own folder, which keeps other users out; a folder shared with
-/// them is refused. An existing file is never replaced.
+/// its mode, on Windows by an access list of its own that lets in this user alone, rather than
+/// what it would take from its folder (`create_private_file`); and there it is made only inside
+/// the user's own folder too. An existing file is never replaced.
 fn write_secret_file(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     #[cfg(windows)]
@@ -366,19 +366,125 @@ fn write_secret_file(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
             );
         }
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).with_context(|| {
+    #[cfg(windows)]
+    let mut file = create_private_file(path).with_context(|| {
         format!(
             "creating {} (an existing file is not replaced)",
             path.display()
         )
     })?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(path).with_context(|| {
+            format!(
+                "creating {} (an existing file is not replaced)",
+                path.display()
+            )
+        })?
+    };
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .with_context(|| format!("writing {}", path.display()))
+}
+
+/// A new file at `path`, never one there already, whose access list lets in the user running
+/// this alone -- full access, and nothing taken from its folder ("D:P"), which a folder shared
+/// with others would otherwise hand down to it.
+#[cfg(windows)]
+fn create_private_file(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr::null_mut;
+    use winapi::shared::minwindef::{DWORD, FALSE};
+    use winapi::shared::sddl::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use winapi::um::fileapi::{CreateFileW, CREATE_NEW};
+    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+    use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
+    use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
+    use winapi::um::securitybaseapi::GetTokenInformation;
+    use winapi::um::winbase::LocalFree;
+    use winapi::um::winnt::{
+        TokenUser, FILE_ATTRIBUTE_NORMAL, GENERIC_WRITE, HANDLE, PSECURITY_DESCRIPTOR, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+
+    let last_error = || std::io::Error::last_os_error();
+    // The user's SID, as text, from the process's token.
+    let sid = unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == FALSE {
+            return Err(last_error()).context("reading the process's token");
+        }
+        let mut len: DWORD = 0;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+        // u64s, so that the TOKEN_USER read from it is aligned.
+        let mut buffer = vec![0u64; (len as usize + 7) / 8 + 1];
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as DWORD,
+            &mut len,
+        );
+        let read_error = last_error();
+        CloseHandle(token);
+        if read == FALSE {
+            return Err(read_error).context("reading the user from the process's token");
+        }
+        let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let mut text = null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == FALSE {
+            return Err(last_error()).context("writing out the user's SID");
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        sid
+    };
+    let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1 as DWORD,
+            &mut descriptor,
+            null_mut(),
+        ) == FALSE
+        {
+            return Err(last_error()).context("making the file's access list");
+        }
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: FALSE,
+        };
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &mut attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        );
+        let create_error = last_error();
+        LocalFree(descriptor.cast());
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(create_error.into());
+        }
+        Ok(std::fs::File::from_raw_handle(handle.cast()))
+    }
 }
 
 /// Whether `folder` is `home` or inside it, both as the file system resolves them (links and

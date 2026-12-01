@@ -82,6 +82,11 @@ features = [
     "handleapi",
     "fileapi",
     "synchapi",
+    "minwinbase",
+    "processthreadsapi",
+    "sddl",
+    "securitybaseapi",
+    "winnt",
 ]
 workspace = true
 
