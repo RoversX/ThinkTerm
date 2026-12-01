@@ -237,10 +237,18 @@ impl SessionInner {
 
             sess.set_option(libssh_rs::SshOption::Socket(raw))?;
 
-            sess.connect()
-                .with_context(|| format!("Connecting to {hostname}:{port}"))?;
+            let connected = sess
+                .connect()
+                .with_context(|| format!("Connecting to {hostname}:{port}"));
 
             if let Some(other) = reached.as_ref().filter(|at| !is_own(at, &hostname, port)) {
+                // An other address that took the connection but not the
+                // handshake leaves the rest to try.
+                if let Err(err) = &connected {
+                    self.pass_over_failed(other, err)?;
+                    not_this_host.push(other.clone());
+                    continue;
+                }
                 if matches!(
                     sess.is_known_server()?,
                     libssh_rs::KnownHosts::Changed | libssh_rs::KnownHosts::Other
@@ -250,6 +258,7 @@ impl SessionInner {
                     continue;
                 }
             }
+            connected?;
             break (sess, child, reached);
         };
 
@@ -258,7 +267,12 @@ impl SessionInner {
             .try_send(SessionEvent::Banner(Some(banner)))
             .context("notifying user of banner")?;
 
-        let host_verified = self.host_verification_libssh(&sess, &hostname, port)?;
+        let shown_at = reached
+            .as_ref()
+            .filter(|at| !is_own(at, &hostname, port))
+            .map(crate::addresses::shown);
+        let host_verified =
+            self.host_verification_libssh(&sess, &hostname, port, shown_at.as_deref())?;
         let authentication = self.authenticate_libssh(&sess)?.finish(host_verified);
         self.authentication
             .set(authentication)
@@ -383,16 +397,36 @@ impl SessionInner {
             }
             sess.set_blocking(true);
             sess.set_tcp_stream(sock);
-            sess.handshake()
-                .with_context(|| format!("ssh handshake with {}", remote_address))?;
+            // Bounded, as libssh's own is: a server that takes the
+            // connection and says nothing would hold it, and the host's
+            // other addresses with it, for good. None after it: what follows
+            // waits on the person. A ProxyCommand may itself wait on the
+            // person before the server says a word (a sign-in in a browser),
+            // so it is bounded only by a ConnectTimeout the host sets, as
+            // `ssh` bounds it.
+            let through_proxy = matches!(child, Some(TransportGuard::ProxyCommand(_)));
+            let limit = connect_timeout(&self.config)
+                .or((!through_proxy).then_some(SSH2_HANDSHAKE_LIMIT))
+                .map_or(0, |limit| limit.as_millis().min(u128::from(u32::MAX)) as u32);
+            sess.set_timeout(limit);
+            let shaken = sess
+                .handshake()
+                .with_context(|| format!("ssh handshake with {}", remote_address));
+            sess.set_timeout(0);
 
             if let Some(other) = reached.as_ref().filter(|at| !is_own(at, &hostname, port)) {
+                if let Err(err) = &shaken {
+                    self.pass_over_failed(other, err)?;
+                    not_this_host.push(other.clone());
+                    continue;
+                }
                 if self.known_key_differs(&sess, &hostname, port)? {
                     self.pass_over(&hostname, other)?;
                     not_this_host.push(other.clone());
                     continue;
                 }
             }
+            shaken?;
             break (sess, child, reached);
         };
 
@@ -400,8 +434,12 @@ impl SessionInner {
             .try_send(SessionEvent::Banner(sess.banner().map(|s| s.to_string())))
             .context("notifying user of banner")?;
 
+        let shown_at = reached
+            .as_ref()
+            .filter(|at| !is_own(at, &hostname, port))
+            .map(crate::addresses::shown);
         let host_verified = self
-            .host_verification(&sess, &hostname, port, &remote_address)
+            .host_verification(&sess, &hostname, port, &remote_address, shown_at.as_deref())
             .context("host verification")?;
 
         let authentication = self
@@ -434,7 +472,8 @@ impl SessionInner {
     /// on Windows in libssh.
     /// With other addresses for the host (see `crate::addresses`), also
     /// gives back the one that answered, and leaves out those in
-    /// `not_this_host`: other addresses found serving some other machine.
+    /// `not_this_host`: other addresses passed over, found serving some
+    /// other machine or failing the ssh handshake.
     ///
     /// A host reached through jump hosts (see `crate::jump`) is connected
     /// to through them, and neither dialed nor proxied: what these options
@@ -569,8 +608,8 @@ impl SessionInner {
             if !is_own(&reached, hostname, port) {
                 self.tx_event
                     .try_send(SessionEvent::Banner(Some(format!(
-                        "Reached {hostname} at {}:{}",
-                        reached.0, reached.1
+                        "Reached {hostname} at {}",
+                        crate::addresses::shown(&reached)
                     ))))
                     .context("notifying user of banner")?;
             }
@@ -630,7 +669,8 @@ impl SessionInner {
         while let Some((host, port)) = candidates.next() {
             self.shutdown.check()?;
             self.send_event(SessionEvent::Banner(Some(format!(
-                "Signed in to {hop}; connecting through it to {host}:{port}"
+                "Signed in to {hop}; connecting through it to {}",
+                crate::addresses::shown(&(host.clone(), port))
             ))))?;
             let session = chain.sessions.last().expect("a session to the last hop");
             match open_onward(session, &host, port, limit) {
@@ -640,7 +680,8 @@ impl SessionInner {
                 }
                 Ok(None) => {
                     failures.push(format!(
-                        "{host}:{port}: no connection within {:?}",
+                        "{}: no connection within {:?}",
+                        crate::addresses::shown(&(host.clone(), port)),
                         limit.unwrap_or_default()
                     ));
                     // The hop still waits on that one, and would take the
@@ -653,7 +694,10 @@ impl SessionInner {
                         self.reach_hop(&hops, last, &mut chain)?;
                     }
                 }
-                Err(err) => failures.push(format!("{host}:{port}: {err:#}")),
+                Err(err) => failures.push(format!(
+                    "{}: {err:#}",
+                    crate::addresses::shown(&(host.clone(), port))
+                )),
             }
         }
         match failures.as_slice() {
@@ -752,15 +796,28 @@ impl SessionInner {
             .map_err(|_| anyhow!("nobody is waiting on this connection any more"))
     }
 
-    /// An other address answered as some other machine: say so, and the
-    /// caller tries the rest.
-    fn pass_over(&self, hostname: &str, (host, port): &(String, u16)) -> anyhow::Result<()> {
+    /// An other address took the connection but the ssh handshake failed
+    /// there: say so, and the caller tries the rest.
+    fn pass_over_failed(&self, address: &(String, u16), err: &anyhow::Error) -> anyhow::Result<()> {
+        let at = crate::addresses::shown(address);
         log::warn!(
-            "{host}:{port} holds a different host key than {hostname}; trying its other addresses"
+            "{at} did not complete the ssh handshake ({err:#}); trying the host's other addresses"
         );
         self.tx_event
             .try_send(SessionEvent::Banner(Some(format!(
-                "{host}:{port} is not {hostname} (its host key differs); trying the others"
+                "{at} did not complete the ssh handshake ({err:#}); trying the others"
+            ))))
+            .context("notifying user of banner")
+    }
+
+    /// An other address answered as some other machine: say so, and the
+    /// caller tries the rest.
+    fn pass_over(&self, hostname: &str, address: &(String, u16)) -> anyhow::Result<()> {
+        let at = crate::addresses::shown(address);
+        log::warn!("{at} holds a different host key than {hostname}; trying its other addresses");
+        self.tx_event
+            .try_send(SessionEvent::Banner(Some(format!(
+                "{at} is not {hostname} (its host key differs); trying the others"
             ))))
             .context("notifying user of banner")
     }
@@ -1738,6 +1795,11 @@ where
     }
     Ok(true)
 }
+
+/// How long the ssh2 backend's handshake may take when the host sets no
+/// ConnectTimeout and is not reached through a ProxyCommand.
+#[cfg(feature = "ssh2")]
+const SSH2_HANDSHAKE_LIMIT: Duration = Duration::from_secs(30);
 
 /// A host's ConnectTimeout, which bounds a connection through a jump host
 /// as it bounds one dialed directly.

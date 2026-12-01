@@ -15,6 +15,7 @@
 //! shell draws from go the other way without a wait: the core thread
 //! publishes them after a change, and [`Core::views`] reads the latest.
 
+mod addresses;
 mod core;
 mod icons;
 mod link;
@@ -57,11 +58,16 @@ pub trait Notify: Send + Sync {
     fn on_ime_anchor(&self, left: f64, top: f64, width: f64, height: f64);
     /// Authentication is blocked until the user approves this request's key:
     /// the jump host's (`connect`'s `jump`) when `jump`, else the host's.
-    fn on_host_key_required(&self, request_id: String, fingerprint: String, jump: bool);
+    /// `address` is the other address of that host's that showed the key
+    /// (`connect`'s `other_addresses`), empty when its own did: one the
+    /// person should see before taking the key as the host's.
+    fn on_host_key_required(&self, request_id: String, fingerprint: String, jump: bool, address: String);
     /// Something the App publishes for the display layer, keyed: "bg" is
     /// the terminal's background as a hex colour, for the chrome around it;
     /// "link" is "down" from the moment the App's connection drops until it
-    /// is back, "up" then, said on screen or off.
+    /// is back, "up" then, said on screen or off; "via" is the other address
+    /// of the host's the connection went through (`connect`'s
+    /// `other_addresses`), empty when it went through its own or is down.
     fn on_published(&self, key: String, value: String);
     /// A pane rang its bell.
     fn on_bell(&self);
@@ -154,6 +160,8 @@ fn install_logger() {
 pub struct JumpHost {
     pub host: String,
     pub port: u16,
+    /// Its other addresses, as `connect` takes the host's.
+    pub other_addresses: Vec<String>,
     pub user: String,
     pub auth_kind: String,
     pub secret: String,
@@ -518,8 +526,12 @@ impl Core {
     /// `auth_kind` is "key-path" (the secret is a file path), "key" (the
     /// secret is the private key's text, `passphrase` its passphrase) or
     /// "password". `known_host` is the fingerprint remembered from an
-    /// earlier connection, if any. `jump` is the host this one is reached
-    /// through, if any; a host of the built-in tailnet is reached over it
+    /// earlier connection, if any. `other_addresses` are other addresses
+    /// the host answers at -- a LAN address, a public one, a tailnet name,
+    /// each `host` or `host:port` -- raced with `host`, the first to answer
+    /// carrying the connection (`Notify::on_published` "via" says which);
+    /// the host's key is held to `known_host` at every one. `jump` is the
+    /// host this one is reached through, if any; a host of the built-in tailnet is reached over it
     /// instead, as on the desktop. `device_id` names this install to the
     /// server, the same every launch: a tab this phone held is still its
     /// own after a relaunch, rather than "another device's".
@@ -529,6 +541,7 @@ impl Core {
         request_id: String,
         host: String,
         port: u16,
+        other_addresses: Vec<String>,
         user: String,
         auth_kind: String,
         secret: String,
@@ -547,6 +560,7 @@ impl Core {
             auth: auth_of(&jump.auth_kind, jump.secret, jump.passphrase),
             host: jump.host,
             port: jump.port,
+            other_addresses: jump.other_addresses,
             user: jump.user,
             known_host: jump.known_host.filter(|k| !k.is_empty()),
         });
@@ -556,6 +570,7 @@ impl Core {
                     request_id,
                     host,
                     port,
+                    other_addresses,
                     user,
                     auth,
                     known_host: known_host.filter(|k| !k.is_empty()),

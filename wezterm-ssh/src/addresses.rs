@@ -84,6 +84,16 @@ pub fn candidates(config: &ConfigMap, hostname: &str, port: u16) -> Vec<(String,
     list
 }
 
+/// `address` as a person writes it: `host:port`, `[v6]:port` for an IPv6
+/// address, whose own colons would run into the port's.
+pub fn shown((host, port): &(String, u16)) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn last_reached(hostname: &str, port: u16) -> Option<(String, u16)> {
     let key = format!("{hostname}:{port}");
     let mut last = LAST_REACHED.lock().unwrap();
@@ -278,8 +288,7 @@ pub fn race(
             Ok((index, Ok(sock))) => return Ok((sock, index)),
             Ok((index, Err(err))) => {
                 pending -= 1;
-                let (host, port) = &candidates[index];
-                failures.push(format!("{host}:{port}: {err:#}"));
+                failures.push(format!("{}: {err:#}", shown(&candidates[index])));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,

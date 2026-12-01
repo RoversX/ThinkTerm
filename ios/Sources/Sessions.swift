@@ -41,7 +41,8 @@ final class Sessions: ObservableObject {
     /// way, when the way to it changed.
     func jumpHostKept(before: Host?, saved: Host, credentialsChanged: Bool, store: HostStore) {
         if let before, !credentialsChanged, before.hostname == saved.hostname, before.port == saved.port,
-           before.user == saved.user, before.auth == saved.auth, before.knownHost == saved.knownHost {
+           before.user == saved.user, before.auth == saved.auth, before.knownHost == saved.knownHost,
+           before.otherAddresses == saved.otherAddresses {
             return
         }
         for behind in store.reachedThrough(saved.id) { existing(behind.id)?.applyJumpHostEdit() }

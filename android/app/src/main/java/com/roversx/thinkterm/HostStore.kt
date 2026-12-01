@@ -19,6 +19,10 @@ data class Host(
     val name: String = "",
     val hostname: String = "",
     val port: Int = 22,
+    /// Other addresses the host answers at, as typed, apart by commas: a
+    /// LAN address, a public one with its port, a tailnet name. Tried after
+    /// `hostname`, the first to answer carrying the connection.
+    val otherAddresses: String = "",
     val user: String = "",
     /// "key" (the secret is the private key's text) or "password".
     val auth: String = "key",
@@ -44,12 +48,13 @@ data class Host(
     fun sameSshConnection(other: Host): Boolean =
         id == other.id && hostname == other.hostname && port == other.port &&
             user == other.user && auth == other.auth && remoteCommand == other.remoteCommand &&
-            knownHost == other.knownHost && jumpHost == other.jumpHost
+            knownHost == other.knownHost && jumpHost == other.jumpHost && otherAddresses == other.otherAddresses
 
     /// Reached the same way as a jump host: what a session through it signs
     /// in to it with, its pinned key aside. Its command is never run.
     fun sameJumpWay(other: Host): Boolean =
-        id == other.id && hostname == other.hostname && port == other.port && user == other.user && auth == other.auth
+        id == other.id && hostname == other.hostname && port == other.port && user == other.user && auth == other.auth &&
+            otherAddresses == other.otherAddresses
 
     val display: String get() = if (name.isNotEmpty()) name else "$user@$hostname:$port"
     /// The headline of a row: `display` would repeat the address below it
@@ -225,6 +230,7 @@ class HostStore private constructor(context: Context) {
                     .put("name", h.name)
                     .put("hostname", h.hostname)
                     .put("port", h.port)
+                    .put("otherAddresses", h.otherAddresses)
                     .put("user", h.user)
                     .put("auth", h.auth)
                     .put("knownHost", h.knownHost ?: JSONObject.NULL)
@@ -251,6 +257,7 @@ class HostStore private constructor(context: Context) {
                     name = o.optString("name"),
                     hostname = o.optString("hostname"),
                     port = o.optInt("port", 22),
+                    otherAddresses = o.optString("otherAddresses"),
                     user = o.optString("user"),
                     auth = o.optString("auth", "key"),
                     knownHost = o.stringOrNull("knownHost"),

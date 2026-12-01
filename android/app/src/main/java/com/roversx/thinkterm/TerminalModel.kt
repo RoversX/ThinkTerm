@@ -95,7 +95,15 @@ class TerminalModel(
     }
     /// A key to approve: the host's own, or (`jump`) that of the jump host
     /// it is reached through, which `endpoint` is then.
-    data class HostKeyChallenge(val requestId: String, val endpoint: Host, val fingerprint: String, val jump: Boolean = false)
+    /// A key to approve. `shownAt` is the other address of the host's that
+    /// showed it, when its own did not: one to check is that host first.
+    data class HostKeyChallenge(
+        val requestId: String,
+        val endpoint: Host,
+        val fingerprint: String,
+        val jump: Boolean = false,
+        val shownAt: String = "",
+    )
     var pendingHostKey by mutableStateOf<HostKeyChallenge?>(null)
         private set
     private var activeRequestId: String? = null
@@ -128,6 +136,10 @@ class TerminalModel(
     var title by mutableStateOf("")
         private set
     var connection by mutableStateOf("")
+        private set
+    /// The host's other address the connection went through, when it went
+    /// through one (`Notify.onPublished` "via"); none while it is down.
+    var reachedVia by mutableStateOf<String?>(null)
         private set
     var attached by mutableStateOf(false)
         private set
@@ -538,6 +550,7 @@ class TerminalModel(
             requestId = requestId,
             host = h.hostname,
             port = h.port.coerceIn(1, 65535).toUShort(),
+            otherAddresses = listOf(h.otherAddresses),
             user = h.user,
             authKind = h.auth,
             secret = secret,
@@ -547,6 +560,7 @@ class TerminalModel(
                 JumpHost(
                     host = j.hostname,
                     port = j.port.coerceIn(1, 65535).toUShort(),
+                    otherAddresses = listOf(j.otherAddresses),
                     user = j.user,
                     authKind = j.auth,
                     secret = store.secret(j.id),
@@ -1615,11 +1629,11 @@ class TerminalModel(
             }
         }
 
-        override fun onHostKeyRequired(requestId: String, fingerprint: String, jump: Boolean) {
+        override fun onHostKeyRequired(requestId: String, fingerprint: String, jump: Boolean, address: String) {
             main.post {
                 val endpoint = (if (jump) currentJumpEndpoint(requestId) else currentHostKeyEndpoint(requestId)) ?: return@post
                 if (endpoint.id != Host.PROBE_ID && pinnedSince(endpoint)) return@post
-                pendingHostKey = HostKeyChallenge(requestId, endpoint, fingerprint, jump)
+                pendingHostKey = HostKeyChallenge(requestId, endpoint, fingerprint, jump, address)
             }
         }
 
@@ -1630,6 +1644,7 @@ class TerminalModel(
                     main.post { if (background != color) background = color }
                 }
                 "link" -> main.post { linkIs(down = value == "down") }
+                "via" -> main.post { reachedVia = value.ifEmpty { null } }
                 "chat_picture" -> {
                     // Each small picture once, decoded here, off the screen's thread.
                     val picture = runCatching {

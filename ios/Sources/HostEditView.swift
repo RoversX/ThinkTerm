@@ -99,6 +99,7 @@ struct HostEditView: View {
                 Section(tr("f.icon")) { iconRow }
             }
             hostSection
+            othersSection
             groupSection
             authSection
             jumpSection
@@ -182,7 +183,7 @@ struct HostEditView: View {
         a.name == b.name && a.hostname == b.hostname && a.port == b.port && a.user == b.user
             && a.auth == b.auth && a.remoteCommand == b.remoteCommand && a.group == b.group
             && a.publicKey == b.publicKey && a.icon == b.icon && a.autoConnect == b.autoConnect
-            && a.jumpHost == b.jumpHost
+            && a.jumpHost == b.jumpHost && a.otherAddresses == b.otherAddresses
     }
 
     /// The edit onto the host as the store has it now: the key a
@@ -192,6 +193,7 @@ struct HostEditView: View {
         edited.name = host.name
         edited.hostname = host.hostname
         edited.port = host.port
+        edited.otherAddresses = host.otherAddresses
         edited.user = host.user
         edited.auth = host.auth
         edited.remoteCommand = host.remoteCommand
@@ -269,6 +271,20 @@ struct HostEditView: View {
                     .autocorrectionDisabled()
             }
             Toggle(tr("host.autoconnect"), isOn: $host.autoConnect)
+        }
+    }
+
+    /// The host's other addresses, raced with its hostname.
+    private var othersSection: some View {
+        Section {
+            TextField("192.168.1.10, 203.0.113.7:2222", text: $host.otherAddresses, axis: .vertical)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+        } header: {
+            Text(tr("f.others"))
+        } footer: {
+            Text(tr("f.others.foot"))
         }
     }
 
@@ -539,17 +555,19 @@ private struct HostHeroSession: View {
 
     var body: some View {
         let state = SessionState(model, autoReconnect: model.autoReconnect)
-        HostStatusPill(state: state)
+        HostStatusPill(state: state, via: model.reachedVia)
         HostActions(host: host, state: state) { model.disconnect() }
     }
 }
 
 private struct HostStatusPill: View {
     let state: SessionState
+    /// The other address of the host's the session went through, if any.
+    var via: String? = nil
 
     private var look: (text: String, color: Color) {
         switch state {
-        case .connected: return (tr("host.connected"), .green)
+        case .connected: return (HostStore.withVia(tr("host.connected"), via), .green)
         case .connecting: return (tr("connecting"), .orange)
         case .lost: return (tr("conn.disconnected"), .red)
         case .none: return (tr("host.notconnected"), .secondary)

@@ -181,6 +181,7 @@ fun HostEditScreen(
             name = draft.name,
             hostname = draft.hostname,
             port = draft.port,
+            otherAddresses = draft.otherAddresses,
             user = draft.user,
             auth = draft.auth,
             remoteCommand = draft.remoteCommand,
@@ -260,6 +261,18 @@ fun HostEditScreen(
             }, placeholder = "22", keyboard = KeyboardType.Number)
             FieldRow(tr("f.user"), draft.user, { draft = draft.copy(user = it.trim()) }, placeholder = "root")
             SwitchRow(tr("host.autoconnect"), draft.autoConnect) { draft = draft.copy(autoConnect = it) }
+        }
+
+        // Raced with the hostname, the first to answer carrying the session.
+        Group(tr("f.others"), footer = tr("f.others.foot")) {
+            FieldRow(
+                "",
+                draft.otherAddresses,
+                { draft = draft.copy(otherAddresses = it) },
+                placeholder = "192.168.1.10, 203.0.113.7:2222",
+                keyboard = KeyboardType.Uri,
+                singleLine = false,
+            )
         }
 
         Group(tr("f.group"), footer = tr("f.groupfoot")) {
@@ -565,7 +578,7 @@ private fun sameEdits(a: Host, b: Host): Boolean =
     a.name == b.name && a.hostname == b.hostname && a.port == b.port && a.user == b.user &&
         a.auth == b.auth && a.remoteCommand == b.remoteCommand && a.group == b.group &&
         a.publicKey == b.publicKey && a.icon == b.icon && a.autoConnect == b.autoConnect &&
-        a.jumpHost == b.jumpHost
+        a.jumpHost == b.jumpHost && a.otherAddresses == b.otherAddresses
 
 /// The desktop's host pictures, the one the host wears picked out; the
 /// first is the one a host with none chosen wears.
@@ -608,7 +621,7 @@ private fun HostHero(host: Host, line: String, page: HostPageActions) {
         Text(line, color = colors.secondary, fontSize = 14.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(10.dp))
         val (said, tint) = when (state) {
-            SessionState.CONNECTED -> tr("host.connected") to Color(0xFF34C759)
+            SessionState.CONNECTED -> withVia(tr("host.connected"), session?.reachedVia) to Color(0xFF34C759)
             SessionState.CONNECTING -> tr("connecting") to Color(0xFFFF9F0A)
             SessionState.LOST -> tr("conn.disconnected") to colors.destructive
             SessionState.NONE -> tr("host.notconnected") to colors.secondary

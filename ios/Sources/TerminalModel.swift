@@ -68,6 +68,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published var status: StatusView?
     @Published var title = ""
     @Published var connection = ""
+    /// The host's other address the connection went through, when it went
+    /// through one (`Notify.onPublished` "via"); none while it is down.
+    @Published var reachedVia: String?
     /// The key panel is up in the keyboard's place.
     #if DEBUG
     @Published var panelOpen = ProcessInfo.processInfo.arguments.contains("--keypanel")
@@ -205,6 +208,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         var jump = false
         /// The jump host's name, for the question.
         var jumpName = ""
+        /// The other address of the host's that showed the key, when its own
+        /// did not: one to check is that host before the key is taken.
+        var shownAt = ""
     }
     @Published var pendingHostKey: HostKeyChallenge?
     private var activeRequestID: String?
@@ -465,7 +471,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let changed = host?.hostname != saved.hostname || host?.port != saved.port
             || host?.user != saved.user || host?.auth != saved.auth
             || host?.remoteCommand != saved.remoteCommand || host?.knownHost != saved.knownHost
-            || host?.jumpHost != saved.jumpHost || credentialsChanged
+            || host?.jumpHost != saved.jumpHost || host?.otherAddresses != saved.otherAddresses
+            || credentialsChanged
         let lost = reconnecting && !autoReconnect
         let redial = changed ? ((isConnected && !lost) || connectOnSave) : (connectOnSave && connectionDown)
         if changed { disconnect() }
@@ -518,7 +525,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let passphrase = Keychain.load(account: account + ".passphrase")
         log("shell: \(host.auth == .password ? "password" : "key text") \(secret.count) chars from the Keychain" + (passphrase == nil ? "" : ", with a passphrase") + (jump.map { " via \($0.address)" } ?? ""))
         connect(
-            hostname: host.hostname, port: host.port, user: host.user,
+            hostname: host.hostname, port: host.port, otherAddresses: host.otherAddresses, user: host.user,
             authKind: host.auth == .password ? "password" : "key", secret: secret,
             passphrase: passphrase, knownHost: host.knownHost, remoteCommand: host.remoteCommand,
             jump: jump
@@ -535,7 +542,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
     #endif
 
-    private func connect(hostname: String, port: Int, user: String, authKind: String, secret: String, passphrase: String?, knownHost: String?, remoteCommand: String, jump: Host? = nil) {
+    private func connect(hostname: String, port: Int, otherAddresses: String = "", user: String, authKind: String, secret: String, passphrase: String?, knownHost: String?, remoteCommand: String, jump: Host? = nil) {
         clearHostKeyRequest()
         let requestID = UUID().uuidString
         activeRequestID = requestID
@@ -545,7 +552,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let through = jump.map { jump -> JumpHost in
             let account = jump.id.uuidString
             return JumpHost(
-                host: jump.hostname, port: UInt16(clamping: jump.port), user: jump.user,
+                host: jump.hostname, port: UInt16(clamping: jump.port), otherAddresses: [jump.otherAddresses],
+                user: jump.user,
                 authKind: jump.auth == .password ? "password" : "key",
                 secret: Keychain.load(account: account) ?? "",
                 passphrase: Keychain.load(account: account + ".passphrase"),
@@ -559,7 +567,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
         core.connect(
             requestId: requestID,
-            host: hostname, port: UInt16(clamping: port), user: user,
+            host: hostname, port: UInt16(clamping: port), otherAddresses: [otherAddresses], user: user,
             authKind: authKind, secret: secret, passphrase: passphrase, knownHost: knownHost,
             jump: through,
             remoteCommand: remoteCommand, deviceId: Self.deviceId, keepaliveSecs: UInt32(max(settings.keepAliveSeconds, 0)),
@@ -961,6 +969,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             // Only the chat on show: a late view of the one before is dropped.
             DispatchQueue.main.async {
                 if self.chatWith?.pane == chat.pane { self.chat = chat }
+            }
+        case "via":
+            let via = value.isEmpty ? nil : value
+            DispatchQueue.main.async {
+                if self.reachedVia != via { self.reachedVia = via }
             }
         default:
             return
@@ -1885,7 +1898,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    fileprivate func coreHostKeyRequired(_ requestID: String, _ fingerprint: String, _ jump: Bool) {
+    fileprivate func coreHostKeyRequired(_ requestID: String, _ fingerprint: String, _ jump: Bool, _ address: String) {
         DispatchQueue.main.async {
             if jump {
                 guard let through = self.currentJump(requestID) else { return }
@@ -1898,7 +1911,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 }
                 self.pendingHostKey = HostKeyChallenge(
                     id: requestID, hostname: through.hostname, port: through.port, hostID: through.id,
-                    fingerprint: fingerprint, jump: true, jumpName: through.display)
+                    fingerprint: fingerprint, jump: true, jumpName: through.display, shownAt: address)
                 return
             }
             guard self.activeRequestID == requestID, let endpoint = self.requestedEndpoint,
@@ -1915,7 +1928,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 }
             }
             let challenge = HostKeyChallenge(id: requestID, hostname: endpoint.hostname,
-                port: endpoint.port, hostID: endpoint.hostID, fingerprint: fingerprint)
+                port: endpoint.port, hostID: endpoint.hostID, fingerprint: fingerprint, shownAt: address)
             #if DEBUG
             // The automated flows dial the probe's throwaway sshd, and no
             // one is there to read its fingerprint.
@@ -2401,7 +2414,9 @@ private final class NotifySink: Notify, @unchecked Sendable {
             self.model?.cursorRect = CGRect(x: left, y: top, width: width, height: height)
         }
     }
-    func onHostKeyRequired(requestId: String, fingerprint: String, jump: Bool) { model?.coreHostKeyRequired(requestId, fingerprint, jump) }
+    func onHostKeyRequired(requestId: String, fingerprint: String, jump: Bool, address: String) {
+        model?.coreHostKeyRequired(requestId, fingerprint, jump, address)
+    }
     func onPublished(key: String, value: String) { model?.corePublished(key, value) }
     func onBell() { model?.coreBell() }
     func onPreview(pane: UInt32, rows: String) {

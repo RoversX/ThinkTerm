@@ -657,6 +657,13 @@ struct TerminalScreen: View {
                     }
                     // Verbatim: an interpolated number is localised, "2,299".
                     Text(verbatim: "\(challenge.hostname):\(challenge.port)")
+                    if !challenge.shownAt.isEmpty {
+                        // Shown by another of the host's addresses: one the
+                        // person should know is this host before taking it.
+                        Label(tr("hostkey.approve.shownat", challenge.shownAt), systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Text(challenge.fingerprint).font(.system(.body, design: .monospaced))
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     Text(tr("hostkey.approve.body"))

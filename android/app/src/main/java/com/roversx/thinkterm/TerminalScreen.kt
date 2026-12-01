@@ -1119,6 +1119,11 @@ private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean) {
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
                     if (challenge.jump) Text(tr("hostkey.approve.jumpwho", challenge.endpoint.display))
                     Text("${challenge.endpoint.hostname}:${challenge.endpoint.port}")
+                    // Shown by another of the host's addresses: one the
+                    // person should know is this host before taking it.
+                    if (challenge.shownAt.isNotEmpty()) {
+                        Text(tr("hostkey.approve.shownat", challenge.shownAt), color = Color(0xFFFF9F0A))
+                    }
                     androidx.compose.foundation.text.selection.SelectionContainer {
                         Text(challenge.fingerprint, fontFamily = FontFamily.Monospace)
                     }

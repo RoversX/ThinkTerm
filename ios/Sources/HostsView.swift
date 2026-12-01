@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The hosts, each a row that opens its own page; connecting is that page's,
@@ -271,11 +272,15 @@ struct HostRow: View {
     /// Its address and what it is reached through (`HostStore.line`).
     var line: String? = nil
     @ObservedObject private var lang = AppLanguage.shared
+    /// The other address its session went through, if it went through one:
+    /// kept from the session's, so the row redraws for that alone.
+    @State private var via: String?
 
     var body: some View {
-        HostRowLayout(title: host.title, subtitle: line ?? host.address, monospaced: true, session: session) {
+        HostRowLayout(title: host.title, subtitle: HostStore.withVia(line ?? host.address, via), monospaced: true, session: session) {
             Image(systemName: host.iconSymbol).font(.system(size: 17, weight: .medium))
         }
+        .onReceive(session?.$reachedVia.eraseToAnyPublisher() ?? Just(nil).eraseToAnyPublisher()) { via = $0 }
     }
 }
 

@@ -348,7 +348,7 @@ async fn exchange(
                 session.set_option(SshOption::Timeout(Duration::from_secs(3)))?;
                 session.connect()?;
                 let verified =
-                    inner.host_verification_libssh(&session, "localhost", address.port())?;
+                    inner.host_verification_libssh(&session, "localhost", address.port(), None)?;
                 Ok(inner.authenticate_libssh(&session)?.finish(verified))
             }
             #[cfg(feature = "ssh2")]
@@ -359,8 +359,13 @@ async fn exchange(
                 session.set_timeout(3000);
                 session.set_tcp_stream(stream);
                 session.handshake()?;
-                let verified =
-                    inner.host_verification(&session, "localhost", address.port(), "localhost")?;
+                let verified = inner.host_verification(
+                    &session,
+                    "localhost",
+                    address.port(),
+                    "localhost",
+                    None,
+                )?;
                 Ok(inner
                     .authenticate(&session, "example", "localhost")?
                     .finish(verified))

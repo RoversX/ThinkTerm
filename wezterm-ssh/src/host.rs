@@ -28,6 +28,19 @@ impl HostVerificationEvent {
     }
 }
 
+/// A line for the question about a key that one of the host's other
+/// addresses showed (see `crate::addresses`), not its own: one the person
+/// should know is that host before trusting it. Empty for the host's own.
+fn shown_at_note(hostname: &str, shown_at: Option<&str>) -> String {
+    match shown_at {
+        Some(address) => format!(
+            "This key came from {address}, one of {hostname}'s other addresses, \
+             not {hostname} itself. Trust it only if that address is {hostname}.\n"
+        ),
+        None => String::new(),
+    }
+}
+
 impl crate::sessioninner::SessionInner {
     #[cfg(feature = "libssh-rs")]
     pub fn host_verification_libssh(
@@ -35,6 +48,7 @@ impl crate::sessioninner::SessionInner {
         sess: &libssh_rs::Session,
         hostname: &str,
         port: u16,
+        shown_at: Option<&str>,
     ) -> anyhow::Result<bool> {
         let key = sess
             .get_server_public_key()?
@@ -49,8 +63,11 @@ impl crate::sessioninner::SessionInner {
                         message: format!(
                             "SSH host {}:{} is not yet trusted.\n\
                                     Fingerprint: {}.\n\
-                                    Trust and continue connecting?",
-                            hostname, port, key
+                                    {}Trust and continue connecting?",
+                            hostname,
+                            port,
+                            key,
+                            shown_at_note(hostname, shown_at)
                         ),
                         jump: None,
                         reply,
@@ -138,6 +155,7 @@ impl crate::sessioninner::SessionInner {
         remote_host_name: &str,
         port: u16,
         remote_address: &str,
+        shown_at: Option<&str>,
     ) -> anyhow::Result<bool> {
         use anyhow::anyhow;
         use std::io::Write;
@@ -214,8 +232,11 @@ impl crate::sessioninner::SessionInner {
                             message: format!(
                                 "SSH host {} is not yet trusted.\n\
                                 {:?} Fingerprint: {}.\n\
-                                Trust and continue connecting?",
-                                remote_address, key_type, fingerprint
+                                {}Trust and continue connecting?",
+                                remote_address,
+                                key_type,
+                                fingerprint,
+                                shown_at_note(remote_host_name, shown_at)
                             ),
                             jump: None,
                             reply,

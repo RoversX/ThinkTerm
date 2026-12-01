@@ -15,6 +15,10 @@ struct Host: Codable, Identifiable, Hashable {
     var name: String = ""
     var hostname: String = ""
     var port: Int = 22
+    /// Other addresses the host answers at, as typed, apart by commas: a
+    /// LAN address, a public one with its port, a tailnet name. Tried after
+    /// `hostname`, the first to answer carrying the connection.
+    var otherAddresses: String = ""
     var user: String = ""
     var auth: AuthKind = .key
     /// The host key fingerprint seen on the first connection.
@@ -46,7 +50,7 @@ struct Host: Codable, Identifiable, Hashable {
 
     // Fields added later are absent from hosts saved before them.
     private enum Keys: String, CodingKey {
-        case id, name, hostname, port, user, auth, knownHost, remoteCommand, group, publicKey, lastConnected, icon, autoConnect, jumpHost
+        case id, name, hostname, port, otherAddresses, user, auth, knownHost, remoteCommand, group, publicKey, lastConnected, icon, autoConnect, jumpHost
     }
 
     init(from decoder: Decoder) throws {
@@ -55,6 +59,7 @@ struct Host: Codable, Identifiable, Hashable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 22
+        otherAddresses = try c.decodeIfPresent(String.self, forKey: .otherAddresses) ?? ""
         user = try c.decodeIfPresent(String.self, forKey: .user) ?? ""
         auth = try c.decodeIfPresent(AuthKind.self, forKey: .auth) ?? .key
         knownHost = try c.decodeIfPresent(String.self, forKey: .knownHost)
@@ -179,6 +184,13 @@ final class HostStore: ObservableObject {
     func line(for host: Host) -> String {
         guard let through = jump(of: host) else { return host.address }
         return host.address + "  ·  " + tr("jump.via", through.title)
+    }
+
+    /// A host's line with the other address its session went through, if
+    /// it went through one.
+    static func withVia(_ line: String, _ via: String?) -> String {
+        guard let via, !via.isEmpty else { return line }
+        return line + "  ·  " + tr("reached.at", via)
     }
 
     func forgetHostKey(for id: UUID) {

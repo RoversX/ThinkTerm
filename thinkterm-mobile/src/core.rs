@@ -382,6 +382,9 @@ struct State {
     app: Option<Rc<MobileApp>>,
     /// The App's connection was down when last told (`report_link`).
     link_down: bool,
+    /// The other address of the host's the connection went through, as
+    /// last told the shell (`set_via`).
+    via: Option<String>,
     target: Option<Target>,
     next_generation: u64,
     /// One per link made; a network event from an older one is dropped.
@@ -553,6 +556,7 @@ impl State {
             gpu: None,
             app: None,
             link_down: false,
+            via: None,
             target: None,
             next_generation: 1,
             link_serial: 0,
@@ -1808,6 +1812,17 @@ impl State {
         self.notify.on_log(message);
     }
 
+    /// The other address of the host's the connection went through, if it
+    /// went through one: told the shell as it changes (`Notify::on_published`,
+    /// "via", empty for none), on each dial and each close -- the App's own
+    /// redial among them, which leaves the status as it was.
+    fn set_via(&mut self, via: Option<String>) {
+        if via != self.via {
+            self.notify.on_published("via".into(), via.clone().unwrap_or_default());
+            self.via = via;
+        }
+    }
+
     fn set_status(&mut self, status: &str) {
         if self.status != status {
             self.status = status.to_string();
@@ -1876,6 +1891,7 @@ impl State {
         let link = SshLink::new(ssh.clone(), deliver);
         let dial = link.connect();
         self.link = Some(link);
+        self.set_via(None);
         self.conn = Conn::Connecting;
         self.set_status(&format!("connecting to {}@{}:{}", ssh.user, ssh.host, ssh.port));
         let tx = self.cmd_tx.clone();
@@ -1915,6 +1931,9 @@ impl State {
         self.redialing = false;
         self.redial_at = None;
         self.ssh = None;
+        // Its close is dropped as an earlier link's (the serial above): the
+        // address it went through goes now.
+        self.set_via(None);
         if let Some(link) = self.link.take() {
             link.shutdown();
         }
@@ -2106,14 +2125,15 @@ impl State {
             // A dial of this link's since shut down or replaced: what it
             // says of its transport is not the current dial's, and its close
             // would fail the dial now on its way. Its uploads end with it.
-            Net::Connected | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
+            Net::Connected { .. } | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
             // A chat's channel of a dial before is no chat of this one's.
             Net::ChatLine { .. } | Net::ChatEnded { .. } if earlier => {}
             Net::Closed(reason) if earlier => {
                 self.end_unfinished_uploads(&reason);
                 self.notify.on_log(format!("an earlier dial ended: {reason}"));
             }
-            Net::Connected => {
+            Net::Connected { via } => {
+                self.set_via(via);
                 link.opened();
                 // A scheme still untold for want of a link goes now.
                 if let Some(app) = self.app.clone() {
@@ -2172,7 +2192,8 @@ impl State {
                 request_id,
                 fingerprint,
                 jump,
-            } => self.notify.on_host_key_required(request_id, fingerprint, jump),
+                address,
+            } => self.notify.on_host_key_required(request_id, fingerprint, jump, address.unwrap_or_default()),
             Net::Stderr(text) => self.notify.on_log(format!("remote: {}", text.trim_end())),
             Net::Exit(code) => self
                 .notify
@@ -2188,6 +2209,7 @@ impl State {
             }
             Net::Uploaded { id, result } => self.upload_ended(id, result),
             Net::Closed(reason) => {
+                self.set_via(None);
                 // What was on its way went with the connection, and the
                 // channels of the chats left with it.
                 self.end_unfinished_uploads(&reason);
@@ -2776,7 +2798,7 @@ mod tests {
         fn on_clipboard(&self, _: String) {}
         fn on_focus_input(&self) {}
         fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
-        fn on_host_key_required(&self, _: String, _: String, _: bool) {}
+        fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
         fn on_published(&self, _: String, _: String) {}
         fn on_bell(&self) {}
         fn on_preview(&self, _: u32, _: String) {}
@@ -3040,6 +3062,7 @@ mod tests {
             remote_command: String::new(),
             keepalive_secs: 0,
             jump: None,
+            other_addresses: Vec::new(),
         });
         state.conn = Conn::Disconnected("connection refused".into());
         assert!(state.dial_failed("ssh transport: Connection refused (os error 111)"));
@@ -3217,6 +3240,59 @@ mod tests {
         assert!(!link.is_open());
     }
 
+    /// What the shell was told under "via", in order.
+    struct ViaNotify(Arc<Mutex<Vec<String>>>);
+
+    impl Notify for ViaNotify {
+        fn on_frame_needed(&self) {}
+        fn on_status(&self, _: String) {}
+        fn on_log(&self, _: String) {}
+        fn on_title(&self, _: String) {}
+        fn on_change(&self) {}
+        fn on_clipboard(&self, _: String) {}
+        fn on_focus_input(&self) {}
+        fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
+        fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
+        fn on_published(&self, key: String, value: String) {
+            if key == "via" {
+                self.0.lock().unwrap().push(value);
+            }
+        }
+        fn on_bell(&self) {}
+        fn on_preview(&self, _: u32, _: String) {}
+    }
+
+    #[test]
+    fn the_address_gone_through_is_told_as_it_changes() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut state = State::new(
+            tx,
+            Box::new(ViaNotify(Arc::clone(&told))),
+            Arc::new(Mutex::new(Published::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(icons::Shown::new(icons::catalog())),
+        );
+        let serial = state.link_serial;
+        let link = crate::link::test_link();
+        state.link = Some(link.clone());
+        let (first, _) = link.begin_dial();
+        let lan = Net::Connected { via: Some("192.168.1.10".into()) };
+        state.handle(Cmd::Net { serial, dial: first, net: lan });
+        // Down: none until it is back.
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("gone".into()) });
+        // The App's own redial leaves the status as it was; through another
+        // of the host's addresses, the shell hears of it all the same.
+        let (second, _) = link.begin_dial();
+        let public = || Net::Connected { via: Some("203.0.113.7:2222".into()) };
+        state.handle(Cmd::Net { serial, dial: second, net: public() });
+        state.handle(Cmd::Net { serial, dial: second, net: public() });
+        // Ended by the person: its close never comes through, the label goes.
+        state.disconnect();
+        state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("ended".into()) });
+        assert_eq!(*told.lock().unwrap(), vec!["192.168.1.10", "", "203.0.113.7:2222", ""]);
+    }
+
     #[test]
     fn a_dial_given_up_cannot_fail_the_one_after_it() {
         let mut state = state();
@@ -3229,7 +3305,7 @@ mod tests {
         // before the first dial's thread has said goodbye.
         link.shutdown();
         let (second, mut answer) = link.begin_dial();
-        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected });
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected { via: None } });
         state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("let go".into()) });
         assert!(matches!(answer.try_recv(), Ok(None)), "the second dial still waits for its own");
         assert!(!link.is_open());

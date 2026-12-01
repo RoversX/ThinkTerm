@@ -12,11 +12,13 @@
 //! asks for explicit approval and retries with that exact fingerprint pinned.
 //! A remembered key that changes is always rejected.
 
-use crate::icons;
+use crate::{addresses, icons};
 use anyhow::{anyhow, Context, Result};
 use russh::client::{self, Handler};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
+use futures::FutureExt;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thinkterm_tab_icons::WireCatalog;
@@ -39,6 +41,10 @@ pub struct SshParams {
     pub request_id: String,
     pub host: String,
     pub port: u16,
+    /// Other addresses the host answers at, tried after `host`
+    /// (`addresses`): each `host` or `host:port`, `port` applying without
+    /// one.
+    pub other_addresses: Vec<String>,
     pub user: String,
     pub auth: Auth,
     /// The host key fingerprint seen last time (`SHA256:...`), if any.
@@ -59,6 +65,8 @@ pub struct SshParams {
 pub struct JumpParams {
     pub host: String,
     pub port: u16,
+    /// Its other addresses, as `SshParams` has the host's.
+    pub other_addresses: Vec<String>,
     pub user: String,
     pub auth: Auth,
     /// Its key's fingerprint seen last time (`SHA256:...`), if any.
@@ -100,8 +108,16 @@ pub enum Net {
         fingerprint: String,
         /// The key is the jump host's, not the host's own.
         jump: bool,
+        /// The other address of the host's that showed the key, as
+        /// written, when it was not the host's own (`addresses`).
+        address: Option<String>,
     },
-    Connected,
+    /// Signed in, the proxy running. `via` is the address the connection
+    /// went through when it was one of the host's others (`addresses`),
+    /// as a person writes it.
+    Connected {
+        via: Option<String>,
+    },
     Data(Vec<u8>),
     Stderr(String),
     Exit(u32),
@@ -780,39 +796,181 @@ async fn sign_in(session: &mut client::Handle<HostKeyCheck>, user: &str, auth: &
     Ok(())
 }
 
-/// The session to the jump host, signed in. It is reached as any host is,
-/// over the tailnet's node when it is one of its machines, and held to the
-/// key pinned for it: one not pinned yet is asked about (`HostKeyRequired`
-/// with `jump`) before any of its credentials go.
-async fn sign_in_to_jump(
-    jump: &JumpParams,
-    config: &Arc<client::Config>,
-    request_id: &str,
-    deliver: &dyn Fn(Net),
-) -> Result<client::Handle<HostKeyCheck>> {
-    let seen = Arc::new(Mutex::new(None));
-    let handler = HostKeyCheck {
-        known: jump.known_host.clone(),
-        seen: Arc::clone(&seen),
-    };
-    let config = Arc::clone(config);
-    let dial = match crate::tailnet::dial(&jump.host, jump.port).await {
-        Some(Ok(stream)) => tokio::time::timeout(STEP, client::connect_stream(config, stream, handler)).await,
-        Some(Err(err)) => return Err(err.context("reaching the jump host through the tailnet")),
-        None => tokio::time::timeout(STEP, client::connect(config, (jump.host.as_str(), jump.port), handler)).await,
+/// A stream to a host, however it was reached: the system's network, the
+/// tailnet's node, or a channel through a jump host.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+type Stream = Box<dyn Io>;
+
+/// A TCP connection to `host:port` over the system's network.
+async fn tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+    match tokio::time::timeout(STEP, tokio::net::TcpStream::connect((host, port))).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(anyhow!("connecting timed out")),
     }
-    .context("connecting to the jump host timed out")?;
+}
+
+/// What reaching one address gave: the stream; how much of the
+/// handshake's `STEP` its connecting took, which a TCP connection shares
+/// with the handshake as one dial (a tailnet's or a jump host's way has
+/// bounds of its own); and what else the caller wants back.
+type Reached<T> = (Stream, Duration, T);
+
+/// The ssh transport to a host known as `own`, at the first of
+/// `candidates` that answers (`addresses::race`; `one_at_a_time` through
+/// a jump host), `reach` making each one's connection; the key it shows is
+/// held to `known` and left in `seen`.
+///
+/// An address where the handshake goes wrong is passed over and the rest
+/// are raced again, unless the key is the trouble: one to approve, or a
+/// pinned one that changed at the host's own address, is the person's to
+/// hear of. At an other address a key other than the pinned one is some
+/// other machine's, and passed over too.
+///
+/// Gives back the handshake's outcome, the address it went through and
+/// what `reach` gave beside the stream; an error when no address answered.
+async fn transport<T, F, Fut>(
+    config: &Arc<client::Config>,
+    own: &(String, u16),
+    mut candidates: Vec<(String, u16)>,
+    one_at_a_time: bool,
+    known: &Option<String>,
+    seen: &Arc<Mutex<Option<String>>>,
+    reach: F,
+) -> Result<(Result<client::Handle<HostKeyCheck>>, (String, u16), T)>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: Future<Output = Result<Reached<T>>>,
+{
+    let several = candidates.len() > 1;
+    let stagger = (!one_at_a_time).then_some(addresses::STAGGER);
+    let mut failures = Vec::new();
+    let none_answered = |failures: &[String]| anyhow!("none of the host's addresses answered: {}", failures.join("; "));
+    loop {
+        let raced = addresses::race(&candidates, stagger, |host, port| reach(host.to_string(), port)).await;
+        let ((stream, spent, beside), index, lost) = match raced {
+            Ok(won) => won,
+            Err(mut lost) if !several && lost.len() == 1 => return Err(lost.remove(0).1),
+            Err(lost) => {
+                failures.extend(lost.into_iter().map(|(index, err)| {
+                    format!("{}: {err:#}", addresses::shown(&candidates[index], own.1))
+                }));
+                return Err(none_answered(&failures));
+            }
+        };
+        let address = candidates[index].clone();
+        *seen.lock().unwrap() = None;
+        let handler = HostKeyCheck {
+            known: known.clone(),
+            seen: Arc::clone(seen),
+        };
+        let handshake = tokio::time::timeout(
+            STEP.saturating_sub(spent),
+            client::connect_stream(Arc::clone(config), stream, handler),
+        )
+        .await;
+        let shown = seen.lock().unwrap().clone();
+        let to_approve = known.is_none() && shown.is_some();
+        let changed = matches!((known, &shown), (Some(known), Some(shown)) if known != shown);
+        let why = match &handshake {
+            Ok(Ok(_)) => None,
+            // Said without the words of a key that changed: the host's own
+            // may still answer another time.
+            Ok(Err(_)) if changed && address != *own => Some("some other machine answers there".to_string()),
+            Ok(Err(_)) if to_approve || changed => None,
+            Ok(Err(err)) => Some(format!("{err:#}")),
+            Err(_) => Some("connecting timed out".to_string()),
+        };
+        let Some(why) = why else {
+            let dial = handshake.expect("a handshake that ended");
+            return Ok((dial, address, beside));
+        };
+        if !several {
+            // The host's only address fails as it always has.
+            let dial = handshake.context("connecting timed out")?;
+            return Ok((dial, address, beside));
+        }
+        // Those that failed before it are not tried again either: only the
+        // ones cut short when it won, and the ones not started yet.
+        failures.extend(lost.iter().map(|(at, err)| format!("{}: {err:#}", addresses::shown(&candidates[*at], own.1))));
+        failures.push(format!("{}: {why}", addresses::shown(&address, own.1)));
+        let gone: Vec<usize> = lost.iter().map(|(at, _)| *at).chain([index]).collect();
+        candidates = candidates
+            .into_iter()
+            .enumerate()
+            .filter(|(at, _)| !gone.contains(at))
+            .map(|(_, candidate)| candidate)
+            .collect();
+        if candidates.is_empty() {
+            return Err(none_answered(&failures));
+        }
+    }
+}
+
+/// The jump host's key is not pinned yet: the person is asked about it
+/// (`HostKeyRequired` with `jump`) only once no other way to the host got
+/// through -- a later address may reach it over the tailnet instead, with
+/// no jump host -- and nothing goes to the jump host meanwhile.
+#[derive(Debug)]
+struct JumpKeyAsked {
+    fingerprint: String,
+    /// The jump host's other address that showed it, if not its own.
+    address: Option<String>,
+}
+
+impl std::fmt::Display for JumpKeyAsked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the jump host's ssh transport: host key approval required before authentication")
+    }
+}
+
+impl std::error::Error for JumpKeyAsked {}
+
+/// The session to the jump host, signed in. It is reached as any host is,
+/// at whichever of its addresses answers first, over the tailnet's node
+/// when that is one of its machines, and held to the key pinned for it:
+/// one not pinned yet fails it with `JumpKeyAsked`, before any of its
+/// credentials go.
+async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Result<client::Handle<HostKeyCheck>> {
+    let seen = Arc::new(Mutex::new(None));
+    let own = (jump.host.clone(), jump.port);
+    let candidates = addresses::candidates(&jump.host, jump.port, "", &jump.other_addresses);
+    let several = candidates.len() > 1;
+    let reach = |host: String, port: u16| async move {
+        match crate::tailnet::dial(&host, port).await {
+            Some(Ok(stream)) => Ok((Box::new(stream) as Stream, Duration::ZERO, ())),
+            Some(Err(err)) => Err(err.context("reaching the jump host through the tailnet")),
+            None => {
+                let began = std::time::Instant::now();
+                let stream = tcp(&host, port).await?;
+                Ok((Box::new(stream) as Stream, began.elapsed(), ()))
+            }
+        }
+    };
+    let (dial, address, ()) = match transport(config, &own, candidates, false, &jump.known_host, &seen, reach).await {
+        Ok(reached) => reached,
+        Err(err) => {
+            if several {
+                addresses::forget_reached(&own.0, own.1, "");
+            }
+            return Err(err.context("connecting to the jump host"));
+        }
+    };
     if dial.is_err() && jump.known_host.is_none() {
         if let Some(fingerprint) = seen.lock().unwrap().clone() {
-            deliver(Net::HostKeyRequired {
-                request_id: request_id.to_string(),
+            return Err(JumpKeyAsked {
                 fingerprint,
-                jump: true,
-            });
+                address: (address != own).then(|| addresses::shown(&address, own.1)),
+            }
+            .into());
         }
     }
     let mut session = dial.context("the jump host's ssh transport")?;
     sign_in(&mut session, &jump.user, &jump.auth, "the jump host").await?;
+    if several {
+        addresses::remember_reached(&own.0, own.1, "", &address);
+    }
     Ok(session)
 }
 
@@ -828,46 +986,103 @@ async fn run(
         ..Default::default()
     });
     let seen = Arc::new(Mutex::new(None));
-    let handler = HostKeyCheck {
-        known: params.known_host.clone(),
-        seen: Arc::clone(&seen),
-    };
     // A machine of the tailnet the app has joined is reached through the
     // app's own node, and never through a jump host, as on the desktop;
     // every other host by the system's network, or through its jump host.
-    // That one is held on to while the session through it lasts.
-    let mut _through = None;
-    let dial = match (crate::tailnet::dial(&params.host, params.port).await, &params.jump) {
-        (Some(Ok(stream)), _) => tokio::time::timeout(STEP, client::connect_stream(config, stream, handler)).await,
-        (Some(Err(err)), _) => return Err(err.context("reaching the machine through the tailnet")),
-        (None, Some(jump)) => {
-            let jump_session = sign_in_to_jump(jump, &config, &params.request_id, deliver).await?;
-            // The jump host connects to the host as it names it: an address
-            // only its own network knows is found there.
-            let tunnel = bounded(
-                "opening the way through the jump host",
-                jump_session.channel_open_direct_tcpip(params.host.as_str(), u32::from(params.port), "127.0.0.1", 0),
-            )
-            .await?;
-            _through = Some(jump_session);
-            tokio::time::timeout(STEP, client::connect_stream(config, tunnel.into_stream(), handler)).await
+    // That one is signed in to once, when an address first needs it, and
+    // held on to while the session through it lasts.
+    let jump_login = params.jump.as_ref().map(|jump| {
+        let config = &config;
+        async move {
+            sign_in_to_jump(jump, config)
+                .await
+                .map(Arc::new)
+                .map_err(Arc::new)
         }
-        (None, None) => {
-            tokio::time::timeout(STEP, client::connect(config, (params.host.as_str(), params.port), handler)).await
+        .shared()
+    });
+    let reach = |host: String, port: u16| {
+        let jump_login = jump_login.clone();
+        async move {
+            match crate::tailnet::dial(&host, port).await {
+                Some(Ok(stream)) => return Ok((Box::new(stream) as Stream, Duration::ZERO, false)),
+                Some(Err(err)) => return Err(err.context("reaching the machine through the tailnet")),
+                None => {}
+            }
+            match jump_login {
+                Some(login) => {
+                    let session = login.await.map_err(|err| anyhow!("{err:#}"))?;
+                    // The jump host connects to the host as it names it: an
+                    // address only its own network knows is found there.
+                    let tunnel = bounded(
+                        "opening the way through the jump host",
+                        session.channel_open_direct_tcpip(host.as_str(), u32::from(port), "127.0.0.1", 0),
+                    )
+                    .await?;
+                    Ok((Box::new(tunnel.into_stream()) as Stream, Duration::ZERO, true))
+                }
+                None => {
+                    let began = std::time::Instant::now();
+                    let stream = tcp(&host, port).await?;
+                    Ok((Box::new(stream) as Stream, began.elapsed(), false))
+                }
+            }
         }
-    }
-    .context("connecting timed out")?;
+    };
+    let own = (params.host.clone(), params.port);
+    // An address that got through one way says nothing of another: through
+    // a jump host, the jump host's network is the one that reached it.
+    let way = params.jump.as_ref().map_or(String::new(), |jump| format!("via {}@{}:{}", jump.user, jump.host, jump.port));
+    let candidates = addresses::candidates(&params.host, params.port, &way, &params.other_addresses);
+    let several = candidates.len() > 1;
+    // Through a jump host one address at a time: each the jump host
+    // connects to stays open there until the session ends, won or not.
+    let one_at_a_time = params.jump.is_some();
+    let (dial, address, through_jump) =
+        match transport(&config, &own, candidates, one_at_a_time, &params.known_host, &seen, reach).await {
+            Ok(reached) => reached,
+            Err(err) => {
+                // A jump host that would not have this one says why, rather
+                // than each address the same; one whose key is to approve
+                // asks for that now, no other way having got through.
+                if let Some(Some(Err(failed))) = jump_login.as_ref().map(|login| login.peek()) {
+                    if let Some(asked) = failed.downcast_ref::<JumpKeyAsked>() {
+                        deliver(Net::HostKeyRequired {
+                            request_id: params.request_id.clone(),
+                            fingerprint: asked.fingerprint.clone(),
+                            jump: true,
+                            address: asked.address.clone(),
+                        });
+                    }
+                    return Err(anyhow!("{failed:#}"));
+                }
+                if several {
+                    addresses::forget_reached(&own.0, own.1, &way);
+                }
+                return Err(err);
+            }
+        };
+    let _through = match (through_jump, jump_login.as_ref().and_then(|login| login.peek())) {
+        (true, Some(Ok(session))) => Some(Arc::clone(session)),
+        _ => None,
+    };
+    drop(jump_login);
     if dial.is_err() && params.known_host.is_none() {
         if let Some(fingerprint) = seen.lock().unwrap().clone() {
             deliver(Net::HostKeyRequired {
                 request_id: params.request_id.clone(),
                 fingerprint,
                 jump: false,
+                address: (address != own).then(|| addresses::shown(&address, params.port)),
             });
         }
     }
     let mut session = dial.context("ssh transport")?;
     sign_in(&mut session, &params.user, &params.auth, "the host").await?;
+    if several {
+        addresses::remember_reached(&own.0, own.1, &way, &address);
+    }
+    let via = (address != own).then(|| addresses::shown(&address, params.port));
 
     let mut channel = bounded("opening a session channel", session.channel_open_session()).await?;
     // The CLI's path, when found, runs the chat's bridge too.
@@ -882,7 +1097,7 @@ async fn run(
     };
     let command = command.as_str();
     bounded("exec", channel.exec(true, command)).await?;
-    deliver(Net::Connected);
+    deliver(Net::Connected { via });
 
     // A write waits for the remote's window, and the window only grows
     // through messages the reader takes in; russh parks its session loop
@@ -1133,6 +1348,182 @@ mod host_key_tests {
         }
     }
 
+    /// A server with a key of its own, on a port of its own, that takes
+    /// one connection: its key's fingerprint, its port, and how many
+    /// logins it took.
+    async fn one_server() -> (String, u16, Arc<AtomicUsize>) {
+        let key = russh::keys::PrivateKey::random(
+            &mut crate::SysRng(ring::rand::SystemRandom::new()),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let server_count = count.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(session) = russh::server::run_stream(config, stream, PasswordServer(server_count)).await {
+                let _ = session.await;
+            }
+        });
+        (fingerprint, port, count)
+    }
+
+    #[tokio::test]
+    async fn an_other_address_carries_the_connection_and_another_machine_is_passed_over() {
+        let (host_print, host_port, host_logins) = one_server().await;
+        let (_, elsewhere_port, elsewhere_logins) = one_server().await;
+        // The host's own address answers nothing.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let others = vec![format!("127.0.0.1:{elsewhere_port}, 127.0.0.1:{host_port}")];
+        let (_sender, receiver) = unbounded_channel();
+        let events = std::cell::RefCell::new(Vec::new());
+        let params = SshParams {
+            request_id: "others".into(),
+            host: "127.0.0.1".into(),
+            port: closed,
+            other_addresses: others.clone(),
+            user: "test".into(),
+            auth: Auth::Password("test-secret".into()),
+            known_host: Some(host_print),
+            remote_command: "test".into(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        // The server refuses a session after the login.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(params, receiver, &|event| events.borrow_mut().push(event)),
+        )
+        .await
+        .expect("the dial ends within the test deadline");
+        assert!(result.is_err());
+        assert_eq!(host_logins.load(Ordering::SeqCst), 1, "the host's own key let the login through");
+        assert_eq!(elsewhere_logins.load(Ordering::SeqCst), 0, "another machine never sees the password");
+        assert!(!events.borrow().iter().any(|event| matches!(event, Net::HostKeyRequired { .. })));
+        // The address that got through goes first next time.
+        assert_eq!(
+            addresses::candidates("127.0.0.1", closed, "", &others)[0],
+            ("127.0.0.1".to_string(), host_port)
+        );
+    }
+
+    /// A port that takes a connection and closes it at once, before any
+    /// ssh is said: no ssh server.
+    async fn no_ssh_there() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn an_address_without_ssh_passes_to_the_next() {
+        let (host_print, host_port, host_logins) = one_server().await;
+        // The host's own answers, but not with ssh; the other one is it.
+        let own = no_ssh_there().await;
+        let (_sender, receiver) = unbounded_channel();
+        let params = SshParams {
+            request_id: "no-ssh".into(),
+            host: "127.0.0.1".into(),
+            port: own,
+            other_addresses: vec![format!("127.0.0.1:{host_port}")],
+            user: "test".into(),
+            auth: Auth::Password("test-secret".into()),
+            known_host: Some(host_print),
+            remote_command: "test".into(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), run(params, receiver, &|_| {}))
+            .await
+            .expect("the dial ends within the test deadline");
+        assert!(result.is_err(), "the server refuses a session after the login");
+        assert_eq!(host_logins.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_first_key_shown_at_an_other_address_says_where() {
+        let (print, port, logins) = one_server().await;
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (_sender, receiver) = unbounded_channel();
+        let events = std::cell::RefCell::new(Vec::new());
+        let params = SshParams {
+            request_id: "first".into(),
+            host: "127.0.0.1".into(),
+            port: closed,
+            other_addresses: vec![format!("127.0.0.1:{port}")],
+            user: "test".into(),
+            auth: Auth::Password("test-secret".into()),
+            known_host: None,
+            remote_command: "test".into(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(params, receiver, &|event| events.borrow_mut().push(event)),
+        )
+        .await
+        .expect("the dial ends within the test deadline");
+        assert!(result.is_err());
+        assert_eq!(logins.load(Ordering::SeqCst), 0, "nothing is sent before the key is approved");
+        let asked: Vec<_> = events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                Net::HostKeyRequired { fingerprint, address, .. } => Some((fingerprint.clone(), address.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, vec![(print, Some(format!("127.0.0.1:{port}")))]);
+    }
+
+    #[tokio::test]
+    async fn no_address_answering_says_each_ones_failure() {
+        // Both held until both are known: one let go first could be given again.
+        let (own, other) = {
+            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            (first.local_addr().unwrap().port(), second.local_addr().unwrap().port())
+        };
+        let (_sender, receiver) = unbounded_channel();
+        let params = SshParams {
+            request_id: "none".into(),
+            host: "127.0.0.1".into(),
+            port: own,
+            other_addresses: vec![format!("127.0.0.1:{other}")],
+            user: "test".into(),
+            auth: Auth::Password("test-secret".into()),
+            known_host: None,
+            remote_command: "test".into(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let err = format!("{:#}", run(params, receiver, &|_| {}).await.unwrap_err());
+        assert!(err.starts_with("none of the host's addresses answered: "), "{err}");
+        // The host's own is written without its port, as the host is.
+        assert!(err.contains("answered: 127.0.0.1: ") && err.contains(&format!("; 127.0.0.1:{other}: ")), "{err}");
+    }
+
     #[tokio::test]
     async fn unknown_and_changed_keys_never_receive_credentials() {
         let key = russh::keys::PrivateKey::random(
@@ -1180,6 +1571,7 @@ mod host_key_tests {
                 remote_command: "test".into(),
                 keepalive_secs: 0,
                 jump: None,
+                other_addresses: Vec::new(),
             };
             // The server intentionally refuses opening a session after auth.
             let result = tokio::time::timeout(
@@ -1199,8 +1591,10 @@ mod host_key_tests {
                         request_id,
                         fingerprint,
                         jump,
+                        address,
                     } => {
                         assert!(!jump, "a host reached directly has no jump host to ask about");
+                        assert_eq!(*address, None, "the host's own address showed the key");
                         Some((request_id.clone(), fingerprint.clone()))
                     }
                     _ => None,
@@ -1364,6 +1758,7 @@ mod jump_tests {
             remote_command: "the terminal".into(),
             keepalive_secs: 0,
             jump: Some(jump),
+            other_addresses: Vec::new(),
         };
         let result = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1377,14 +1772,14 @@ mod jump_tests {
             asked: events
                 .iter()
                 .filter_map(|event| match event {
-                    Net::HostKeyRequired { request_id, fingerprint, jump } => {
+                    Net::HostKeyRequired { request_id, fingerprint, jump, .. } => {
                         assert_eq!(request_id, "through");
                         Some((fingerprint.clone(), *jump))
                     }
                     _ => None,
                 })
                 .collect(),
-            connected: events.iter().any(|event| matches!(event, Net::Connected)),
+            connected: events.iter().any(|event| matches!(event, Net::Connected { .. })),
             data: events
                 .iter()
                 .filter_map(|event| match event {
@@ -1420,6 +1815,7 @@ mod jump_tests {
             user: "jumper".into(),
             auth: Auth::Password(password.into()),
             known_host: pin.map(str::to_string),
+            other_addresses: Vec::new(),
         };
 
         // The jump host's key comes first, and nothing is sent to it -- or

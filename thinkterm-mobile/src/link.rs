@@ -42,6 +42,7 @@ pub(crate) fn test_link() -> SshLink {
             remote_command: String::new(),
             keepalive_secs: 0,
             jump: None,
+            other_addresses: Vec::new(),
         },
         Box::new(|_| panic!("this test must not open a network connection")),
     )

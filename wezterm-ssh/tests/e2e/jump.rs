@@ -405,6 +405,138 @@ fn stops_before_signing_in(config: ConfigMap) {
     });
 }
 
+/// A port that takes a connection and closes it at once, before any ssh
+/// is said.
+fn no_ssh_there() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    port
+}
+
+#[rstest]
+#[case::libssh("libssh")]
+#[case::ssh2("ssh2")]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+fn an_other_address_without_ssh_leaves_the_next_to_try(#[case] backend: &str) {
+    if !sshd_available() || !compiled(backend) {
+        return;
+    }
+    let target = sshd_named("target");
+    trust_files(&[&target]);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let no_ssh = no_ssh_there();
+    smol::block_on(async {
+        let mut config = target.client_config(&Config::new());
+        config.insert("wezterm_ssh_backend".to_string(), backend.to_string());
+        // Its own address does not answer; the first other one takes the
+        // connection but speaks no ssh; the second is the host.
+        config.insert("hostname".to_string(), "127.0.0.1".to_string());
+        config.insert("port".to_string(), closed.to_string());
+        config.insert(
+            wezterm_ssh::OTHER_ADDRESSES.to_string(),
+            format!("127.0.0.1:{no_ssh} localhost:{}", target.port),
+        );
+        let (session, events) = Session::connect(config).unwrap();
+        let mut banners = vec![];
+        let mut questions = vec![];
+        while let Ok(event) = events.recv().await {
+            match event {
+                SessionEvent::Banner(banner) => banners.extend(banner),
+                SessionEvent::HostVerify(verify) => {
+                    questions.push(verify.message.clone());
+                    verify.answer(true).await.unwrap();
+                }
+                SessionEvent::Authenticate(auth) => {
+                    let answers = vec![String::new(); auth.prompts.len()];
+                    auth.answer(answers).await.unwrap();
+                }
+                SessionEvent::Authenticated => break,
+                other => panic!("{:?}", other),
+            }
+        }
+        assert_eq!(run(&session, "echo $WHICH_SSHD").await, "target");
+        assert!(
+            banners.iter().any(|banner| banner.contains(&format!(
+                "127.0.0.1:{no_ssh} did not complete the ssh handshake"
+            ))),
+            "{:?}",
+            banners
+        );
+        // The key came from one of the others: the question says so.
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(
+            questions[0].contains(&format!("This key came from localhost:{}", target.port)),
+            "{}",
+            questions[0]
+        );
+    })
+}
+
+/// A port that takes a connection and then says nothing, holding it.
+fn silent_there() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = vec![];
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    port
+}
+
+#[rstest]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+fn an_other_address_that_never_speaks_is_given_up_on() {
+    if !sshd_available() || !compiled("ssh2") {
+        return;
+    }
+    let target = sshd_named("target");
+    trust_files(&[&target]);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let silent = silent_there();
+    smol::block_on(async {
+        let mut config = target.client_config(&Config::new());
+        config.insert("wezterm_ssh_backend".to_string(), "ssh2".to_string());
+        config.insert("connecttimeout".to_string(), "2".to_string());
+        config.insert("hostname".to_string(), "127.0.0.1".to_string());
+        config.insert("port".to_string(), closed.to_string());
+        config.insert(
+            wezterm_ssh::OTHER_ADDRESSES.to_string(),
+            format!("127.0.0.1:{silent} localhost:{}", target.port),
+        );
+        let started = Instant::now();
+        let (session, events) = Session::connect(config).unwrap();
+        let seen = sign_in(&events).await.unwrap();
+        assert_eq!(run(&session, "echo $WHICH_SSHD").await, "target");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            seen.banners
+                .iter()
+                .any(|banner| banner.contains(&format!("127.0.0.1:{silent} did not complete"))),
+            "{:?}",
+            seen.banners
+        );
+    })
+}
+
 #[rstest]
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 fn the_hosts_other_addresses_are_tried_through_its_jump_host() {

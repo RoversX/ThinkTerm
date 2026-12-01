@@ -366,7 +366,11 @@
     "k.optionalt": "Linke Wahltaste als Alt",
     "k.optionalt.note": "Für eine Hardwaretastatur: Die linke Wahltaste sendet Alt, wie im Terminal üblich (Alt+B springt ein Wort zurück); die rechte tippt die Zeichen der Tastatur. Aus, tippen beide sie, wie manche Layouts es für @ oder [ brauchen.",
     "lock.reason.off": "Bestätigen Sie Ihre Identität, um die Sperre auszuschalten",
-    "chat.note.done": "fertig um %@"
+    "chat.note.done": "fertig um %@",
+    "f.others": "Weitere Adressen",
+    "f.others.foot": "Werden nach dem Hostnamen versucht, die erste Antwort wird genommen: eine LAN-Adresse, eine öffentliche mit Port (203.0.113.7:2222), ein Tailnet-Name. Durch Kommas getrennt. Der Hostschlüssel wird bei jeder gleich geprüft.",
+    "reached.at": "unter %@",
+    "hostkey.approve.shownat": "Dieser Schlüssel kam von %@, einer der weiteren Adressen des Hosts, nicht vom Hostnamen. Bestätigen Sie ihn nur, wenn diese Adresse dieser Host ist."
   },
   "en-US": {
     "about.build": "Build",
@@ -735,7 +739,11 @@
     "k.optionalt": "Left Option as Alt",
     "k.optionalt.note": "For a hardware keyboard: the left Option key sends Alt, as terminals use it (Alt+B goes back a word); the right one types the keyboard’s own characters. Off, both type them, as some layouts need for @ or [.",
     "lock.reason.off": "Confirm it’s you to turn off the lock",
-    "chat.note.done": "done %@"
+    "chat.note.done": "done %@",
+    "f.others": "Other addresses",
+    "f.others.foot": "Tried after the hostname, and the first to answer is used: a LAN address, a public one with its port (203.0.113.7:2222), a tailnet name. Separate them with commas. The host key is checked the same way at each.",
+    "reached.at": "at %@",
+    "hostkey.approve.shownat": "This key came from %@, one of the host’s other addresses, not its hostname. Approve it only if that address is this host."
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -1104,7 +1112,11 @@
     "k.optionalt": "Option gauche comme Alt",
     "k.optionalt.note": "Pour un clavier physique : la touche Option de gauche envoie Alt, comme dans un terminal (Alt+B recule d’un mot) ; celle de droite tape les caractères du clavier. Désactivé, les deux les tapent, comme @ ou [ sur certaines dispositions.",
     "lock.reason.off": "Confirmez votre identité pour désactiver le verrouillage",
-    "chat.note.done": "terminé à %@"
+    "chat.note.done": "terminé à %@",
+    "f.others": "Autres adresses",
+    "f.others.foot": "Essayées après le nom d’hôte ; la première qui répond est utilisée : une adresse du réseau local, une adresse publique avec son port (203.0.113.7:2222), un nom du tailnet. Séparez-les par des virgules. La clé de l’hôte est vérifiée de la même façon pour chacune.",
+    "reached.at": "à %@",
+    "hostkey.approve.shownat": "Cette clé vient de %@, l’une des autres adresses de l’hôte, et non de son nom d’hôte. Ne l’acceptez que si cette adresse est bien cet hôte."
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -1473,7 +1485,11 @@
     "k.optionalt": "左 Option キーを Alt として使う",
     "k.optionalt.note": "ハードウェアキーボード用：左の Option キーを Alt として送ります（Alt+B で 1 語戻るなど）。右の Option はキーボードの文字を入力します。オフにすると両方とも文字を入力します（配列によっては @ や [ に必要です）。",
     "lock.reason.off": "本人確認してロックをオフにします",
-    "chat.note.done": "%@ 完了"
+    "chat.note.done": "%@ 完了",
+    "f.others": "その他のアドレス",
+    "f.others.foot": "ホスト名の後に試し、最初に応答したものを使います：LAN のアドレス、ポート付きの公開アドレス（203.0.113.7:2222）、tailnet の名前。カンマで区切ります。ホスト鍵はどのアドレスでも同じように確認します。",
+    "reached.at": "%@ に接続",
+    "hostkey.approve.shownat": "この鍵はホスト名ではなく、その他のアドレスの %@ から届きました。そのアドレスがこのホストである場合にだけ承認してください。"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -1842,6 +1858,10 @@
     "k.optionalt": "左 Option 键作 Alt",
     "k.optionalt.note": "外接键盘用：左 Option 键当 Alt 发送，终端里常用（比如 Alt+B 后退一个词）；右 Option 照常打出键盘上的字符。关掉后两边都打字符，有些键盘布局要靠它打 @ 或 [。",
     "lock.reason.off": "验证身份以关闭锁定",
-    "chat.note.done": "%@ 完成"
+    "chat.note.done": "%@ 完成",
+    "f.others": "其他地址",
+    "f.others.foot": "在主机名之后尝试，谁先连通就用谁：内网地址、带端口的外网地址（203.0.113.7:2222）、tailnet 名字。用逗号分隔。每个地址都按同一个主机密钥核对。",
+    "reached.at": "连到 %@",
+    "hostkey.approve.shownat": "这个密钥来自其他地址 %@，不是主机名。只有确认这个地址就是这台主机时才批准。"
   }
 }
