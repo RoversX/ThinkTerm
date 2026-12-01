@@ -381,6 +381,18 @@ jobs:
           script: return await require('./ci/wait-web-bundle.js')({ github, context, core })
 
       - name: Fetch the browser bundle
+        id: fetch-bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: web-bundle
+          path: thinkterm-web/www
+
+      # The action retries the artifact service's error answers itself, but
+      # gives up at the first dropped or timed-out connection, so a fetch that
+      # failed gets one more go.
+      - name: Fetch the browser bundle again
+        if: steps.fetch-bundle.outcome == 'failure'
         uses: actions/download-artifact@v8
         with:
           name: web-bundle
@@ -527,6 +539,18 @@ jobs:
           script: return await require('./ci/wait-web-bundle.js')({ github, context, core })
 
       - name: Fetch the browser bundle
+        id: fetch-bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: web-bundle
+          path: thinkterm-web/www
+
+      # The action retries the artifact service's error answers itself, but
+      # gives up at the first dropped or timed-out connection, so a fetch that
+      # failed gets one more go.
+      - name: Fetch the browser bundle again
+        if: steps.fetch-bundle.outcome == 'failure'
         uses: actions/download-artifact@v8
         with:
           name: web-bundle
@@ -698,6 +722,18 @@ jobs:
           script: return await require('./ci/wait-web-bundle.js')({ github, context, core })
 
       - name: Fetch the browser bundle
+        id: fetch-bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: web-bundle
+          path: thinkterm-web/www
+
+      # The action retries the artifact service's error answers itself, but
+      # gives up at the first dropped or timed-out connection, so a fetch that
+      # failed gets one more go.
+      - name: Fetch the browser bundle again
+        if: steps.fetch-bundle.outcome == 'failure'
         uses: actions/download-artifact@v8
         with:
           name: web-bundle
@@ -846,6 +882,18 @@ jobs:
 
       # The colour schemes the app lists come from the browser bundle.
       - name: Fetch the browser bundle
+        id: fetch-bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: web-bundle
+          path: thinkterm-web/www
+
+      # The action retries the artifact service's error answers itself, but
+      # gives up at the first dropped or timed-out connection, so a fetch that
+      # failed gets one more go.
+      - name: Fetch the browser bundle again
+        if: steps.fetch-bundle.outcome == 'failure'
         uses: actions/download-artifact@v8
         with:
           name: web-bundle
