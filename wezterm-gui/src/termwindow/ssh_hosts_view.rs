@@ -940,7 +940,14 @@ impl SshHostsView {
                     return None;
                 }
             },
-            None => None,
+            // The field was shown empty for a saved password the key cannot open now (a
+            // damaged key file, say): kept as it is, rather than dropped by a save that never
+            // touched it, so that it opens again once the key is put right.
+            None => spec
+                .password
+                .take()
+                .filter(|sealed| crate::secret::is_encrypted(sealed))
+                .filter(|sealed| crate::secret::open(sealed).is_err()),
         };
         spec.identity_file = opt(&form.fields[FIELD_IDENTITY].text());
         spec.default_workspace = opt(&form.fields[FIELD_WORKSPACE].text());

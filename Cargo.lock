@@ -9366,6 +9366,7 @@ dependencies = [
  "base64 0.22.1",
  "config",
  "dirs-next",
+ "log",
  "openssl",
  "serde",
  "serde_json",

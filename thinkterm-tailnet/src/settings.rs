@@ -349,22 +349,29 @@ pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
 
 /// The settings, or the defaults (off) when there is no file yet.
 pub fn load() -> Result<Settings> {
-    load_from(&path()?, thinkterm_core::secret::decrypt)
+    load_from(&path()?, thinkterm_core::secret::open)
 }
 
 /// The settings without their secrets. A secret that is there counts even
 /// when it no longer decrypts.
 pub fn load_summary() -> Result<Summary> {
-    Ok(load_from(&path()?, |_| Some(String::new()))?.summary())
+    Ok(load_from(&path()?, |_| Ok(Some(String::new())))?.summary())
 }
 
 pub(crate) fn save(settings: &Settings) -> Result<()> {
     save_to(&path()?, settings, thinkterm_core::secret::encrypt)
 }
 
-/// A secret that no longer decrypts -- the key beside it was replaced --
-/// reads as absent: the machine signs in again rather than not at all.
-pub(crate) fn load_from(path: &Path, decrypt: impl Fn(&str) -> Option<String>) -> Result<Settings> {
+/// A secret that no longer opens -- the key it was sealed with is gone --
+/// reads as absent: the machine signs in again rather than not at all. One
+/// that cannot be opened now, the key there but unreadable (see
+/// `secret::open`), makes the settings unreadable too: what is saved after
+/// would leave it out for good, and the node would sign in as a new
+/// machine, though the key might yet be put right.
+pub(crate) fn load_from(
+    path: &Path,
+    open: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Settings> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
@@ -379,10 +386,24 @@ pub(crate) fn load_from(path: &Path, decrypt: impl Fn(&str) -> Option<String>) -
         serve_ports_to: stored.serve_ports_to,
         control_url: stored.control_url,
         hostname: stored.hostname,
-        auth_key: stored.auth_key.as_deref().and_then(&decrypt),
-        node_keys: stored.node_keys.as_deref().and_then(&decrypt),
+        auth_key: open_kept(stored.auth_key.as_deref(), &open, path)?,
+        node_keys: open_kept(stored.node_keys.as_deref(), &open, path)?,
         revision: stored.revision,
     })
+}
+
+/// A secret kept in the file at `path`, opened (see `load_from`).
+fn open_kept(
+    sealed: Option<&str>,
+    open: impl Fn(&str) -> Result<Option<String>>,
+    path: &Path,
+) -> Result<Option<String>> {
+    match sealed {
+        Some(sealed) => {
+            open(sealed).with_context(|| format!("opening the keys kept in {}", path.display()))
+        }
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn save_to(
@@ -467,8 +488,31 @@ mod tests {
         Ok(format!("sealed:{plain}"))
     }
 
-    fn unseal(stored: &str) -> Option<String> {
-        stored.strip_prefix("sealed:").map(str::to_string)
+    fn unseal(stored: &str) -> Result<Option<String>> {
+        Ok(stored.strip_prefix("sealed:").map(str::to_string))
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_opened_now_makes_the_settings_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tailnet.json");
+        let settings = Settings {
+            enabled: true,
+            node_keys: Some("keys".into()),
+            ..Settings::default()
+        };
+        save_to(&path, &settings, seal).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        // The key there but unreadable: an error, rather than settings without it that a save
+        // would then write out.
+        let unreadable = |_: &str| -> Result<Option<String>> { anyhow::bail!("damaged") };
+        let err = format!("{:#}", load_from(&path, unreadable).unwrap_err());
+        assert!(err.contains("damaged"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), written);
+        // Sealed with a key that is gone: absent, the machine signs in again.
+        let gone = |_: &str| -> Result<Option<String>> { Ok(None) };
+        assert_eq!(load_from(&path, gone).unwrap().node_keys, None);
+        assert_eq!(load_from(&path, unseal).unwrap().node_keys.as_deref(), Some("keys"));
     }
 
     #[test]
