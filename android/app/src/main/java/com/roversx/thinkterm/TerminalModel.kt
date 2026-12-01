@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import com.roversx.thinkterm.core.ChatAttachment
+import com.roversx.thinkterm.core.ConnectRequest
 import com.roversx.thinkterm.core.Core
 import com.roversx.thinkterm.core.JumpHost
 import com.roversx.thinkterm.core.Notify
@@ -547,32 +548,34 @@ class TerminalModel(
         val passphrase = if (h.id == Host.PROBE_ID) null else store.passphrase(h.id)
         log("shell: connecting ${h.address}" + (jump?.let { " via ${it.address}" } ?: "") + ", ${secret.length} chars of secret")
         core.connect(
-            requestId = requestId,
-            host = h.hostname,
-            port = h.port.coerceIn(1, 65535).toUShort(),
-            otherAddresses = listOf(h.otherAddresses),
-            user = h.user,
-            authKind = h.auth,
-            secret = secret,
-            passphrase = passphrase,
-            knownHost = h.knownHost,
-            jump = jump?.let { j ->
-                JumpHost(
-                    host = j.hostname,
-                    port = j.port.coerceIn(1, 65535).toUShort(),
-                    otherAddresses = listOf(j.otherAddresses),
-                    user = j.user,
-                    authKind = j.auth,
-                    secret = store.secret(j.id),
-                    passphrase = store.passphrase(j.id),
-                    knownHost = j.knownHost,
-                )
-            },
-            remoteCommand = h.remoteCommand,
-            deviceId = store.deviceId,
-            keepaliveSecs = settings.keepAliveSeconds.coerceAtLeast(0).toUInt(),
-            fontPaths = fontPaths(),
-            sizePt = settings.fontSize,
+            ConnectRequest(
+                requestId = requestId,
+                host = h.hostname,
+                port = h.port.coerceIn(1, 65535).toUShort(),
+                otherAddresses = listOf(h.otherAddresses),
+                user = h.user,
+                authKind = h.auth,
+                secret = secret,
+                passphrase = passphrase,
+                knownHost = h.knownHost,
+                jump = jump?.let { j ->
+                    JumpHost(
+                        host = j.hostname,
+                        port = j.port.coerceIn(1, 65535).toUShort(),
+                        otherAddresses = listOf(j.otherAddresses),
+                        user = j.user,
+                        authKind = j.auth,
+                        secret = store.secret(j.id),
+                        passphrase = store.passphrase(j.id),
+                        knownHost = j.knownHost,
+                    )
+                },
+                remoteCommand = h.remoteCommand,
+                deviceId = store.deviceId,
+                keepaliveSecs = settings.keepAliveSeconds.coerceAtLeast(0).toUInt(),
+                fontPaths = fontPaths(),
+                sizePt = settings.fontSize,
+            ),
             painter = AndroidGlyphPainter(),
         )
     }

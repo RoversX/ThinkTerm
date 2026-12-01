@@ -566,12 +566,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             return
         }
         core.connect(
-            requestId: requestID,
-            host: hostname, port: UInt16(clamping: port), otherAddresses: [otherAddresses], user: user,
-            authKind: authKind, secret: secret, passphrase: passphrase, knownHost: knownHost,
-            jump: through,
-            remoteCommand: remoteCommand, deviceId: Self.deviceId, keepaliveSecs: UInt32(max(settings.keepAliveSeconds, 0)),
-            fontPaths: paths, sizePt: settings.fontSize,
+            request: ConnectRequest(
+                requestId: requestID,
+                host: hostname, port: UInt16(clamping: port), otherAddresses: [otherAddresses], user: user,
+                authKind: authKind, secret: secret, passphrase: passphrase, knownHost: knownHost,
+                jump: through,
+                remoteCommand: remoteCommand, deviceId: Self.deviceId, keepaliveSecs: UInt32(max(settings.keepAliveSeconds, 0)),
+                fontPaths: paths, sizePt: settings.fontSize
+            ),
             painter: CoreTextPainter()
         )
     }

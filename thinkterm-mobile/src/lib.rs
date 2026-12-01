@@ -169,6 +169,48 @@ pub struct JumpHost {
     pub known_host: Option<String>,
 }
 
+/// What `connect` dials, how it signs in and what it draws with.
+///
+/// One record rather than as many arguments: on Android the native call that
+/// carried them one by one delivered the last of them wrong once there were
+/// seventeen (0.6.4: `font_paths` arrived holding another argument's bytes,
+/// and every connection failed before it began). A record crosses as one
+/// buffer, and fields can be added to it without lengthening the call.
+#[derive(uniffi::Record)]
+pub struct ConnectRequest {
+    /// Names this attempt in what the core says back about it (host key
+    /// questions, failures).
+    pub request_id: String,
+    pub host: String,
+    pub port: u16,
+    /// Other addresses the host answers at -- a LAN address, a public one,
+    /// a tailnet name, each `host` or `host:port` -- raced with `host`, the
+    /// first to answer carrying the connection (`Notify::on_published`
+    /// "via" says which); the host's key is held to `known_host` at every
+    /// one.
+    pub other_addresses: Vec<String>,
+    pub user: String,
+    /// "key-path" (the secret is a file path), "key" (the secret is the
+    /// private key's text, `passphrase` its passphrase) or "password".
+    pub auth_kind: String,
+    pub secret: String,
+    pub passphrase: Option<String>,
+    /// The fingerprint remembered from an earlier connection, if any.
+    pub known_host: Option<String>,
+    /// The host this one is reached through, if any; a host of the built-in
+    /// tailnet is reached over it instead, as on the desktop.
+    pub jump: Option<JumpHost>,
+    pub remote_command: String,
+    /// Names this install to the server, the same every launch: a tab this
+    /// phone held is still its own after a relaunch, rather than "another
+    /// device's".
+    pub device_id: String,
+    pub keepalive_secs: u32,
+    /// The TTF files to shape with, the base face first.
+    pub font_paths: Vec<String>,
+    pub size_pt: f64,
+}
+
 /// A login's secret as `connect` is given it.
 fn auth_of(auth_kind: &str, secret: String, passphrase: Option<String>) -> ssh::Auth {
     match auth_kind {
@@ -521,40 +563,26 @@ impl Core {
     }
 
     /// Connect over ssh, exec the proxy on the host and attach to its
-    /// active pane. `font_paths` are the TTF files to shape with (base face
-    /// first); `painter` draws what they lack.
-    /// `auth_kind` is "key-path" (the secret is a file path), "key" (the
-    /// secret is the private key's text, `passphrase` its passphrase) or
-    /// "password". `known_host` is the fingerprint remembered from an
-    /// earlier connection, if any. `other_addresses` are other addresses
-    /// the host answers at -- a LAN address, a public one, a tailnet name,
-    /// each `host` or `host:port` -- raced with `host`, the first to answer
-    /// carrying the connection (`Notify::on_published` "via" says which);
-    /// the host's key is held to `known_host` at every one. `jump` is the
-    /// host this one is reached through, if any; a host of the built-in tailnet is reached over it
-    /// instead, as on the desktop. `device_id` names this install to the
-    /// server, the same every launch: a tab this phone held is still its
-    /// own after a relaunch, rather than "another device's".
-    #[allow(clippy::too_many_arguments)]
-    pub fn connect(
-        &self,
-        request_id: String,
-        host: String,
-        port: u16,
-        other_addresses: Vec<String>,
-        user: String,
-        auth_kind: String,
-        secret: String,
-        passphrase: Option<String>,
-        known_host: Option<String>,
-        jump: Option<JumpHost>,
-        remote_command: String,
-        device_id: String,
-        keepalive_secs: u32,
-        font_paths: Vec<String>,
-        size_pt: f64,
-        painter: Box<dyn painter::GlyphPainter>,
-    ) {
+    /// active pane, as `request` says (see [`ConnectRequest`]); `painter`
+    /// draws what the request's fonts lack.
+    pub fn connect(&self, request: ConnectRequest, painter: Box<dyn painter::GlyphPainter>) {
+        let ConnectRequest {
+            request_id,
+            host,
+            port,
+            other_addresses,
+            user,
+            auth_kind,
+            secret,
+            passphrase,
+            known_host,
+            jump,
+            remote_command,
+            device_id,
+            keepalive_secs,
+            font_paths,
+            size_pt,
+        } = request;
         let auth = auth_of(&auth_kind, secret, passphrase);
         let jump = jump.map(|jump| ssh::JumpParams {
             auth: auth_of(&jump.auth_kind, jump.secret, jump.passphrase),
