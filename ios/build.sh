@@ -79,10 +79,15 @@ rust_lib() {
     cargo rustc -p thinkterm-mobile --lib --release --target "$1" --crate-type staticlib \
       --message-format=json-render-diagnostics >"$made"
   out=target/$1/release/libthinkterm_mobile.a
+  # The path is a JSON string: a quote or a backslash in it comes escaped,
+  # and is put back.
   built=$(grep '"reason":"compiler-artifact"' "$made" |
-    grep -o '"[^"]*/libthinkterm_mobile[^"/]*\.a"' | tail -1 | tr -d '"' || true)
+    grep -o -E '"([^"\\]|\\.)*/libthinkterm_mobile[^"/\\]*\.a"' | tail -1 |
+    sed -e 's/^"//' -e 's/"$//' -e 's/\\\(.\)/\1/g' || true)
   rm -f "$made"
   test -n "$built" || { echo "cargo named no static library for $1" >&2; exit 1; }
+  # Not there yet when cargo builds elsewhere (CARGO_TARGET_DIR).
+  mkdir -p "$(dirname "$out")"
   # The same file, however its path is spelled (a symlink in it, say),
   # stays as it is; another is copied beside it and moved over the old one,
   # which may be a hard link to another build's library in deps/ that
