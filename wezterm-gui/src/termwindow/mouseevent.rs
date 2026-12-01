@@ -6519,7 +6519,10 @@ impl super::TermWindow {
             return;
         };
 
-        let cleanup_workspaces = vec![disconnected.workspace_name];
+        let cleanup_workspaces = vec![crate::workspace_threads::WorkspaceToEnd {
+            name: disconnected.workspace_name,
+            connection: disconnected.connection,
+        }];
         if disconnected.was_active {
             if let (Some(next_thread_id), Some(context)) = (disconnected.next_thread_id, context) {
                 self.activate_workspace_thread_with_cleanup(
@@ -6546,10 +6549,10 @@ impl super::TermWindow {
         deleted: crate::workspace_threads::DeletedWorkspaceThread,
         context: Option<&dyn WindowOps>,
     ) {
-        let cleanup_workspaces = deleted
-            .materialized_workspace_name
-            .into_iter()
-            .collect::<Vec<_>>();
+        let cleanup_workspaces = crate::workspace_threads::WorkspaceToEnd::all(
+            deleted.materialized_workspace_name,
+            &deleted.connection,
+        );
         if deleted.was_active {
             if let (Some(next_thread_id), Some(context)) = (deleted.next_thread_id, context) {
                 self.activate_workspace_thread_with_cleanup(
@@ -6576,7 +6579,10 @@ impl super::TermWindow {
         removed: crate::workspace_threads::RemovedProject,
         context: Option<&dyn WindowOps>,
     ) {
-        let cleanup_workspaces = removed.materialized_workspace_names;
+        let cleanup_workspaces = crate::workspace_threads::WorkspaceToEnd::all(
+            removed.materialized_workspace_names,
+            &removed.connection,
+        );
         if removed.was_active {
             if let (Some(next_thread_id), Some(context)) = (removed.next_thread_id, context) {
                 self.activate_workspace_thread_with_cleanup(
@@ -7387,7 +7393,7 @@ impl super::TermWindow {
         &mut self,
         thread_id: String,
         context: &dyn WindowOps,
-        workspaces_to_kill_after_adopt: Vec<String>,
+        workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
     ) {
         self.activate_workspace_thread_impl(
             thread_id,
@@ -7666,7 +7672,7 @@ impl super::TermWindow {
         view_id: Option<ContentViewId>,
         context: &dyn WindowOps,
         orphan_candidate_window_id: Option<MuxWindowId>,
-        workspaces_to_kill_after_adopt: Vec<String>,
+        workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
     ) -> bool {
         let mux = Mux::get();
         let live_workspaces = mux.iter_workspaces();
@@ -7817,7 +7823,11 @@ impl super::TermWindow {
                     .is_some_and(|token| token.load(Ordering::SeqCst))
                     && materialized
                 {
-                    kill_workspace_windows(&[workspace_name], None);
+                    // A Mosh session's panes are this machine's own.
+                    kill_workspace_windows(
+                        &[crate::workspace_threads::WorkspaceToEnd::local(workspace_name)],
+                        None,
+                    );
                 }
                 front_end().set_switching_workspaces(false);
                 reconcile_workspace_layout_after_materialize(None);
@@ -7838,7 +7848,7 @@ impl super::TermWindow {
         cancel_token: Option<Arc<AtomicBool>>,
         materialized: bool,
         orphan_candidate_window_id: Option<MuxWindowId>,
-        workspaces_to_kill_after_adopt: Vec<String>,
+        workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
     ) {
         let token_cancelled = cancel_token
             .as_ref()
@@ -7935,7 +7945,7 @@ impl super::TermWindow {
         thread_id: String,
         context: &dyn WindowOps,
         orphan_candidate_window_id: Option<MuxWindowId>,
-        workspaces_to_kill_after_adopt: Vec<String>,
+        workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
     ) {
         if self.dedicated_thread.is_some() {
             if self.dedicated_thread.as_deref() != Some(thread_id.as_str()) {
@@ -8010,8 +8020,12 @@ impl super::TermWindow {
             crate::workspace_threads::activation_plan_for_thread(&thread_id, &live_workspaces)
         {
             if !plan.needs_materialize {
-                let target =
-                    crate::workspace_threads::window_to_show_in_workspace(&plan.workspace_name);
+                // The thread's own window, on the machine it runs on: another server's
+                // workspace of the same name (each server's Home is its "default") is not it.
+                let target = crate::workspace_threads::window_to_show_for_thread(
+                    &plan.thread_id,
+                    &plan.workspace_name,
+                );
                 if let Some(target) = target {
                     if target != self.mux_window_id {
                         if let Some(other) =
@@ -8428,7 +8442,7 @@ impl super::TermWindow {
         result: anyhow::Result<crate::workspace_threads::ThreadMaterializationOutcome>,
         display_name: String,
         orphan_candidate_window_id: Option<MuxWindowId>,
-        workspaces_to_kill_after_adopt: Vec<String>,
+        workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
         detect_remote_os: Option<(String, String)>,
         shell_integration: Option<(String, String, bool)>,
     ) {
@@ -10794,13 +10808,21 @@ fn cleanup_orphaned_mux_window(window_id: Option<MuxWindowId>) {
     mux.kill_window(window_id);
 }
 
-fn kill_workspace_windows(workspaces: &[String], skip_workspace: Option<&str>) {
+/// Ends the windows of `workspaces`, each on its own server only (`WorkspaceToEnd`), but for
+/// `skip_workspace`, by name.
+fn kill_workspace_windows(
+    workspaces: &[crate::workspace_threads::WorkspaceToEnd],
+    skip_workspace: Option<&str>,
+) {
     let mux = Mux::get();
     for workspace in workspaces {
-        if skip_workspace == Some(workspace.as_str()) {
+        if skip_workspace == Some(workspace.name.as_str()) {
             continue;
         }
-        for window_id in mux.iter_windows_in_workspace(workspace) {
+        for window_id in crate::workspace_threads::windows_of_workspace_on(
+            &workspace.name,
+            workspace.connection.as_deref(),
+        ) {
             mux.kill_window(window_id);
         }
     }

@@ -14,6 +14,7 @@
 //! decisions live next to the code they gate; this module only knows which
 //! domain the host is.
 
+use crate::workspace_threads::WorkspaceToEnd;
 use config::{ConfigHandle, UnixDomain};
 use fluent_bundle::FluentArgs;
 use mux::domain::Domain;
@@ -419,7 +420,7 @@ pub(crate) fn on_host_replaced(domain_id: mux::domain::DomainId) {
                             .activate_workspace_thread_with_cleanup(
                                 thread_id,
                                 &window,
-                                vec![dead_workspace],
+                                vec![WorkspaceToEnd::local(dead_workspace)],
                             ),
                         None => {
                             // Nothing to rebuild into: the parked window

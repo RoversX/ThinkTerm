@@ -282,7 +282,7 @@ pub(crate) struct SpaceConnectionPage {
     /// What to open once the server answers.
     pub thread_id: String,
     pub orphan_candidate_window_id: Option<MuxWindowId>,
-    pub workspaces_to_kill_after_adopt: Vec<String>,
+    pub workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
     /// Where to go back to when the page closes without a connection.
     pub return_space_id: String,
     /// The thread the page took the place of, when it opened in place in
@@ -7616,7 +7616,7 @@ impl TermWindow {
         domain_name: &str,
         thread_id: String,
         orphan_candidate_window_id: Option<MuxWindowId>,
-        workspaces_to_kill_after_adopt: Vec<String>,
+        workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
     ) -> Option<MuxWindowId> {
         let shown_mux_window_id = self.mux_window_id;
         let shown_page = self
@@ -8788,7 +8788,10 @@ impl TermWindow {
         let window = self.window.clone();
         match result {
             Ok(archived) => {
-                let cleanup_workspaces = archived.materialized_workspace_names;
+                let cleanup_workspaces = crate::workspace_threads::WorkspaceToEnd::all(
+                    archived.materialized_workspace_names,
+                    &archived.connection,
+                );
                 if archived.was_active {
                     if let (Some(next_thread_id), Some(window)) =
                         (archived.next_thread_id.clone(), window.as_ref())
@@ -8812,7 +8815,10 @@ impl TermWindow {
                 // while its window is torn down.
                 let mux = Mux::get();
                 for workspace in cleanup_workspaces {
-                    for window_id in mux.iter_windows_in_workspace(&workspace) {
+                    for window_id in crate::workspace_threads::windows_of_workspace_on(
+                        &workspace.name,
+                        workspace.connection.as_deref(),
+                    ) {
                         let panes = mux
                             .get_window(window_id)
                             .map(|window| {
@@ -8935,7 +8941,10 @@ impl TermWindow {
                 // remote kills, still scoped to this Space's workspaces.
                 let mux = Mux::get();
                 for workspace in deleted.materialized_workspace_names {
-                    for window_id in mux.iter_windows_in_workspace(&workspace) {
+                    for window_id in crate::workspace_threads::windows_of_workspace_on(
+                        &workspace,
+                        deleted.connection.as_deref(),
+                    ) {
                         let panes = mux
                             .get_window(window_id)
                             .map(|window| {

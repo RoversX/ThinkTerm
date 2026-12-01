@@ -709,6 +709,8 @@ pub struct DeletedWorkspaceThread {
     pub was_active: bool,
     pub next_thread_id: Option<WorkspaceThreadId>,
     pub materialized_workspace_name: Option<String>,
+    /// The connection of the server its workspaces' windows are on (see `WorkspaceToEnd`).
+    pub connection: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +718,8 @@ pub struct RemovedProject {
     pub was_active: bool,
     pub next_thread_id: Option<WorkspaceThreadId>,
     pub materialized_workspace_names: Vec<String>,
+    /// The connection of the server its workspaces' windows are on (see `WorkspaceToEnd`).
+    pub connection: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -730,12 +734,16 @@ pub struct DisconnectedWorkspaceThread {
     pub was_active: bool,
     pub next_thread_id: Option<WorkspaceThreadId>,
     pub workspace_name: String,
+    /// The connection of the server its workspaces' windows are on (see `WorkspaceToEnd`).
+    pub connection: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedSpace {
     pub materialized_workspace_names: Vec<String>,
     pub fallback_space_id: SpaceId,
+    /// The connection of the server its workspaces' windows are on (see `WorkspaceToEnd`).
+    pub connection: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -753,6 +761,39 @@ pub struct ArchivedProject {
     pub was_active: bool,
     pub next_thread_id: Option<WorkspaceThreadId>,
     pub materialized_workspace_names: Vec<String>,
+    /// The connection of the server its workspaces' windows are on (see `WorkspaceToEnd`).
+    pub connection: Option<String>,
+}
+
+/// A workspace to end with the thread or project that had it, and the connection of the server
+/// its windows are on: its Space's `client_domain`, None for this machine's own. Every server's
+/// Home thread is its "default", so the name alone would end another machine's windows -- and
+/// its terminals, a mirror's panes ending on their server -- as well (`windows_of_workspace_on`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceToEnd {
+    pub name: String,
+    pub connection: Option<String>,
+}
+
+impl WorkspaceToEnd {
+    /// `name`, a workspace of this machine's own.
+    pub fn local(name: String) -> Self {
+        Self {
+            name,
+            connection: None,
+        }
+    }
+
+    /// Each of `names`, on the server `connection` names.
+    pub fn all(names: impl IntoIterator<Item = String>, connection: &Option<String>) -> Vec<Self> {
+        names
+            .into_iter()
+            .map(|name| Self {
+                name,
+                connection: connection.clone(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5165,6 +5206,9 @@ pub async fn archive_project(project_id: &str) -> Result<ArchivedProject, Archiv
             .iter()
             .find(|project| project.id == project_id)
             .map(|project| project.space_id.clone());
+        let connection = space_id
+            .as_deref()
+            .and_then(|space_id| store.space_connection(space_id));
         let mut landed = None;
         if let Some(space_id) = space_id {
             let still_active =
@@ -5178,6 +5222,7 @@ pub async fn archive_project(project_id: &str) -> Result<ArchivedProject, Archiv
             was_active: landed.is_some(),
             next_thread_id: landed,
             materialized_workspace_names,
+            connection,
         })
     }
 }
@@ -8137,6 +8182,7 @@ impl WorkspaceThreadStore {
             return Err(DeleteSpaceError::LastSpace);
         }
 
+        let connection = self.spaces[index].client_domain.clone();
         self.spaces.remove(index);
         let materialized_workspace_names = self
             .projects
@@ -8165,6 +8211,7 @@ impl WorkspaceThreadStore {
         Ok(DeletedSpace {
             materialized_workspace_names,
             fallback_space_id,
+            connection,
         })
     }
 
@@ -10482,7 +10529,21 @@ impl WorkspaceThreadStore {
         names
     }
 
+    /// The connection of the server `space_id`'s threads run on (`client_domain_for_space`),
+    /// with the store at hand.
+    fn space_connection(&self, space_id: &str) -> Option<String> {
+        self.spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .and_then(|space| space.client_domain.clone())
+    }
+
     fn delete_thread(&mut self, thread_id: &str) -> Option<DeletedWorkspaceThread> {
+        let connection = self
+            .projects
+            .iter()
+            .find(|project| project.threads.iter().any(|thread| thread.id == thread_id))
+            .and_then(|project| self.space_connection(&project.space_id));
         for project in &mut self.projects {
             let Some(index) = project
                 .threads
@@ -10510,6 +10571,7 @@ impl WorkspaceThreadStore {
                 was_active,
                 next_thread_id,
                 materialized_workspace_name: removed.materialized_workspace_name,
+                connection,
             });
         }
         None
@@ -10650,6 +10712,7 @@ impl WorkspaceThreadStore {
                 was_active,
                 next_thread_id,
                 workspace_name,
+                connection: self.space_connection(&space_id),
             }),
             changed,
         )
@@ -10791,6 +10854,7 @@ impl WorkspaceThreadStore {
             was_active,
             next_thread_id,
             materialized_workspace_names,
+            connection: self.space_connection(&space_id),
         })
     }
 
@@ -10907,6 +10971,7 @@ impl WorkspaceThreadStore {
             was_active,
             next_thread_id,
             materialized_workspace_names,
+            connection: self.space_connection(&space_id),
         })
     }
 
@@ -12919,6 +12984,19 @@ pub(crate) fn window_to_show_on_server(
     window_to_show_among(workspace, |window_id| {
         window_server_id(window_id).as_deref() == Some(server_id)
     })
+}
+
+/// The mux windows of `workspace` whose terminals come from the server `connection` names
+/// (`window_server_connection`; None for this machine's own): those to end with a thread there.
+pub(crate) fn windows_of_workspace_on(
+    workspace: &str,
+    connection: Option<&str>,
+) -> Vec<mux::window::WindowId> {
+    mux::Mux::get()
+        .iter_windows_in_workspace(workspace)
+        .into_iter()
+        .filter(|window_id| window_server_connection(*window_id).as_deref() == connection)
+        .collect()
 }
 
 /// The client domain of a server a mux window's terminals come through (see
