@@ -5,6 +5,62 @@ use std::path::{Path, PathBuf};
 
 pub type ConfigMap = BTreeMap<String, String>;
 
+/// ThinkTerm: the options whose value is a list of files, apart by white space.
+const FILE_LISTS: &[&str] = &[
+    "certificatefile",
+    "globalknownhostsfile",
+    "identityfile",
+    "userknownhostsfile",
+];
+
+/// ThinkTerm: the files a list-of-files option names (IdentityFile, UserKnownHostsFile), apart
+/// by white space; a path in double quotes -- one in a home folder with a space in its name,
+/// say -- stays whole, without its quotes.
+pub fn split_file_list(value: &str) -> Vec<String> {
+    let mut files = vec![];
+    let mut file = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in value.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    files.push(std::mem::take(&mut file));
+                    started = false;
+                }
+            }
+            c => {
+                file.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        files.push(file);
+    }
+    files
+}
+
+/// ThinkTerm: `files` as a list-of-files option's value, which `split_file_list` takes apart
+/// again: a path with white space in it goes in double quotes.
+pub fn join_file_list(files: &[String]) -> String {
+    files
+        .iter()
+        .map(|file| {
+            if file.chars().any(char::is_whitespace) {
+                format!("\"{file}\"")
+            } else {
+                file.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A Pattern in a `Host` list
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Pattern {
@@ -246,7 +302,13 @@ impl ParsedConfigFile {
                 let k = k.trim().to_lowercase();
                 let v = v[1..].trim();
 
-                let v = if v.starts_with('"') && v.ends_with('"') {
+                // ThinkTerm: a list of files keeps the quotes of a path with a space in it, so
+                // that it stays one file (`split_file_list`); other quotes go, as before.
+                let file_list;
+                let v = if FILE_LISTS.contains(&k.as_str()) {
+                    file_list = join_file_list(&split_file_list(v));
+                    file_list.as_str()
+                } else if v.starts_with('"') && v.ends_with('"') {
                     &v[1..v.len() - 1]
                 } else {
                     v
@@ -616,7 +678,17 @@ impl Config {
 
         for (k, v) in &mut result {
             if let Some(tokens) = self.should_expand_tokens(k) {
-                self.expand_tokens(v, tokens, &token_map);
+                if FILE_LISTS.contains(&k.as_str()) {
+                    // ThinkTerm: each file of a list on its own, so that a home folder with a
+                    // space in it leaves each path whole.
+                    let mut files = split_file_list(v);
+                    for file in &mut files {
+                        self.expand_tokens(file, tokens, &token_map);
+                    }
+                    *v = join_file_list(&files);
+                } else {
+                    self.expand_tokens(v, tokens, &token_map);
+                }
             }
 
             if self.should_expand_environment(k) {
@@ -636,7 +708,10 @@ impl Config {
             if let Some(home) = self.resolve_home() {
                 result.insert(
                     "userknownhostsfile".to_string(),
-                    format!("{}/.ssh/known_hosts {}/.ssh/known_hosts2", home, home,),
+                    join_file_list(&[
+                        format!("{home}/.ssh/known_hosts"),
+                        format!("{home}/.ssh/known_hosts2"),
+                    ]),
                 );
             }
         }
@@ -645,10 +720,12 @@ impl Config {
             if let Some(home) = self.resolve_home() {
                 result.insert(
                     "identityfile".to_string(),
-                    format!(
-                        "{}/.ssh/id_dsa {}/.ssh/id_ecdsa {}/.ssh/id_ed25519 {}/.ssh/id_rsa",
-                        home, home, home, home
-                    ),
+                    join_file_list(&[
+                        format!("{home}/.ssh/id_dsa"),
+                        format!("{home}/.ssh/id_ecdsa"),
+                        format!("{home}/.ssh/id_ed25519"),
+                        format!("{home}/.ssh/id_rsa"),
+                    ]),
                 );
             }
         }
@@ -909,6 +986,62 @@ mod test {
             opts.get("userknownhostsfile").map(String::as_str),
             Some("/home/me/.ssh/known_hosts /home/me/.ssh/known_hosts_foo")
         );
+    }
+
+    // ThinkTerm: a home folder with a space in its name -- common on Windows -- leaves each file
+    // of a list whole: the defaults, `~` and `%d`, and a quoted path in the file alike.
+    #[test]
+    fn a_home_with_a_space_leaves_each_file_whole() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+        Host listed
+            UserKnownHostsFile ~/.ssh/known_hosts "%d/My Keys/known_hosts"
+            IdentityFile "/keys/a key"
+            IdentityFile ~/.ssh/id_work
+        "#,
+        );
+        let mut fake_env = ConfigMap::new();
+        fake_env.insert("HOME".to_string(), "/home/Ada Lovelace".to_string());
+        fake_env.insert("USER".to_string(), "ada".to_string());
+        config.assign_environment(fake_env);
+
+        let defaults = config.for_host("other");
+        assert_eq!(
+            split_file_list(&defaults["userknownhostsfile"]),
+            [
+                "/home/Ada Lovelace/.ssh/known_hosts",
+                "/home/Ada Lovelace/.ssh/known_hosts2"
+            ]
+        );
+        assert_eq!(split_file_list(&defaults["identityfile"]).len(), 4);
+        assert!(split_file_list(&defaults["identityfile"])
+            .iter()
+            .all(|file| file.starts_with("/home/Ada Lovelace/.ssh/id_")));
+
+        let listed = config.for_host("listed");
+        assert_eq!(
+            split_file_list(&listed["userknownhostsfile"]),
+            [
+                "/home/Ada Lovelace/.ssh/known_hosts",
+                "/home/Ada Lovelace/My Keys/known_hosts"
+            ]
+        );
+        assert_eq!(
+            split_file_list(&listed["identityfile"]),
+            ["/keys/a key", "/home/Ada Lovelace/.ssh/id_work"]
+        );
+    }
+
+    #[test]
+    fn file_lists_split_at_white_space_outside_quotes() {
+        assert_eq!(
+            split_file_list(r#" a  "b c"   d"e f"g "" "#),
+            ["a", "b c", "de fg", ""]
+        );
+        let files = vec!["/x y/z".to_string(), "/plain".to_string()];
+        assert_eq!(join_file_list(&files), r#""/x y/z" /plain"#);
+        assert_eq!(split_file_list(&join_file_list(&files)), files);
     }
 
     #[test]

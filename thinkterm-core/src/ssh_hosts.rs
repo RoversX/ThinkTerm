@@ -497,7 +497,14 @@ pub fn build_ssh_domain(spec: &SshHostSpec) -> SshDomain {
     }
     if let Some(identity) = &spec.identity_file {
         if !identity.trim().is_empty() {
-            ssh_option.insert("identityfile".into(), identity.clone());
+            // One file, though its path may have a space in it (a Windows user folder): then in
+            // quotes, as the SSH loader reads a list of files (`wezterm_ssh::split_file_list`).
+            let file = if identity.chars().any(char::is_whitespace) {
+                format!("\"{identity}\"")
+            } else {
+                identity.clone()
+            };
+            ssh_option.insert("identityfile".into(), file);
         }
     }
     ssh_option
@@ -765,6 +772,26 @@ mod tests {
         let saved = serde_json::to_string(&spec).unwrap();
         assert!(saved.contains(r#""jump_host":"ssh-1234""#), "{}", saved);
         assert_eq!(serde_json::from_str::<SshHostSpec>(&saved).unwrap(), spec);
+    }
+
+    /// An identity file in a folder with a space in its name stays one file for the SSH loader.
+    #[test]
+    fn an_identity_file_with_a_space_in_its_path_stays_whole() {
+        let mut spec = serde_json::from_value::<SshHostSpec>(
+            serde_json::json!({"label": "box", "host": "192.0.2.5"}),
+        )
+        .unwrap();
+        spec.identity_file = Some("C:\\Users\\Ada Lovelace\\.ssh\\id_ed25519".into());
+        let dom = build_ssh_domain(&spec);
+        assert_eq!(
+            wezterm_ssh::split_file_list(&dom.ssh_option["identityfile"]),
+            ["C:\\Users\\Ada Lovelace\\.ssh\\id_ed25519"]
+        );
+        spec.identity_file = Some("/home/ada/.ssh/id_ed25519".into());
+        assert_eq!(
+            build_ssh_domain(&spec).ssh_option["identityfile"],
+            "/home/ada/.ssh/id_ed25519"
+        );
     }
 
     #[test]

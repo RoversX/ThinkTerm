@@ -87,10 +87,10 @@ impl crate::sessioninner::SessionInner {
             libssh_rs::KnownHosts::Changed => {
                 let mut file = None;
                 if let Some(kh) = self.config.get("userknownhostsfile") {
-                    for candidate in kh.split_whitespace() {
-                        file.replace(candidate.into());
-                        break;
-                    }
+                    file = crate::config::split_file_list(kh)
+                        .into_iter()
+                        .next()
+                        .map(Into::into);
                 }
 
                 let failed = HostVerificationFailed {
@@ -131,7 +131,7 @@ impl crate::sessioninner::SessionInner {
         let files = self
             .config
             .get("userknownhostsfile")
-            .map(|files| files.split_whitespace().map(str::to_string).collect())
+            .map(|files| crate::config::split_file_list(files))
             .unwrap_or_else(Vec::new);
         for file in files {
             let file = std::path::Path::new(&file);
@@ -166,7 +166,7 @@ impl crate::sessioninner::SessionInner {
         let known_hosts_files: Vec<String> = self
             .config
             .get("userknownhostsfile")
-            .map(|files| files.split_whitespace().map(str::to_string).collect())
+            .map(|files| crate::config::split_file_list(files))
             .unwrap_or_default();
         // The host's key is always checked. With none of the files there, nothing would be,
         // and the session would go on to sign in to a host it never verified: the first is

@@ -340,7 +340,7 @@ fn ssh2_checks_the_host_key_with_no_known_hosts_file_there() {
         config.insert("wezterm_ssh_backend".to_string(), "ssh2".to_string());
         config.insert(
             "userknownhostsfile".to_string(),
-            known_hosts.display().to_string(),
+            wezterm_ssh::join_file_list(&[known_hosts.display().to_string()]),
         );
         config
     };
@@ -354,6 +354,23 @@ fn ssh2_checks_the_host_key_with_no_known_hosts_file_there() {
         std::fs::read_to_string(&fresh).unwrap().contains("ssh-"),
         "and kept"
     );
+
+    // A home with a space in its name, as Windows user folders often have: its file is one
+    // path, made and kept as any other, and read again the next time without asking.
+    let spaced = target
+        .tmp
+        .path()
+        .join("Ada Lovelace")
+        .join(".ssh")
+        .join("known_hosts");
+    for asked in [1, 0] {
+        smol::block_on(async {
+            let (session, events) = Session::connect(config(&spaced)).unwrap();
+            let seen = sign_in(&events).await.unwrap();
+            assert_eq!(seen.host_keys.len(), asked);
+            assert_eq!(run(&session, "echo $WHICH_SSHD").await, "target");
+        });
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

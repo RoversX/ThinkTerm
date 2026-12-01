@@ -327,14 +327,13 @@ impl SessionInner {
             sess.set_option(libssh_rs::SshOption::IdentityAgent(Some(agent.clone())))?;
         }
         if let Some(files) = self.config.get("identityfile") {
-            for file in files.split_whitespace() {
-                sess.set_option(libssh_rs::SshOption::AddIdentity(file.to_string()))?;
+            for file in crate::config::split_file_list(files) {
+                sess.set_option(libssh_rs::SshOption::AddIdentity(file))?;
             }
         }
         if let Some(kh) = self.config.get("userknownhostsfile") {
-            for file in kh.split_whitespace() {
-                sess.set_option(libssh_rs::SshOption::KnownHosts(Some(file.to_string())))?;
-                break;
+            if let Some(file) = crate::config::split_file_list(kh).into_iter().next() {
+                sess.set_option(libssh_rs::SshOption::KnownHosts(Some(file)))?;
             }
         }
         if let Some(types) = self.config.get("pubkeyacceptedtypes") {

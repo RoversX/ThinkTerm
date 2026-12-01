@@ -89,7 +89,7 @@ pub fn keep_tunnel_keys_apart(config: &mut ConfigMap) {
         return;
     };
     // Only the files the loader puts in when none are named.
-    let files: Vec<&str> = files.split_whitespace().collect();
+    let files = crate::config::split_file_list(files);
     let [first, second] = files.as_slice() else {
         return;
     };
@@ -111,7 +111,10 @@ pub fn keep_tunnel_keys_apart(config: &mut ConfigMap) {
     if let Err(err) = make_known_hosts_file(std::path::Path::new(&file)) {
         log::warn!("{err:#}");
     }
-    config.insert("userknownhostsfile".to_string(), file);
+    config.insert(
+        "userknownhostsfile".to_string(),
+        crate::config::join_file_list(&[file]),
+    );
 }
 
 /// An empty known_hosts file at `path`, unless there is one, in a folder only its owner opens
