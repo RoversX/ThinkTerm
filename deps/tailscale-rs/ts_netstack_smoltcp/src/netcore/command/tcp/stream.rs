@@ -98,6 +98,9 @@ pub enum Response {
         handle: SocketHandle,
         /// ThinkTerm (cancelled connects). Acknowledge delivery when taking ownership.
         claim: flume::Sender<()>,
+        /// ThinkTerm (local ports). The endpoint the connection goes out from: the one asked
+        /// for, unless a connection to the same remote endpoint held it.
+        local_endpoint: SocketAddr,
     },
 
     /// Sent `n` bytes over the connection

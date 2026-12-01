@@ -137,7 +137,15 @@ where
             },
         )?;
 
-        try_response_as!(resp, tcp::stream::Response::Connected { handle, claim });
+        // ThinkTerm (local ports): `local_endpoint` becomes the one the stack went out from.
+        try_response_as!(
+            resp,
+            tcp::stream::Response::Connected {
+                handle,
+                claim,
+                local_endpoint
+            }
+        );
         claim.send(())?; // ThinkTerm (cancelled connects)
 
         Ok(TcpStream::new(
@@ -163,7 +171,15 @@ where
             )
             .await?;
 
-        try_response_as!(resp, tcp::stream::Response::Connected { handle, claim });
+        // ThinkTerm (local ports): `local_endpoint` becomes the one the stack went out from.
+        try_response_as!(
+            resp,
+            tcp::stream::Response::Connected {
+                handle,
+                claim,
+                local_endpoint
+            }
+        );
         claim.send(())?; // ThinkTerm (cancelled connects)
 
         Ok(TcpStream::new(

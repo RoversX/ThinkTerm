@@ -317,7 +317,8 @@ impl Device {
             false => self.ipv6_addr().await?.into(),
         };
 
-        // TODO(npry): collision checking
+        // ThinkTerm (local ports): where to start. The netstack goes on to the next port free if a
+        // connection to `remote` holds this one (was: "TODO(npry): collision checking").
         let ephemeral_port = rand::random_range(49152..=u16::MAX);
 
         self.channel

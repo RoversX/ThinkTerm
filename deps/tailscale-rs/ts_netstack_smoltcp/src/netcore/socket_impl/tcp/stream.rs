@@ -37,6 +37,13 @@ impl Netstack {
                     );
                 }
 
+                // ThinkTerm (local ports)
+                let Some(local_endpoint) =
+                    self.free_local_endpoint(local_endpoint, remote_endpoint)
+                else {
+                    return Response::Error(Error::no_local_port());
+                };
+
                 let mut sock = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
                 super::notice_lost_peers(&mut sock); // ThinkTerm (lost peers)
 
@@ -141,10 +148,22 @@ impl Netstack {
         match sock.state() {
             tcp::State::Established => {
                 tracing::trace!("connection succeeded");
+                // ThinkTerm (local ports): the endpoint the connection went out from, which
+                // free_local_endpoint may have moved off the one asked for.
+                let local_endpoint = match (sock.local_endpoint(), &orig_cmd) {
+                    (Some(local), _) => local.into(),
+                    (None, TcpStreamCommand::Connect { local_endpoint, .. }) => *local_endpoint,
+                    (None, _) => return Response::Error(Error::invalid_socket_state()),
+                };
                 // ThinkTerm (cancelled connects). Track ownership across the reply channel.
                 let (claim, claimed) = flume::bounded(1);
                 self.unclaimed_tcp.push((handle, claimed));
-                TcpStreamResponse::Connected { handle, claim }.into()
+                TcpStreamResponse::Connected {
+                    handle,
+                    claim,
+                    local_endpoint,
+                }
+                .into()
             }
 
             tcp::State::SynReceived | tcp::State::SynSent => Response::WouldBlock {

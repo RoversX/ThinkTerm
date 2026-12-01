@@ -79,6 +79,12 @@ impl Error {
     pub const fn wrong_ip_version() -> Self {
         Error::BadRequest(BadRequestReason::WrongIpVersion)
     }
+
+    /// ThinkTerm (local ports). Every local port a connect could go out from is held by a
+    /// connection to the same remote endpoint.
+    pub const fn no_local_port() -> Self {
+        Error::BadRequest(BadRequestReason::NoLocalPort)
+    }
 }
 
 /// Informational detail on the kind of internal error.
@@ -134,6 +140,8 @@ pub enum BadRequestReason {
     ///
     /// I.e., tried to send to an IPv6 peer on an IPv4 socket or vice versa.
     WrongIpVersion,
+    /// ThinkTerm (local ports). No local port is free for a connection to that remote endpoint.
+    NoLocalPort,
 }
 
 impl fmt::Display for BadRequestReason {
@@ -148,6 +156,10 @@ impl fmt::Display for BadRequestReason {
             }
             BadRequestReason::WrongIpVersion => {
                 write!(f, "wrong ip version")
+            }
+            // ThinkTerm (local ports)
+            BadRequestReason::NoLocalPort => {
+                write!(f, "no local port is free for that remote endpoint")
             }
         }
     }

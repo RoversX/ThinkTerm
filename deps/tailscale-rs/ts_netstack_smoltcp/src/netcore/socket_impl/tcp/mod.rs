@@ -30,6 +30,56 @@ fn notice_lost_peers(socket: &mut tcp::Socket) {
     socket.set_keep_alive(Some(KEEP_ALIVE));
 }
 
+/// ThinkTerm (local ports): the dynamic port range, where a connect goes on looking when the
+/// local port it asked for is held.
+const DYNAMIC_PORTS: core::ops::RangeInclusive<u16> = 49152..=65535;
+
+impl netcore::Netstack {
+    /// ThinkTerm (local ports): the endpoint a connect from `local` to `remote` goes out from.
+    /// That is `local` itself, unless a socket of the stack holds the same pair of endpoints:
+    /// one connecting, open, closing or in TIME-WAIT, or one whose reset has not gone out yet.
+    /// Then it is the first port after `local`'s in DYNAMIC_PORTS, going round, that no such
+    /// socket holds; None if every one is. Two sockets with the same pair would each take the
+    /// other's packets.
+    fn free_local_endpoint(
+        &self,
+        local: core::net::SocketAddr,
+        remote: core::net::SocketAddr,
+    ) -> Option<core::net::SocketAddr> {
+        use core::net::SocketAddr;
+        use smoltcp::socket::Socket;
+
+        let held: alloc::collections::BTreeSet<u16> = self
+            .socket_set
+            .iter()
+            .filter_map(|(_, socket)| {
+                let Socket::Tcp(socket) = socket else {
+                    return None;
+                };
+                let (from, to) = (
+                    SocketAddr::from(socket.local_endpoint()?),
+                    SocketAddr::from(socket.remote_endpoint()?),
+                );
+                // An unspecified address is filled in by smoltcp; any of the stack's may be it.
+                let same_address = local.ip().is_unspecified() || from.ip() == local.ip();
+                (to == remote && same_address).then_some(from.port())
+            })
+            .collect();
+        if !held.contains(&local.port()) {
+            return Some(local);
+        }
+
+        let first = u32::from(*DYNAMIC_PORTS.start());
+        let count = u32::from(*DYNAMIC_PORTS.end()) - first + 1;
+        // Where `local`'s port is in the range; one below it starts at the range's start.
+        let at = u32::from(local.port()).saturating_sub(first);
+        (1..=count)
+            .map(|step| (first + (at + step) % count) as u16)
+            .find(|port| !held.contains(port))
+            .map(|port| SocketAddr::new(local.ip(), port))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
@@ -120,7 +170,7 @@ mod tests {
             let mut dev = Loopback::new(Medium::Ip);
             stack.poll_device_io(Instant::ZERO, &mut dev);
             assert!(!waiting.is_empty(), "the connection reply is buffered");
-            let Response::TcpStream(stream::Response::Connected { handle, claim }) =
+            let Response::TcpStream(stream::Response::Connected { handle, claim, .. }) =
                 waiting.try_recv().unwrap()
             else {
                 panic!("expected the connected stream")
@@ -368,7 +418,7 @@ mod tests {
         let mut now = Instant::ZERO;
         let answer = connect_from(&mut stack, &mut dev, now, local, 40000);
         finish_handshakes(&mut stack, &mut dev, &mut now);
-        let Ok(Response::TcpStream(stream::Response::Connected { handle, claim })) =
+        let Ok(Response::TcpStream(stream::Response::Connected { handle, claim, .. })) =
             answer.try_recv()
         else {
             panic!("expected the connected stream")
@@ -490,5 +540,111 @@ mod tests {
             None,
         );
         assert_eq!(liveness(&netstack), [(Some(PEER_TIMEOUT), Some(KEEP_ALIVE))]);
+    }
+
+    // ThinkTerm (local ports): two connections to the same endpoint never share a local port
+    // while one is open or in TIME-WAIT. A connect asking for one held so goes out from the
+    // next one free, going round the dynamic range; a different endpoint may still have it.
+    #[test]
+    fn a_connect_moves_off_a_local_port_held_with_the_same_endpoint() {
+        use crate::netcore::{Response, command::tcp::stream};
+        use smoltcp::{
+            iface::SocketHandle,
+            phy::{Loopback, Medium},
+            socket::tcp,
+        };
+
+        // A connect from `port` to `to`, taken by its caller once through: its handle, and
+        // the port it went out from.
+        fn connect(
+            stack: &mut Netstack,
+            dev: &mut Loopback,
+            now: &mut Instant,
+            to: SocketAddr,
+            port: u16,
+        ) -> (SocketHandle, u16) {
+            let answer = connect_from(stack, dev, *now, to, port);
+            finish_handshakes(stack, dev, now);
+            let Ok(Response::TcpStream(stream::Response::Connected {
+                handle,
+                claim,
+                local_endpoint,
+            })) = answer.try_recv()
+            else {
+                panic!("expected the connected stream")
+            };
+            claim.send(()).unwrap();
+            (handle, local_endpoint.port())
+        }
+
+        // A plain socket listening on `on` for one connection, which the test closes itself.
+        fn far_end(stack: &mut Netstack, on: SocketAddr) -> SocketHandle {
+            let mut socket = tcp::Socket::new(stack.tcp_buffer(), stack.tcp_buffer());
+            socket.listen(on).unwrap();
+            stack.socket_set.add(socket)
+        }
+
+        // The port the connection at the far end `handle` comes from, once it is open.
+        fn from_port(stack: &Netstack, handle: SocketHandle) -> Option<u16> {
+            let socket = stack.socket_set.get::<tcp::Socket>(handle);
+            (socket.state() == tcp::State::Established)
+                .then(|| socket.remote_endpoint().map(|from| from.port))
+                .flatten()
+        }
+
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let ssh = addr("192.0.2.1:22");
+        let other = addr("192.0.2.1:23");
+        assert!(stack.direct_set_ips([ssh.ip()]));
+        // Each takes the first connection to its endpoint that comes after the ones before it.
+        let far: Vec<SocketHandle> = [ssh, ssh, ssh, ssh, other, ssh]
+            .into_iter()
+            .map(|on| far_end(&mut stack, on))
+            .collect();
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut clock = Instant::ZERO;
+        let now = &mut clock;
+
+        let (first, port) = connect(&mut stack, &mut dev, now, ssh, 50000);
+        assert_eq!(port, 50000);
+        assert_eq!(
+            connect(&mut stack, &mut dev, now, ssh, 50000).1,
+            50001,
+            "held open"
+        );
+        assert_eq!(connect(&mut stack, &mut dev, now, ssh, 65535).1, 65535);
+        assert_eq!(
+            connect(&mut stack, &mut dev, now, ssh, 65535).1,
+            49152,
+            "round the range"
+        );
+        assert_eq!(
+            connect(&mut stack, &mut dev, now, other, 50000).1,
+            50000,
+            "another endpoint"
+        );
+        // Every one got through, from the port its connect said.
+        let ports: Vec<u16> = far[..5]
+            .iter()
+            .filter_map(|&h| from_port(&stack, h))
+            .collect();
+        assert_eq!(ports, [50000, 50001, 65535, 49152, 50000]);
+
+        // The first closed by its own end first, then by the far end: it waits in TIME-WAIT.
+        stack.process_tcp_stream(TcpStreamCommand::Close, Some(first));
+        finish_handshakes(&mut stack, &mut dev, now);
+        stack.socket_set.get_mut::<tcp::Socket>(far[0]).close();
+        finish_handshakes(&mut stack, &mut dev, now);
+        assert_eq!(
+            stack.socket_set.get::<tcp::Socket>(first).state(),
+            tcp::State::TimeWait
+        );
+        // 50000 is in TIME-WAIT and 50001 still open, both with the same endpoint.
+        assert_eq!(
+            connect(&mut stack, &mut dev, now, ssh, 50000).1,
+            50002,
+            "in TIME-WAIT"
+        );
+        assert_eq!(from_port(&stack, far[5]), Some(50002));
     }
 }
