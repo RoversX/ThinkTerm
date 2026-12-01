@@ -69,17 +69,27 @@ export IPHONEOS_DEPLOYMENT_TARGET=18.0
 # proc macros alone), so the workspace's own builds keep their cache.
 remap=$(printf '%s\037%s' "--remap-path-prefix=$HOME=~" "--remap-path-prefix=$ROOT=.")
 # cargo rustc with a crate type does not always leave the library at
-# target/<triple>/release/ (the path the project links); the newest copy
-# in deps/ is put there when it is missing or older, so an earlier build
-# left there (one for another deployment target, say) is never linked.
+# target/<triple>/release/ (the path the project links); the one cargo
+# says this build made is put there, so an earlier build left there, or
+# in deps/ (one for another deployment target, say), is never linked.
 rust_lib() {
   echo "== rust ($1, release)"
+  made=$(mktemp)
   CARGO_ENCODED_RUSTFLAGS=$remap \
-    cargo rustc -p thinkterm-mobile --lib --release --target "$1" --crate-type staticlib
+    cargo rustc -p thinkterm-mobile --lib --release --target "$1" --crate-type staticlib \
+      --message-format=json-render-diagnostics >"$made"
   out=target/$1/release/libthinkterm_mobile.a
-  newest=$(ls -t target/$1/release/deps/libthinkterm_mobile-*.a 2>/dev/null | head -1 || true)
-  if [ -n "$newest" ] && { [ ! -f "$out" ] || [ "$newest" -nt "$out" ]; }; then
-    cp "$newest" "$out"
+  built=$(grep '"reason":"compiler-artifact"' "$made" |
+    grep -o '"[^"]*/libthinkterm_mobile[^"/]*\.a"' | tail -1 | tr -d '"' || true)
+  rm -f "$made"
+  test -n "$built" || { echo "cargo named no static library for $1" >&2; exit 1; }
+  # The same file, however its path is spelled (a symlink in it, say),
+  # stays as it is; another is copied beside it and moved over the old one,
+  # which may be a hard link to another build's library in deps/ that
+  # writing through it would change.
+  if ! [ "$built" -ef "$out" ]; then
+    cp "$built" "$out.new"
+    mv -f "$out.new" "$out"
   fi
   test -f "$out" || { echo "no static library at $out" >&2; exit 1; }
 }
