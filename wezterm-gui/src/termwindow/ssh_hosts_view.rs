@@ -172,6 +172,10 @@ const GROUP_GAP: f32 = 22.0;
 const INPUT_H: f32 = 54.0;
 const BTN_H: f32 = 54.0;
 const LIST_FADE_HEIGHT: f32 = 32.0;
+/// The list's scrollbar shows while it scrolls and for this long after, as
+/// the Space overview's does; the end of it is spent fading.
+const SCROLLBAR_VISIBLE_INTERVAL: Duration = Duration::from_millis(900);
+const SCROLLBAR_FADE: Duration = crate::ui::anim::SHORT;
 
 /// The search field stays this wide however wide the window gets: a text box
 /// spanning a 5K display is a worse target, not a better one.
@@ -565,6 +569,10 @@ pub(crate) struct SshHostsView {
     scroll: ScrollState,
     /// Either scroll state was still gliding after the last paint.
     scroll_animating: bool,
+    /// Where the list was scrolled to at the last paint, and until when its
+    /// scrollbar shows since it last moved.
+    painted_offset: f32,
+    scrollbar_visible_until: Option<Instant>,
     /// The built-in tailnet is on, as last painted: a host can be put on it.
     tailnet_on: bool,
     /// `~/.ssh/config` as last read, with the stamp it had then. The list is
@@ -622,6 +630,8 @@ impl SshHostsView {
             interaction: InteractionState::default(),
             scroll: ScrollState::new(),
             scroll_animating: false,
+            painted_offset: 0.0,
+            scrollbar_visible_until: None,
             tailnet_on: false,
             system_hosts: None,
             saved_hosts: Vec::new(),
@@ -1207,6 +1217,22 @@ impl SshHostsView {
             }
             _ => ContentViewResponse::Ignored,
         }
+    }
+
+    /// How strongly the list's scrollbar shows: fully while it is meant
+    /// to, then easing out over SCROLLBAR_FADE rather than cut.
+    fn scrollbar_opacity_at(&self, now: Instant) -> f32 {
+        let Some(remaining) = self
+            .scrollbar_visible_until
+            .and_then(|until| until.checked_duration_since(now))
+        else {
+            return 0.0;
+        };
+        if remaining >= SCROLLBAR_FADE {
+            return 1.0;
+        }
+        crate::ui::anim::Easing::Smooth
+            .apply(remaining.as_secs_f32() / SCROLLBAR_FADE.as_secs_f32())
     }
 
     fn point_in_host_list(&self, x: f32, y: f32) -> bool {
@@ -2458,7 +2484,18 @@ impl SshHostsView {
         self.paint_toolbar(
             ctx, layers, font, palette, tokens, cursor_on, content_x, toolbar_y, content_w,
         )?;
-        if self.scroll.has_overflow() {
+        // However the list moved -- the wheel, a glide, a host brought
+        // into view -- its scrollbar shows for a moment, then fades.
+        if (self.scroll.offset - self.painted_offset).abs() > 0.01 {
+            self.painted_offset = self.scroll.offset;
+            if self.scroll.has_overflow() {
+                self.scrollbar_visible_until = Some(now + SCROLLBAR_VISIBLE_INTERVAL);
+            }
+        }
+        let scrollbar_opacity = self.scrollbar_opacity_at(now);
+        if self.scroll.has_overflow() && scrollbar_opacity > 0.0 {
+            let mut palette = palette;
+            palette.scrollbar_thumb = palette.scrollbar_thumb.mul_alpha(scrollbar_opacity);
             draw_scrollbar(ctx, layers, palette, tokens, self.list_area, self.scroll)?;
         }
 
@@ -6539,9 +6576,21 @@ impl ContentView for SshHostsView {
     }
 
     fn next_frame_time(&self) -> Option<Instant> {
+        let now = Instant::now();
         if self.scroll_animating {
-            return Some(Instant::now());
+            return Some(now);
         }
+        // The frame that starts the scrollbar's fade, then every one of it.
+        let scrollbar = self.scrollbar_visible_until.and_then(|until| {
+            let fade_from = until.checked_sub(SCROLLBAR_FADE).unwrap_or(until);
+            if now < fade_from {
+                Some(fade_from)
+            } else if now < until {
+                Some(now)
+            } else {
+                None
+            }
+        });
         // The tailnet changes elsewhere: the page reads it again every
         // couple of seconds while it shows. And "Copied" goes back.
         let poll = (self.window.is_some() && crate::tailnet::available())
@@ -6550,8 +6599,8 @@ impl ContentView for SshHostsView {
         let copied = self
             .tailnet
             .copied_until
-            .filter(|until| *until > Instant::now());
-        poll.into_iter().chain(copied).min()
+            .filter(|until| *until > now);
+        poll.into_iter().chain(copied).chain(scrollbar).min()
     }
 
     fn on_key(&mut self, key: KeyCode, mods: KeyModifiers) -> ContentViewResponse {
@@ -6686,6 +6735,25 @@ mod tests {
         assert_eq!(view.paste_target(), first);
         view.open_form_for("two", spec("prod-2", "192.0.2.8"));
         assert_ne!(view.paste_target(), first);
+    }
+
+    #[test]
+    fn the_list_scrollbar_shows_for_a_moment_then_fades() {
+        use super::ContentView;
+        let mut view = SshHostsView::new();
+        let now = std::time::Instant::now();
+        assert_eq!(view.scrollbar_opacity_at(now), 0.0);
+        let until = now + super::SCROLLBAR_VISIBLE_INTERVAL;
+        view.scrollbar_visible_until = Some(until);
+        assert_eq!(view.scrollbar_opacity_at(now), 1.0);
+        let fade_from = until - super::SCROLLBAR_FADE;
+        let mid_fade = fade_from + super::SCROLLBAR_FADE / 2;
+        let half = view.scrollbar_opacity_at(mid_fade);
+        assert!(half > 0.0 && half < 1.0, "{}", half);
+        assert_eq!(view.scrollbar_opacity_at(until), 0.0);
+        // A frame is asked for where the fade starts, not before.
+        let next = view.next_frame_time().unwrap();
+        assert!(next <= fade_from && next > now, "{:?}", next);
     }
 
     #[test]
