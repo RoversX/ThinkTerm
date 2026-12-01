@@ -165,6 +165,8 @@ const BUNDLED_MANIFESTS: &[&str] = &[
     include_str!("manifests/pi.toml"),
     include_str!("manifests/opencode.toml"),
     include_str!("manifests/kimi.toml"),
+    include_str!("manifests/devin.toml"),
+    include_str!("manifests/grok.toml"),
     // Hand-authored here rather than sourced from herdr, which carries no
     // manifest for these two; each file's header records where its signals
     // came from.

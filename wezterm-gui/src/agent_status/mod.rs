@@ -444,6 +444,8 @@ pub(crate) fn display_name(agent_id: &str) -> String {
         "pi" => "Pi",
         "opencode" => "OpenCode",
         "kimi" => "Kimi Code",
+        "devin" => "Devin",
+        "grok" => "Grok Build",
         "omp" => "OMP",
         "soul" => "Soul",
         // A custom manifest or contract id has no curated name; the raw
@@ -480,8 +482,9 @@ pub(crate) enum AgentIcon {
 /// Colored marks are only used where they read on both themes. Kimi's
 /// colored mark is a white glyph with a blue dot: fine on dark chrome,
 /// all but invisible on light, so it drops to its monochrome form there.
-/// Cursor, OpenCode, Pi and OpenAI (Codex) publish no colored mark at all
-/// — their logos are monochrome by design.
+/// Cursor, Devin, Grok, OpenCode, Pi and OpenAI (Codex) are drawn in their
+/// monochrome form: their logos are monochrome by design, or (Devin) read
+/// best that way beside the others.
 pub(crate) fn brand_icon(agent_id: &str, appearance: Appearance) -> Option<AgentIcon> {
     let dark = !matches!(
         appearance,
@@ -495,6 +498,8 @@ pub(crate) fn brand_icon(agent_id: &str, appearance: Appearance) -> Option<Agent
         "codebuddy" => AgentIcon::Mono(SvgIcon::AgentCodeBuddy),
         "codex" => AgentIcon::Mono(SvgIcon::AgentCodex),
         "cursor" => AgentIcon::Mono(SvgIcon::AgentCursor),
+        "devin" => AgentIcon::Mono(SvgIcon::AgentDevin),
+        "grok" => AgentIcon::Mono(SvgIcon::AgentGrok),
         "opencode" => AgentIcon::Mono(SvgIcon::AgentOpenCode),
         "pi" | "omp" => AgentIcon::Mono(SvgIcon::AgentPi),
         _ => return None,
@@ -522,6 +527,8 @@ pub(crate) const SUPPORTED_AGENTS: &[(&str, &[&str], IntegrationKind)] = &[
     ("pi", &["pi"], IntegrationKind::ScreenRules),
     ("opencode", &["opencode"], IntegrationKind::ScreenRules),
     ("kimi", &["kimi"], IntegrationKind::ScreenRules),
+    ("devin", &["devin"], IntegrationKind::ScreenRules),
+    ("grok", &["grok"], IntegrationKind::ScreenRules),
     (
         "codebuddy",
         &["codebuddy", "codebuddy-code", "cbc"],
@@ -900,7 +907,16 @@ mod tests {
         use super::{brand_icon, AgentIcon, Appearance};
         for appearance in [Appearance::Dark, Appearance::Light] {
             for id in [
-                "claude", "codebuddy", "codex", "copilot", "cursor", "kimi", "omp", "opencode",
+                "claude",
+                "codebuddy",
+                "codex",
+                "copilot",
+                "cursor",
+                "devin",
+                "grok",
+                "kimi",
+                "omp",
+                "opencode",
                 "pi",
             ] {
                 assert!(

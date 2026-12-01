@@ -219,6 +219,8 @@ pub fn display_name(agent_id: &str) -> String {
         "pi" => "Pi".into(),
         "opencode" => "OpenCode".into(),
         "kimi" => "Kimi Code".into(),
+        "devin" => "Devin".into(),
+        "grok" => "Grok Build".into(),
         "omp" => "OMP".into(),
         "soul" => "Soul".into(),
         other => {
@@ -242,6 +244,8 @@ pub fn icon(agent_id: &str) -> &'static str {
         "kimi" => "brand-kimi",
         "codex" => "brand-codex",
         "cursor" => "brand-cursor",
+        "devin" => "brand-devin",
+        "grok" => "brand-grok",
         "opencode" => "brand-opencode",
         "pi" | "omp" => "brand-pi",
         _ => FALLBACK_ICON,
@@ -435,11 +439,14 @@ mod tests {
     fn names_and_icons_follow_the_desktop() {
         assert_eq!(display_name("claude"), "Claude Code");
         assert_eq!(display_name("codebuddy"), "CodeBuddy Code");
+        assert_eq!(display_name("grok"), "Grok Build");
         assert_eq!(display_name("gemini"), "Gemini");
         assert_eq!(icon("claude"), "brand-claude");
         assert_eq!(icon("codebuddy"), "brand-codebuddy");
         assert_eq!(icon("codex"), "brand-codex");
         assert_eq!(icon("kimi"), "brand-kimi");
+        assert_eq!(icon("devin"), "brand-devin");
+        assert_eq!(icon("grok"), "brand-grok");
         assert_eq!(icon("omp"), "brand-pi");
         assert_eq!(icon("gemini"), "bot");
     }

@@ -168,6 +168,8 @@ pub enum SvgIcon {
     AgentCodeBuddy,
     AgentCodex,
     AgentCursor,
+    AgentDevin,
+    AgentGrok,
     AgentKimi,
     AgentOpenCode,
     AgentPi,
@@ -488,6 +490,8 @@ impl SvgIcon {
             Self::AgentCursor => {
                 include_bytes!("../../../../third_party/lobe-icons/cursor.svg")
             }
+            Self::AgentDevin => include_bytes!("../../../../third_party/lobe-icons/devin.svg"),
+            Self::AgentGrok => include_bytes!("../../../../third_party/lobe-icons/grok.svg"),
             Self::AgentKimi => include_bytes!("../../../../third_party/lobe-icons/kimi.svg"),
             Self::AgentOpenCode => {
                 include_bytes!("../../../../third_party/lobe-icons/opencode.svg")
@@ -1034,6 +1038,8 @@ mod tests {
             SvgIcon::AgentCodeBuddy,
             SvgIcon::AgentCodex,
             SvgIcon::AgentCursor,
+            SvgIcon::AgentDevin,
+            SvgIcon::AgentGrok,
             SvgIcon::AgentKimi,
             SvgIcon::AgentOpenCode,
             SvgIcon::AgentPi,

@@ -65,6 +65,7 @@ pub enum BuiltinGlyph {
     Copilot,
     Cursor,
     Deno,
+    Devin,
     Docker,
     Emacs,
     FileText,
@@ -73,6 +74,7 @@ pub enum BuiltinGlyph {
     Git,
     GitHub,
     Go,
+    Grok,
     Hammer,
     Homebrew,
     Java,
@@ -166,6 +168,8 @@ impl BuiltinGlyph {
             Self::CodeBuddy => lobe!("codebuddy"),
             Self::Copilot => simple!("githubcopilot"),
             Self::Cursor => lobe!("cursor"),
+            Self::Devin => lobe!("devin"),
+            Self::Grok => lobe!("grok"),
             Self::Deno => simple!("deno"),
             Self::Docker => simple!("docker"),
             Self::Emacs => simple!("gnuemacs"),
@@ -328,6 +332,24 @@ pub const BUILTIN_CARDS: &[BuiltinCard] = &[
         glyph_color: INK,
         agents: &["cursor"],
         programs: &["cursor-agent"],
+    },
+    BuiltinCard {
+        id: "devin",
+        name: "Devin",
+        glyph: BuiltinGlyph::Devin,
+        circle: PAPER,
+        glyph_color: INK,
+        agents: &["devin"],
+        programs: &["devin"],
+    },
+    BuiltinCard {
+        id: "grok",
+        name: "Grok Build",
+        glyph: BuiltinGlyph::Grok,
+        circle: INK,
+        glyph_color: WHITE,
+        agents: &["grok"],
+        programs: &["grok"],
     },
     BuiltinCard {
         id: "gemini",
@@ -1234,7 +1256,17 @@ mod tests {
     fn every_agent_the_status_panel_names_gets_its_own_card() {
         let catalog = build(&TabIconSettings::default());
         for id in [
-            "claude", "codebuddy", "codex", "copilot", "cursor", "kimi", "omp", "opencode", "pi",
+            "claude",
+            "codebuddy",
+            "codex",
+            "copilot",
+            "cursor",
+            "devin",
+            "grok",
+            "kimi",
+            "omp",
+            "opencode",
+            "pi",
         ] {
             assert_eq!(catalog.card_for(Some(id), None).id, id, "{id}");
         }

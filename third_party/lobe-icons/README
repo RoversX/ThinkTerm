@@ -1,7 +1,7 @@
 Lobe Icons
 ==========
 
-This directory contains a vendored snapshot of nine brand mark SVGs from
+This directory contains a vendored snapshot of eleven brand mark SVGs from
 the Lobe Icons project.
 
 Repository: https://github.com/lobehub/lobe-icons
@@ -21,6 +21,8 @@ snapshot rather than a submodule.
     kimi.svg            Kimi Code      monochrome, light theme
     openai.svg          Codex          monochrome
     cursor.svg          Cursor Agent   monochrome
+    devin.svg           Devin          monochrome
+    grok.svg            Grok Build     monochrome
     opencode.svg        OpenCode       monochrome
     pi.svg              Pi             monochrome
 

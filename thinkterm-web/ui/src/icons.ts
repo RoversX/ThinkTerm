@@ -96,6 +96,8 @@ import brandKimi from '../../../third_party/lobe-icons/kimi-color.svg?raw';
 import brandKimiMono from '../../../third_party/lobe-icons/kimi.svg?raw';
 import brandCodex from '../../../third_party/lobe-icons/openai.svg?raw';
 import brandCursor from '../../../third_party/lobe-icons/cursor.svg?raw';
+import brandDevin from '../../../third_party/lobe-icons/devin.svg?raw';
+import brandGrok from '../../../third_party/lobe-icons/grok.svg?raw';
 import brandOpenCode from '../../../third_party/lobe-icons/opencode.svg?raw';
 import brandPi from '../../../third_party/lobe-icons/pi.svg?raw';
 
@@ -261,6 +263,8 @@ const AGENT_ICONS: Record<string, string> = {
   'brand-kimi': `<span class="dark-only">${brandKimi}</span><span class="light-only">${brandKimiMono}</span>`,
   'brand-codex': brandCodex,
   'brand-cursor': brandCursor,
+  'brand-devin': brandDevin,
+  'brand-grok': brandGrok,
   'brand-opencode': brandOpenCode,
   'brand-pi': brandPi,
   bot,
