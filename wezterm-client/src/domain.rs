@@ -29,7 +29,8 @@ const MIN_PUSH_RESYNC_GAP: Duration = Duration::from_millis(500);
 const REATTACH_RECHECK: Duration = Duration::from_secs(4);
 
 /// What the server last said of each remote pane -- its agent's status, its
-/// program -- by remote pane id, and in what order: each push is numbered.
+/// program -- by remote pane id, and in what order: each push, and each
+/// snapshot asked for, is numbered from one count.
 /// Pushes and snapshots asked for (`fetch_agent_statuses`) are applied in
 /// tasks of their own, either one first; a snapshot does not undo a push
 /// that came while it was on its way, which is the later word, nor one asked
@@ -37,6 +38,7 @@ const REATTACH_RECHECK: Duration = Duration::from_secs(4);
 /// server answered later.
 struct RemoteMirror<T> {
     latest: HashMap<PaneId, T>,
+    /// The number of the last push or snapshot asked for.
     pushes: u64,
     /// The number of each pane's last push.
     pushed: HashMap<PaneId, u64>,
@@ -75,8 +77,11 @@ impl<T: Clone> RemoteMirror<T> {
         self.pushed.clear();
     }
 
-    /// Where the pushes stand: taken before a snapshot is asked for.
-    fn mark(&self) -> u64 {
+    /// A number of its own for a snapshot about to be asked for, after every
+    /// push so far: two snapshots asked for with no push between them are
+    /// still told apart, the later one the newer.
+    fn mark(&mut self) -> u64 {
+        self.pushes += 1;
         self.pushes
     }
 
@@ -7553,6 +7558,23 @@ mod remote_mirror_tests {
         let asked = mirror.mark();
         let taken = mirror.take_snapshot(HashMap::from([(1, "idle")]), asked);
         assert_eq!(taken, HashMap::from([(1, "idle")]));
+    }
+
+    /// Two snapshots asked for with no push between them, answered in the
+    /// other order: the server made the later one later, and the earlier one,
+    /// answered last, does not undo it.
+    #[test]
+    fn of_two_snapshots_with_no_push_between_the_later_one_stands() {
+        let mut mirror = RemoteMirror::default();
+        mirror.record(1, Some("working"));
+        let first = mirror.mark();
+        let second = mirror.mark();
+        assert!(second > first);
+        let taken = mirror.take_snapshot(HashMap::from([(1, "done")]), second);
+        assert_eq!(taken, HashMap::from([(1, "done")]));
+        let late = mirror.take_snapshot(HashMap::from([(1, "working")]), first);
+        assert_eq!(late, HashMap::from([(1, "done")]), "as it stood");
+        assert_eq!(mirror.get(1), Some("done"));
     }
 
     /// Two snapshots on their way at once, the later one answered first: the
