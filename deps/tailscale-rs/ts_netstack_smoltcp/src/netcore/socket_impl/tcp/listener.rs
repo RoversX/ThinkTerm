@@ -20,6 +20,14 @@ use crate::netcore::{
 /// rapidly enough. Either is a problem; this value is a crude way of warning about it.
 const WARN_PENDING_CLOSES: usize = 10000;
 
+/// ThinkTerm (listener limits): the most connections a listener keeps that nobody has accepted
+/// yet, and of those, established ones waiting to be; past either, one is reset (the oldest
+/// handshake not finished, if there is one, see `pump_tcp_accept`). Each holds a socket and its
+/// two buffers. A listener here serves a port of the machine to the tailnet (SSH, say), whose
+/// own program accepts what it gets at once.
+pub(crate) const MAX_HALF_OPEN: usize = 64;
+pub(crate) const MAX_UNACCEPTED: usize = 64;
+
 /// Opaque handle to a TCP listener.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ListenerHandle(usize);
@@ -59,6 +67,42 @@ pub struct TcpListenerState {
     ///
     /// [`TcpStream`]: [::ts_netstack_smoltcp_socket::tcp::stream::TcpStream]
     accept_queue: VecDeque<SocketHandle>,
+}
+
+impl TcpListenerState {
+    /// ThinkTerm (listener limits): let go of the connections in the accept queue that went
+    /// before anyone took them -- reset or closed by their peer -- closing their sockets as an
+    /// accept would, so that MAX_UNACCEPTED counts only those still there to take; otherwise a
+    /// queue of dead ones turned away connections that would have been accepted at once.
+    fn drop_gone_unaccepted(
+        &mut self,
+        socket_set: &mut smoltcp::iface::SocketSet<'static>,
+        pending_tcp_closes: &mut alloc::vec::Vec<SocketHandle>,
+    ) {
+        self.accept_queue.retain(|handle| {
+            let sock = socket_set.get_mut::<tcp::Socket>(*handle);
+            if matches!(sock.state(), tcp::State::Established | tcp::State::CloseWait) {
+                return true;
+            }
+            sock.close();
+            pending_tcp_closes.push(*handle);
+            false
+        });
+    }
+}
+
+// ThinkTerm (listener limits)
+#[cfg(test)]
+impl TcpListenerState {
+    /// How many connections it keeps that nobody has accepted, established or not.
+    pub(crate) fn kept(&self) -> usize {
+        self.half_open_queue.len() + self.accept_queue.len()
+    }
+
+    /// How many of those wait to be accepted, as an accept counts them.
+    pub(crate) fn unaccepted(&self) -> usize {
+        self.accept_queue.len()
+    }
 }
 
 impl Netstack {
@@ -105,6 +149,8 @@ impl Netstack {
                     tracing::error!(?handle, "listener does not exist");
                     return Error::missing_listener().into();
                 };
+                // ThinkTerm (listener limits)
+                listener.drop_gone_unaccepted(&mut self.socket_set, &mut self.pending_tcp_closes);
 
                 // Iterate the half-open queue, re-queueing any socket handles that are still in
                 // SYN-RECEIVED. Move any sockets in ESTABLISHED or CLOSE-WAIT to the accept queue,
@@ -125,6 +171,17 @@ impl Netstack {
                         tcp::State::SynReceived => {
                             tracing::trace!("half-open socket unchanged, re-queueing");
                             true
+                        }
+                        // ThinkTerm (listener limits): no more than MAX_UNACCEPTED wait to be
+                        // accepted this way either, or each accept could add as many as were
+                        // half-open, and take only one.
+                        tcp::State::Established | tcp::State::CloseWait
+                            if listener.accept_queue.len() >= MAX_UNACCEPTED =>
+                        {
+                            tracing::warn!("too many connections not accepted, resetting");
+                            sock.abort();
+                            self.pending_tcp_closes.push(*half_open);
+                            false
                         }
                         tcp::State::Established | tcp::State::CloseWait => {
                             // CLOSE-WAIT indicates the peer half-closed their socket - they closed
@@ -163,6 +220,11 @@ impl Netstack {
                         }
                         _ => {
                             tracing::warn!("half-open socket in unexpected state, dropping");
+                            // ThinkTerm (listener limits): gone from the stack too, not only
+                            // from the queue; upstream left it in the socket set, buffers and
+                            // all, for as long as the node ran.
+                            sock.abort();
+                            self.pending_tcp_closes.push(*half_open);
                             false
                         }
                     }
@@ -244,6 +306,8 @@ impl Netstack {
     #[tracing::instrument(skip_all)]
     pub(crate) fn pump_tcp_accept(&mut self) {
         for listener in self.tcp_listeners.values_mut() {
+            // ThinkTerm (listener limits)
+            listener.drop_gone_unaccepted(&mut self.socket_set, &mut self.pending_tcp_closes);
             let sock = self
                 .socket_set
                 .get_mut::<tcp::Socket>(listener.current_socket_handle);
@@ -262,6 +326,44 @@ impl Netstack {
                 tcp::State::Listen => {
                     tracing::trace!("listening");
                     continue;
+                }
+
+                // ThinkTerm (listener limits): no more than MAX_HALF_OPEN connections that
+                // nobody has accepted are kept, nor MAX_UNACCEPTED established ones waiting to
+                // be: each holds a socket and its buffers. Room for a new handshake is made by
+                // resetting the oldest one still unfinished; only when every one kept has
+                // finished its handshake, and waits for an accept, is the new one reset.
+                tcp::State::SynReceived if listener.half_open_queue.len() >= MAX_HALF_OPEN => {
+                    let unfinished = listener.half_open_queue.iter().position(|handle| {
+                        !matches!(
+                            self.socket_set.get::<tcp::Socket>(*handle).state(),
+                            tcp::State::Established | tcp::State::CloseWait
+                        )
+                    });
+                    match unfinished.and_then(|at| listener.half_open_queue.remove(at)) {
+                        Some(oldest) => {
+                            tracing::warn!("too many half-open connections, resetting the oldest");
+                            self.socket_set.get_mut::<tcp::Socket>(oldest).abort();
+                            self.pending_tcp_closes.push(oldest);
+                            listener
+                                .half_open_queue
+                                .push_back(listener.current_socket_handle);
+                        }
+                        None => {
+                            tracing::warn!("too many connections not accepted, resetting");
+                            self.socket_set
+                                .get_mut::<tcp::Socket>(listener.current_socket_handle)
+                                .abort();
+                            self.pending_tcp_closes.push(listener.current_socket_handle);
+                        }
+                    }
+                }
+                tcp::State::Established | tcp::State::CloseWait
+                    if listener.accept_queue.len() >= MAX_UNACCEPTED =>
+                {
+                    tracing::warn!("too many connections not accepted, resetting");
+                    sock.abort();
+                    self.pending_tcp_closes.push(listener.current_socket_handle);
                 }
 
                 tcp::State::SynReceived => {

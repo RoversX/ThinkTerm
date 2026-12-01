@@ -3,15 +3,17 @@ Patches to the vendored tailscale-rs crates
 
 What is here
 ------------
-The folders here -- tailscale, ts_runtime, ts_control, ts_netstack_smoltcp, ts_derp and
-ts_netmon -- are copies of the tailscale-rs crates of the same names, version 0.7.1 from
-crates.io, with ThinkTerm's changes on top. The root Cargo.toml points crates.io's versions at
-them ([patch.crates-io]) and keeps them out of the workspace (exclude). Every other
-tailscale-rs crate (ts_keys, ts_tunnel, ...) still comes from crates.io, held at the same
+The folders here -- tailscale, ts_runtime, ts_control, ts_netstack_smoltcp, ts_derp, ts_netmon,
+ts_tunnel and ts_dataplane -- are copies of the tailscale-rs crates of the same names, version
+0.7.1 from crates.io, with ThinkTerm's changes on top. The root Cargo.toml points crates.io's
+versions at them ([patch.crates-io]) and keeps them out of the workspace (exclude). Every other
+tailscale-rs crate (ts_keys, ts_noise, ...) still comes from crates.io, held at the same
 version by Cargo.lock.
 
 Only thinkterm-tailnet-engine/src/node.rs calls the library; the rest of ThinkTerm goes
-through it: thinkterm-tailnet on a desktop or a server, thinkterm-mobile on a phone.
+through it: thinkterm-tailnet on a desktop or a server, thinkterm-mobile on a phone. The one
+exception is ts_tunnel, WireGuard itself, which thinkterm-wireguard's engine also runs its
+tunnels on directly.
 
 merge-upstream.sh, beside this file, merges a new release into these copies (see Upgrading).
 
@@ -24,7 +26,8 @@ below:
 
 The whole difference from upstream, at any time, against a fresh copy of 0.7.1:
 
-    for c in tailscale ts_runtime ts_control ts_netstack_smoltcp ts_derp ts_netmon; do
+    for c in tailscale ts_runtime ts_control ts_netstack_smoltcp ts_derp ts_netmon ts_tunnel \
+             ts_dataplane; do
         curl -sL "https://static.crates.io/crates/$c/$c-0.7.1.crate" | tar xz -C /tmp
         diff -ru "/tmp/$c-0.7.1" "deps/tailscale-rs/$c"
     done
@@ -32,8 +35,8 @@ The whole difference from upstream, at any time, against a fresh copy of 0.7.1:
 Upstream files this copy does not carry (README.md, examples, tests, benches, Cargo.lock,
 Cargo.toml.orig, .cargo_vcs_info.json, and the rest of the repository the tailscale crate
 ships) show up as "Only in", and so do the LICENSE and PATENTS that ts_runtime, ts_control,
-ts_netstack_smoltcp, ts_derp and ts_netmon got from the tailscale crate, as they ship
-without them. All of that is expected.
+ts_netstack_smoltcp, ts_derp, ts_netmon, ts_tunnel and ts_dataplane got from the tailscale
+crate, as they ship without them. All of that is expected.
 
 The changes
 -----------
@@ -114,6 +117,16 @@ lost peers (ts_netstack_smoltcp)
     retrying forever. The change is in the crate's netcore module, which was the
     ts_netstack_smoltcp_core crate up to 0.6.1.
     Drop when: upstream sets a timeout and a keep-alive on its sockets.
+
+cancelled connects (ts_netstack_smoltcp)
+    The stack removes a pending TCP socket when the caller drops its connect request.
+    A successful reply keeps the socket pending until the stream constructor acknowledges
+    delivery, so cancellation also frees its buffers during that handoff (a connected one
+    is reset, so the other end does not keep it half open).
+    Used by: the WireGuard tunnels (thinkterm-wireguard), whose dials are given up when
+    another of a host's addresses answers first or whoever asked goes, and the tailnet's
+    node, for the same through it.
+    Drop when: upstream removes the socket of a connect nobody waits for any more.
 
 direct fallback (ts_runtime)
     A peer's direct path that stops answering is given up: once two probing rounds of
@@ -227,17 +240,59 @@ derp regions (ts_runtime)
     could put its transport in first, and out it went.
     Drop when: upstream's Multiderp outlives a region it gave up and starts it again.
 
-build (all six)
+listener limits (ts_netstack_smoltcp)
+    A listener keeps at most MAX_HALF_OPEN connections whose handshake has not finished, and
+    MAX_UNACCEPTED that are established and not accepted yet (64 each). Room for a new
+    handshake is made by resetting the oldest unfinished one; a new one is reset only when
+    every one kept has finished and waits for an accept, and one an accept would move past
+    MAX_UNACCEPTED is reset too. Connections their peers reset or closed before anyone accepted
+    them are closed and let go of before the counting. A half-open connection found timed out
+    or reset when an accept looks at it is reset and removed, and so is a connection accepted
+    for a caller gone by the time it was handed over. A socket reset so is removed once its RST
+    has gone out (drain_tcp_closes waits for smoltcp to forget the peer).
+    Used by: the ports the tailnet's node serves (SSH with --serve-ssh, `thinkterm tailnet
+    serve add`).
+    Drop when: upstream bounds its listeners' queues and removes the sockets it drops.
+
+handshake replay (ts_tunnel)
+    Handshake::respond takes an initiation only if its timestamp is newer than that of the
+    last one taken from the peer, and only if it comes more than HANDSHAKE_INITIATION_RATE
+    (20 ms) after it, as wireguard-go's ConsumeMessageInitiation does; one that is not is
+    dropped and changes nothing. Endpoint::restart_peer forgets a peer's sessions and any
+    handshake in flight but keeps that record, and its cookie; removing the peer and adding it
+    back resets both.
+    Used by: every handshake of the WireGuard tunnels and of the tailnet's node (through
+    ts_runtime); restart_peer by thinkterm-wireguard's engine (Wire::renew: `thinkterm
+    wireguard up`, and a server that has stopped answering).
+    Drop when: upstream records the timestamp, and keeps it when a peer's sessions are reset.
+
+return traffic (ts_dataplane)
+    The inbound packet filter lets in a TCP segment that is not a bare SYN (SYN without ACK)
+    whatever the tailnet's access rules say, as tailscaled's filter does ("tcp non-syn" in
+    runIn4 and runIn6): it carries on a connection, which no one can open without a SYN, and
+    the rules are for connections made to the node; a bare SYN, and everything that is not
+    TCP, is still the rules' to let in. Upstream held every packet to the rules by its
+    destination port and kept no connection state, so the SYN-ACK answering the node's own
+    connection, sent to its ephemeral port, was dropped wherever the rules let no peer reach
+    the node (anything but allow-all both ways), and the node could connect nowhere. The
+    filter's body moved into inbound_allowed for that, otherwise unchanged.
+    Used by: every connection the tailnet's node makes (SSH to a machine of the tailnet, the
+    desktop's and the phone's).
+    Drop when: upstream tracks connections, or lets return traffic in.
+
+build (all eight)
     #![doc = include_str!("../README.md")] became a one-line //! doc in the lib.rs of
-    ts_runtime, ts_control, ts_derp, ts_netmon and ts_netstack_smoltcp, and so did
+    ts_runtime, ts_control, ts_derp, ts_netmon, ts_netstack_smoltcp, ts_tunnel and
+    ts_dataplane, and so did
     include_str!("README.md") in ts_netstack_smoltcp's netcore/mod.rs and netsock/mod.rs: the
     READMEs are not vendored (the root .gitignore drops *.md). In Cargo.toml, tailscale loses
     its [[example]], [[test]] and [profile.*] sections, ts_netmon its [[example]] and [[test]]
     sections, ts_derp its [[example]] sections, and ts_netstack_smoltcp its [[example]],
     [[test]] and [[bench]] sections and its [dev-dependencies] (cargo will not test a crate
-    outside the workspace that has any): the vendored copy carries no examples, tests or
-    benches. Upstream's proptest module in ts_runtime/src/peer_tracker/peer_db.rs is switched
-    off, as proptest is not a dependency here.
+    outside the workspace that has any), and ts_tunnel its [[example]] section and its
+    [dev-dependencies]: the vendored copy carries no examples, tests or benches. Upstream's
+    proptest module in ts_runtime/src/peer_tracker/peer_db.rs and its property test in
+    ts_tunnel/src/replay.rs are switched off, as proptest is not a dependency here.
 
 Gone
 ----
@@ -256,9 +311,22 @@ Tests
 The additions above are called from thinkterm-tailnet, so losing one in a merge fails the
 build. The changes in behaviour have tests:
 
-    cargo test -p ts_runtime -p ts_control -p ts_netstack_smoltcp -p ts_derp --lib
+    cargo test -p ts_runtime -p ts_control -p ts_netstack_smoltcp -p ts_derp -p ts_tunnel \
+        -p ts_dataplane --lib
 
     lost peers      netcore::socket_impl::tcp::tests (connect and listen)
+    cancelled connects
+                    netcore::socket_impl::tcp::tests (a pending connect given up, a completed
+                    one nobody takes)
+    listener limits netcore::socket_impl::tcp::tests (bare SYNs past the most, then a real
+                    connection; connections nobody accepts, past the most; ones an
+                    accept would add to those waiting, past the most; ones gone
+                    before an accept; a reset kept while it cannot go out)
+    handshake replay
+                    handshake::tests (an older initiation, one too soon after the last);
+                    endpoint::tests (a replayed initiation, one replayed after a restart)
+    return traffic  return_traffic_tests in ts_dataplane (a SYN-ACK, a bare SYN, UDP, under
+                    rules that let nothing in)
     device info     node::tests
     sign-in state   control_runner::tests (the reason given, a machine not let in)
     no panic        env::tests
@@ -303,7 +371,7 @@ Upgrading
    `target_os = "macos"` in ts_netmon, new ones included, to make `target_vendor = "apple"`
    (ios). Cargo.toml is merged the same way; check that no section the build group removes
    came back.
-3. Bump the version: the six entries under [patch.crates-io] in the root Cargo.toml and the
+3. Bump the version: the eight entries under [patch.crates-io] in the root Cargo.toml and the
    two in thinkterm-tailnet-engine/Cargo.toml. The next cargo command (`cargo metadata
    --format-version 1 >/dev/null` will do) brings the other tailscale-rs crates in
    Cargo.lock to the same version; all tailscale-rs crates move together. Check that nothing

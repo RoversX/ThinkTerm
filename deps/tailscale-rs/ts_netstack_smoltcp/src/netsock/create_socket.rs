@@ -137,7 +137,8 @@ where
             },
         )?;
 
-        try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        try_response_as!(resp, tcp::stream::Response::Connected { handle, claim });
+        claim.send(())?; // ThinkTerm (cancelled connects)
 
         Ok(TcpStream::new(
             self.command_channel(),
@@ -162,7 +163,8 @@ where
             )
             .await?;
 
-        try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        try_response_as!(resp, tcp::stream::Response::Connected { handle, claim });
+        claim.send(())?; // ThinkTerm (cancelled connects)
 
         Ok(TcpStream::new(
             self.command_channel(),

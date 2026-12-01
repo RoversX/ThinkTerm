@@ -118,12 +118,15 @@ impl Netstack {
     #[tracing::instrument(skip_all)]
     pub(crate) fn drain_tcp_closes(&mut self) {
         self.pending_tcp_closes.retain(|&handle| {
-            let state = {
+            let (state, peer) = {
                 let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
+                (sock.state(), sock.remote_endpoint())
             };
 
-            let should_remove = state == tcp::State::Closed;
+            // ThinkTerm (listener limits): an aborted socket is CLOSED at once, its RST still to
+            // go out with the next egress; smoltcp forgets the peer once it has. Removed before,
+            // when that egress could not send yet, it left the far end holding the connection.
+            let should_remove = state == tcp::State::Closed && peer.is_none();
             if should_remove {
                 self.socket_set.remove(handle);
             }
@@ -138,7 +141,10 @@ impl Netstack {
         match sock.state() {
             tcp::State::Established => {
                 tracing::trace!("connection succeeded");
-                TcpStreamResponse::Connected { handle }.into()
+                // ThinkTerm (cancelled connects). Track ownership across the reply channel.
+                let (claim, claimed) = flume::bounded(1);
+                self.unclaimed_tcp.push((handle, claimed));
+                TcpStreamResponse::Connected { handle, claim }.into()
             }
 
             tcp::State::SynReceived | tcp::State::SynSent => Response::WouldBlock {

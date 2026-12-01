@@ -1,0 +1,20 @@
+//! A secure packet tunnel over UDP: WireGuard.
+// ThinkTerm (build): was `#![doc = include_str!("../README.md")]`; the README is not vendored.
+
+mod config;
+mod endpoint;
+mod handshake;
+mod ids;
+mod macs;
+mod messages;
+mod queue;
+mod replay;
+mod session;
+mod time;
+
+pub use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
+
+pub use crate::{
+    config::{PeerConfig, PeerId, Psk},
+    endpoint::{Endpoint, Event, EventResult, RecvResult, SendResult},
+};

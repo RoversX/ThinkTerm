@@ -96,6 +96,8 @@ pub enum Response {
     Connected {
         /// Handle for the newly created socket.
         handle: SocketHandle,
+        /// ThinkTerm (cancelled connects). Acknowledge delivery when taking ownership.
+        claim: flume::Sender<()>,
     },
 
     /// Sent `n` bytes over the connection
@@ -126,7 +128,7 @@ impl From<Response> for command::Response {
 impl Debug for Response {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Connected { handle } => {
+            Self::Connected { handle, .. } => {
                 f.debug_struct("Connected").field("handle", handle).finish()
             }
             Self::Sent { n } => f.debug_struct("Sent").field("n", n).finish(),

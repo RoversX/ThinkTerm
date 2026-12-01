@@ -57,6 +57,10 @@ pub struct Netstack {
     /// graceful shutdown.
     pending_tcp_closes: Vec<SocketHandle>,
 
+    /// ThinkTerm (cancelled connects). A reply may still be buffered when the dial is cancelled.
+    /// Each socket stays ours until the caller takes its handle.
+    unclaimed_tcp: Vec<(SocketHandle, flume::Receiver<()>)>,
+
     /// Active TCP listeners.
     ///
     /// These are registered here so that they can be polled to accept incoming connections
@@ -106,6 +110,7 @@ impl Netstack {
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
+            unclaimed_tcp: Vec::new(),
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
         }
@@ -200,6 +205,12 @@ impl Netstack {
         }: Request,
     ) {
         if resp.is_disconnected() && !complete_if_channel_dropped {
+            // ThinkTerm (cancelled connects). A pending connect already owns this handle.
+            if let (Command::TcpStream(tcp::stream::Command::Connect { .. }), Some(handle)) =
+                (&command, handle)
+            {
+                self.socket_set.remove(handle);
+            }
             tracing::trace!("caller channel dropped, bail");
             return;
         }
@@ -229,6 +240,17 @@ impl Netstack {
 
                 if let Err(resp) = resp.send(otherwise) {
                     tracing::debug!(resp = ?resp.0, "response channel closed");
+                    // ThinkTerm (listener limits): a connection accepted for a caller gone by
+                    // the time it is handed over belongs to no one: reset and removed, rather
+                    // than left in the stack with its buffers for good.
+                    if let Response::TcpListen(tcp::listen::Response::Accepted { handle, .. }) =
+                        resp.0
+                    {
+                        self.socket_set
+                            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
+                            .abort();
+                        self.pending_tcp_closes.push(handle);
+                    }
                 }
             }
         }
@@ -449,6 +471,21 @@ impl Netstack {
     /// Calls [`Netstack::pump_blocked_commands`] and [`Netstack::pump_tcp_accept`].
     #[tracing::instrument(skip_all, level = "trace")]
     fn pump_waiters(&mut self) {
+        // ThinkTerm (cancelled connects). Only a delivered stream takes the handle.
+        self.unclaimed_tcp
+            .retain(|(handle, claimed)| match claimed.try_recv() {
+                Ok(()) => false,
+                Err(flume::TryRecvError::Empty) => true,
+                Err(flume::TryRecvError::Disconnected) => {
+                    // Reset, not just forgotten: connected, the far end
+                    // would hold it open. Removed once the reset is out.
+                    self.socket_set
+                        .get_mut::<smoltcp::socket::tcp::Socket>(*handle)
+                        .abort();
+                    self.pending_tcp_closes.push(*handle);
+                    false
+                }
+            });
         // Pump accept first, then commands: blocked commands will have tried to run once, so they
         // will have created any listeners already (i.e. they can't affect the TCP accept loop).
         // Accepts however can unblock waiting commands.

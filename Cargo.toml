@@ -493,3 +493,13 @@ ts_derp = {path="deps/tailscale-rs/ts_derp", version="0.7.1"}
 # for macOS and iOS both, with the workspace's tokio, older than the 1.53.3
 # upstream's monitor needs there ("older tokio" in PATCHES.txt).
 ts_netmon = {path="deps/tailscale-rs/ts_netmon", version="0.7.1"}
+# Vendored so that a handshake initiation is acted on once, as WireGuard's other
+# implementations do ("handshake replay" in PATCHES.txt). The WireGuard tunnels
+# and the tailnet's node both run on it.
+ts_tunnel = {path="deps/tailscale-rs/ts_tunnel", version="0.7.1"}
+# Vendored so that the answers to the node's own connections come in, as
+# tailscaled lets them: upstream holds every packet to the tailnet's access
+# rules by its destination port, so a SYN-ACK to the node's ephemeral port
+# was dropped wherever the rules let no peer reach the node ("return
+# traffic" in PATCHES.txt).
+ts_dataplane = {path="deps/tailscale-rs/ts_dataplane", version="0.7.1"}
