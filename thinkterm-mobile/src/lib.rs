@@ -811,8 +811,10 @@ impl Core {
     }
 
     /// One of the App's views as JSON: "tabs", "threads", "tree",
-    /// "sidebar", "navs", "status", "layout" or "strings", made while the
-    /// caller waits; "null" while there is no App. `views` does not wait.
+    /// "sidebar", "navs", "status", "layout", "strings", or
+    /// "subtasks:<pane>" (every sub-task of the program in that pane),
+    /// made while the caller waits; "null" while there is no App. `views`
+    /// does not wait.
     pub fn view(&self, name: String) -> String {
         let (reply, ack) = mpsc::channel();
         if self.tx.send(core::Cmd::View { name, reply }).is_err() {

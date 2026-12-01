@@ -139,6 +139,14 @@ pub struct ChatView {
     pub since: Option<u64>,
     /// While it works: what it is doing ("Writing", "Running cargo test").
     pub busy: Option<String>,
+    /// While it works, or its turn is on its way: words the phone says it
+    /// by instead, one after another a few seconds each
+    /// (`chat-busy-words`). Empty otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub busy_words: Vec<String>,
+    /// The command it runs, while it runs one: said after the word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_detail: Option<String>,
     /// Said when the conversation was picked among several.
     pub guessed: Option<String>,
     pub rows: Vec<Row>,
@@ -1022,19 +1030,28 @@ impl Chat {
             .filter(|id| self.writing.contains(*id))
             .map(str::to_string)
             .collect();
+        let running = match self.items.last() {
+            Some(Item::Command {
+                command,
+                status: Status::Running,
+                looks,
+                ..
+            }) if looks.is_empty() && state == "working" => Some(short_command(command)),
+            _ => None,
+        };
+        let busy_words = if state == "working" || (state == "idle" && self.turn_coming()) {
+            busy_words()
+        } else {
+            Vec::new()
+        };
         let busy = match state {
-            "working" => Some(match self.items.last() {
-                Some(Item::Command {
-                    command,
-                    status: Status::Running,
-                    looks,
-                    ..
-                }) if looks.is_empty() => {
+            "working" => Some(match &running {
+                Some(command) => {
                     let mut args = FluentArgs::new();
-                    args.set("command", short_command(command));
+                    args.set("command", command.clone());
                     tr_args("chat-running", &args)
                 }
-                _ => tr("chat-writing"),
+                None => tr("chat-writing"),
             }),
             // On its way again with the conversation on show: said at its
             // end, not only in the bar.
@@ -1057,6 +1074,8 @@ impl Chat {
             // How long it has worked: said with what it does.
             since: self.since.filter(|_| state == "working"),
             busy,
+            busy_words,
+            busy_detail: running,
             guessed,
             rows,
             more: self.more,
@@ -2314,6 +2333,17 @@ pub fn display_name(agent: &str) -> String {
     }
 }
 
+/// The words a busy chat is said by in turn (`chat-busy-words`, split at
+/// `|`), in the person's language.
+fn busy_words() -> Vec<String> {
+    tr("chat-busy-words")
+        .split('|')
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// The first line of a command, cut short.
 fn short_command(command: &str) -> String {
     let line = command.lines().next().unwrap_or_default().trim();
@@ -2656,6 +2686,9 @@ mod tests {
         assert!(matches!(&rows[0], Row::Fold { icon: "look", id, .. } if id == "c1"));
         assert!(matches!(&rows[1], Row::Fold { icon: "run", state: "running", .. }));
         assert!(view.busy.is_some());
+        // Said by the words of its language in turn, and what it runs.
+        assert!(view.busy_words.len() > 1, "{:?}", view.busy_words);
+        assert_eq!(view.busy_detail.as_deref(), Some("cargo test"));
 
         chat.apply(Ev::State {
             state: AgentState::Idle,
@@ -2667,6 +2700,7 @@ mod tests {
         };
         assert!(matches!(&rows[1], Row::Fold { state: "stopped", .. }));
         assert!(view.busy.is_none() && !view.can_stop);
+        assert!(view.busy_words.is_empty() && view.busy_detail.is_none());
     }
 
     #[test]

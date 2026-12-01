@@ -1997,6 +1997,8 @@ chat-loading-after-turn = 等 { $agent } 这一轮做完就连上
 chat-loading-after-field = 等 { $agent } 的输入框空了就连上（里面打的字不会动）
 chat-loading-after-screen = 等 { $agent } 回到输入框就连上
 chat-writing = 正在写
+# Said one after another while an agent works, split at "|".
+chat-busy-words = 炼丹中|捣鼓中|憋大招中|敲键盘中|熬汤中|磨刀中|挠头中|翻箱倒柜中|施法中|冒烟中|搬砖中|绣花中|拧螺丝中|调音中|翻日志中|泡茶中|打磨中|解毛线中|喂仓鼠中|擦眼镜中|画图纸中|撸袖子中|对暗号中|折纸飞机中
 chat-thought = 思考过程
 chat-looked = 看了 { $files } 个文件
 chat-searched = 搜了 { $searches } 次

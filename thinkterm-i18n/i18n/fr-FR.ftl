@@ -2046,6 +2046,8 @@ chat-loading-after-turn = Se connecte quand { $agent } aura fini son tour
 chat-loading-after-field = Se connecte quand le champ de { $agent } sera vide — ce qui y est tapé reste tel quel
 chat-loading-after-screen = Se connecte quand { $agent } sera revenu à son invite
 chat-writing = Écrit
+# Said one after another while an agent works, split at "|".
+chat-busy-words = Je bricole|Je démêle|Je fouille|Je taille|Je polis|Je jongle|Je gribouille|Je secoue les câbles|Je taille les crayons|Je nourris le hamster|Je chauffe les lampes|Je compte les points-virgules|Je chasse les bugs|Je touille la marmite|Je lis le marc de café|Je bats les cartes|Je huile les rouages|Je tricote|J’accorde les cordes|Je ponce les bords|Je tisse|Je complote|Je scrute les logs|Je plie des avions en papier
 chat-thought = Réflexion
 chat-looked = { $files ->
     [one] 1 fichier consulté

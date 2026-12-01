@@ -2052,6 +2052,8 @@ chat-loading-after-turn = Connects once { $agent } finishes its turn
 chat-loading-after-field = Connects once { $agent }’s input is empty — what is typed there stays as it is
 chat-loading-after-screen = Connects once { $agent } is back at its prompt
 chat-writing = Writing
+# Said one after another while an agent works, split at "|".
+chat-busy-words = Tinkering|Untangling|Rummaging|Whittling|Polishing|Juggling|Doodling|Wiggling cables|Sharpening pencils|Feeding the hamster|Warming up the tubes|Counting semicolons|Chasing bugs|Stirring the pot|Reading the tea leaves|Shuffling cards|Oiling the gears|Knitting|Tuning the strings|Sanding the edges|Weaving|Plotting|Squinting at logs|Folding paper planes
 chat-thought = Thinking
 chat-looked = { $files ->
     [one] Looked at 1 file

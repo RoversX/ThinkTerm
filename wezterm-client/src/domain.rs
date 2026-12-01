@@ -24,6 +24,86 @@ use wezterm_term::TerminalSize;
 
 const MIN_PUSH_RESYNC_GAP: Duration = Duration::from_millis(500);
 
+/// How long after a reattach the agents and programs are asked for once
+/// more (see `reattach`).
+const REATTACH_RECHECK: Duration = Duration::from_secs(4);
+
+/// What the server last said of each remote pane -- its agent's status, its
+/// program -- by remote pane id, and in what order: each push is numbered.
+/// Pushes and snapshots asked for (`fetch_agent_statuses`) are applied in
+/// tasks of their own, either one first; a snapshot does not undo a push
+/// that came while it was on its way, which is the later word, nor one asked
+/// for after it (a reattach's second look beside a resync, say), which the
+/// server answered later.
+struct RemoteMirror<T> {
+    latest: HashMap<PaneId, T>,
+    pushes: u64,
+    /// The number of each pane's last push.
+    pushed: HashMap<PaneId, u64>,
+    /// Where the pushes stood when the latest snapshot taken was asked for.
+    applied: u64,
+}
+
+impl<T> Default for RemoteMirror<T> {
+    fn default() -> Self {
+        Self {
+            latest: HashMap::new(),
+            pushes: 0,
+            pushed: HashMap::new(),
+            applied: 0,
+        }
+    }
+}
+
+impl<T: Clone> RemoteMirror<T> {
+    /// A push for `pane`: what it says now, or nothing (`None`).
+    fn record(&mut self, pane: PaneId, value: Option<T>) {
+        self.pushes += 1;
+        self.pushed.insert(pane, self.pushes);
+        match value {
+            Some(value) => self.latest.insert(pane, value),
+            None => self.latest.remove(&pane),
+        };
+    }
+
+    fn get(&self, pane: PaneId) -> Option<T> {
+        self.latest.get(&pane).cloned()
+    }
+
+    fn clear(&mut self) {
+        self.latest.clear();
+        self.pushed.clear();
+    }
+
+    /// Where the pushes stand: taken before a snapshot is asked for.
+    fn mark(&self) -> u64 {
+        self.pushes
+    }
+
+    /// `snapshot`, asked for at `mark`, as what the server says now, but
+    /// for the panes pushed since: their push stands. Gives that back. One
+    /// asked for before a snapshot taken already is older than it, and is
+    /// not taken: what stands is given back as it is.
+    fn take_snapshot(&mut self, mut snapshot: HashMap<PaneId, T>, mark: u64) -> HashMap<PaneId, T> {
+        if mark < self.applied {
+            return self.latest.clone();
+        }
+        self.applied = mark;
+        for (pane, at) in &self.pushed {
+            if *at > mark {
+                match self.latest.get(pane) {
+                    Some(value) => snapshot.insert(*pane, value.clone()),
+                    None => snapshot.remove(pane),
+                };
+            }
+        }
+        // Older pushes count for no snapshot asked for from now on.
+        self.pushed.retain(|_, at| *at > mark);
+        self.latest = snapshot.clone();
+        snapshot
+    }
+}
+
 async fn with_attach_timeout<T>(
     operation: impl Future<Output = anyhow::Result<T>>,
     timeout: Duration,
@@ -976,9 +1056,9 @@ pub struct ClientInner {
     /// (`ClientPane::new`), which closes the attach-time hole where the
     /// cold-start fetch ran before the panes existed and the push path
     /// had nothing to deliver to — each side assumed the other covered it.
-    remote_agent_statuses: Mutex<HashMap<PaneId, thinkterm_proto::AgentStatus>>,
+    remote_agent_statuses: Mutex<RemoteMirror<thinkterm_proto::AgentStatus>>,
     /// The same, for the program leading each remote pane's terminal.
-    remote_foreground_programs: Mutex<HashMap<PaneId, thinkterm_proto::ForegroundProgram>>,
+    remote_foreground_programs: Mutex<RemoteMirror<thinkterm_proto::ForegroundProgram>>,
     /// Remote panes whose KillPane is on its way. A resync that lands in
     /// between must not mirror them back: the local mirror is gone already,
     /// and a fresh one would get a window of its own.
@@ -1243,15 +1323,10 @@ impl ClientInner {
         remote_pane_id: PaneId,
         status: Option<thinkterm_proto::AgentStatus>,
     ) {
-        let mut map = self.remote_agent_statuses.lock().unwrap();
-        match status.filter(|s| s.within_budget()) {
-            Some(status) => {
-                map.insert(remote_pane_id, status);
-            }
-            None => {
-                map.remove(&remote_pane_id);
-            }
-        }
+        self.remote_agent_statuses
+            .lock()
+            .unwrap()
+            .record(remote_pane_id, status.filter(|s| s.within_budget()));
     }
 
     /// The last status the server reported for a remote pane, if any.
@@ -1262,8 +1337,7 @@ impl ClientInner {
         self.remote_agent_statuses
             .lock()
             .unwrap()
-            .get(&remote_pane_id)
-            .cloned()
+            .get(remote_pane_id)
     }
 
     /// Record one foreground program into the remote-keyed snapshot, on
@@ -1273,15 +1347,10 @@ impl ClientInner {
         remote_pane_id: PaneId,
         program: Option<thinkterm_proto::ForegroundProgram>,
     ) {
-        let mut map = self.remote_foreground_programs.lock().unwrap();
-        match program.filter(|program| program.within_budget()) {
-            Some(program) => {
-                map.insert(remote_pane_id, program);
-            }
-            None => {
-                map.remove(&remote_pane_id);
-            }
-        }
+        self.remote_foreground_programs.lock().unwrap().record(
+            remote_pane_id,
+            program.filter(|program| program.within_budget()),
+        );
     }
 
     /// The last foreground program the server reported for a remote pane.
@@ -1292,8 +1361,7 @@ impl ClientInner {
         self.remote_foreground_programs
             .lock()
             .unwrap()
-            .get(&remote_pane_id)
-            .cloned()
+            .get(remote_pane_id)
     }
 
     pub fn remote_to_local_pane_id(&self, remote_pane_id: PaneId) -> Option<TabId> {
@@ -1879,8 +1947,8 @@ impl ClientInner {
             remote_to_local_window: Mutex::new(HashMap::new()),
             remote_to_local_tab: Mutex::new(HashMap::new()),
             remote_to_local_pane: Mutex::new(HashMap::new()),
-            remote_agent_statuses: Mutex::new(HashMap::new()),
-            remote_foreground_programs: Mutex::new(HashMap::new()),
+            remote_agent_statuses: Mutex::new(RemoteMirror::default()),
+            remote_foreground_programs: Mutex::new(RemoteMirror::default()),
             pending_kills: Mutex::new(HashSet::new()),
             remote_viewports: Mutex::new(HashMap::new()),
             remote_access: Mutex::new(None),
@@ -3422,6 +3490,31 @@ impl ClientDomain {
         if let Err(err) = client.fetch_foreground_programs().await {
             log::warn!("failed to fetch foreground programs on reattach: {err:#}");
         }
+        // And once more a little later. Pushes are handled in tasks of
+        // their own, so one sent after this snapshot can be applied before
+        // it and be overwritten by the older value; nothing corrects that
+        // until the status next changes, which an agent left idle -- a
+        // Codex waiting since before the machine slept -- may not do for
+        // hours: its card and its row stay gone.
+        promise::spawn::spawn(async move {
+            smol::Timer::after(REATTACH_RECHECK).await;
+            let Some(domain) = Mux::get().get_domain(domain_id) else {
+                return;
+            };
+            let Some(client) = domain.downcast_ref::<ClientDomain>() else {
+                return;
+            };
+            if client.connection_generation() != Some(connection_generation) {
+                return;
+            }
+            if let Err(err) = client.fetch_agent_statuses().await {
+                log::debug!("agent statuses after reattach: {err:#}");
+            }
+            if let Err(err) = client.fetch_foreground_programs().await {
+                log::debug!("foreground programs after reattach: {err:#}");
+            }
+        })
+        .detach();
 
         if server_replaced && !host_replaced {
             let active_remote_tabs = replacement_session
@@ -3847,29 +3940,37 @@ impl ClientDomain {
     /// exited while this client was disconnected does not survive as a
     /// phantom.
     ///
-    /// Ordering caveat: this snapshot can interleave with live pushes in
-    /// either direction and briefly apply an older value. It converges
-    /// because every server-side mutation of a published status enqueues
-    /// its own trailing AgentStatusChanged on the same dispatch channel
-    /// (the one deliberate exception, the PaneRemoved eviction, is always
-    /// followed by the PaneRemoved PDU itself). Any future silent registry
-    /// mutation without a paired PDU would make a stale snapshot permanent.
+    /// Ordering: this snapshot can interleave with live pushes in either
+    /// direction. Every server-side mutation of a published status enqueues
+    /// its own trailing AgentStatusChanged on the same dispatch channel (the
+    /// one deliberate exception, the PaneRemoved eviction, is always
+    /// followed by the PaneRemoved PDU itself), and a pane pushed while the
+    /// snapshot was on its way keeps that push (`RemoteMirror`) rather than
+    /// the snapshot's older word. `reattach` asks again a few seconds later
+    /// besides. Any future silent registry mutation without a paired PDU
+    /// would make a stale snapshot permanent.
     pub async fn fetch_agent_statuses(&self) -> anyhow::Result<()> {
         let inner = self
             .inner()
             .ok_or_else(|| anyhow!("domain is not attached"))?;
+        let asked = inner.remote_agent_statuses.lock().unwrap().mark();
         let response = inner.client.get_agent_statuses().await?;
         // Retain the snapshot keyed by *remote* pane id before any local
         // mapping is attempted: on attach this fetch typically runs while
         // the mirrors are still being materialized, and a status that
         // cannot map yet must wait for its pane (`ClientPane::new` seeds
-        // from this map), not evaporate.
-        let remote: std::collections::HashMap<PaneId, thinkterm_proto::AgentStatus> = response
+        // from this map), not evaporate. A pane pushed while it was on its
+        // way keeps the push (`RemoteMirror::take_snapshot`).
+        let snapshot: std::collections::HashMap<PaneId, thinkterm_proto::AgentStatus> = response
             .statuses
             .into_iter()
             .map(|entry| (entry.pane_id, entry.status))
             .collect();
-        *inner.remote_agent_statuses.lock().unwrap() = remote.clone();
+        let remote = inner
+            .remote_agent_statuses
+            .lock()
+            .unwrap()
+            .take_snapshot(snapshot, asked);
         let mut desired: std::collections::HashMap<PaneId, thinkterm_proto::AgentStatus> = remote
             .into_iter()
             .filter_map(|(remote_pane, status)| {
@@ -3911,14 +4012,19 @@ impl ClientDomain {
         let inner = self
             .inner()
             .ok_or_else(|| anyhow!("domain is not attached"))?;
+        let asked = inner.remote_foreground_programs.lock().unwrap().mark();
         let response = inner.client.get_foreground_programs().await?;
-        let remote: std::collections::HashMap<PaneId, thinkterm_proto::ForegroundProgram> =
+        let snapshot: std::collections::HashMap<PaneId, thinkterm_proto::ForegroundProgram> =
             response
                 .programs
                 .into_iter()
                 .map(|entry| (entry.pane_id, entry.program))
                 .collect();
-        *inner.remote_foreground_programs.lock().unwrap() = remote.clone();
+        let remote = inner
+            .remote_foreground_programs
+            .lock()
+            .unwrap()
+            .take_snapshot(snapshot, asked);
         let mut desired: std::collections::HashMap<PaneId, thinkterm_proto::ForegroundProgram> =
             remote
                 .into_iter()
@@ -7417,5 +7523,60 @@ mod attach_deadline_tests {
                 7
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod remote_mirror_tests {
+    use super::RemoteMirror;
+    use std::collections::HashMap;
+
+    /// A snapshot asked for before a push and answered after it does not
+    /// undo the push; panes it was not pushed for take the snapshot's word.
+    #[test]
+    fn a_push_while_a_snapshot_is_on_its_way_stands() {
+        let mut mirror = RemoteMirror::default();
+        mirror.record(1, Some("working"));
+        mirror.record(2, Some("working"));
+        let asked = mirror.mark();
+        // Pane 1 finishes, pane 2 goes, while the snapshot is on its way;
+        // the snapshot was made before either.
+        mirror.record(1, Some("done"));
+        mirror.record(2, None);
+        let snapshot = HashMap::from([(1, "working"), (2, "working"), (3, "blocked")]);
+        let taken = mirror.take_snapshot(snapshot, asked);
+        assert_eq!(taken, HashMap::from([(1, "done"), (3, "blocked")]));
+        assert_eq!(mirror.get(1), Some("done"));
+        assert_eq!(mirror.get(2), None);
+
+        // A snapshot asked for after them is the server's word for all.
+        let asked = mirror.mark();
+        let taken = mirror.take_snapshot(HashMap::from([(1, "idle")]), asked);
+        assert_eq!(taken, HashMap::from([(1, "idle")]));
+    }
+
+    /// Two snapshots on their way at once, the later one answered first: the
+    /// earlier one, older, does not undo it, nor a push between them.
+    #[test]
+    fn an_older_snapshot_answered_last_is_not_taken() {
+        let mut mirror = RemoteMirror::default();
+        mirror.record(1, Some("working"));
+        let first = mirror.mark();
+        mirror.record(1, Some("done"));
+        mirror.record(2, None);
+        let second = mirror.mark();
+        let taken = mirror.take_snapshot(HashMap::from([(1, "done"), (3, "idle")]), second);
+        assert_eq!(taken, HashMap::from([(1, "done"), (3, "idle")]));
+        let late = mirror.take_snapshot(
+            HashMap::from([(1, "working"), (2, "working"), (3, "idle")]),
+            first,
+        );
+        assert_eq!(
+            late,
+            HashMap::from([(1, "done"), (3, "idle")]),
+            "as it stood"
+        );
+        assert_eq!(mirror.get(1), Some("done"));
+        assert_eq!(mirror.get(2), None);
     }
 }

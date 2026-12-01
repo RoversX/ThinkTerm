@@ -205,7 +205,8 @@ struct RightPanel: View {
     }
 
     /// An agent's state as the thread's whose mark stands for it.
-    private static func status(_ state: String) -> String {
+    /// The mark a state of an agent or a sub-task is drawn with.
+    static func status(_ state: String) -> String {
         switch state {
         case "working": return "Running"
         case "blocked": return "NeedsAttention"

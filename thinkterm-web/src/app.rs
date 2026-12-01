@@ -2322,6 +2322,11 @@ impl<P: Platform, L: Link> App<P, L> {
         self.sync_frame_control();
         self.refresh_status();
         self.request_frame();
+        // What changed while the socket was down was pushed to nobody: the
+        // tree, which agent runs where and the programs are asked for
+        // again, as the desktop does on a reattach, or a thread's agent
+        // stays gone until its pane next changes.
+        self.fetch_tree();
     }
 
     fn focused_placement(inner: &Inner<P, L>) -> Option<crate::layout::PanePlacement> {
@@ -5392,6 +5397,11 @@ impl<P: Platform, L: Link> App<P, L> {
         let tabs = Self::panel_tabs(&inner);
         let labeled = crate::agents::labeled(&tabs);
         crate::agents::AgentsView { rows, summary, tabs, active: inner.right_panel.clone(), labeled }
+    }
+
+    /// Every sub-task the program in `pane` reported (`agents::all_subtasks`).
+    pub fn subtasks_view(&self, pane: PaneId) -> Vec<crate::agents::AgentSubtask> {
+        crate::agents::all_subtasks(&self.inner.borrow().tree, pane)
     }
 
     fn panel_tabs(inner: &Inner<P, L>) -> Vec<crate::agents::PanelTab> {

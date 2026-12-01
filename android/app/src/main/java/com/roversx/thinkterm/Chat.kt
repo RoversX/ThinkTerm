@@ -107,6 +107,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.ImageBitmap
@@ -207,6 +208,10 @@ data class ChatView(
     val stateLabel: String,
     val since: Long?,
     val busy: String?,
+    /// While it works: words said one after another instead of `busy`.
+    val busyWords: List<String> = emptyList(),
+    /// The command it runs, while it runs one.
+    val busyDetail: String? = null,
     val guessed: String?,
     val rows: List<ChatRow>,
     val more: Boolean,
@@ -433,6 +438,8 @@ object ChatViews {
             stateLabel = o.optString("state_label"),
             since = o.optLongOrNull("since"),
             busy = o.optStringOrNull("busy"),
+            busyWords = o.optJSONArray("busy_words").strings(),
+            busyDetail = o.optStringOrNull("busy_detail"),
             guessed = o.optStringOrNull("guessed"),
             rows = o.optJSONArray("rows").objects().mapNotNull(::row),
             more = o.optBoolean("more"),
@@ -753,6 +760,12 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         if (streaming) all else all.filter { it !is ChatRow.Text || it.id !in chat?.writing.orEmpty() }
     }
     val last = rows.lastOrNull()
+    // The line the agent's sub-tasks fold into, the list's last item while
+    // there are any; it comes and goes with no row of the chat's changing.
+    val subtasks = chat?.let { shown -> model.agents?.rows?.firstOrNull { it.pane == shown.pane } }
+        ?.subtasksSummary.orEmpty()
+    // Past the last row: the busy line, and the sub-tasks' line.
+    val after = (if (chat?.busy != null) 1 else 0) + (if (chat != null && subtasks.isNotEmpty()) 1 else 0)
     var opened by remember(target.pane) { mutableStateOf(false) }
     // Just said something: what comes of it is shown, wherever the person was.
     var follow by remember(target.pane) { mutableStateOf(false) }
@@ -772,7 +785,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     }
     // Also when what is under the list grows (a question, the keyboard):
     // the end stays above it.
-    LaunchedEffect(rows.size, last, chat?.busy, chat?.loadingOlder, footPx) {
+    LaunchedEffect(rows.size, last, chat?.busy, chat?.loadingOlder, footPx, subtasks.isNotEmpty()) {
         if (rows.isEmpty()) return@LaunchedEffect
         // The list's items as composed below: what goes before the rows,
         // the rows, and the line after them.
@@ -794,7 +807,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                 follow = false
                 // To the end of the last row, however much taller than the
                 // screen it is: the list stops where its content does.
-                list.scrollToItem(before + rows.size - 1 + (if (chat?.busy != null) 1 else 0), TO_THE_END)
+                list.scrollToItem(before + rows.size - 1 + after, TO_THE_END)
             }
         } finally {
             // Shown from here on: it opens at its end, not at its start for
@@ -822,7 +835,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     val toEnd by rememberUpdatedState(suspend {
         if (reading && !list.isScrollInProgress && rows.isNotEmpty()) {
             val before = (if (chat?.more == true) 1 else 0) + (if (chat?.guessed != null) 1 else 0)
-            list.scrollToItem(before + rows.size - 1 + (if (chat?.busy != null) 1 else 0), TO_THE_END)
+            list.scrollToItem(before + rows.size - 1 + after, TO_THE_END)
         }
     })
     LaunchedEffect(target.pane, wanted, chat?.writing, reveal.wakes, streaming, still) {
@@ -988,8 +1001,16 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             }
             chat?.busy?.let { busy ->
                 item(key = "tt:busy") {
-                    Box(Modifier.animateItem(fadeInSpec = tween(220), placementSpec = null, fadeOutSpec = null)) { Busy(busy, chat.since, secondary) }
+                    Box(Modifier.animateItem(fadeInSpec = tween(220), placementSpec = null, fadeOutSpec = null)) {
+                        Busy(busy, chat.busyWords, chat.busyDetail, chat.since, secondary, dark)
+                    }
                 }
+            }
+            // Only while there are sub-tasks: an empty item would still
+            // take a gap of the list's spacing, and going, it takes the
+            // sheet's open flag with it.
+            if (chat != null && subtasks.isNotEmpty()) {
+                item(key = "tt:subtasks") { SubtasksLine(model, chat.pane, subtasks, dark, secondary) }
             }
         }
         }
@@ -2064,8 +2085,16 @@ private fun CopyButton(tint: Color, size: Dp, onCopy: () -> Unit) {
 /// moving, a fraction of the screen's rate.
 private const val BUSY_FPS = 30
 
+/// How long each busy word is said, and how long its colour takes to come.
+private const val BUSY_WORD_SECS = 4.0
+private const val BUSY_COLOR_SECS = 1.2
+
+/// While it works: a word for it, the next one every few seconds
+/// (`words`), turning from the text's colour to orange to blue and back;
+/// what it runs after it, and how long it has been at it at the end.
+/// Without words -- while it reconnects -- what it is doing, by dots.
 @Composable
-private fun Busy(text: String, since: Long?, secondary: Color) {
+private fun Busy(text: String, words: List<String>, detail: String?, since: Long?, secondary: Color, dark: Boolean) {
     val now by produceState(System.currentTimeMillis() / 1000) {
         while (true) {
             delay(1000)
@@ -2087,6 +2116,66 @@ private fun Busy(text: String, since: Long?, secondary: Color) {
             withFrameMillis { }
             value = (System.nanoTime() - start) / 1_000_000
         }
+    }
+    if (words.isNotEmpty()) {
+        // Read so that each tick and second draws it again.
+        @Suppress("UNUSED_VARIABLE") val ticks = clock + now
+        val ink = LocalChrome.current.ink
+        val elapsed = (System.currentTimeMillis() / 1000.0 - (since ?: 0L)).coerceAtLeast(0.0)
+        val step = (elapsed / BUSY_WORD_SECS).toInt()
+        val into = elapsed - step * BUSY_WORD_SECS
+        // Each turn starts on a word of its own and keeps to its order.
+        val first = ((since ?: 0L) % words.size).toInt()
+        val word = words[(first + if (still) 0 else step) % words.size]
+        val colors = listOf(
+            ink,
+            if (dark) Color(0xFFFF9F0A) else Color(0xFFFF9500),
+            if (dark) Color(0xFF0A84FF) else Color(0xFF007AFF),
+        )
+        val color = when {
+            still -> ink
+            step > 0 && into < BUSY_COLOR_SECS ->
+                lerp(colors[(step - 1) % colors.size], colors[step % colors.size], (into / BUSY_COLOR_SECS).toFloat())
+            else -> colors[step % colors.size]
+        }
+        // The new word comes in rather than jumps in.
+        val shown = if (still || step == 0) 1f else (0.2 + into / 0.35).toFloat().coerceAtMost(1f)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            var wide by remember { mutableIntStateOf(1) }
+            val at = (-0.4f + 1.8f * (clock % 1800) / 1800f) * wide
+            val brush = Brush.horizontalGradient(
+                listOf(color, lerp(color, ink, 0.6f), color),
+                startX = at - wide * 0.25f,
+                endX = at + wide * 0.25f,
+            )
+            Text(
+                "$word…",
+                style = if (still) TextStyle(color = color, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                else TextStyle(brush = brush, fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+                maxLines = 1,
+                modifier = Modifier.graphicsLayer { alpha = shown }.onSizeChanged { wide = it.width.coerceAtLeast(1) },
+            )
+            // What it runs takes the room up to the time, cut short in it.
+            if (!detail.isNullOrEmpty()) {
+                Text(
+                    "· $detail",
+                    fontSize = 13.5.sp,
+                    color = secondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (since != null) {
+                val secs = elapsed.toLong()
+                val clockText = if (secs >= 3600) "%d:%02d:%02d".format(secs / 3600, secs / 60 % 60, secs % 60)
+                else "%d:%02d".format(secs / 60, secs % 60)
+                Text(clockText, fontSize = 13.5.sp, color = secondary, maxLines = 1)
+            }
+        }
+        return
     }
     val phase = (clock % 1200) / 400f
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -2115,6 +2204,87 @@ private fun Busy(text: String, since: Long?, secondary: Color) {
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.onSizeChanged { wide = it.width.coerceAtLeast(1) },
         )
+    }
+}
+
+/// The agent's sub-tasks, at the very end of the chat: the one line the
+/// Agents panel folds them into, `summary`, which raises every one of
+/// them (`SubtasksSheet`). Shown only while there are any.
+@Composable
+private fun SubtasksLine(model: TerminalModel, pane: Int, summary: String, dark: Boolean, secondary: Color) {
+    var open by remember(pane) { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 32.dp)
+            .clickable(role = Role.Button) { open = true },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(summary, fontSize = 13.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        DesktopIcon("chevron-right", size = 12.dp, tint = secondary)
+    }
+    if (open) {
+        SubtasksSheet(model, pane, summary, dark, secondary) { open = false }
+    }
+}
+
+/// Every sub-task of the agent, risen from the bottom as the models are:
+/// each with its mark, as they go.
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SubtasksSheet(model: TerminalModel, pane: Int, title: String, dark: Boolean, secondary: Color, onDismiss: () -> Unit) {
+    val ink = LocalChrome.current.ink
+    val state = rememberModalBottomSheetState()
+    val card = if (dark) Color(0xFF2C2C2E) else Color.White
+    // Read again as the agents change.
+    val agents = model.agents
+    val subtasks = remember(agents, pane) {
+        val listed = runCatching { JSONArray(model.core.view("subtasks:$pane")) }.getOrNull()
+        if (listed == null) emptyList()
+        else (0 until listed.length()).mapNotNull { listed.optJSONObject(it) }
+            .map { AgentSubtask(it.optString("state"), it.optString("label")) }
+    }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = state,
+        containerColor = if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
+            Box(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp)) {
+                Text(
+                    title,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.align(Alignment.Center).semantics { heading() },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Column(
+                Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(card),
+            ) {
+                subtasks.forEachIndexed { index, sub ->
+                    if (index > 0) HorizontalDivider(Modifier.padding(start = 16.dp), color = secondary.copy(alpha = 0.14f))
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        ThreadMark(agentMark(sub.state), "Open", true, 9.dp, dark)
+                        Text(sub.label, fontSize = 15.sp, color = ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -75,6 +75,9 @@ data class AgentRow(
     /// "7 sub-tasks · 5 working": the one line its sub-tasks fold into;
     /// empty when it has none.
     val subtasksSummary: String,
+    /// Changes with any of its sub-tasks, where the line above may read the
+    /// same: what tells a sheet listing them all to read them again.
+    val subtasksRevision: Long,
     val subtasksOpen: Boolean,
     /// While that line is open: the sub-tasks listed, and how many more.
     val subtasks: List<AgentSubtask>,
@@ -417,6 +420,7 @@ object Views {
                     said = optString(r, "said"),
                     progress = r.takeIf { it.has("progress") && !it.isNull("progress") }?.optInt("progress"),
                     subtasksSummary = r.optString("subtasks_summary"),
+                    subtasksRevision = r.optLong("subtasks_revision"),
                     subtasksOpen = r.optBoolean("subtasks_open"),
                     subtasks = r.optJSONArray("subtasks").map { AgentSubtask(it.optString("state"), it.optString("label")) },
                     moreSubtasks = r.optInt("more_subtasks"),

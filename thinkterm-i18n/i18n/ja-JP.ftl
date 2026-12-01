@@ -1997,6 +1997,8 @@ chat-loading-after-turn = { $agent } のターンが終わったら接続しま�
 chat-loading-after-field = { $agent } の入力欄が空になったら接続します（入力中の文字はそのままです）
 chat-loading-after-screen = { $agent } が入力欄に戻ったら接続します
 chat-writing = 書いています
+# Said one after another while an agent works, split at "|".
+chat-busy-words = 錬金中|いじくり中|仕込み中|カタカタ中|コトコト煮込み中|研ぎ澄まし中|うんうん考え中|ガサゴソ中|詠唱中|湯気モクモク中|レンガ運び中|刺繍中|ネジ締め中|調律中|ログとにらめっこ中|お茶淹れ中|磨き上げ中|毛糸ほどき中|ハムスターに餌やり中|メガネ拭き中|図面引き中|腕まくり中|合言葉確認中|紙飛行機折り中
 chat-thought = 思考
 chat-looked = { $files } 個のファイルを確認
 chat-searched = { $searches } 回検索

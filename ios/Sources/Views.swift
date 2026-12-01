@@ -91,6 +91,9 @@ struct AgentRow: Decodable, Hashable, Identifiable {
     /// "7 sub-tasks · 5 working": the one line its sub-tasks fold into;
     /// empty when it has none.
     var subtasks_summary: String
+    /// Changes with any of its sub-tasks, where the line above may read the
+    /// same: what tells a sheet listing them all to read them again.
+    var subtasks_revision: Int64?
     var subtasks_open: Bool
     /// While that line is open: the sub-tasks listed, and how many more.
     var subtasks: [AgentSubtask]

@@ -1,3 +1,4 @@
+import Combine
 import GameController
 import PhotosUI
 import SwiftUI
@@ -15,6 +16,10 @@ struct ChatState: Decodable {
     var state_label: String
     var since: Int64?
     var busy: String?
+    /// While it works: words said one after another instead of `busy`.
+    var busy_words: [String]?
+    /// The command it runs, while it runs one.
+    var busy_detail: String?
     var guessed: String?
     var rows: [ChatRow]
     var more: Bool
@@ -428,8 +433,9 @@ extension EnvironmentValues {
     }
 }
 
-/// Whether a code block is being scrolled sideways: the swipe for the
-/// times leaves the rows where they are meanwhile.
+/// Whether something in the rows -- a code block, a table, a tool's output,
+/// a row of pictures -- is being scrolled sideways: the swipe for the times
+/// leaves the rows where they are meanwhile.
 final class CodeScroll: @unchecked Sendable {
     var active = false
 }
@@ -442,6 +448,16 @@ extension EnvironmentValues {
     var codeScroll: CodeScroll {
         get { self[CodeScrollKey.self] }
         set { self[CodeScrollKey.self] = newValue }
+    }
+}
+
+/// A sideways scroll in the rows says so while it moves (see `CodeScroll`):
+/// one finger scrolling it does not swipe the rows aside for their times too.
+private struct SaysSidewaysScroll: ViewModifier {
+    @Environment(\.codeScroll) private var codeScroll
+
+    func body(content: Content) -> some View {
+        content.onScrollPhaseChange { _, phase in codeScroll.active = phase != .idle }
     }
 }
 
@@ -482,6 +498,12 @@ struct ChatPage: View {
     @State private var known: Set<String> = []
     /// The context's sheet, risen from the bottom.
     @State private var showContext = false
+    /// The agent's sub-tasks in one line ("7 sub-tasks · 5 working"), kept
+    /// from the agents as they change rather than read off the model,
+    /// which the page does not watch; empty while it has none.
+    @State private var subtasks = ""
+    /// Every sub-task, risen from the bottom; shut when they run out.
+    @State private var showSubtasks = false
     /// The chat's text size is one of its settings.
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var scheme
@@ -603,7 +625,11 @@ struct ChatPage: View {
                             .id(row.id)
                     }
                     if let busy = chat?.busy {
-                        BusyLine(text: busy, since: chat?.since).id("busy")
+                        BusyLine(text: busy, words: chat?.busy_words ?? [], detail: chat?.busy_detail, since: chat?.since)
+                            .id("busy")
+                    }
+                    if !subtasks.isEmpty {
+                        SubtasksLine(summary: subtasks) { showSubtasks = true }.id("subtasks")
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
@@ -615,10 +641,11 @@ struct ChatPage: View {
                 .frame(maxWidth: .infinity)
             }
             // A swipe to the left over the rows moves them aside for their
-            // times; not one that scrolls a code block, nor one from the
-            // left edge, which goes back. Which it is, is settled once, as
-            // it sets off: a scroll that wanders sideways, or a touch that
-            // sets off to the right, leaves the rows where they are.
+            // times; not one that scrolls something in them sideways (a code
+            // block, a table, pictures), nor one from the left edge, which
+            // goes back. Which it is, is settled once, as it sets off: a
+            // scroll that wanders sideways, or a touch that sets off to the
+            // right, leaves the rows where they are.
             .simultaneousGesture(
                 DragGesture(minimumDistance: 20, coordinateSpace: .global)
                     .updating($swipe) { drag, state, _ in
@@ -720,6 +747,9 @@ struct ChatPage: View {
                     }
                 }
                 reveal.rest()
+                // At rest, the last of it laid out: at the end once more, for
+                // one reading there.
+                if atEnd && !follow { proxy.scrollTo("end", anchor: .bottom) }
             }
             .onChange(of: chat?.rows.last?.id) { before, _ in
                 // The first rows (the chat opening): at the end at once, not
@@ -729,12 +759,37 @@ struct ChatPage: View {
                     return
                 }
                 guard atEnd || follow else { return }
+                let sent = follow
                 follow = false
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
+                // Once what came is laid out, not before: the end is then
+                // where it is, not where rows not measured yet guessed it,
+                // which left the list short of it, or over a blank. And a
+                // glide of the list's own, as the button's: come to rest, the
+                // end is read and gone to again, whatever came in or was
+                // measured on the way (a reply growing meanwhile once read as
+                // a scroll away from it, and what came next was left below).
+                DispatchQueue.main.async {
+                    // Taken by the person meanwhile: theirs.
+                    guard atEnd || sent else { return }
+                    jumping = true
+                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
+                }
             }
             .onChange(of: chat?.busy) {
                 guard atEnd || follow else { return }
-                proxy.scrollTo("end", anchor: .bottom)
+                // Once the line is laid out (see above), unless the person
+                // took the list meanwhile.
+                DispatchQueue.main.async {
+                    if atEnd || follow { proxy.scrollTo("end", anchor: .bottom) }
+                }
+            }
+            // The sub-tasks' line comes and goes with no row changing: the
+            // end followed all the same, for one reading there.
+            .onChange(of: subtasks.isEmpty) {
+                guard atEnd || follow else { return }
+                DispatchQueue.main.async {
+                    if atEnd || follow { proxy.scrollTo("end", anchor: .bottom) }
+                }
             }
         }
         // The chat's text, and the field's, as large as its setting and the
@@ -769,6 +824,15 @@ struct ChatPage: View {
         .sheet(item: $feed.fileOpen) { open in
             FileSheet(path: open.path, feed: feed)
         }
+        .sheet(isPresented: $showSubtasks) {
+            if let pane = chat?.pane {
+                SubtasksSheet(model: model, pane: pane)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+        }
+        .onReceive(model.$agents) { agents in noteSubtasks(agents, pane: feed.chat?.pane) }
+        .onChange(of: chat?.pane) { _, pane in noteSubtasks(model.agents, pane: pane) }
         .onChange(of: chat?.notice) { _, new in
             guard let new, new.seq > noticeSeen else { return }
             noticeSeen = new.seq
@@ -940,6 +1004,15 @@ struct ChatPage: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+    }
+
+    /// The sub-tasks' line for the agent of `pane`, from `agents`: the
+    /// sheet goes with them when they run out, rather than come back by
+    /// itself with the next ones.
+    private func noteSubtasks(_ agents: AgentsView?, pane: Int?) {
+        let summary = agents?.rows.first { $0.pane == pane }?.subtasks_summary ?? ""
+        if summary != subtasks { subtasks = summary }
+        if summary.isEmpty && showSubtasks { showSubtasks = false }
     }
 
     // MARK: what it said and did
@@ -2549,6 +2622,7 @@ private struct SentFiles: View {
             }
         }
         .defaultScrollAnchor(.trailing)
+        .modifier(SaysSidewaysScroll())
     }
 
     private func picture(_ file: ChatSent, side: CGFloat) -> UIImage? {
@@ -2832,6 +2906,7 @@ private struct ToolPictures: View {
                 }
             }
         }
+        .modifier(SaysSidewaysScroll())
     }
 }
 
@@ -3035,11 +3110,21 @@ enum KeyboardReturn {
     }
 }
 
-/// While it works: what it is doing, and how long it has been at it.
+/// While it works: a word for it, the next one every few seconds
+/// (`words`), turning from the text's colour to orange to blue and back;
+/// what it runs after it, and how long it has been at it at the end.
+/// Without words -- while it reconnects -- what it is doing, by dots.
 private struct BusyLine: View {
     let text: String
+    var words: [String] = []
+    var detail: String?
     let since: Int64?
     @Environment(\.accessibilityReduceMotion) private var still
+
+    /// How long each word is said, and how long its colour takes to come.
+    private static let wordFor: Double = 4
+    private static let colorTakes: Double = 1.2
+    private static let colors: [Color] = [.primary, .orange, .blue]
 
     /// How often the dots and the light move: enough to read as moving, a
     /// fraction of the screen's rate. An endless animation at the screen's
@@ -3050,39 +3135,113 @@ private struct BusyLine: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: still ? 1 : 1 / Self.fps)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            // A dot lit in turn, as the Android app's.
-            let lit = still ? 0 : Int(t / 0.4) % 3
-            // A light passes over the words, as long as it works.
-            let sweep = -0.6 + 1.8 * (t.truncatingRemainder(dividingBy: 1.8) / 1.8)
-            HStack(spacing: 9) {
-                HStack(spacing: 4) {
-                    ForEach(0..<3, id: \.self) { i in
-                        Circle()
-                            .fill(Color.secondary.opacity(i == lit ? 0.9 : 0.35))
-                            .frame(width: 6, height: 6)
+            if words.isEmpty {
+                dotted(context.date)
+            } else {
+                playful(context.date)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func playful(_ date: Date) -> some View {
+        let now = date.timeIntervalSince1970
+        // Counted from when it started, so that each turn starts on a
+        // word of its own and keeps to its order.
+        let start = since.map(Double.init) ?? 0
+        let elapsed = max(0, now - start)
+        let step = Int(elapsed / Self.wordFor)
+        let into = elapsed - Double(step) * Self.wordFor
+        let first = Int((since ?? 0) % Int64(words.count))
+        let word = words[(first + (still ? 0 : step)) % words.count]
+        let color: Color = {
+            if still { return .primary }
+            let to = Self.colors[step % Self.colors.count]
+            guard step > 0, into < Self.colorTakes else { return to }
+            let from = Self.colors[(step - 1) % Self.colors.count]
+            return from.mix(with: to, by: into / Self.colorTakes)
+        }()
+        // The new word comes in rather than jumps in.
+        let shown = still || step == 0 ? 1 : min(1, 0.2 + into / 0.35)
+        let sweep = -0.6 + 1.8 * (date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8)
+        HStack(spacing: 6) {
+            Text(word + "…")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(color)
+                .opacity(shown)
+                .lineLimit(1)
+                .fixedSize()
+                .overlay {
+                    if !still {
+                        GeometryReader { box in
+                            LinearGradient(colors: [.clear, .primary.opacity(0.6), .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: box.size.width * 0.5)
+                                .offset(x: CGFloat(sweep) * box.size.width)
+                        }
+                        .mask {
+                            Text(word + "…")
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .allowsHitTesting(false)
                     }
                 }
-                Text(said(at: context.date))
+            if let detail, !detail.isEmpty {
+                Text("· " + detail)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .overlay {
-                        if !still {
-                            GeometryReader { box in
-                                LinearGradient(colors: [.clear, .primary.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
-                                    .frame(width: box.size.width * 0.5)
-                                    .offset(x: CGFloat(sweep) * box.size.width)
-                            }
-                            .mask {
-                                Text(said(at: context.date))
-                                    .font(.subheadline)
-                                    .lineLimit(1)
-                            }
-                            .allowsHitTesting(false)
-                        }
-                    }
+                    .truncationMode(.middle)
             }
+            Spacer(minLength: 8)
+            if since != nil {
+                Text(Self.clock(Int(elapsed)))
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// "0:42", "12:05", "1:02:03".
+    private static func clock(_ secs: Int) -> String {
+        let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60)
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+
+    @ViewBuilder
+    private func dotted(_ date: Date) -> some View {
+        let t = date.timeIntervalSinceReferenceDate
+        // A dot lit in turn, as the Android app's.
+        let lit = still ? 0 : Int(t / 0.4) % 3
+        // A light passes over the words, as long as it works.
+        let sweep = -0.6 + 1.8 * (t.truncatingRemainder(dividingBy: 1.8) / 1.8)
+        HStack(spacing: 9) {
+            HStack(spacing: 4) {
+                ForEach(0..<3, id: \.self) { i in
+                    Circle()
+                        .fill(Color.secondary.opacity(i == lit ? 0.9 : 0.35))
+                        .frame(width: 6, height: 6)
+                }
+            }
+            Text(said(at: date))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .overlay {
+                    if !still {
+                        GeometryReader { box in
+                            LinearGradient(colors: [.clear, .primary.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: box.size.width * 0.5)
+                                .offset(x: CGFloat(sweep) * box.size.width)
+                        }
+                        .mask {
+                            Text(said(at: date))
+                                .font(.subheadline)
+                                .lineLimit(1)
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
         }
     }
 
@@ -3090,6 +3249,64 @@ private struct BusyLine: View {
         guard let since else { return text }
         let secs = max(0, Int64(date.timeIntervalSince1970) - since)
         return "\(text) · \(tr("chat.secs", Int(secs)))"
+    }
+}
+
+/// The agent's sub-tasks, at the very end of the chat: the one line the
+/// Agents panel folds them into, which raises every one of them
+/// (`SubtasksSheet`).
+private struct SubtasksLine: View {
+    let summary: String
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 6) {
+                Text(summary)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                DesktopIcon(name: "chevron-right", size: 12)
+                    .foregroundColor(.secondary)
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Every sub-task of the agent, risen from the bottom as the models are:
+/// each with its mark, as they go. Asked of the core as it opens and as
+/// the agents change, not at every redraw.
+private struct SubtasksSheet: View {
+    let model: TerminalModel
+    let pane: Int
+    @State private var summary = ""
+    @State private var subtasks: [AgentSubtask] = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(subtasks.enumerated()), id: \.offset) { _, sub in
+                    HStack(spacing: 10) {
+                        ThreadMark(status: RightPanel.status(sub.state), dot: "Open", size: 9)
+                        Text(sub.label)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            .navigationTitle(summary)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .onReceive(model.$agents) { agents in load(agents) }
+    }
+
+    private func load(_ agents: AgentsView?) {
+        summary = agents?.rows.first { $0.pane == pane }?.subtasks_summary ?? ""
+        let listed = model.core.view(name: "subtasks:\(pane)")
+        subtasks = (try? JSONDecoder().decode([AgentSubtask].self, from: Data(listed.utf8))) ?? []
     }
 }
 
@@ -3282,6 +3499,7 @@ private struct FoldBodyView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
             }
+            .modifier(SaysSidewaysScroll())
             .background(codeGround, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         case let .list(lines, paths):
             VStack(alignment: .leading, spacing: 2) {
@@ -3331,6 +3549,7 @@ private struct FoldBodyView: View {
                                 }
                             }
                         }
+                        .modifier(SaysSidewaysScroll())
                     }
                     .background(codeGround, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
@@ -3382,6 +3601,7 @@ private struct TableBlock: View {
             }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .modifier(SaysSidewaysScroll())
     }
 
     private func cell(_ spans: [MdSpan], column: Int, row: Int, last: Bool) -> some View {

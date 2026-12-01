@@ -42,6 +42,12 @@ pub struct AgentRow {
     /// "7 sub-tasks · 5 working": the one line the sub-tasks fold into,
     /// as on the desktop; empty when there are none.
     pub subtasks_summary: String,
+    /// Which sub-tasks there are and how each stands, as a number that
+    /// changes with any of them (0 for none): a client listing them all
+    /// apart (the phone's sheet, `all_subtasks`) knows to read them again,
+    /// where the line above may read the same.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub subtasks_revision: u64,
     /// Whether that line is open, listing them.
     pub subtasks_open: bool,
     /// While it is open: the sub-tasks listed, and how many more there are.
@@ -296,21 +302,9 @@ pub fn rows(
                 said: report.and_then(|r| r.msg.clone()),
                 progress: report.and_then(|r| r.progress),
                 subtasks_summary: subtasks_summary(children),
+                subtasks_revision: subtasks_revision(children),
                 subtasks_open,
-                subtasks: listed
-                    .iter()
-                    .take(SUBTASKS_SHOWN)
-                    .map(|child| {
-                        let name = child.title.as_deref().or(child.msg.as_deref()).unwrap_or(&child.id);
-                        AgentSubtask {
-                            state: report_state_name(child.state),
-                            label: match child.kind {
-                                Some(kind) => format!("{name} · {}", kind_label(kind)),
-                                None => name.to_string(),
-                            },
-                        }
-                    })
-                    .collect(),
+                subtasks: listed.iter().take(SUBTASKS_SHOWN).map(subtask_of).collect(),
                 more_subtasks: listed.len().saturating_sub(SUBTASKS_SHOWN),
                 chat: thinkterm_agent_chat::chat_agent(agent_id),
             }
@@ -324,6 +318,49 @@ pub fn rows(
             .then(a.pane.cmp(&b.pane))
     });
     rows
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// `AgentRow::subtasks_revision`: the sub-tasks as listed, hashed.
+fn subtasks_revision(children: &[ProgramReportChild]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if children.is_empty() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for subtask in children.iter().map(subtask_of) {
+        subtask.state.hash(&mut hasher);
+        subtask.label.hash(&mut hasher);
+    }
+    // Within 53 bits: a number every client reads whole, JavaScript's too.
+    (hasher.finish() >> 11).max(1)
+}
+
+/// One sub-task as a row lists it: its name, and what it waits for.
+fn subtask_of(child: &ProgramReportChild) -> AgentSubtask {
+    let name = child
+        .title
+        .as_deref()
+        .or(child.msg.as_deref())
+        .unwrap_or(&child.id);
+    AgentSubtask {
+        state: report_state_name(child.state),
+        label: match child.kind {
+            Some(kind) => format!("{name} · {}", kind_label(kind)),
+            None => name.to_string(),
+        },
+    }
+}
+
+/// Every sub-task the program in `pane` reported, as its row lists them:
+/// what the phone's chat opens over its line of them.
+pub fn all_subtasks(tree: &TreeModel, pane: PaneId) -> Vec<AgentSubtask> {
+    tree.agent_report(pane)
+        .map(|report| report.children.iter().map(subtask_of).collect())
+        .unwrap_or_default()
 }
 
 /// "2 working · 1 needs input", else idle and unknown counted apart,
@@ -386,6 +423,7 @@ mod tests {
             said: None,
             progress: None,
             subtasks_summary: String::new(),
+            subtasks_revision: 0,
             subtasks_open: false,
             subtasks: Vec::new(),
             more_subtasks: 0,
@@ -453,6 +491,28 @@ mod tests {
         assert!(open.subtasks_open);
         assert_eq!((open.subtasks.len(), open.more_subtasks), (5, 2));
         assert_eq!(open.subtasks_summary, folded.subtasks_summary);
+        assert_ne!(folded.subtasks_revision, 0);
+
+        // One finishes as another starts: the line reads the same, but the
+        // sub-tasks are not, and the row says so.
+        let mut report = tree.agent_report(5).unwrap().clone();
+        report.children[0].state = ProgramReportState::Done;
+        report.children[5].state = ProgramReportState::Working;
+        tree.apply_agent(
+            5,
+            Some(&AgentStatus {
+                agent_id: "claude".into(),
+                state: AgentState::Working,
+                evidence: AgentEvidence::Report,
+                session_id: None,
+                since_unix: 0,
+                ended: false,
+                report: Some(report),
+            }),
+        );
+        let after = rows(&tree, 1, |_| None, |_| None, |_| false).remove(0);
+        assert_eq!(after.subtasks_summary, folded.subtasks_summary);
+        assert_ne!(after.subtasks_revision, folded.subtasks_revision);
     }
 
     /// A program with no logo is drawn with its tab's card; one with a

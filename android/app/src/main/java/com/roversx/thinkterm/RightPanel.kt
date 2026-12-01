@@ -151,7 +151,7 @@ private fun Agents(model: TerminalModel, dark: Boolean, done: () -> Unit) {
                 val more = row.progress != null || row.subtasksSummary.isNotEmpty()
                 HomeRow(
                     lead = { ThreadCards(model.core, listOfNotNull(card), 30.dp, dark) },
-                    mark = { ThreadMark(status(row.state), "Open", true, 9.dp, dark) },
+                    mark = { ThreadMark(agentMark(row.state), "Open", true, 9.dp, dark) },
                     title = row.place.ifEmpty { row.name },
                     subtitle = detail,
                     // An agent a chat can be had with: its own button opens
@@ -241,7 +241,7 @@ private fun AgentMore(model: TerminalModel, row: AgentRow, dark: Boolean) {
                 ) {
                     for (sub in row.subtasks) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            ThreadMark(status(sub.state), "Open", true, 7.dp, dark)
+                            ThreadMark(agentMark(sub.state), "Open", true, 7.dp, dark)
                             Text(sub.label, fontSize = 13.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
@@ -254,8 +254,9 @@ private fun AgentMore(model: TerminalModel, row: AgentRow, dark: Boolean) {
     }
 }
 
-/// An agent's state as the thread's whose mark stands for it.
-private fun status(state: String) = when (state) {
+/// An agent's state, or a sub-task's, as the thread's whose mark stands
+/// for it.
+internal fun agentMark(state: String) = when (state) {
     "working" -> "Running"
     "blocked" -> "NeedsAttention"
     // Stopped on an error: the desktop's red cross, not a wait's amber.

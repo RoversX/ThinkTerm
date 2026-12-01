@@ -1772,7 +1772,11 @@ impl State {
             "status" => json(&app.status_view()),
             "layout" => app.layout_view(),
             "strings" => json(&thinkterm_web::views::strings()),
-            _ => "null".into(),
+            // A pane's sub-tasks, every one: "subtasks:<pane>".
+            other => match other.strip_prefix("subtasks:").and_then(|pane| pane.parse().ok()) {
+                Some(pane) => json(&app.subtasks_view(pane)),
+                None => "null".into(),
+            },
         }
     }
 
