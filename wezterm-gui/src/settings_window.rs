@@ -2387,7 +2387,10 @@ enum SettingsAction {
     SetMainRenderer(NativeRendererBackend),
     ToggleMacGlassMenu,
     SetMacGlass(crate::native_settings::NativeMacGlass),
-    SetSidebarShade(crate::native_settings::NativeShade),
+    /// The sidebars' shade, for a light interface (true) or a dark one.
+    SetSidebarShade(crate::native_settings::NativeShade, bool),
+    /// Which interface's shades the two rows below it change: light or not.
+    SetShadeAppearance(bool),
     SetWindowTabs(crate::native_settings::NativeWindowTabs),
     SetServerPlacement(crate::native_settings::NativeServerPlacement),
     SetServerTerminals(crate::native_settings::NativeServerTerminals),
@@ -2405,7 +2408,7 @@ enum SettingsAction {
     ReverseRevoke(u64, thinkterm_reverse_access::GrantRef),
     ReverseRenew(u64, thinkterm_reverse_access::GrantRef),
     ReverseMinutes(i8),
-    SetTerminalShade(crate::native_settings::NativeShade),
+    SetTerminalShade(crate::native_settings::NativeShade, bool),
     SetThreadIcons(crate::native_settings::NativeThreadIcons),
     SetThreadStatus(crate::native_settings::NativeThreadStatus),
     SetAgentStatus(crate::native_settings::NativeThreadStatus),
@@ -3166,6 +3169,9 @@ struct SettingsUiState {
     version_info_copied_until: Option<Instant>,
     sidebar_scrollbar_visible_until: Option<Instant>,
     content_scrollbar_visible_until: Option<Instant>,
+    /// Whose sidebar and terminal shades the page changes: the light
+    /// interface's (true) or the dark one's. None, the one on show.
+    shade_appearance: Option<bool>,
     /// How many lines a row's description may take before it is cut short:
     /// the card being painted says (`paint_card_as`); rows placed at fixed
     /// steps outside one keep to one, or they would overlap.
@@ -3282,6 +3288,7 @@ impl SettingsUiState {
             version_info_copied_until: None,
             sidebar_scrollbar_visible_until: None,
             content_scrollbar_visible_until: None,
+            shade_appearance: None,
             row_description_lines: 1,
             dropdown_anchors: Vec::new(),
             native_menu: Vec::new(),
@@ -7272,18 +7279,17 @@ impl SettingsWindow {
                 };
             }
             SettingsAction::SetMacGlass(glass) => self.apply_mac_glass(glass),
-            SettingsAction::SetSidebarShade(shade) => self.apply_window_areas(
+            SettingsAction::SetSidebarShade(shade, light) => self.apply_window_areas(
                 "settings-sidebar-shade",
                 localized_shade_label(shade),
-                |appearance| {
-                    appearance.sidebar_shade =
-                        Some(crate::native_settings::NativeSidebarShade::of(shade))
-                },
+                |appearance| appearance.set_sidebar_shade_in(light, shade),
             ),
-            SettingsAction::SetWindowTabs(mode) => self.apply_window_tabs(mode),
-            SettingsAction::SetServerPlacement(placement) => {
-                self.apply_server_placement(placement)
+            SettingsAction::SetShadeAppearance(light) => {
+                self.ui.open_dropdown = None;
+                self.ui.shade_appearance = Some(light);
             }
+            SettingsAction::SetWindowTabs(mode) => self.apply_window_tabs(mode),
+            SettingsAction::SetServerPlacement(placement) => self.apply_server_placement(placement),
             SettingsAction::SetServerTerminals(reach) => self.apply_server_terminals(reach),
             action @ (SettingsAction::ReverseSourceMenu
             | SettingsAction::ReverseHostMenu
@@ -7299,10 +7305,10 @@ impl SettingsWindow {
             | SettingsAction::ReverseRevoke(..)
             | SettingsAction::ReverseRenew(..)
             | SettingsAction::ReverseMinutes(_)) => self.apply_reverse_action(action),
-            SettingsAction::SetTerminalShade(shade) => self.apply_window_areas(
+            SettingsAction::SetTerminalShade(shade, light) => self.apply_window_areas(
                 "settings-terminal-shade",
                 localized_shade_label(shade),
-                |appearance| appearance.terminal_shade = Some(shade),
+                |appearance| appearance.set_terminal_shade_in(light, shade),
             ),
             SettingsAction::SetThreadIcons(layout) => self.apply_window_areas(
                 "settings-thread-icons",
@@ -10055,26 +10061,57 @@ impl SettingsWindow {
             }
             // Only where Settings can make the window see-through.
             if crate::native_settings::window_opacity_supported() {
+                // Each interface keeps its own: the one on show, unless
+                // the other is picked here to change.
+                let light = this.ui.shade_appearance.unwrap_or(!palette.is_dark);
+                let (tx, tw) = this.paint_row_tile(
+                    layers,
+                    row_x,
+                    rows.y,
+                    row_width,
+                    SvgIcon::Contrast,
+                    TileColor::Teal,
+                )?;
+                let appearances = [
+                    (
+                        crate::i18n::tr("settings-shade-appearance-light"),
+                        SettingsAction::SetShadeAppearance(true),
+                    ),
+                    (
+                        crate::i18n::tr("settings-shade-appearance-dark"),
+                        SettingsAction::SetShadeAppearance(false),
+                    ),
+                ];
+                rows.add(this.paint_segmented_setting_row(
+                    layers,
+                    tx,
+                    rows.y,
+                    tw,
+                    &crate::i18n::tr("settings-shade-appearance"),
+                    &crate::i18n::tr("settings-shade-appearance-description"),
+                    &appearances,
+                    if light { 0 } else { 1 },
+                    rows.rule(),
+                )?);
                 let appearance = &this.native_settings.appearance;
-                // Unchosen, what the interface on show gives them.
-                let light = !palette.is_dark;
                 let shades = [
                     (
                         "settings-sidebar-shade",
                         appearance.sidebar_shade_in(light),
-                        SettingsAction::SetSidebarShade as fn(_) -> SettingsAction,
+                        SettingsAction::SetSidebarShade as fn(_, _) -> SettingsAction,
                     ),
                     (
                         "settings-terminal-shade",
                         appearance.terminal_shade_in(light),
-                        SettingsAction::SetTerminalShade as fn(_) -> SettingsAction,
+                        SettingsAction::SetTerminalShade as fn(_, _) -> SettingsAction,
                     ),
                 ];
                 for (title, current, action) in shades {
-                    let options: Vec<(String, SettingsAction)> = crate::native_settings::NativeShade::ALL
-                        .iter()
-                        .map(|shade| (localized_shade_label(*shade), action(*shade)))
-                        .collect();
+                    let options: Vec<(String, SettingsAction)> =
+                        crate::native_settings::NativeShade::ALL
+                            .iter()
+                            .map(|shade| (localized_shade_label(*shade), action(*shade, light)))
+                            .collect();
                     let selected = crate::native_settings::NativeShade::ALL
                         .iter()
                         .position(|shade| *shade == current)
