@@ -393,7 +393,10 @@ async fn open_import(
             )));
         return Ok(());
     }
-    let window_id = crate::workspace_threads::window_to_show_in_workspace(&result.workspace)
+    let window_id = crate::workspace_threads::window_to_show_in_space_workspace(
+        &result.space_id,
+        &result.workspace,
+    )
         .context("The imported session is not connected; reopen its Space after connecting to its session server")?;
     let owner = crate::workspace_threads::next_space_owner_id();
     anyhow::ensure!(

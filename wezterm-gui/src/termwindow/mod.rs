@@ -7543,12 +7543,11 @@ impl TermWindow {
         }
         // A mirror rebuilt on reconnecting gets a new window for the same
         // thread.
-        if let Some(workspace) = self
-            .dedicated_thread
-            .as_deref()
-            .and_then(crate::workspace_threads::thread_workspace_name)
-        {
-            if let Some(target) = crate::workspace_threads::window_to_show_in_workspace(&workspace)
+        if let Some((thread, workspace)) = self.dedicated_thread.as_deref().and_then(|thread| {
+            crate::workspace_threads::thread_workspace_name(thread).map(|w| (thread, w))
+        }) {
+            if let Some(target) =
+                crate::workspace_threads::window_to_show_for_thread(thread, &workspace)
             {
                 if !front_end().has_mux_window(target) {
                     self.switch_to_mux_window(target);
@@ -8008,14 +8007,36 @@ impl TermWindow {
     /// that spawn-new-window defaults stay correct. Returns false when the
     /// workspace has no mux window to adopt.
     pub(crate) fn adopt_workspace_in_this_window(&mut self, workspace: &str) -> bool {
-        let mux = Mux::get();
         let Some(target) = crate::workspace_threads::window_to_show_in_workspace(workspace)
         else {
             return false;
         };
-        mux.set_active_workspace(workspace);
-        self.switch_to_mux_window(target);
+        self.show_workspace_window_here(workspace, target);
         true
+    }
+
+    /// `adopt_workspace_in_this_window`, for the workspace of the thread `thread_id`: its window
+    /// on the machine the thread is on (`window_to_show_for_thread`), not one of another machine
+    /// that has a workspace of the same name -- each server's Home thread is its "default".
+    pub(crate) fn adopt_thread_workspace_in_this_window(
+        &mut self,
+        thread_id: &str,
+        workspace: &str,
+    ) -> bool {
+        let Some(target) =
+            crate::workspace_threads::window_to_show_for_thread(thread_id, workspace)
+        else {
+            return false;
+        };
+        self.show_workspace_window_here(workspace, target);
+        true
+    }
+
+    /// Show the mux window `target`, of `workspace`, in this window, making `workspace` the
+    /// active one.
+    fn show_workspace_window_here(&mut self, workspace: &str, target: MuxWindowId) {
+        Mux::get().set_active_workspace(workspace);
+        self.switch_to_mux_window(target);
     }
 
     /// This window shows a server's window through a connection that has
@@ -8023,7 +8044,12 @@ impl TermWindow {
     /// one's copy of the same workspace, live, in place of the frozen one.
     /// One machine saved on two networks is mirrored once per connection.
     /// Not onto a copy another window shows already, which would be two
-    /// windows on one mux window.
+    /// windows on one mux window. Only onto a copy of the same server's:
+    /// both connections named the server they reached in their handshakes
+    /// (`window_server_id`, kept while a connection is lost), and it is the
+    /// one. Another machine's workspace of the same name -- every server has
+    /// a "default", its Home's first thread -- is that machine's, however
+    /// alike, and a copy whose server cannot be told is left as it is.
     pub(crate) fn leave_copy_of_lost_connection(&mut self) {
         let mux = Mux::get();
         let copy_lost_its_server = |window_id: MuxWindowId| {
@@ -8045,7 +8071,10 @@ impl TermWindow {
         else {
             return;
         };
-        let Some(target) = crate::workspace_threads::window_to_show_in_workspace(&workspace)
+        let Some(server) = crate::workspace_threads::window_server_id(self.mux_window_id) else {
+            return;
+        };
+        let Some(target) = crate::workspace_threads::window_to_show_on_server(&workspace, &server)
         else {
             return;
         };
@@ -8062,7 +8091,7 @@ impl TermWindow {
              the server, another reaches it",
             self.mux_window_id
         );
-        self.adopt_workspace_in_this_window(&workspace);
+        self.show_workspace_window_here(&workspace, target);
     }
 
     /// Take care to remove our panes from the mux, otherwise

@@ -5475,11 +5475,26 @@ fn submit_tree_ops(domain_name: String, ops: Vec<codec::TreeOp>) {
         // user to undo the disconnect they just requested.  Explicit editing
         // commands use `remote_tree_mutation_allowed` before changing the
         // store, and that higher layer owns the user-facing notification.
+        // Paced (`DroppedOpsRestores`): a restore can itself make ops that are
+        // dropped again while the connection comes up.
+        let Some((wait, unsaid)) = DROPPED_OPS_RESTORES
+            .lock()
+            .entry(domain_name.clone())
+            .or_default()
+            .dropped(std::time::Instant::now())
+        else {
+            return;
+        };
         log::warn!(
-            "dropping {} late ThinkTerm tree ops for {domain_name}: domain is unavailable",
-            ops.len()
+            "dropping {} late ThinkTerm tree ops for {domain_name}: domain is unavailable{}",
+            ops.len(),
+            if unsaid > 0 {
+                format!(" ({unsaid} more dropped since the last said)")
+            } else {
+                String::new()
+            }
         );
-        schedule_restore_last_authoritative_tree(domain_name);
+        schedule_restore_last_authoritative_tree(domain_name, wait);
         return;
     }
     queue_in_flight_tree_ops(&domain_name, &ops);
@@ -5542,12 +5557,67 @@ fn restore_last_authoritative_tree(domain_name: &str) {
     }
 }
 
-fn schedule_restore_last_authoritative_tree(domain_name: String) {
+fn schedule_restore_last_authoritative_tree(domain_name: String, wait: Duration) {
     promise::spawn::spawn_into_main_thread(async move {
+        if !wait.is_zero() {
+            smol::Timer::after(wait).await;
+        }
+        if let Some(restores) = DROPPED_OPS_RESTORES.lock().get_mut(&domain_name) {
+            restores.restoring(std::time::Instant::now());
+        }
         restore_last_authoritative_tree(&domain_name);
     })
     .detach();
 }
+
+/// The least time between two restores of a connection's tree after ops it
+/// could not take (`submit_tree_ops`).
+const RESTORE_AFTER_DROPS_EVERY: Duration = Duration::from_secs(1);
+
+/// How a connection's restores after dropped ops are paced. A restore
+/// ingests the server's last tree again, and that can itself make ops -- a
+/// window re-homed, a Space the connect invented -- which are dropped again
+/// while the connection is still coming up: each round scheduled the next at
+/// once, a busy loop on the main thread and a log line each time (thousands in
+/// a fifth of a second) until it was up, without end if it never came. At most
+/// one restore waits at a time, and none comes sooner than
+/// RESTORE_AFTER_DROPS_EVERY after the last; ops dropped meanwhile wait for
+/// it, and the log says how many.
+#[derive(Debug, Default)]
+struct DroppedOpsRestores {
+    /// When the last restore ran.
+    last: Option<std::time::Instant>,
+    /// One is scheduled and has not run yet.
+    pending: bool,
+    /// Drops not said in the log since the last one that was.
+    unsaid: usize,
+}
+
+impl DroppedOpsRestores {
+    /// Ops were dropped at `now`: how long to wait before the restore to
+    /// schedule for them, and how many drops went unsaid before this one; or
+    /// None when a restore is scheduled already, which covers them.
+    fn dropped(&mut self, now: std::time::Instant) -> Option<(Duration, usize)> {
+        if self.pending {
+            self.unsaid += 1;
+            return None;
+        }
+        self.pending = true;
+        let wait = self.last.map_or(Duration::ZERO, |last| {
+            RESTORE_AFTER_DROPS_EVERY.saturating_sub(now.saturating_duration_since(last))
+        });
+        Some((wait, std::mem::take(&mut self.unsaid)))
+    }
+
+    /// The scheduled restore runs, at `now`.
+    fn restoring(&mut self, now: std::time::Instant) {
+        self.pending = false;
+        self.last = Some(now);
+    }
+}
+
+static DROPPED_OPS_RESTORES: std::sync::LazyLock<Mutex<HashMap<String, DroppedOpsRestores>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Cap connection-scoped in-flight presentation overlays. This is not an
 /// offline queue and is cleared whenever the connection generation changes.
@@ -12777,6 +12847,107 @@ pub(crate) fn parse_thread_workspace_name(workspace: &str) -> Option<(String, St
 /// server, which is stable across launches and takeovers, unlike the local
 /// mirror ids, which follow the order the server listed them in.
 pub(crate) fn window_to_show_in_workspace(workspace: &str) -> Option<mux::window::WindowId> {
+    window_to_show_among(workspace, |_| true)
+}
+
+/// `window_to_show_in_workspace`, among the windows of the server `space_id`'s threads run on:
+/// the connection a Space of a server's is held by, or this machine for one of its own
+/// (`window_server_connection`). A workspace goes by the name its server gave it, and two servers
+/// can each have one of a name -- "default", each one's Home and its first thread -- so the name
+/// alone could show another machine's terminals in this one's place.
+pub(crate) fn window_to_show_in_space_workspace(
+    space_id: &str,
+    workspace: &str,
+) -> Option<mux::window::WindowId> {
+    let server = client_domain_for_space(space_id);
+    window_to_show_among(workspace, |window_id| {
+        window_server_connection(window_id) == server
+    })
+}
+
+/// The same, for the Space `thread_id` is in; by the name alone for a thread not kept here.
+pub(crate) fn window_to_show_for_thread(
+    thread_id: &str,
+    workspace: &str,
+) -> Option<mux::window::WindowId> {
+    match thread_space_id(thread_id) {
+        Some(space_id) => window_to_show_in_space_workspace(&space_id, workspace),
+        None => window_to_show_in_workspace(workspace),
+    }
+}
+
+/// `workspace`'s mux windows on the server `space_id`'s threads run on (see
+/// `window_to_show_in_space_workspace`), in the mux's order.
+pub(crate) fn windows_of_space_in_workspace(
+    space_id: &str,
+    workspace: &str,
+) -> Vec<mux::window::WindowId> {
+    let server = client_domain_for_space(space_id);
+    mux::Mux::get()
+        .iter_windows_in_workspace(workspace)
+        .into_iter()
+        .filter(|window_id| window_server_connection(*window_id) == server)
+        .collect()
+}
+
+/// The connection to a server a mux window's terminals come through: the client domain's name,
+/// as a Space of that server's names it (`Space::client_domain`). None for this machine's own --
+/// this process's, the background mux its sessions may run in (`local_sessions`), a direct SSH
+/// host's -- as for a Space this device keeps itself. A mirror says so from the start, panes or
+/// none (`origin_domain`); another window, by its first pane.
+fn window_server_connection(window_id: mux::window::WindowId) -> Option<String> {
+    let domain = window_server_domain(window_id)?;
+    Some(domain.domain_name().to_string())
+}
+
+/// The server a mux window's terminals come from, as its connection last heard that server name
+/// itself in a handshake (`ClientDomain::remote_server_id`, kept while the connection is lost):
+/// a runtime id, new each time that server starts. None for a window of this machine's own
+/// (`window_server_connection`), and for a connection not through its handshake yet.
+pub(crate) fn window_server_id(window_id: mux::window::WindowId) -> Option<String> {
+    window_server_domain(window_id)?
+        .downcast_ref::<wezterm_client::domain::ClientDomain>()?
+        .remote_server_id()
+}
+
+/// `window_to_show_in_workspace`, among the windows of the server `server_id`
+/// (`window_server_id`): the same machine's, through whichever of its connections.
+pub(crate) fn window_to_show_on_server(
+    workspace: &str,
+    server_id: &str,
+) -> Option<mux::window::WindowId> {
+    window_to_show_among(workspace, |window_id| {
+        window_server_id(window_id).as_deref() == Some(server_id)
+    })
+}
+
+/// The client domain of a server a mux window's terminals come through (see
+/// `window_server_connection`).
+fn window_server_domain(window_id: mux::window::WindowId) -> Option<Arc<dyn mux::domain::Domain>> {
+    let mux = mux::Mux::get();
+    let domain_id = {
+        let window = mux.get_window(window_id)?;
+        window.origin_domain().or_else(|| {
+            window
+                .iter()
+                .flat_map(|tab| tab.iter_all_panes())
+                .next()
+                .map(|pane| pane.domain_id())
+        })
+    }?;
+    let domain = mux.get_domain(domain_id)?;
+    (domain
+        .downcast_ref::<wezterm_client::domain::ClientDomain>()
+        .is_some()
+        && !crate::local_sessions::is_host_domain_name(domain.domain_name()))
+    .then_some(domain)
+}
+
+/// The window `window_to_show_in_workspace` picks, among those `keep` keeps.
+fn window_to_show_among(
+    workspace: &str,
+    keep: impl Fn(mux::window::WindowId) -> bool,
+) -> Option<mux::window::WindowId> {
     let mux = mux::Mux::get();
     let front_end = crate::frontend::try_front_end();
     let rank = |window_id: mux::window::WindowId| {
@@ -12812,6 +12983,7 @@ pub(crate) fn window_to_show_in_workspace(workspace: &str) -> Option<mux::window
     };
     mux.iter_windows_in_workspace(workspace)
         .into_iter()
+        .filter(|window_id| keep(*window_id))
         .max_by_key(|window_id| rank(*window_id))
 }
 
@@ -13444,6 +13616,31 @@ fn now_ts() -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// Ops dropped while a connection comes up schedule one restore at once,
+    /// then at most one a second, however many rounds of drops there are; and
+    /// the log says how many went unsaid.
+    #[test]
+    fn restores_after_dropped_ops_are_paced() {
+        use super::{DroppedOpsRestores, RESTORE_AFTER_DROPS_EVERY};
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut restores = DroppedOpsRestores::default();
+        assert_eq!(restores.dropped(at(0)), Some((Duration::ZERO, 0)), "the first at once");
+        assert_eq!(restores.dropped(at(1)), None, "one is scheduled already");
+        restores.restoring(at(2));
+        // The restore's own ops dropped again: the next a second after it.
+        assert_eq!(
+            restores.dropped(at(3)),
+            Some((RESTORE_AFTER_DROPS_EVERY - Duration::from_millis(1), 1))
+        );
+        for ms in 4..900 {
+            assert_eq!(restores.dropped(at(ms)), None);
+        }
+        restores.restoring(at(1002));
+        // Long after: at once again, the drops between said.
+        assert_eq!(restores.dropped(at(5000)), Some((Duration::ZERO, 896)));
+    }
 
     /// A filter flips one state at a time and never hides them all.
     #[test]

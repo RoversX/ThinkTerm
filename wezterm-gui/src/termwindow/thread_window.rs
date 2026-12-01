@@ -337,7 +337,7 @@ impl TermWindow {
             return;
         };
         let Some(mux_window_id) =
-            workspace_threads::window_to_show_in_workspace(&plan.workspace_name)
+            workspace_threads::window_to_show_for_thread(&thread_id, &plan.workspace_name)
         else {
             return;
         };
@@ -1337,7 +1337,7 @@ impl TermWindow {
             // Another page got there first. This one stays, and its button
             // goes to that window.
             let taken = workspace_threads::thread_workspace_name(thread_id)
-                .is_some_and(|workspace| self.workspace_shown_elsewhere(&workspace));
+                .is_some_and(|workspace| self.thread_shown_elsewhere(thread_id, &workspace));
             if !taken {
                 self.activate_workspace_thread(thread_id.to_string(), &window);
             }
@@ -1451,7 +1451,7 @@ impl TermWindow {
 /// The running thread's terminal, to show on the card.
 fn thread_preview(thread_id: &str) -> Option<(TabId, Arc<TerminalPreviewSnapshot>)> {
     let workspace = workspace_threads::thread_workspace_name(thread_id)?;
-    let mux_window_id = workspace_threads::window_to_show_in_workspace(&workspace)?;
+    let mux_window_id = workspace_threads::window_to_show_for_thread(thread_id, &workspace)?;
     let tab_id = Mux::get()
         .get_active_tab_for_window(mux_window_id)?
         .tab_id();

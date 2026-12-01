@@ -7884,7 +7884,7 @@ impl super::TermWindow {
                     &live_workspaces,
                     true,
                 );
-                self.adopt_workspace_in_this_window(&workspace_name);
+                self.adopt_thread_workspace_in_this_window(&thread_id, &workspace_name);
                 cleanup_orphaned_mux_window(orphan_candidate_window_id);
                 kill_workspace_windows(&workspaces_to_kill_after_adopt, Some(&workspace_name));
             }
@@ -8067,7 +8067,7 @@ impl super::TermWindow {
         };
 
         if !plan.needs_materialize {
-            self.adopt_workspace_in_this_window(&plan.workspace_name);
+            self.adopt_thread_workspace_in_this_window(&thread_id, &plan.workspace_name);
             self.land_remote_open_on_active_pane();
             // This workspace may be live only because startup fell back to a
             // `$HOME` shell for a refused Project; add the terminal that was
@@ -8498,7 +8498,7 @@ impl super::TermWindow {
             return;
         }
 
-        if !self.adopt_workspace_in_this_window(&workspace) {
+        if !self.adopt_thread_workspace_in_this_window(&thread_id, &workspace) {
             log::error!("materialized ThinkTerm workspace {workspace:?} has no window to adopt");
             self.remote_open_intent = None;
             kill_workspace_windows(&workspaces_to_kill_after_adopt, None);

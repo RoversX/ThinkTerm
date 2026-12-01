@@ -1076,7 +1076,7 @@ impl GuiFrontEnd {
             }
         }
 
-        crate::workspace_threads::window_to_show_in_workspace(&plan.workspace_name)
+        crate::workspace_threads::window_to_show_for_thread(&plan.thread_id, &plan.workspace_name)
             .map(|window_id| (window_id, created_mux_window))
             .ok_or_else(|| anyhow!("Space workspace {} has no mux window", plan.workspace_name))
     }

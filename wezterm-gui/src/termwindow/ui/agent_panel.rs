@@ -1749,7 +1749,7 @@ impl TermWindow {
             // Activating hands the thread to a window already showing it,
             // which comes forward itself; otherwise the thread opens here,
             // at once or once its panes are up.
-            let handed_off = self.workspace_shown_elsewhere(workspace);
+            let handed_off = self.thread_shown_elsewhere(&thread_id, workspace);
             self.activate_workspace_thread(thread_id, context);
             return !handed_off;
         }
@@ -1798,10 +1798,11 @@ impl TermWindow {
         false
     }
 
-    /// Whether activating `workspace`'s thread here would hand it to another
-    /// window already showing it: the check `activate_workspace_thread` makes.
-    pub(crate) fn workspace_shown_elsewhere(&self, workspace: &str) -> bool {
-        crate::workspace_threads::window_to_show_in_workspace(workspace).is_some_and(|target| {
+    /// Whether activating the thread `thread_id`, of `workspace`, here would
+    /// hand it to another window already showing it: the check
+    /// `activate_workspace_thread` makes, on the machine the thread is on.
+    pub(crate) fn thread_shown_elsewhere(&self, thread_id: &str, workspace: &str) -> bool {
+        crate::workspace_threads::window_to_show_for_thread(thread_id, workspace).is_some_and(|target| {
             target != self.mux_window_id
                 && crate::frontend::front_end()
                     .gui_window_for_mux_window(target)

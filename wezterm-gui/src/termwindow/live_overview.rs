@@ -703,7 +703,8 @@ impl LiveOverviewView {
                             space_id: space.id.clone(),
                             thread_id: state.thread_id.clone(),
                         };
-                        let Some((tabs, shown)) = live_tabs_for_workspace(&state.workspace_name)
+                        let Some((tabs, shown)) =
+                            live_tabs_for_workspace(&state.space_id, &state.workspace_name)
                         else {
                             continue;
                         };
@@ -2742,10 +2743,12 @@ fn draw_surface_gradient_slice(
 /// -- what the card previews until a dot is hovered or picked. Windows are
 /// visited in id order and tabs in their window order, so the pill keeps a
 /// stable order from frame to frame. Tabs with no panes are mid-close and
-/// have nothing to show.
-fn live_tabs_for_workspace(workspace: &str) -> Option<(Vec<CardTab>, TabId)> {
+/// have nothing to show. Only the windows of the machine the thread's Space
+/// `space_id` is on: another server can have a workspace of the same name
+/// (each one's Home thread is its "default").
+fn live_tabs_for_workspace(space_id: &str, workspace: &str) -> Option<(Vec<CardTab>, TabId)> {
     let mux = Mux::get();
-    let windows = mux.iter_windows_in_workspace(workspace);
+    let windows = workspace_threads::windows_of_space_in_workspace(space_id, workspace);
     // The tab the user would see on opening the thread: the active tab of
     // the mux window a GUI window is showing, else of the window a thread
     // activation would adopt. The lowest window id is neither -- a
@@ -2759,7 +2762,7 @@ fn live_tabs_for_workspace(workspace: &str) -> Option<(Vec<CardTab>, TabId)> {
                 .gui_window_for_mux_window(*window_id)
                 .is_some()
         })
-        .or_else(|| workspace_threads::window_to_show_in_workspace(workspace));
+        .or_else(|| workspace_threads::window_to_show_in_space_workspace(space_id, workspace));
     let mut tabs = Vec::new();
     let mut shown = None;
     for window_id in windows {
@@ -2786,8 +2789,8 @@ fn live_tabs_for_workspace(workspace: &str) -> Option<(Vec<CardTab>, TabId)> {
     Some((tabs, shown))
 }
 
-fn live_tab_for_workspace(workspace: &str) -> Option<TabId> {
-    live_tabs_for_workspace(workspace).map(|(_, shown)| shown)
+fn live_tab_for_workspace(space_id: &str, workspace: &str) -> Option<TabId> {
+    live_tabs_for_workspace(space_id, workspace).map(|(_, shown)| shown)
 }
 
 /// Which tabs get a dot. Under the limit, all of them. Over it, the first
@@ -3092,7 +3095,7 @@ fn live_tab_for_key(key: &LiveThreadKey) -> Option<TabId> {
             return None;
         }
     }
-    live_tab_for_workspace(&state.workspace_name)
+    live_tab_for_workspace(&state.space_id, &state.workspace_name)
 }
 
 /// Make `tab_id` its mux window's active tab, so that the thread switch that
