@@ -969,9 +969,58 @@ pub fn is_release_version(version: &str) -> bool {
     parse_release(version).is_some()
 }
 
+/// A release's version: a semantic version (0.6.4, 0.6.4-rc.1), or one with
+/// a fourth number for a fix of that release (0.6.4.1), which comes after it
+/// and before the next one (0.6.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReleaseVersion {
+    /// The version without its fix number; its pre-release and build stay.
+    base: semver::Version,
+    /// The fourth number, 0 for a version without one.
+    fix: u64,
+}
+
+impl Ord for ReleaseVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a, b) = (&self.base, &other.base);
+        (a.major, a.minor, a.patch, self.fix)
+            .cmp(&(b.major, b.minor, b.patch, other.fix))
+            .then_with(|| a.pre.cmp(&b.pre))
+            .then_with(|| a.build.cmp(&b.build))
+    }
+}
+
+impl PartialOrd for ReleaseVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// A release version, with or without the `v` older tags carried.
-fn parse_release(version: &str) -> Option<semver::Version> {
-    semver::Version::parse(version.trim_start_matches('v')).ok()
+fn parse_release(version: &str) -> Option<ReleaseVersion> {
+    let version = version.trim_start_matches('v');
+    // The numbers end where a pre-release or build suffix starts.
+    let (numbers, suffix) = version.split_at(version.find(['-', '+']).unwrap_or(version.len()));
+    let (base, fix) = match numbers.split('.').collect::<Vec<_>>().as_slice() {
+        [_, _, _] => (version.to_string(), 0),
+        // Digits with no leading zero, as semver has its numbers; and never 0,
+        // which would name the release it fixes.
+        [major, minor, patch, fix]
+            if !fix.is_empty()
+                && fix.bytes().all(|byte| byte.is_ascii_digit())
+                && !fix.starts_with('0') =>
+        {
+            (
+                format!("{major}.{minor}.{patch}{suffix}"),
+                fix.parse().ok()?,
+            )
+        }
+        _ => return None,
+    };
+    Some(ReleaseVersion {
+        base: semver::Version::parse(&base).ok()?,
+        fix,
+    })
 }
 
 /// Is `latest` a release the running build should be told about?
@@ -1567,6 +1616,44 @@ mod tests {
         assert!(!is_release_version("20260904-120000-abcdef12"));
     }
 
+    /// A fix of a release, 0.6.4.1, comes after it and before the next one;
+    /// its pre-releases come before it, as a release's do.
+    #[test]
+    fn a_fourth_number_is_a_fix_of_its_release() {
+        assert!(is_release_version("0.6.4.1"));
+        assert!(is_release_version("v0.6.4.12"));
+        assert!(is_release_version("0.6.4.1-rc.1"));
+        for not in [
+            "0.6.4.0",
+            "0.6.4.01",
+            "0.6.4.1.2",
+            "0.6.4.",
+            "0.6.4.x",
+            "0.6",
+            "0.06.4.1",
+        ] {
+            assert!(!is_release_version(not), "{not}");
+        }
+
+        assert!(is_newer_release("0.6.4.1", "0.6.4"));
+        assert!(is_newer_release("v0.6.4.1", "0.6.4"));
+        assert!(is_newer_release("0.6.4.2", "0.6.4.1"));
+        assert!(is_newer_release("0.6.4.10", "0.6.4.9"));
+        assert!(is_newer_release("0.6.5", "0.6.4.1"));
+        assert!(is_newer_release("0.6.5-rc.1", "0.6.4.1"));
+        assert!(!is_newer_release("0.6.4", "0.6.4.1"));
+        assert!(!is_newer_release("0.6.4.1", "0.6.4.1"));
+        assert!(is_newer_release("0.6.4.1", "0.6.4.1-rc.1"));
+        assert!(is_newer_release("0.6.4.1-rc.1", "0.6.4"));
+        assert!(!is_newer_release("0.6.4.1", "20260904-120000-abcdef12"));
+
+        assert!(is_older_release("0.6.4", "0.6.4.1"));
+        assert!(!is_older_release("0.6.4.1-dirty", "0.6.4.1"));
+        assert!(same_release_version("0.6.4.1", "v0.6.4.1"));
+        assert!(!same_release_version("0.6.4", "0.6.4.1"));
+        assert!(is_newer_build("0.6.4.1", None, "0.6.4", Some(1)));
+    }
+
     /// The bundle template is the version a hand-built macOS package reports,
     /// so a release that forgets to bump it silently stops notifying users.
     #[cfg(target_os = "macos")]
@@ -1578,8 +1665,8 @@ mod tests {
             .expect("the shipped Info.plist must declare CFBundleShortVersionString");
         assert!(
             is_release_version(&version),
-            "Info.plist version {version:?} must parse as semver, or macOS \
-             builds cannot be compared against a release tag"
+            "Info.plist version {version:?} must parse as a release version, or \
+             macOS builds cannot be compared against a release tag"
         );
     }
 

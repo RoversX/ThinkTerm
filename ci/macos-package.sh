@@ -237,14 +237,16 @@ fi
 # both ThinkTerm-macos-arm64-v0.1.0.zip and thinkterm-0.1.0.Ubuntu22.04.deb.
 version="${TAG#v}"
 
-# The updater compares semantic versions. Refuse incomplete versions and
-# leading zeroes, including in numeric prerelease identifiers.
+# The updater compares semantic versions, and a fourth number for a fix of a
+# release (0.2.1.1, after 0.2.1 and before 0.2.2). Refuse incomplete versions
+# and leading zeroes, including in numeric prerelease identifiers, and a fix
+# number of 0, which would name the release it fixes.
 version_number='(0|[1-9][0-9]*)'
 prerelease_id="($version_number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-version_pattern="^$version_number\\.$version_number\\.$version_number(-$prerelease_id(\\.$prerelease_id)*)?$"
+version_pattern="^$version_number\\.$version_number\\.$version_number(\\.[1-9][0-9]*)?(-$prerelease_id(\\.$prerelease_id)*)?$"
 if [[ ! "$version" =~ $version_pattern ]]; then
   echo "Invalid release version: $TAG" >&2
-  echo "Use a semantic version such as 0.2.1 or 0.2.1-rc.1, optionally prefixed with v." >&2
+  echo "Use a semantic version such as 0.2.1 or 0.2.1-rc.1, or a fix of one such as 0.2.1.1, optionally prefixed with v." >&2
   exit 2
 fi
 
