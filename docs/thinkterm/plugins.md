@@ -322,7 +322,7 @@ the rest are drawn.
 
 | Item     | Fields                                                                                                   |
 |----------|----------------------------------------------------------------------------------------------------------|
-| `rect`   | `x`, `y`, `w`, `h`; `fill`; `radius` (0); `border` (a one-unit line inside the edge)                     |
+| `rect`   | `x`, `y`, `w`, `h`; `fill`; `radius` (0); `border` (a one-unit line inside the edge); `glass` (false: see below) |
 | `text`   | `x`, `y`, `w`, `h`, `text`; `color` (`text`); `font` (`ui` or `mono`); `size` (`small`, `body`, `title`: the `ui` font's); `bold`; `align` (`left`, `center`, `right`); `wrap` |
 | `line`   | `points` (x, y, x, y ...), `color`; `width` (1)                                                          |
 | `area`   | `points` (left to right), `base`, `color`; `fade` (thins to nothing at `base`): the fill under a chart   |
@@ -345,6 +345,16 @@ the rest are drawn.
   A box a whole number of lines tall holds that many, so a plugin sizes it
   from the environment's `line` and never needs to measure text. A client
   whose environment does not say `wrap` shows one line.
+- A `rect` with `"glass": true` is drawn as the desktop draws its glass --
+  the sidebar's New Thread and the buttons made like it -- on `fill`
+  (`bg-raised` when it has none), mixed for the view's ground and, in a
+  see-through window, letting what is behind it through, where `fill` is not
+  used. `border` is then only the hairline high contrast keeps. Glass suits
+  the quieter buttons; a capsule's `radius` is half its height, and a rect
+  with no `radius` is drawn as it is. A browser draws it as near as a
+  canvas comes, and `thinkterm plugin shot` as the plain capsule; a client
+  whose environment does not say `glass` draws the rect as it is, so give
+  it the `fill` it should have there.
 - A hit's tint is painted where the hit is in the list: put the hit before
   what it should be under. Where hits overlap, the last one answers: a row
   can take clicks across its whole width and be tinted only in a rounded
@@ -404,7 +414,8 @@ view](#the-extended-view)); and `features`, what the client does besides
 drawing and sending clicks: `fields` when it shows fields, `keys` when it
 gives a panel the keyboard on the user's key (see [Fields and the
 keyboard](#fields-and-the-keyboard)), `wrap` when it breaks a text into
-lines. It comes with `open` and again when any of it
+lines, `glass` when it draws a `rect` asked for as glass. It comes with
+`open` and again when any of it
 changes -- no more than ten times a second while a window is resized, the
 last always -- and the `rows` asked for after it are drawn for it. A click's
 `x` and `y` are within the hit. A `version` or a `layout` of 0, and a

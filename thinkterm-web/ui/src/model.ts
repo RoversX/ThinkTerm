@@ -290,7 +290,7 @@ export type PluginsView = {
 // or `#rrggbb[aa]`.
 
 export type PanelOp =
-  | { op: 'rect'; clip: number; x: number; y: number; w: number; h: number; fill?: string; border?: string; radius: number }
+  | { op: 'rect'; clip: number; x: number; y: number; w: number; h: number; fill?: string; border?: string; radius: number; glass?: boolean }
   | {
       op: 'text';
       clip: number;

@@ -2632,11 +2632,23 @@ impl crate::TermWindow {
         // Set only in a see-through window, where Settings shades the
         // terminal.
         let terminal_ground = self.terminal_shade.filter(|_| !over_background_image);
-        let (next_frame, previews) = {
+        // Out of the window while the page paints, which then draws its
+        // glass (`GroundGlass`) with the window: put back before anything
+        // that went wrong is passed on.
+        let mut content_views = std::mem::take(&mut self.content_views);
+        let painted = (|| -> anyhow::Result<_> {
             let gl_state = self.render_state.as_ref().unwrap();
-            let ctx = DrawContext::new(gl_state, dimensions, &render_metrics);
-            if let Some(idx) = active_content_view_idx {
-                let view = self.content_views[idx].view.as_mut();
+            // On the page's ground, as the page paints it.
+            let ground = terminal_ground.unwrap_or(palette.window_bg);
+            let glass = crate::termwindow::ui::glass::GroundGlass {
+                window: &*self,
+                ground,
+                held: ground.mul_alpha(page_ground_opacity),
+                solid: over_background_image,
+            };
+            let ctx = DrawContext::new(gl_state, dimensions, &render_metrics).with_glass(&glass);
+            Ok(if let Some(idx) = active_content_view_idx {
+                let view = content_views[idx].view.as_mut();
                 view.set_defer_preview_captures(defer_preview_captures);
                 view.set_host_preview_aspect(host_preview_aspect);
                 view.set_ground_opacity(page_ground_opacity);
@@ -2687,8 +2699,10 @@ impl crate::TermWindow {
                 (view.next_frame_time(), view.terminal_previews())
             } else {
                 (None, Vec::new())
-            }
-        };
+            })
+        })();
+        self.content_views = content_views;
+        let (next_frame, previews) = painted?;
         self.paint_terminal_previews(layers, &previews)?;
         {
             let gl_state = self.render_state.as_ref().unwrap();

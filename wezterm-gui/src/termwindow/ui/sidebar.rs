@@ -4492,17 +4492,49 @@ impl crate::TermWindow {
     ) -> anyhow::Result<()> {
         let sidebar = self.chrome().workspace_sidebar_bg;
         let laid = |ground| groove.map_or(ground, |groove| self.laid_over(groove, ground));
-        // What the capsule sits on as an opaque window paints it, which the
-        // glass is chosen and mixed for.
-        let ground = laid(sidebar);
+        self.paint_glass_on(
+            layers,
+            layer_num,
+            rect,
+            radius,
+            fill,
+            border,
+            laid(sidebar),
+            laid(self.sidebar_surface(sidebar)),
+            false,
+            strength,
+            hovered,
+        )
+    }
+
+    /// `paint_sidebar_glass` on any ground: `ground` what the capsule sits
+    /// on as an opaque window paints it, which the glass is chosen and mixed
+    /// for, and `held` the same as this window's frame holds it,
+    /// see-through-ness and all. `solid` says nothing shows through the
+    /// ground though the window is see-through: the glass is then the
+    /// opaque window's. A page's buttons are drawn with it on their own
+    /// grounds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_glass_on(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: RectF,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        ground: LinearRgba,
+        held: LinearRgba,
+        solid: bool,
+        strength: f32,
+        hovered: bool,
+    ) -> anyhow::Result<()> {
         let edge = GlassEdge::over(ground);
-        if self.glass_lets_through() {
-            // As this window's frame holds it, see-through-ness and all.
-            let held = laid(self.sidebar_surface(sidebar));
+        if self.glass_lets_through() && !solid {
             return self
                 .paint_through_glass_at(layers, layer_num, rect, radius, edge, held, strength);
         }
-        let see_through = self.chrome_see_through();
+        let see_through = self.chrome_see_through() && !solid;
         // Each way gives back the fill it drew, which the edge is mixed with.
         let drawn = if see_through {
             let Some(gl_state) = self.render_state.as_ref() else {

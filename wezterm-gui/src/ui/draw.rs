@@ -38,6 +38,39 @@ pub(crate) struct DrawContext<'a> {
     pub render_state: &'a RenderState,
     pub dimensions: Dimensions,
     pub metrics: &'a RenderMetrics,
+    /// Who draws glass here: the window a page is painted in, on the page's
+    /// ground (see [`DrawContext::draw_glass`]). None where there is none to
+    /// ask, as in the settings window.
+    pub glass: Option<&'a dyn GlassPainter>,
+    /// What glass drawn here sits on over the page's ground, as laid
+    /// there: a card's fill (see [`DrawContext::on_card`]). None on the
+    /// page itself.
+    pub glass_on: Option<LinearRgba>,
+}
+
+/// Draws the window's glass capsules -- the sidebar's selected row and the
+/// buttons made like it -- on the ground of the surface being painted: its
+/// look depends on the window (see-through, high contrast, how its frame
+/// mixes colours), which a page does not know.
+pub(crate) trait GlassPainter {
+    /// A glass capsule over `rect`, with corners of `radius`, on `fill`;
+    /// `border` is the hairline high contrast keeps. `on` is laid over the
+    /// ground under it, as a card is. `strength` 1 is the selected row's
+    /// glass, less a button's that stays behind it. `hovered` shows `fill`
+    /// as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_glass(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        rect: euclid::Rect<f32, window::PixelUnit>,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        on: Option<LinearRgba>,
+        strength: f32,
+        hovered: bool,
+    ) -> anyhow::Result<()>;
 }
 
 impl<'a> DrawContext<'a> {
@@ -50,6 +83,69 @@ impl<'a> DrawContext<'a> {
             render_state,
             dimensions,
             metrics,
+            glass: None,
+            glass_on: None,
+        }
+    }
+
+    /// The same, drawing glass with `glass`.
+    pub(crate) fn with_glass(self, glass: &'a dyn GlassPainter) -> Self {
+        Self {
+            glass: Some(glass),
+            ..self
+        }
+    }
+
+    /// The same, for what is drawn on a card filled with `fill`: glass
+    /// there is worked out for the card as it is laid on the page.
+    pub(crate) fn on_card(&self, fill: LinearRgba) -> DrawContext<'a> {
+        DrawContext {
+            render_state: self.render_state,
+            dimensions: self.dimensions,
+            metrics: self.metrics,
+            glass: self.glass,
+            glass_on: Some(fill),
+        }
+    }
+
+    /// A glass capsule, as the window draws one on this surface's ground
+    /// (`GlassPainter::paint_glass`); where nothing draws glass, the plain
+    /// capsule it stands for: `fill`, and `border` round it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_glass(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        rect: euclid::Rect<f32, window::PixelUnit>,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        strength: f32,
+        hovered: bool,
+    ) -> anyhow::Result<()> {
+        match self.glass {
+            Some(glass) => glass.paint_glass(
+                layers,
+                layer_num,
+                rect,
+                radius,
+                fill,
+                border,
+                self.glass_on,
+                strength,
+                hovered,
+            ),
+            None => self.draw_rounded_frame(
+                layers,
+                layer_num,
+                rect.min_x(),
+                rect.min_y(),
+                rect.width(),
+                rect.height(),
+                fill,
+                border,
+                radius,
+            ),
         }
     }
 
@@ -67,6 +163,8 @@ impl<'a> DrawContext<'a> {
             render_state: self.render_state,
             dimensions: self.dimensions,
             metrics,
+            glass: self.glass,
+            glass_on: self.glass_on,
         }
     }
 

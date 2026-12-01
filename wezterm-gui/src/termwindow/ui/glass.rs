@@ -732,6 +732,48 @@ fn across_pixel(profile: fn(f32) -> f32, from: f32, to: f32) -> f32 {
         / SAMPLES as f32
 }
 
+/// The window's glass on a ground of its own: a page's, as the page paints
+/// it (`DrawContext::draw_glass`). `ground` is that ground as an opaque
+/// window paints it, `held` as this window's frame holds it.
+pub(crate) struct GroundGlass<'a> {
+    pub(crate) window: &'a crate::TermWindow,
+    pub(crate) ground: LinearRgba,
+    pub(crate) held: LinearRgba,
+    /// The page is solid though the window is see-through, as over a
+    /// background image: nothing shows through it, nor through its glass.
+    pub(crate) solid: bool,
+}
+
+impl crate::ui::draw::GlassPainter for GroundGlass<'_> {
+    fn paint_glass(
+        &self,
+        layers: &mut crate::quad::TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        rect: RectF,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        on: Option<LinearRgba>,
+        strength: f32,
+        hovered: bool,
+    ) -> anyhow::Result<()> {
+        let laid = |ground| on.map_or(ground, |on| self.window.laid_over(on, ground));
+        self.window.paint_glass_on(
+            layers,
+            layer_num,
+            rect,
+            radius,
+            fill,
+            border,
+            laid(self.ground),
+            laid(self.held),
+            self.solid,
+            strength,
+            hovered,
+        )
+    }
+}
+
 impl crate::TermWindow {
     /// Whether the chrome is in high contrast, which keeps a glass capsule's
     /// shadow, hairline and full fill under its edge.

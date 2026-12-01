@@ -2475,6 +2475,8 @@ impl SshHostsView {
             )?;
         }
         if inspector_w > 0.0 {
+            // What the inspector shows is on its cards, glass and all.
+            let card_ctx = ctx.on_card(palette.card_bg);
             // Down to the window's edge: what does not fit scrolls off the
             // bottom of the window, not off a line drawn above it. The body
             // already ends in a pad of its own.
@@ -2486,7 +2488,7 @@ impl SshHostsView {
             );
             if self.tailnet.panel_open {
                 self.paint_tailnet_panel(
-                    ctx,
+                    &card_ctx,
                     &title_ctx,
                     &section_ctx,
                     layers,
@@ -2501,7 +2503,7 @@ impl SshHostsView {
                 )?;
             } else {
                 self.paint_inspector(
-                    ctx,
+                    &card_ctx,
                     &title_ctx,
                     &section_ctx,
                     &caption_ctx,
@@ -2554,7 +2556,8 @@ impl SshHostsView {
                 rect: rect(x, y, new_w, height),
                 state: new_state,
                 kind: WidgetKind::Button,
-                variant: ButtonVariant::Primary,
+                // Glass, as the sidebar's New Thread beside its search.
+                variant: ButtonVariant::Glass,
             },
             2,
         )?;
@@ -2583,13 +2586,46 @@ impl SshHostsView {
             search_rect.origin.x + text_pad,
         );
         let caret = self.caret_for(Focus::Search);
+        // Glass as the button beside it, the sidebar's search too: under the
+        // pointer as a hovered button. The field draws its text, and its
+        // ring once focused, over it.
+        let search_hovered = self.interaction.hovered == Some(SshViewAction::Search);
+        let (glass_fill, glass_border, _) = ButtonVariant::Glass.colors(
+            if search_hovered {
+                ControlState::Hovered
+            } else {
+                ControlState::Normal
+            },
+            palette,
+        );
+        ctx.draw_glass(
+            layers,
+            2,
+            search_rect,
+            height / 2.0,
+            glass_fill,
+            glass_border,
+            if search_hovered {
+                1.0
+            } else {
+                crate::termwindow::ui::glass::GLASS_BUTTON_STRENGTH
+            },
+            search_hovered,
+        )?;
+        let clear = LinearRgba::with_components(0.0, 0.0, 0.0, 0.0);
+        let search_palette = UiPalette {
+            control_bg: clear,
+            control_border: clear,
+            separator: clear,
+            ..palette
+        };
         draw_text_input_on_layer(
             ctx,
             layers,
             font,
             &mut self.widgets,
             &self.interaction,
-            palette,
+            search_palette,
             search_tokens,
             text_pad,
             cursor_on,
@@ -4300,7 +4336,7 @@ impl SshHostsView {
                         variant: if network == choice {
                             ButtonVariant::Primary
                         } else {
-                            ButtonVariant::Secondary
+                            ButtonVariant::Glass
                         },
                     },
                 )?;
@@ -4756,7 +4792,7 @@ impl SshHostsView {
                         rect: rect(x, y, add_w, ctx.px(BTN_H)),
                         state: add_state,
                         kind: WidgetKind::Button,
-                        variant: ButtonVariant::Secondary,
+                        variant: ButtonVariant::Glass,
                     },
                 )?;
                 y += ctx.px(BTN_H) + ctx.px(18.0);
@@ -4943,13 +4979,8 @@ impl SshHostsView {
         let label = ssh_hosts::host_icon_name(icon);
         let action = SshViewAction::PickIcon;
         let state = self.button_state(action);
-        let variant = ButtonVariant::Secondary;
-        let button = rect(
-            x,
-            y + line_h + ctx.px(LABEL_GAP),
-            width,
-            ctx.px(INPUT_H),
-        );
+        let variant = ButtonVariant::Glass;
+        let button = rect(x, y + line_h + ctx.px(LABEL_GAP), width, ctx.px(INPUT_H));
         self.icon_button = button;
         draw_button(
             ctx,
@@ -5022,7 +5053,7 @@ impl SshHostsView {
         )?;
         let action = SshViewAction::PickJumpHost;
         let state = self.button_state(action);
-        let variant = ButtonVariant::Secondary;
+        let variant = ButtonVariant::Glass;
         let button = rect(x, y + line_h + ctx.px(LABEL_GAP), width, ctx.px(INPUT_H));
         self.jump_button = button;
         draw_button(
@@ -5876,7 +5907,7 @@ impl SshHostsView {
             self.tailnet.notice = Some(*which);
             let state = self.button_state(SshViewAction::TailnetNotice);
             draw_button(
-                ctx,
+                &ctx.on_card(fill),
                 layers,
                 font,
                 &mut self.widgets,
@@ -5893,7 +5924,7 @@ impl SshHostsView {
                     state,
                     kind: WidgetKind::Button,
                     variant: if *which == NoticeButton::Settings {
-                        ButtonVariant::Secondary
+                        ButtonVariant::Glass
                     } else {
                         ButtonVariant::Primary
                     },
@@ -6198,7 +6229,7 @@ impl SshHostsView {
                     (
                         &copy_label,
                         SshViewAction::CopyTailnetLogin,
-                        ButtonVariant::Secondary,
+                        ButtonVariant::Glass,
                         x + pad + open_w + button_gap,
                         copy_w,
                     ),

@@ -255,11 +255,57 @@
     if (region !== -1) ctx.restore();
   }
 
+  /** A rect asked to be glass, as near as a canvas comes to the desktop's
+      (which has what is behind the window to work with): its fill, a sheen
+      fading down from the top, and an edge lit along the top in the dark,
+      a faint outline and shadow in the light. */
+  function glass(ctx: CanvasRenderingContext2D, op: Extract<PanelOp, { op: 'rect' }>, radius: number) {
+    const { x, y, w, h } = op;
+    ctx.save();
+    if (!dark) {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.08)';
+      ctx.shadowBlur = 3;
+      ctx.shadowOffsetY = 1;
+    }
+    ctx.fillStyle = css(rgba(op.fill ?? 'bg-raised'));
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, radius);
+    ctx.fill();
+    ctx.restore();
+    const sheen = ctx.createLinearGradient(0, y, 0, y + h);
+    sheen.addColorStop(0, `rgba(255, 255, 255, ${dark ? 0.09 : 0.5})`);
+    sheen.addColorStop(0.6, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = sheen;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, radius);
+    ctx.fill();
+    const inset = (r: number) => ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
+    // Its own edge: `border` is the hairline the desktop keeps in high
+    // contrast alone, which a browser does not ask for.
+    if (dark) {
+      const edge = ctx.createLinearGradient(0, y, 0, y + h);
+      edge.addColorStop(0, 'rgba(255, 255, 255, 0.22)');
+      edge.addColorStop(1, 'rgba(255, 255, 255, 0.06)');
+      ctx.strokeStyle = edge;
+    } else {
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.1)';
+    }
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    inset(radius);
+    ctx.stroke();
+  }
+
   function paintOp(ctx: CanvasRenderingContext2D, op: PanelOp, family: string) {
     switch (op.op) {
       case 'rect': {
         if (op.w <= 0 || op.h <= 0) return;
         const radius = Math.max(0, Math.min(op.radius, op.w / 2, op.h / 2));
+        // Glass is a capsule or a rounded box; square, the box as asked.
+        if (op.glass && radius >= 1) {
+          glass(ctx, op, radius);
+          return;
+        }
         if (op.fill !== undefined) {
           ctx.fillStyle = css(rgba(op.fill));
           ctx.beginPath();

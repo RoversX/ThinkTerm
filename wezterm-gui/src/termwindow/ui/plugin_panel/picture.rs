@@ -113,10 +113,22 @@ impl TermWindow {
                 fill,
                 radius,
                 border,
+                glass,
             }) => {
-                let fill = fill.map(|fill| color(chrome, fill));
-                let border = border.map(|border| color(chrome, border));
-                canvas.rect(place(*x, *y, *w, *h), fill, border, radius * scale);
+                let mut fill = fill.map(|fill| color(chrome, fill));
+                let mut border = border.map(|border| color(chrome, border));
+                let area = place(*x, *y, *w, *h);
+                // Glass only where the panel draws it: with corners to round
+                // (`sidebar::snapped_rounded_corner_radius`); a square one
+                // is the box as asked for, there and here.
+                let rounded = (radius * scale).min(area.w / 2.0).min(area.h / 2.0).floor() >= 1.0;
+                // The picture has no glass: the capsule it stands for, as
+                // the sidebar's buttons fill and edge theirs.
+                if *glass && rounded {
+                    fill = fill.or(Some(chrome.sidebar_button_bg));
+                    border = border.or(Some(chrome.sidebar_row_active_border));
+                }
+                canvas.rect(area, fill, border, radius * scale);
             }
             Drawn::Hover(hit) => {
                 let tint = color(chrome, hit.hover.unwrap_or_default());

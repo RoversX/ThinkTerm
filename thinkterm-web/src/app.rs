@@ -5892,6 +5892,7 @@ impl<P: Platform, L: Link> App<P, L> {
             env.features = vec![
                 thinkterm_plugin_panel::feature::FIELDS.to_string(),
                 thinkterm_plugin_panel::feature::WRAP.to_string(),
+                thinkterm_plugin_panel::feature::GLASS.to_string(),
             ];
             if matches!(place, ViewPlace::Page(_)) {
                 env.features.push(thinkterm_plugin_panel::feature::KEYS.to_string());

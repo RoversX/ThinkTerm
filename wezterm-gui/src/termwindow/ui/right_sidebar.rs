@@ -9554,25 +9554,36 @@ impl crate::TermWindow {
             mode_height as f32,
         );
         // A groove: the ground's own grey, as a row under the pointer has
-        // it, flat -- no lift, no edge -- so that the selected segment, glass
-        // in it, is what stands up. High contrast keeps its outline. Both
-        // are the left sidebar's rows', see-through-ness and all.
+        // it, flat -- no lift -- so that the selected segment, glass in it,
+        // is what stands up. Its edge is the left sidebar's capsules', and
+        // high contrast's outline in that mode. Both are the left sidebar's
+        // rows', see-through-ness and all.
         let row_chrome = self.sidebar_chrome();
         let groove = row_chrome.sidebar_row_hover_bg;
-        if self.glass_high_contrast() {
-            self.fill_rounded_rectangle_with_border(
-                layers,
-                1,
-                strip,
-                groove,
-                chrome.control_border,
-                WINDOW_TAB_ADD_BUTTON_RADIUS,
-                CAPSULE_BORDER_WIDTH,
-            )
+        let edge = if self.glass_high_contrast() {
+            chrome.control_border
         } else {
-            self.fill_rounded_rectangle(layers, 1, strip, groove, WINDOW_TAB_ADD_BUTTON_RADIUS)
+            row_chrome.sidebar_row_active_border
+        };
+        self.fill_rounded_rectangle(layers, 1, strip, groove, WINDOW_TAB_ADD_BUTTON_RADIUS)
+            .context("right sidebar mode selector")?;
+        // The edge a ring over it, not a shape under it: the groove is
+        // translucent, and an edge filled across it would tint all of it.
+        if let Some(gl_state) = self.render_state.as_ref() {
+            crate::ui::DrawContext::new(gl_state, self.dimensions, &self.render_metrics)
+                .draw_rounded_frame(
+                    layers,
+                    1,
+                    strip.min_x(),
+                    strip.min_y(),
+                    strip.width(),
+                    strip.height(),
+                    LinearRgba::with_components(0.0, 0.0, 0.0, 0.0),
+                    edge,
+                    WINDOW_TAB_ADD_BUTTON_RADIUS,
+                )
+                .context("right sidebar mode selector edge")?;
         }
-        .context("right sidebar mode selector")?;
 
         let modes = RightSidebarMode::enabled_panels();
         const MODE_LABEL_CLIP_SLOP: usize = 4;

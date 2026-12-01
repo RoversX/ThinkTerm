@@ -32,6 +32,10 @@ pub(crate) enum ButtonVariant {
     Secondary,
     /// The one action a panel exists for: filled with the accent.
     Primary,
+    /// Neutral too, as glass: the sidebar's New Thread and the buttons made
+    /// like it, where the surface's `DrawContext` draws glass, and the plain
+    /// capsule it stands for where it does not.
+    Glass,
 }
 
 impl ButtonVariant {
@@ -71,6 +75,18 @@ impl ButtonVariant {
                     _ => palette.on_accent,
                 };
                 (fill, fill, label)
+            }
+            // The sidebar's glass buttons' fill, the hover's under the
+            // pointer; the border is the hairline high contrast keeps.
+            Self::Glass => {
+                let fill = match state {
+                    ControlState::Hovered | ControlState::Pressed => {
+                        palette.sidebar_button_hover_bg
+                    }
+                    ControlState::Disabled => palette.sidebar_button_bg.mul_alpha(0.45),
+                    _ => palette.sidebar_button_bg,
+                };
+                (fill, palette.sidebar_row_active_border, label_for_neutral)
             }
         }
     }

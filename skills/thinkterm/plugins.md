@@ -71,14 +71,17 @@ label need `key="..."` to be told apart.
 What `ui` has:
 - `title(text)`, `text(text, muted=, small=, mono=, color=, bold=)`, `space()`,
   `separator()`, `progress(value)` (0 to 1).
-- `button(label, primary=, danger=, key=)`, `toggle(label, on)`,
+- `button(label, primary=, danger=, key=, glass=)`, `toggle(label, on)`,
   `checkbox(label, on)`, `field(f, placeholder=, secret=, lines=)`.
+  `glass=True` makes a plain button a glass capsule, as the sidebar's New
+  Thread is; use it for the quieter buttons, and keep `primary=` for the one
+  that matters.
 - `with ui.row():` puts what is inside it side by side.
 - `ui.width`, `ui.height`, `ui.dark`, `ui.locale`, and `ui.page`: None in the
   panel, a dict of what a page was opened with. `ui.env` holds the rest,
   such as `cwd`, the directory of the terminal beside the view.
 - At a place of your own, in the view's units from its top left corner:
-  `rect(x, y, w, h, fill=, radius=, border=)`, `label(x, y, w, h, text, ...)`,
+  `rect(x, y, w, h, fill=, radius=, border=, glass=)`, `label(x, y, w, h, text, ...)`,
   `line([x, y, x, y, ...])`, `hit(id, x, y, w, h)` (true once clicked), and
   `item({...})` for any item the docs list.
 - Colours go by ThinkTerm's names, so they follow the theme: text, text-muted,

@@ -96,6 +96,12 @@ pub mod feature {
     ///
     /// [`Text::wrap`]: crate::scene::Text::wrap
     pub const WRAP: &str = "wrap";
+    /// It draws a rect that asks for it as glass ([`Rect::glass`]): the
+    /// desktop as its sidebar's buttons, a browser as near as a canvas
+    /// comes. Another draws the rect as it is.
+    ///
+    /// [`Rect::glass`]: crate::scene::Rect::glass
+    pub const GLASS: &str = "glass";
     /// It draws the view alone into a picture when the host asks, for
     /// `thinkterm plugin shot` ([`Picture`](super::Picture)). For the host,
     /// not the plugin.

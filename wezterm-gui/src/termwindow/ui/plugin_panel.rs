@@ -304,6 +304,9 @@ struct PaintKey {
     chrome: UiPalette,
     /// See-through, grounds are cut out rather than painted.
     see_through: bool,
+    /// The sidebar's ground as the frame holds it, and how the frame mixes:
+    /// what glass is worked out for.
+    glass_ground: (LinearRgba, bool),
     sizes: [f64; 3],
     mono_size: f64,
 }
@@ -1614,6 +1617,10 @@ impl TermWindow {
             shapes: self.shape_generation,
             chrome: *chrome,
             see_through: self.chrome_see_through(),
+            glass_ground: (
+                self.sidebar_surface(chrome.workspace_sidebar_bg),
+                self.glass_mixes_in_linear(),
+            ),
             sizes: fonts.sizes,
             mono_size: fonts.mono_size,
         };
@@ -1786,13 +1793,40 @@ impl TermWindow {
                 fill,
                 radius,
                 border,
+                glass,
             }) => {
+                let area = place(*x, *y, *w, *h);
+                // Glass is a capsule or a rounded box: with no corners to
+                // round, it is the box as asked for.
+                let rounded = crate::termwindow::ui::sidebar::snapped_rounded_corner_radius(
+                    area,
+                    radius * scale,
+                ) >= 1.0;
+                if *glass && rounded {
+                    // A panel and a page stand on the sidebar's ground: glass
+                    // as its buttons are, on what the plugin fills it with.
+                    let fill = fill.map_or(chrome.sidebar_button_bg, |fill| color(chrome, fill));
+                    let border = border.map_or(chrome.sidebar_row_active_border, |border| {
+                        color(chrome, border)
+                    });
+                    return self.paint_sidebar_glass(
+                        layers,
+                        LAYER,
+                        area,
+                        radius * scale,
+                        fill,
+                        border,
+                        None,
+                        crate::termwindow::ui::glass::GLASS_BUTTON_STRENGTH,
+                        false,
+                    );
+                }
                 // A ground cut out of what came before it in
                 // `record_plugin_panel` is not painted: see-through, a second
                 // coat of the panel's ground would show as a darker block.
                 let fill = fill.filter(|_| !ground_cut).map(|fill| color(chrome, fill));
                 let border = border.map(|border| color(chrome, border));
-                self.paint_panel_rect(layers, place(*x, *y, *w, *h), fill, border, radius * scale)
+                self.paint_panel_rect(layers, area, fill, border, radius * scale)
             }
             Drawn::Hover(hit) => {
                 let tint = color(chrome, hit.hover.unwrap_or_default());
@@ -2370,6 +2404,7 @@ fn panel_env(fonts: &PanelFonts, chrome: &UiPalette, width: f32, height: f32, sc
             feature::FIELDS.to_string(),
             feature::KEYS.to_string(),
             feature::WRAP.to_string(),
+            feature::GLASS.to_string(),
             feature::PICTURE.to_string(),
         ],
         pointer: Default::default(),

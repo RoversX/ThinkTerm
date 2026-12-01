@@ -265,21 +265,27 @@ class Ui:
         color = color or ("text-muted" if muted else "text")
         self.label(x, y, w, line * lines, text, color=color, size=size, bold=bold, mono=mono, wrap=lines > 1)
 
-    def button(self, label, primary=False, danger=False, key=None, width=None):
-        """A button. True in the draw after it was pressed."""
+    def button(self, label, primary=False, danger=False, key=None, width=None, glass=False):
+        """A button. True in the draw after it was pressed. glass=True makes
+        a plain one a glass capsule, as the sidebar's New Thread is, where
+        ThinkTerm draws glass; elsewhere a capsule like it."""
         id = self._id("button", label, key)
         h = self.control_height()
         if width is None:
             width = max(self.text_width(label) + 28, 64 if self.touch else 56)
         x, y, w = self._place(width, h)
+        glass = glass and not primary and not danger
+        radius = h / 2 if glass else 8
         if primary:
             fill, border, hover, color = "accent", None, "#ffffff24", "on-accent"
         elif danger:
             fill, border, hover, color = "negative-bg", "negative", "negative-bg-strong", "negative"
+        elif glass:
+            fill, border, hover, color = "bg-raised", None, "bg-hover", "text"
         else:
             fill, border, hover, color = "bg-raised", "border", "bg-hover", "text"
-        self.rect(x, y, w, h, fill=fill, radius=8, border=border)
-        pressed = self.hit(id, x, y, w, h, hover=hover, radius=8)
+        self.rect(x, y, w, h, fill=fill, radius=radius, border=border, glass=glass)
+        pressed = self.hit(id, x, y, w, h, hover=hover, radius=radius)
         self.label(x, y, w, h, label, color=color, align="center", bold=primary)
         return pressed
 
@@ -362,7 +368,9 @@ class Ui:
         """Any item, as the docs write it: {"rect": {...}}, {"text": {...}}."""
         self.items.append(item)
 
-    def rect(self, x, y, w, h, fill=None, radius=0, border=None):
+    def rect(self, x, y, w, h, fill=None, radius=0, border=None, glass=False):
+        """A rectangle. glass=True draws it as ThinkTerm's glass where it
+        can, on fill; a ThinkTerm that cannot draws it as it is."""
         rect = {"x": x, "y": y, "w": w, "h": h}
         if fill:
             rect["fill"] = fill
@@ -370,6 +378,8 @@ class Ui:
             rect["radius"] = radius
         if border:
             rect["border"] = border
+        if glass:
+            rect["glass"] = True
         self.item({"rect": rect})
 
     def label(self, x, y, w, h, text, color="text", size="body", bold=False, align="left", mono=False, wrap=False):

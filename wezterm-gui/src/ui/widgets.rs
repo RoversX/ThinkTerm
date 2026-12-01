@@ -102,19 +102,48 @@ fn draw_button_with_layers<A: Copy + PartialEq>(
 ) -> anyhow::Result<()> {
     widgets.push(spec.rect, spec.kind, spec.action);
     let (background, border, label_color) = spec.variant.colors(spec.state, palette);
-    ctx.draw_rounded_frame(
-        layers,
-        background_layer,
-        spec.rect.origin.x,
-        spec.rect.origin.y,
-        spec.rect.size.width,
-        spec.rect.size.height,
-        background,
-        border,
-        // A pill rather than a rounded rectangle: at a glance that is what
-        // separates a button from the text field sitting next to it.
-        spec.rect.size.height / 2.0,
-    )?;
+    // A pill rather than a rounded rectangle: at a glance that is what
+    // separates a button from the text field sitting next to it.
+    let radius = spec.rect.size.height / 2.0;
+    if spec.variant == crate::ui::ButtonVariant::Glass {
+        // As the sidebar's glass buttons: one step fainter than its selected
+        // row, and as strong under the pointer.
+        let hovered = matches!(
+            spec.state,
+            crate::ui::ControlState::Hovered | crate::ui::ControlState::Pressed
+        );
+        // Disabled, fainter again: a see-through window's glass has no fill
+        // to dim.
+        let strength = match spec.state {
+            _ if hovered => 1.0,
+            crate::ui::ControlState::Disabled => {
+                crate::termwindow::ui::glass::GLASS_BUTTON_STRENGTH * 0.45
+            }
+            _ => crate::termwindow::ui::glass::GLASS_BUTTON_STRENGTH,
+        };
+        ctx.draw_glass(
+            layers,
+            background_layer,
+            spec.rect,
+            radius,
+            background,
+            border,
+            strength,
+            hovered,
+        )?;
+    } else {
+        ctx.draw_rounded_frame(
+            layers,
+            background_layer,
+            spec.rect.origin.x,
+            spec.rect.origin.y,
+            spec.rect.size.width,
+            spec.rect.size.height,
+            background,
+            border,
+            radius,
+        )?;
+    }
     // Centre the label. It used to be pinned to the left inset, which reads as
     // a layout bug on any button wider than its text -- most obviously on the
     // equal-width buttons of a confirmation dialog.

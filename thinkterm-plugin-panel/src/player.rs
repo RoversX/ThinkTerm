@@ -148,6 +148,10 @@ pub enum Op {
         #[serde(skip_serializing_if = "Option::is_none")]
         border: Option<Color>,
         radius: f32,
+        /// Glass where the client can draw it, else the rectangle as it is
+        /// (see `scene::Rect::glass`).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        glass: bool,
     },
     Text {
         clip: usize,
@@ -1162,6 +1166,7 @@ impl Player {
                     fill: rect.fill,
                     border: rect.border,
                     radius: rect.radius,
+                    glass: rect.glass,
                 },
                 Drawn::Hover(hit) => Op::Rect {
                     clip,
@@ -1172,6 +1177,7 @@ impl Player {
                     fill: hit.hover,
                     border: None,
                     radius: hit.radius,
+                    glass: false,
                 },
                 Drawn::Text(text) => Op::Text {
                     clip,

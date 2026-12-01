@@ -123,6 +123,12 @@ pub struct Rect {
     pub radius: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border: Option<Color>,
+    /// Glass, as the desktop draws its sidebar's selected row and the
+    /// buttons made like it, on the view's ground: `fill` under it, `border`
+    /// the hairline of high contrast. A client that cannot draw glass draws
+    /// the rectangle as it is -- as one that does not know this field does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub glass: bool,
 }
 
 /// Text in a box: one line, centred in its height, placed across its width
@@ -563,7 +569,14 @@ impl Rect {
             fill: None,
             radius: 0.0,
             border: None,
+            glass: false,
         }
+    }
+
+    /// Drawn as glass where the client can (see [`Rect::glass`]).
+    pub fn glass(mut self) -> Self {
+        self.glass = true;
+        self
     }
 
     pub fn fill(mut self, color: impl Into<Color>) -> Self {
@@ -914,6 +927,10 @@ fn one() -> f32 {
     1.0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
@@ -1047,6 +1064,37 @@ mod tests {
 
     fn read(value: serde_json::Value) -> Frame {
         serde_json::from_str(&value.to_string()).unwrap()
+    }
+
+    #[test]
+    fn glass_is_asked_for_on_a_rect_and_left_out_when_not() {
+        let frame = read(json!({"items": [
+            {"rect": {"x": 0, "y": 0, "w": 80, "h": 28, "fill": "bg-hover", "radius": 14, "glass": true}},
+            {"rect": {"x": 0, "y": 40, "w": 80, "h": 28}}
+        ]}));
+        let rects: Vec<&Rect> = frame
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert!(rects[0].glass && !rects[1].glass, "{rects:?}");
+        assert_eq!(
+            *rects[0],
+            Rect::new(0.0, 0.0, 80.0, 28.0)
+                .fill(Token::BgHover)
+                .radius(14.0)
+                .glass()
+        );
+        // Not written when not asked for: a frame without glass reads as
+        // it did before there was any.
+        let plain = serde_json::to_value(Item::Rect(Rect::new(0.0, 0.0, 1.0, 1.0))).unwrap();
+        assert!(plain["rect"].get("glass").is_none(), "{plain}");
+        let glass =
+            serde_json::to_value(Item::Rect(Rect::new(0.0, 0.0, 1.0, 1.0).glass())).unwrap();
+        assert_eq!(glass["rect"]["glass"], true);
     }
 
     #[test]
