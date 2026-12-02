@@ -50,6 +50,11 @@ enum Sub {
         #[command(subcommand)]
         action: ServeAction,
     },
+    /// Forward a local loopback TCP port to a device through the embedded tailnet
+    Forward {
+        #[command(subcommand)]
+        action: ForwardAction,
+    },
     /// Leave the tailnet, keeping this machine's identity for the next `up`
     Down,
     /// Leave the tailnet and forget this machine's identity and auth key
@@ -92,6 +97,82 @@ enum ServeAction {
     List,
 }
 
+#[derive(Debug, Subcommand, Clone)]
+enum ForwardAction {
+    /// Save and start a forward from 127.0.0.1:LOCAL to HOST:PORT
+    Add { local: u16, host: String, port: u16 },
+    /// Enable a saved rule
+    Start { local: u16 },
+    /// Stop listening and close the rule's connections, keeping the rule
+    Stop { local: u16 },
+    /// Stop and delete a rule
+    Remove { local: u16 },
+    /// Restore enabled rules when the background server starts again
+    Restore {
+        #[arg(value_enum)]
+        mode: RestoreMode,
+    },
+    /// Show saved rules and listener status
+    List,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum RestoreMode {
+    On,
+    Off,
+}
+
+fn forward(action: &ForwardAction) -> anyhow::Result<()> {
+    use thinkterm_tailnet::forward::{ForwardChange, ForwardStatus};
+    let change = match action {
+        ForwardAction::Add { local, host, port } => ForwardChange::Add {
+            local: *local,
+            host: host.clone(),
+            port: *port,
+            selected: None,
+        },
+        ForwardAction::Start { local } => ForwardChange::Start(*local),
+        ForwardAction::Stop { local } => ForwardChange::Stop(*local),
+        ForwardAction::Remove { local } => ForwardChange::Remove(*local),
+        ForwardAction::Restore { mode } => ForwardChange::Restore(matches!(mode, RestoreMode::On)),
+        ForwardAction::List => {
+            let settings = thinkterm_tailnet::load_summary()?;
+            let report = thinkterm_tailnet::read_live_report();
+            println!(
+                "Restore on background startup: {}",
+                if settings.forwards.restore {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
+            for (local, rule) in settings.forwards.rules {
+                let state = match report.as_ref().and_then(|r| r.local_forwards.get(&local)) {
+                    Some(ForwardStatus::Listening) => "listening".into(),
+                    Some(ForwardStatus::Waiting) => "waiting for device".into(),
+                    Some(ForwardStatus::Failed(err)) => format!("failed: {err}"),
+                    None if rule.bind_error.is_some() => format!(
+                        "stopped: {}",
+                        rule.bind_error.as_deref().unwrap_or_default()
+                    ),
+                    None if rule.enabled(
+                        settings.forwards.restore,
+                        report.as_ref().and_then(|r| r.forward_session.as_deref()),
+                    ) =>
+                    {
+                        "pending".into()
+                    }
+                    None => "stopped".into(),
+                };
+                println!("127.0.0.1:{local} → {}  {state}", rule.destination());
+            }
+            return Ok(());
+        }
+    };
+    change.save()?;
+    Ok(())
+}
+
 /// A port `serve` opens or closes: any TCP port but SSH's, which is
 /// `up --serve-ssh`'s.
 fn port_to_serve(text: &str) -> Result<u16, String> {
@@ -118,6 +199,7 @@ impl TailnetCommand {
             bail!("joining a tailnet is not supported on this platform");
         }
         match &self.sub {
+            Sub::Forward { action } => forward(action),
             Sub::Up {
                 serve_ssh,
                 control_url,

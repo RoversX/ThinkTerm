@@ -9,9 +9,8 @@ use netstack::{
     netcore::{Channel, NetstackControl},
 };
 use tokio::sync::Mutex;
-use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
+use ts_dataplane::async_tokio::{Rx, StackEvent, StackInput, ToOverlay, Tx};
 use ts_packet::PacketMut;
-use ts_transport::OverlayTransportId;
 
 use crate::{Error, env::Env, task::Task};
 
@@ -23,14 +22,13 @@ impl kameo::Actor for NetstackActor {
     type Args = (
         Env,
         netstack::netcore::Config,
-        OverlayTransportId,
-        Tx<FromOverlay>,
+        Tx<StackInput>,
         Arc<Mutex<Rx<ToOverlay>>>,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, config, id, netstack_up, netstack_down): Self::Args,
+        (env, config, netstack_up, netstack_down): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
@@ -38,25 +36,31 @@ impl kameo::Actor for NetstackActor {
         let (
             mut netstack,
             netstack::WakingPipe {
-                rx: mut netstack_down_rx,
+                rx: _,
                 tx: netstack_down_tx,
             },
         ) = netstack::piped(config);
+        static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let epoch = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stack_link = netstack_up.clone();
+        drop(netstack_up.send((epoch, StackEvent::Started)));
+        netstack.set_ordered_output(move |output| {
+            let event = match output {
+                netstack::StackOutput::Packet(bytes) => StackEvent::Packet(bytes.to_vec().into()),
+                netstack::StackOutput::Bind(local, remote, peer) => {
+                    StackEvent::Bind(local, remote, peer)
+                }
+                netstack::StackOutput::Release(local, remote) => StackEvent::Release(local, remote),
+            };
+            drop(netstack_up.send((epoch, event)));
+        });
         let channel = netstack.command_channel();
 
         Task::spawn_link(&slf, async move {
-            netstack.run_tokio().await;
-        })
-        .await;
-
-        Task::spawn_link(&slf, async move {
-            while let Some(buf) = netstack_down_rx.recv_async().await {
-                if netstack_up.send((id, vec![buf.to_vec().into()])).is_err() {
-                    break;
-                }
+            tokio::select! {
+                _ = netstack.run_tokio() => {}
+                _ = stack_link.closed() => tracing::warn!("netstack downlink shut down"),
             }
-
-            tracing::warn!("netstack downlink shut down!");
         })
         .await;
 

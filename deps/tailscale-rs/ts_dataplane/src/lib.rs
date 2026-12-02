@@ -19,6 +19,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair};
 pub mod async_tokio;
 pub mod overlay_router;
 mod packet_ident;
+mod tcp_pins;
 pub mod underlay_router;
 
 pub use packet_ident::{PacketIdent, PacketType};
@@ -37,6 +38,7 @@ pub enum Subsystem {
 
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
+    tcp_pins: tcp_pins::TcpPins,
     /// Wireguard encryption/decryption.
     pub wireguard: Endpoint,
 
@@ -72,6 +74,7 @@ impl DataPlane {
     /// Creates a new data plane for a wireguard node key.
     pub fn new(my_key: NodeKeyPair) -> Self {
         DataPlane {
+            tcp_pins: Default::default(),
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
             ur_out: Default::default(),
@@ -83,6 +86,39 @@ impl DataPlane {
             wg_next: None,
             peer_gc_next: None,
         }
+    }
+
+    /// A tracker restart may reuse numeric peer IDs. Retire the old crypto
+    /// state (including queued plaintext) before installing any replacements.
+    pub fn retain_tcp_peers(
+        &mut self,
+        mut keep: impl FnMut(PeerId, &str, Option<ts_tunnel::NodePublicKey>) -> bool,
+    ) {
+        self.tcp_pins.owners.retain(|id, owner| {
+            let id_wg = ts_tunnel::PeerId(id.0);
+            if keep(*id, &owner.stable_id, self.wireguard.peer_key(id_wg)) {
+                return true;
+            }
+            self.wireguard.remove_peer(id_wg);
+            false
+        });
+    }
+
+    /// ThinkTerm (peer pins): the stable ID and device addresses `peer`
+    /// answers for, which pinned TCP flows are matched against.
+    pub fn set_tcp_peer(
+        &mut self,
+        peer: PeerId,
+        stable_id: String,
+        addresses: [std::net::IpAddr; 2],
+    ) {
+        self.tcp_pins.owners.insert(
+            peer,
+            tcp_pins::Owner {
+                stable_id,
+                addresses,
+            },
+        );
     }
 
     /// Pad `packets` to a 16-byte boundary, as required by `ts_tunnel`.
@@ -116,17 +152,25 @@ impl DataPlane {
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
         let overlay_router::outbound::Result {
             to_wireguard,
-            loopback,
+            mut loopback,
         } = self.or_out.route(packets);
+        loopback.retain(|_, batch| {
+            batch.retain(|packet| self.tcp_pins.allows(packet, None, true));
+            !batch.is_empty()
+        });
 
         let now = Instant::now();
 
         let to_wireguard = to_wireguard
             .into_iter()
-            .map(|(id, mut packets)| {
+            .filter_map(|(id, mut packets)| {
+                packets.retain(|packet| self.tcp_pins.allows(packet, Some(id), true));
+                if packets.is_empty() {
+                    return None;
+                }
                 self.active_peers.insert(id, now);
                 Self::pad_packets(&mut packets);
-                (ts_tunnel::PeerId(id.0), packets)
+                Some((ts_tunnel::PeerId(id.0), packets))
             })
             .collect::<Vec<_>>();
 
@@ -202,7 +246,7 @@ impl DataPlane {
                         false
                     };
                     tracing::trace!(?src, verdict);
-                    verdict
+                    verdict && self.tcp_pins.allows(packet, Some(PeerId(peer_id.0)), false)
                 });
 
                 packets

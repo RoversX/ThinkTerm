@@ -121,7 +121,6 @@ impl kameo::Actor for Runtime {
                     command_channel_capacity: Some(128),
                     ..Default::default()
                 },
-                netstack_id,
                 netstack_up,
                 Arc::new(Mutex::new(netstack_down)),
             ),

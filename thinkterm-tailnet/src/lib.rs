@@ -17,6 +17,7 @@
 //! connections to the other ports `thinkterm tailnet serve add` opened, each
 //! handed to the same port here ([`Settings::serve_ports`]); nothing else.
 
+pub mod forward;
 mod settings;
 mod status;
 #[cfg(windows)]
@@ -45,7 +46,7 @@ mod proxy;
 ))]
 pub use holder::{follow, is_following, is_off};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub use keeper::{keep_node, keep_node_also_while, will_hold};
+pub use keeper::{keep_node, keep_node_also_while, keep_node_for, will_hold};
 pub use settings::{
     load, load_summary, served_ports, Settings, Summary, MAX_SERVED_PORTS, SSH_PORT,
 };
@@ -99,6 +100,9 @@ pub fn is_following() -> bool {
 /// Nothing to keep running where the library does not run.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn keep_node() {}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn keep_node_for(_: &str) {}
 
 /// Nothing else to keep running for where the library does not run.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

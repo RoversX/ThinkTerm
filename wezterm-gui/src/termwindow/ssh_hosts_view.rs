@@ -6,6 +6,9 @@
 //! infrastructure. The view owns its state + hit-testing and exposes a tiny
 //! [`SshViewOutcome`] so `TermWindow` integration stays minimal.
 
+#[path = "forward_settings.rs"]
+mod forward_settings;
+
 use crate::quad::{HeapQuadAllocator, QuadClipRect, TripleLayerQuadAllocator};
 use crate::ssh_hosts::{
     self, HostIcon, ShellIntegrationFailure, SshHostEntry, SshHostSource, SshHostSpec, SshNetwork,
@@ -196,7 +199,9 @@ const DOUBLE_CLICK_SLOP: f32 = 6.0;
 const TAILNET_AUTH_KEY: usize = 0;
 const TAILNET_CONTROL_URL: usize = 1;
 const TAILNET_HOSTNAME: usize = 2;
-const TAILNET_FIELD_COUNT: usize = 3;
+const FORWARD_LOCAL: usize = 3;
+const FORWARD_REMOTE: usize = 4;
+const TAILNET_FIELD_COUNT: usize = 5;
 /// A machine of the tailnet that is online, and the tailnet while it is up:
 /// the system's green.
 const ONLINE_GREEN: (u8, u8, u8) = (0x30, 0xD1, 0x58);
@@ -252,15 +257,21 @@ enum SshViewAction {
     TailnetSettings,
     /// A machine of the tailnet, by its place in the group as painted.
     TailnetMachine(usize),
-    /// The button on the card the group shows instead of machines; what it
-    /// does is what it said when painted (see `TailnetGroup::notice`).
-    TailnetNotice,
+    TurnOnTailnet,
+    OpenTailnetSettings,
     /// The switch in the Tailscale panel's header.
     ToggleTailnet,
     OpenTailnetLogin,
     CopyTailnetLogin,
     FocusTailnetField(usize),
     TailnetLogout,
+    ForwardForm(bool),
+    ForwardDevices,
+    ForwardDevice(usize),
+    AddForward,
+    EnableForward(u16, bool),
+    RemoveForward(u16),
+    RestoreForwards(bool),
     /// The WireGuard group's caption: folds the group away, or back.
     ToggleWireguardGroup,
     /// Import, by that caption or on the card the group shows without
@@ -425,14 +436,6 @@ struct ModeWords {
     note: Vec<String>,
 }
 
-/// What the button on the Tailscale group's card does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoticeButton {
-    TurnOn,
-    LogIn,
-    Settings,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Focus {
     Search,
@@ -460,8 +463,6 @@ struct TailnetGroup {
     selected: Option<String>,
     /// The approval link as painted, for the buttons that open and copy it.
     login_url: Option<String>,
-    /// What the card's button said when painted.
-    notice: Option<NoticeButton>,
     /// The auth key, the control server and this machine's name in the
     /// tailnet. The key's never shows a saved key, only one being typed,
     /// and empties once that one is saved.
@@ -473,6 +474,11 @@ struct TailnetGroup {
     changes: [Option<u64>; TAILNET_FIELD_COUNT],
     /// The login link's button says "Copied" until then.
     copied_until: Option<Instant>,
+    forward_form: bool,
+    choosing_device: bool,
+    devices: Vec<crate::tailnet::ForwardDevice>,
+    device: Option<crate::tailnet::ForwardDevice>,
+    forward_save: Option<u64>,
 }
 
 /// The WireGuard group: the machine's tunnels, and the panel of one.
@@ -497,16 +503,87 @@ enum TailnetBody {
     /// Its machines, as `TailnetGroup::machines` holds them.
     Machines,
     /// One card instead: the tailnet off, on its way, or waiting.
-    Notice(TailnetNotice),
+    Notice(NetworkNotice),
 }
 
-struct TailnetNotice {
+struct NetworkNotice {
     icon: SvgIcon,
     title: String,
     subtitle: String,
-    button: Option<(String, NoticeButton)>,
-    /// The invitation to turn it on, drawn in the accent.
+    button: Option<(String, SshViewAction)>,
+    /// Setup invitations use the accent and the mesh background.
     invite: bool,
+}
+
+struct NetworkNoticeLayout {
+    icon_size: f32,
+    text_width: f32,
+    title: Vec<String>,
+    subtitle: Vec<String>,
+    button_width: f32,
+    button_below: bool,
+    row_height: f32,
+    height: f32,
+}
+
+impl NetworkNotice {
+    fn layout(&self, ctx: &DrawContext, font: &Rc<LoadedFont>, width: f32) -> NetworkNoticeLayout {
+        let line = ctx.metrics.cell_size.height as f32;
+        let gap = ctx.px(16.0);
+        let inner = (width - ctx.px(CARD_PAD) * 2.0).max(0.0);
+        let icon_size = (line * 1.8).clamp(ctx.px(40.0), ctx.px(52.0)).min(inner);
+        let beside_icon = (inner - icon_size - gap).max(0.0);
+        let button_width = self.button.as_ref().map_or(0.0, |(label, _)| {
+            (ctx.measure_text_width(font, label) + ctx.px(56.0)).min(inner)
+        });
+        let beside_button = if self.button.is_some() {
+            (beside_icon - button_width - gap).max(0.0)
+        } else {
+            beside_icon
+        };
+        let button_below = self.invite
+            && self.button.is_some()
+            && [self.title.as_str(), self.subtitle.as_str()]
+                .iter()
+                .any(|text| ctx.measure_text_width(font, text) > beside_button);
+        let text_width = if button_below {
+            beside_icon
+        } else {
+            beside_button
+        };
+        let wrap = |text: &str| {
+            if button_below {
+                wrap_snippet_text_for_width(text, 4, false, |s| {
+                    ctx.measure_text_width(font, s) / text_width.max(1.0)
+                })
+            } else {
+                vec![text.to_owned()]
+            }
+        };
+        let title = wrap(&self.title);
+        let subtitle = wrap(&self.subtitle);
+        let words_height = (title.len() + subtitle.len()) as f32 * line + ctx.px(4.0);
+        let button_h = if self.button.is_some() {
+            ctx.px(BTN_H)
+        } else {
+            0.0
+        };
+        let row_height = words_height
+            .max(icon_size)
+            .max(if button_below { 0.0 } else { button_h });
+        let height =
+            ctx.px(CARD_PAD) * 2.0 + row_height + if button_below { gap + button_h } else { 0.0 };
+        NetworkNoticeLayout {
+            icon_size,
+            text_width,
+            title,
+            subtitle,
+            button_width,
+            button_below,
+            row_height,
+            height,
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1651,22 +1728,17 @@ impl SshHostsView {
                 ContentViewResponse::Redraw
             }
             SshViewAction::TailnetMachine(index) => self.open_tailnet_machine(index),
-            SshViewAction::TailnetNotice => match self.tailnet.notice {
-                Some(NoticeButton::TurnOn) => {
-                    // What was typed into the panel goes first: a control
-                    // server is set before the node starts with it.
-                    self.commit_tailnet_fields(None);
-                    crate::tailnet::turn_on();
-                    self.open_tailnet_panel();
-                    ContentViewResponse::Redraw
-                }
-                Some(NoticeButton::LogIn) => self.apply(SshViewAction::OpenTailnetLogin),
-                Some(NoticeButton::Settings) => {
-                    self.open_tailnet_panel();
-                    ContentViewResponse::Redraw
-                }
-                None => ContentViewResponse::Redraw,
-            },
+            SshViewAction::TurnOnTailnet => {
+                // Save the selected control server before starting the node.
+                self.commit_tailnet_fields(None);
+                crate::tailnet::turn_on();
+                self.open_tailnet_panel();
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::OpenTailnetSettings => {
+                self.open_tailnet_panel();
+                ContentViewResponse::Redraw
+            }
             SshViewAction::ToggleTailnet => {
                 self.commit_tailnet_fields(None);
                 crate::tailnet::toggle();
@@ -1698,6 +1770,42 @@ impl SshHostsView {
             }
             SshViewAction::FocusTailnetField(field) => {
                 self.focus = Focus::Tailnet(field.min(TAILNET_FIELD_COUNT - 1));
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::ForwardForm(open) => {
+                self.tailnet.forward_form = open;
+                self.tailnet.choosing_device = open && self.tailnet.device.is_none();
+                if !open && matches!(self.focus, Focus::Tailnet(FORWARD_LOCAL | FORWARD_REMOTE)) {
+                    self.focus = Focus::Search;
+                }
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::ForwardDevices => {
+                self.tailnet.choosing_device = !self.tailnet.choosing_device;
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::ForwardDevice(index) => {
+                self.tailnet.device = self.tailnet.devices.get(index).cloned();
+                self.tailnet.choosing_device = false;
+                self.focus = Focus::Tailnet(FORWARD_LOCAL);
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::AddForward => {
+                if let Some(edit) = self.forward_to_add() {
+                    self.tailnet.forward_save = Some(crate::tailnet::edit_forward(edit));
+                }
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::EnableForward(port, on) => {
+                crate::tailnet::edit_forward(crate::tailnet::EditForward::Enable(port, on));
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::RemoveForward(port) => {
+                crate::tailnet::edit_forward(crate::tailnet::EditForward::Remove(port));
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::RestoreForwards(on) => {
+                crate::tailnet::edit_forward(crate::tailnet::EditForward::Restore(on));
                 ContentViewResponse::Redraw
             }
             SshViewAction::TailnetLogout => {
@@ -2171,18 +2279,25 @@ impl SshHostsView {
                 return ContentViewResponse::Redraw;
             }
             if let Focus::Tailnet(field) = self.focus {
+                let count = if self.tailnet.forward_form {
+                    TAILNET_FIELD_COUNT
+                } else {
+                    FORWARD_LOCAL
+                };
                 match (key, mods) {
                     (KeyCode::Enter, _) => {
+                        if field >= FORWARD_LOCAL {
+                            return self.apply(SshViewAction::AddForward);
+                        }
                         self.commit_tailnet_field(field);
                         return ContentViewResponse::Redraw;
                     }
                     (KeyCode::Tab, KeyModifiers::NONE) => {
-                        self.focus = Focus::Tailnet((field + 1) % TAILNET_FIELD_COUNT);
+                        self.focus = Focus::Tailnet((field + 1) % count);
                         return ContentViewResponse::Redraw;
                     }
                     (KeyCode::Tab, KeyModifiers::SHIFT) => {
-                        self.focus =
-                            Focus::Tailnet((field + TAILNET_FIELD_COUNT - 1) % TAILNET_FIELD_COUNT);
+                        self.focus = Focus::Tailnet((field + count - 1) % count);
                         return ContentViewResponse::Redraw;
                     }
                     _ => {}
@@ -3034,7 +3149,6 @@ impl SshHostsView {
             (list_bottom - list_top).max(0.0),
         );
         let tailnet_body = self.tailnet_body(tailnet);
-        self.tailnet.notice = None;
         // The WireGuard group shows wherever tunnels can run, with none yet
         // too: its caption is where one is imported. A search shows it only
         // with tunnels it finds.
@@ -3107,10 +3221,18 @@ impl SshHostsView {
         let caption_h = if grouped { header_h + title_gap } else { 0.0 };
         // An empty Hosts group has nothing to say under its caption.
         let show_own = !own.is_empty();
+        let tailnet_notice = match &tailnet_body {
+            Some(TailnetBody::Notice(notice)) if !self.tailnet.collapsed => {
+                Some((notice, notice.layout(ctx, font, content_w)))
+            }
+            _ => None,
+        };
         let tailnet_h = match &tailnet_body {
             _ if self.tailnet.collapsed => 0.0,
             Some(TailnetBody::Machines) => tailnet_grid.height(gap),
-            Some(TailnetBody::Notice(notice)) => Self::tailnet_notice_height(ctx, notice),
+            Some(TailnetBody::Notice(_)) => tailnet_notice
+                .as_ref()
+                .map_or(0.0, |(_, layout)| layout.height),
             Some(TailnetBody::Pending) | None => 0.0,
         };
         let tip = tip.then(|| {
@@ -3128,11 +3250,27 @@ impl SshHostsView {
             Self::wireguard_notice_lines(ctx, font, &notice.text, content_w)
         });
         let notice_h = Self::wireguard_notice_height(ctx, &notice_lines);
-        let empty_lines = Self::wireguard_empty_lines(ctx, font, content_w);
+        let wireguard_invite = (wireguard
+            && !self.wireguard.collapsed
+            && self.wireguard.tunnels.is_empty())
+        .then(|| {
+            let invite = NetworkNotice {
+                icon: SvgIcon::Shield,
+                title: crate::i18n::tr("ssh-wireguard-empty-title"),
+                subtitle: crate::i18n::tr("ssh-wireguard-empty-subtitle"),
+                button: Some((
+                    crate::i18n::tr("ssh-wireguard-import"),
+                    SshViewAction::ImportWireguard,
+                )),
+                invite: true,
+            };
+            let layout = invite.layout(ctx, font, content_w);
+            (invite, layout)
+        });
         let wireguard_h = if !wireguard || self.wireguard.collapsed {
             0.0
-        } else if self.wireguard.tunnels.is_empty() {
-            notice_h + Self::wireguard_empty_height(ctx, &empty_lines)
+        } else if let Some((_, layout)) = &wireguard_invite {
+            notice_h + layout.height
         } else {
             notice_h + wireguard_grid.height(gap)
         };
@@ -3265,13 +3403,14 @@ impl SshHostsView {
                             }
                         }
                     }
-                    TailnetBody::Notice(notice) => {
-                        let card = rect(content_x, y, content_w, tailnet_h);
-                        self.paint_tailnet_notice(
-                            ctx, layers, font, palette, notice, card, viewport,
-                        )?;
+                    TailnetBody::Notice(_) | TailnetBody::Pending => {
+                        if let Some((notice, layout)) = &tailnet_notice {
+                            let card = rect(content_x, y, content_w, layout.height);
+                            self.paint_network_notice(
+                                ctx, layers, font, palette, notice, layout, card, viewport,
+                            )?;
+                        }
                     }
-                    TailnetBody::Pending => {}
                 }
                 y += tailnet_h;
             }
@@ -3372,18 +3511,18 @@ impl SshHostsView {
                     )?;
                     y += notice_h;
                 }
-                if self.wireguard.tunnels.is_empty() {
-                    let empty_h = Self::wireguard_empty_height(ctx, &empty_lines);
-                    self.paint_wireguard_empty(
+                if let Some((invite, layout)) = &wireguard_invite {
+                    self.paint_network_notice(
                         ctx,
                         layers,
                         font,
                         palette,
-                        &empty_lines,
-                        rect(content_x, y, content_w, empty_h),
+                        invite,
+                        layout,
+                        rect(content_x, y, content_w, layout.height),
                         viewport,
                     )?;
-                    y += empty_h;
+                    y += layout.height;
                 } else {
                     for (slot, &index) in shown_tunnels.iter().enumerate() {
                         let card = card_rect(
@@ -5981,7 +6120,7 @@ impl SshHostsView {
     /// into them is saved. Text that could not be saved stays, for the
     /// panel says why, until another change is saved.
     fn sync_tailnet_fields(&mut self, view: &TailnetView) {
-        for field in 0..TAILNET_FIELD_COUNT {
+        for field in 0..FORWARD_LOCAL {
             if self.focus == Focus::Tailnet(field)
                 || self.tailnet.dirty[field]
                 || keeps_typed_text(&mut self.tailnet.changes[field])
@@ -6003,6 +6142,9 @@ impl SshHostsView {
     /// Sends a Tailscale field that was typed into. The node restarts with
     /// it once it is saved (see thinkterm_tailnet::update).
     fn commit_tailnet_field(&mut self, field: usize) {
+        if field >= FORWARD_LOCAL {
+            return;
+        }
         if !std::mem::take(&mut self.tailnet.dirty[field]) {
             return;
         }
@@ -6017,7 +6159,7 @@ impl SshHostsView {
     /// Sends every Tailscale field typed into but `keep`, the one still
     /// being typed in.
     fn commit_tailnet_fields(&mut self, keep: Option<usize>) {
-        for field in 0..TAILNET_FIELD_COUNT {
+        for field in 0..FORWARD_LOCAL {
             if Some(field) != keep {
                 self.commit_tailnet_field(field);
             }
@@ -6121,21 +6263,22 @@ impl SshHostsView {
             return Some(TailnetBody::Pending);
         }
         let tr = crate::i18n::tr;
-        let notice = |icon, title: &str, subtitle: String, button: Option<(&str, NoticeButton)>| {
-            TailnetBody::Notice(TailnetNotice {
-                icon,
-                title: tr(title),
-                subtitle,
-                button: button.map(|(label, which)| (tr(label), which)),
-                invite: false,
-            })
-        };
+        let notice =
+            |icon, title: &str, subtitle: String, button: Option<(&str, SshViewAction)>| {
+                TailnetBody::Notice(NetworkNotice {
+                    icon,
+                    title: tr(title),
+                    subtitle,
+                    button: button.map(|(label, which)| (tr(label), which)),
+                    invite: false,
+                })
+            };
         if !view.enabled {
-            return Some(TailnetBody::Notice(TailnetNotice {
+            return Some(TailnetBody::Notice(NetworkNotice {
                 icon: SvgIcon::Network,
                 title: tr("ssh-tailscale-off-title"),
                 subtitle: tr("ssh-tailscale-off-subtitle"),
-                button: Some((tr("ssh-tailscale-turn-on"), NoticeButton::TurnOn)),
+                button: Some((tr("ssh-tailscale-turn-on"), SshViewAction::TurnOnTailnet)),
                 invite: true,
             }));
         }
@@ -6161,13 +6304,19 @@ impl SshHostsView {
                 SvgIcon::KeyRound,
                 "ssh-tailscale-login",
                 tr("ssh-tailscale-login-description"),
-                Some(("ssh-tailscale-login-button", NoticeButton::LogIn)),
+                Some((
+                    "ssh-tailscale-login-button",
+                    SshViewAction::OpenTailnetLogin,
+                )),
             ),
             TailnetState::Failed(error) => notice(
                 SvgIcon::CircleAlert,
                 "ssh-tailscale-failed",
                 error.clone(),
-                Some(("ssh-tailscale-settings-button", NoticeButton::Settings)),
+                Some((
+                    "ssh-tailscale-settings-button",
+                    SshViewAction::OpenTailnetSettings,
+                )),
             ),
             TailnetState::HeldElsewhere => notice(
                 SvgIcon::Network,
@@ -6455,19 +6604,6 @@ impl SshHostsView {
         Ok(())
     }
 
-    /// The notice's height: its two lines, or its button beside them when
-    /// that is taller.
-    fn tailnet_notice_height(ctx: &DrawContext, notice: &TailnetNotice) -> f32 {
-        let line_h = ctx.metrics.cell_size.height as f32;
-        let words = line_h * 2.0 + ctx.px(4.0);
-        let button = if notice.button.is_some() {
-            ctx.px(BTN_H)
-        } else {
-            0.0
-        };
-        ctx.px(CARD_PAD) * 2.0 + words.max(button)
-    }
-
     /// A faint mesh of nodes behind a card, its machines as it were: over
     /// the card from `from` (a fraction of its width) to its right end,
     /// fading in towards the right, and `strength` at its strongest.
@@ -6516,16 +6652,16 @@ impl SshHostsView {
         Ok(())
     }
 
-    /// The card the Tailscale group shows instead of machines: the tailnet
-    /// off -- an invitation to turn it on -- or on its way, or waiting.
+    /// A network group's setup invitation or current status.
     #[allow(clippy::too_many_arguments)]
-    fn paint_tailnet_notice(
+    fn paint_network_notice(
         &mut self,
         ctx: &DrawContext,
         layers: &mut TripleLayerQuadAllocator<'_>,
         font: &Rc<LoadedFont>,
         palette: UiPalette,
-        notice: &TailnetNotice,
+        notice: &NetworkNotice,
+        layout: &NetworkNoticeLayout,
         card: RectF,
         viewport: RectF,
     ) -> anyhow::Result<()> {
@@ -6555,29 +6691,33 @@ impl SshHostsView {
         )?;
         let pad = ctx.px(CARD_PAD);
         let line_h = ctx.metrics.cell_size.height as f32;
-        let icon = (line_h * 1.8).clamp(ctx.px(40.0), ctx.px(52.0));
+        let icon = layout.icon_size;
         let icon_x = card.origin.x + pad;
-        let words = line_h * 2.0 + ctx.px(4.0);
-        let title_y = card.origin.y + (card.size.height - words) / 2.0;
+        let row_y = card.origin.y + pad;
+        let words = line_h * (layout.title.len() + layout.subtitle.len()) as f32 + ctx.px(4.0);
+        let title_y = row_y + (layout.row_height - words) / 2.0;
         if notice.invite {
             Self::paint_card_mesh(ctx, layers, palette.accent, card, 0.4, 1.0)?;
         }
-        // The icon beside the two lines, and the button at the right, all
-        // centred on the card's height.
         ctx.draw_svg_icon(
             layers,
             notice.icon,
             icon_x,
-            title_y + (words - icon) / 2.0,
+            row_y + (layout.row_height - icon) / 2.0,
             icon,
             mark,
         )?;
-        let mut right = card.max_x() - pad;
-        if let Some((label, which)) = &notice.button {
-            let button_w = ctx.measure_text_width(font, label) + ctx.px(56.0);
-            let button_x = right - button_w;
-            self.tailnet.notice = Some(*which);
-            let state = self.button_state(SshViewAction::TailnetNotice);
+        if let Some((label, action)) = &notice.button {
+            let button_h = ctx.px(BTN_H);
+            let (button_x, button_y) = if layout.button_below {
+                (icon_x, card.max_y() - pad - button_h)
+            } else {
+                (
+                    card.max_x() - pad - layout.button_width,
+                    row_y + (layout.row_height - button_h) / 2.0,
+                )
+            };
+            let state = self.button_state(*action);
             draw_button(
                 &ctx.on_card(fill),
                 layers,
@@ -6586,44 +6726,30 @@ impl SshHostsView {
                 palette,
                 ButtonSpec {
                     label,
-                    action: SshViewAction::TailnetNotice,
-                    rect: rect(
-                        button_x,
-                        card.origin.y + (card.size.height - ctx.px(BTN_H)) / 2.0,
-                        button_w,
-                        ctx.px(BTN_H),
-                    ),
+                    action: *action,
+                    rect: rect(button_x, button_y, layout.button_width, button_h),
                     state,
                     kind: WidgetKind::Button,
-                    variant: if *which == NoticeButton::Settings {
+                    variant: if *action == SshViewAction::OpenTailnetSettings {
                         ButtonVariant::Glass
                     } else {
                         ButtonVariant::Primary
                     },
                 },
             )?;
-            right = button_x - ctx.px(16.0);
         }
         let text_x = icon_x + icon + ctx.px(16.0);
-        let text_w = (right - text_x).max(0.0);
-        ctx.draw_text(
-            layers,
-            font,
-            text_x,
-            title_y,
-            &notice.title,
-            palette.text,
-            text_w,
-        )?;
-        ctx.draw_text(
-            layers,
-            font,
-            text_x,
-            title_y + line_h + ctx.px(4.0),
-            &notice.subtitle,
-            palette.muted_text,
-            text_w,
-        )?;
+        let mut y = title_y;
+        for (lines, color) in [
+            (&layout.title, palette.text),
+            (&layout.subtitle, palette.muted_text),
+        ] {
+            for line in lines {
+                ctx.draw_text(layers, font, text_x, y, line, color, layout.text_width)?;
+                y += line_h;
+            }
+            y += ctx.px(4.0);
+        }
         self.widgets.clip_since(widgets_start, viewport);
         Ok(())
     }
@@ -6846,6 +6972,19 @@ impl SshHostsView {
                 }
             }
             y += status_h + card_gap;
+
+            y = self.paint_forward_settings(
+                ctx,
+                section_ctx,
+                &mut body_layers,
+                font,
+                section_font,
+                palette,
+                tokens,
+                cursor_on,
+                rect(x, y, w, 0.0),
+                view,
+            )? + card_gap;
 
             // ---- Log in: the link while the control server waits for
             // someone to approve this machine, and a key instead of it.
@@ -7123,25 +7262,6 @@ impl SshHostsView {
         lines.len() as f32 * line_h + ctx.px(18.0) * 2.0 + ctx.px(CARD_GAP)
     }
 
-    /// The card the group shows without tunnels: what one is for, beside
-    /// the button that imports one.
-    fn wireguard_empty_lines(ctx: &DrawContext, font: &Rc<LoadedFont>, width: f32) -> Vec<String> {
-        let button =
-            ctx.measure_text_width(font, &crate::i18n::tr("ssh-wireguard-import")) + ctx.px(28.0);
-        let room = (width - ctx.px(CARD_PAD) * 2.0 - button - ctx.px(16.0)).max(1.0);
-        wrap_snippet_text_for_width(
-            &crate::i18n::tr("ssh-wireguard-empty"),
-            4,
-            false,
-            |segment| ctx.measure_text_width(font, segment) / room,
-        )
-    }
-
-    fn wireguard_empty_height(ctx: &DrawContext, lines: &[String]) -> f32 {
-        let line_h = ctx.metrics.cell_size.height as f32;
-        (lines.len() as f32 * line_h).max(ctx.px(44.0)) + ctx.px(20.0) * 2.0
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn paint_wireguard_notice(
         &mut self,
@@ -7217,76 +7337,6 @@ impl SshHostsView {
             at.origin.y + (size - glyph) / 2.0,
             glyph,
             palette.muted_text,
-        )?;
-        self.widgets.clip_since(widgets_start, viewport);
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_wireguard_empty(
-        &mut self,
-        ctx: &DrawContext,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        font: &Rc<LoadedFont>,
-        palette: UiPalette,
-        lines: &[String],
-        card: RectF,
-        viewport: RectF,
-    ) -> anyhow::Result<()> {
-        if card.intersection(&viewport).is_none() {
-            return Ok(());
-        }
-        ctx.draw_rounded_frame(
-            layers,
-            0,
-            card.origin.x,
-            card.origin.y,
-            card.size.width,
-            card.size.height,
-            palette.card_bg,
-            palette.separator,
-            ctx.px(CARD_RADIUS).min(card.size.height / 2.0),
-        )?;
-        let line_h = ctx.metrics.cell_size.height as f32;
-        let pad = ctx.px(CARD_PAD);
-        let label = crate::i18n::tr("ssh-wireguard-import");
-        let button_w = ctx.measure_text_width(font, &label) + ctx.px(56.0);
-        let mut y = card.origin.y + (card.size.height - lines.len() as f32 * line_h) / 2.0;
-        for line in lines {
-            ctx.draw_text(
-                layers,
-                font,
-                card.origin.x + pad,
-                y,
-                line,
-                palette.secondary_text,
-                (card.size.width - pad * 2.0 - button_w - ctx.px(16.0)).max(0.0),
-            )?;
-            y += line_h;
-        }
-        let widgets_start = self.widgets.len();
-        let action = SshViewAction::ImportWireguard;
-        let button_h = ctx.px(44.0);
-        let state = self.button_state(action);
-        draw_button(
-            ctx,
-            layers,
-            font,
-            &mut self.widgets,
-            palette,
-            ButtonSpec {
-                label: &label,
-                action,
-                rect: rect(
-                    card.max_x() - pad - button_w,
-                    card.origin.y + (card.size.height - button_h) / 2.0,
-                    button_w,
-                    button_h,
-                ),
-                state,
-                kind: WidgetKind::Button,
-                variant: ButtonVariant::Primary,
-            },
         )?;
         self.widgets.clip_since(widgets_start, viewport);
         Ok(())

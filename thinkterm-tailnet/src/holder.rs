@@ -4,6 +4,9 @@
 //! and stops when they turn it off; what it does goes to the report the app
 //! and `thinkterm tailnet` read.
 
+#[path = "forward_listener.rs"]
+mod forward_listener;
+
 use crate::node;
 use crate::settings::{self, Settings};
 use crate::status::{self, read_live_report, read_report, Peer, Report, Status};
@@ -172,7 +175,8 @@ fn forwarding() -> (Vec<u16>, Option<String>) {
 
 /// What a report says: the node's status, its machines, the ports it takes
 /// in and the node as its tailnet knows it.
-type Told = (Status, Vec<Peer>, (Vec<u16>, Option<String>));
+type LocalForwards = std::collections::BTreeMap<u16, crate::forward::ForwardStatus>;
+type Told = (Status, Vec<Peer>, (Vec<u16>, Option<String>), LocalForwards);
 
 /// What the settings thread does after acting on the settings.
 enum Next {
@@ -197,12 +201,14 @@ fn follow_loop(changed: Changed, woken: mpsc::Receiver<Wake>) {
     // When to try again, and how long the wait before that was.
     let mut retry: Option<(Instant, Duration)> = None;
     let mut told = None;
+    let mut listeners = forward_listener::Listeners::default();
+    let mut summary = None;
     loop {
         let stamp = settings::stamp(&path);
         let file_changed = look || stamp != seen;
         if file_changed || retry.is_some_and(|(at, _)| Instant::now() >= at) {
             seen = stamp;
-            retry = match reconcile() {
+            retry = match reconcile(&mut listeners, &mut summary) {
                 Next::Settled => None,
                 Next::Held => {
                     let wait = held_wait(retry.map(|(_, wait)| wait));
@@ -218,7 +224,14 @@ fn follow_loop(changed: Changed, woken: mpsc::Receiver<Wake>) {
         // the node goes on as it was: the page shows the file, and
         // `thinkterm tailnet up` waits for a report written after its
         // change.
-        let now: Told = (status(), peers(), forwarding());
+        let local = if HOLD.lock().unwrap().is_some() {
+            let node = NODE.lock().unwrap().clone();
+            listeners.apply(summary.as_ref(), node.as_deref())
+        } else {
+            listeners.clear();
+            LocalForwards::default()
+        };
+        let now: Told = (status(), peers(), forwarding(), local);
         if matches!(now.0, Status::Connected { .. } | Status::NeedsLogin { .. }) {
             GIVEN_UP.store(0, Ordering::SeqCst);
         }
@@ -254,7 +267,13 @@ fn held_wait(previous: Option<Duration>) -> Duration {
 ///
 /// The slow parts -- writing new keys, building the node's runtime -- run
 /// without the NODE lock, which a dial takes.
-fn reconcile() -> Next {
+fn reconcile(
+    listeners: &mut forward_listener::Listeners,
+    applied: &mut Option<settings::Summary>,
+) -> Next {
+    // `applied` keeps the last settings acted on until new ones are: a look
+    // that fails to read them, or settings no node can start on, leave the
+    // local forwards listening as they were.
     // Without the secrets first: most looks change nothing.
     let summary = match settings::load_summary() {
         Ok(summary) => summary,
@@ -263,6 +282,8 @@ fn reconcile() -> Next {
     ACTED.store(summary.revision, Ordering::SeqCst);
     OFF.store(false, Ordering::SeqCst);
     if !summary.enabled {
+        *applied = None;
+        listeners.clear();
         let node = NODE.lock().unwrap().take();
         let stopped = node.is_some();
         if let Some(node) = node {
@@ -279,6 +300,12 @@ fn reconcile() -> Next {
         OFF.store(true, Ordering::SeqCst);
         return Next::Settled;
     }
+    // The rules themselves need nothing more than this read: a stop or a
+    // remove takes effect even when what follows fails, while a change of
+    // the node waits for settings it can start on.
+    if let Some(applied) = applied.as_mut() {
+        applied.forwards = summary.forwards.clone();
+    }
 
     {
         let mut hold = HOLD.lock().unwrap();
@@ -287,6 +314,7 @@ fn reconcile() -> Next {
                 Ok(Some(lock)) => *hold = Some(lock),
                 Ok(None) => {
                     drop(hold);
+                    *applied = None;
                     *IDLE.lock().unwrap() = Status::HeldElsewhere;
                     return Next::Held;
                 }
@@ -350,6 +378,8 @@ fn reconcile() -> Next {
         }
         None => (true, false),
     };
+    *applied = Some(settings.summary());
+    ACTED.store(settings.revision, Ordering::SeqCst);
     if !restart {
         return Next::Settled;
     }
@@ -431,7 +461,7 @@ fn settings_with_node_keys() -> Result<Option<Settings>> {
 /// Writes what the node is doing for the app and `thinkterm tailnet` to
 /// read: this process's node, or why it has none -- held elsewhere, failed
 /// before it got the node -- unless another live process reports here.
-fn report((status, peers, (forwarding, membership)): &Told) {
+fn report((status, peers, (forwarding, membership), local): &Told) {
     let holding = HOLD.lock().unwrap().is_some();
     if !holding && read_live_report().is_some_and(|report| report.pid != std::process::id()) {
         return;
@@ -447,6 +477,8 @@ fn report((status, peers, (forwarding, membership)): &Told) {
         revision: ACTED.load(Ordering::SeqCst),
         forwarding: Some(forwarding.clone()),
         membership: membership.clone(),
+        forward_session: Some(forward_listener::session().into()),
+        local_forwards: local.clone(),
     });
 }
 
@@ -463,6 +495,7 @@ fn report_if_ours(status: Status) {
         revision: ACTED.load(Ordering::SeqCst),
         forwarding: Some(vec![]),
         membership: None,
+        ..Report::default()
     });
 }
 

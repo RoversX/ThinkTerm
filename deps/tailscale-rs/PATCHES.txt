@@ -24,6 +24,11 @@ below:
 
     grep -rn "ThinkTerm (" deps/tailscale-rs --exclude=PATCHES.txt
 
+The half-close group adds TcpStream::shutdown_write for local port forwarding. It sends
+FIN after queued data and leaves the handle available for reading the reply. Dropping the
+stream still requests full cleanup. The engine's local forwarding test uses two netstacks
+and a loopback TCP client to exercise both directions.
+
 The whole difference from upstream, at any time, against a fresh copy of 0.7.1:
 
     for c in tailscale ts_runtime ts_control ts_netstack_smoltcp ts_derp ts_netmon ts_tunnel \
@@ -405,3 +410,11 @@ Upgrading
    `rustup target add` them first). Then sign in to a real tailnet and connect to a machine
    by name and by address.
 5. Update this file: the version above, and every group that changed or went away.
+
+ThinkTerm (peer pins): local-forward connects carry the selected stable ID.
+The socket publishes its actual source/target pair before its SYN and releases
+it only when the socket is reclaimed. The netstack sends both changes and raw
+packets in FIFO order. The dataplane matches the pair against the WireGuard
+peer's current identity and device addresses for outgoing and incoming traffic.
+Netstack restarts retire the old event generation; tracker recovery retires
+stale crypto sessions before reusing a numeric peer ID.

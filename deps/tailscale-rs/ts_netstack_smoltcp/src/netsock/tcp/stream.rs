@@ -68,6 +68,12 @@ impl Debug for TcpStream {
 }
 
 impl TcpStream {
+    /// ThinkTerm (half-close): finish sending while retaining ownership of the receive half.
+    pub async fn shutdown_write(&self) -> Result<(), netcore::Error> {
+        self.request(tcp::stream::Command::ShutdownWrite).await?;
+        Ok(())
+    }
+
     /// Report the local endpoint to which this stream is connected.
     pub const fn local_addr(&self) -> SocketAddr {
         self.local

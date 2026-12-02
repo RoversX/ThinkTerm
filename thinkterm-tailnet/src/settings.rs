@@ -37,6 +37,7 @@ pub struct Settings {
     /// stay open only while the tailnet stays on, on the same control
     /// server (see [`Settings::close_ports_unless_same_tailnet`]).
     pub serve_ports: Vec<u16>,
+    pub forwards: crate::forward::Forwards,
     /// The node, as its tailnet knew it, `serve_ports` were opened to (see
     /// `node::NodeConfig::ports_opened_to`): the same keys let into another
     /// tailnet take in none of them. None without ports.
@@ -101,6 +102,9 @@ impl Settings {
             && crate::same_control_server(&before.control_url, &self.control_url)
             && before.node_keys == self.node_keys;
         if !same {
+            for rule in self.forwards.rules.values_mut() {
+                rule.session = None;
+            }
             self.serve_ports.clear();
             self.serve_ports_to = None;
         }
@@ -111,6 +115,7 @@ impl Settings {
             enabled: self.enabled,
             serve_ssh: self.serve_ssh,
             serve_ports: self.serve_ports.clone(),
+            forwards: self.forwards.clone(),
             serve_ports_to: self.serve_ports_to.clone(),
             control_url: self.control_url.clone(),
             hostname: self.hostname.clone(),
@@ -157,6 +162,7 @@ pub struct Summary {
     pub enabled: bool,
     pub serve_ssh: bool,
     pub serve_ports: Vec<u16>,
+    pub forwards: crate::forward::Forwards,
     pub serve_ports_to: Option<String>,
     pub control_url: Option<String>,
     pub hostname: Option<String>,
@@ -178,6 +184,8 @@ struct Stored {
         skip_serializing_if = "Vec::is_empty"
     )]
     serve_ports: Vec<u16>,
+    #[serde(default, deserialize_with = "read_forwards")]
+    forwards: crate::forward::Forwards,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     serve_ports_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +206,41 @@ struct Stored {
 fn ports_or_none<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u16>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+// Isolate damaged forwarding preferences and rules from the node identity
+// and from each other. Invalid entries never enable a listener.
+fn read_forwards<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<crate::forward::Forwards, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    let mut forwards = crate::forward::Forwards {
+        restore: value
+            .get("restore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        ..Default::default()
+    };
+    if let Some(rules) = value.get("rules").and_then(|v| v.as_object()) {
+        for (key, value) in rules {
+            if let (Ok(local), Ok(rule)) = (
+                key.parse::<u16>(),
+                serde_json::from_value::<crate::forward::Forward>(value.clone()),
+            ) {
+                if local >= 1024
+                    && local.to_string() == *key
+                    && rule.port != 0
+                    && !rule.peer_id.is_empty()
+                    && !rule.membership.is_empty()
+                {
+                    forwards.rules.insert(local, rule);
+                    continue;
+                }
+            }
+            log::warn!("ignoring a malformed local port forwarding rule");
+        }
+    }
+    Ok(forwards)
 }
 
 pub(crate) fn path() -> Result<PathBuf> {
@@ -390,6 +433,7 @@ pub(crate) fn load_from(
         enabled: stored.enabled,
         serve_ssh: stored.serve_ssh,
         serve_ports: served_ports(&stored.serve_ports),
+        forwards: stored.forwards,
         serve_ports_to: stored.serve_ports_to,
         control_url: stored.control_url,
         hostname: stored.hostname,
@@ -419,6 +463,7 @@ pub(crate) fn save_to(
     encrypt: impl Fn(&str) -> Result<String>,
 ) -> Result<()> {
     let stored = Stored {
+        forwards: settings.forwards.clone(),
         enabled: settings.enabled,
         serve_ssh: settings.serve_ssh,
         serve_ports: settings.serve_ports.clone(),
@@ -479,6 +524,37 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn a_bad_forward_does_not_hide_valid_rules_or_prevent_leaving_the_tailnet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tailnet.json");
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!({"port":8000}),
+            serde_json::json!({"session":true}),
+        ] {
+            let good = serde_json::json!({"host":"model","port":8000,"peer_id":"n2","membership":"test/n1"});
+            std::fs::write(
+                &path,
+                serde_json::json!({"enabled":true,"serve_ports":[5900],
+                    "forwards":{"restore":"bad","rules":{"18000":good,"18001":bad,"-1":{}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut settings = load_from(&path, unseal).unwrap();
+            assert_eq!(
+                settings.forwards.rules.keys().copied().collect::<Vec<_>>(),
+                [18000]
+            );
+            assert!(!settings.forwards.restore);
+            assert_eq!(settings.serve_ports, [5900]);
+            settings.enabled = false;
+            save_to(&path, &settings, seal).unwrap();
+            assert!(!load_from(&path, unseal).unwrap().enabled);
+        }
+    }
+
     #[test]
     fn settings_are_changed_only_by_whoever_owns_their_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -672,6 +748,7 @@ mod tests {
             enabled: true,
             serve_ssh: true,
             serve_ports: vec![5900, 5902],
+            forwards: Default::default(),
             serve_ports_to: Some("example.ts.net/n1".into()),
             control_url: Some("https://headscale.example.com".into()),
             hostname: Some("server-a".into()),

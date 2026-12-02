@@ -1194,6 +1194,9 @@ impl SettingsSection {
                 "Camera",
             ],
             Self::Tailscale => &[
+                "Port Forwarding",
+                "Local Port",
+                "端口转发",
                 "Tailscale",
                 "Tailnet",
                 "Headscale",

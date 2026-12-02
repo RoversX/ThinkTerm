@@ -32,6 +32,9 @@ pub enum Command {
         local_endpoint: SocketAddr,
         /// The remote endpoint to connect to.
         remote_endpoint: SocketAddr,
+        /// ThinkTerm (peer pins): the stable ID of the peer the connection
+        /// must reach, if pinned.
+        peer: Option<alloc::sync::Arc<str>>,
     },
 
     /// Receive data incoming on the socket.
@@ -58,6 +61,9 @@ pub enum Command {
         buf: Bytes,
     },
 
+    /// ThinkTerm (half-close): send FIN after queued bytes, keeping the handle for reads.
+    ShutdownWrite,
+
     /// Close this connection.
     ///
     /// This message causes the connection to enter the closing state, but responds
@@ -72,6 +78,7 @@ impl Debug for Command {
             Self::Connect {
                 local_endpoint,
                 remote_endpoint,
+                ..
             } => f
                 .debug_struct("Connect")
                 .field("local_endpoint", local_endpoint)
@@ -79,6 +86,7 @@ impl Debug for Command {
                 .finish(),
             Self::Recv { max_len } => f.debug_struct("Recv").field("max_len", max_len).finish(),
             Self::Send { buf } => f.debug_struct("Send").field("buf_len", &buf.len()).finish(),
+            Self::ShutdownWrite => f.write_str("ShutdownWrite"),
             Self::Close => f.write_str("Close"),
         }
     }

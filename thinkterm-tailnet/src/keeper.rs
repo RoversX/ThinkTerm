@@ -78,6 +78,12 @@ pub fn will_hold() {
 /// or [`keep_node_also_while`] wants it, from a thread of its own. Calling
 /// it again does nothing.
 pub fn keep_node() {
+    keep_node_for(crate::forward::process_session());
+}
+
+/// The mux runtime ID survives a live takeover and changes on a cold start.
+pub fn keep_node_for(session: &str) {
+    let session = session.to_owned();
     if KEEPING.set(()).is_err() {
         return;
     }
@@ -100,7 +106,7 @@ pub fn keep_node() {
     let spawned = std::thread::Builder::new()
         .name("tailnet-keeper".into())
         .spawn(move || {
-            let mut keeper = Keeper::new(program);
+            let mut keeper = Keeper::new(program, session);
             let started = Instant::now();
             // Read again only once the file has changed.
             let mut seen = None;
@@ -164,6 +170,7 @@ fn program() -> std::io::Result<PathBuf> {
 
 /// The program as this server runs it.
 struct Keeper {
+    session: String,
     program: PathBuf,
     /// The program while it runs, and when it was started.
     child: Option<(Child, Instant)>,
@@ -174,8 +181,9 @@ struct Keeper {
 }
 
 impl Keeper {
-    fn new(program: PathBuf) -> Self {
+    fn new(program: PathBuf, session: String) -> Self {
         Self {
+            session,
             program,
             child: None,
             next_start: Instant::now(),
@@ -216,7 +224,7 @@ impl Keeper {
         if !enabled || self.child.is_some() || now < self.next_start {
             return;
         }
-        match start(&self.program) {
+        match start(&self.program, &self.session) {
             Ok(child) => {
                 log::info!("tailnet: started {PROGRAM}, pid {}", child.id());
                 self.child = Some((child, now));
@@ -245,9 +253,10 @@ impl Keeper {
 /// It ends with this process all the same, which it is told is its parent
 /// (see thinkterm-tailnet-node).
 #[cfg(unix)]
-fn start(program: &Path) -> std::io::Result<Child> {
+fn start(program: &Path, session: &str) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
     Command::new(program)
+        .env("THINKTERM_BACKGROUND_SESSION", session)
         .arg("--parent")
         .arg(std::process::id().to_string())
         .stdin(Stdio::null())
@@ -262,10 +271,11 @@ fn start(program: &Path) -> std::io::Result<Child> {
 /// for it, as the plugin host is started. It ends with this process all the
 /// same, which it is told is its parent (see thinkterm-tailnet-node).
 #[cfg(windows)]
-fn start(program: &Path) -> std::io::Result<Child> {
+fn start(program: &Path, session: &str) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     Command::new(program)
+        .env("THINKTERM_BACKGROUND_SESSION", session)
         .arg("--parent")
         .arg(std::process::id().to_string())
         .stdin(Stdio::null())
@@ -329,7 +339,7 @@ mod tests {
     #[test]
     fn the_program_runs_while_the_tailnet_is_on() {
         let dir = tempfile::tempdir().unwrap();
-        let mut keeper = Keeper::new(program(dir.path(), "stays", "sleep 5"));
+        let mut keeper = Keeper::new(program(dir.path(), "stays", "sleep 5"), "test".into());
         let now = Instant::now();
         keeper.step(false, now);
         assert!(keeper.child.is_none(), "started while the tailnet is off");
@@ -343,7 +353,7 @@ mod tests {
     #[test]
     fn a_program_that_keeps_ending_waits_longer_each_time() {
         let dir = tempfile::tempdir().unwrap();
-        let mut keeper = Keeper::new(program(dir.path(), "ends", "exit 3"));
+        let mut keeper = Keeper::new(program(dir.path(), "ends", "exit 3"), "test".into());
         let mut now = Instant::now();
         let mut waits = vec![];
         for _ in 0..8 {
@@ -363,7 +373,7 @@ mod tests {
     #[test]
     fn a_program_that_ran_long_enough_starts_again_after_the_first_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let mut keeper = Keeper::new(program(dir.path(), "ends", "exit 3"));
+        let mut keeper = Keeper::new(program(dir.path(), "ends", "exit 3"), "test".into());
         keeper.wait = RESTART_MAX;
         let started = Instant::now();
         keeper.step(true, started);
@@ -377,7 +387,7 @@ mod tests {
     #[test]
     fn a_program_that_ended_as_the_tailnet_went_off_starts_at_once_when_it_is_on() {
         let dir = tempfile::tempdir().unwrap();
-        let mut keeper = Keeper::new(program(dir.path(), "ends", "exit 0"));
+        let mut keeper = Keeper::new(program(dir.path(), "ends", "exit 0"), "test".into());
         keeper.wait = RESTART_MAX;
         let now = Instant::now();
         keeper.step(true, now);
@@ -392,7 +402,7 @@ mod tests {
     #[test]
     fn a_missing_program_is_tried_again_later() {
         let dir = tempfile::tempdir().unwrap();
-        let mut keeper = Keeper::new(dir.path().join("missing"));
+        let mut keeper = Keeper::new(dir.path().join("missing"), "test".into());
         let now = Instant::now();
         keeper.step(true, now);
         assert!(keeper.child.is_none());

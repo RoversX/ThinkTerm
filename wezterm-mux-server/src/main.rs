@@ -546,6 +546,8 @@ async fn async_run(
         // someone answers on is not bound over. Everything is ours already;
         // not listening for the next successor is worth a log line, not an
         // exit.
+        #[cfg(feature = "tailnet")]
+        let background_session = mux.runtime_server_id().to_owned();
         let tls_servers = config.tls_servers.clone();
         let web_servers = config.web_servers.clone();
         thread::spawn(move || {
@@ -574,7 +576,7 @@ async fn async_run(
             // ends with it: two processes on one node's keys would take the
             // node from each other.
             #[cfg(feature = "tailnet")]
-            keep_tailnet_node();
+            keep_tailnet_node(&background_session);
             // Its descriptors close one after another as it exits; the
             // handoff socket may answer for a while after the stream did.
             // A server that cannot be taken over is one whose sessions the
@@ -620,7 +622,7 @@ async fn async_run(
     }
     #[cfg(feature = "tailnet")]
     if !took_over {
-        keep_tailnet_node();
+        keep_tailnet_node(mux.runtime_server_id());
     }
     let _config_subscription = config::subscribe_to_config_reload(move || {
         promise::spawn::spawn_into_main_thread(async move {
@@ -670,10 +672,10 @@ async fn async_run(
 /// connections from the tailnet to this machine's sshd when `thinkterm
 /// tailnet up` said to.
 #[cfg(feature = "tailnet")]
-fn keep_tailnet_node() {
+fn keep_tailnet_node(session: &str) {
     // It holds the WireGuard tunnels too, and runs while any is on.
     thinkterm_tailnet::keep_node_also_while(thinkterm_wireguard::wanted);
-    thinkterm_tailnet::keep_node();
+    thinkterm_tailnet::keep_node_for(session);
 }
 
 /// A pid file of this daemon's own, locked, with its pid in it.

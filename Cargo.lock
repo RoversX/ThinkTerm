@@ -9743,6 +9743,7 @@ dependencies = [
  "tailscale",
  "tokio",
  "ts_control",
+ "ts_netstack_smoltcp",
  "url",
 ]
 

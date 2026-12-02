@@ -28,6 +28,21 @@ pub type ToOverlay = Vec<PacketMut>;
 /// Packet batches received from an overlay.
 pub type FromOverlay = (OverlayTransportId, Vec<PacketMut>);
 
+/// ThinkTerm (peer pins): one ordered stream of socket lifecycle events and
+/// packets, including FIN retransmits. A restarted netstack has a new epoch.
+pub enum StackEvent {
+    /// The netstack (re)started: pins of earlier epochs no longer hold.
+    Started,
+    /// A socket's source and target pair, pinned to the peer's stable ID.
+    Bind(std::net::SocketAddr, std::net::SocketAddr, Arc<str>),
+    /// An IP packet the netstack sends.
+    Packet(PacketMut),
+    /// The socket of this pair was reclaimed: its pin goes.
+    Release(std::net::SocketAddr, std::net::SocketAddr),
+}
+/// A [`StackEvent`] with the netstack epoch it belongs to.
+pub type StackInput = (u64, StackEvent);
+
 /// Packet batches sent to an underlay.
 pub type ToUnderlay = (DynEndpoint, Vec<PacketMut>);
 /// Packet batches received from an underlay.
@@ -59,12 +74,15 @@ pub struct DataPlane {
     // never send to them.
     underlay_down: Tx<FromUnderlay>,
     overlay_up: Tx<FromOverlay>,
+    /// The netstack's ordered events and packets (see [`StackEvent`]).
+    pub stack_input: Tx<StackInput>,
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
 }
 
 struct CoreState {
+    stack_epoch: u64,
     /// The synchronous core of the data plane.
     sync: crate::DataPlane,
 
@@ -86,6 +104,7 @@ struct CoreState {
 struct PollState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
     from_overlay: Rx<FromOverlay>,
+    from_stack: Rx<StackInput>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
     from_underlay: Rx<FromUnderlay>,
 }
@@ -107,6 +126,7 @@ impl DataPlane {
         Rx<StunBatch>,
         watch::Receiver<ActivePeers>,
     ) {
+        let (stack_input, from_stack) = mpsc::unbounded_channel();
         let (overlay_up, overlay_down) = mpsc::unbounded_channel();
         let (underlay_down, underlay_up) = mpsc::unbounded_channel();
 
@@ -119,6 +139,7 @@ impl DataPlane {
         let dp = Self {
             underlay_down,
             overlay_up,
+            stack_input,
 
             next_overlay_transport: Default::default(),
             next_underlay_transport: Default::default(),
@@ -126,6 +147,7 @@ impl DataPlane {
             transports_changed: tokio::sync::Notify::new(),
 
             core_state: Mutex::new(CoreState {
+                stack_epoch: 0,
                 sync,
                 stun_out: stun_tx,
                 disco_out: disco_tx,
@@ -136,6 +158,7 @@ impl DataPlane {
 
             poll_state: Mutex::new(PollState {
                 from_overlay: overlay_down,
+                from_stack,
                 from_underlay: underlay_up,
             }),
         };
@@ -221,6 +244,7 @@ impl DataPlane {
     pub async fn step(&self) {
         enum SelectResult {
             OverlayDown(FromOverlay),
+            Stack(StackInput),
             UnderlayUp(FromUnderlay),
             TransportsChanged,
             Event,
@@ -247,11 +271,13 @@ impl DataPlane {
 
             let PollState {
                 from_overlay: overlay_down,
+                from_stack,
                 from_underlay: underlay_up,
                 ..
             } = &mut *poll_state;
 
             tokio::select! {
+                Some(event) = from_stack.recv() => SelectResult::Stack(event),
                 overlay_pkts = overlay_down.recv() => {
                     let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
                     tracing::trace!(n_overlay_pkts = overlay_pkts.len());
@@ -289,6 +315,28 @@ impl DataPlane {
         let mut possible_gc = false;
 
         let (to_peers, to_local) = match select_result {
+            SelectResult::Stack((epoch, event)) => match event {
+                StackEvent::Started if epoch > core.stack_epoch => {
+                    core.stack_epoch = epoch;
+                    core.sync.tcp_pins.reset();
+                    return;
+                }
+                _ if epoch != core.stack_epoch => return,
+                StackEvent::Started => return,
+                StackEvent::Bind(local, remote, peer) => {
+                    core.sync.tcp_pins.bind(local, remote, peer);
+                    return;
+                }
+                StackEvent::Release(local, remote) => {
+                    core.sync.tcp_pins.release(local, remote);
+                    return;
+                }
+                StackEvent::Packet(packet) => {
+                    let OutboundResult { to_peers, loopback } =
+                        core.sync.process_outbound(vec![packet]);
+                    (Some(to_peers), Some(loopback))
+                }
+            },
             SelectResult::OverlayDown((_overlay_id, overlay_down)) => {
                 let OutboundResult { to_peers, loopback } =
                     core.sync.process_outbound(overlay_down);

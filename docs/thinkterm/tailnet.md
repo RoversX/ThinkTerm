@@ -44,6 +44,32 @@ the tailnet, check that the loopback addresses are exempt, with
 The answers to the node's own connections come in whatever the access rules
 say, as with Tailscale's client: the rules are for connections made to it.
 
+## Forward a local port to a tailnet device
+
+Open **Remote Hosts → Tailscale settings → Local port forwarding**. Choose a
+device, enter its service port and a local port, then select **Save and start**.
+The CLI manages the same rules. For a model API on port 8000 of a device called
+`model-box`, run:
+
+```sh
+thinkterm tailnet forward add 18000 model-box 8000
+thinkterm tailnet forward list
+```
+
+Local programs can now use `http://127.0.0.1:18000`. The service must listen
+on its tailnet address and allow ThinkTerm's node to connect. Any program on
+this laptop can connect to the loopback port, so keep the service's own
+authentication enabled.
+
+Use `forward stop 18000` or `forward start 18000` to change a saved rule,
+and `forward remove 18000` to delete it. Closing a desktop window leaves the
+listener running. After a full background shutdown, rules start stopped
+unless **Restore enabled rules on startup** is on. Set this preference with
+`thinkterm tailnet forward restore on` or `off`. Turning the tailnet off or
+logging out stops the rules and keeps their definitions. If the local port is
+already in use, the rule is saved in the stopped state. Free the port and
+start the rule when ready.
+
 ## Where it differs from Tailscale's client
 
 - **Tailnet Lock.** The node does not check the signatures Tailnet Lock puts on

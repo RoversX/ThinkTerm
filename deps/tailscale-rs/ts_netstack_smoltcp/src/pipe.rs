@@ -49,6 +49,7 @@ pub struct WakingPipeReceiver {
 /// A [`flume::Sender`] that wakes a remote [`WakingPipeReceiver`] when a message is sent.
 #[derive(Clone)]
 pub struct WakingPipeSender {
+    pub(crate) output: Option<crate::OutputSink>,
     tx: flume::Sender<Bytes>,
 
     /// The waker this end of the pipe polls on in `poll_tx`.
@@ -106,6 +107,7 @@ impl WakingPipe {
                     remote_waker: pipe2_tx_waker.clone(),
                 },
                 tx: WakingPipeSender {
+                    output: None,
                     tx: pipe1.tx,
                     remote_waker: pipe2_rx_waker.clone(),
                     self_waker: pipe1_tx_waker.clone(),
@@ -119,6 +121,7 @@ impl WakingPipe {
                     remote_waker: pipe1_tx_waker,
                 },
                 tx: WakingPipeSender {
+                    output: None,
                     tx: pipe2.tx,
                     remote_waker: pipe1_rx_waker,
                     self_waker: pipe2_tx_waker,
@@ -260,6 +263,10 @@ impl smoltcp::phy::TxToken for WakingPipeSender {
         let mut b = BytesMut::zeroed(len);
 
         let ret = f(&mut b);
+        if let Some(output) = &self.output {
+            output(crate::StackOutput::Packet(b.freeze()));
+            return ret;
+        }
         if self.tx.send(b.freeze()).is_err() {
             tracing::warn!("remote end of dropped on send");
         }
@@ -329,7 +336,7 @@ impl smoltcp::phy::Device for WakingPipeDev {
 
     #[tracing::instrument(skip(self), level = "trace")]
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        if self.pipe.tx.tx.is_disconnected() {
+        if self.pipe.tx.output.is_none() && self.pipe.tx.tx.is_disconnected() {
             return None;
         }
 

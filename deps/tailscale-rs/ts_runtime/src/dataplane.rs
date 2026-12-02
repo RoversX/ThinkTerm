@@ -9,7 +9,7 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
+    ActivePeers, DiscoBatch, FromUnderlay, Rx, StackInput, StunBatch, ToOverlay, ToUnderlay, Tx,
 };
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_packet::PacketMut;
@@ -35,8 +35,9 @@ impl DataplaneActor {
     #[message]
     pub async fn new_overlay_transport(
         &self,
-    ) -> (OverlayTransportId, Tx<FromOverlay>, Rx<ToOverlay>) {
-        self.dataplane.new_overlay_transport().await
+    ) -> (OverlayTransportId, Tx<StackInput>, Rx<ToOverlay>) {
+        let (id, _, rx) = self.dataplane.new_overlay_transport().await;
+        (id, self.dataplane.stack_input.clone(), rx)
     }
 
     #[message]
@@ -316,20 +317,31 @@ impl Message<Arc<PeerState>> for DataplaneActor {
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let mut dp = self.dataplane.inner().await;
-            let wg = &mut dp.wireguard;
 
-            for &upsert in &msg.upserts {
-                let (_, node) = msg.peers.get(&upsert).unwrap();
-
-                wg.upsert_peer(ts_tunnel::PeerConfig::new(
+            dp.retain_tcp_peers(|id, stable_id, key| {
+                msg.peers.get(&id).is_some_and(|(_, node)| {
+                    node.stable_id.0 == stable_id && key == Some(node.node_key)
+                })
+            });
+            for (&upsert, node) in msg.peers.peers() {
+                if !msg.upserts.contains(&upsert)
+                    && dp.wireguard.peer_key(ts_tunnel::PeerId(upsert.0)).is_some()
+                {
+                    continue;
+                }
+                dp.set_tcp_peer(
+                    upsert,
+                    node.stable_id.0.clone(),
+                    [
+                        node.tailnet_address.ipv4.addr().into(),
+                        node.tailnet_address.ipv6.addr().into(),
+                    ],
+                );
+                dp.wireguard.upsert_peer(ts_tunnel::PeerConfig::new(
                     ts_tunnel::PeerId(upsert.0),
                     node.node_key,
                     [0u8; 32],
                 ));
-            }
-
-            for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
             }
         }
 

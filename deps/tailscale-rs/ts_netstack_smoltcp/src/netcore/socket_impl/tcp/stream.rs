@@ -21,6 +21,7 @@ impl Netstack {
             TcpStreamCommand::Connect {
                 remote_endpoint,
                 local_endpoint,
+                peer,
             } => {
                 if remote_endpoint.is_ipv4() != local_endpoint.is_ipv4() {
                     return Response::Error(Error::wrong_ip_version());
@@ -33,6 +34,7 @@ impl Netstack {
                         TcpStreamCommand::Connect {
                             local_endpoint,
                             remote_endpoint,
+                            peer,
                         },
                     );
                 }
@@ -44,6 +46,9 @@ impl Netstack {
                     return Response::Error(Error::no_local_port());
                 };
 
+                if peer.is_some() && self.output.is_none() {
+                    return Response::Error(Error::invalid_socket_state());
+                }
                 let mut sock = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
                 super::notice_lost_peers(&mut sock); // ThinkTerm (lost peers)
 
@@ -54,12 +59,22 @@ impl Netstack {
                 }
 
                 let handle = self.socket_set.add(sock);
+                if let Some(identity) = &peer {
+                    self.pinned
+                        .insert(handle, (local_endpoint, remote_endpoint));
+                    self.output.as_ref().unwrap()(crate::StackOutput::Bind(
+                        local_endpoint,
+                        remote_endpoint,
+                        identity.clone(),
+                    ));
+                }
 
                 Response::WouldBlock {
                     handle: Some(handle),
                     command: TcpStreamCommand::Connect {
                         local_endpoint,
                         remote_endpoint,
+                        peer,
                     }
                     .into(),
                 }
@@ -108,6 +123,14 @@ impl Netstack {
                 }
             }
 
+            // ThinkTerm (half-close): the caller still owns the handle for reads.
+            TcpStreamCommand::ShutdownWrite => {
+                self.socket_set
+                    .get_mut::<tcp::Socket>(handle.unwrap())
+                    .close();
+                Response::Ok
+            }
+
             TcpStreamCommand::Close => {
                 let handle = handle.unwrap();
 
@@ -136,6 +159,9 @@ impl Netstack {
             let should_remove = state == tcp::State::Closed && peer.is_none();
             if should_remove {
                 self.socket_set.remove(handle);
+                if let Some((from, to)) = self.pinned.remove(&handle) {
+                    self.output.as_ref().unwrap()(crate::StackOutput::Release(from, to));
+                }
             }
 
             !should_remove

@@ -40,6 +40,10 @@ pub struct Report {
     /// it has its netmap: what `thinkterm tailnet serve add` opens ports to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership: Option<String>,
+    #[serde(default)]
+    pub forward_session: Option<String>,
+    #[serde(default)]
+    pub local_forwards: std::collections::BTreeMap<u16, crate::forward::ForwardStatus>,
 }
 
 /// Scoped to the build profile like the mux server's socket, so a debug
@@ -192,6 +196,7 @@ mod tests {
             revision: 7,
             forwarding: Some(vec![22, 5900]),
             membership: Some("example.ts.net/n1".into()),
+            ..Report::default()
         };
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("\"state\":\"connected\""));

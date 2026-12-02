@@ -40,6 +40,8 @@ pub use wake_device::AsyncWakeDevice;
 
 /// Internally i/o free userspace network stack built around `smoltcp`.
 pub struct Netstack {
+    pub(crate) output: Option<crate::OutputSink>,
+    pinned: BTreeMap<SocketHandle, (core::net::SocketAddr, core::net::SocketAddr)>,
     config: Config,
 
     iface: smoltcp::iface::Interface,
@@ -106,6 +108,8 @@ impl Netstack {
         Netstack {
             iface,
             socket_set: smoltcp::iface::SocketSet::new(vec![]),
+            output: None,
+            pinned: BTreeMap::new(),
             command_tx: tx,
             command_rx: rx,
             config: ns_config,
@@ -114,6 +118,12 @@ impl Netstack {
             unclaimed_tcp: Vec::new(),
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
+        }
+    }
+
+    fn release_pin(&mut self, handle: SocketHandle) {
+        if let Some((from, to)) = self.pinned.remove(&handle) {
+            self.output.as_ref().unwrap()(crate::StackOutput::Release(from, to));
         }
     }
 
@@ -211,6 +221,7 @@ impl Netstack {
                 (&command, handle)
             {
                 self.socket_set.remove(handle);
+                self.release_pin(handle);
             }
             tracing::trace!("caller channel dropped, bail");
             return;

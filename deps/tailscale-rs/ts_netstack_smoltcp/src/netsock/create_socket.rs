@@ -49,6 +49,14 @@ pub trait CreateSocket {
         remote_endpoint: SocketAddr,
     ) -> impl Future<Output = Result<TcpStream, netcore::Error>> + Send;
 
+    /// ThinkTerm (peer pins): a TCP stream restricted to a control-plane stable peer ID.
+    fn tcp_connect_peer(
+        &self,
+        local_endpoint: SocketAddr,
+        remote_endpoint: SocketAddr,
+        peer: Option<alloc::sync::Arc<str>>,
+    ) -> impl Future<Output = Result<TcpStream, netcore::Error>> + Send;
+
     /// Create a new [`RawSocket`] on the selected ip version and protocol.
     ///
     /// NB: this will intercept _all_ matching traffic, even if you have other sockets open.
@@ -132,6 +140,7 @@ where
         let resp = self.request_blocking(
             None,
             tcp::stream::Command::Connect {
+                peer: None,
                 remote_endpoint,
                 local_endpoint,
             },
@@ -161,10 +170,21 @@ where
         local_endpoint: SocketAddr,
         remote_endpoint: SocketAddr,
     ) -> Result<TcpStream, netcore::Error> {
+        self.tcp_connect_peer(local_endpoint, remote_endpoint, None)
+            .await
+    }
+
+    async fn tcp_connect_peer(
+        &self,
+        local_endpoint: SocketAddr,
+        remote_endpoint: SocketAddr,
+        peer: Option<alloc::sync::Arc<str>>,
+    ) -> Result<TcpStream, netcore::Error> {
         let resp = self
             .request(
                 None,
                 tcp::stream::Command::Connect {
+                    peer,
                     remote_endpoint,
                     local_endpoint,
                 },

@@ -31,3 +31,6 @@ url.workspace = true
 tailscale = { version = "0.7.1", optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 ts_control = { version = "0.7.1", optional = true }
+
+[dev-dependencies]
+ts_netstack_smoltcp = { version = "0.7.1", features = ["tokio"] }

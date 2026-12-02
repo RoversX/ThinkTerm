@@ -261,6 +261,59 @@ impl Shared {
         is_tailnet_name(host, self.domain.lock().unwrap().as_deref())
     }
 
+    /// Dial only while the current netmap assigns this address to the device
+    /// selected for the forward. Check again after the handshake.
+    pub async fn forward_local(
+        &self,
+        membership: &str,
+        peer_id: &str,
+        to: SocketAddr,
+        local: tokio::net::TcpStream,
+    ) -> Result<()> {
+        let device = self
+            .device
+            .lock()
+            .unwrap()
+            .clone()
+            .context("tailnet disconnected")?;
+        let verify = || async {
+            anyhow::ensure!(
+                !self.is_going()
+                    && matches!(
+                        device.current_auth_state().await?,
+                        Some(AuthState::Authorized)
+                    ),
+                "tailnet is not authorized"
+            );
+            let this = device.current_self_node().await?.context("no local node")?;
+            anyhow::ensure!(
+                membership_of(&this) == membership,
+                "tailnet identity changed"
+            );
+            let peers = device.peers().await?.context("no peer list")?;
+            let mut owners = peers.iter().filter(|p| match to.ip() {
+                IpAddr::V4(ip) => p.tailnet_address.ipv4.addr() == ip,
+                IpAddr::V6(ip) => p.tailnet_address.ipv6.addr() == ip,
+            });
+            anyhow::ensure!(
+                owners.next().is_some_and(|p| p.stable_id.0 == peer_id) && owners.next().is_none(),
+                "target device changed"
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        let remote = tokio::time::timeout(Duration::from_secs(30), async {
+            verify().await?;
+            let stream = device
+                .tcp_connect_peer(to, peer_id)
+                .await
+                .map_err(|err| self.library_failed(err))?;
+            verify().await?;
+            Ok::<_, anyhow::Error>(stream)
+        })
+        .await??;
+        forward_stream(remote, local).await
+    }
+
     /// From inside the node's runtime: a stream to `to` through the
     /// tailnet.
     pub async fn tcp_connect(&self, to: SocketAddr, timeout: Duration) -> Result<TcpStream> {
@@ -864,6 +917,7 @@ fn peer(node: &tailscale::NodeInfo) -> Peer {
     let ipv4: Ipv4Addr = node.tailnet_address.ipv4.addr();
     let ipv6: Ipv6Addr = node.tailnet_address.ipv6.addr();
     Peer {
+        stable_id: node.stable_id.0.clone(),
         name: node.hostname.clone(),
         fqdn: node.fqdn(false),
         ipv4: (!ipv4.is_unspecified()).then_some(ipv4),
@@ -992,6 +1046,42 @@ async fn hand_to_this_machine(stream: impl AsyncRead + AsyncWrite, port: u16) {
     }
 }
 
+/// TCP permits a client to finish sending before the response arrives.
+async fn forward_stream(remote: TcpStream, local: tokio::net::TcpStream) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut read, mut write) = local.into_split();
+    let outbound = async {
+        let mut buf = [0; 8192];
+        loop {
+            let n = read.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let mut bytes = &buf[..n];
+            while !bytes.is_empty() {
+                let sent = remote.send(bytes).await?;
+                bytes = &bytes[sent..];
+            }
+        }
+        remote.shutdown_write().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let inbound = async {
+        let mut buf = [0; 8192];
+        loop {
+            let n = remote.recv(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            write.write_all(&buf[..n]).await?;
+        }
+        write.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(outbound, inbound)?;
+    Ok(())
+}
+
 /// Copies a connection from the tailnet to one on this machine both ways.
 /// Once the tailnet's side has sent all it will, the local side is told so
 /// -- a TCP connection here can half-close -- and its answer still goes
@@ -1065,6 +1155,46 @@ pub async fn bridge(a: impl AsyncRead + AsyncWrite, b: impl AsyncRead + AsyncWri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_forward_carries_the_reply_after_tcp_half_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use ts_netstack_smoltcp::{netcore::NetstackControl, CreateSocket, HasChannel};
+        let (a, b) = ts_netstack_smoltcp::piped_pair(Default::default());
+        let (client, server) = (a.command_channel(), b.command_channel());
+        let (_a, _b) = (a.spawn_tokio(), b.spawn_tokio());
+        let from: SocketAddr = "100.64.0.1:55555".parse().unwrap();
+        let to: SocketAddr = "100.64.0.2:8000".parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            client.set_ips([from.ip()]).await.unwrap();
+            server.set_ips([to.ip()]).await.unwrap();
+            let service = server.tcp_listen(to).await.unwrap();
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let mut app = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (local, _) = listener.accept().await.unwrap();
+            let (remote, device) = tokio::join!(client.tcp_connect(from, to), service.accept());
+            let forward = tokio::spawn(forward_stream(remote.unwrap(), local));
+            let mut device = device.unwrap();
+            let request = vec![b'x'; 20000];
+            app.write_all(&request).await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut received = vec![];
+            device.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            device.write_all(b"model response").await.unwrap();
+            device.shutdown_write().await.unwrap();
+            let mut reply = vec![];
+            app.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"model response");
+            forward.await.unwrap().unwrap();
+        })
+        .await
+        .expect("half-closed connection should finish");
+    }
 
     fn config() -> NodeConfig {
         NodeConfig {

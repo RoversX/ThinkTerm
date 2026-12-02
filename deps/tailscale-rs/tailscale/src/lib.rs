@@ -312,6 +312,23 @@ impl Device {
 
     /// Connect to a TCP socket at the remote address.
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
+        self.connect_tcp(remote, None).await
+    }
+
+    /// Open a stream whose packets may only be exchanged with this stable peer.
+    pub async fn tcp_connect_peer(
+        &self,
+        remote: SocketAddr,
+        peer: &str,
+    ) -> Result<netstack::TcpStream, Error> {
+        self.connect_tcp(remote, Some(peer.into())).await
+    }
+
+    async fn connect_tcp(
+        &self,
+        remote: SocketAddr,
+        peer: Option<std::sync::Arc<str>>,
+    ) -> Result<netstack::TcpStream, Error> {
         let ip: IpAddr = match remote.is_ipv4() {
             true => self.ipv4_addr().await?.into(),
             false => self.ipv6_addr().await?.into(),
@@ -322,7 +339,7 @@ impl Device {
         let ephemeral_port = rand::random_range(49152..=u16::MAX);
 
         self.channel
-            .tcp_connect((ip, ephemeral_port).into(), remote)
+            .tcp_connect_peer((ip, ephemeral_port).into(), remote, peer)
             .await
             .map_err(Into::into)
     }

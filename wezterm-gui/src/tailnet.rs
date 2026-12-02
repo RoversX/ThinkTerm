@@ -78,6 +78,7 @@ impl Device {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Machine {
+    pub stable_id: String,
     pub name: String,
     /// An unambiguous host address: what a host saved from the machine
     /// connects to.
@@ -111,12 +112,39 @@ impl Machine {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ForwardRow {
+    pub local: u16,
+    pub destination: String,
+    pub enabled: bool,
+    pub listening: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardDevice {
+    pub host: String,
+    pub id: String,
+    pub membership: String,
+    pub control: Option<String>,
+}
+
+pub enum EditForward {
+    Add(u16, ForwardDevice, u16),
+    Enable(u16, bool),
+    Remove(u16),
+    Restore(bool),
+}
+
 /// What the Tailscale group and its panel show.
 #[derive(Clone, Debug, Default)]
 pub struct View {
     pub enabled: bool,
     /// `thinkterm tailnet up` let the tailnet's machines SSH into this one.
     pub serves_ssh: bool,
+    pub forwards: Vec<ForwardRow>,
+    pub restore_forwards: bool,
+    pub forward_devices: Vec<ForwardDevice>,
     /// The other ports `thinkterm tailnet serve add` let them reach, each
     /// the same port here.
     pub served_ports: Vec<u16>,
@@ -209,7 +237,7 @@ mod imp {
 
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
-    type Change = Box<dyn FnOnce(&mut Settings) + Send>;
+    type Change = Box<dyn FnOnce() -> anyhow::Result<Settings> + Send>;
 
     /// Numbers the changes as they are made.
     static MADE: AtomicU64 = AtomicU64::new(0);
@@ -355,12 +383,47 @@ mod imp {
         };
         let known = settings_known && (server_known || !settings.enabled);
         let server_running = server.is_some();
+        let session = server.as_ref().and_then(|r| r.forward_session.as_deref());
+        let forwards = settings
+            .forwards
+            .rules
+            .iter()
+            .map(|(&local, rule)| {
+                use thinkterm_tailnet::forward::ForwardStatus;
+                let state = server.as_ref().and_then(|r| r.local_forwards.get(&local));
+                super::ForwardRow {
+                    local,
+                    destination: rule.destination(),
+                    enabled: rule.enabled(settings.forwards.restore, session),
+                    listening: matches!(state, Some(ForwardStatus::Listening)),
+                    error: match state {
+                        Some(ForwardStatus::Failed(error)) => Some(error.clone()),
+                        _ => rule.bind_error.clone(),
+                    },
+                }
+            })
+            .collect();
+        let membership = server.as_ref().and_then(|r| r.membership.clone());
         let (status, peers) = server
             .map(|report| (report.status, report.peers))
             .unwrap_or_default();
         let mut machines: Vec<Machine> = peers.iter().map(machine).collect();
         super::sort_machines(&mut machines);
+        let mut forward_devices = Vec::new();
+        if let Some(network) = membership.filter(|_| matches!(status, Status::Connected { .. })) {
+            for machine in machines.iter().filter(|m| !m.stable_id.is_empty()) {
+                forward_devices.push(super::ForwardDevice {
+                    host: machine.target.clone(),
+                    id: machine.stable_id.clone(),
+                    membership: network.clone(),
+                    control: settings.control_url.clone(),
+                });
+            }
+        }
         View {
+            forwards,
+            restore_forwards: settings.forwards.restore,
+            forward_devices,
             enabled: settings.enabled,
             serves_ssh: settings.serve_ssh,
             served_ports: settings.serve_ports.clone(),
@@ -389,6 +452,7 @@ mod imp {
 
     fn machine(peer: &Peer) -> Machine {
         Machine {
+            stable_id: peer.stable_id.clone(),
             name: peer.name.clone(),
             target: if peer.fqdn.is_empty() {
                 peer.address()
@@ -592,9 +656,33 @@ mod imp {
     /// and waited onto the disk -- after those made before it. Returns its
     /// number (see `saved`).
     fn change(change: impl FnOnce(&mut Settings) + Send + 'static) -> u64 {
+        enqueue(Box::new(|| thinkterm_tailnet::update(change)))
+    }
+
+    pub fn edit_forward(edit: super::EditForward) -> u64 {
+        use super::EditForward::*;
+        use thinkterm_tailnet::forward::ForwardChange;
+        let change = match edit {
+            Add(local, device, port) => ForwardChange::Add {
+                local,
+                host: device.host,
+                port,
+                selected: Some((device.id, device.membership, device.control)),
+            },
+            Enable(port, true) => ForwardChange::Start(port),
+            Enable(port, false) => ForwardChange::Stop(port),
+            Remove(port) => ForwardChange::Remove(port),
+            Restore(on) => ForwardChange::Restore(on),
+        };
+        // The page shows each rule's state as the server reports it: the
+        // save does not wait for the listener.
+        enqueue(Box::new(move || change.save_only()))
+    }
+
+    fn enqueue(change: Change) -> u64 {
         CACHE.lock().unwrap().generation += 1;
         let number = MADE.fetch_add(1, Ordering::SeqCst) + 1;
-        if CHANGES.try_send((number, Box::new(change))).is_err() {
+        if CHANGES.try_send((number, change)).is_err() {
             log::warn!("tailnet: the settings change was not saved");
         }
         number
@@ -604,10 +692,7 @@ mod imp {
     /// shown until the next change is saved. With the tailnet on, a server
     /// is started to act on it if none runs.
     async fn save(number: u64, change: Change) {
-        let saved = smol::unblock(move || {
-            thinkterm_tailnet::update(change).map(|settings| settings.summary())
-        })
-        .await;
+        let saved = smol::unblock(move || change().map(|settings| settings.summary())).await;
         if saved.as_ref().is_ok_and(|settings| settings.enabled) {
             ensure_server();
         }
@@ -710,6 +795,9 @@ mod imp {
 
     pub fn available() -> bool {
         false
+    }
+    pub fn edit_forward(_: super::EditForward) -> u64 {
+        0
     }
     pub fn register_ssh_ways() {}
     pub fn start() {}

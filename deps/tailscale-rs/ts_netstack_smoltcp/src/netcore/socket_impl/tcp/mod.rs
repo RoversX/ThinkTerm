@@ -65,6 +65,13 @@ impl netcore::Netstack {
                 (to == remote && same_address).then_some(from.port())
             })
             .collect();
+        let mut held = held;
+        held.extend(
+            self.pinned
+                .values()
+                .filter(|(from, to)| from.ip() == local.ip() && *to == remote)
+                .map(|(from, _)| from.port()),
+        );
         if !held.contains(&local.port()) {
             return Some(local);
         }
@@ -114,6 +121,7 @@ mod tests {
         let mut netstack = Netstack::new(Config::default(), Instant::ZERO);
         netstack.process_tcp_stream(
             TcpStreamCommand::Connect {
+                peer: None,
                 local_endpoint: addr("192.0.2.1:40000"),
                 remote_endpoint: addr("198.51.100.7:22"),
             },
@@ -130,6 +138,7 @@ mod tests {
         let (resp, waiting) = flume::bounded(1);
         stack.process_one_cmd(crate::netcore::Request {
             command: TcpStreamCommand::Connect {
+                peer: None,
                 local_endpoint: addr("192.0.2.1:40000"),
                 remote_endpoint: remote,
             }
@@ -139,6 +148,65 @@ mod tests {
             complete_if_channel_dropped: false,
         });
         waiting
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn pinned_dials_announce_the_actual_tuple_before_syn_and_release_after_cancel() {
+        use crate::{CreateSocket, HasChannel, StackOutput};
+        let (mut stack, pipe) = crate::piped(Config::default());
+        drop(pipe.rx); // The ordered output replaces the default packet receiver.
+        let channel = stack.command_channel();
+        let (events, output) = flume::unbounded();
+        stack.set_ordered_output(move |event| {
+            drop(events.send(event));
+        });
+        let task = stack.spawn_tokio();
+        let from = addr("100.64.0.1:50000");
+        let to = addr("100.64.0.2:8000");
+        use crate::netcore::NetstackControl;
+        channel.set_ips([from.ip()]).await.unwrap();
+        let dial = |channel: crate::netcore::Channel| {
+            tokio::spawn(async move {
+                channel
+                    .tcp_connect_peer(from, to, Some("selected".into()))
+                    .await
+            })
+        };
+        let first = dial(channel.clone());
+        let second = dial(channel);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut binds = alloc::collections::BTreeSet::new();
+            let mut packets = alloc::collections::BTreeSet::new();
+            while packets.len() < 2 {
+                match output.recv_async().await.unwrap() {
+                    StackOutput::Bind(local, remote, peer) => {
+                        assert_eq!(remote, to);
+                        assert_eq!(&*peer, "selected");
+                        binds.insert(local.port());
+                    }
+                    StackOutput::Packet(bytes) => {
+                        let ip = smoltcp::wire::Ipv4Packet::new_checked(bytes.as_ref()).unwrap();
+                        let tcp = smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
+                        assert!(binds.contains(&tcp.src_port()));
+                        packets.insert(tcp.src_port());
+                    }
+                    _ => panic!("unexpected release"),
+                }
+            }
+            assert_eq!(binds.into_iter().collect::<Vec<_>>(), [50000, 50001]);
+            first.abort();
+            second.abort();
+            while !packets.is_empty() {
+                if let StackOutput::Release(local, remote) = output.recv_async().await.unwrap() {
+                    assert_eq!(remote, to);
+                    assert!(packets.remove(&local.port()));
+                }
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
     }
 
     #[test]
@@ -218,6 +286,7 @@ mod tests {
         let (resp, answer) = flume::bounded(1);
         stack.process_one_cmd(crate::netcore::Request {
             command: TcpStreamCommand::Connect {
+                peer: None,
                 local_endpoint: SocketAddr::new(local.ip(), port),
                 remote_endpoint: local,
             }

@@ -63,6 +63,35 @@ pub fn piped(config: netcore::Config) -> (Netstack<WakingPipeDev>, WakingPipe) {
     (Netstack::<WakingPipeDev>::new(dev, config), pipe2)
 }
 
+/// ThinkTerm (peer pins): flow lifetime notifications and IP packets leave
+/// the single-threaded TCP stack through the same ordered output.
+pub enum StackOutput {
+    /// An IP packet to send.
+    Packet(bytes::Bytes),
+    /// A socket's source and target pair, published before its SYN, with
+    /// the stable ID of the peer it is pinned to.
+    Bind(
+        core::net::SocketAddr,
+        core::net::SocketAddr,
+        alloc::sync::Arc<str>,
+    ),
+    /// The socket of this pair was reclaimed.
+    Release(core::net::SocketAddr, core::net::SocketAddr),
+}
+
+pub(crate) type OutputSink = alloc::sync::Arc<dyn Fn(StackOutput) + Send + Sync>;
+
+#[cfg(feature = "std")]
+impl Netstack<WakingPipeDev> {
+    /// Sends packets and flow notifications to `sink`, in the order they
+    /// happen.
+    pub fn set_ordered_output(&mut self, sink: impl Fn(StackOutput) + Send + Sync + 'static) {
+        let sink: OutputSink = alloc::sync::Arc::new(sink);
+        self.dev.pipe.tx.output = Some(sink.clone());
+        self.core.output = Some(sink);
+    }
+}
+
 /// Convenience function to create a pair of network stacks connected by a point-to-point
 /// in-memory link.
 #[cfg(feature = "std")]

@@ -46,6 +46,8 @@ impl Status {
 /// Another machine in the tailnet.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stable_id: String,
     /// What a host's address can say to reach it.
     pub name: String,
     /// The name with the tailnet's domain, for when two machines share one.
