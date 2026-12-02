@@ -50,6 +50,8 @@ pub struct Chat {
     title: Option<String>,
     guessed: bool,
     items: Vec<Item>,
+    /// The first work item from before a prepend that joined two runs.
+    earlier_item: Option<String>,
     more: bool,
     loading_older: bool,
     state: Option<AgentState>,
@@ -371,6 +373,8 @@ pub enum Row {
     },
     Fold {
         id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        earlier_item: Option<String>,
         /// `think`, `look`, `run`, `edit`, `tool`.
         icon: &'static str,
         label: String,
@@ -407,6 +411,8 @@ pub enum Row {
     /// them, each a fold of its own.
     Group {
         id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        earlier_item: Option<String>,
         /// `run`, `look`, `edit`, `tool` when all it did was of one kind;
         /// else `group`.
         icon: &'static str,
@@ -651,6 +657,14 @@ impl Chat {
                 }
             }
             Ev::History { mut items, more, reset } => {
+                self.earlier_item = if !reset && items.last().is_some_and(is_work) {
+                    self.items
+                        .first()
+                        .filter(|item| is_work(item))
+                        .map(|item| item.id().to_owned())
+                } else {
+                    None
+                };
                 // Only an item new to the chat can be what was said here
                 // just now: one held already, or from older pages, came
                 // before it, whatever its words.
@@ -1715,7 +1729,21 @@ impl Chat {
         // A run of work is one row however it grows: a fold alone, or one
         // line for all it holds. (Folds that turned into a group as more
         // came made the chat shrink and grow while the agent worked.)
+        // A prepend can rename this row when tools from adjacent pages join.
+        // The previous item identifies it even when the group is closed.
+        let earlier_item = self
+            .earlier_item
+            .as_ref()
+            .filter(|id| items.iter().any(|item| item.id() == id.as_str()))
+            .cloned();
         if folds.len() < 2 {
+            if let Some(Row::Fold {
+                earlier_item: former,
+                ..
+            }) = folds.first_mut()
+            {
+                *former = earlier_item;
+            }
             rows.extend(folds);
             return;
         }
@@ -1759,6 +1787,7 @@ impl Chat {
             _ => (tally.icon(), tally.label(), group_state, group_badge(), None, None),
         };
         rows.push(Row::Group {
+            earlier_item,
             icon,
             label,
             state,
@@ -1776,6 +1805,7 @@ impl Chat {
         let open = self.open.contains(id);
         Row::Fold {
             id: id.to_string(),
+            earlier_item: None,
             icon,
             label,
             state: state_word(status, resting),
@@ -2812,6 +2842,76 @@ mod tests {
         assert!(matches!(&rows[1], Row::Fold { state: "stopped", .. }));
         assert!(view.busy.is_none() && !view.can_stop);
         assert!(view.busy_words.is_empty());
+    }
+
+    #[test]
+    fn a_prepend_identifies_the_former_work_row_among_closed_runs() {
+        for looks in [false, true] {
+            let work = |id| {
+                command(
+                    id,
+                    "read",
+                    Status::Done,
+                    if looks { vec![read("file")] } else { vec![] },
+                )
+            };
+            let reply = |id: &str| Item::Text {
+                id: id.into(),
+                text: "reply".into(),
+            };
+            let mut chat = Chat::new(1, "codex");
+            chat.apply(Ev::History {
+                items: vec![work("old-a"), work("old-b")],
+                reset: true,
+                more: true,
+            });
+            for item in [reply("concurrent"), work("later-a"), work("later-b")] {
+                chat.apply(Ev::Item {
+                    item,
+                    partial: false,
+                });
+            }
+            chat.apply(Ev::History {
+                items: vec![
+                    work("earliest-a"),
+                    work("earliest-b"),
+                    reply("earlier"),
+                    work("joined"),
+                ],
+                reset: false,
+                more: false,
+            });
+            let view = chat.view();
+            let anchors: Vec<_> = view
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Fold {
+                        id,
+                        earlier_item,
+                        open,
+                        ..
+                    }
+                    | Row::Group {
+                        id,
+                        earlier_item,
+                        open,
+                        ..
+                    } => earlier_item
+                        .as_ref()
+                        .map(|item| (id.as_str(), item.as_str(), *open)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                anchors,
+                [(
+                    if looks { "joined" } else { "group:joined" },
+                    "old-a",
+                    false
+                )]
+            );
+        }
     }
 
     #[test]

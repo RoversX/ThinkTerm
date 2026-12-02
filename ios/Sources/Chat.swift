@@ -256,6 +256,7 @@ enum ChatRow: Decodable, Identifiable {
 /// commands") that opens on its folds; `rows` only while open.
 struct ChatGroup: Decodable {
     var id: String
+    var earlier_item: String?
     var icon: String
     var label: String
     /// For one change done, the lines it added and took out.
@@ -272,6 +273,7 @@ struct ChatGroup: Decodable {
 
 struct ChatFold: Decodable {
     var id: String
+    var earlier_item: String?
     /// "think", "look", "run", "edit", "tool".
     var icon: String
     var label: String
@@ -506,6 +508,154 @@ private struct SaysSidewaysScroll: ViewModifier {
 private let working = Color(red: 0.20, green: 0.78, blue: 0.35)
 private let waiting = Color(red: 1.0, green: 0.62, blue: 0.04)
 
+/// A cached transcript can arrive all at once. Measure one page initially;
+/// the existing Earlier button reveals the rest before asking the host.
+private struct ChatHistoryWindow {
+    static let pageSize = 60
+    private var subscription: UInt64?
+    private var hidden: Set<String> = []
+    private var known: Set<String> = []
+
+    func displayed(_ rows: [ChatRow], subscription: UInt64?) -> ArraySlice<ChatRow> {
+        guard self.subscription == subscription, !known.isEmpty,
+              let kept = rows.firstIndex(where: { known.contains($0.id) }) else { return rows.suffix(Self.pageSize) }
+        let start = hidden.isEmpty ? 0 : (rows.lastIndex(where: { hidden.contains($0.id) }).map { $0 + 1 } ?? 0)
+        // A host can deliver more than one display page in a single prepend.
+        return rows[max(start, kept - Self.pageSize)...]
+    }
+
+    mutating func prime(_ rows: [ChatRow], subscription: UInt64?) {
+        let start = displayed(rows, subscription: subscription).startIndex
+        self.subscription = subscription
+        hidden = Set(rows[..<start].map(\.id))
+        known = Set(rows.map(\.id))
+    }
+
+    mutating func earlier(_ rows: ArraySlice<ChatRow>) {
+        hidden.subtract(rows.suffix(Self.pageSize).map(\.id))
+    }
+}
+
+private struct ChatHistoryAnchor {
+    let first: String
+    let row: String?
+    let last: String
+    let offset: CGFloat
+    let y: CGFloat?
+    let end: CGFloat?
+    /// The bottom of the old tool run excludes replies appended while waiting.
+    /// A prepend can change the run's ID, including when it joins older tools.
+    func endRow(in rows: ArraySlice<ChatRow>) -> String? {
+        if rows.contains(where: { $0.id == last }) { return last }
+        return rows.first { row in
+            let item: String? = switch row {
+            case let .fold(fold): fold.earlier_item
+            case let .group(group): group.earlier_item
+            default: nil
+            }
+            guard let item else { return false }
+            return last == item || last == "group:" + item
+        }?.id
+    }
+}
+
+private extension ChatRow {
+    var isWork: Bool {
+        switch self {
+        case .fold, .group: true
+        default: false
+        }
+    }
+}
+
+/// Only the first ordinary message and the end need a measured position.
+/// The end also survives a page consisting entirely of regrouped tool calls.
+private final class ChatHistoryGeometry {
+    static let space = "tt.transcript"
+    enum Mark: Hashable {
+        case top(String)
+        case bottom(String)
+    }
+    var top: CGFloat = 0
+    var positions: [Mark: CGFloat] = [:]
+
+    func anchor(first: String, row: String?, last: String) -> ChatHistoryAnchor {
+        let end = positions[.bottom(last)]
+        let y = row.flatMap { positions[.top($0)] }
+        return ChatHistoryAnchor(first: first, row: row, last: last, offset: top, y: y, end: end)
+    }
+}
+
+private struct ChatBoundaryLocation: Equatable {
+    let first: String?
+    let y: CGFloat
+}
+
+private struct ChatScrollSample: Equatable {
+    let atEnd: Bool
+    let top: CGFloat?
+    let dragY: CGFloat?
+}
+
+/// Keep direction changes local to the gesture. A turn back towards history
+/// cancels the near-bottom tolerance even when the drag began much farther up.
+private final class ChatDrag {
+    private var previous: CGFloat
+    private(set) var towardEnd = false
+
+    init(at y: CGFloat) { previous = y }
+
+    func move(to y: CGFloat) {
+        guard abs(y - previous) > 0.5 else { return }
+        towardEnd = y > previous
+        previous = y
+    }
+}
+
+/// Leave a measured slot behind when rich content is more than a screen
+/// away. A drag keeps that height until it comes to rest, even if an
+/// offscreen reply received more text before it came back into view.
+private struct ChatRowSlot<Content: View>: View {
+    let scrolling: Bool
+    @ViewBuilder let content: () -> Content
+    @State private var near = true
+    @State private var measured: CGFloat?
+    @State private var pending: CGFloat?
+
+    var body: some View {
+        Group {
+            if let measured, !near {
+                Color.clear.frame(height: measured).accessibilityHidden(true)
+            } else {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { size in
+                        if scrolling && measured != nil {
+                            pending = size
+                        } else {
+                            measured = size
+                            pending = nil
+                        }
+                    }
+            }
+        }
+        .frame(height: scrolling ? measured : nil, alignment: .top)
+        .clipped()
+        .onGeometryChange(for: Bool.self) { geo in
+            let viewport = geo.bounds(of: .scrollView(axis: .vertical)) ?? .zero
+            let buffer = viewport.insetBy(dx: 0, dy: -viewport.height)
+            return buffer.maxY >= 0 && buffer.minY <= geo.size.height
+        } action: { near = $0 }
+        .onChange(of: scrolling) { _, dragging in
+            if !dragging, let pending {
+                measured = pending
+                self.pending = nil
+            }
+        }
+    }
+}
+
 /// The chat with the agent of a pane, over that pane's terminal: what it
 /// said and did, what it asks, and a field to say something. Going back --
 /// the button, or a swipe in from the left edge -- is going to its terminal.
@@ -524,15 +674,15 @@ struct ChatPage: View {
     var onSwipeIn: () -> Void = {}
     @State private var notice: ChatNotice?
     @State private var noticeSeen: Int64 = 0
-    /// The end of the list is in view: what comes next is shown as it
-    /// comes. Scrolled up to read, the list stays where it is.
+    /// An edge position follows the latest reply as its height changes.
+    @State private var position = ScrollPosition(idType: String.self, edge: .bottom)
     @State private var atEnd = true
-    /// Just said something: what comes of it is shown, wherever the
-    /// person was.
-    @State private var follow = false
-    /// Gliding to the end for the button: once there, the end is read,
-    /// even if more came in on the way.
-    @State private var jumping = false
+    @State private var drag: ChatDrag?
+    @State private var readingDisclosure = false
+    /// The first message before an explicit request for earlier history.
+    @State private var history = ChatHistoryWindow()
+    @State private var historyGeometry = ChatHistoryGeometry()
+    @State private var beforeEarlier: ChatHistoryAnchor?
     /// Pictures sent or looked at, shown big together.
     @State private var shownPictures: ShownPictures?
     /// The rows on show already: one not among them comes in as it is
@@ -561,298 +711,11 @@ struct ChatPage: View {
     var body: some View {
         let chat = feed.chat
         let scale = chatTextScale(settings.chatText, typeSize)
-        // A reply on its way shows as it is written, a whole line at a time,
-        // each fading in as the reply grows to hold it; or, set to blocks,
-        // only once written whole.
-        let streaming = settings.chatReveal != "blocks"
-        let writing = Set(chat?.writing ?? [])
-        // A reply new at the end comes in a line at a time, though it came
-        // whole: marked before it is drawn, so it never shows whole first.
-        if streaming && !still { reveal.note(chat?.rows ?? []) }
-        let allRows = chat?.rows ?? []
-        let rows = streaming ? allRows : allRows.filter { row in
-            if case .text = row { return !writing.contains(row.id) }
-            return true
-        }
-        let texts: [(String, [MdBlock])] = rows.compactMap { row in
-            if case let .text(id, blocks, _) = row { return (id, blocks) }
-            return nil
-        }
-        // What a reply on its way has come to, counted for those only (the
-        // last may just have been written whole): more of it, and the
-        // reveal goes on.
-        let lastText = texts.last?.0
-        let wanted = texts.reduce(0) { sum, text in
-            writing.contains(text.0) || text.0 == lastText || reveal.moving(text.0) ? sum + mdLength(text.1) : sum
-        }
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if let chat, chat.more {
-                        HStack {
-                            Spacer()
-                            if chat.loading_older {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Button(chat.more_label) { model.chatOlder() }
-                                    .font(.footnote)
-                                    .glassButton()
-                            }
-                            Spacer()
-                        }
-                    }
-                    if let guessed = chat?.guessed {
-                        Text(guessed)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
-                    }
-                    if chat == nil || (chat?.rows.isEmpty == true && chat?.state == "connecting") {
-                        // And what it waits for, when the agent is being had
-                        // to take ThinkTerm in.
-                        VStack(spacing: 12) {
-                            ProgressView()
-                            if let label = chat?.state_label, !label.isEmpty {
-                                Text(label)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 80)
-                        .padding(.horizontal, 32)
-                    }
-                    // Nothing said yet: whom the chat is with, where the words
-                    // will be.
-                    if let chat, chat.rows.isEmpty, chat.state != "connecting", chat.problem == nil, !chat.more {
-                        VStack(spacing: 4) {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 22))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 52, height: 52)
-                                .background(Circle().fill(Color.primary.opacity(0.06)))
-                                .padding(.bottom, 8)
-                            Text(chat.agent.isEmpty ? (feed.with?.agent ?? "") : chat.agent)
-                                .font(.system(size: 18, weight: .semibold))
-                            Text(feed.with?.place ?? "")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 180)
-                        .transition(.opacity)
-                    }
-                    ForEach(rows) { row in
-                        rowView(row, reveal: streaming && !still ? reveal : nil, writing: writing)
-                            // The full width: its time sits at the right edge
-                            // however short the row.
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .offset(x: swipe.x)
-                            .overlay(alignment: .topTrailing) {
-                                // When it came about, out of sight to its right until
-                                // the rows are swiped aside.
-                                if swipe.x < 0, let at = chat?.times?[row.id] {
-                                    Text(chatTimeWords(at))
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.trailing)
-                                        .frame(width: timeGutter - 8, alignment: .trailing)
-                                        .padding(.top, 2)
-                                        .offset(x: swipe.x + timeGutter)
-                                        .opacity(Double(min(1, -swipe.x / timeGutter)))
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                            .modifier(Entrance(fresh: !known.isEmpty && !known.contains(row.id)))
-                            .id(row.id)
-                    }
-                    if let busy = chat?.busy {
-                        BusyLine(text: busy, words: chat?.busy_words ?? [], since: chat?.since)
-                            .id("busy")
-                    }
-                    if !subtasks.isEmpty {
-                        SubtasksLine(summary: subtasks) { showSubtasks = true }.id("subtasks")
-                    }
-                    Color.clear.frame(height: 1).id("end")
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                // An iPad's: the rows keep to a readable width, in the
-                // middle, and so does the field below them.
-                .frame(maxWidth: ThreadsHome.readableWidth)
-                .frame(maxWidth: .infinity)
-            }
-            // A swipe to the left over the rows moves them aside for their
-            // times; not one that scrolls something in them sideways (a code
-            // block, a table, pictures), nor one from the left edge, which
-            // goes back. Which it is, is settled once, as it sets off: a
-            // scroll that wanders sideways, or a touch that sets off to the
-            // right, leaves the rows where they are.
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 20, coordinateSpace: .global)
-                    .updating($swipe) { drag, state, _ in
-                        let w = drag.translation.width, h = drag.translation.height
-                        if state.forTimes == nil {
-                            state.forTimes = drag.startLocation.x >= 28 && !codeScroll.active
-                                && w < 0 && -w >= abs(h) * timeSwipeSlant
-                            state.from = w
-                        }
-                        guard state.forTimes == true, !codeScroll.active else { return }
-                        let dx = min(0, w - state.from)
-                        // Past the times, it gives less and less.
-                        state.x = dx < -timeGutter ? -timeGutter + (dx + timeGutter) / 3 : dx
-                    }
-            )
-            .environment(\.codeScroll, codeScroll)
-            .scrollDismissesKeyboard(.interactively)
-            // What scrolls under the bars blurs and fades into them, softly:
-            // a hard edge drew a line across and a band of frost over the
-            // field.
-            .softScrollEdges()
-            .defaultScrollAnchor(.bottom)
-            // Scrolled up to read: a way back down to what comes now. Over
-            // the list, inside the bars, where a tap reaches it -- pushed
-            // out of the foot's bar, it was drawn but not tapped.
-            .overlay(alignment: .bottom) {
-                ZStack {
-                    if !atEnd && chat?.rows.isEmpty == false {
-                        Button {
-                            // Read at the end from now on: what comes while it
-                            // glides there is followed too.
-                            atEnd = true
-                            jumping = true
-                            withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo("end", anchor: .bottom) }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 40, height: 40)
-                                .glassCircle()
-                                .frame(width: 46, height: 46)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(tr("chat.latest"))
-                        .padding(.bottom, 4)
-                        .transition(.scale(scale: 0.8).combined(with: .opacity))
-                    }
-                }
-                .animation(.snappy(duration: 0.16), value: atEnd)
-            }
-            .glassBar(edge: .top, spacing: 0, fading: Color.chromeBackdrop) { header(chat) }
-            .glassBar(edge: .bottom, spacing: 0, fading: Color.chromeBackdrop) { foot(chat) }
-            // Whether the person reads the end: as their last scroll (or
-            // the last one made here) left the list, once it came to rest.
-            // What comes in below does not change it: rows that came in a
-            // burst once read as a scroll away from it.
-            .onScrollPhaseChange { _, phase, context in
-                switch phase {
-                // The person's own scroll (a fling up from the end): what
-                // comes in meanwhile does not pull the list back.
-                case .interacting:
-                    atEnd = false
-                    jumping = false
-                // The button's glide came to rest: at the end, wherever
-                // what came in meanwhile left it.
-                case .idle where jumping:
-                    jumping = false
-                    atEnd = true
-                    proxy.scrollTo("end", anchor: .bottom)
-                case .idle:
-                    let geometry = context.geometry
-                    atEnd = geometry.visibleRect.maxY >= geometry.contentSize.height - 120
-                default:
-                    break
-                }
-            }
-            .onChange(of: chat?.rows.map(\.id) ?? []) { _, ids in
-                known.formUnion(ids)
-                reveal.prime(chat?.rows ?? [])
-                reveal.prune(Set(ids))
-            }
-            // Opened on rows it has already: at their end, once laid out.
-            .onAppear {
-                if chat?.rows.isEmpty == false {
-                    atEnd = true
-                    settle(proxy)
-                }
-            }
-            // Replies on their way catch up with the whole lines come of
-            // them, a little each frame, the list following the end as they
-            // grow when the person reads there. It rests a few frames after
-            // all have caught up (what just came is laid out, and where its
-            // lines end known, a little later), until more comes.
-            .task(id: streaming && !still ? RevealWanted(length: wanted, writing: writing, wakes: reveal.wakes) : nil) {
-                guard streaming && !still else { return }
-                var spare = revealSpare
-                while spare > 0 {
-                    try? await Task.sleep(for: .milliseconds(16))
-                    if Task.isCancelled { return }
-                    if reveal.step(texts, writing: writing, now: Date()) {
-                        spare = revealSpare
-                        if atEnd && !follow { proxy.scrollTo("end", anchor: .bottom) }
-                    } else {
-                        spare -= 1
-                    }
-                }
-                reveal.rest()
-                // At rest, the last of it laid out: at the end once more, for
-                // one reading there.
-                if atEnd && !follow { proxy.scrollTo("end", anchor: .bottom) }
-            }
-            .onChange(of: chat?.rows.last?.id) { before, _ in
-                // The first rows (the chat opening): at the end, not a glide
-                // down from the top.
-                if before == nil {
-                    atEnd = true
-                    settle(proxy)
-                    return
-                }
-                guard atEnd || follow else { return }
-                let sent = follow
-                follow = false
-                // Once what came is laid out, not before: the end is then
-                // where it is, not where rows not measured yet guessed it,
-                // which left the list short of it, or over a blank. And a
-                // glide of the list's own, as the button's: come to rest, the
-                // end is read and gone to again, whatever came in or was
-                // measured on the way (a reply growing meanwhile once read as
-                // a scroll away from it, and what came next was left below).
-                DispatchQueue.main.async {
-                    // Taken by the person meanwhile: theirs.
-                    guard atEnd || sent else { return }
-                    jumping = true
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
-                }
-            }
-            .onChange(of: chat?.busy) {
-                guard atEnd || follow else { return }
-                // Once the line is laid out (see above), unless the person
-                // took the list meanwhile.
-                DispatchQueue.main.async {
-                    if atEnd || follow { proxy.scrollTo("end", anchor: .bottom) }
-                }
-            }
-            // The sub-tasks' line comes and goes with no row changing: the
-            // end followed all the same, for one reading there.
-            .onChange(of: subtasks.isEmpty) {
-                guard atEnd || follow else { return }
-                DispatchQueue.main.async {
-                    if atEnd || follow { proxy.scrollTo("end", anchor: .bottom) }
-                }
-            }
-        }
+        return transcript(chat)
         // The chat's text, and the field's, as large as its setting and the
         // system's text size make it; the bars keep theirs.
         .environment(\.chatTextScale, scale)
         .background(Color.chromeBackdrop.ignoresSafeArea())
-        .onAppear {
-            known.formUnion(chat?.rows.map(\.id) ?? [])
-            reveal.prime(chat?.rows ?? [])
-        }
         .fullScreenCover(item: $shownPictures) { shown in
             PictureView(
                 pages: shown.pictures.map { picture in
@@ -907,20 +770,335 @@ struct ChatPage: View {
         )
     }
 
-    /// To the end of the rows, as a chat opens. Not at once only: a lazy
-    /// list goes by the heights it guessed for rows not laid out yet, and
-    /// could rest over a blank until scrolled (the chat opened blank). Once
-    /// they are laid out, then again a little later for what was measured
-    /// meanwhile (pictures, a reply's lines) -- unless the person has taken
-    /// the list by then.
-    private func settle(_ proxy: ScrollViewProxy) {
-        proxy.scrollTo("end", anchor: .bottom)
-        for delay in [0.0, 0.15, 0.45] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                guard atEnd else { return }
-                proxy.scrollTo("end", anchor: .bottom)
+    private func transcript(_ chat: ChatState?) -> some View {
+        // A reply on its way shows as it is written, a whole line at a time,
+        // each fading in as the reply grows to hold it; or, set to blocks,
+        // only once written whole.
+        let streaming = settings.chatReveal != "blocks"
+        let writing = Set(chat?.writing ?? [])
+        // A reply new at the end comes in a line at a time, though it came
+        // whole: marked before it is drawn, so it never shows whole first.
+        if streaming && !still { reveal.note(chat?.rows ?? []) }
+        let allRows = chat?.rows ?? []
+        let available = streaming ? allRows : allRows.filter { row in
+            if case .text = row { return !writing.contains(row.id) }
+            return true
+        }
+        let subscription = feed.snapshot?.subscription
+        let rows = history.displayed(available, subscription: subscription)
+        let hasEarlier = rows.startIndex > 0 || chat?.more == true
+        let first = rows.first?.id
+        // Prepending more tool calls can replace the first fold or group.
+        // An ordinary message keeps its identity on either side of that change.
+        let boundary = hasEarlier || beforeEarlier != nil ? rows.first(where: { !$0.isWork })?.id : nil
+        let anchor = beforeEarlier?.row.flatMap { id in rows.contains(where: { $0.id == id }) ? id : nil }
+        let endRow = if let beforeEarlier { beforeEarlier.endRow(in: rows) } else { rows.last?.id }
+        let dragging = drag != nil
+        let replies: [RevealReply] = streaming && !still ? rows.compactMap { row in
+            if case let .text(id, blocks, _) = row, reveal.tracks(id, writing: writing.contains(id)) {
+                return RevealReply(id: id, length: mdLength(blocks))
+            }
+            return nil
+        } : []
+        return ScrollView {
+            // Measure the loaded messages. Estimating unseen heights made the
+            // native scroll indicator change size and position during a drag.
+            VStack(alignment: .leading, spacing: 12) {
+                if let chat, hasEarlier {
+                    HStack {
+                        Spacer()
+                        if chat.loading_older {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button(chat.more_label) {
+                                readHere()
+                                readingDisclosure = false
+                                if let first, let last = rows.last?.id {
+                                    beforeEarlier = historyGeometry.anchor(first: first, row: boundary, last: last)
+                                }
+                                if rows.startIndex > 0 {
+                                    history.earlier(available[..<rows.startIndex])
+                                } else {
+                                    model.chatOlder()
+                                }
+                            }
+                            .font(.footnote)
+                            .glassButton()
+                        }
+                        Spacer()
+                    }
+                }
+                if let guessed = chat?.guessed {
+                    Text(guessed)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
+                if chat == nil || (chat?.rows.isEmpty == true && chat?.state == "connecting") {
+                    // And what it waits for, when the agent is being had
+                    // to take ThinkTerm in.
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        if let label = chat?.state_label, !label.isEmpty {
+                            Text(label)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 80)
+                    .padding(.horizontal, 32)
+                }
+                // Nothing said yet: whom the chat is with, where the words
+                // will be.
+                if let chat, chat.rows.isEmpty, chat.state != "connecting", chat.problem == nil, !chat.more {
+                    VStack(spacing: 4) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 22))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 52, height: 52)
+                            .background(Circle().fill(Color.primary.opacity(0.06)))
+                            .padding(.bottom, 8)
+                        Text(chat.agent.isEmpty ? (feed.with?.agent ?? "") : chat.agent)
+                            .font(.system(size: 18, weight: .semibold))
+                        Text(feed.with?.place ?? "")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 180)
+                    .transition(.opacity)
+                }
+                ForEach(rows) { row in
+                    ChatRowSlot(scrolling: dragging) {
+                        rowView(row, reveal: streaming && !still ? reveal : nil, writing: writing)
+                    }
+                    // The full width: its time sits at the right edge
+                    // however short the row.
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .offset(x: swipe.x)
+                    .overlay(alignment: .topTrailing) {
+                        // When it came about, out of sight to its right until
+                        // the rows are swiped aside.
+                        if swipe.x < 0, let at = chat?.times?[row.id] {
+                            Text(chatTimeWords(at))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: timeGutter - 8, alignment: .trailing)
+                                .padding(.top, 2)
+                                .offset(x: swipe.x + timeGutter)
+                                .opacity(Double(min(1, -swipe.x / timeGutter)))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .modifier(Entrance(fresh: !known.isEmpty && !known.contains(row.id)))
+                    .background {
+                        if row.id == boundary || row.id == anchor {
+                            historyMarker(.top(row.id), first: first, anchor: anchor)
+                        }
+                    }
+                    .background(alignment: .bottom) {
+                        if (hasEarlier || beforeEarlier != nil) && row.id == endRow {
+                            historyMarker(.bottom(row.id), first: first, anchor: anchor).frame(height: 1)
+                        }
+                    }
+                    .id(row.id)
+                }
+                if let busy = chat?.busy {
+                    BusyLine(text: busy, words: chat?.busy_words ?? [], since: chat?.since)
+                }
+                if !subtasks.isEmpty {
+                    SubtasksLine(summary: subtasks) { showSubtasks = true }
+                }
+                Color.clear.frame(height: 1)
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            // An iPad's: the rows keep to a readable width, in the
+            // middle, and so does the field below them.
+            .frame(maxWidth: ThreadsHome.readableWidth)
+            .frame(maxWidth: .infinity)
+            .coordinateSpace(name: ChatHistoryGeometry.space)
+        }
+        .scrollPosition($position)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .alignment)
+        .transaction { transaction in
+            if readingDisclosure || beforeEarlier != nil { transaction.scrollContentOffsetAdjustmentBehavior = .disabled }
+        }
+        .onScrollGeometryChange(for: ChatScrollSample.self) { geometry in
+            let top = geometry.visibleRect.minY
+            return ChatScrollSample(atEnd: Self.isAtEnd(geometry),
+                                    top: hasEarlier && top <= geometry.visibleRect.height ? top : nil,
+                                    dragY: dragging ? top : nil)
+        } action: { _, sample in
+            if atEnd != sample.atEnd { atEnd = sample.atEnd }
+            if let top = sample.top { historyGeometry.top = max(0, top) }
+            if let y = sample.dragY { drag?.move(to: y) }
+        }
+        .onScrollPhaseChange { _, phase, context in
+            scrollPhase(phase, geometry: context.geometry)
+        }
+        // A swipe to the left over the rows moves them aside for their
+        // times; not one that scrolls something in them sideways (a code
+        // block, a table, pictures), nor one from the left edge, which
+        // goes back. Which it is, is settled once, as it sets off: a
+        // scroll that wanders sideways, or a touch that sets off to the
+        // right, leaves the rows where they are.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 20, coordinateSpace: .global)
+                .updating($swipe) { drag, state, _ in
+                    let w = drag.translation.width, h = drag.translation.height
+                    if state.forTimes == nil {
+                        state.forTimes = drag.startLocation.x >= 28 && !codeScroll.active
+                            && w < 0 && -w >= abs(h) * timeSwipeSlant
+                        state.from = w
+                    }
+                    guard state.forTimes == true, !codeScroll.active else { return }
+                    let dx = min(0, w - state.from)
+                    // Past the times, it gives less and less.
+                    state.x = dx < -timeGutter ? -timeGutter + (dx + timeGutter) / 3 : dx
+                }
+        )
+        .environment(\.codeScroll, codeScroll)
+        .scrollDismissesKeyboard(.interactively)
+        // What scrolls under the bars blurs and fades into them, softly:
+        // a hard edge drew a line across and a band of frost over the
+        // field.
+        .softScrollEdges()
+        // Scrolled up to read: a way back down to what comes now. Over
+        // the list, inside the bars, where a tap reaches it -- pushed
+        // out of the foot's bar, it was drawn but not tapped.
+        .overlay(alignment: .bottom) {
+            ZStack {
+                if !atEnd && position.edge != .bottom && chat?.rows.isEmpty == false {
+                    Button {
+                        withAnimation(.smooth(duration: 0.3)) { followLatest() }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 40, height: 40)
+                            .glassCircle()
+                            .frame(width: 46, height: 46)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(tr("chat.latest"))
+                    .padding(.bottom, 4)
+                    .transition(.scale(scale: 0.8).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy(duration: 0.16), value: atEnd)
+        }
+        .glassBar(edge: .top, spacing: 0, fading: Color.chromeBackdrop) { header(chat) }
+        .glassBar(edge: .bottom, spacing: 0, fading: Color.chromeBackdrop) { foot(chat) }
+        .onChange(of: chat?.rows.map(\.id) ?? []) { _, ids in
+            known.formUnion(ids)
+            history.prime(available, subscription: subscription)
+            reveal.prime(chat?.rows ?? [])
+            reveal.prune(Set(ids))
+            if let saved = beforeEarlier, saved.first != first, anchor == nil && endRow == nil {
+                beforeEarlier = nil
             }
         }
+        .onChange(of: chat?.loading_older) { _, loading in
+            if loading == false && beforeEarlier?.first == first { beforeEarlier = nil }
+        }
+        .onChange(of: feed.snapshot?.subscription) { _, subscription in
+            history.prime(available, subscription: subscription)
+            if subscription != nil { followLatest() }
+        }
+        .task(id: RevealWanted(replies: replies, writing: writing, wakes: reveal.wakes, paused: dragging)) {
+            guard !replies.isEmpty, drag == nil else { return }
+            var spare = revealSpare
+            while spare > 0 {
+                try? await Task.sleep(for: .milliseconds(16))
+                if Task.isCancelled || drag != nil { return }
+                if reveal.step(replies, writing: writing, now: Date()) {
+                    spare = revealSpare
+                } else {
+                    spare -= 1
+                }
+            }
+            reveal.rest()
+        }
+        .onAppear {
+            history.prime(available, subscription: subscription)
+            known.formUnion(chat?.rows.map(\.id) ?? [])
+            reveal.prime(chat?.rows ?? [])
+        }
+    }
+
+    nonisolated private static func isAtEnd(_ geometry: ScrollGeometry) -> Bool {
+        geometry.visibleRect.maxY >= geometry.contentSize.height - 2
+    }
+
+    private func historyMarker(_ mark: ChatHistoryGeometry.Mark, first: String?, anchor: String?) -> some View {
+        Color.clear
+            .onGeometryChange(for: ChatBoundaryLocation.self) { geo in
+                ChatBoundaryLocation(first: first, y: geo.frame(in: .named(ChatHistoryGeometry.space)).minY)
+            } action: { location in
+                historyGeometry.positions[mark] = location.y
+                let id: String? = switch mark {
+                case let .top(row): row
+                case .bottom: nil
+                }
+                guard let saved = beforeEarlier, saved.first != location.first, id == anchor else { return }
+                beforeEarlier = nil
+                if let before = id == nil ? saved.end : saved.y {
+                    position.scrollTo(y: max(0, saved.offset + location.y - before))
+                } else if let id {
+                    position.scrollTo(id: id, anchor: .top)
+                }
+            }
+            .onDisappear { historyGeometry.positions.removeValue(forKey: mark) }
+            .allowsHitTesting(false)
+    }
+
+    private func scrollPhase(_ phase: ScrollPhase, geometry: ScrollGeometry) {
+        switch phase {
+        case .interacting, .decelerating:
+            if drag == nil {
+                readHere()
+                drag = ChatDrag(at: geometry.visibleRect.minY)
+            }
+        case .idle:
+            guard let motion = drag else { return }
+            motion.move(to: geometry.visibleRect.minY)
+            drag = nil
+            readingDisclosure = false
+            let gap = geometry.contentSize.height - geometry.visibleRect.maxY
+            if Self.isAtEnd(geometry) || (motion.towardEnd && gap <= 120) { followLatest() }
+        default:
+            break
+        }
+    }
+
+    private func followLatest() {
+        beforeEarlier = nil
+        drag = nil
+        readingDisclosure = false
+        position.scrollTo(edge: .bottom)
+    }
+
+    /// A tap on a disclosure is an intent to read here, even at the bottom.
+    /// Release the edge before the core publishes the expanded body.
+    private func readHere() {
+        beforeEarlier = nil
+        drag = nil
+        if !position.isPositionedByUser { position = ScrollPosition(idType: String.self) }
+    }
+
+    private func toggleFold(_ id: String) {
+        readHere()
+        readingDisclosure = true
+        model.chatToggle(id)
     }
 
     // MARK: the bar
@@ -1151,15 +1329,12 @@ struct ChatPage: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         case let .text(id, blocks, copy):
             // On its way, it grows a whole line at a time, each fading in.
+            let message = MarkdownBlocks(blocks: blocks).equatable().textSelection(.enabled)
             VStack(alignment: .leading, spacing: 2) {
-                if let reveal {
-                    LineReveal(marks: reveal.marks(id), lines: reveal.lines(id, writing: writing.contains(id)), onShown: { reveal.wake(id) }) {
-                        MarkdownBlocks(blocks: blocks)
-                            .textSelection(.enabled)
-                    }
+                if let reveal, let marks = reveal.marks(id, writing: writing.contains(id)) {
+                    LineReveal(marks: marks, onReady: { reveal.wake(id) }) { message }
                 } else {
-                    MarkdownBlocks(blocks: blocks)
-                        .textSelection(.enabled)
+                    message
                 }
                 // The answer whole, as written.
                 if let copy {
@@ -1167,15 +1342,15 @@ struct ChatPage: View {
                 }
             }
         case let .fold(fold):
-            FoldView(fold: fold, thumbs: feed.thumbs, show: showLooked, openFile: { model.chatOpenFile($0) }) { model.chatToggle(fold.id) }
+            FoldView(fold: fold, thumbs: feed.thumbs, show: showLooked, openFile: { model.chatOpenFile($0) }) { toggleFold(fold.id) }
         case let .group(group):
             GroupView(
                 group: group,
                 thumbs: feed.thumbs,
                 show: showLooked,
                 openFile: { model.chatOpenFile($0) },
-                toggle: { model.chatToggle(group.id) },
-                toggleFold: { model.chatToggle($0) }
+                toggle: { toggleFold(group.id) },
+                toggleFold: toggleFold
             )
         case let .note(_, text, aside, done):
             if aside {
@@ -1236,7 +1411,7 @@ struct ChatPage: View {
                     commands: chat?.commands ?? [],
                     files: feed.files,
                     notice: chat?.notice,
-                    onSent: { follow = true }
+                    onSent: followLatest
                 )
                 .equatable()
             }
@@ -2255,10 +2430,16 @@ private let revealSpare = 4
 
 /// What the reveal follows: more of a reply on its way, another begun or
 /// done being written, or one come on screen.
-private struct RevealWanted: Equatable {
+private struct RevealReply: Equatable {
+    let id: String
     let length: Int
+}
+
+private struct RevealWanted: Equatable {
+    let replies: [RevealReply]
     let writing: Set<String>
     let wakes: Int
+    let paused: Bool
 }
 
 /// How many lines of each reply on its way are on show. Only one begun
@@ -2267,12 +2448,8 @@ private struct RevealWanted: Equatable {
 /// when it opened (from as far as it had come), until it has caught up and
 /// is written whole; the rest show whole.
 @MainActor
-final class ChatReveal: ObservableObject {
-    /// The whole lines on show, and how far the next has come in.
-    @Published private var shown: [String: Double] = [:]
+private final class ChatReveal: ObservableObject {
     private var held: [String: LineMarks] = [:]
-    /// Replies come in whole: they stay so.
-    private var done: Set<String> = []
     private var initial: Set<String> = []
     private var primed = false
     /// When it last stepped, kept while more comes (each time more comes
@@ -2289,9 +2466,9 @@ final class ChatReveal: ObservableObject {
     private var lastSeen: String?
     private var arrived: Set<String> = []
 
-    /// Reply `id` came on screen.
+    /// The reply's visibility or its measured height changed.
     func wake(_ id: String) {
-        if shown[id] != nil { wakes += 1 }
+        if held[id]?.finished == false { wakes += 1 }
     }
 
     func prime(_ rows: [ChatRow]) {
@@ -2314,8 +2491,9 @@ final class ChatReveal: ObservableObject {
             seenCount = rows.count
             lastSeen = rows.last?.id
         }
-        guard let before = lastSeen, rows.contains(where: { $0.id == before }) else { return }
-        for row in rows.suffix(4) where !seen.contains(row.id) {
+        guard let before = lastSeen, rows.contains(where: { $0.id == before }),
+              let firstKnown = rows.firstIndex(where: { seen.contains($0.id) }) else { return }
+        for row in rows[firstKnown...].suffix(4) where !seen.contains(row.id) {
             if case .text = row { arrived.insert(row.id) }
         }
     }
@@ -2327,96 +2505,95 @@ final class ChatReveal: ObservableObject {
 
     /// What the core let go of is let go here too.
     func prune(_ ids: Set<String>) {
-        let gone = shown.keys.filter { !ids.contains($0) }
-        for id in gone { shown[id] = nil }
         held = held.filter { ids.contains($0.key) }
-        done.formIntersection(ids)
         arrived.formIntersection(ids)
         seen.formIntersection(ids)
     }
 
-    /// Whether the reply `id` is being stepped: what it has come to counts.
-    func moving(_ id: String) -> Bool {
-        shown[id] != nil
+    /// Settled history needs neither a line measurer nor a frame observer.
+    func tracks(_ id: String, writing: Bool) -> Bool {
+        if let marks = held[id] { return !marks.finished }
+        return writing || arrived.contains(id)
     }
 
-    func marks(_ id: String) -> LineMarks {
+    func marks(_ id: String, writing: Bool) -> LineMarks? {
         if let marks = held[id] { return marks }
-        let marks = LineMarks()
+        guard tracks(id, writing: writing) else { return nil }
+        let marks = LineMarks(lines: primed && !initial.contains(id) ? 0 : nil)
         held[id] = marks
         return marks
     }
 
-    /// How many lines of reply `id` show: none of one begun after the chat
-    /// opened until its first is whole; nil for all of it.
-    func lines(_ id: String, writing: Bool) -> Double? {
-        if let at = shown[id] { return at }
-        return (writing || arrived.contains(id)) && primed && !initial.contains(id) && !done.contains(id) ? 0 : nil
-    }
-
     /// One frame on, at `now`: each reply behind the whole lines come of it
     /// catches up a little. False when none moved.
-    func step(_ texts: [(String, [MdBlock])], writing: Set<String>, now: Date) -> Bool {
+    func step(_ replies: [RevealReply], writing: Set<String>, now: Date) -> Bool {
+        guard primed else { return false }
         let seconds = lastStep.map { min(0.1, max(0, now.timeIntervalSince($0))) } ?? 1.0 / 60
         lastStep = now
         var moved = false
-        var next = shown
-        for (id, _) in texts {
+        for reply in replies {
+            let id = reply.id
+            guard let marks = held[id], !marks.finished, let visible = marks.visible else { continue }
             let on = writing.contains(id)
-            let found = held[id]
-            let at: Double
-            if let now = next[id] {
-                at = now
-            } else {
-                guard on || arrived.contains(id), primed, !done.contains(id) else { continue }
-                if initial.contains(id) {
-                    // Being written when the chat opened: as far as it had
-                    // come, the line on its way too.
-                    guard let found, found.visible else { continue }
-                    at = Double(found.ends().count)
-                } else {
-                    at = 0
-                }
-                next[id] = at
-            }
-            // Off the screen (or never on it): whole when back, once
-            // written.
-            guard let marks = found, marks.visible else {
+            if !visible {
                 if !on {
-                    next[id] = nil
-                    done.insert(id)
-                    arrived.remove(id)
+                    finish(id, marks: marks)
+                } else if marks.lines != nil {
+                    // Offscreen, reserve the reply's actual height immediately.
+                    marks.lines = nil
                 }
                 continue
             }
+            // The first measurements can arrive after the visibility change.
+            guard marks.full > 0 else {
+                if !on && reply.length == 0 { finish(id, marks: marks) }
+                continue
+            }
+            let at = marks.lines ?? Double(marks.ends().count)
             let ready = marks.ready(writing: on)
             if at >= Double(ready) {
-                if !on {
-                    next[id] = nil
-                    done.insert(id)
-                    arrived.remove(id)
-                }
+                if !on { finish(id, marks: marks) }
+                else if marks.lines == nil { marks.lines = at }
                 continue
             }
             let pace = max(linePace, (Double(ready) - at) / linesBehind)
-            next[id] = min(Double(ready), at + pace * seconds)
+            marks.lines = min(Double(ready), at + pace * seconds)
             moved = true
         }
-        if next != shown { shown = next }
         return moved
+    }
+
+    private func finish(_ id: String, marks: LineMarks) {
+        arrived.remove(id)
+        marks.finish()
     }
 }
 
 /// Where a reply's lines end, down from its top: what one on its way comes
 /// in by. Its text views say where they are (`LineMarking`), and how tall a
 /// line of theirs is; a table, how tall its rows are.
-final class LineMarks: @unchecked Sendable {
+final class LineMarks: ObservableObject, @unchecked Sendable {
     static let space = "tt.reply"
+    /// Only the view drawing this reply observes its fractional line count.
+    @Published var lines: Double?
     /// How tall the reply is whole.
-    var full: CGFloat = 0
-    /// On screen now.
-    var visible = false
+    @Published var full: CGFloat = 0
+    /// Nil until the scroll view reports whether the reply is on screen.
+    var visible: Bool?
+    private(set) var finished = false
     private var parts: [Int: Part] = [:]
+
+    init(lines: Double?) {
+        self.lines = lines
+    }
+
+    /// Keep the text and its horizontal scroll views mounted when the last
+    /// line finishes. Only the measurements and mask progress are retired.
+    func finish() {
+        finished = true
+        parts.removeAll()
+        lines = nil
+    }
 
     private struct Part {
         var frame: CGRect
@@ -2428,12 +2605,14 @@ final class LineMarks: @unchecked Sendable {
     }
 
     func put(_ key: Int, frame: CGRect, pitch: CGFloat, gap: CGFloat) {
+        guard !finished else { return }
         parts[key, default: Part(frame: frame, pitch: pitch, gap: gap)].frame = frame
         parts[key]?.pitch = pitch
         parts[key]?.gap = gap
     }
 
     func rows(_ key: Int, _ heights: [CGFloat]) {
+        guard !finished else { return }
         parts[key, default: Part(frame: .zero, pitch: 0, gap: 0)].rows = heights
     }
 
@@ -2542,20 +2721,23 @@ private func lineCut(_ stops: [CGFloat], _ lines: Double) -> LineCut {
 
 /// A reply as much of it as `lines` says (nil: all), the line coming in
 /// fading in, the reply growing to hold it: never past what it has grown
-/// to, over what comes after it. `onShown` when it comes on screen.
+/// to, over what comes after it.
 private struct LineReveal<Content: View>: View {
-    let marks: LineMarks
-    let lines: Double?
-    let onShown: () -> Void
+    @ObservedObject var marks: LineMarks
+    let onReady: () -> Void
     @ViewBuilder let content: Content
 
     var body: some View {
-        let cut = lines.map { lineCut(marks.stops(), $0) }
+        let cut = marks.lines.map { lineCut(marks.stops(), $0) }
         content
             .environment(\.lineMarks, marks)
             .coordinateSpace(.named(LineMarks.space))
             .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { marks.full = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                guard !marks.finished else { return }
+                marks.full = height
+                if marks.visible == true { onReady() }
+            }
             .mask(alignment: .top) {
                 if let cut {
                     VStack(spacing: 0) {
@@ -2568,9 +2750,16 @@ private struct LineReveal<Content: View>: View {
                 }
             }
             .frame(height: cut?.height, alignment: .top)
-            .onAppear {
-                marks.visible = true
-                onShown()
+            // A new reply has no revealed lines yet. Give the scroll view a
+            // point to detect so its first visible line can start growing.
+            .frame(minHeight: 1, alignment: .top)
+            .onGeometryChange(for: Bool.self) { row in
+                guard let viewport = row.bounds(of: .scrollView(axis: .vertical)) else { return false }
+                return viewport.intersection(CGRect(origin: .zero, size: row.size)).height > 0
+            } action: { visible in
+                guard !marks.finished else { return }
+                marks.visible = visible
+                onReady()
             }
             .onDisappear { marks.visible = false }
     }
@@ -2739,21 +2928,37 @@ private struct SentFiles: View {
     let open: (String) -> Void
     /// The pictures among them, shown big from the one tapped.
     let show: ([ChatSent], Int) -> Void
+    @State private var visible = false
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(Array(files.enumerated()), id: \.offset) { _, file in
-                    if file.image, let picture = picture(file, side: 480) {
+                    let local = file.path.flatMap { pictures[$0] }
+                    let thumb = file.picture.flatMap { thumbs[$0] }
+                    // The tile has a known size. Decode a local photo only when
+                    // its strip is visible, even though the transcript is measured.
+                    let picture = file.image ? chatPicture(thumb: thumb, local: visible ? local : nil, side: 480) : nil
+                    if file.image, thumb != nil || local != nil {
                         Button {
+                            if visible, picture == nil, let path = file.path {
+                                open(path)
+                                return
+                            }
                             let shown = files.filter { $0.image && ($0.picture.flatMap { thumbs[$0] } != nil || $0.path.flatMap { pictures[$0] } != nil) }
                             show(shown, shown.firstIndex { $0 == file } ?? 0)
                         } label: {
-                            Image(uiImage: picture)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 132, height: 132)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            Group {
+                                if let picture {
+                                    Image(uiImage: picture).resizable().scaledToFill()
+                                } else if visible {
+                                    FileCard(name: file.name, under: nil, image: true)
+                                } else {
+                                    Color.clear
+                                }
+                            }
+                            .frame(width: 132, height: 132)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(file.name)
@@ -2771,10 +2976,7 @@ private struct SentFiles: View {
         }
         .defaultScrollAnchor(.trailing)
         .modifier(SaysSidewaysScroll())
-    }
-
-    private func picture(_ file: ChatSent, side: CGFloat) -> UIImage? {
-        chatPicture(thumb: file.picture.flatMap { thumbs[$0] }, local: file.path.flatMap { pictures[$0] }, side: side)
+        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
     }
 }
 
@@ -3282,6 +3484,7 @@ private struct BusyLine: View {
     var words: [String] = []
     let since: Int64?
     @Environment(\.accessibilityReduceMotion) private var still
+    @State private var visible = false
 
     /// How long each word is said.
     private static let wordFor: Double = 4
@@ -3304,13 +3507,14 @@ private struct BusyLine: View {
     private static let fps: Double = 30
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: still ? 1 : 1 / Self.fps)) { context in
+        TimelineView(.animation(minimumInterval: still ? 1 : 1 / Self.fps, paused: !visible)) { context in
             if words.isEmpty {
                 dotted(context.date)
             } else {
                 playful(context.date)
             }
         }
+        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
     }
 
     @ViewBuilder
@@ -3500,7 +3704,7 @@ private struct FoldView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) { turned = !open }
+                turned = !open
                 toggle()
             } label: {
                 HStack(spacing: 7) {
@@ -3510,6 +3714,7 @@ private struct FoldView: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
                             .rotationEffect(.degrees(open ? 90 : 0))
+                            .animation(.snappy(duration: 0.2), value: open)
                             .frame(width: 12)
                     }
                     Image(systemName: symbol)
@@ -3542,15 +3747,14 @@ private struct FoldView: View {
                     .padding(.leading, 20)
                     .padding(.vertical, 2)
             }
-            // What opens slides open and fades in, and closes the same way.
             if fold.open, let body = fold.body {
                 FoldBodyView(shown: body, open: openFile)
                     .padding(.leading, 20)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .clipped()
-        .animation(.snappy(duration: 0.22), value: fold.open)
+        // A long thought changes the transcript height in one layout pass.
+        .animation(nil, value: fold.open)
         .onChange(of: fold.open) { turned = nil }
     }
 
@@ -3585,7 +3789,7 @@ private struct GroupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) { turned = !open }
+                turned = !open
                 toggle()
             } label: {
                 HStack(spacing: 7) {
@@ -3595,6 +3799,7 @@ private struct GroupView: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
                             .rotationEffect(.degrees(open ? 90 : 0))
+                            .animation(.snappy(duration: 0.2), value: open)
                             .frame(width: 12)
                     }
                     Image(systemName: foldSymbol(group.icon))
@@ -3632,11 +3837,10 @@ private struct GroupView: View {
                     }
                 }
                 .padding(.leading, 20)
-                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .clipped()
-        .animation(.snappy(duration: 0.22), value: group.open)
+        .animation(nil, value: group.open)
         .onChange(of: group.open) { turned = nil }
     }
 }
@@ -3854,7 +4058,7 @@ private struct TableLayout: Layout {
 
 /// Markdown's blocks as text views. In a reply coming in a line at a time
 /// (`LineMarks`), each says where its lines are.
-struct MarkdownBlocks: View {
+struct MarkdownBlocks: View, Equatable {
     let blocks: [MdBlock]
     /// Code blocks carry a copy button (what the agent said, not a fold's).
     var copies = true
@@ -3862,6 +4066,10 @@ struct MarkdownBlocks: View {
     @Environment(\.codeScroll) private var codeScroll
     @Environment(\.chatTextScale) private var scale
     @Environment(\.lineMarks) private var marks
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.copies == rhs.copies && lhs.blocks == rhs.blocks
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
