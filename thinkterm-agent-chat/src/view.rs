@@ -25,6 +25,22 @@ const PICTURES_SHOWN: usize = 8;
 /// (seconds): an agent that never starts one is not waited on for good.
 const TURN_COMING_MOST: u64 = 30;
 
+/// Which part of a published view an incoming event invalidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewChange {
+    Snapshot,
+    LastReply,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplyUpdate {
+    pub row: Row,
+    pub writing: bool,
+    /// Reset countdowns are time-dependent even when the bridge sent only text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Vec<LimitView>>,
+}
+
 #[derive(Default)]
 pub struct Chat {
     /// The pane it is with: in each view, so a client can tell a late
@@ -561,13 +577,38 @@ impl Chat {
     /// Takes in one of the bridge's lines. Anything else on the channel
     /// (a login shell's greeting) is left aside: false.
     pub fn line(&mut self, line: &str) -> bool {
-        match serde_json::from_str::<Ev>(line.trim()) {
-            Ok(ev) => {
-                self.apply(ev);
-                true
-            }
-            Err(_) => false,
+        self.line_change(line).is_some()
+    }
+
+    pub fn line_change(&mut self, line: &str) -> Option<ViewChange> {
+        let ev = serde_json::from_str::<Ev>(line.trim()).ok()?;
+        // Replacing an existing reply during a turn leaves earlier rows and
+        // their copy buttons intact. Its first timestamp needs a snapshot.
+        let change = match (&ev, self.items.last()) {
+            (Ev::Item { item: Item::Text { id, .. }, .. }, Some(Item::Text { id: last, .. }))
+                if id == last && self.times.contains_key(id) && self.state == Some(AgentState::Working)
+                    && self.outgoing.is_empty() => ViewChange::LastReply,
+            _ => ViewChange::Snapshot,
+        };
+        let previous_len = self.items.len();
+        self.apply(ev);
+        // A Worked note may have put the history over its limit. Replacing
+        // the tail then also trims the head and changes the older-page flag.
+        Some(if self.items.len() == previous_len { change } else { ViewChange::Snapshot })
+    }
+
+    /// After a burst consisting solely of `LastReply` changes, lay out just
+    /// the final reply using the same Markdown parser as the complete view.
+    pub fn last_reply_update(&self) -> Option<ReplyUpdate> {
+        let item = self.items.last()?;
+        let Item::Text { id, .. } = item else { return None };
+        if self.state != Some(AgentState::Working) || !self.outgoing.is_empty() {
+            return None;
         }
+        let limits = self.context.as_ref()
+            .filter(|c| c.limits.iter().any(|l| l.resets_at.is_some()))
+            .map(|c| c.limits.iter().map(limit_view).collect());
+        Some(ReplyUpdate { row: self.row(item, false)?, writing: self.writing.contains(id), limits })
     }
 
     pub fn apply(&mut self, ev: Ev) {
@@ -646,8 +687,10 @@ impl Chat {
             Ev::Item { mut item, partial } => {
                 self.keep_pictures(&mut item);
                 let id = item.id().to_string();
-                let fresh = !self.items.iter().any(|held| held.id() == id);
-                self.taken(&item, fresh);
+                if matches!(item, Item::User { .. }) {
+                    let fresh = !self.items.iter().any(|held| held.id() == id);
+                    self.taken(&item, fresh);
+                }
                 // Only a turn under way writes: one sent after it ended (a
                 // last flush after a stop) is all there is of it.
                 if partial && self.state == Some(AgentState::Working) {
@@ -3218,6 +3261,28 @@ mod tests {
         chat.line(r#"{"ev":"loading","wait":"typed"}"#);
         chat.line(r#"{"ev":"error","need":"pi_restart","message":"not running","can_load":true}"#);
         assert_eq!(chat.view().state, "problem");
+    }
+
+    #[test]
+    fn a_tail_replacement_that_trims_history_requires_a_snapshot() {
+        let mut chat = Chat::new(1, "codex");
+        chat.apply(Ev::History {
+            items: vec![Item::User { id: "u".into(), text: "question".into(), attachments: vec![] }],
+            more: true,
+            reset: true,
+        });
+        chat.limit = 2;
+        chat.apply(Ev::State { state: AgentState::Working, since: None });
+        let chunk = |text: &str| serde_json::to_string(&Ev::partial(Item::Text {
+            id: "reply".into(), text: text.into(),
+        })).unwrap();
+        assert_eq!(chat.line_change(&chunk("first")), Some(ViewChange::Snapshot));
+        chat.apply(Ev::Worked { id: "worked".into(), after: "u".into(), seconds: 5 });
+        assert!(chat.view().more);
+        assert_eq!(chat.line_change(&chunk("first word")), Some(ViewChange::Snapshot));
+        assert!(!chat.view().more);
+        assert_eq!(chat.items.first().unwrap().id(), "worked");
+        assert_eq!(chat.line_change(&chunk("first word and more")), Some(ViewChange::LastReply));
     }
 
     #[test]

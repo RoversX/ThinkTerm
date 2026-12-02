@@ -380,9 +380,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// (`surfaceReady`), and it is taken back when the list goes.
     func setViewsListed(_ listed: Bool) {
         self.listed = listed
-        core.setViewsListed(listed: listed)
+        core.setViewsListed(listed: listed && inFront)
         queueListRefresh()
-        if listed, generation == 0 {
+        if listed, inFront, generation == 0 {
             let screen = UIApplication.shared.connectedScenes
                 .compactMap { ($0 as? UIWindowScene)?.screen }.first
             let scale = Double(screen?.scale ?? 3)
@@ -965,12 +965,30 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async {
                 if self.chatWith?.pane == shown.pane { self.keepShown(file) }
             }
-        case "chat":
-            // Read here, off the main thread: a long chat is a long text.
-            guard let chat = ViewJSON.decode(ChatState.self, value) else { return }
-            // Only the chat on show: a late view of the one before is dropped.
+        case "chat_snapshot":
+            let snapshot = ViewJSON.decode(ChatPublication<ChatState>.self, value)
             DispatchQueue.main.async {
-                if self.chatWith?.pane == chat.pane { self.chat = chat }
+                guard let snapshot else {
+                    if self.chatSnapshotRequested { self.chatSnapshotRequested = false }
+                    else { self.requestChatSnapshot() }
+                    return
+                }
+                guard snapshot.subscription == self.chatSubscription, self.chatWith?.pane == snapshot.value.pane,
+                      snapshot.revision > (self.chatFeed.snapshot?.revision ?? 0) else { return }
+                self.chatSnapshotRequested = false
+                self.chatFeed.snapshot = snapshot
+            }
+        case "chat_reply":
+            let update = ViewJSON.decode(ChatPublication<ChatReplyUpdate>.self, value)
+            DispatchQueue.main.async {
+                guard let update else { self.requestChatSnapshot(); return }
+                guard self.chatWith != nil, update.subscription == self.chatSubscription, !self.chatSnapshotRequested,
+                      update.revision > (self.chatFeed.snapshot?.revision ?? 0) else { return }
+                guard let next = self.chatFeed.snapshot?.replacingReply(with: update) else {
+                    self.requestChatSnapshot()
+                    return
+                }
+                self.chatFeed.snapshot = next
             }
         case "via":
             let via = value.isEmpty ? nil : value
@@ -1171,7 +1189,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The chat on show, over the terminal of its agent's pane; nil when
     /// none is (`chat` is nil too until its first view comes).
     @Published private(set) var chatWith: ChatTarget? { didSet { chatFeed.with = chatWith } }
-    @Published private(set) var chat: ChatState? { didSet { chatFeed.chat = chat } }
+    private var chatSubscription: UInt64 = 0
+    private var chatSnapshotRequested = false
+
+    private func requestChatSnapshot() {
+        guard chatWith != nil, !chatSnapshotRequested else { return }
+        chatSnapshotRequested = true
+        core.chatRequestSnapshot(subscription: chatSubscription)
+    }
 
     /// The chat's own state, apart from the rest of the model: what the
     /// chat page watches. The model changes with each refresh of the
@@ -1180,7 +1205,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// only when the chat changes.
     final class ChatFeed: ObservableObject {
         @Published fileprivate(set) var with: ChatTarget?
-        @Published fileprivate(set) var chat: ChatState?
+        @Published fileprivate(set) var snapshot: ChatPublication<ChatState>?
+        var chat: ChatState? { snapshot?.value }
         @Published fileprivate(set) var files: [ChatFile] = []
         @Published fileprivate(set) var pictures: [String: URL] = [:]
         @Published fileprivate(set) var thumbs: [String: UIImage] = [:]
@@ -1218,7 +1244,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             for file in chatFiles { chatDetach(file) }
         }
         chromeClick("pane", pane: pane)
-        chat = nil
+        chatSubscription += 1
+        chatSnapshotRequested = false
+        chatFeed.snapshot = nil
         chatThumbs = [:]
         chatThumbsKept = []
         chatFeed.shown = [:]
@@ -1227,7 +1255,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatFileAsked = [:]
         chatShownKept = []
         chatWith = ChatTarget(pane: pane, agent: agent, place: place)
-        core.chatOpen(pane: UInt32(pane), agent: agent)
+        core.chatSubscribe(pane: UInt32(pane), agent: agent, subscription: chatSubscription)
         drawingHeld.set()
         if heldFrames == nil {
             heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -1246,7 +1274,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func closeChat() {
         guard chatWith != nil else { return }
         chatWith = nil
-        chat = nil
+        chatFeed.snapshot = nil
         core.chatClose()
         for file in chatFiles { chatDetach(file) }
         // What the terminal came to meanwhile, drawn as the chat goes.
@@ -1695,6 +1723,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     func detachForBackground() {
         inFront = false
+        if listed { core.setViewsListed(listed: false) }
         updateShown()
         detach()
         report("background")
@@ -1738,6 +1767,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func reattachAfterBackground() {
         inFront = true
         updateShown()
+        if listed { core.setViewsListed(listed: true) }
         queueListRefresh()
         endBackgroundTask()
         if pausedForBackground {

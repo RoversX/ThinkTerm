@@ -47,6 +47,38 @@ struct ChatState: Decodable {
     var writing: [String]?
 }
 
+/// The subscription changes on every open, including a return to the same pane.
+struct ChatPublication<Value: Decodable>: Decodable {
+    let subscription: UInt64
+    var revision: UInt64
+    var value: Value
+}
+
+struct ChatReplyUpdate: Decodable {
+    let row: ChatRow
+    let writing: Bool
+    let limits: [ChatLimit]?
+}
+
+extension ChatPublication where Value == ChatState {
+    func replacingReply(with update: ChatPublication<ChatReplyUpdate>) -> Self? {
+        guard subscription == update.subscription, update.revision > revision,
+              update.revision - revision == 1,
+              case let .text(id, _, _)? = value.rows.last,
+              case let .text(newID, _, _) = update.value.row, id == newID else { return nil }
+        var next = self
+        next.revision = update.revision
+        next.value.rows[value.rows.count - 1] = update.value.row
+        if update.value.writing != (value.writing?.contains(id) == true) {
+            var writing = value.writing ?? []
+            if update.value.writing { writing.append(id) } else { writing.removeAll { $0 == id } }
+            next.value.writing = writing
+        }
+        if let limits = update.value.limits { next.value.context?.limits = limits }
+        return next
+    }
+}
+
 /// The agent runs an older ThinkTerm extension than the one in its
 /// folder: what is said, and the button that loads the new one.
 struct ChatOutdated: Decodable, Equatable {

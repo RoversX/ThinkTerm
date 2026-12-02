@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thinkterm_font_core::FontShaper as _;
 use thinkterm_font_web::{Face, FontSet};
-use thinkterm_agent_chat::view::Chat as ChatModel;
+use thinkterm_agent_chat::view::{Chat as ChatModel, ViewChange};
 use thinkterm_agent_chat::{Choice as ChatChoice, Op as ChatOp};
 use thinkterm_render::pipeline::GpuTexture;
 use thinkterm_web::app::{build_session, grid_for, App, PaneCell, Setup};
@@ -43,6 +43,8 @@ pub type MobileApp = App<MobilePlatform, SshLink>;
 /// The views are made again at most this often: a burst of output is
 /// one publication per frame, not one per change.
 const VIEWS_EVERY: Duration = Duration::from_millis(16);
+const TERMINAL_LAYOUT_EVERY: Duration = Duration::from_secs(5);
+const LIST_LAYOUT_EVERY: Duration = Duration::from_secs(30);
 /// A dial that failed before its connection was up is made again by
 /// itself: first after this long, the wait doubling to `REDIAL_MOST`, for
 /// `REDIAL_TRIES` tries (some minutes); then once the phone comes back to
@@ -275,7 +277,8 @@ pub enum Cmd {
 pub enum ChatCmd {
     /// Show the chat with `agent` (its detection id) in `pane`, closing
     /// one shown before.
-    Open { pane: u32, agent: String },
+    Open { pane: u32, agent: String, subscription: Option<u64> },
+    Snapshot(u64),
     Close,
     /// What to say, and the files sent with it (put on the host first).
     Send {
@@ -316,6 +319,15 @@ struct ChatSession {
     /// When its channel was last opened.
     since: Instant,
     model: ChatModel,
+    subscription: Option<u64>,
+    revision: u64,
+}
+
+#[derive(serde::Serialize)]
+struct ChatPublication<T> {
+    subscription: u64,
+    revision: u64,
+    value: T,
 }
 
 /// A chat left, kept a while (`CHAT_KEPT_FOR`): opened again, what it held
@@ -463,7 +475,7 @@ struct State {
     redial_wait: Duration,
     redial_tries: u32,
     /// The bridge said something the chat on show has not been sent yet.
-    chat_owed: bool,
+    chat_owed: Option<ViewChange>,
     chat_made: Instant,
     /// The panes whose agent waits on the person, as last told the shell
     /// (`report_agents`).
@@ -478,6 +490,7 @@ struct State {
     /// The views are on show without the terminal (`Cmd::ListViews`): they
     /// are made off screen too.
     views_listed: bool,
+    layout_polled: Instant,
     /// The shell groups projects by repository (`Cmd::WantRepos`); every
     /// App of this connection is told.
     repos_wanted: bool,
@@ -518,6 +531,7 @@ pub fn run(
         }
         state.pool.run_until_stalled();
         state.platform.fire_due();
+        state.poll_layout_if_due();
         state.pool.run_until_stalled();
         state.report_link();
         state.report_agents();
@@ -590,7 +604,7 @@ impl State {
             chat_redial_at: None,
             chat_redial_wait: CHAT_REDIAL_FIRST,
             chat_redial_tries: 0,
-            chat_owed: false,
+            chat_owed: None,
             chat_made: Instant::now(),
             ssh: None,
             redialing: false,
@@ -603,6 +617,7 @@ impl State {
             agents_dirty: Rc::new(Cell::new(false)),
             screen_wanted: false,
             views_listed: false,
+            layout_polled: Instant::now(),
             repos_wanted: false,
             icons,
             icons_host: None,
@@ -623,7 +638,14 @@ impl State {
         if let Some(due) = self.platform.next_deadline() {
             wait = wait.min(due.saturating_duration_since(now));
         }
-        if self.chat_owed {
+        if let Some(due) = self.next_layout_poll() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        for kept in &self.chats_kept {
+            let ttl = if kept.channel.is_some() { CHANNEL_KEPT_FOR } else { CHAT_KEPT_FOR };
+            wait = wait.min((kept.left + ttl).saturating_duration_since(now));
+        }
+        if self.chat_owed.is_some() {
             wait = wait.min((self.chat_made + CHAT_EVERY).saturating_duration_since(now));
         }
         if let Some(at) = self.redial_at {
@@ -637,6 +659,35 @@ impl State {
             wait = wait.min((self.views_made + VIEWS_EVERY).saturating_duration_since(now));
         }
         wait
+    }
+
+    /// Layout pushes are handled as they arrive. Poll for titles whose changes
+    /// the server does not push, less often when only the thread list is shown.
+    fn next_layout_poll(&self) -> Option<Instant> {
+        if self.conn != Conn::Ready || self.link_down {
+            return None;
+        }
+        let interval = if self.platform.shown() {
+            TERMINAL_LAYOUT_EVERY
+        } else if self.views_listed {
+            LIST_LAYOUT_EVERY
+        } else {
+            return None;
+        };
+        Some(self.layout_polled + interval)
+    }
+
+    fn poll_layout_if_due(&mut self) {
+        if self.next_layout_poll().is_some_and(|due| Instant::now() >= due) {
+            self.refresh_layout();
+        }
+    }
+
+    fn refresh_layout(&mut self) {
+        self.layout_polled = Instant::now();
+        if let Some(app) = &self.app {
+            app.refresh_layout();
+        }
     }
 
     /// Hand the shell what changed, at most once a frame: the views after
@@ -698,6 +749,8 @@ impl State {
         let down = self.app.as_ref().is_some_and(|app| !app.connected());
         if down != self.link_down {
             self.link_down = down;
+            // The reattach handshake retrieves the current layout itself.
+            self.layout_polled = Instant::now();
             let said = if down { "down" } else { "up" };
             self.notify.on_published("link".into(), said.into());
         }
@@ -769,7 +822,7 @@ impl State {
 
     fn chat_cmd(&mut self, cmd: ChatCmd) {
         match cmd {
-            ChatCmd::Open { pane, agent } => {
+            ChatCmd::Open { pane, agent, subscription } => {
                 if let Some(chat) = self.chat.take() {
                     self.keep_chat(chat);
                 }
@@ -785,6 +838,8 @@ impl State {
                             generation,
                             since,
                             model,
+                            subscription,
+                            revision: 0,
                         });
                         self.chat_send_held();
                     }
@@ -796,13 +851,21 @@ impl State {
                             generation: 0,
                             since: Instant::now(),
                             model,
+                            subscription,
+                            revision: 0,
                         });
                         self.chat_connect();
                     }
                 }
                 self.probe_for_chat();
             }
+            ChatCmd::Snapshot(subscription) => {
+                if !self.chat.as_ref().is_some_and(|chat| chat.subscription == Some(subscription)) {
+                    return;
+                }
+            }
             ChatCmd::Close => {
+                self.chat_owed = None;
                 if let Some(chat) = self.chat.take() {
                     self.keep_chat(chat);
                 }
@@ -1178,9 +1241,21 @@ impl State {
     /// first ("chat_picture", each once, by the key its rows name them
     /// by), a file it asked to see ("chat_file", once), then the view.
     fn publish_chat(&mut self) {
-        self.chat_owed = false;
+        self.publish_chat_change(ViewChange::Snapshot);
+    }
+
+    fn publish_chat_change(&mut self, change: ViewChange) {
+        self.chat_owed = None;
         self.chat_made = Instant::now();
         if let Some(chat) = self.chat.as_mut() {
+            chat.revision += 1;
+            if let (Some(subscription), ViewChange::LastReply) = (chat.subscription, change) {
+                if let Some(value) = chat.model.last_reply_update() {
+                    let update = ChatPublication { subscription, revision: chat.revision, value };
+                    self.notify.on_published("chat_reply".into(), json(&update));
+                    return;
+                }
+            }
             for (key, data) in chat.model.new_pictures() {
                 let picture = serde_json::json!({ "pane": chat.pane, "key": key, "data": data });
                 self.notify.on_published("chat_picture".into(), picture.to_string());
@@ -1189,14 +1264,22 @@ impl State {
                 let shown = serde_json::json!({ "pane": chat.pane, "file": file });
                 self.notify.on_published("chat_file".into(), shown.to_string());
             }
-            self.notify.on_published("chat".into(), json(&chat.model.view()));
+            let view = chat.model.view();
+            if let Some(subscription) = chat.subscription {
+                let snapshot = ChatPublication { subscription, revision: chat.revision, value: view };
+                self.notify.on_published("chat_snapshot".into(), json(&snapshot));
+            } else {
+                self.notify.on_published("chat".into(), json(&view));
+            }
         }
     }
 
     /// The chat as its bridge left it, once its time has come.
     fn publish_chat_owed(&mut self) {
-        if self.chat_owed && self.chat_made.elapsed() >= CHAT_EVERY {
-            self.publish_chat();
+        if let Some(change) = self.chat_owed {
+            if self.chat_made.elapsed() >= CHAT_EVERY {
+                self.publish_chat_change(change);
+            }
         }
     }
 
@@ -1628,6 +1711,9 @@ impl State {
                     if let Err(err) = app.set_setting(&key, &value) {
                         self.notify.on_log(format!("setting {key}: {err}"));
                     }
+                    if key == "language" && self.chat.as_ref().is_some_and(|chat| chat.subscription.is_some()) {
+                        self.publish_chat();
+                    }
                     if key == "terminal-scheme" && !self.palette_tellable() {
                         self.palette_untold = true;
                     }
@@ -1663,7 +1749,7 @@ impl State {
                     app.visibility_changed(shown);
                     if shown {
                         app.resize();
-                        app.refresh_layout();
+                        self.refresh_layout();
                         self.tell_palette(&app);
                     } else {
                         // A tab zoomed for want of room goes back to its
@@ -1688,6 +1774,9 @@ impl State {
                 }
             }
             Cmd::ListViews(listed) => {
+                if listed && !self.views_listed && !self.platform.shown() {
+                    self.refresh_layout();
+                }
                 self.views_listed = listed;
                 // What changed while nobody looked is made now.
                 if listed {
@@ -2154,11 +2243,13 @@ impl State {
             }
             Net::ChatLine { generation, line } => {
                 if let Some(chat) = self.chat.as_mut().filter(|chat| chat.generation == generation) {
-                    if chat.model.line(&line) {
+                    if let Some(change) = chat.model.line_change(&line) {
                         // What was said while it connected goes once it is.
                         self.chat_send_held();
                         // Lines close together are shown together.
-                        self.chat_owed = true;
+                        if self.chat_owed != Some(ViewChange::Snapshot) {
+                            self.chat_owed = Some(change);
+                        }
                         self.publish_chat_owed();
                     }
                 } else if let Some(kept) = self.chats_kept.iter_mut().find(|kept| kept.channel.is_some_and(|(open, _)| open == generation)) {
@@ -2494,7 +2585,7 @@ impl State {
         app.fetch_tree();
         app.hide_status();
         app.refresh_layout();
-        app.poll_layout(5_000);
+        self.layout_polled = Instant::now();
         app.resize();
         app.request_frame();
         self.notify.on_log(format!(
@@ -2789,7 +2880,10 @@ mod tests {
     use super::*;
 
     /// Says nothing, and counts `on_change`.
-    struct QuietNotify(Arc<std::sync::atomic::AtomicUsize>);
+    struct QuietNotify {
+        changes: Arc<std::sync::atomic::AtomicUsize>,
+        publications: Option<Sender<(String, String)>>,
+    }
 
     impl Notify for QuietNotify {
         fn on_frame_needed(&self) {}
@@ -2797,13 +2891,17 @@ mod tests {
         fn on_log(&self, _: String) {}
         fn on_title(&self, _: String) {}
         fn on_change(&self) {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            self.changes.fetch_add(1, Ordering::Relaxed);
         }
         fn on_clipboard(&self, _: String) {}
         fn on_focus_input(&self) {}
         fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
         fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
-        fn on_published(&self, _: String, _: String) {}
+        fn on_published(&self, key: String, value: String) {
+            if let Some(sent) = &self.publications {
+                sent.send((key, value)).unwrap();
+            }
+        }
         fn on_bell(&self) {}
         fn on_preview(&self, _: u32, _: String) {}
     }
@@ -2816,7 +2914,7 @@ mod tests {
         let (tx, _) = std::sync::mpsc::channel();
         State::new(
             tx,
-            Box::new(QuietNotify(Arc::clone(changes))),
+            Box::new(QuietNotify { changes: Arc::clone(changes), publications: None }),
             Arc::new(Mutex::new(Published::default())),
             Arc::new(AtomicBool::new(views_read)),
             Arc::new(icons::Shown::new(icons::catalog())),
@@ -2911,6 +3009,108 @@ mod tests {
     }
 
     #[test]
+    fn layout_poll_follows_the_visible_screen() {
+        let mut state = state();
+        let now = Instant::now();
+        assert_eq!(state.next_layout_poll(), None);
+        state.conn = Conn::Ready;
+        state.layout_polled = now;
+        assert_eq!(state.next_layout_poll(), Some(now + Duration::from_secs(5)));
+        state.handle(Cmd::SetShown(false));
+        assert_eq!(state.next_layout_poll(), None);
+        state.handle(Cmd::ListViews(true));
+        let listed_at = state.layout_polled;
+        assert!(listed_at >= now);
+        assert_eq!(state.next_layout_poll(), Some(listed_at + Duration::from_secs(30)));
+        state.handle(Cmd::ListViews(true));
+        assert_eq!(state.layout_polled, listed_at, "another reader doesn't start another query");
+        state.link_down = true;
+        assert_eq!(state.next_layout_poll(), None);
+        state.link_down = false;
+        state.handle(Cmd::SetShown(true));
+        assert_eq!(state.next_layout_poll(), Some(state.layout_polled + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn an_unlisted_session_wakes_to_expire_its_chat_and_channel() {
+        let mut state = state();
+        state.platform.set_shown(false);
+        let left = Instant::now();
+        state.chats_kept.push(KeptChat {
+            pane: 3, agent: "pi".into(), server: None, left, model: ChatModel::new(3, "pi"),
+            channel: Some((1, left)),
+        });
+        assert_eq!(state.wait(left), CHANNEL_KEPT_FOR);
+        assert_eq!(state.wait(left + CHANNEL_KEPT_FOR), Duration::ZERO);
+        state.forget_kept_channels();
+        assert_eq!(state.wait(left), CHAT_KEPT_FOR);
+        assert_eq!(state.wait(left + CHAT_KEPT_FOR), Duration::ZERO);
+    }
+
+    #[test]
+    fn streamed_replies_coalesce_and_resync_on_the_current_subscription() {
+        use serde_json::{json, Value};
+        let mut state = state();
+        let (link, _commands) = crate::link::test_link_open();
+        state.link = Some(link);
+        let (sent, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(sent) });
+        let receive = |key: &str| {
+            let (actual, json) = publications.try_recv().expect("a publication");
+            assert_eq!(actual, key);
+            serde_json::from_str::<Value>(&json).unwrap()
+        };
+        let line = |state: &mut State, line: Value| {
+            // Hold the entire batch until the test advances the publication deadline.
+            state.chat_made = Instant::now() + CHAT_EVERY;
+            let generation = state.chat.as_ref().unwrap().generation;
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: line.to_string() });
+        };
+        let flush = |state: &mut State| {
+            state.chat_made = Instant::now() - CHAT_EVERY;
+            state.publish_chat_owed();
+        };
+        let chunk = |text: &str, partial| json!({"ev":"item","item":{"kind":"text","id":"a","text":text},"partial":partial});
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: Some(7) });
+        assert_eq!(receive("chat_snapshot")["revision"], 1);
+        line(&mut state, json!({"ev":"history","items":[{"kind":"user","id":"u","text":"question"}],"reset":true}));
+        line(&mut state, json!({"ev":"state","state":"working"}));
+        line(&mut state, chunk("first", true));
+        line(&mut state, chunk("first word", true));
+        flush(&mut state);
+        let snapshot = receive("chat_snapshot");
+        assert_eq!(snapshot["value"]["rows"].as_array().unwrap().len(), 2);
+        let mut reconstructed = snapshot["value"].clone();
+        line(&mut state, chunk("first word and", true));
+        line(&mut state, chunk("first word and **more**", true));
+        flush(&mut state);
+        let update = receive("chat_reply");
+        assert_eq!(update["subscription"], 7);
+        assert_eq!(update["revision"], 3);
+        assert_eq!(update["value"]["writing"], true);
+        reconstructed["rows"][1] = update["value"]["row"].clone();
+        let current = |s: &State| serde_json::to_value(s.chat.as_ref().unwrap().model.view()).unwrap();
+        assert_eq!(reconstructed, current(&state));
+        line(&mut state, chunk("finished", false));
+        flush(&mut state);
+        assert_eq!(receive("chat_reply")["value"]["writing"], false);
+        line(&mut state, chunk("updated", true));
+        line(&mut state, json!({"ev":"state","state":"idle"}));
+        flush(&mut state);
+        assert_eq!(receive("chat_snapshot")["value"], current(&state));
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: Some(8) });
+        let reopened = receive("chat_snapshot");
+        assert_eq!(reopened["revision"], 1);
+        assert_eq!(reopened["subscription"], 8);
+        state.chat_cmd(ChatCmd::Snapshot(7));
+        assert!(publications.try_recv().is_err());
+        state.chat_cmd(ChatCmd::Snapshot(8));
+        let resync = receive("chat_snapshot");
+        assert_eq!(resync["revision"], 2);
+        assert_eq!(resync["value"], current(&state));
+    }
+
+    #[test]
     fn a_chat_cut_off_opens_again_by_itself_and_one_left_is_kept() {
         use thinkterm_agent_chat::{Ev, Item, Need};
         let mut state = state();
@@ -2919,6 +3119,7 @@ mod tests {
         state.chat_cmd(ChatCmd::Open {
             pane: 3,
             agent: "pi".into(),
+            subscription: None,
         });
         assert_eq!(view(&state).state, "problem");
         let model = &mut state.chat.as_mut().unwrap().model;
@@ -2965,6 +3166,7 @@ mod tests {
         state.chat_cmd(ChatCmd::Open {
             pane: 3,
             agent: "pi".into(),
+            subscription: None,
         });
         assert_eq!(view(&state).rows.len(), 1);
         assert!(state.chats_kept.is_empty());
@@ -2973,6 +3175,7 @@ mod tests {
         state.chat_cmd(ChatCmd::Open {
             pane: 3,
             agent: "codex".into(),
+            subscription: None,
         });
         assert!(view(&state).rows.is_empty());
         state.chat_cmd(ChatCmd::Close);
@@ -2983,6 +3186,7 @@ mod tests {
             state.chat_cmd(ChatCmd::Open {
                 pane: 3,
                 agent: "codex".into(),
+                subscription: None,
             });
             assert!(state.chats_kept.is_empty());
         }
@@ -3013,7 +3217,7 @@ mod tests {
             title: None,
             guessed: false,
         };
-        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into() });
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: None });
         assert_eq!(out(), ["open 3 #1"]);
         state.chat.as_mut().unwrap().model.apply(hello());
         state.chat.as_mut().unwrap().model.apply(Ev::History {
@@ -3022,11 +3226,11 @@ mod tests {
             reset: true,
         });
         // Another chat: the one left keeps its channel, its lines taken in.
-        state.chat_cmd(ChatCmd::Open { pane: 4, agent: "pi".into() });
+        state.chat_cmd(ChatCmd::Open { pane: 4, agent: "pi".into(), subscription: None });
         assert_eq!(out(), ["open 4 #2"]);
         assert_eq!(state.chats_kept[0].channel.map(|(generation, _)| generation), Some(1));
         // Back to it: on the same channel, nothing opened again.
-        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into() });
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: None });
         let chat = state.chat.as_ref().unwrap();
         assert_eq!((chat.pane, chat.generation), (3, 1));
         assert_eq!(chat.model.view().state, "idle", "connected, as it was");
@@ -3041,7 +3245,7 @@ mod tests {
             kept.left = long_ago;
             state.expire_kept_chats();
             assert_eq!(out(), ["close #1"]);
-            state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into() });
+            state.chat_cmd(ChatCmd::Open { pane: 3, agent: "pi".into(), subscription: None });
             assert_eq!(out(), ["open 3 #3"]);
         }
         // A connection gone takes the kept channels with it.

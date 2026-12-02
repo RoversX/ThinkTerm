@@ -914,7 +914,18 @@ impl Core {
     /// (`thinkterm_agent_chat::view::ChatView`). One chat at a time: this
     /// closes the one before.
     pub fn chat_open(&self, pane: u32, agent: String) {
-        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Open { pane, agent }));
+        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Open { pane, agent, subscription: None }));
+    }
+
+    /// Open with a fresh shell-provided subscription ID. Its first view is a
+    /// snapshot; subsequent numbered publications may replace the last reply.
+    pub fn chat_subscribe(&self, pane: u32, agent: String, subscription: u64) {
+        let open = core::ChatCmd::Open { pane, agent, subscription: Some(subscription) };
+        let _ = self.tx.send(core::Cmd::Chat(open));
+    }
+
+    pub fn chat_request_snapshot(&self, subscription: u64) {
+        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Snapshot(subscription)));
     }
 
     pub fn chat_close(&self) {

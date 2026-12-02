@@ -718,6 +718,7 @@ class TerminalModel(
     /// does; with the setting off, it is dropped now and redialed on return.
     fun enteredBackground() {
         inFront = false
+        if (listed) core.setViewsListed(false)
         updateShown()
         updateRunning()
         // Attached, or on its way (a failed dial waiting to be made again
@@ -733,7 +734,7 @@ class TerminalModel(
         inFront = true
         updateShown()
         updateRunning()
-        if (listed && !onScreen) queueListRefresh()
+        if (listed) setViewsListed(true)
         // Only what the background took down comes back: a session the
         // user disconnected stays so.
         if (pausedForBackground) {
@@ -1453,12 +1454,12 @@ class TerminalModel(
     /// as iOS lends a layer nothing shows.
     fun setViewsListed(listed: Boolean) {
         this.listed = listed
-        core.setViewsListed(listed)
-        if (listed && !onScreen) {
+        core.setViewsListed(listed && inFront)
+        if (listed && inFront && !onScreen) {
             changePending.set(true)
             queueListRefresh()
         }
-        if (listed && generation == 0uL) {
+        if (listed && inFront && generation == 0uL) {
             val metrics = context.resources.displayMetrics
             val width = metrics.widthPixels
             val height = metrics.heightPixels
