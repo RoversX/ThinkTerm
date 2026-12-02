@@ -914,7 +914,7 @@ private struct SpaceRows: View {
 
     var body: some View {
         // One view, not a group of rows: the list's spacing, kept inside it.
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: RowDrag.spacing) {
             if model.pendingHostKey != nil {
                 // The key is shown, and trusted or not, on its screen.
                 SidebarRow(icon: "key-round", title: tr("hostkey.approve.title"), bold: true, action: openHost)
@@ -936,7 +936,8 @@ private struct SpaceRows: View {
         }
         // Where its rows are, and the one place they are dropped.
         .coordinateSpace(.named(RowDrag.space))
-        .onDrop(of: [RowDrag.type], delegate: ReorderDrop(reorder: reorder, model: model, siblings: siblings))
+        .contentShape(Rectangle())
+        .onDrop(of: [RowDrag.type], delegate: ReorderDrop(reorder: reorder, model: model))
     }
 
     private var shownSpace: TreeSpace? {
@@ -945,24 +946,6 @@ private struct SpaceRows: View {
 
     private func listedHere(_ project: TreeProject) -> Bool {
         listedProject(project, agentsOnly: agentsOnly) && !(skipGrouped && project.repo?.remote != nil)
-    }
-
-    /// A row's siblings as the list shows them, in order, and every one of
-    /// them, shown or not: a project's in its Space, a thread's among its
-    /// project's unpinned threads. Nil for a row that does not move.
-    private func siblings(_ kind: String, _ id: String) -> (shown: [String], all: [String])? {
-        guard let space = shownSpace else { return nil }
-        switch kind {
-        case "project":
-            let all = reorder.ordered("p:" + space.id, space.projects) { $0.id }
-            return (all.filter { listedHere($0) }.map(\.id), all.map(\.id))
-        case "thread":
-            guard let project = space.projects.first(where: { $0.threads.contains { $0.id == id } }) else { return nil }
-            let all = reorder.ordered("t:" + project.id, project.threads.filter { !$0.pinned }) { $0.id }
-            return (all.filter { shownThread($0, agentsOnly: agentsOnly) }.map(\.id), all.map(\.id))
-        default:
-            return nil
-        }
     }
 
     @ViewBuilder
@@ -997,14 +980,20 @@ private struct SpaceRows: View {
             .buttonStyle(.plain)
             .accessibilityLabel(tr("project.new"))
         }
-        ForEach(reorder.ordered("p:" + space.id, space.projects) { $0.id }.filter { listedHere($0) }) { project in
-            projectRows(space, project)
+        let projects = reorder.ordered("p:" + space.id, space.projects) { $0.id }
+        let listed = projects.filter { listedHere($0) }
+        let siblings = (shown: listed.map(\.id), all: projects.map(\.id))
+        ForEach(listed) { project in
+            ProjectRows(
+                model: model, host: host, space: space, project: project, folded: $folded, agentsOnly: agentsOnly,
+                openHost: openHost, openRow: openRow, reorder: reorder, projectSiblings: siblings
+            )
         }
         tailRows
         if let error = model.sidebar?.new_project_error {
             Text(error).font(.footnote).foregroundColor(.red).padding(.horizontal, 12).padding(.vertical, 8)
         }
-        if !space.projects.contains(where: { listedHere($0) }) && !windowsShown {
+        if listed.isEmpty && !windowsShown {
             // Said, not left blank: a Space with nothing in it reads as one
             // whose connection broke.
             Text(tr(emptyLine(space)))
@@ -1021,13 +1010,6 @@ private struct SpaceRows: View {
     private func emptyLine(_ space: TreeSpace) -> String {
         let above = skipGrouped && space.projects.contains { $0.repo?.remote != nil && listedProject($0, agentsOnly: agentsOnly) }
         return above ? "home.repos.above" : agentsOnly ? "home.agents.none" : "overview.none"
-    }
-
-    private func projectRows(_ space: TreeSpace, _ project: TreeProject) -> some View {
-        ProjectRows(
-            model: model, host: host, space: space, project: project, folded: $folded, agentsOnly: agentsOnly,
-            openHost: openHost, openRow: openRow, reorder: reorder, siblings: siblings
-        )
     }
 
     /// Windows no thread claims that the list shows: with the eye on, the
@@ -1123,7 +1105,7 @@ private struct ThreadItem: View {
     /// Its project's list and the group of its siblings there, where it
     /// can be moved by hand, and those siblings.
     var reorder: (list: ListReorder, group: String)? = nil
-    var siblings: (shown: [String], all: [String])? = nil
+    var siblings: RowDrag.Siblings? = nil
     var open: () -> Void
 
     var body: some View {
@@ -1605,9 +1587,9 @@ private struct ProjectRows: View {
     var openHost: () -> Void
     var openRow: (UUID, TerminalModel, TreeSpace, TreeProject, ThreadRow) -> Void
     /// Its Space's list, where it and its threads can be moved by hand,
-    /// and a row's siblings there (`SpaceRows.siblings`).
+    /// and the other projects there.
     var reorder: ListReorder? = nil
-    var siblings: (@MainActor (String, String) -> (shown: [String], all: [String])?)? = nil
+    var projectSiblings: RowDrag.Siblings? = nil
 
     var body: some View {
         if let reorder {
@@ -1622,8 +1604,7 @@ private struct ProjectRows: View {
         let isFolded = folded.contains(key)
         // Picked up, its threads fold away under it.
         let carried = reorder?.isCarried("project", project.id) ?? false
-        let threads = reorder?.ordered("t:" + project.id, project.threads) { $0.id } ?? project.threads
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: RowDrag.spacing) {
             SidebarRow(
                 icon: isFolded ? "folder" : "folder-open",
                 title: project.name,
@@ -1648,15 +1629,19 @@ private struct ProjectRows: View {
                 }
             }
             .contextMenu { AppMenuItems(model: model, kind: "project", id: project.id) }
-            .reorderRow(reorder, model: model, kind: "project", id: project.id, group: "p:" + space.id, siblings: siblings?("project", project.id))
+            .reorderRow(reorder, model: model, kind: "project", id: project.id, group: "p:" + space.id, siblings: projectSiblings)
             if !isFolded && !carried {
                 // Under the project's name, not stepped in: the desktop's rows
                 // all start at one edge. Pinned threads are above, in their own
                 // list.
-                ForEach(threads.filter { !$0.pinned && shownThread($0, agentsOnly: agentsOnly) }) { thread in
+                let unpinned = project.threads.filter { !$0.pinned }
+                let threads = reorder?.ordered("t:" + project.id, unpinned) { $0.id } ?? unpinned
+                let shown = threads.filter { shownThread($0, agentsOnly: agentsOnly) }
+                let siblings: RowDrag.Siblings? = reorder.map { _ in (shown.map(\.id), threads.map(\.id)) }
+                ForEach(shown) { thread in
                     ThreadItem(
                         model: model, thread: thread,
-                        reorder: reorder.map { ($0, "t:" + project.id) }, siblings: siblings?("thread", thread.id)
+                        reorder: reorder.map { ($0, "t:" + project.id) }, siblings: siblings
                     ) {
                         openRow(host, model, space, project, thread)
                     }

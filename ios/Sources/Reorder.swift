@@ -50,6 +50,11 @@ import UniformTypeIdentifiers
     private var lifted: Carried?
     private var picked: [String] = []
     private var every: [String] = []
+    /// The settled gap in list coordinates. A swap advances it by the
+    /// neighbour's height, independent of where that row is in its animation.
+    private var gapTop: CGFloat = 0
+    private var gapHeight: CGFloat = 0
+    private var gapIndex = 0
     /// Where each row is, by "kind:id", and each project with its threads.
     private var rows: [String: CGRect] = [:]
     private var blocks: [String: CGRect] = [:]
@@ -68,8 +73,11 @@ import UniformTypeIdentifiers
     }
 
     /// What a drag of a row carries, kept to this app.
-    func provider(_ kind: String, _ id: String, group: String) -> NSItemProvider {
+    func provider(_ kind: String, _ id: String, group: String, siblings: RowDrag.Siblings) -> NSItemProvider {
+        if carried != nil { leave() }
         lifted = Carried(kind: kind, id: id, group: group)
+        picked = siblings.shown
+        every = siblings.all
         let provider = NSItemProvider()
         provider.registerDataRepresentation(forTypeIdentifier: Self.type.identifier, visibility: .ownProcess) { done in
             done(Data((kind + ":" + id).utf8), nil)
@@ -85,7 +93,9 @@ import UniformTypeIdentifiers
         let order: [String]
         if carried?.group == group {
             order = draft
-        } else if let held, held.group == group, items.map(id).filter({ held.order.contains($0) }) == held.before {
+        } else if let held, held.group == group {
+            let members = Set(held.order)
+            guard items.map(id).filter(members.contains) == held.before else { return items }
             order = held.order
         } else {
             return items
@@ -108,32 +118,50 @@ import UniformTypeIdentifiers
     }
 
     /// The drag came over the list: the row leaves a gap.
-    fileprivate func enter(_ siblings: @MainActor (String, String) -> (shown: [String], all: [String])?) {
-        guard let lifted, let found = siblings(lifted.kind, lifted.id), found.shown.count > 1, found.shown.contains(lifted.id) else { return }
-        picked = found.shown
-        every = found.all
-        held = nil
+    fileprivate func enter() {
+        guard carried == nil, let lifted, picked.count > 1, let source = picked.firstIndex(of: lifted.id),
+              let row = rows[lifted.kind + ":" + lifted.id], row.height > 0 else { return }
+        // A carried project folds to its header. Its neighbours keep their threads.
+        gapTop = row.minY
+        gapHeight = row.height
+        gapIndex = source
         selection.prepare()
         withAnimation(.easeOut(duration: 0.18)) {
-            draft = found.shown
+            draft = picked
             carried = lifted
         }
     }
 
-    /// The finger at `y`: the held row lands past every sibling whose
-    /// middle it is below -- first above them all, last below them all.
+    /// Only cross a neighbour once the finger passes its settled centre.
+    /// Neighbours below the gap are one gap further down the list.
     fileprivate func follow(_ y: CGFloat) {
         guard let carried else { return }
-        var landing = 0
-        for id in draft where id != carried.id {
+        func height(at index: Int) -> CGFloat? {
+            let id = draft[index]
             let frame = carried.kind == "project" ? blocks[id] : rows[carried.kind + ":" + id]
-            if let frame, frame.midY < y { landing += 1 }
+            return frame?.height
         }
-        var next = draft.filter { $0 != carried.id }
-        next.insert(carried.id, at: min(landing, next.count))
-        guard next != draft else { return }
+        var landing = gapIndex
+        if y > gapTop + gapHeight {
+            while landing + 1 < draft.count, let h = height(at: landing + 1), h > 0,
+                  y > gapTop + gapHeight + RowDrag.spacing + h / 2 {
+                gapTop += h + RowDrag.spacing
+                landing += 1
+            }
+        } else if y < gapTop {
+            while landing > 0, let h = height(at: landing - 1), h > 0,
+                  y < gapTop - RowDrag.spacing - h / 2 {
+                gapTop -= h + RowDrag.spacing
+                landing -= 1
+            }
+        }
+        guard landing != gapIndex else { return }
+        var next = draft
+        let row = next.remove(at: gapIndex)
+        next.insert(row, at: landing)
+        gapIndex = landing
         selection.selectionChanged()
-        withAnimation(.snappy(duration: 0.22)) { draft = next }
+        withAnimation(.easeOut(duration: 0.16)) { draft = next }
     }
 
     /// Gone off the list: back as it was, unless it comes back.
@@ -159,8 +187,8 @@ import UniformTypeIdentifiers
     }
 
     /// One place up or down, for a screen reader.
-    func step(_ model: TerminalModel, _ kind: String, _ id: String, group: String, by: Int, siblings: (shown: [String], all: [String])?) {
-        guard carried == nil, let siblings, let n = siblings.shown.firstIndex(of: id) else { return }
+    func step(_ model: TerminalModel, _ kind: String, _ id: String, group: String, by: Int, siblings: RowDrag.Siblings) {
+        guard carried == nil, let n = siblings.shown.firstIndex(of: id) else { return }
         let to = n + by
         guard siblings.shown.indices.contains(to) else { return }
         var order = siblings.shown
@@ -194,8 +222,10 @@ import UniformTypeIdentifiers
 /// What a dragged row carries and where, apart from any actor: read in
 /// the geometry closures SwiftUI may run anywhere.
 enum RowDrag {
+    typealias Siblings = (shown: [String], all: [String])
     static let type = UTType(exportedAs: "com.roversx.thinkterm.list-row")
     static let space = "reorder"
+    static let spacing: CGFloat = 2
 }
 
 /// The list, the one place its rows are dropped: where the finger is
@@ -204,20 +234,19 @@ enum RowDrag {
 struct ReorderDrop: DropDelegate {
     let reorder: ListReorder
     let model: TerminalModel
-    /// A row's siblings as the list shows them, in order, and every one of
-    /// them, shown or not; nil for a row that does not move.
-    let siblings: @MainActor (String, String) -> (shown: [String], all: [String])?
 
     func validateDrop(info: DropInfo) -> Bool {
         reorder.accepts(info)
     }
 
     func dropEntered(info: DropInfo) {
-        reorder.enter(siblings)
+        reorder.enter()
         reorder.follow(info.location.y)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
+        // Layout may still have been measuring the source on entry.
+        reorder.enter()
         reorder.follow(info.location.y)
         return DropProposal(operation: .move)
     }
@@ -239,9 +268,9 @@ extension View {
     @ViewBuilder
     func reorderRow(
         _ reorder: ListReorder?, model: TerminalModel, kind: String, id: String, group: String,
-        siblings: (shown: [String], all: [String])?
+        siblings: RowDrag.Siblings?
     ) -> some View {
-        if let reorder {
+        if let reorder, let siblings {
             modifier(ReorderRow(reorder: reorder, model: model, kind: kind, id: id, group: group, siblings: siblings))
         } else {
             self
@@ -255,22 +284,20 @@ private struct ReorderRow: ViewModifier {
     let kind: String
     let id: String
     let group: String
-    let siblings: (shown: [String], all: [String])?
+    let siblings: RowDrag.Siblings
 
     func body(content: Content) -> some View {
-        let n = siblings?.shown.firstIndex(of: id)
-        let count = siblings?.shown.count ?? 0
         content
             .opacity(reorder.isCarried(kind, id) ? 0 : 1)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(RowDrag.space)) } action: { frame in
                 reorder.placeRow(kind, id, frame)
             }
-            .onDrag { reorder.provider(kind, id, group: group) }
+            .onDrag { reorder.provider(kind, id, group: group, siblings: siblings) }
             .accessibilityActions {
-                if let n, n > 0 {
+                if siblings.shown.first != id {
                     Button(tr("move.up")) { reorder.step(model, kind, id, group: group, by: -1, siblings: siblings) }
                 }
-                if let n, n < count - 1 {
+                if siblings.shown.last != id {
                     Button(tr("move.down")) { reorder.step(model, kind, id, group: group, by: 1, siblings: siblings) }
                 }
             }
