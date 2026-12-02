@@ -1940,6 +1940,7 @@ pub(crate) struct NativeWorkspaceSettings {
     /// Whether the app looks for a new release by itself. `None` follows
     /// `check_for_updates` in the configuration.
     pub(crate) check_for_updates: Option<bool>,
+    pub(crate) install_updates_automatically: bool,
     /// How often it looks again while it runs, in seconds. `None` follows
     /// `check_for_updates_interval_seconds` in the configuration.
     pub(crate) update_check_interval_seconds: Option<u64>,
@@ -1964,6 +1965,7 @@ impl Default for NativeWorkspaceSettings {
             remote_update_keeps_sessions: true,
             update_download_source: thinkterm_update::DownloadSource::Auto.name().to_string(),
             check_for_updates: None,
+            install_updates_automatically: true,
             update_check_interval_seconds: None,
             // Preserve the behavior of older settings files without this field.
             // Fresh installs enable it in ThinkTermNativeSettings::for_new_install.

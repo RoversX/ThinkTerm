@@ -40,6 +40,15 @@ impl InstallMethod {
     /// Classify the running executable.
     pub fn detect() -> Self {
         let exe = std::env::current_exe().ok();
+        #[cfg(target_os = "macos")]
+        if let Some(bundle) = exe
+            .as_ref()
+            .and_then(|p| p.ancestors().find(|a| a.ends_with("ThinkTerm.app")))
+        {
+            if InstallManifest::cask_owns(bundle) {
+                return Self::Homebrew;
+            }
+        }
         let version = crate::running_release_version();
         Self::classify(
             exe.as_deref(),
@@ -71,7 +80,8 @@ impl InstallMethod {
         if path.starts_with("/nix/store/") {
             return Self::Nix;
         }
-        if cfg!(windows) && (has("/Program Files") || has("/AppData/Local/Programs/")) {
+        // Windows paths in whatever case the copy was started with.
+        if cfg!(windows) && exe.and_then(WindowsInstallMode::of).is_some() {
             return Self::WindowsInstaller;
         }
         if has("/ThinkTerm.app/Contents/MacOS/") {
@@ -96,6 +106,31 @@ impl InstallMethod {
     /// install, or a bundle it can take over by running the script at it.
     pub fn self_updatable(&self) -> bool {
         matches!(self, Self::Script(_) | Self::MacAppBundle(_))
+    }
+
+    /// An unattended install needs an installer-owned target this user can
+    /// write to without being asked. A bundle copied into Applications can
+    /// also belong to a Homebrew cask. On Windows only a copy installed for
+    /// this user alone: one for every user, in Program Files, asks for an
+    /// administrator (UAC) each time, so it is only updated on a click.
+    pub fn automatically_updatable(&self) -> bool {
+        match self {
+            Self::WindowsInstaller => {
+                cfg!(windows)
+                    && windows_install_mode() == Some(WindowsInstallMode::ThisUser)
+                    && std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                        .is_some_and(writable)
+            }
+            Self::Script(manifest) if manifest.os == "macos" => {
+                manifest.owned_bundle_id().is_some() && writable_by_this_user(manifest)
+            }
+            Self::Script(manifest) => {
+                !cfg!(target_os = "macos") && !cfg!(windows) && writable_by_this_user(manifest)
+            }
+            _ => false,
+        }
     }
 
     /// The manifest to run the installer with. A hand-installed bundle has
@@ -156,6 +191,77 @@ impl InstallMethod {
     }
 }
 
+/// Whether this user can write where `install.sh` puts the files: the
+/// prefix's `bin`, the manifest's own folder and the folder holding the app
+/// bundle -- each, or the nearest folder above it that exists. A system-wide
+/// install made with sudo is not, and an unattended update of it would only
+/// download the release to fail.
+fn writable_by_this_user(manifest: &InstallManifest) -> bool {
+    let mut dirs = vec![Path::new(&manifest.prefix).join("bin")];
+    dirs.extend(manifest.path.parent().map(Path::to_path_buf));
+    dirs.extend(
+        manifest
+            .app
+            .as_deref()
+            .and_then(|app| Path::new(app).parent())
+            .map(Path::to_path_buf),
+    );
+    dirs.into_iter().all(writable)
+}
+
+/// Whether this user can make a file in `dir`, or in the nearest folder
+/// above it that exists.
+fn writable(mut dir: std::path::PathBuf) -> bool {
+    while !dir.is_dir() {
+        if !dir.pop() {
+            return false;
+        }
+    }
+    tempfile::Builder::new()
+        .prefix(".thinkterm-write-check")
+        .tempfile_in(&dir)
+        .is_ok()
+}
+
+/// The two ways the Windows installer installs (ci/windows-installer.iss).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsInstallMode {
+    /// For this user alone, in their own Programs folder: no administrator.
+    ThisUser,
+    /// For every user, in Program Files: an administrator each time.
+    AllUsers,
+}
+
+impl WindowsInstallMode {
+    /// The installer's switch that keeps an update in this mode.
+    pub fn switch(self) -> &'static str {
+        match self {
+            Self::ThisUser => "/CURRENTUSER",
+            Self::AllUsers => "/ALLUSERS",
+        }
+    }
+
+    /// Where `exe` says the installer put it, if it is a place it uses.
+    fn of(exe: &Path) -> Option<Self> {
+        let path = exe.to_string_lossy().replace('\\', "/").to_lowercase();
+        if path.contains("/appdata/local/programs/") {
+            Some(Self::ThisUser)
+        } else if path.contains("/program files") {
+            Some(Self::AllUsers)
+        } else {
+            None
+        }
+    }
+}
+
+/// The mode the running copy was installed in, on Windows.
+pub fn windows_install_mode() -> Option<WindowsInstallMode> {
+    if !cfg!(windows) {
+        return None;
+    }
+    WindowsInstallMode::of(&std::env::current_exe().ok()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +319,50 @@ mod tests {
             InstallMethod::classify(Some(Path::new("/usr/bin/thinkterm")), None, true, "0.1.0"),
             InstallMethod::AppImage
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_install_this_user_can_write_updates_unattended() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("prefix");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let mine = InstallManifest {
+            prefix: prefix.display().to_string(),
+            path: prefix.join("share/thinkterm/install-manifest"),
+            ..manifest()
+        };
+        assert!(writable_by_this_user(&mine));
+        if cfg!(target_os = "linux") {
+            assert!(InstallMethod::Script(mine.clone()).automatically_updatable());
+        }
+        // Made by root with sudo: this user can no longer write the folders.
+        std::fs::set_permissions(prefix.join("bin"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let readonly = !writable_by_this_user(&mine);
+        // Root writes anyway.
+        let root = std::fs::File::create(prefix.join("bin/probe")).is_ok();
+        std::fs::set_permissions(prefix.join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(readonly || root);
+        assert!(!InstallMethod::WindowsInstaller.automatically_updatable());
+    }
+
+    #[test]
+    fn the_windows_install_mode_follows_the_folder() {
+        let mode = |exe: &str| WindowsInstallMode::of(Path::new(exe));
+        assert_eq!(
+            mode(r"C:\Users\alice\AppData\Local\Programs\ThinkTerm\thinkterm-gui.exe"),
+            Some(WindowsInstallMode::ThisUser)
+        );
+        assert_eq!(
+            mode(r"C:\Program Files\ThinkTerm\thinkterm-gui.exe"),
+            Some(WindowsInstallMode::AllUsers)
+        );
+        assert_eq!(mode(r"D:\tools\ThinkTerm\thinkterm-gui.exe"), None);
+        assert_eq!(
+            mode(r"c:\users\alice\appdata\local\programs\thinkterm\thinkterm-gui.exe"),
+            Some(WindowsInstallMode::ThisUser)
+        );
+        assert_eq!(WindowsInstallMode::ThisUser.switch(), "/CURRENTUSER");
     }
 }

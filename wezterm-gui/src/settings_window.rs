@@ -477,10 +477,39 @@ fn repaint_open_settings(refresh: bool) {
 fn start_update_install_with(
     release: crate::update::Release,
     method: thinkterm_update::InstallMethod,
+    automatic: bool,
 ) {
     if matches!(update_install(), Some(UpdateInstall::Running { .. })) {
         return;
     }
+    use crate::update::InstallLock;
+    let mut guard = match crate::update::InstallGuard::acquire(&release) {
+        Ok(InstallLock::Acquired(guard)) => guard,
+        // Another ThinkTerm process is installing: a click says so rather
+        // than do nothing.
+        Ok(InstallLock::Busy) => {
+            if !automatic {
+                set_update_install(Some(UpdateInstall::Failed {
+                    error: crate::i18n::tr("settings-update-install-busy"),
+                }));
+                repaint_open_settings(false);
+                crate::frontend::front_end().invalidate_all_windows();
+            }
+            return;
+        }
+        Ok(InstallLock::Installed(version)) => {
+            set_update_install(Some(UpdateInstall::Installed { version }));
+            repaint_open_settings(true);
+            crate::frontend::front_end().invalidate_all_windows();
+            return;
+        }
+        Err(err) => {
+            set_update_install(Some(UpdateInstall::Failed {
+                error: format!("{err:#}"),
+            }));
+            return;
+        }
+    };
     let version = release.tag_name.trim_start_matches('v').to_string();
     set_update_install(Some(UpdateInstall::Running {
         version: version.clone(),
@@ -501,7 +530,12 @@ fn start_update_install_with(
         .spawn(move || {
             // What is newest now, should a release have come out since this
             // one was found; the page and the capsule name it from here on.
-            let release = crate::update::newest_release(release);
+            let release = if automatic {
+                // The checker has just fetched this release and compared it with this build.
+                release
+            } else {
+                crate::update::newest_release(release)
+            };
             let newest = release.tag_name.trim_start_matches('v').to_string();
             if newest != version {
                 let newest = newest.clone();
@@ -571,7 +605,9 @@ fn start_update_install_with(
                 })
                 .detach();
             };
-            let result = if cfg!(windows) {
+            let result = if automatic {
+                thinkterm_update::install_verified_update(&method, &release, &mut progress)
+            } else if cfg!(windows) {
                 thinkterm_update::run_windows_installer(&release, &mut progress)
             } else {
                 match method.manifest_for_install() {
@@ -585,7 +621,10 @@ fn start_update_install_with(
                 }
             };
             let outcome = match result {
-                Ok(()) => UpdateInstall::Installed { version },
+                Ok(()) => {
+                    guard.installed(&release);
+                    UpdateInstall::Installed { version }
+                }
                 Err(err) => UpdateInstall::Failed {
                     error: format!("{err:#}"),
                 },
@@ -623,8 +662,38 @@ pub(crate) fn start_update_install() -> bool {
     else {
         return false;
     };
-    start_update_install_with(release, thinkterm_update::InstallMethod::detect());
+    start_update_install_with(release, thinkterm_update::InstallMethod::detect(), false);
     true
+}
+
+/// Called on the GUI thread after a successful release check.
+pub(crate) fn auto_install(release: crate::update::Release) {
+    let settings = crate::native_settings::load_shared();
+    let method = thinkterm_update::InstallMethod::detect();
+    if settings.workspaces.install_updates_automatically
+        && crate::native_settings::checks_for_updates(&settings)
+        && method.automatically_updatable()
+        && !matches!(update_install(), Some(UpdateInstall::Installed { version })
+            if !thinkterm_update::is_newer_release(&release.tag_name, &version))
+    {
+        // Another updater -- `thinkterm update`, or another window -- may
+        // have put this release on disk already: its receipt says so, and
+        // this copy only needs a restart.
+        if let thinkterm_update::InstallMethod::Script(manifest) = &method {
+            let running = thinkterm_update::running_release_version();
+            if thinkterm_update::is_newer_release(&manifest.version, &running)
+                && !thinkterm_update::is_newer_release(&release.tag_name, &manifest.version)
+            {
+                set_update_install(Some(UpdateInstall::Installed {
+                    version: manifest.version.trim_start_matches('v').to_string(),
+                }));
+                repaint_open_settings(true);
+                crate::frontend::front_end().invalidate_all_windows();
+                return;
+            }
+        }
+        start_update_install_with(release, method, true);
+    }
 }
 
 /// Whether this copy can replace itself, as opposed to one a package
@@ -2419,6 +2488,7 @@ enum SettingsAction {
     ToggleDownloadSourceMenu,
     SetDownloadSource(thinkterm_update::DownloadSource),
     ToggleCheckForUpdates,
+    ToggleAutomaticInstall,
     ToggleUpdateFrequencyMenu,
     SetUpdateFrequency(u64),
     /// Swallows clicks that land in an open dropdown's padding or row
@@ -7379,11 +7449,22 @@ impl SettingsWindow {
                     ),
                 };
             }
-            SettingsAction::ToggleCheckForUpdates => {
+            SettingsAction::ToggleCheckForUpdates | SettingsAction::ToggleAutomaticInstall => {
                 self.ui.open_dropdown = None;
-                let enabled = !crate::native_settings::checks_for_updates(&self.native_settings);
-                self.native_settings.workspaces.check_for_updates = Some(enabled);
-                let setting = crate::i18n::tr("settings-update-automatic");
+                let (enabled, label) = if matches!(action, SettingsAction::ToggleAutomaticInstall) {
+                    let value = &mut self
+                        .native_settings
+                        .workspaces
+                        .install_updates_automatically;
+                    *value = !*value;
+                    (*value, "settings-update-auto-install")
+                } else {
+                    let enabled =
+                        !crate::native_settings::checks_for_updates(&self.native_settings);
+                    self.native_settings.workspaces.check_for_updates = Some(enabled);
+                    (enabled, "settings-update-automatic")
+                };
+                let setting = crate::i18n::tr(label);
                 self.status = match crate::native_settings::save(&self.native_settings) {
                     Ok(()) => settings_tr(
                         "settings-status-value-now",
@@ -8280,7 +8361,7 @@ impl SettingsWindow {
                     .update_method
                     .clone()
                     .unwrap_or_else(thinkterm_update::InstallMethod::detect);
-                start_update_install_with(release, method);
+                start_update_install_with(release, method, false);
                 window.invalidate();
             }
             SettingsAction::OpenLatestRelease => {
@@ -18143,7 +18224,7 @@ impl SettingsWindow {
         // One line each: whether and how often the app looks by itself,
         // then when it last did.
         let card_y = hero_y + hero_height + gap;
-        let card_height = self.compact_card_height(3);
+        let card_height = self.compact_card_height(4);
         let row_step = self.compact_row_step();
         let first_row_y = card_y + self.ui_px(12.0);
         self.paint_group_card(layers, x, card_y, max_width, card_height)?;
@@ -18167,7 +18248,31 @@ impl SettingsWindow {
             crate::native_settings::checks_for_updates(&self.native_settings),
             SettingsAction::ToggleCheckForUpdates,
         )?;
-        let frequency_row_y = first_row_y + row_step;
+        let install_row_y = first_row_y + row_step;
+        self.paint_separator(layers, tx, install_row_y, tw)?;
+        let (tx, tw) = self.paint_band_tile(
+            layers,
+            row_x,
+            install_row_y,
+            row_step,
+            row_width,
+            SvgIcon::Download,
+            TileColor::Blue,
+        )?;
+        self.paint_toggle_setting_row_with_hint(
+            layers,
+            tx,
+            install_row_y,
+            tw,
+            row_step,
+            &crate::i18n::tr("settings-update-auto-install"),
+            "settings-update-auto-install-description",
+            self.native_settings
+                .workspaces
+                .install_updates_automatically,
+            SettingsAction::ToggleAutomaticInstall,
+        )?;
+        let frequency_row_y = install_row_y + row_step;
         self.paint_separator(layers, tx, frequency_row_y, tw)?;
         let (tx, tw) = self.paint_band_tile(
             layers,

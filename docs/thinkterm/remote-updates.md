@@ -141,3 +141,18 @@ metadata fallback, wrong signatures/versions, fake mirror packages, source
 selection, missing xz/verifier, resumed transfers, and non-TTY progress.
 Real Linux/OpenSSH backends, GUI presentation, actual mainland connectivity,
 and the GitHub signing-secret configuration still need integration validation.
+
+
+## Desktop automatic installation
+
+The desktop updater installs a verified release in the background and uses
+the new version on the next launch. On macOS the installer records the app
+bundle it owns. A legacy installer receipt or a hand-copied app needs one
+manual update with the current installer to establish ownership. Homebrew
+casks continue to update through Homebrew.
+
+The Windows installer asks whether to install for the current user only (the
+default, in the user's own Programs folder) or for every user (in Program
+Files). Only a current-user install updates in the background; an every-user
+install needs an administrator, so its update waits for a click. An update
+keeps the mode of the installed copy.

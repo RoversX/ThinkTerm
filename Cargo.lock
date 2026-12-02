@@ -9800,6 +9800,7 @@ dependencies = [
  "hex",
  "http_req",
  "humantime",
+ "libc",
  "log",
  "plist",
  "semver",

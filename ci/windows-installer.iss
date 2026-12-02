@@ -34,9 +34,14 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DisableProgramGroupPage=yes
 ;LicenseFile=..\LICENSE.md
-; Remove the following line to run in administrative install mode (install for all users.)
-;PrivilegesRequired=lowest
-;PrivilegesRequiredOverridesAllowed=dialog
+; One installer, two modes, asked at the start: for this user alone (the
+; default), into %LOCALAPPDATA%\Programs, which installs and updates without
+; an administrator; or for every user, into Program Files, which asks for one
+; each time. An update keeps the mode of the copy already installed
+; (UsePreviousPrivileges, on by default), and the app's updater names it with
+; /CURRENTUSER or /ALLUSERS.
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=commandline dialog
 OutputDir=..
 OutputBaseFilename=ThinkTerm-Setup
 SetupIconFile=..\assets\windows\terminal.ico
@@ -108,7 +113,26 @@ Root: HKA; Subkey: "Software\Classes\Directory\shell\Open ThinkTerm here\command
 
 [Code]
 { https://stackoverflow.com/a/46609047/149111 }
-const EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+const SystemEnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+const UserEnvironmentKey = 'Environment';
+
+// The PATH the install mode owns: the machine's for every user, this user's
+// own when installed for them alone.
+function EnvRoot(): Integer;
+begin
+  if IsAdminInstallMode then
+    Result := HKEY_LOCAL_MACHINE
+  else
+    Result := HKEY_CURRENT_USER;
+end;
+
+function EnvironmentKey(): String;
+begin
+  if IsAdminInstallMode then
+    Result := SystemEnvironmentKey
+  else
+    Result := UserEnvironmentKey;
+end;
 
 // The x64 package also installs on arm64, where it runs under emulation;
 // these check that the machine can emulate x64. The arm64 package runs
@@ -168,7 +192,7 @@ var
   Paths: string;
 begin
   { Retrieve current path (use empty string if entry not exists) }
-  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', Paths) then
+  if not RegQueryStringValue(EnvRoot(), EnvironmentKey(), 'Path', Paths) then
     Paths := '';
 
   if Paths = '' then
@@ -187,7 +211,7 @@ begin
   end;
 
   { Overwrite (or create if missing) path environment variable }
-  if RegWriteStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', Paths)
+  if RegWriteStringValue(EnvRoot(), EnvironmentKey(), 'Path', Paths)
   then Log(Format('The [%s] added to PATH: [%s]', [instlPath, Paths]))
   else Log(Format('Error while adding the [%s] to PATH: [%s]', [instlPath, Paths]));
 end;
@@ -198,7 +222,7 @@ var
   P, Offset, DelimLen: Integer;
 begin
   { Skip if registry entry not exists }
-  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', Paths) then
+  if not RegQueryStringValue(EnvRoot(), EnvironmentKey(), 'Path', Paths) then
     exit;
 
   { Skip if string not found in path }
@@ -221,7 +245,7 @@ begin
   Delete(Paths, P - Offset, Length(instlPath) + DelimLen);
 
   { Overwrite path environment variable }
-  if RegWriteStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', Paths)
+  if RegWriteStringValue(EnvRoot(), EnvironmentKey(), 'Path', Paths)
   then Log(Format('The [%s] removed from PATH: [%s]', [instlPath, Paths]))
   else Log(Format('Error while removing the [%s] from PATH: [%s]', [instlPath, Paths]));
 end;
@@ -364,13 +388,14 @@ begin
 end;
 
 // The moved files of this install that nothing runs any more go now; the
-// rest when Windows next starts.
+// rest when Windows next starts, which only an administrator can arrange --
+// installed for this user alone, at the next install or the uninstall.
 procedure DeleteMovedFiles();
 var
   I: Integer;
 begin
   for I := 0 to GetArrayLength(MovedTo) - 1 do
-    if not DeleteFile(MovedTo[I]) then
+    if not DeleteFile(MovedTo[I]) and IsAdminInstallMode then
       RestartReplace(MovedTo[I], '');
   RemoveEmptyAsideDirs();
 end;

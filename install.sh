@@ -536,8 +536,17 @@ cleanup() {
   leave
   rm -rf "$tmp"
   [ -z "$bin_stage" ] || rm -rf "$bin_stage" 2>/dev/null || true
-  [ -z "$app_staging" ] || rm -rf "$app_dir/.ThinkTerm.app.tmp" 2>/dev/null || true
-  [ -z "$app_staging" ] || rm -rf "$app_dir/.ThinkTerm.app.old" 2>/dev/null || true
+  if [ -n "$app_staging" ]; then
+    backup="$app_staging/previous/ThinkTerm.app"
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      mv -n "$backup" "$app_dir/" 2>/dev/null || true
+    fi
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      warn "the previous bundle is preserved at $backup"
+    else
+      rm -rf "$app_staging"
+    fi
+  fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
@@ -1221,21 +1230,80 @@ if [ "$os" = macos ]; then
   # The command-line tools are symlinks into the bundle: a copy would run
   # outside the seal, and the wezterm shim locates thinkterm next to itself.
   mkdir -p "$app_dir"
-  app_staging=1
-  rm -rf "$app_dir/.ThinkTerm.app.tmp" "$app_dir/.ThinkTerm.app.old"
-  mv "$root" "$app_dir/.ThinkTerm.app.tmp"
-  if [ -e "$app" ]; then
-    mv "$app" "$app_dir/.ThinkTerm.app.old" || die "could not move the existing $app aside; nothing was changed"
+  # What earlier runs left when killed part-way: staging folders a day old
+  # that kept no previous bundle back (never one a run may still be using),
+  # and the older installers' names.
+  find "$app_dir" -maxdepth 1 -type d -name '.thinkterm-install.*' -mmin +1440 2>/dev/null |
+    while IFS= read -r old_staging; do
+      [ -n "$(ls -A "$old_staging/previous" 2>/dev/null)" ] ||
+        rm -rf "$old_staging" 2>/dev/null || true
+    done
+  rm -rf "$app_dir/.ThinkTerm.app.tmp" "$app_dir/.ThinkTerm.app.old" 2>/dev/null || true
+  app_staging=$(mktemp -d "$app_dir/.thinkterm-install.XXXXXX")
+  mkdir "$app_staging/new" "$app_staging/previous"
+  staged="$app_staging/new/ThinkTerm.app"
+  backup="$app_staging/previous/ThinkTerm.app"
+  mv "$root" "$staged"
+  # Record the directory we staged, even if another installer later puts its
+  # own directory at the same destination before the manifest is written.
+  app_token=$(uuidgen) || app_token=""
+  if [ -n "$app_token" ]; then
+    xattr -w com.roversx.thinkterm.install-id "$app_token" "$staged" || app_token=""
   fi
-  mv "$app_dir/.ThinkTerm.app.tmp" "$app"
-  # The new bundle is in place at this point, so a leftover that will not
-  # delete (a locked file inside the old one) is worth a note, not a failure.
-  if ! rm -rf "$app_dir/.ThinkTerm.app.old" 2>/dev/null; then
-    warn "could not remove the old bundle left at $app_dir/.ThinkTerm.app.old; delete it by hand"
+  app_file_id=$(stat -f '%d:%i' "$staged") || die "cannot identify the staged bundle"
+  cask_owns_app() {
+    # Current casks mark the installed directory even on brew --adopt.
+    /usr/bin/xattr -p com.roversx.thinkterm.homebrew "$1" >/dev/null 2>&1 && return 0
+    # Older casks leave a link to the installed app in their Caskroom.
+    brew_cmd=$(command -v brew 2>/dev/null || true)
+    for room in "${HOMEBREW_CASKROOM:-}" "${HOMEBREW_PREFIX:-}/Caskroom" \
+        "${brew_cmd%/bin/brew}/Caskroom" /opt/homebrew/Caskroom /usr/local/Caskroom; do
+      [ -n "$room" ] || continue
+      for entry in "$room"/thinkterm/*/ThinkTerm.app; do
+        [ -L "$entry" ] || continue
+        [ "$entry" -ef "$1" ] || [ "$(readlink "$entry")" = "$app" ] || continue
+        return 0
+      done
+    done
+    return 1
+  }
+  if [ "${THINKTERM_UPDATE_IN_PLACE:-}" = 1 ]; then
+    [ -z "$prev_app" ] || [ "$prev_app" = "$app" ] ||
+      die "this prefix already belongs to a different app bundle"
+    if cask_owns_app "$app"; then die "this app is managed by Homebrew"; fi
+  fi
+  if [ -n "${THINKTERM_UPDATE_APP_ID:-}" ]; then
+    [ -n "$app_token" ] || die "cannot mark the new app bundle for future updates"
+    recorded_token=$(sed -n 's/^app_install_id=//p' "$manifest")
+    recorded_id=$(sed -n 's/^app_file_id=//p' "$manifest")
+    [ -n "$prev_app" ] && [ "$prev_app" = "$app" ] && [ ! -L "$app" ] &&
+      [ -d "$app" ] && [ -n "$recorded_id" ] &&
+      [ -n "$recorded_token" ] && [ "$recorded_id/$recorded_token" = "$THINKTERM_UPDATE_APP_ID" ] &&
+      [ "$(xattr -p com.roversx.thinkterm.install-id "$app")" = "$recorded_token" ] &&
+      [ "$(stat -f '%d:%i' "$app")" = "$recorded_id" ] && ! cask_owns_app "$app" ||
+      die "automatic update requires the original installer-owned app bundle"
+  fi
+  if [ -e "$app" ] || [ -L "$app" ]; then
+    mv "$app" "$app_staging/previous/" || die "could not move the existing $app aside"
+  fi
+  if [ -n "${THINKTERM_UPDATE_APP_ID:-}" ]; then
+    [ -d "$backup" ] && [ ! -L "$backup" ] &&
+      [ "$(xattr -p com.roversx.thinkterm.install-id "$backup")" = "$recorded_token" ] &&
+      [ "$(stat -f '%d:%i' "$backup")" = "$recorded_id" ] && ! cask_owns_app "$backup" ||
+      die "the installed bundle changed during the update"
+  fi
+  mv -n "$staged" "$app_dir/" && [ ! -e "$staged" ] ||
+    die "could not install the staged bundle at $app"
+  # The new bundle is in place: an old one that will not delete (a locked
+  # file inside it) is worth a note, not a failure -- the manifest below
+  # must still name the new bundle.
+  if ! rm -rf "$backup" 2>/dev/null; then
+    warn "could not remove the old bundle left at $app_staging; delete it by hand"
+    app_staging=""
   fi
   # The previous run put the bundle somewhere else (the other variant's
   # location, or another --app-dir): one ThinkTerm.app per machine.
-  if [ -n "$prev_app" ] && [ "$prev_app" != "$app" ] && [ -d "$prev_app" ]; then
+  if [ "${THINKTERM_UPDATE_IN_PLACE:-}" != 1 ] && [ -z "${THINKTERM_UPDATE_APP_ID:-}" ] && [ -n "$prev_app" ] && [ "$prev_app" != "$app" ] && [ -d "$prev_app" ]; then
     note "removing the previous bundle at $(pretty "$prev_app")"
     rm -rf "$prev_app"
   fi
@@ -1337,7 +1405,11 @@ fi
   echo "os=$os"
   echo "arch=$arch"
   echo "prefix=$prefix"
-  [ -z "$app_dir" ] || echo "app=$app"
+  if [ -n "$app_dir" ]; then
+    echo "app=$app"
+    echo "app_file_id=$app_file_id"
+    [ -z "$app_token" ] || echo "app_install_id=$app_token"
+  fi
   echo "installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "installer=install.sh"
 } > "$manifest"

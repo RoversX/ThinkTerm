@@ -540,14 +540,27 @@ fn windows_installer_name(arch: &str, version: &str) -> String {
 /// keeps running the old build until it is restarted, as on the other
 /// platforms, and can wait for the outcome.
 ///
-/// `/SILENT` keeps the progress window and drops every question; `/SP-`
-/// skips the "this will install" prompt; `/NOCLOSEAPPLICATIONS` keeps the
+/// `/SILENT` keeps the progress window and drops every question -- an
+/// automatic install, which nobody asked for just then, shows nothing at
+/// all (`/VERYSILENT /SUPPRESSMSGBOXES`); `/SP-` skips the "this will
+/// install" prompt; `/NOCLOSEAPPLICATIONS` keeps the
 /// installer from ever closing a running ThinkTerm -- a file it cannot move
 /// aside fails the install instead; `/LOG` keeps its log beside the
-/// download. Elevation is the installer's own UAC prompt.
+/// download. The running copy's install mode -- for this user alone or for
+/// every user (`WindowsInstallMode`) -- is passed on, so the update lands
+/// where it is; only the every-user mode asks for an administrator, through
+/// the installer's own UAC prompt.
 pub fn run_windows_installer(
     release: &Release,
     progress: &mut dyn FnMut(InstallProgress),
+) -> anyhow::Result<()> {
+    windows_installer(release, progress, false)
+}
+
+fn windows_installer(
+    release: &Release,
+    progress: &mut dyn FnMut(InstallProgress),
+    automatic: bool,
 ) -> anyhow::Result<()> {
     let version = release.tag_name.trim_start_matches('v');
     let wanted = windows_installer_name(std::env::consts::ARCH, version);
@@ -557,7 +570,18 @@ pub fn run_windows_installer(
         .find(|a| a.name.eq_ignore_ascii_case(&wanted))
         .ok_or_else(|| anyhow!("release {version} has no {wanted}; see {}", release.html_url))?;
 
-    let dir = std::env::temp_dir().join("thinkterm-update");
+    if automatic && asset.sha256().is_none() {
+        anyhow::bail!("the Windows installer has no release checksum");
+    }
+    let private = if automatic {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let dir = private.as_ref().map_or_else(
+        || std::env::temp_dir().join("thinkterm-update"),
+        |d| d.path().to_owned(),
+    );
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(&asset.name);
     let verified = download_asset_to(asset, &path, &mut |done, total| {
@@ -571,11 +595,26 @@ pub fn run_windows_installer(
     let log = dir.join(format!("{}.log", asset.name));
     println!("running the installer: {}", path.display());
     let status = std::process::Command::new(&path)
-        .args(["/SILENT", "/SP-", "/NOCLOSEAPPLICATIONS", "/NORESTART"])
+        .args(if automatic {
+            &["/VERYSILENT", "/SUPPRESSMSGBOXES"][..]
+        } else {
+            &["/SILENT"][..]
+        })
+        .args(["/SP-", "/NOCLOSEAPPLICATIONS", "/NORESTART"])
+        .args(method::windows_install_mode().map(method::WindowsInstallMode::switch))
         .arg(format!("/LOG={}", log.display()))
         .status()
         .with_context(|| format!("starting {}", path.display()))?;
-    installer_outcome(status.code(), &log)
+    let outcome = installer_outcome(status.code(), &log);
+    // The log a failure names stays to be read; the installer beside it
+    // goes, so that failures again and again do not pile copies up.
+    if outcome.is_err() && !matches!(status.code(), Some(2) | Some(5)) {
+        if let Some(private) = private {
+            let _ = std::fs::remove_file(&path);
+            let _ = private.keep();
+        }
+    }
+    outcome
 }
 
 /// What the installer's exit code says about the install.
@@ -1314,7 +1353,7 @@ pub fn run_local_installer(
     release: &Release,
     progress: &mut dyn FnMut(InstallProgress),
 ) -> anyhow::Result<()> {
-    run_installer(manifest, release, false, progress).map(|_| ())
+    run_installer(manifest, release, false, false, progress).map(|_| ())
 }
 
 /// The same, with the installer's output collected and returned instead of
@@ -1325,16 +1364,50 @@ pub fn run_local_installer_captured(
     release: &Release,
     progress: &mut dyn FnMut(InstallProgress),
 ) -> anyhow::Result<String> {
-    run_installer(manifest, release, true, progress)
+    run_installer(manifest, release, true, false, progress)
+}
+
+/// Unattended updates only run a verified release asset. Use the installer
+/// bundled with this build for Unix installs so no script lookup is needed.
+pub fn install_verified_update(
+    method: &InstallMethod,
+    release: &Release,
+    progress: &mut dyn FnMut(InstallProgress),
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        method.automatically_updatable(),
+        "automatic installation requires an installer-owned copy"
+    );
+    if cfg!(windows) {
+        return windows_installer(release, progress, true);
+    }
+    let manifest = method
+        .manifest_for_install()
+        .context("this installation cannot update itself")?;
+    run_installer(&manifest, release, true, true, progress).map(|_| ())
 }
 
 fn run_installer(
     manifest: &InstallManifest,
     release: &Release,
     capture: bool,
+    automatic: bool,
     progress: &mut dyn FnMut(InstallProgress),
 ) -> anyhow::Result<String> {
-    let script = update_installer();
+    let expected_app = if automatic && manifest.os == "macos" {
+        Some(
+            manifest
+                .owned_bundle_id()
+                .context("the installer no longer owns this app")?,
+        )
+    } else {
+        None
+    };
+    let script = if automatic {
+        remote::INSTALL_SCRIPT.as_bytes().to_vec()
+    } else {
+        update_installer()
+    };
 
     // Only an archive GitHub recorded a checksum for is fetched here: it is
     // checked against that before the script sees it, and the script checks
@@ -1358,6 +1431,9 @@ fn run_installer(
             })?;
             Some((dir, path))
         }
+        None if automatic => {
+            anyhow::bail!("the release has no checksummed update for this installation")
+        }
         None => None,
     };
     progress(InstallProgress::Installing);
@@ -1367,6 +1443,7 @@ fn run_installer(
         staged.as_ref().map(|(_, path)| path.as_path()),
         &script,
         capture,
+        expected_app.as_deref(),
     )
 }
 
@@ -1414,11 +1491,19 @@ fn run_install_script(
     from: Option<&Path>,
     script: &[u8],
     capture: bool,
+    expected_app: Option<&str>,
 ) -> anyhow::Result<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new("sh");
+    cmd.env_remove("THINKTERM_UPDATE_APP_ID");
+    if manifest.app.is_some() {
+        cmd.env("THINKTERM_UPDATE_IN_PLACE", "1");
+    }
+    if let Some(id) = expected_app {
+        cmd.env("THINKTERM_UPDATE_APP_ID", id);
+    }
     cmd.arg("-s")
         .arg("--")
         .arg(format!("--{}", manifest.variant));

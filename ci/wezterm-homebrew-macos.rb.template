@@ -55,6 +55,14 @@ cask "thinkterm" do
     end
   end
 
+  postflight do
+    # --adopt keeps the existing directory and its inode. Mark it outside
+    # the signed contents so ThinkTerm always defers to its cask.
+    bundle = File.join(appdir, "ThinkTerm.app")
+    system_command "/usr/bin/xattr", args: ["-w", "com.roversx.thinkterm.homebrew", "1", bundle.to_s],
+                                     sudo: !File.writable?(bundle)
+  end
+
   zap trash: [
     "~/Library/Saved Application State/com.roversx.thinkterm.savedState",
   ]

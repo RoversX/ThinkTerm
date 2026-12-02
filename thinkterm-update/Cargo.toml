@@ -20,3 +20,4 @@ ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["std
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist.workspace = true
+libc.workspace = true

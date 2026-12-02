@@ -16,6 +16,88 @@ lazy_static::lazy_static! {
     static ref UPDATER_WINDOW: Mutex<Option<ConnectionUI>> = Mutex::new(None);
 }
 
+/// An install is shared by GUI processes using the same executable. Keep
+/// the lock until the installer exits. Peers that were already running
+/// when it finished can read its receipt and skip that release.
+static GUI_STARTED: std::sync::OnceLock<SystemTime> = std::sync::OnceLock::new();
+
+pub(crate) struct InstallGuard(std::fs::File);
+
+pub(crate) enum InstallLock {
+    Busy,
+    Installed(String),
+    Acquired(InstallGuard),
+}
+
+fn install_lock_path(
+    data: &std::path::Path,
+    executable: &std::path::Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    // Linux appends " (deleted)" to the running file name after an atomic
+    // upgrade. The enclosing install directory survives the replacement.
+    let dir = executable
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing installation directory"))?;
+    // Windows paths keep the case the process was started with.
+    let dir = dir.to_string_lossy();
+    let dir = if cfg!(windows) {
+        dir.to_lowercase()
+    } else {
+        dir.into_owned()
+    };
+    // FNV-1a, so that builds made by different compilers -- an old process
+    // still running beside a newly installed one -- name the same lock.
+    let key = dir
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    Ok(data.join(format!("update-install-{key:x}.lock")))
+}
+
+impl InstallGuard {
+    pub(crate) fn acquire(release: &Release) -> anyhow::Result<InstallLock> {
+        use std::io::Read;
+        config::create_user_owned_dirs(&config::DATA_DIR)?;
+        let path = install_lock_path(&config::DATA_DIR, &std::env::current_exe()?)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(InstallLock::Busy),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        if file.metadata()?.modified()? >= *GUI_STARTED.get_or_init(SystemTime::now) {
+            let mut installed = String::new();
+            file.read_to_string(&mut installed)?;
+            if installed == release.tag_name
+                || thinkterm_update::is_newer_release(&installed, &release.tag_name)
+            {
+                return Ok(InstallLock::Installed(
+                    installed.trim_start_matches('v').to_string(),
+                ));
+            }
+        }
+        Ok(InstallLock::Acquired(Self(file)))
+    }
+
+    pub(crate) fn installed(&mut self, release: &Release) {
+        use std::io::{Seek, Write};
+        if let Err(err) = self
+            .0
+            .rewind()
+            .and_then(|_| self.0.set_len(0))
+            .and_then(|_| self.0.write_all(release.tag_name.as_bytes()))
+        {
+            log::warn!("recording the installed release: {err}");
+        }
+    }
+}
+
 /// Whether a release newer than this build is known. What the update
 /// capsule reads on every paint, so it is a flag and not a file: set from
 /// the cache at startup and by the checker after every check.
@@ -96,6 +178,7 @@ fn set_update_available(available: bool, new_build: bool, latest: &Release) {
 /// first frame rather than after the checker's first delay. Called before
 /// any window exists, so it only stores: the first paint reads it.
 pub fn load_last_release_info() {
+    GUI_STARTED.get_or_init(SystemTime::now);
     if !crate::native_settings::checks_for_updates(&crate::native_settings::load_shared()) {
         return;
     }
@@ -188,6 +271,19 @@ mod update_version_tests {
     use thinkterm_update::is_newer_release;
 
     const STAMP: &str = "20260819-153532-9d50c4cc";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_is_shared_by_a_replaced_binary_and_the_next_gui() {
+        use std::path::Path;
+        let data = Path::new("/tmp/fixture");
+        let lock = |exe: &str| super::install_lock_path(data, Path::new(exe)).unwrap();
+        assert_eq!(
+            lock("/a/bin/thinkterm-gui (deleted)"),
+            lock("/a/bin/thinkterm-gui")
+        );
+        assert_ne!(lock("/b/bin/thinkterm-gui"), lock("/a/bin/thinkterm-gui"));
+    }
 
     #[test]
     fn semver_releases_compare_numerically() {
@@ -291,6 +387,7 @@ fn update_checker() {
 
     // Wall-clock time, so a night the machine slept through counts.
     let mut last_attempt: Option<SystemTime> = None;
+    let mut offered = None;
     loop {
         let settings = crate::native_settings::load_shared();
         let interval =
@@ -300,7 +397,36 @@ fn update_checker() {
             && last_check.map_or(true, |at| {
                 at.elapsed().map_or(true, |elapsed| elapsed >= interval)
             });
-        if !due {
+        let automatic = settings.workspaces.install_updates_automatically
+            && crate::native_settings::checks_for_updates(&settings);
+        if !automatic {
+            offered = None;
+        }
+        // On launch, or when automatic installation is enabled, a cached offer
+        // can trigger one early check. Only live release metadata goes to the installer.
+        let verify_cached = if automatic && !due {
+            let cached = cached_update_status();
+            if cached.update_available {
+                cached
+                    .latest
+                    .map(|release| release.tag_name)
+                    .filter(|tag| Some(tag) != offered.as_ref())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Only a copy that installs itself looks early: any other would only
+        // be told of the release again. Each cached release is looked at once.
+        let verify_cached = match verify_cached {
+            Some(tag) => {
+                offered = Some(tag);
+                thinkterm_update::InstallMethod::detect().automatically_updatable()
+            }
+            None => false,
+        };
+        if !verify_cached && !due {
             std::thread::sleep(poll);
             continue;
         }
@@ -330,7 +456,9 @@ fn update_checker() {
 
                 let url = release_tag_url(&latest.tag_name);
 
-                if force_ui || socks.is_empty() || socks[0] == my_sock {
+                // A look early only to install says nothing: the release was
+                // told of when it was first found.
+                if force_ui || (due && (socks.is_empty() || socks[0] == my_sock)) {
                     persistent_toast_notification_with_click_to_open_url(
                         &crate::i18n::tr(if verdict.new_build {
                             "update-toast-new-build-title"
@@ -345,6 +473,13 @@ fn update_checker() {
 
             if let Err(err) = record_latest_release(&latest) {
                 log::warn!("{err:#}");
+            }
+            if automatic && newer {
+                offered = Some(latest.tag_name.clone());
+                promise::spawn::spawn_into_main_thread(async move {
+                    crate::settings_window::auto_install(latest);
+                })
+                .detach();
             }
         }
 

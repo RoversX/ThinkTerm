@@ -79,6 +79,104 @@ impl InstallManifest {
         Self::parse(&text, path)
     }
 
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn cask_in(app: &Path, caskroom: &Path) -> bool {
+        let Ok(versions) = std::fs::read_dir(caskroom.join("thinkterm")) else {
+            return false;
+        };
+        let Ok(app) = app.canonicalize() else {
+            return false;
+        };
+        versions.flatten().any(|v| {
+            v.path()
+                .join("ThinkTerm.app")
+                .canonicalize()
+                .is_ok_and(|p| p == app)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bundle_attribute(app: &Path, name: &std::ffi::CStr) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(app.as_os_str().as_bytes()).ok()?;
+        let mut value = [0u8; 128];
+        // Both C strings live throughout the call and the OS receives the
+        // exact capacity of this buffer. Read the bundle itself, never a link.
+        let len = unsafe {
+            libc::getxattr(
+                path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(),
+                value.len(), 0, libc::XATTR_NOFOLLOW,
+            )
+        };
+        let len = usize::try_from(len).ok()?;
+        std::str::from_utf8(value.get(..len)?).ok().map(str::to_owned)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cask_owns(app: &Path) -> bool {
+        if Self::bundle_attribute(app, c"com.roversx.thinkterm.homebrew").is_some() {
+            return true;
+        }
+        let mut roots = vec![
+            PathBuf::from("/opt/homebrew/Caskroom"),
+            PathBuf::from("/usr/local/Caskroom"),
+        ];
+        roots.extend(std::env::var_os("HOMEBREW_CASKROOM").map(PathBuf::from));
+        roots.extend(std::env::var_os("HOMEBREW_PREFIX").map(|p| Path::new(&p).join("Caskroom")));
+        if let Some(path) = std::env::var_os("PATH") {
+            roots.extend(
+                std::env::split_paths(&path)
+                    .filter(|p| p.join("brew").is_file())
+                    .filter_map(|p| p.parent().map(|prefix| prefix.join("Caskroom"))),
+            );
+        }
+        roots.iter().any(|root| Self::cask_in(app, root))
+    }
+
+    // Both the directory identity and the installer stamp must still match.
+    // A pathname alone survives replacement by another installation.
+    pub(crate) fn owned_bundle_id(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let app = Path::new(self.app.as_deref()?);
+            if app.file_name() != Some(std::ffi::OsStr::new("ThinkTerm.app"))
+                || self.path != Path::new(&self.prefix).join("share/thinkterm/install-manifest")
+            {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            if Self::cask_owns(app) {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(app).ok()?;
+            let id = format!("{}:{}", meta.dev(), meta.ino());
+            let receipt = std::fs::read_to_string(&self.path).ok()?;
+            let token = receipt
+                .lines()
+                .find_map(|l| l.strip_prefix("app_install_id="))
+                .filter(|s| !s.is_empty())?;
+            #[cfg(target_os = "macos")]
+            {
+                if Self::bundle_attribute(app, c"com.roversx.thinkterm.install-id").as_deref()
+                    != Some(token)
+                {
+                    return None;
+                }
+            }
+            (meta.is_dir()
+                && receipt
+                    .lines()
+                    .any(|l| l.strip_prefix("app_file_id=") == Some(&id))
+                && Self::parse(&receipt, &self.path).as_ref().ok() == Some(self))
+            .then(|| format!("{id}/{token}"))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// The manifest describing the running executable, if the script
     /// installed it.
     ///
@@ -147,6 +245,51 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = "variant=server\nversion=0.1.0\nos=linux\narch=x86_64\nprefix=/home/u/.local\ninstalled_at=2026-09-04T05:11:43Z\ninstaller=install.sh\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn unattended_macos_updates_require_the_exact_recorded_bundle() {
+        use std::os::unix::{fs::symlink, fs::MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Applications/ThinkTerm.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let receipt = dir.path().join("share/thinkterm/install-manifest");
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        let text = format!(
+            "variant=desktop\nversion=1\nos=macos\nprefix={}\napp={}\n",
+            dir.path().display(),
+            app.display()
+        );
+        std::fs::write(&receipt, &text).unwrap();
+        let manifest = InstallManifest::load(&receipt).unwrap();
+        assert!(manifest.owned_bundle_id().is_none(), "legacy receipt");
+        let meta = std::fs::metadata(&app).unwrap();
+        let id = format!("{}:{}", meta.dev(), meta.ino());
+        std::fs::write(
+            &receipt,
+            format!("{text}app_file_id={id}\napp_install_id=fixture\n"),
+        )
+        .unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.roversx.thinkterm.install-id", "fixture"])
+            .arg(&app)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(manifest.owned_bundle_id(), Some(format!("{id}/fixture")));
+        let room = dir.path().join("Caskroom");
+        let version = room.join("thinkterm/1");
+        std::fs::create_dir_all(&version).unwrap();
+        symlink(&app, version.join("ThinkTerm.app")).unwrap();
+        assert!(InstallManifest::cask_in(&app, &room));
+        std::fs::rename(&app, dir.path().join("original")).unwrap();
+        std::fs::create_dir(&app).unwrap();
+        assert!(
+            manifest.owned_bundle_id().is_none(),
+            "another bundle at the recorded path"
+        );
+    }
 
     #[test]
     fn parses_the_script_output() {
