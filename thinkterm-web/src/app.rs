@@ -709,9 +709,10 @@ pub struct Inner<P: Platform, L: Link> {
     /// The close button was pressed once; the second press, within a
     /// few seconds, is the one that closes.
     closing_since: Option<f64>,
-    /// What the interaction that asked for the terminal wanted done once
-    /// the server hands it over.
-    after_take_over: Option<AfterTakeOver>,
+    /// What the interactions that asked for the terminal want done once
+    /// the server hands it over, in the order they were asked: a press or
+    /// key while it is on its way adds to them, never replaces them.
+    after_take_over: Vec<AfterTakeOver>,
     /// How the last ask for the terminal went, for the card to say.
     claim: Claim,
     /// The right panel's tab on show (`agents.rs` `panel_tabs`), and
@@ -799,6 +800,34 @@ enum Claim {
 enum AfterTakeOver {
     Focus(PaneId),
     Key(KeyCode, Modifiers, bool),
+    /// A change only the holder may make (`holder_only`), asked while
+    /// another device held the terminal.
+    Then(Box<dyn FnOnce()>),
+}
+
+/// What the server lets only the terminal's holder ask in Handoff mode: a
+/// copy of its own list (`requires_existing_frontend_access` in
+/// wezterm-mux-server-impl), which refuses the rest with "terminal is
+/// being operated on another device".
+fn holder_only(pdu: &Pdu) -> bool {
+    matches!(
+        pdu,
+        Pdu::EraseScrollbackRequest(_)
+            | Pdu::KillPane(_)
+            | Pdu::SetPaneZoomed(_)
+            | Pdu::SpawnV2(_)
+            | Pdu::OpenFromStart(_)
+            | Pdu::SplitPane(_)
+            | Pdu::SpawnPaneInStack(_)
+            | Pdu::SpawnPage(_)
+            | Pdu::ChangePage(_)
+            | Pdu::ActivatePaneInStack(_)
+            | Pdu::MovePaneToStack(_)
+            | Pdu::SwapPanes(_)
+            | Pdu::MovePaneToNewTab(_)
+            | Pdu::MoveTab(_)
+            | Pdu::AdjustPaneSize(_)
+    )
 }
 
 /// Who hears of it when a frame for the plugin host does not reach it.
@@ -1040,7 +1069,7 @@ impl<P: Platform, L: Link> App<P, L> {
             layout_refresh_pending: false,
             switching: false,
             closing_since: None,
-            after_take_over: None,
+            after_take_over: Vec::new(),
             claim: Claim::Idle,
             right_panel: "agents".to_string(),
             right_panel_shown: false,
@@ -2481,7 +2510,7 @@ impl<P: Platform, L: Link> App<P, L> {
             return true;
         }
         if inner.link.lease().needs_claim() {
-            inner.after_take_over = Some(AfterTakeOver::Key(key, mods, shift));
+            inner.after_take_over.push(AfterTakeOver::Key(key, mods, shift));
             drop(inner);
             self.take_over();
             return true;
@@ -2658,10 +2687,19 @@ impl<P: Platform, L: Link> App<P, L> {
         let (x, y) = (ev.x, ev.y);
         match what {
             Pointer::Down => {
-                let mut inner = self.inner.borrow_mut();
-                if let Some((idx, at)) = Self::divider_under(&inner, x, y) {
-                    inner.drag_divider = Some((idx, at, 0));
-                    inner.drag_layout = inner.tab_layout.clone();
+                let pressed = {
+                    let mut inner = self.inner.borrow_mut();
+                    let under = Self::divider_under(&inner, x, y);
+                    if let Some((idx, at)) = under {
+                        inner.drag_divider = Some((idx, at, 0));
+                        inner.drag_layout = inner.tab_layout.clone();
+                    }
+                    under.is_some()
+                };
+                // A divider of a terminal another device holds: the press
+                // takes it, and the drag moves the divider once it is here.
+                if pressed && self.needs_claim() {
+                    self.take_over();
                 }
             }
             Pointer::Move => {
@@ -2700,10 +2738,13 @@ impl<P: Platform, L: Link> App<P, L> {
                 };
                 // The page's own claim, pane by pane, keeps every bar's rows
                 // as the divider moves; a page that does not hold the tab
-                // can only ask the server to grow a pane.
+                // can only ask the server to grow a pane -- and nothing at
+                // all while the press is taking the terminal (Handoff): the
+                // server would refuse it, and once the page holds the tab
+                // its claim puts the divider where the finger is by then.
                 if self.inner.borrow().link.lease().owns_viewport() {
                     self.drag_divider_to(step.0, step.2, false);
-                } else {
+                } else if !self.needs_claim() {
                     self.adjust_divider(step.0, step.1);
                 }
             }
@@ -3270,8 +3311,12 @@ impl<P: Platform, L: Link> App<P, L> {
                 // The press takes the terminal over; the desktop is told
                 // about the focus once the server has handed it over.
                 self.focus_pane(hit.pane_id, false);
-                self.inner.borrow_mut().after_take_over =
-                    advise.then_some(AfterTakeOver::Focus(hit.pane_id));
+                if advise {
+                    self.inner
+                        .borrow_mut()
+                        .after_take_over
+                        .push(AfterTakeOver::Focus(hit.pane_id));
+                }
                 self.take_over();
                 return;
             }
@@ -3459,7 +3504,9 @@ impl<P: Platform, L: Link> App<P, L> {
         // Scrolling asks for the terminal like a click does; this notch
         // is spent on that.
         if inner.link.lease().needs_claim() {
-            inner.after_take_over = inner.following.then_some(AfterTakeOver::Focus(hit.pane_id));
+            if inner.following {
+                inner.after_take_over.push(AfterTakeOver::Focus(hit.pane_id));
+            }
             drop(inner);
             self.focus_pane(hit.pane_id, false);
             self.take_over();
@@ -5134,11 +5181,15 @@ impl<P: Platform, L: Link> App<P, L> {
 
     /// One request to the server, its refusal shown rather than logged,
     /// and the layout listed again afterwards; the server's own pushes
-    /// list it too, which is harmless.
+    /// list it too, which is harmless. One only the holder may make
+    /// (`holder_only`) goes once this page holds the terminal.
     fn act<F>(self: &Rc<Self>, what: &'static str, pdu: Pdu, done: F)
     where
         F: FnOnce(&Rc<Self>, Pdu) + 'static,
     {
+        if holder_only(&pdu) && self.needs_claim() {
+            return self.take_over_then(move |app| app.act(what, pdu, done));
+        }
         let link = self.inner.borrow().link.clone();
         let app = Rc::clone(self);
         self.spawn(async move {
@@ -7509,6 +7560,9 @@ impl<P: Platform, L: Link> App<P, L> {
     /// tab is zoomed and comes on show, as the desktop's menu has it, and
     /// the one that was on show is left as it is.
     pub fn toggle_zoom(self: &Rc<Self>, pane: Option<PaneId>) {
+        if self.needs_claim() {
+            return self.take_over_then(move |app| app.toggle_zoom(pane));
+        }
         let pane_id = self.target_pane(pane);
         let (tab_id, zoomed, shown, link) = {
             let inner = self.inner.borrow();
@@ -7545,6 +7599,12 @@ impl<P: Platform, L: Link> App<P, L> {
                 (tab_id == inner.tab_id).then(|| (tab_id, front, inner.link.clone()))
             })
         };
+        // Another tab's pane is only switched to, which asks nothing of
+        // the holder; this tab's is reshaped, which the server allows
+        // only the holder.
+        if here.is_some() && self.needs_claim() {
+            return self.take_over_then(move |app| app.zoom_to(pane_id));
+        }
         match here {
             Some((tab_id, true, link)) => {
                 self.inner.borrow_mut().one_pane_asked = None;
@@ -7735,7 +7795,11 @@ impl<P: Platform, L: Link> App<P, L> {
                 let mut inner = app.inner.borrow_mut();
                 // Nothing came of it: the server's layout again.
                 inner.zoom_ahead = None;
-                Self::set_status(&inner, &failed("web-act-zoom-pane", &err));
+                // Another device took the terminal meanwhile: the card
+                // over it says so, and a toast would only repeat it.
+                if !inner.link.lease().needs_claim() {
+                    Self::set_status(&inner, &failed("web-act-zoom-pane", &err));
+                }
             } else if !shown && !app.inner.borrow().panes.contains_key(&pane_id) {
                 // Its tab, listed again as it is now.
                 return app.switch_to_pane(pane_id, false);
@@ -7818,6 +7882,31 @@ impl<P: Platform, L: Link> App<P, L> {
         self.take_over_with(false);
     }
 
+    /// Whether this page must take the terminal before it acts on it
+    /// (`Lease::needs_claim`).
+    fn needs_claim(&self) -> bool {
+        self.inner.borrow().link.lease().needs_claim()
+    }
+
+    /// A change asked here of a terminal this page does not hold
+    /// (`needs_claim`): the server refuses it to all but the holder, so
+    /// the page takes the terminal first, as a press on it does, and
+    /// `then` follows once handed over -- after any asked before it while
+    /// the terminal was on its way, as closing a tab closes every pane.
+    fn take_over_then(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
+        let app = Rc::downgrade(self);
+        let then: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(app) = app.upgrade() {
+                then(&app);
+            }
+        });
+        self.inner
+            .borrow_mut()
+            .after_take_over
+            .push(AfterTakeOver::Then(then));
+        self.take_over();
+    }
+
     /// `quiet`: the page's own claim on showing a tab, not a person's
     /// action, so a refusal is logged rather than remarked on.
     fn take_over_with(self: &Rc<Self>, quiet: bool) {
@@ -7845,22 +7934,22 @@ impl<P: Platform, L: Link> App<P, L> {
                     let mut inner = app.inner.borrow_mut();
                     inner.claim = Claim::Idle;
                     Self::notify(&inner);
-                    inner.after_take_over.take()
+                    std::mem::take(&mut inner.after_take_over)
                 }
                 Ok(false) => {
                     let mut inner = app.inner.borrow_mut();
-                    inner.after_take_over = None;
+                    inner.after_take_over.clear();
                     if quiet {
                         log::info!("the server did not hand the terminal over on showing the tab");
                     } else {
                         inner.claim = Claim::Refused;
                         Self::notify(&inner);
                     }
-                    None
+                    Vec::new()
                 }
                 Err(err) => {
                     let mut inner = app.inner.borrow_mut();
-                    inner.after_take_over = None;
+                    inner.after_take_over.clear();
                     if quiet {
                         log::warn!("claiming the tab on showing it: {err:#}");
                     } else {
@@ -7868,21 +7957,23 @@ impl<P: Platform, L: Link> App<P, L> {
                         Self::notify(&inner);
                         Self::set_status(&inner, &failed("web-act-take-over", &err));
                     }
-                    None
+                    Vec::new()
                 }
             };
-            match after {
-                Some(AfterTakeOver::Focus(pane_id)) => {
-                    let (link, palette) = {
-                        let inner = app.inner.borrow();
-                        (inner.link.clone(), inner.configured())
-                    };
-                    Self::advise_focus(&app.platform, link, pane_id, palette);
+            for after in after {
+                match after {
+                    AfterTakeOver::Focus(pane_id) => {
+                        let (link, palette) = {
+                            let inner = app.inner.borrow();
+                            (inner.link.clone(), inner.configured())
+                        };
+                        Self::advise_focus(&app.platform, link, pane_id, palette);
+                    }
+                    AfterTakeOver::Key(key, mods, shift) => {
+                        app.key_down(key, mods, shift);
+                    }
+                    AfterTakeOver::Then(then) => then(),
                 }
-                Some(AfterTakeOver::Key(key, mods, shift)) => {
-                    app.key_down(key, mods, shift);
-                }
-                None => {}
             }
             // The tab is this client's to shape now.
             app.keep_one_pane();
