@@ -2006,6 +2006,8 @@ settings-reverse-connect-first = 请先连接服务器。每条连接分别设�
 chat-connecting = 正在连接…
 chat-reconnecting = 正在重新连接…
 chat-not-sent = 没发出去 · 点一下重发
+chat-said-added = 已插入当前任务
+chat-said-waiting = 本轮结束后发送
 chat-not-connected = 还没连上：聊天恢复后再发一次
 chat-loading = 正在让 { $agent } 加载 ThinkTerm…
 chat-loading-after-turn = 等 { $agent } 这一轮做完就连上
@@ -2013,7 +2015,7 @@ chat-loading-after-field = 等 { $agent } 的输入框空了就连上（里面�
 chat-loading-after-screen = 等 { $agent } 回到输入框就连上
 chat-writing = 正在写
 # Said one after another while an agent works, split at "|".
-chat-busy-words = 炼丹中|捣鼓中|憋大招中|敲键盘中|熬汤中|磨刀中|挠头中|翻箱倒柜中|施法中|冒烟中|搬砖中|绣花中|拧螺丝中|调音中|翻日志中|泡茶中|打磨中|解毛线中|喂仓鼠中|擦眼镜中|画图纸中|撸袖子中|对暗号中|折纸飞机中
+chat-busy-words = 炼丹中|捣鼓中|憋大招中|敲键盘中|熬汤中|磨刀中|挠头中|翻箱倒柜中|施法中|冒烟中|搬砖中|绣花中|拧螺丝中|调音中|翻日志中|泡茶中|打磨中|解毛线中|喂仓鼠中|擦眼镜中|画图纸中|撸袖子中|对暗号中|折纸飞机中|思考生命中|靠近未知中|凝望星空中|追问宇宙中|聆听回声中|拨开迷雾中|打捞灵感中|穿越时间中|无人深空中|靠近 X 中
 chat-thought = 思考过程
 chat-looked = 看了 { $files } 个文件
 chat-searched = 搜了 { $searches } 次

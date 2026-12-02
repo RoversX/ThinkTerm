@@ -2006,6 +2006,8 @@ settings-reverse-connect-first = まずサーバーに接続してください�
 chat-connecting = 接続中…
 chat-reconnecting = 再接続中…
 chat-not-sent = 送信できませんでした · タップして再送
+chat-said-added = 実行中のタスクに追加しました
+chat-said-waiting = このターンが終わったら送信します
 chat-not-connected = まだ接続されていません。チャットが戻ったらもう一度送ってください
 chat-loading = { $agent } に ThinkTerm を読み込ませています…
 chat-loading-after-turn = { $agent } のターンが終わったら接続します
@@ -2013,7 +2015,7 @@ chat-loading-after-field = { $agent } の入力欄が空になったら接続し
 chat-loading-after-screen = { $agent } が入力欄に戻ったら接続します
 chat-writing = 書いています
 # Said one after another while an agent works, split at "|".
-chat-busy-words = 錬金中|いじくり中|仕込み中|カタカタ中|コトコト煮込み中|研ぎ澄まし中|うんうん考え中|ガサゴソ中|詠唱中|湯気モクモク中|レンガ運び中|刺繍中|ネジ締め中|調律中|ログとにらめっこ中|お茶淹れ中|磨き上げ中|毛糸ほどき中|ハムスターに餌やり中|メガネ拭き中|図面引き中|腕まくり中|合言葉確認中|紙飛行機折り中
+chat-busy-words = 錬金中|いじくり中|仕込み中|カタカタ中|コトコト煮込み中|研ぎ澄まし中|うんうん考え中|ガサゴソ中|詠唱中|湯気モクモク中|レンガ運び中|刺繍中|ネジ締め中|調律中|ログとにらめっこ中|お茶淹れ中|磨き上げ中|毛糸ほどき中|ハムスターに餌やり中|メガネ拭き中|図面引き中|腕まくり中|合言葉確認中|紙飛行機折り中|生命について思索中|未知に近づき中|星空を眺め中|宇宙に問いかけ中|こだまに耳を澄まし中|霧をかき分け中|ひらめきを釣り上げ中|時をさまよい中|深宇宙を漂流中
 chat-thought = 思考
 chat-looked = { $files } 個のファイルを確認
 chat-searched = { $searches } 回検索

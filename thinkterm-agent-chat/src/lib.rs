@@ -200,6 +200,13 @@ pub enum Ev {
     /// (Claude Code's `default`, `acceptEdits`, `plan`, `auto`): said by a
     /// bridge whose agent has such a mode, when it is known or changes.
     Mode { mode: String },
+    /// The conversation's own name, after the greeting: given or changed
+    /// (a rename), or taken off (none). Nothing else changes with it, as it
+    /// would with a greeting said again.
+    Title {
+        #[serde(default)]
+        title: Option<String>,
+    },
     /// A file, as [`Op::Open`] asked for it.
     File { file: FileShown },
 }

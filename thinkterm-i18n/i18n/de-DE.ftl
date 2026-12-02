@@ -2061,6 +2061,8 @@ settings-reverse-connect-first = Verbinden Sie zuerst einen Server. Berechtigung
 chat-connecting = Verbinde…
 chat-reconnecting = Verbinde erneut…
 chat-not-sent = Nicht gesendet · Tippen, um es erneut zu senden
+chat-said-added = Zur laufenden Aufgabe hinzugefügt
+chat-said-waiting = Wird gesendet, wenn diese Runde endet
 chat-not-connected = Noch nicht verbunden: erneut senden, sobald der Chat zurück ist
 chat-loading = ThinkTerm wird in { $agent } geladen…
 chat-loading-after-turn = Verbindet, sobald { $agent } seinen Zug beendet hat
@@ -2068,7 +2070,7 @@ chat-loading-after-field = Verbindet, sobald das Eingabefeld von { $agent } leer
 chat-loading-after-screen = Verbindet, sobald { $agent } wieder an seiner Eingabe ist
 chat-writing = Schreibt
 # Said one after another while an agent works, split at "|".
-chat-busy-words = Tüfteln|Entwirren|Herumkramen|Schnitzen|Polieren|Jonglieren|Kritzeln|Kabel rütteln|Bleistifte spitzen|Hamster füttern|Röhren vorwärmen|Semikolons zählen|Käfer jagen|Im Topf rühren|Teeblätter lesen|Karten mischen|Zahnräder ölen|Stricken|Saiten stimmen|Kanten schleifen|Weben|Pläne schmieden|Logs anstarren|Papierflieger falten
+chat-busy-words = Tüfteln|Entwirren|Herumkramen|Schnitzen|Polieren|Jonglieren|Kritzeln|Kabel rütteln|Bleistifte spitzen|Hamster füttern|Röhren vorwärmen|Semikolons zählen|Käfer jagen|Im Topf rühren|Teeblätter lesen|Karten mischen|Zahnräder ölen|Stricken|Saiten stimmen|Kanten schleifen|Weben|Pläne schmieden|Logs anstarren|Papierflieger falten|Übers Leben grübeln|Dem Unbekannten nähern|Sterne betrachten|Das Universum befragen|Echos lauschen|Den Nebel lichten|Nach Ideen fischen|Durch die Zeit treiben|Durchs tiefe All treiben
 chat-thought = Denkt nach
 chat-looked = { $files ->
     [one] 1 Datei angesehen

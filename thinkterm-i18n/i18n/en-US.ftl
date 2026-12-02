@@ -2061,6 +2061,8 @@ settings-reverse-connect-first = Connect to a server first. Each connection has 
 chat-connecting = Connecting…
 chat-reconnecting = Reconnecting…
 chat-not-sent = Not sent · Tap to try again
+chat-said-added = Added to the current task
+chat-said-waiting = Sends when this turn ends
 chat-not-connected = Not connected yet: send it again once the chat is back
 chat-loading = Loading ThinkTerm into { $agent }…
 chat-loading-after-turn = Connects once { $agent } finishes its turn
@@ -2068,7 +2070,7 @@ chat-loading-after-field = Connects once { $agent }’s input is empty — what 
 chat-loading-after-screen = Connects once { $agent } is back at its prompt
 chat-writing = Writing
 # Said one after another while an agent works, split at "|".
-chat-busy-words = Tinkering|Untangling|Rummaging|Whittling|Polishing|Juggling|Doodling|Wiggling cables|Sharpening pencils|Feeding the hamster|Warming up the tubes|Counting semicolons|Chasing bugs|Stirring the pot|Reading the tea leaves|Shuffling cards|Oiling the gears|Knitting|Tuning the strings|Sanding the edges|Weaving|Plotting|Squinting at logs|Folding paper planes
+chat-busy-words = Tinkering|Untangling|Rummaging|Whittling|Polishing|Juggling|Doodling|Wiggling cables|Sharpening pencils|Feeding the hamster|Warming up the tubes|Counting semicolons|Chasing bugs|Stirring the pot|Reading the tea leaves|Shuffling cards|Oiling the gears|Knitting|Tuning the strings|Sanding the edges|Weaving|Plotting|Squinting at logs|Folding paper planes|Pondering life|Approaching the unknown|Gazing at the stars|Questioning the universe|Listening for echoes|Parting the fog|Fishing for ideas|Drifting through time|Adrift in deep space|Solving for X
 chat-thought = Thinking
 chat-looked = { $files ->
     [one] Looked at 1 file

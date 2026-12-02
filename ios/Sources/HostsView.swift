@@ -2,8 +2,8 @@ import Combine
 import SwiftUI
 
 /// The hosts, each a row that opens its own page; connecting is that page's,
-/// a row's menu's, or home's. The probe's local sshd is a debug-only row of
-/// its own so the automated flows and a quick check need no setup.
+/// a row's menu's, or home's. The automated flows reach the probe's local
+/// sshd by their launch arguments, with no row of its own here.
 struct HostsView: View {
     @EnvironmentObject var store: HostStore
     @EnvironmentObject var sessions: Sessions
@@ -19,11 +19,6 @@ struct HostsView: View {
     @State private var connecting: ConnectTarget?
     /// A host about to be added for a machine of the tailnet.
     @State private var addingMachine: Host?
-    #if DEBUG
-    // Built once: a fresh Host would get a new id on every body pass, and
-    // NavigationLink needs the value to stay equal across redraws.
-    @State private var probe = Host(name: "probe", hostname: "127.0.0.1", port: 2299, user: probeUserName())
-    #endif
 
     var body: some View {
         List {
@@ -63,16 +58,6 @@ struct HostsView: View {
                 },
                 add: { addingMachine = $0 }
             )
-
-            #if DEBUG
-            Section(tr("dev")) {
-                NavigationLink(value: probe) {
-                    HostRowLayout(title: tr("thismac"), subtitle: "probe sshd on 127.0.0.1:2299") {
-                        Image(systemName: "hammer").font(.system(size: 17, weight: .medium))
-                    }
-                }
-            }
-            #endif
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -81,17 +66,7 @@ struct HostsView: View {
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $search, placement: .navigationBarDrawer, prompt: tr("hosts.search"))
         .navigationDestination(for: Host.self) { host in
-            #if DEBUG
-            // The development row's stand-in host, told by its id: a real
-            // host may well be called "probe". It has no page; it connects.
-            if host.id == probe.id {
-                TerminalScreen(model: sessions.model(for: nil, store: store), onHost: openTerminal)
-            } else {
-                page(host)
-            }
-            #else
             page(host)
-            #endif
         }
         // A host's page opens its terminal by value, in this same stack.
         .navigationDestination(for: HostTerminal.self) { target in

@@ -92,6 +92,9 @@ pub struct Chat {
     /// comes; marked when it did not go, to be sent again.
     outgoing: Vec<Outgoing>,
     sent_count: u64,
+    /// What was said here while the agent worked, by the id of its row:
+    /// put into the turn under way, or waiting for it to end.
+    mid_turn: HashMap<String, MidTurn>,
     /// The last op that went to the bridge, when it was something said
     /// (`sent_as`): a refusal that comes next is of it.
     last_sent: Option<String>,
@@ -109,6 +112,15 @@ pub struct Chat {
     /// When the agent took what was said here (unix seconds), its turn not
     /// begun yet: shown as on its way meanwhile, for a while at most.
     taken_at: Option<u64>,
+}
+
+/// What became of something said while the agent worked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidTurn {
+    /// Put into the turn under way (steering it).
+    Added,
+    /// Held by the agent till the turn under way ends (Claude Code's).
+    Waiting,
 }
 
 /// Something said, on its way to the agent.
@@ -144,9 +156,6 @@ pub struct ChatView {
     /// (`chat-busy-words`). Empty otherwise.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub busy_words: Vec<String>,
-    /// The command it runs, while it runs one: said after the word.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub busy_detail: Option<String>,
     /// Said when the conversation was picked among several.
     pub guessed: Option<String>,
     pub rows: Vec<Row>,
@@ -212,10 +221,10 @@ pub struct ContextView {
     pub note: Option<String>,
     pub totals_heading: String,
     pub totals: Vec<StatView>,
-    /// The plan's usage limits: "5-hour" -- "23% used · resets in 2h 13m".
-    /// None where the agent says none.
+    /// The plan's usage limits: "5-hour" -- "23% used · resets in 2h 13m",
+    /// and a bar. None where the agent says none.
     pub limits_heading: String,
-    pub limits: Vec<StatView>,
+    pub limits: Vec<LimitView>,
     /// The button that compacts now, when the agent takes `/compact`.
     pub compact: Option<String>,
 }
@@ -238,6 +247,17 @@ pub struct PartView {
 pub struct StatView {
     pub label: String,
     pub value: String,
+}
+
+/// One of the plan's usage limits, as said and as a bar.
+#[derive(Debug, Serialize)]
+pub struct LimitView {
+    pub label: String,
+    pub value: String,
+    /// How much of it is used, 0 to 1: the bar.
+    pub fill: f32,
+    /// "ok", "high" (from 70%) or "full" (from 90%): the bar's colour.
+    pub level: &'static str,
 }
 
 /// A command the field offers as it is typed.
@@ -320,6 +340,10 @@ pub enum Row {
         /// Said under one that failed: what a tap does.
         #[serde(skip_serializing_if = "Option::is_none")]
         failed: Option<String>,
+        /// Said while the agent worked: "Added to the current task", or
+        /// "Sends when this turn ends".
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Text {
         id: String,
@@ -646,6 +670,12 @@ impl Chat {
                 self.state = Some(state);
                 if state != AgentState::Idle {
                     self.taken_at = None;
+                } else {
+                    // The turn is over: what waited for it goes now, as said
+                    // after it; what was to join it and was not taken yet
+                    // starts one of its own.
+                    let outgoing: HashSet<&str> = self.outgoing.iter().map(|out| out.id.as_str()).collect();
+                    self.mid_turn.retain(|id, how| *how == MidTurn::Added && !outgoing.contains(id.as_str()));
                 }
                 // At rest, nothing is still being written: what was is all
                 // there will be of it (a turn stopped mid-sentence).
@@ -706,6 +736,7 @@ impl Chat {
             }
             Ev::Times { times } => self.times.extend(times),
             Ev::Mode { mode } => self.mode = Some(mode),
+            Ev::Title { title } => self.title = title,
             Ev::File { file } => self.files.push(file_view(file)),
             // Put after what it follows; with that not held, let go.
             Ev::Worked { id, after, seconds } => {
@@ -1075,7 +1106,6 @@ impl Chat {
             since: self.since.filter(|_| state == "working"),
             busy,
             busy_words,
-            busy_detail: running,
             guessed,
             rows,
             more: self.more,
@@ -1153,6 +1183,7 @@ impl Chat {
                     .collect(),
                 sending: Some(if out.failed.is_some() { "failed" } else { "sending" }),
                 failed: out.failed.as_ref().map(|_| tr("chat-not-sent")),
+                note: if out.failed.is_some() { None } else { self.mid_turn_note(&out.id) },
             });
         }
         rows
@@ -1161,6 +1192,30 @@ impl Chat {
     /// The agent can be spoken to now: greeted, and nothing wrong.
     pub fn connected(&self) -> bool {
         self.problem.is_none() && self.state.is_some()
+    }
+
+    /// Something said while it works goes into the turn under way. Claude
+    /// Code's bridge hands it over once the turn ends instead.
+    fn agent_steers(&self) -> bool {
+        self.agent != "claude"
+    }
+
+    /// `id` is said now: noted as said while the agent worked, if it does.
+    fn note_mid_turn(&mut self, id: &str) {
+        self.mid_turn.remove(id);
+        if self.connected() && matches!(self.state, Some(AgentState::Working | AgentState::Blocked)) {
+            let how = if self.agent_steers() { MidTurn::Added } else { MidTurn::Waiting };
+            self.mid_turn.insert(id.to_string(), how);
+        }
+    }
+
+    /// What is said under the row `id` when it was said while the agent
+    /// worked.
+    fn mid_turn_note(&self, id: &str) -> Option<String> {
+        self.mid_turn.get(id).map(|how| match how {
+            MidTurn::Added => tr("chat-said-added"),
+            MidTurn::Waiting => tr("chat-said-waiting"),
+        })
     }
 
     /// The person said `text`, with `attachments`: on show at once as
@@ -1177,6 +1232,7 @@ impl Chat {
         self.sent_count += 1;
         let id = format!("outgoing-{}", self.sent_count);
         self.times.insert(id.clone(), now());
+        self.note_mid_turn(&id);
         self.outgoing.push(Outgoing {
             id: id.clone(),
             text: text.to_string(),
@@ -1259,7 +1315,10 @@ impl Chat {
         let out = self.outgoing.iter_mut().find(|out| out.id == id && out.failed.is_some())?;
         out.failed = None;
         out.held = !ready;
-        ready.then(|| (out.text.clone(), out.attachments.clone()))
+        let again = ready.then(|| (out.text.clone(), out.attachments.clone()));
+        // Said again: into the turn under way now, if any.
+        self.note_mid_turn(id);
+        again
     }
 
     /// Nothing said here that went out and is still on its way is sure to
@@ -1705,10 +1764,12 @@ impl Chat {
                     })
                     .collect();
                 shown.extend(files);
+                // Where it stands for something said here, the row that was
+                // shown for that.
+                let id = self.stand_ins.get(id).cloned().unwrap_or_else(|| id.clone());
                 Row::User {
-                    // Where it stands for something said here, the row that
-                    // was shown for that.
-                    id: self.stand_ins.get(id).cloned().unwrap_or_else(|| id.clone()),
+                    note: self.mid_turn_note(&id),
+                    id,
                     text,
                     attachments: shown,
                     sending: None,
@@ -2511,7 +2572,7 @@ fn diff_files(files: &[FileEdit]) -> Vec<DiffFile> {
 const WORKED_SAID: u64 = 2;
 
 /// A usage limit, as said: "5-hour" -- "23% used · resets in 2h 13m".
-fn limit_view(limit: &crate::UsageLimit) -> StatView {
+fn limit_view(limit: &crate::UsageLimit) -> LimitView {
     let label = match limit.kind.as_str() {
         "five_hour" => tr("chat-context-limit-five-hour"),
         "seven_day" => tr("chat-context-limit-seven-day"),
@@ -2524,14 +2585,22 @@ fn limit_view(limit: &crate::UsageLimit) -> StatView {
     };
     let mut args = FluentArgs::new();
     args.set("percent", percent_of((limit.percent / 100.0) as f32));
-    let value = match limit.resets_at.filter(|&at| at > now()) {
+    let now = now();
+    let value = match limit.resets_at.filter(|&at| at > now) {
         Some(at) => {
-            args.set("time", duration_words(at - now()));
+            args.set("time", duration_words(at - now));
             tr_args("chat-context-limit-used", &args)
         }
         None => tr_args("chat-context-limit-used-alone", &args),
     };
-    StatView { label, value }
+    // A plan runs out sooner than it seems: amber from 70%, red from 90%.
+    let fill = if limit.percent.is_finite() { (limit.percent / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let level = match fill {
+        f if f >= 0.9 => "full",
+        f if f >= 0.7 => "high",
+        _ => "ok",
+    };
+    LimitView { label, value, fill, level }
 }
 
 /// A time, as said: "12 s", "1 min 5 s", "2 h 3 min", "3 d 4 h".
@@ -2686,9 +2755,8 @@ mod tests {
         assert!(matches!(&rows[0], Row::Fold { icon: "look", id, .. } if id == "c1"));
         assert!(matches!(&rows[1], Row::Fold { icon: "run", state: "running", .. }));
         assert!(view.busy.is_some());
-        // Said by the words of its language in turn, and what it runs.
+        // Said by the words of its language in turn.
         assert!(view.busy_words.len() > 1, "{:?}", view.busy_words);
-        assert_eq!(view.busy_detail.as_deref(), Some("cargo test"));
 
         chat.apply(Ev::State {
             state: AgentState::Idle,
@@ -2700,7 +2768,7 @@ mod tests {
         };
         assert!(matches!(&rows[1], Row::Fold { state: "stopped", .. }));
         assert!(view.busy.is_none() && !view.can_stop);
-        assert!(view.busy_words.is_empty() && view.busy_detail.is_none());
+        assert!(view.busy_words.is_empty());
     }
 
     #[test]
@@ -3153,6 +3221,100 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_changes_the_name_alone() {
+        let mut chat = Chat::new(1, "claude");
+        chat.apply(Ev::Hello {
+            protocol: 2,
+            agent: "claude".into(),
+            title: Some("Old".into()),
+            guessed: false,
+        });
+        chat.apply(Ev::History {
+            items: Vec::new(),
+            more: false,
+            reset: true,
+        });
+        chat.apply(Ev::Mode { mode: "plan".into() });
+        chat.apply(Ev::Outdated);
+        chat.apply(Ev::Title { title: Some("New".into()) });
+        let view = chat.view();
+        assert_eq!(view.title, "New");
+        // Not a greeting again: its mode, its notice and its history stay.
+        assert_eq!(chat.mode.as_deref(), Some("plan"));
+        assert!(chat.outdated);
+        assert!(chat.history_seen);
+        chat.apply(Ev::Title { title: None });
+        assert_eq!(chat.view().title, "");
+    }
+
+    #[test]
+    fn what_is_said_while_it_works_says_whether_the_turn_took_it() {
+        let note_of = |chat: &Chat, text: &str| {
+            chat.view().rows.iter().rev().find_map(|row| match row {
+                Row::User { text: said, note, .. } if said == text => Some(note.clone()),
+                _ => None,
+            })
+        };
+        let user = |id: &str, text: &str| Ev::Item {
+            item: Item::User {
+                id: id.into(),
+                text: text.into(),
+                attachments: Vec::new(),
+            },
+            partial: false,
+        };
+        let state = |state| Ev::State { state, since: Some(1) };
+        let connected = |agent: &str| {
+            let mut chat = Chat::new(1, agent);
+            chat.apply(Ev::Hello {
+                protocol: 2,
+                agent: agent.into(),
+                title: None,
+                guessed: false,
+            });
+            chat.apply(Ev::History {
+                items: Vec::new(),
+                more: false,
+                reset: true,
+            });
+            chat
+        };
+        // Codex steers: the turn under way takes it, and it says so, on its
+        // way and once taken, after the turn too.
+        let mut chat = connected("codex");
+        chat.apply(state(AgentState::Idle));
+        chat.sending("at rest", &[]).unwrap();
+        assert_eq!(note_of(&chat, "at rest"), Some(None), "said at rest: nothing to say");
+        chat.apply(state(AgentState::Working));
+        chat.sending("look at the tests too", &[]).unwrap();
+        assert_eq!(note_of(&chat, "look at the tests too"), Some(Some(tr("chat-said-added"))));
+        chat.apply(user("u1", "look at the tests too"));
+        chat.apply(state(AgentState::Idle));
+        assert_eq!(note_of(&chat, "look at the tests too"), Some(Some(tr("chat-said-added"))));
+        // Not taken before the turn ended: it starts one of its own.
+        chat.apply(state(AgentState::Working));
+        chat.sending("too late", &[]).unwrap();
+        chat.apply(state(AgentState::Idle));
+        assert_eq!(note_of(&chat, "too late"), Some(None));
+        // Claude Code holds it till the turn ends, though it shows it at
+        // once; then it is said after the turn, and nothing is said under it.
+        let mut chat = connected("claude");
+        chat.apply(state(AgentState::Working));
+        chat.sending("and the docs", &[]).unwrap();
+        chat.apply(user("sent-1", "and the docs"));
+        assert_eq!(note_of(&chat, "and the docs"), Some(Some(tr("chat-said-waiting"))));
+        chat.apply(state(AgentState::Blocked));
+        assert_eq!(note_of(&chat, "and the docs"), Some(Some(tr("chat-said-waiting"))));
+        chat.apply(state(AgentState::Idle));
+        assert_eq!(note_of(&chat, "and the docs"), Some(None));
+        // Not sent: only that is said.
+        chat.apply(state(AgentState::Working));
+        let id = chat.sending("lost", &[]).unwrap();
+        chat.not_sent(&id, "gone");
+        assert_eq!(note_of(&chat, "lost"), Some(None));
+    }
+
+    #[test]
     fn what_is_said_shows_at_once_and_is_held_failed_or_sent_again() {
         let sending = |view: &ChatView| -> Vec<(String, Option<&'static str>)> {
             view.rows
@@ -3351,6 +3513,16 @@ mod tests {
         args.set("percent", "100%");
         assert_eq!(limit_view(&limit("seven_day", 100.0, Some(5))).value, tr_args("chat-context-limit-used-alone", &args));
         assert_eq!(limit_view(&limit("spend_limit", 1.0, None)).label, "Spend limit");
+        // The bar, and its colour by how much is used.
+        let bar = |percent: f64| {
+            let view = limit_view(&limit("five_hour", percent, None));
+            (view.fill, view.level)
+        };
+        assert_eq!(bar(23.4), (0.234, "ok"));
+        assert_eq!(bar(70.0), (0.7, "high"));
+        assert_eq!(bar(90.0), (0.9, "full"));
+        assert_eq!(bar(140.0), (1.0, "full"));
+        assert_eq!(bar(f64::NAN), (0.0, "ok"));
         // In the sheet, from the agent's context.
         let mut chat = Chat::new(1, "claude");
         chat.apply(Ev::Context {

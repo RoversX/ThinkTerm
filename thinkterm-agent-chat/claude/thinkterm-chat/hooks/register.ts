@@ -9,7 +9,7 @@
 // turns all of it into the chat.
 import type { Register } from 'claude-code'
 
-const MOD_VERSION = 3
+const MOD_VERSION = 4
 
 /** ThinkTerm's chat folder, under the home folder. */
 const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
@@ -32,6 +32,14 @@ const ROWS_MOST = 4096
 const DOORS = ['prompt', 'command', 'response', 'tool-result', 'notice', 'compaction']
 /** This mod's name, as Claude Code knows it. */
 const NAME = 'thinkterm-chat'
+/** How much of the transcript's end is read at a time for the session's
+ * name, and how far back it is looked for at most. Claude Code writes the
+ * name again as the session goes on, so it is near the end. */
+const TITLE_CHUNK = 256 << 10
+const TITLE_LOOK_MOST = 4 << 20
+/** How far each read reaches into the one after it: a name's line cut where
+ * one read starts is whole in the next. */
+const TITLE_OVERLAP = 4 << 10
 
 type Link = {
   path: string
@@ -69,6 +77,9 @@ let busyUnseen = false
 /** How often Claude is asked whether it is still busy, then, in ms. */
 const BUSY_LOOK_EVERY = 2000
 let sessionId = ''
+/** The session's own name (`/rename`), as last told: null for none,
+ * undefined before it was told. */
+let title: string | null | undefined = undefined
 let mode: string | undefined
 let effort: string | undefined
 /** The tool calls being decided, newest last: what a permission prompt is about. */
@@ -288,6 +299,7 @@ async function link($: any, path: string) {
       busyUnseen = (await busyNow($)) === 'busy'
       if (busyUnseen) lookTillIdle($)
     }
+    title = await keptTitle($)
     tell($, link, {
       t: 'hello',
       mod: MOD_VERSION,
@@ -296,6 +308,7 @@ async function link($: any, path: string) {
       cwd: await $.session.cwd(),
       working: turnId !== undefined || busyUnseen,
       mode,
+      title,
     })
     // Held, a prompt is answered from here too; else only in the terminal.
     for (const ask of asks.values()) tell($, link, { ...ask })
@@ -542,6 +555,52 @@ async function resync($: any) {
   asks.clear()
   await writeNote($)
   push($, { t: 'reset', session: sessionId })
+  // The session taken up has its own name, or none.
+  title = undefined
+  await tellTitle($)
+}
+
+/** The session's name as its transcript keeps it: the last `custom-title`
+ * line, looked for from the end. Null when it has none, or it cannot be read. */
+async function keptTitle($: any): Promise<string | null> {
+  try {
+    const path = (await $.session.info())?.transcriptPath
+    if (!path) return null
+    let end: number = (await $.fs.stat(path)).size
+    let looked = 0
+    while (end > 0 && looked < TITLE_LOOK_MOST) {
+      const offset = Math.max(0, end - TITLE_CHUNK)
+      const text: string = await $.fs.read(path, { offset, length: end - offset })
+      const lines = text.split('\n')
+      // The first line may start before the read: it is read whole next.
+      for (let at = lines.length - 1; at >= (offset > 0 ? 1 : 0); at--) {
+        const line = lines[at] ?? ''
+        if (!line.includes('"custom-title"')) continue
+        try {
+          const row = JSON.parse(line)
+          if (row?.type === 'custom-title' && typeof row.customTitle === 'string') {
+            return row.customTitle.trim() || null
+          }
+        } catch {
+          // A line cut where the file is still being written.
+        }
+      }
+      looked += end - offset
+      end = offset > 0 ? offset + TITLE_OVERLAP : 0
+    }
+  } catch {
+    // No transcript here (a session that keeps none): no name.
+  }
+  return null
+}
+
+/** Tells the bridges the session's name when it changed: `said` where a hook
+ * gave it, else as the transcript keeps it. */
+async function tellTitle($: any, said?: unknown) {
+  const now = typeof said === 'string' ? said.trim() || null : await keptTitle($)
+  if (now === title) return
+  title = now
+  push($, { t: 'title', title })
 }
 
 function noteMode($: any, now: unknown) {
@@ -773,7 +832,22 @@ export const register: Register = (on) => {
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
     noteMode($, (e as any).permission_mode)
+    const said = (e as any).session_title
+    if (links.size && typeof said === 'string') void tellTitle($, said)
     return next(e)
+  })
+
+  on('classic.SessionStart', async ($, e, next) => {
+    const said = (e as any).session_title
+    if (links.size && typeof said === 'string') void tellTitle($, said)
+    return next(e)
+  })
+
+  // Renamed in the terminal: the name is kept in the transcript as it runs.
+  on('command.run', { command: 'rename' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (links.size) $.clock.after(300, () => tellTitle($))
+    return ran
   })
 
   on('classic.Stop', async ($, e, next) => {

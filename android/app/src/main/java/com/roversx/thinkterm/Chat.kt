@@ -24,6 +24,8 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -62,7 +64,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -96,6 +100,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.input.key.KeyEvent
@@ -170,6 +175,8 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import kotlinx.coroutines.Job
 import kotlin.math.abs
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -210,8 +217,6 @@ data class ChatView(
     val busy: String?,
     /// While it works: words said one after another instead of `busy`.
     val busyWords: List<String> = emptyList(),
-    /// The command it runs, while it runs one.
-    val busyDetail: String? = null,
     val guessed: String?,
     val rows: List<ChatRow>,
     val more: Boolean,
@@ -259,9 +264,13 @@ data class ChatContext(
     val totals: List<Pair<String, String>>,
     /// The plan's usage limits: a window, and how much of it is used.
     val limitsHeading: String,
-    val limits: List<Pair<String, String>>,
+    val limits: List<ChatLimit>,
     val compact: String?,
 )
+
+/// One of the plan's usage limits: as said, how much is used (`fill` 0 to
+/// 1), and `level` "ok", "high" or "full" for the bar's colour.
+data class ChatLimit(val label: String, val value: String, val fill: Float, val level: String)
 
 /// One part of the context: what it is ("system", "user", ... "free"),
 /// as said, how much, and its share of the window.
@@ -305,13 +314,15 @@ sealed class ChatRow {
     abstract val id: String
 
     /// `sending`: "sending" until the agent takes it, shown faded, or
-    /// "failed", with `failed` under it and a tap sending it again.
+    /// "failed", with `failed` under it and a tap sending it again. `note`:
+    /// said while the agent worked, whether it joined the turn under way.
     data class User(
         override val id: String,
         val text: String,
         val attachments: List<ChatSent>,
         val sending: String? = null,
         val failed: String? = null,
+        val note: String? = null,
     ) : ChatRow()
     /// `copy`: the words as written, for the last reply of a turn.
     data class Text(override val id: String, val blocks: List<MdBlock>, val copy: String? = null) : ChatRow()
@@ -439,7 +450,6 @@ object ChatViews {
             since = o.optLongOrNull("since"),
             busy = o.optStringOrNull("busy"),
             busyWords = o.optJSONArray("busy_words").strings(),
-            busyDetail = o.optStringOrNull("busy_detail"),
             guessed = o.optStringOrNull("guessed"),
             rows = o.optJSONArray("rows").objects().mapNotNull(::row),
             more = o.optBoolean("more"),
@@ -531,7 +541,9 @@ object ChatViews {
                     totalsHeading = c.optString("totals_heading"),
                     totals = c.optJSONArray("totals").objects().map { it.optString("label") to it.optString("value") },
                     limitsHeading = c.optString("limits_heading"),
-                    limits = c.optJSONArray("limits").objects().map { it.optString("label") to it.optString("value") },
+                    limits = c.optJSONArray("limits").objects().map {
+                        ChatLimit(it.optString("label"), it.optString("value"), it.optDouble("fill", 0.0).toFloat().coerceIn(0f, 1f), it.optString("level"))
+                    },
                     compact = c.optStringOrNull("compact"),
                 )
             },
@@ -547,6 +559,7 @@ object ChatViews {
                 sent(r.optJSONArray("attachments")),
                 r.optStringOrNull("sending"),
                 r.optStringOrNull("failed"),
+                r.optStringOrNull("note"),
             )
             "text" -> ChatRow.Text(id, blocks(r.optJSONArray("blocks")), r.optStringOrNull("copy"))
             "fold" -> ChatRow.Fold(
@@ -1002,7 +1015,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             chat?.busy?.let { busy ->
                 item(key = "tt:busy") {
                     Box(Modifier.animateItem(fadeInSpec = tween(220), placementSpec = null, fadeOutSpec = null)) {
-                        Busy(busy, chat.busyWords, chat.busyDetail, chat.since, secondary, dark)
+                        Busy(busy, chat.busyWords, chat.since, secondary, dark)
                     }
                 }
             }
@@ -1053,15 +1066,17 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                         .then(if (others.size > 1) Modifier.clickable(role = Role.Button) { picking = true } else Modifier),
                     verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
+                    // The conversation's own name when the agent gives one,
+                    // with where it is under it; else where it is.
+                    val named = chat?.title?.takeIf { it.isNotEmpty() }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            target.place,
-                            fontSize = 16.sp,
-                            lineHeight = 20.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = chrome.ink,
+                        // Smaller as it grows longer, to a point; past that, cut.
+                        BasicText(
+                            named ?: target.place,
+                            style = TextStyle(fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = chrome.ink),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            autoSize = TextAutoSize.StepBased(minFontSize = 11.sp, maxFontSize = 16.sp, stepSize = 0.5.sp),
                             modifier = Modifier.weight(1f, fill = false),
                         )
                         if (others.size > 1) DesktopIcon("chevrons-up-down", size = 14.dp, tint = secondary)
@@ -1100,7 +1115,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Box(Modifier.size(7.dp).clip(CircleShape).background(stateDot(chat?.state)))
                         val who = chat?.agent?.takeIf { it.isNotEmpty() } ?: target.agent
-                        val said = listOfNotNull(who, chat?.stateLabel?.takeIf { it.isNotEmpty() }, chat?.title?.takeIf { it.isNotEmpty() })
+                        val said = listOfNotNull(who, chat?.stateLabel?.takeIf { it.isNotEmpty() }, named?.let { target.place.takeIf { it.isNotEmpty() } })
                         Text(said.joinToString(" · "), fontSize = 12.5.sp, lineHeight = 16.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -1229,6 +1244,10 @@ private fun ChatRowView(row: ChatRow, model: TerminalModel, dark: Boolean, revea
                             .padding(horizontal = 14.dp, vertical = 9.dp),
                     )
                 }
+            }
+            // Said while it worked: whether the turn under way took it.
+            if (row.note != null && row.sending != "failed") {
+                Text(row.note, fontSize = 12.sp, color = secondary, modifier = Modifier.padding(end = 6.dp))
             }
             // Not sent: said so under it, and a tap sends it again.
             if (row.sending == "failed") {
@@ -2085,16 +2104,45 @@ private fun CopyButton(tint: Color, size: Dp, onCopy: () -> Unit) {
 /// moving, a fraction of the screen's rate.
 private const val BUSY_FPS = 30
 
-/// How long each busy word is said, and how long its colour takes to come.
+/// How long each busy word is said, and how long the next one takes to roll in.
 private const val BUSY_WORD_SECS = 4.0
-private const val BUSY_COLOR_SECS = 1.2
+private const val BUSY_ROLL_MS = 500
+
+/// Each busy word's two colours, across it, in turn: sunset, sea, mint,
+/// berry, dusk; the system's colours on a light page and on a dark one.
+private val BUSY_GRADIENTS_LIGHT = listOf(
+    Color(0xFFFF9500) to Color(0xFFFF2D55),
+    Color(0xFF007AFF) to Color(0xFF32ADE6),
+    Color(0xFF34C759) to Color(0xFF30B0C7),
+    Color(0xFFAF52DE) to Color(0xFFFF2D55),
+    Color(0xFF5856D6) to Color(0xFFAF52DE),
+)
+private val BUSY_GRADIENTS_DARK = listOf(
+    Color(0xFFFF9F0A) to Color(0xFFFF375F),
+    Color(0xFF0A84FF) to Color(0xFF64D2FF),
+    Color(0xFF30D158) to Color(0xFF40C8E0),
+    Color(0xFFBF5AF2) to Color(0xFFFF375F),
+    Color(0xFF5E5CE6) to Color(0xFFBF5AF2),
+)
+
+/// A word's two colours across it, with the light at `at` (a share of its
+/// width, half a quarter of it either side) brightening them towards
+/// `light`: one brush, so the word is drawn once.
+private fun sweptBrush(from: Color, to: Color, light: Color, at: Float): Brush {
+    fun shade(x: Float): Color {
+        val near = (1f - abs(x - at) / 0.25f).coerceIn(0f, 1f)
+        return lerp(lerp(from, to, x), light, 0.6f * near)
+    }
+    val stops = sortedSetOf(0f, 1f, at - 0.25f, at - 0.125f, at, at + 0.125f, at + 0.25f).filter { it in 0f..1f }
+    return Brush.horizontalGradient(*stops.map { it to shade(it) }.toTypedArray())
+}
 
 /// While it works: a word for it, the next one every few seconds
-/// (`words`), turning from the text's colour to orange to blue and back;
-/// what it runs after it, and how long it has been at it at the end.
+/// (`words`), each in two colours of its own across it, and how long it
+/// has been at it at the end.
 /// Without words -- while it reconnects -- what it is doing, by dots.
 @Composable
-private fun Busy(text: String, words: List<String>, detail: String?, since: Long?, secondary: Color, dark: Boolean) {
+private fun Busy(text: String, words: List<String>, since: Long?, secondary: Color, dark: Boolean) {
     val now by produceState(System.currentTimeMillis() / 1000) {
         while (true) {
             delay(1000)
@@ -2123,51 +2171,70 @@ private fun Busy(text: String, words: List<String>, detail: String?, since: Long
         val ink = LocalChrome.current.ink
         val elapsed = (System.currentTimeMillis() / 1000.0 - (since ?: 0L)).coerceAtLeast(0.0)
         val step = (elapsed / BUSY_WORD_SECS).toInt()
-        val into = elapsed - step * BUSY_WORD_SECS
         // Each turn starts on a word of its own and keeps to its order.
         val first = ((since ?: 0L) % words.size).toInt()
-        val word = words[(first + if (still) 0 else step) % words.size]
-        val colors = listOf(
-            ink,
-            if (dark) Color(0xFFFF9F0A) else Color(0xFFFF9500),
-            if (dark) Color(0xFF0A84FF) else Color(0xFF007AFF),
-        )
-        val color = when {
-            still -> ink
-            step > 0 && into < BUSY_COLOR_SECS ->
-                lerp(colors[(step - 1) % colors.size], colors[step % colors.size], (into / BUSY_COLOR_SECS).toFloat())
-            else -> colors[step % colors.size]
-        }
-        // The new word comes in rather than jumps in.
-        val shown = if (still || step == 0) 1f else (0.2 + into / 0.35).toFloat().coerceAtMost(1f)
+        val turn = if (still) 0 else step
+        val word = words[(first + turn) % words.size]
+        val gradients = if (dark) BUSY_GRADIENTS_DARK else BUSY_GRADIENTS_LIGHT
+        val colorsOf = { n: Int -> gradients[((n % gradients.size) + gradients.size) % gradients.size] }
+        val light = if (dark) ink else Color.White
+        val tilt = with(LocalDensity.current) { 11.dp.toPx() }
+        val blur = with(LocalDensity.current) { 3.5.dp.toPx() }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            var wide by remember { mutableIntStateOf(1) }
-            val at = (-0.4f + 1.8f * (clock % 1800) / 1800f) * wide
-            val brush = Brush.horizontalGradient(
-                listOf(color, lerp(color, ink, 0.6f), color),
-                startX = at - wide * 0.25f,
-                endX = at + wide * 0.25f,
-            )
-            Text(
-                "$word…",
-                style = if (still) TextStyle(color = color, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                else TextStyle(brush = brush, fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
-                maxLines = 1,
-                modifier = Modifier.graphicsLayer { alpha = shown }.onSizeChanged { wide = it.width.coerceAtLeast(1) },
-            )
-            // What it runs takes the room up to the time, cut short in it.
-            if (!detail.isNullOrEmpty()) {
+            // Where the light is, as a share of the word's width.
+            val at = -0.4f + 1.8f * (clock % 1800) / 1800f
+            // The next word rolls in whole, as on a picker's wheel: up from
+            // below, turning towards the eye, as the last one turns away
+            // above, each in its own colours. The slot it rolls through is
+            // the line's own height.
+            AnimatedContent(
+                targetState = word to turn,
+                transitionSpec = {
+                    if (still) {
+                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                    } else {
+                        fadeIn(tween(BUSY_ROLL_MS, easing = FastOutSlowInEasing)) togetherWith
+                            fadeOut(tween(BUSY_ROLL_MS * 2 / 3, easing = FastOutSlowInEasing)) using
+                            SizeTransform(clip = false)
+                    }
+                },
+                modifier = Modifier.clipToBounds(),
+                label = "busy word",
+            ) { (shown, of) ->
+                // Below and tilted as it comes, above and tilted the other
+                // way as it goes.
+                val side by transition.animateFloat(
+                    transitionSpec = { tween(BUSY_ROLL_MS, easing = FastOutSlowInEasing) },
+                    label = "busy wheel",
+                ) { state ->
+                    when (state) {
+                        EnterExitState.PreEnter -> 1f
+                        EnterExitState.Visible -> 0f
+                        EnterExitState.PostExit -> -1f
+                    }
+                }
+                val (from, to) = colorsOf(of)
+                // A light: towards the ink on a dark page, towards white on a
+                // light one, where the ink is black and passed as a shadow.
+                val brush = if (still || shown != word) Brush.horizontalGradient(listOf(from, to)) else sweptBrush(from, to, light, at)
                 Text(
-                    "· $detail",
-                    fontSize = 13.5.sp,
-                    color = secondary,
+                    "$shown…",
+                    style = TextStyle(brush = brush, fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .graphicsLayer {
+                            // Top away above the middle, bottom away below it.
+                            rotationX = -62f * side
+                            translationY = tilt * side
+                            cameraDistance = 6f * density
+                            // Blurred only while it moves: at rest there is
+                            // no effect, and no layer drawn off screen for it.
+                            val r = blur * abs(side)
+                            renderEffect = if (r > 0.1f) BlurEffect(r, r, TileMode.Decal) else null
+                        },
                 )
-            } else {
-                Spacer(Modifier.weight(1f))
             }
+            Spacer(Modifier.weight(1f))
             if (since != null) {
                 val secs = elapsed.toLong()
                 val clockText = if (secs >= 3600) "%d:%02d:%02d".format(secs / 3600, secs / 60 % 60, secs % 60)
@@ -2192,8 +2259,9 @@ private fun Busy(text: String, words: List<String>, detail: String?, since: Long
         var wide by remember { mutableIntStateOf(1) }
         val lit = LocalChrome.current.ink
         val at = sweep * wide
+        // As the busy words' light: towards white on a light page.
         val brush = Brush.horizontalGradient(
-            listOf(secondary, lit.copy(alpha = 0.95f), secondary),
+            listOf(secondary, if (dark) lit.copy(alpha = 0.95f) else lerp(secondary, Color.White, 0.75f), secondary),
             startX = at - wide * 0.25f,
             endX = at + wide * 0.25f,
         )
@@ -2556,6 +2624,35 @@ private fun levelColor(level: String, ink: Color): Color = when (level) {
     else -> ink.copy(alpha = 0.85f)
 }
 
+/// A plan limit's bar colour: green while there is room, amber from 70%,
+/// red from 90%.
+private fun limitLevelColor(level: String): Color = when (level) {
+    "full" -> Removed
+    "high" -> Waiting
+    else -> Added
+}
+
+/// How much of a plan limit is used: a thin bar on a faint track, grown
+/// to it. A sliver shows from the first percent, so a little used is not
+/// read as none.
+@Composable
+private fun LimitBar(fill: Float, color: Color, track: Color, modifier: Modifier = Modifier) {
+    val shown by animateFloatAsState(fill, tween(700, easing = FastOutSlowInEasing), label = "limit")
+    Box(
+        modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RoundedCornerShape(3.dp))
+            .background(track)
+            .drawBehind {
+                if (shown > 0f) {
+                    val width = (size.width * shown).coerceAtLeast(size.height)
+                    drawRoundRect(color, size = Size(width, size.height), cornerRadius = CornerRadius(size.height / 2))
+                }
+            },
+    )
+}
+
 /// How full the context is, in the bar: a ring in a glass circle. A tap
 /// raises what it is made of.
 @Composable
@@ -2876,7 +2973,7 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(context.limitsHeading, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = secondary)
                     // One a row: how much, and when it starts over, is long.
-                    for ((label, value) in context.limits) {
+                    for (limit in context.limits) {
                         Column(
                             Modifier
                                 .fillMaxWidth()
@@ -2884,8 +2981,9 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
                                 .background(ink.copy(alpha = if (dark) 0.06f else 0.04f))
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                         ) {
-                            Text(label, fontSize = 12.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(value, fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                            Text(limit.label, fontSize = 12.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(limit.value, fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                            LimitBar(if (grown) limit.fill else 0f, limitLevelColor(limit.level), ink.copy(alpha = 0.08f), Modifier.padding(top = 8.dp))
                         }
                     }
                 }

@@ -18,8 +18,6 @@ struct ChatState: Decodable {
     var busy: String?
     /// While it works: words said one after another instead of `busy`.
     var busy_words: [String]?
-    /// The command it runs, while it runs one.
-    var busy_detail: String?
     var guessed: String?
     var rows: [ChatRow]
     var more: Bool
@@ -77,7 +75,7 @@ struct ChatContext: Decodable, Equatable {
     var totals: [ChatStat]
     /// The plan's usage limits: a window, and how much of it is used.
     var limits_heading: String
-    var limits: [ChatStat]
+    var limits: [ChatLimit]
     var compact: String?
 }
 
@@ -95,6 +93,16 @@ struct ChatContextPart: Decodable, Equatable, Identifiable {
 struct ChatStat: Decodable, Equatable, Identifiable {
     var label: String
     var value: String
+    var id: String { label }
+}
+
+/// One of the plan's usage limits: as said, how much is used (`fill` 0 to
+/// 1), and `level` "ok", "high" or "full" for the bar's colour.
+struct ChatLimit: Decodable, Equatable, Identifiable {
+    var label: String
+    var value: String
+    var fill: Double
+    var level: String
     var id: String { label }
 }
 
@@ -162,8 +170,9 @@ struct ChatSent: Decodable, Hashable {
 
 enum ChatRow: Decodable, Identifiable {
     /// `sending`: "sending" until the agent takes it, shown faded, or
-    /// "failed", with `failed` under it and a tap sending it again.
-    case user(id: String, text: String, attachments: [ChatSent], sending: String?, failed: String?)
+    /// "failed", with `failed` under it and a tap sending it again. `note`:
+    /// said while the agent worked, whether it joined the turn under way.
+    case user(id: String, text: String, attachments: [ChatSent], sending: String?, failed: String?, note: String?)
     /// `copy`: the words as written, for the last reply of a turn.
     case text(id: String, blocks: [MdBlock], copy: String?)
     case fold(ChatFold)
@@ -174,7 +183,7 @@ enum ChatRow: Decodable, Identifiable {
 
     var id: String {
         switch self {
-        case let .user(id, _, _, _, _): return id
+        case let .user(id, _, _, _, _, _): return id
         case let .text(id, _, _): return id
         case let .note(id, _, _, _): return id
         case let .fold(fold): return fold.id
@@ -182,7 +191,7 @@ enum ChatRow: Decodable, Identifiable {
         }
     }
 
-    private enum Key: String, CodingKey { case kind, id, text, blocks, attachments, copy, aside, done, sending, failed }
+    private enum Key: String, CodingKey { case kind, id, text, blocks, attachments, copy, aside, done, sending, failed, note }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
@@ -194,7 +203,8 @@ enum ChatRow: Decodable, Identifiable {
                 text: try c.decode(String.self, forKey: .text),
                 attachments: (try? c.decode([ChatSent].self, forKey: .attachments)) ?? [],
                 sending: try? c.decode(String.self, forKey: .sending),
-                failed: try? c.decode(String.self, forKey: .failed)
+                failed: try? c.decode(String.self, forKey: .failed),
+                note: try? c.decode(String.self, forKey: .note)
             )
         case "text": self = .text(id: id, blocks: try c.decode([MdBlock].self, forKey: .blocks), copy: try? c.decode(String.self, forKey: .copy))
         case "fold": self = .fold(try ChatFold(from: decoder))
@@ -524,8 +534,11 @@ struct ChatPage: View {
         // only once written whole.
         let streaming = settings.chatReveal != "blocks"
         let writing = Set(chat?.writing ?? [])
-        let rows = (chat?.rows ?? []).filter { row in
-            if streaming { return true }
+        // A reply new at the end comes in a line at a time, though it came
+        // whole: marked before it is drawn, so it never shows whole first.
+        if streaming && !still { reveal.note(chat?.rows ?? []) }
+        let allRows = chat?.rows ?? []
+        let rows = streaming ? allRows : allRows.filter { row in
             if case .text = row { return !writing.contains(row.id) }
             return true
         }
@@ -540,7 +553,7 @@ struct ChatPage: View {
         let wanted = texts.reduce(0) { sum, text in
             writing.contains(text.0) || text.0 == lastText || reveal.moving(text.0) ? sum + mdLength(text.1) : sum
         }
-        ScrollViewReader { proxy in
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if let chat, chat.more {
@@ -625,7 +638,7 @@ struct ChatPage: View {
                             .id(row.id)
                     }
                     if let busy = chat?.busy {
-                        BusyLine(text: busy, words: chat?.busy_words ?? [], detail: chat?.busy_detail, since: chat?.since)
+                        BusyLine(text: busy, words: chat?.busy_words ?? [], since: chat?.since)
                             .id("busy")
                     }
                     if !subtasks.isEmpty {
@@ -728,6 +741,13 @@ struct ChatPage: View {
                 reveal.prime(chat?.rows ?? [])
                 reveal.prune(Set(ids))
             }
+            // Opened on rows it has already: at their end, once laid out.
+            .onAppear {
+                if chat?.rows.isEmpty == false {
+                    atEnd = true
+                    settle(proxy)
+                }
+            }
             // Replies on their way catch up with the whole lines come of
             // them, a little each frame, the list following the end as they
             // grow when the person reads there. It rests a few frames after
@@ -752,10 +772,11 @@ struct ChatPage: View {
                 if atEnd && !follow { proxy.scrollTo("end", anchor: .bottom) }
             }
             .onChange(of: chat?.rows.last?.id) { before, _ in
-                // The first rows (the chat opening): at the end at once, not
-                // a glide down from the top.
+                // The first rows (the chat opening): at the end, not a glide
+                // down from the top.
                 if before == nil {
-                    proxy.scrollTo("end", anchor: .bottom)
+                    atEnd = true
+                    settle(proxy)
                     return
                 }
                 guard atEnd || follow else { return }
@@ -854,6 +875,22 @@ struct ChatPage: View {
         )
     }
 
+    /// To the end of the rows, as a chat opens. Not at once only: a lazy
+    /// list goes by the heights it guessed for rows not laid out yet, and
+    /// could rest over a blank until scrolled (the chat opened blank). Once
+    /// they are laid out, then again a little later for what was measured
+    /// meanwhile (pictures, a reply's lines) -- unless the person has taken
+    /// the list by then.
+    private func settle(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo("end", anchor: .bottom)
+        for delay in [0.0, 0.15, 0.45] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard atEnd else { return }
+                proxy.scrollTo("end", anchor: .bottom)
+            }
+        }
+    }
+
     // MARK: the bar
 
     private func header(_ chat: ChatState?) -> some View {
@@ -864,7 +901,12 @@ struct ChatPage: View {
         default: .gray
         }
         let who = (chat?.agent).flatMap { $0.isEmpty ? nil : $0 } ?? target?.agent ?? ""
-        let said = [who, chat?.state_label ?? "", chat?.title ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        // The conversation's own name when the agent gives one, with where
+        // it is under it; else where it is.
+        let named = (chat?.title).flatMap { $0.isEmpty ? nil : $0 }
+        let place = target?.place ?? ""
+        let headline = named ?? place
+        let said = [who, chat?.state_label ?? "", named == nil ? "" : place].filter { !$0.isEmpty }.joined(separator: " · ")
         return HStack(spacing: 8) {
             // Drawn small; a finger's room around it all the same. The
             // sidebar's, as the terminal's bar has it.
@@ -900,12 +942,12 @@ struct ChatPage: View {
                         }
                     }
                 } label: {
-                    title(target?.place ?? "", said: said, dot: dot, switchable: true)
+                    title(headline, said: said, dot: dot, switchable: true)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
             } else {
-                title(target?.place ?? "", said: said, dot: dot, switchable: false)
+                title(headline, said: said, dot: dot, switchable: false)
             }
             Spacer(minLength: 0)
             if let context = chat?.context {
@@ -935,9 +977,12 @@ struct ChatPage: View {
     private func title(_ place: String, said: String, dot: Color, switchable: Bool) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
+                // Smaller as it grows longer, to a point; past that, cut.
                 Text(place)
                     .font(.system(size: 16, weight: .semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .allowsTightening(true)
                 if switchable {
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 11, weight: .semibold))
@@ -1026,7 +1071,7 @@ struct ChatPage: View {
     @ViewBuilder
     private func rowView(_ row: ChatRow, reveal: ChatReveal? = nil, writing: Set<String> = []) -> some View {
         switch row {
-        case let .user(id, text, attachments, sending, failed):
+        case let .user(id, text, attachments, sending, failed, note):
             VStack(alignment: .trailing, spacing: 6) {
                 if !attachments.isEmpty {
                     SentFiles(files: attachments, pictures: feed.pictures, thumbs: feed.thumbs, open: { model.chatOpenFile($0) }) { shownPictures = ShownPictures(pictures: $0, start: $1, looked: false) }
@@ -1045,6 +1090,13 @@ struct ChatPage: View {
                                     .fill(Color(uiColor: .secondarySystemFill))
                             )
                     }
+                }
+                // Said while it worked: whether the turn under way took it.
+                if let note, sending != "failed" {
+                    Text(note)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 6)
                 }
                 // Not sent: said so under it, and a tap sends it again.
                 if sending == "failed" {
@@ -1334,6 +1386,36 @@ private func contextLevelColor(_ level: String) -> Color {
     }
 }
 
+/// A plan limit's bar colour: green while there is room, amber from 70%,
+/// red from 90%.
+private func limitLevelColor(_ level: String) -> Color {
+    switch level {
+    case "full": return ChatColors.removed
+    case "high": return ChatColors.waiting
+    default: return ChatColors.added
+    }
+}
+
+/// How much of a plan limit is used: a thin bar on a faint track. A sliver
+/// shows from the first percent, so a little used is not read as none.
+private struct LimitBar: View {
+    var fill: Double
+    var color: Color
+
+    var body: some View {
+        GeometryReader { box in
+            Capsule()
+                .fill(color)
+                .frame(width: fill > 0 ? max(6, box.size.width * min(fill, 1)) : 0)
+                .animation(.smooth(duration: 0.5), value: fill)
+        }
+        .frame(height: 6)
+        .background(Color.primary.opacity(0.08), in: Capsule())
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
+    }
+}
+
 /// How full the context is, risen from the bottom: a ring of its parts with
 /// how full in its middle, when it compacts by itself, what the session has
 /// used, and a way to compact now. Each part with how much opens on a tap
@@ -1442,10 +1524,12 @@ private struct ContextSheet: View {
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             // One a row: how much, and when it starts over, is long.
-                            ForEach(context.limits) { stat in
+                            ForEach(context.limits) { limit in
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(stat.label).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                                    Text(stat.value).font(.system(size: 16, weight: .semibold))
+                                    Text(limit.label).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(limit.value).font(.system(size: 16, weight: .semibold))
+                                    LimitBar(fill: grown ? limit.fill : 0, color: limitLevelColor(limit.level))
+                                        .padding(.top, 6)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 14)
@@ -2146,7 +2230,8 @@ private struct RevealWanted: Equatable {
 }
 
 /// How many lines of each reply on its way are on show. Only one begun
-/// while the chat is open is stepped (from nothing), or one being written
+/// while the chat is open is stepped (from nothing) -- one written whole
+/// before a frame showed it, or sent whole, too -- or one being written
 /// when it opened (from as far as it had come), until it has caught up and
 /// is written whole; the rest show whole.
 @MainActor
@@ -2164,6 +2249,13 @@ final class ChatReveal: ObservableObject {
     /// Replies come on screen: one still coming in goes on where it was,
     /// though nothing more has come of it.
     @Published private(set) var wakes = 0
+    /// The rows seen, how many and the last of them; and the replies new at
+    /// the end since, which come in a line at a time though they came whole
+    /// (sent so, or written whole before a frame showed them).
+    private var seen: Set<String> = []
+    private var seenCount = 0
+    private var lastSeen: String?
+    private var arrived: Set<String> = []
 
     /// Reply `id` came on screen.
     func wake(_ id: String) {
@@ -2174,6 +2266,26 @@ final class ChatReveal: ObservableObject {
         guard !primed, !rows.isEmpty else { return }
         primed = true
         initial = Set(rows.map(\.id))
+        seen = initial
+        seenCount = rows.count
+        lastSeen = rows.last?.id
+    }
+
+    /// The rows now, read as they are drawn: replies new among the last few
+    /// are to come in. Rows replaced whole (the conversation taken up again
+    /// under new ids, another chat) and older ones loaded above come as
+    /// they are.
+    func note(_ rows: [ChatRow]) {
+        guard primed, rows.count != seenCount || rows.last?.id != lastSeen else { return }
+        defer {
+            seen.formUnion(rows.map(\.id))
+            seenCount = rows.count
+            lastSeen = rows.last?.id
+        }
+        guard let before = lastSeen, rows.contains(where: { $0.id == before }) else { return }
+        for row in rows.suffix(4) where !seen.contains(row.id) {
+            if case .text = row { arrived.insert(row.id) }
+        }
     }
 
     /// Nothing more to step: the next stepping starts afresh.
@@ -2187,6 +2299,8 @@ final class ChatReveal: ObservableObject {
         for id in gone { shown[id] = nil }
         held = held.filter { ids.contains($0.key) }
         done.formIntersection(ids)
+        arrived.formIntersection(ids)
+        seen.formIntersection(ids)
     }
 
     /// Whether the reply `id` is being stepped: what it has come to counts.
@@ -2205,7 +2319,7 @@ final class ChatReveal: ObservableObject {
     /// opened until its first is whole; nil for all of it.
     func lines(_ id: String, writing: Bool) -> Double? {
         if let at = shown[id] { return at }
-        return writing && primed && !initial.contains(id) && !done.contains(id) ? 0 : nil
+        return (writing || arrived.contains(id)) && primed && !initial.contains(id) && !done.contains(id) ? 0 : nil
     }
 
     /// One frame on, at `now`: each reply behind the whole lines come of it
@@ -2222,7 +2336,7 @@ final class ChatReveal: ObservableObject {
             if let now = next[id] {
                 at = now
             } else {
-                guard on, primed, !done.contains(id) else { continue }
+                guard on || arrived.contains(id), primed, !done.contains(id) else { continue }
                 if initial.contains(id) {
                     // Being written when the chat opened: as far as it had
                     // come, the line on its way too.
@@ -2239,6 +2353,7 @@ final class ChatReveal: ObservableObject {
                 if !on {
                     next[id] = nil
                     done.insert(id)
+                    arrived.remove(id)
                 }
                 continue
             }
@@ -2247,6 +2362,7 @@ final class ChatReveal: ObservableObject {
                 if !on {
                     next[id] = nil
                     done.insert(id)
+                    arrived.remove(id)
                 }
                 continue
             }
@@ -3110,21 +3226,43 @@ enum KeyboardReturn {
     }
 }
 
-/// While it works: a word for it, the next one every few seconds
-/// (`words`), turning from the text's colour to orange to blue and back;
-/// what it runs after it, and how long it has been at it at the end.
+/// A word coming onto a picker's wheel, or going off it: tilted and below
+/// the middle as it comes, above as it goes, blurred and faded at either
+/// end. Only while it moves: in place the blur is 0, which draws nothing
+/// more, so a word at rest costs what plain text costs.
+private struct WheelTransition: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        let side: Double = phase == .willAppear ? 1 : phase == .didDisappear ? -1 : 0
+        content
+            .rotation3DEffect(.degrees(-62 * side), axis: (x: 1, y: 0, z: 0), perspective: 0.6)
+            .offset(y: 11 * side)
+            .blur(radius: 3.5 * abs(side))
+            .opacity(phase.isIdentity ? 1 : 0)
+    }
+}
+
+/// While it works: a word for it, the next one every few seconds (`words`)
+/// rolling in as on a picker's wheel, each in its colour in turn (the
+/// text's, orange, blue); how long it has been at it at the end.
 /// Without words -- while it reconnects -- what it is doing, by dots.
 private struct BusyLine: View {
     let text: String
     var words: [String] = []
-    var detail: String?
     let since: Int64?
     @Environment(\.accessibilityReduceMotion) private var still
 
-    /// How long each word is said, and how long its colour takes to come.
+    /// How long each word is said.
     private static let wordFor: Double = 4
-    private static let colorTakes: Double = 1.2
-    private static let colors: [Color] = [.primary, .orange, .blue]
+    /// Each word's two colours, across it, in turn: sunset, sea, mint,
+    /// berry, dusk. The system's own, so each fits a light page and a
+    /// dark one.
+    private static let gradients: [[Color]] = [
+        [.orange, .pink],
+        [.blue, .cyan],
+        [.green, .teal],
+        [.purple, .pink],
+        [.indigo, .purple],
+    ]
 
     /// How often the dots and the light move: enough to read as moving, a
     /// fraction of the screen's rate. An endless animation at the screen's
@@ -3151,48 +3289,43 @@ private struct BusyLine: View {
         let start = since.map(Double.init) ?? 0
         let elapsed = max(0, now - start)
         let step = Int(elapsed / Self.wordFor)
-        let into = elapsed - Double(step) * Self.wordFor
         let first = Int((since ?? 0) % Int64(words.count))
-        let word = words[(first + (still ? 0 : step)) % words.count]
-        let color: Color = {
-            if still { return .primary }
-            let to = Self.colors[step % Self.colors.count]
-            guard step > 0, into < Self.colorTakes else { return to }
-            let from = Self.colors[(step - 1) % Self.colors.count]
-            return from.mix(with: to, by: into / Self.colorTakes)
-        }()
-        // The new word comes in rather than jumps in.
-        let shown = still || step == 0 ? 1 : min(1, 0.2 + into / 0.35)
+        let turn = still ? 0 : step
+        let word = words[(first + turn) % words.count]
         let sweep = -0.6 + 1.8 * (date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8)
         HStack(spacing: 6) {
-            Text(word + "…")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(color)
-                .opacity(shown)
-                .lineLimit(1)
-                .fixedSize()
-                .overlay {
-                    if !still {
-                        GeometryReader { box in
-                            LinearGradient(colors: [.clear, .primary.opacity(0.6), .clear], startPoint: .leading, endPoint: .trailing)
-                                .frame(width: box.size.width * 0.5)
-                                .offset(x: CGFloat(sweep) * box.size.width)
-                        }
-                        .mask {
-                            Text(word + "…")
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .allowsHitTesting(false)
-                    }
-                }
-            if let detail, !detail.isEmpty {
-                Text("· " + detail)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            // The next word rolls in whole, as on a picker's wheel: up from
+            // below, turning towards the eye, as the last one turns away
+            // above; and its colours with it. The slot it rolls through is the
+            // line's own height.
+            ZStack(alignment: .leading) {
+                Text(word + "…")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Self.gradient(of: turn))
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .fixedSize()
+                    .overlay {
+                        // A light: white in either appearance (the ink, black
+                        // on a light page, passed as a shadow).
+                        if !still {
+                            GeometryReader { box in
+                                LinearGradient(colors: [.clear, .white.opacity(0.6), .clear], startPoint: .leading, endPoint: .trailing)
+                                    .frame(width: box.size.width * 0.5)
+                                    .offset(x: CGFloat(sweep) * box.size.width)
+                            }
+                            .mask {
+                                Text(word + "…")
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .id(word)
+                    .transition(WheelTransition())
             }
+            .animation(still ? nil : .smooth(duration: 0.5), value: word)
+            .clipped()
             Spacer(minLength: 8)
             if since != nil {
                 Text(Self.clock(Int(elapsed)))
@@ -3200,6 +3333,12 @@ private struct BusyLine: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// The `turn`th word's colours, from its start to its end.
+    private static func gradient(of turn: Int) -> LinearGradient {
+        let colors = gradients[((turn % gradients.count) + gradients.count) % gradients.count]
+        return LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
     }
 
     /// "0:42", "12:05", "1:02:03".
@@ -3230,7 +3369,7 @@ private struct BusyLine: View {
                 .overlay {
                     if !still {
                         GeometryReader { box in
-                            LinearGradient(colors: [.clear, .primary.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
+                            LinearGradient(colors: [.clear, .white.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
                                 .frame(width: box.size.width * 0.5)
                                 .offset(x: CGFloat(sweep) * box.size.width)
                         }

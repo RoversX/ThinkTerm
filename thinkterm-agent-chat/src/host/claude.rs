@@ -287,6 +287,11 @@ fn version_of(text: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// A session's name as the mod tells it: none when it has none.
+fn title_of(said: &Value) -> Option<String> {
+    said.as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_string)
+}
+
 /// The version of ours in Claude Code's folder, which a reload would take in.
 fn version_in_folder(target: &Target) -> u32 {
     module_in(&mod_dir(target))
@@ -1342,7 +1347,8 @@ impl Chat {
                 self.out.send(&Ev::Hello {
                     protocol: PROTOCOL,
                     agent: "claude".into(),
-                    title: None,
+                    // The session's own name (`/rename`), when the mod knows it.
+                    title: title_of(&ev["title"]),
                     guessed: false,
                 })?;
                 if self.version < version_in_folder(target) {
@@ -1442,6 +1448,8 @@ impl Chat {
                 self.out.refused(s("message"))?
             }
             "mode" if !s("mode").is_empty() => self.out.send(&Ev::Mode { mode: s("mode").to_string() })?,
+            // Renamed, or a session taken up with a name of its own (or none).
+            "title" => self.out.send(&Ev::Title { title: title_of(&ev["title"]) })?,
             // What this side does not know yet.
             _ => {}
         }
@@ -2808,6 +2816,23 @@ mod tests {
         assert!(evs.iter().any(|ev| matches!(ev, Ev::Worked { after, seconds: 4, .. } if after == "toolu_1")));
         assert!(matches!(evs.last(), Some(Ev::State { state: AgentState::Idle, .. })));
         assert!(evs.iter().any(|ev| matches!(ev, Ev::History { reset: true, .. })));
+    }
+
+    #[test]
+    fn the_session_name_comes_with_the_greeting_and_each_rename() {
+        let (mut chat, buffer, _link) = chat();
+        let t = target(1, None);
+        chat.event("c1", &json!({"t": "hello", "mod": 4, "cwd": "/w", "title": "Phone chat polish"}), &t).unwrap();
+        chat.event("c1", &json!({"t": "title", "title": "  Release notes "}), &t).unwrap();
+        chat.event("c1", &json!({"t": "title", "title": null}), &t).unwrap();
+        let evs = lines(&buffer);
+        assert!(evs.iter().any(|ev| matches!(ev, Ev::Hello { title: Some(title), .. } if title == "Phone chat polish")));
+        let renames: Vec<Option<String>> = evs.iter().filter_map(|ev| match ev { Ev::Title { title } => Some(title.clone()), _ => None }).collect();
+        assert_eq!(renames, [Some("Release notes".to_string()), None]);
+        // A mod from before names nothing: no name.
+        let (mut older, buffer, _link) = super::tests::chat();
+        older.event("c1", &json!({"t": "hello", "mod": 3, "cwd": "/w"}), &t).unwrap();
+        assert!(lines(&buffer).iter().any(|ev| matches!(ev, Ev::Hello { title: None, .. })));
     }
 
     #[test]
