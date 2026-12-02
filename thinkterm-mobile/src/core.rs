@@ -40,6 +40,21 @@ use wezterm_term::KeyModifiers;
 
 pub type MobileApp = App<MobilePlatform, SshLink>;
 
+/// Each core owns its surface and device. Initialize the shared backend only
+/// when a surface is needed and keep its native driver loaded across core lifetimes.
+fn gpu_instance() -> &'static wgpu::Instance {
+    static INSTANCE: std::sync::LazyLock<wgpu::Instance> = std::sync::LazyLock::new(|| {
+        wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            #[cfg(target_vendor = "apple")]
+            backends: wgpu::Backends::METAL,
+            #[cfg(not(target_vendor = "apple"))]
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        })
+    });
+    &INSTANCE
+}
+
 /// The views are made again at most this often: a burst of output is
 /// one publication per frame, not one per change.
 const VIEWS_EVERY: Duration = Duration::from_millis(16);
@@ -393,7 +408,6 @@ enum Conn {
 
 struct State {
     cmd_tx: Sender<Cmd>,
-    instance: wgpu::Instance,
     adapter: Option<wgpu::Adapter>,
     /// The GPU state until the App takes it over.
     gpu: Option<Gpu>,
@@ -559,19 +573,11 @@ impl State {
         views_read: Arc<AtomicBool>,
         icons: Arc<icons::Shown>,
     ) -> Self {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            #[cfg(target_vendor = "apple")]
-            backends: wgpu::Backends::METAL,
-            #[cfg(not(target_vendor = "apple"))]
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
         let pool = LocalPool::new();
         let notify: Arc<dyn Notify> = Arc::from(notify);
         let platform = Rc::new(MobilePlatform::new(pool.spawner(), Arc::clone(&notify)));
         Self {
             cmd_tx,
-            instance,
             adapter: None,
             gpu: None,
             app: None,
@@ -2091,7 +2097,7 @@ impl State {
         };
         let (layer, width, height) = (target.layer, target.width, target.height);
         let made = self.surface_from_layer(layer).and_then(|surface| {
-            futures::executor::block_on(Gpu::from_surface(&self.instance, surface, width, height))
+            futures::executor::block_on(Gpu::from_surface(gpu_instance(), surface, width, height))
         });
         match made {
             Ok(gpu) => {
@@ -2625,7 +2631,7 @@ impl State {
         }
         let surface = self.surface_from_layer(layer)?;
         if self.adapter.is_none() {
-            let adapter = futures::executor::block_on(self.instance.request_adapter(
+            let adapter = futures::executor::block_on(gpu_instance().request_adapter(
                 &wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: Some(&surface),
@@ -2643,7 +2649,7 @@ impl State {
             (None, Some(gpu)) => gpu.attach_surface(adapter, surface, width, height)?,
             (None, None) => {
                 let gpu = futures::executor::block_on(Gpu::from_surface(
-                    &self.instance,
+                    gpu_instance(),
                     surface,
                     width,
                     height,
@@ -2694,7 +2700,7 @@ impl State {
         // `detach_surface` -- which drops this surface before returning --
         // ahead of releasing the layer.
         unsafe {
-            self.instance
+            gpu_instance()
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
                     layer as *mut std::ffi::c_void,
                 ))
@@ -2714,7 +2720,7 @@ impl State {
         // SAFETY: the shell guarantees the window outlives the surface,
         // dropping it only after `detach_surface` returned.
         unsafe {
-            self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            gpu_instance().create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: RawDisplayHandle::Android(AndroidDisplayHandle::new()),
                 raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window)),
             })
