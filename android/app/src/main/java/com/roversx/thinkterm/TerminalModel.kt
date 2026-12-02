@@ -533,6 +533,8 @@ class TerminalModel(
         val h = host
         if (draftsOf != h.id) {
             chatDrafts.clear()
+            for (files in draftFiles.values) for (file in files) chatDetach(file)
+            draftFiles.clear()
             draftsOf = h.id
         }
         // One whose jump host is gone is not dialled some other way.
@@ -960,8 +962,8 @@ class TerminalModel(
     /// Show the agent in `pane` as a chat, in place of one on show.
     fun openChat(pane: Int, agent: String, place: String) {
         // Files picked for another chat are not for this one.
-        if (chatWith?.let { it.pane != pane || it.agent != agent } == true) {
-            for (file in chatFiles.toList()) chatDetach(file)
+        if (chatWith?.let { it.pane != pane || it.agent != agent || agent == "soul" } == true) {
+            parkChatFiles(chat)
         }
         chromeClick("pane", pane = pane)
         chat = null
@@ -991,10 +993,10 @@ class TerminalModel(
     /// The chat ends, and the terminal under it shows.
     fun closeChat() {
         if (chatWith == null) return
+        parkChatFiles(chat)
         chatWith = null
         chat = null
         core.chatClose()
-        for (file in chatFiles.toList()) chatDetach(file)
         // What the terminal came to meanwhile, drawn as the chat goes.
         drawingHeld.set(false)
         main.removeCallbacks(heldFrame)
@@ -1026,7 +1028,23 @@ class TerminalModel(
     /// What was typed in each pane's chat and not sent: there again when
     /// the chat is. A pane's number is its host's: another host's drafts
     /// are let go.
-    val chatDrafts = HashMap<Int, String>()
+    val chatDrafts = HashMap<String, String>()
+    private val draftFiles = HashMap<String, List<ChatFile>>()
+    private var pendingChatSubmission: Pair<String, () -> Unit>? = null
+    var chatSubmitting by mutableStateOf(false)
+        private set
+
+    private fun fileDraftKey(chat: ChatView?): String? =
+        chat?.sessionKey?.let { "${chat.pane}/$it" }
+
+    private fun parkChatFiles(chat: ChatView?) {
+        fileDraftKey(chat)?.let { key ->
+            val ready = chatFiles.filter { it.path != null }
+            if (ready.isNotEmpty()) draftFiles[key] = ready
+            chatFiles.removeAll(ready.toSet())
+        }
+        for (file in chatFiles.toList()) chatDetach(file)
+    }
     private var draftsOf: String? = null
 
     /// The phone's own copies of the pictures sent, by where they are on
@@ -1075,7 +1093,7 @@ class TerminalModel(
         // opened again since) does not cut a later one short.
         val asked = ++chatFileAsks
         chatFileAsked[path] = asked
-        core.chatOpenFile(path)
+        core.chatOpenFileBound(path, chat?.binding)
         main.postDelayed({
             if (chatFileAsked[path] == asked && chatShown[path] == null) chatShownLate[path] = true
         }, CHAT_FILE_WAIT_MS)
@@ -1097,6 +1115,8 @@ class TerminalModel(
     /// picture -- in the host's uploads folder, to go with what is said
     /// next. `write` fills the app's own copy, off the main thread.
     fun chatAttach(name: String, image: Boolean, write: (File) -> Unit) {
+        val pane = chatWith?.pane ?: return
+        val binding = chat?.binding
         val clean = name.ifEmpty { "file" }.replace('/', '_')
         val id = core.uploadBegin()
         copier.execute {
@@ -1110,7 +1130,10 @@ class TerminalModel(
             }.getOrDefault(false)
             val preview = if (made && image) runCatching { pictureOf(file, 360) }.getOrNull() else null
             main.post {
-                if (!made) {
+                if (chatWith?.pane != pane || chat?.binding != binding) {
+                    folder.deleteRecursively()
+                    core.cancelUpload(id)
+                } else if (!made) {
                     folder.deleteRecursively()
                     core.cancelUpload(id)
                     note(tr("upload.unread", clean))
@@ -1178,26 +1201,48 @@ class TerminalModel(
     }
 
     /// Say `text`, with the files picked that have reached the host.
-    fun chatSend(text: String) {
+    fun chatSend(text: String, binding: String?, accepted: () -> Unit) {
         val ready = chatFiles.filter { it.path != null }
-        for (file in ready) {
-            val copy = chatCopies.remove(file.id) ?: continue
-            if (file.image) chatPictures[file.path!!] = copy else copy.parentFile?.deleteRecursively()
+        val attachments = ready.map { ChatAttachment(it.name, it.image, requireNotNull(it.path)) }
+        val key = fileDraftKey(chat)
+        submitChat(text, binding, attachments) {
+            for (file in ready) {
+                val copy = chatCopies.remove(file.id) ?: continue
+                if (file.image) chatPictures[requireNotNull(file.path)] = copy else copy.parentFile?.deleteRecursively()
+            }
+            val sent = ready.toSet()
+            chatFiles.removeAll(sent)
+            if (key != null) draftFiles[key]?.let { draftFiles[key] = it.filterNot(sent::contains) }
+            accepted()
         }
-        chatFiles.removeAll { it.path != null }
-        core.chatSend(text, ready.map { ChatAttachment(it.name, it.image, it.path!!) })
     }
 
-    /// A command picked from the field's list, sent as typed: the files
-    /// picked wait for what is said next.
-    fun chatCommand(text: String) = core.chatSend(text, emptyList())
+    fun chatCommand(text: String, binding: String? = chat?.binding, accepted: () -> Unit = {}) =
+        submitChat(text, binding, emptyList(), accepted)
 
-    fun chatSetModel(model: String, effort: String?) = core.chatSetModel(model, effort)
-    fun chatAnswer(ask: String, choice: String) = core.chatAnswer(ask, choice)
-    fun chatAnswerQuestions(ask: String, answers: List<String>) = core.chatAnswerQuestions(ask, answers)
-    fun chatInterrupt() = core.chatInterrupt()
+    private fun submitChat(text: String, binding: String?, attachments: List<ChatAttachment>, accepted: () -> Unit) {
+        if (binding != chat?.binding) return
+        if (binding != null && chat?.sessionKey != null) {
+            if (pendingChatSubmission != null) return
+            val request = java.util.UUID.randomUUID().toString()
+            pendingChatSubmission = request to accepted
+            chatSubmitting = true
+            if (!core.chatSubmit(request, binding, text, attachments)) {
+                pendingChatSubmission = null
+                chatSubmitting = false
+            }
+        } else {
+            core.chatSendBound(text, attachments, binding)
+            accepted()
+        }
+    }
+
+    fun chatSetModel(model: String, effort: String?, binding: String?) = core.chatSetModelBound(model, effort, binding)
+    fun chatAnswer(ask: String, choice: String) = core.chatAnswerBound(ask, choice, chat?.binding)
+    fun chatAnswerQuestions(ask: String, answers: List<List<String>>) = core.chatAnswerSelectionsBound(ask, answers, chat?.binding)
+    fun chatInterrupt(binding: String?) = core.chatInterruptBound(binding)
     /// Send again what was said as the user row `id` and did not go.
-    fun chatResend(id: String) = core.chatResend(id)
+    fun chatResend(id: String) = core.chatResendBound(id, chat?.binding)
     fun chatOlder() = core.chatOlder()
     /// The chat's problem's action. Try again with the connection down
     /// dials it again, as the terminal's own Retry does: the chat says it
@@ -1666,16 +1711,44 @@ class TerminalModel(
                         if (bitmap != null) main.post { if (chatWith?.pane == pane) keepThumb(key, bitmap) }
                     }
                 }
+                "chat_submission" -> {
+                    val receipt = org.json.JSONObject(value)
+                    main.post {
+                        val pending = pendingChatSubmission
+                        if (pending != null && pending.first == receipt.getString("request")) {
+                            pendingChatSubmission = null
+                            chatSubmitting = false
+                            if (receipt.getBoolean("accepted")) pending.second()
+                        }
+                    }
+                }
                 "chat_file" -> {
                     // Its picture decoded here, off the screen's thread.
                     val shown = ChatViews.file(value)
-                    if (shown != null) main.post { if (chatWith?.pane == shown.first) keepShown(shown.second) }
+                    if (shown != null) main.post {
+                        if (chatWith?.pane == shown.pane && chat?.binding == shown.binding) keepShown(shown.file)
+                    }
                 }
                 "chat" -> {
                     val parsed = ChatViews.parse(value)
                     // Only the chat on show: a late view of the one before
                     // is dropped.
-                    main.post { if (parsed != null && chatWith?.pane == parsed.pane) chat = parsed }
+                    main.post {
+                        if (parsed != null && chatWith?.pane == parsed.pane) {
+                            if (chat?.binding != parsed.binding) {
+                                chatShown.clear()
+                                chatShownLate.clear()
+                                chatShownKept.clear()
+                                chatFileAsked.clear()
+                                chatFileOpen = null
+                            }
+                            if (chat?.sessionKey != parsed.sessionKey) {
+                                parkChatFiles(chat)
+                                fileDraftKey(parsed)?.let { chatFiles.addAll(draftFiles.remove(it).orEmpty()) }
+                            }
+                            chat = parsed
+                        }
+                    }
                 }
                 "agent_waiting" -> main.post { AgentAlerts.waiting(context, host, value) }
                 "agent_resumed" -> main.post { AgentAlerts.resumed(context, host, value) }

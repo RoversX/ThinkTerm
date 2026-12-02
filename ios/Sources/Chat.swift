@@ -6,6 +6,8 @@ import SwiftUI
 // MARK: the chat as the core makes it (thinkterm_agent_chat::view::ChatView)
 
 struct ChatState: Decodable {
+    var binding: String?
+    var session_key: String?
     /// The pane the chat is with: a view of a chat shown before is told
     /// from one of the chat on show by it.
     var pane: Int
@@ -508,25 +510,33 @@ private struct SaysSidewaysScroll: ViewModifier {
 private let working = Color(red: 0.20, green: 0.78, blue: 0.35)
 private let waiting = Color(red: 1.0, green: 0.62, blue: 0.04)
 
+/// Whose rows the window holds back. The chat opened again, or another
+/// conversation bound to the pane (Soul's `/new`, `/resume`), starts it over:
+/// row ids from one conversation can come again in the next.
+private struct ChatHistoryScope: Equatable {
+    let subscription: UInt64?
+    let binding: String?
+}
+
 /// A cached transcript can arrive all at once. Measure one page initially;
 /// the existing Earlier button reveals the rest before asking the host.
 private struct ChatHistoryWindow {
     static let pageSize = 60
-    private var subscription: UInt64?
+    private var scope: ChatHistoryScope?
     private var hidden: Set<String> = []
     private var known: Set<String> = []
 
-    func displayed(_ rows: [ChatRow], subscription: UInt64?) -> ArraySlice<ChatRow> {
-        guard self.subscription == subscription, !known.isEmpty,
+    func displayed(_ rows: [ChatRow], scope: ChatHistoryScope) -> ArraySlice<ChatRow> {
+        guard self.scope == scope, !known.isEmpty,
               let kept = rows.firstIndex(where: { known.contains($0.id) }) else { return rows.suffix(Self.pageSize) }
         let start = hidden.isEmpty ? 0 : (rows.lastIndex(where: { hidden.contains($0.id) }).map { $0 + 1 } ?? 0)
         // A host can deliver more than one display page in a single prepend.
         return rows[max(start, kept - Self.pageSize)...]
     }
 
-    mutating func prime(_ rows: [ChatRow], subscription: UInt64?) {
-        let start = displayed(rows, subscription: subscription).startIndex
-        self.subscription = subscription
+    mutating func prime(_ rows: [ChatRow], scope: ChatHistoryScope) {
+        let start = displayed(rows, scope: scope).startIndex
+        self.scope = scope
         hidden = Set(rows[..<start].map(\.id))
         known = Set(rows.map(\.id))
     }
@@ -784,8 +794,8 @@ struct ChatPage: View {
             if case .text = row { return !writing.contains(row.id) }
             return true
         }
-        let subscription = feed.snapshot?.subscription
-        let rows = history.displayed(available, subscription: subscription)
+        let historyScope = ChatHistoryScope(subscription: feed.snapshot?.subscription, binding: chat?.binding)
+        let rows = history.displayed(available, scope: historyScope)
         let hasEarlier = rows.startIndex > 0 || chat?.more == true
         let first = rows.first?.id
         // Prepending more tool calls can replace the first fold or group.
@@ -1000,7 +1010,7 @@ struct ChatPage: View {
         .glassBar(edge: .bottom, spacing: 0, fading: Color.chromeBackdrop) { foot(chat) }
         .onChange(of: chat?.rows.map(\.id) ?? []) { _, ids in
             known.formUnion(ids)
-            history.prime(available, subscription: subscription)
+            history.prime(available, scope: historyScope)
             reveal.prime(chat?.rows ?? [])
             reveal.prune(Set(ids))
             if let saved = beforeEarlier, saved.first != first, anchor == nil && endRow == nil {
@@ -1011,7 +1021,7 @@ struct ChatPage: View {
             if loading == false && beforeEarlier?.first == first { beforeEarlier = nil }
         }
         .onChange(of: feed.snapshot?.subscription) { _, subscription in
-            history.prime(available, subscription: subscription)
+            history.prime(available, scope: ChatHistoryScope(subscription: subscription, binding: chat?.binding))
             if subscription != nil { followLatest() }
         }
         .task(id: RevealWanted(replies: replies, writing: writing, wakes: reveal.wakes, paused: dragging)) {
@@ -1029,7 +1039,7 @@ struct ChatPage: View {
             reveal.rest()
         }
         .onAppear {
-            history.prime(available, subscription: subscription)
+            history.prime(available, scope: historyScope)
             known.formUnion(chat?.rows.map(\.id) ?? [])
             reveal.prime(chat?.rows ?? [])
         }
@@ -1254,7 +1264,7 @@ struct ChatPage: View {
         .sheet(isPresented: $showContext) {
             ContextSheet(feed: feed) {
                 showContext = false
-                model.chatCommand("/compact")
+                model.chatCommand("/compact", binding: feed.chat?.binding)
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -1403,8 +1413,10 @@ struct ChatPage: View {
                 ChatComposer(
                     model: model,
                     pane: feed.with?.pane ?? -1,
+                    binding: chat?.binding,
+                    sessionKey: chat?.session_key,
                     placeholder: chat?.placeholder ?? "",
-                    canSend: chat?.can_send == true,
+                    canSend: chat?.can_send == true && !feed.submitting,
                     canStop: chat?.can_stop == true,
                     canAttach: chat?.can_attach == true,
                     menu: chat?.model,
@@ -1414,6 +1426,7 @@ struct ChatPage: View {
                     onSent: followLatest
                 )
                 .equatable()
+                .id("\(feed.with?.pane ?? -1)/\(chat?.session_key ?? chat?.binding ?? "")")
             }
             .animation(.snappy(duration: 0.24), value: chat?.ask?.id)
             .animation(.snappy(duration: 0.24), value: chat?.problem?.text)
@@ -1788,6 +1801,9 @@ private struct ContextSheet: View {
 private struct ChatComposer: View, Equatable {
     let model: TerminalModel
     let pane: Int
+    let binding: String?
+    let sessionKey: String?
+    private var draftKey: String { "\(pane)/\(sessionKey ?? binding ?? "")" }
     let placeholder: String
     let canSend: Bool
     let canStop: Bool
@@ -1813,14 +1829,14 @@ private struct ChatComposer: View, Equatable {
     @Environment(\.chatTextScale) private var scale
 
     static func == (a: ChatComposer, b: ChatComposer) -> Bool {
-        a.model === b.model && a.pane == b.pane && a.placeholder == b.placeholder && a.canSend == b.canSend && a.canStop == b.canStop
+        a.model === b.model && a.pane == b.pane && a.binding == b.binding && a.sessionKey == b.sessionKey && a.placeholder == b.placeholder && a.canSend == b.canSend && a.canStop == b.canStop
             && a.canAttach == b.canAttach && a.menu == b.menu && a.commands == b.commands && a.files == b.files
             && a.notice == b.notice
     }
 
     var body: some View {
         field
-            .onAppear { if text.isEmpty { text = model.chatDrafts[pane] ?? "" } }
+            .onAppear { if text.isEmpty { text = model.chatDrafts[draftKey] ?? "" } }
             .onAppear { KeyboardReturn.watch() }
             .onChange(of: text) { was, now in
                 // Return on a keyboard sends, as on the desktop; Shift+Return
@@ -1830,7 +1846,7 @@ private struct ChatComposer: View, Equatable {
                 if Self.returnTyped(was, now) && GCKeyboard.coalesced != nil {
                     sendOnReturn(was: was, now: now, tries: 4)
                 }
-                model.chatDrafts[pane] = now.isEmpty ? nil : now
+                model.chatDrafts[draftKey] = now.isEmpty ? nil : now
             }
             .onChange(of: notice?.seq) { _, _ in
                 if let kept = notice?.kept, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = kept }
@@ -1847,6 +1863,7 @@ private struct ChatComposer: View, Equatable {
             }
             .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 guard case .success(let urls) = result else { return }
+                guard model.chatWith?.pane == pane, model.chatFeed.chat?.binding == binding else { return }
                 for url in urls { model.chatAttach(copying: url) }
             }
     }
@@ -1928,8 +1945,18 @@ private struct ChatComposer: View, Equatable {
     }
 
     private func send(_ said: String) {
-        model.chatSend(said.trimmingCharacters(in: .whitespacesAndNewlines))
-        text = ""
+        let original = text
+        model.chatDrafts[draftKey] = original
+        model.chatSend(said.trimmingCharacters(in: .whitespacesAndNewlines), binding: binding) {
+            clearSentDraft(original)
+        }
+    }
+
+    private func clearSentDraft(_ original: String) {
+        if text == original {
+            text = ""
+            if model.chatDrafts[draftKey] == original { model.chatDrafts.removeValue(forKey: draftKey) }
+        }
         onSent()
         sent += 1
     }
@@ -1973,10 +2000,9 @@ private struct ChatComposer: View, Equatable {
     /// followed by more is put in the field for it.
     private func pick(_ command: ChatCommand, from: String.Index) {
         if command.args == nil && from == text.startIndex {
-            model.chatCommand(command.name)
-            text = ""
-            onSent()
-            sent += 1
+            let original = text
+            model.chatDrafts[draftKey] = original
+            model.chatCommand(command.name, binding: binding) { clearSentDraft(original) }
         } else {
             text = String(text[..<from]) + command.name + " "
             typing = true
@@ -1987,7 +2013,7 @@ private struct ChatComposer: View, Equatable {
     /// stopped without giving up what was typed.
     private var stopButton: some View {
         Button {
-            model.chatInterrupt()
+            model.chatInterrupt(binding: binding)
             sent += 1
         } label: {
             Image(systemName: "stop.fill")
@@ -2005,7 +2031,7 @@ private struct ChatComposer: View, Equatable {
     private func sendButton(canSend: Bool, stop: Bool) -> some View {
         Button {
             if stop {
-                model.chatInterrupt()
+                model.chatInterrupt(binding: binding)
                 sent += 1
             } else {
                 send(text)
@@ -2064,7 +2090,10 @@ private struct ChatComposer: View, Equatable {
             }
             let named = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             let name = KeyBar.stamped("Photo", KeyBar.pictureExtension(data, else: named))
-            await MainActor.run { model.chatAttach(name: name, data: data, image: true) }
+            await MainActor.run {
+                guard model.chatWith?.pane == pane, model.chatFeed.chat?.binding == binding else { return }
+                model.chatAttach(name: name, data: data, image: true)
+            }
         }
     }
 
@@ -2091,7 +2120,7 @@ private struct ChatComposer: View, Equatable {
         .sensoryFeedback(.selection, trigger: menu.label)
         .accessibilityLabel("\(tr("chat.model")): \(menu.label)")
         .sheet(isPresented: $pickingModel) {
-            ModelSheet(menu: menu) { id, effort in model.chatSetModel(id, effort: effort) }
+            ModelSheet(menu: menu) { id, effort in model.chatSetModel(id, effort: effort, binding: binding) }
         }
     }
 }
@@ -4189,9 +4218,9 @@ struct QuestionPicks: View {
     private var instant: Bool { questions.count == 1 && !questions[0].multi }
     private var ready: Bool { questions.indices.allSatisfy { !(picks[$0] ?? []).isEmpty } }
     /// Each question's picks, in the order it offers them.
-    private var answers: [String] {
+    private var answers: [[String]] {
         questions.enumerated().map { at, question in
-            question.options.map(\.label).filter { (picks[at] ?? []).contains($0) }.joined(separator: ", ")
+            question.options.map(\.label).filter { (picks[at] ?? []).contains($0) }
         }
     }
 
@@ -4238,7 +4267,7 @@ struct QuestionPicks: View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return Button {
             if instant {
-                model.chatAnswerQuestions(ask: ask.id, answers: [option.label])
+                model.chatAnswerQuestions(ask: ask.id, answers: [[option.label]])
                 return
             }
             var now = picks[at] ?? []

@@ -3,7 +3,9 @@
 //! Blocking, with the reading and writing halves on threads of their own.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
+#[cfg(any(feature = "host", test))]
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,15 +17,15 @@ const MAX_HEAD: usize = 16 << 10;
 /// How long connecting and the handshake may take.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-pub struct Reader {
-    stream: BufReader<UnixStream>,
+pub struct Reader<S = UnixStream> {
+    stream: BufReader<S>,
     /// A message whose frames are still coming, while a control frame came
     /// between them.
     partial: Option<Vec<u8>>,
 }
 
-pub struct Writer {
-    stream: UnixStream,
+pub struct Writer<S = UnixStream> {
+    stream: S,
     state: u64,
 }
 
@@ -33,12 +35,29 @@ pub enum Message {
     Close,
 }
 
+#[cfg(any(feature = "host", test))]
 pub fn connect(path: &Path) -> io::Result<(Reader, Writer)> {
     let stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(HANDSHAKE))?;
     stream.set_write_timeout(Some(HANDSHAKE))?;
+    let (r, w) = handshake(stream.try_clone()?, stream)?;
+    r.stream.get_ref().set_read_timeout(None)?;
+    w.stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    Ok((r, w))
+}
+
+/// The same framing on the authenticated, loopback Soul gateway.
+pub(super) fn tcp(stream: TcpStream) -> io::Result<(Reader<TcpStream>, Writer<TcpStream>)> {
+    stream.set_read_timeout(Some(HANDSHAKE))?;
+    stream.set_write_timeout(Some(HANDSHAKE))?;
+    let (r, w) = handshake(stream.try_clone()?, stream)?;
+    r.stream.get_ref().set_read_timeout(None)?;
+    Ok((r, w))
+}
+
+fn handshake<S: Read + Write>(stream: S, write: S) -> io::Result<(Reader<S>, Writer<S>)> {
     let mut writer = Writer {
-        stream: stream.try_clone()?,
+        stream: write,
         state: seed(),
     };
     let mut key = [0u8; 16];
@@ -75,9 +94,6 @@ pub fn connect(path: &Path) -> io::Result<(Reader, Writer)> {
             format!("not a WebSocket: {}", String::from_utf8_lossy(status).trim()),
         ));
     }
-    let stream = reader.get_ref();
-    stream.set_read_timeout(None)?;
-    writer.stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     Ok((
         Reader {
             stream: reader,
@@ -87,7 +103,7 @@ pub fn connect(path: &Path) -> io::Result<(Reader, Writer)> {
     ))
 }
 
-impl Writer {
+impl<S: Write> Writer<S> {
     pub fn text(&mut self, text: &str) -> io::Result<()> {
         self.frame(0x1, text.as_bytes())
     }
@@ -96,6 +112,7 @@ impl Writer {
         self.frame(0xA, payload)
     }
 
+    #[cfg(any(feature = "host", test))]
     pub fn close(&mut self) -> io::Result<()> {
         // 1000: a normal close.
         self.frame(0x8, &1000u16.to_be_bytes())
@@ -133,7 +150,7 @@ impl Writer {
     }
 }
 
-impl Reader {
+impl<S: Read> Reader<S> {
     /// The next whole message.
     pub fn next(&mut self) -> io::Result<Message> {
         loop {

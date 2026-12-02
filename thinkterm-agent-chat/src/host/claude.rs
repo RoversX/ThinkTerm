@@ -1247,7 +1247,7 @@ impl Chat {
                 let model = (Some(&model) != current.as_ref() && !model.is_empty()).then_some(model);
                 enqueue(&self.link, json!({ "op": "model", "model": model, "effort": effort }));
             }
-            Op::Answer { ask, choice, answers } => self.answer(&ask, choice, answers)?,
+            Op::Answer { ask, choice, answers, .. } => self.answer(&ask, choice, answers)?,
             Op::Older => self.older()?,
             // Open is answered where ops are read (`read_ops`).
             Op::Install | Op::Reload | Op::Open { .. } => {}
@@ -2875,9 +2875,9 @@ mod tests {
         assert_eq!(ask.questions[0].options[1].label, "Blue");
         assert_eq!(ask.choices, [Choice::Accept, Choice::Decline]);
         // Not every question answered: refused, nothing handed on.
-        chat.op(Op::Answer { ask: "toolu_9".into(), choice: Choice::Accept, answers: vec![] }).unwrap();
+        chat.op(Op::Answer { ask: "toolu_9".into(), choice: Choice::Accept, answers: vec![], selections: vec![] }).unwrap();
         assert!(lock(&link).answers.is_empty());
-        chat.op(Op::Answer { ask: "toolu_9".into(), choice: Choice::Accept, answers: vec!["Blue".into()] }).unwrap();
+        chat.op(Op::Answer { ask: "toolu_9".into(), choice: Choice::Accept, answers: vec!["Blue".into()], selections: vec![] }).unwrap();
         assert_eq!(take_answer(&link, "toolu_9", Duration::ZERO), json!({"answer": {"behavior": "allow", "answers": {"Which color?": "Blue"}}}));
         chat.event("c1", &json!({"t": "resolved", "key": "toolu_9"}), &t).unwrap();
         assert!(lines(&buffer).iter().any(|ev| matches!(ev, Ev::Resolved { id } if id == "toolu_9")));
@@ -2892,16 +2892,16 @@ mod tests {
         chat.event("c1", &json!({"t": "ask", "key": "toolu_3", "tool": "Bash", "held": false, "input": {"command": "rm -rf build"}}), &t).unwrap();
         let ask = lines(&buffer).into_iter().find_map(|ev| match ev { Ev::Ask { ask } => Some(ask), _ => None }).unwrap();
         assert!(ask.choices.is_empty(), "no choices: the client points at the terminal");
-        chat.op(Op::Answer { ask: "toolu_3".into(), choice: Choice::Accept, answers: vec![] }).unwrap();
+        chat.op(Op::Answer { ask: "toolu_3".into(), choice: Choice::Accept, answers: vec![], selections: vec![] }).unwrap();
         assert!(lock(&link).answers.is_empty());
         // A question takes no "for this session".
         chat.event("c1", &json!({"t": "ask", "key": "q1", "tool": "AskUserQuestion", "held": true, "input": {"questions": [
             {"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]}}), &t).unwrap();
-        chat.op(Op::Answer { ask: "q1".into(), choice: Choice::AcceptForSession, answers: vec![] }).unwrap();
+        chat.op(Op::Answer { ask: "q1".into(), choice: Choice::AcceptForSession, answers: vec![], selections: vec![] }).unwrap();
         assert!(lock(&link).answers.is_empty());
         // Held, with rules to remember: three choices; a session yes says so.
         chat.event("c1", &json!({"t": "ask", "key": "toolu_4", "tool": "Bash", "held": true, "remember": true, "input": {"command": "make"}}), &t).unwrap();
-        chat.op(Op::Answer { ask: "toolu_4".into(), choice: Choice::AcceptForSession, answers: vec![] }).unwrap();
+        chat.op(Op::Answer { ask: "toolu_4".into(), choice: Choice::AcceptForSession, answers: vec![], selections: vec![] }).unwrap();
         assert_eq!(take_answer(&link, "toolu_4", Duration::ZERO)["answer"], json!({"behavior": "allow", "session": true}));
     }
 

@@ -205,6 +205,8 @@ import androidx.compose.foundation.layout.navigationBars
 // MARK: the chat as the core makes it (thinkterm_agent_chat::view::ChatView)
 
 data class ChatView(
+    val binding: String? = null,
+    val sessionKey: String? = null,
     /// The pane the chat is with: a view of a chat shown before is told
     /// from one of the chat on show by it.
     val pane: Int,
@@ -442,6 +444,8 @@ object ChatViews {
     fun parse(json: String): ChatView? = runCatching {
         val o = JSONObject(json)
         ChatView(
+            binding = o.optStringOrNull("binding"),
+            sessionKey = o.optStringOrNull("session_key"),
             pane = o.optInt("pane", -1),
             agent = o.optString("agent"),
             title = o.optString("title"),
@@ -598,14 +602,16 @@ object ChatViews {
 
     /// A file the host showed ("chat_file"): the pane it is for, and the
     /// file, its picture decoded (off the screen's thread).
-    fun file(json: String): Pair<Int, ChatShownFile>? = runCatching {
+    data class FileReply(val pane: Int, val binding: String?, val file: ChatShownFile)
+
+    fun file(json: String): FileReply? = runCatching {
         val o = JSONObject(json)
         val f = o.getJSONObject("file")
         val picture = f.optStringOrNull("picture")?.let { data ->
             val bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT)
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
         }
-        o.getInt("pane") to ChatShownFile(
+        FileReply(o.getInt("pane"), o.optStringOrNull("binding"), ChatShownFile(
             path = f.optString("path"),
             name = f.optString("name"),
             size = f.optString("size"),
@@ -618,7 +624,7 @@ object ChatViews {
             blocks = blocks(f.optJSONArray("blocks")),
             picture = picture,
             note = f.optStringOrNull("note"),
-        )
+        ))
     }.getOrNull()
 
     private fun body(b: JSONObject): FoldBody? = when (b.optString("t")) {
@@ -1211,7 +1217,9 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             Appearing(target.pane, chat?.problem) { ProblemCard(it, model, backdrop, dark) }
             Appearing(target.pane, chat?.outdated) { OutdatedCard(it, model, backdrop, dark) }
             Appearing(target.pane, chat?.ask) { AskCard(it, model, backdrop, dark, onTerminal = { model.closeChat() }) }
-            ChatField(chat, target, model, backdrop, dark, onSend = { follow = true })
+            key(target.pane, chat?.sessionKey ?: chat?.binding) {
+                ChatField(chat, target, model, backdrop, dark, onSend = { follow = true })
+            }
         }
     }
 }
@@ -2428,7 +2436,7 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
                                 // Answered only in the terminal: read here, not picked.
                                 .clickable(enabled = ask.choices.isNotEmpty(), role = Role.Button) {
                                     if (instant) {
-                                        model.chatAnswerQuestions(ask.id, listOf(option.label))
+                                        model.chatAnswerQuestions(ask.id, listOf(listOf(option.label)))
                                     } else {
                                         val now = picks[at]
                                         val next = when {
@@ -2498,7 +2506,7 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
                     .clickable(enabled = ready) {
                         if (asking) {
                             val answers = ask.questions.mapIndexed { at, q ->
-                                q.options.map { it.label }.filter { it in picks[at] }.joinToString(", ")
+                                q.options.map { it.label }.filter { it in picks[at] }
                             }
                             model.chatAnswerQuestions(ask.id, answers)
                         } else {
@@ -3015,13 +3023,14 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val view = LocalView.current
-    var field by remember(target.pane) {
-        val kept = model.chatDrafts[target.pane].orEmpty()
+    val draftKey = "${target.pane}/${(chat?.sessionKey ?: chat?.binding).orEmpty()}"
+    var field by remember(draftKey) {
+        val kept = model.chatDrafts[draftKey].orEmpty()
         mutableStateOf(TextFieldValue(kept, TextRange(kept.length)))
     }
     val text = field.text
-    LaunchedEffect(target.pane, text) {
-        if (text.isEmpty()) model.chatDrafts.remove(target.pane) else model.chatDrafts[target.pane] = text
+    LaunchedEffect(draftKey, text) {
+        if (text.isEmpty()) model.chatDrafts.remove(draftKey) else model.chatDrafts[draftKey] = text
     }
     // What the core did not send (a command only the terminal takes) comes
     // back, to be put right or sent again as words.
@@ -3037,21 +3046,25 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     // What is picked goes when all of it is there.
     val waiting = files.any { it.path == null && it.error == null }
     val ready = files.any { it.path != null }
-    val canSend = chat?.canSend == true && !waiting && (text.isNotBlank() || ready)
+    val canSend = chat?.canSend == true && !model.chatSubmitting && !waiting && (text.isNotBlank() || ready)
     val working = chat?.canStop == true
     val stop = working && text.isBlank() && files.isEmpty()
     val offer = remember(chat?.commands, text) { offerFor(chat?.commands.orEmpty(), text) }
     // What was offered stays on show while it goes.
     var lastOffer by remember { mutableStateOf<Offer?>(null) }
     if (offer != null) lastOffer = offer
-    val emptied = {
-        field = TextFieldValue("")
+    val emptied = { original: String ->
+        if (field.text == original) {
+            field = TextFieldValue("")
+            if (model.chatDrafts[draftKey] == original) model.chatDrafts.remove(draftKey)
+        }
         onSend()
     }
     val send = { said: String ->
         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        model.chatSend(said.trim())
-        emptied()
+        val original = field.text
+        model.chatDrafts[draftKey] = original
+        model.chatSend(said.trim(), chat?.binding) { emptied(original) }
     }
     // Whether `said` can go now, read when asked: a key comes between
     // compositions, when what was read above may be a frame old.
@@ -3059,14 +3072,15 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         val now = model.chatFiles
         val held = now.any { it.path == null && it.error == null }
         val picked = now.any { it.path != null }
-        return model.chat?.canSend == true && !held && (said.isNotBlank() || picked)
+        return model.chat?.canSend == true && !model.chatSubmitting && !held && (said.isNotBlank() || picked)
     }
     val pick = { command: ChatCommand, from: Int ->
         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (command.args == null && from == 0) {
             // One that runs as it is goes now, as typed.
-            model.chatCommand(command.name)
-            emptied()
+            val original = field.text
+            model.chatDrafts[draftKey] = original
+            model.chatCommand(command.name, chat?.binding) { emptied(original) }
         } else {
             val next = text.substring(0, from) + command.name + " "
             field = TextFieldValue(next, TextRange(next.length))
@@ -3163,13 +3177,13 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                 ) {
                     StopButton(dark) {
                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        model.chatInterrupt()
+                        model.chatInterrupt(chat?.binding)
                     }
                 }
                 SendButton(stop, canSend, dark) {
                     if (stop) {
                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        model.chatInterrupt()
+                        model.chatInterrupt(chat?.binding)
                     } else {
                         send(text)
                     }
@@ -3897,6 +3911,7 @@ private enum class ModelPage { ROOT, MODELS, EFFORTS }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModelSheet(menu: ChatModelMenu, model: TerminalModel, dark: Boolean, onPicked: () -> Unit = {}, onDismiss: () -> Unit) {
+    val binding = remember { model.chat?.binding }
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val view = LocalView.current
@@ -4000,7 +4015,7 @@ private fun ModelSheet(menu: ChatModelMenu, model: TerminalModel, dark: Boolean,
                                     val kept = effort?.id?.takeIf { e -> choice.efforts.any { it.id == e } }
                                     picked = choice.id
                                     pickedEffort = kept
-                                    model.chatSetModel(choice.id, kept)
+                                    model.chatSetModel(choice.id, kept, binding)
                                 }
                                 page = ModelPage.ROOT
                             }
@@ -4011,7 +4026,7 @@ private fun ModelSheet(menu: ChatModelMenu, model: TerminalModel, dark: Boolean,
                                 tick()
                                 if (chosen != null && option.id != effort?.id) {
                                     pickedEffort = option.id
-                                    model.chatSetModel(chosen.id, option.id)
+                                    model.chatSetModel(chosen.id, option.id, binding)
                                 }
                                 pickedAny = true
                                 page = ModelPage.ROOT

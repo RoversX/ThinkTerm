@@ -28,6 +28,7 @@ pub(super) fn named(programs: &[&str]) -> Vec<(u32, Vec<u8>)> {
 }
 
 /// A process's parent.
+#[cfg(feature = "host")]
 pub(super) fn parent(pid: u32) -> Option<u32> {
     info(pid).map(|info| info.pbi_ppid)
 }

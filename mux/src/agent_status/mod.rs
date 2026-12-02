@@ -21,6 +21,8 @@
 //! predicate is the whole no-double-detection story.
 
 pub mod contract;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod soul;
 pub mod engine;
 mod hysteresis;
 pub mod identify;
@@ -368,6 +370,8 @@ pub fn reload_rules() -> usize {
 /// silent path is safe only because the PaneRemoved PDU itself follows
 /// on the same dispatch channel; do not add further silent mutations.
 fn evict_pane(pane_id: PaneId) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    soul::forget(pane_id);
     identify::forget_pane(pane_id);
     LAST_EVAL.lock().remove(&pane_id);
     REPORT_FILERS.lock().remove(&pane_id);
@@ -523,9 +527,20 @@ fn evaluate_pane(pane: &dyn Pane) -> bool {
     //       claude once stops being classified the moment claude is gone,
     //       and `cat` output can no longer impersonate a permission
     //       prompt.
-    let process_agent = identify::identify_by_process(pane);
-    let process_backed = process_agent.is_some();
     let leader = identify::leader_path(pane);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let native_soul = if leader.as_deref().and_then(|p| std::path::Path::new(p).file_name())
+        == Some(std::ffi::OsStr::new("soul")) && pane.root_process_id().is_some() {
+        soul::state(pane_id, pane.foreground_process_group())
+    } else {
+        soul::forget(pane_id);
+        None
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let native_soul: Option<(String, AgentState)> = None;
+    let process_agent = identify::identify_by_process(pane)
+        .or_else(|| native_soul.as_ref().map(|_| "soul".to_owned()));
+    let process_backed = process_agent.is_some();
 
     // OSC 7501. A return from another process group to the shell ends that
     // program's reports. The shell can itself be running a builtin or a
@@ -759,7 +774,7 @@ fn evaluate_pane(pane: &dyn Pane) -> bool {
     // Phase 2, no lock: the screen read and the manifest scan -- unless the
     // program has said where it is, which no screen rule can overrule.
     let (verdict, fresh_cache) = match reused_verdict {
-        _ if report_state.is_some() => (CachedVerdict::NoMatch, None),
+        _ if report_state.is_some() || agent_id == "soul" => (CachedVerdict::NoMatch, None),
         Some(verdict) => (verdict, None),
         None => {
             let screen = read_screen_tail(pane);
@@ -837,20 +852,21 @@ fn evaluate_pane(pane: &dyn Pane) -> bool {
         }
     }
 
-    let (state, evidence) = match verdict {
+    let (state, evidence) = match (native_soul.as_ref(), verdict) {
+        (Some((_, state)), _) => (*state, AgentEvidence::Report),
         _ if report_state.is_some() => (
             report_state.unwrap_or(AgentState::Idle),
             AgentEvidence::Report,
         ),
-        CachedVerdict::State(state) => (state, AgentEvidence::Screen),
-        CachedVerdict::Freeze => match previous_state {
+        (_, CachedVerdict::State(state)) => (state, AgentEvidence::Screen),
+        (_, CachedVerdict::Freeze) => match previous_state {
             Some(state) => (state, AgentEvidence::Screen),
             None => match contract_state {
                 Some(state) => (state, AgentEvidence::Contract),
                 None => (AgentState::Idle, AgentEvidence::Fallback),
             },
         },
-        CachedVerdict::NoMatch => match contract_state {
+        (_, CachedVerdict::NoMatch) => match contract_state {
             Some(state) => (state, AgentEvidence::Contract),
             None => (AgentState::Idle, AgentEvidence::Fallback),
         },
@@ -895,6 +911,9 @@ fn evaluate_pane(pane: &dyn Pane) -> bool {
         _ => {
             record.session_id = None;
         }
+    }
+    if let Some((key, _)) = &native_soul {
+        record.session_id = Some(key.clone());
     }
     // Guarded transitions keep publishing the held state until the raw
     // observation proves stable; the first classification is never held.

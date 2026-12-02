@@ -78,3 +78,6 @@ winapi = { workspace=true, features = [
 [dev-dependencies]
 k9.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+thinkterm-agent-chat = { workspace = true, features = ["soul-status"] }

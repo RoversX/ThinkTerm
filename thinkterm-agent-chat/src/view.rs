@@ -47,6 +47,8 @@ pub struct Chat {
     /// view of the chat before from one of the chat it shows.
     pane: u32,
     agent: String,
+    binding: Option<String>,
+    session_key: Option<String>,
     title: Option<String>,
     guessed: bool,
     items: Vec<Item>,
@@ -160,6 +162,10 @@ pub struct ChatView {
     pub pane: u32,
     /// The agent's name as people know it: "Codex".
     pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
     /// The conversation's own name, or "".
     pub title: String,
     /// `connecting`, `working`, `idle`, `blocked`, `problem`.
@@ -588,6 +594,10 @@ impl Chat {
 
     pub fn line_change(&mut self, line: &str) -> Option<ViewChange> {
         let ev = serde_json::from_str::<Ev>(line.trim()).ok()?;
+        Some(self.event_change(ev))
+    }
+
+    pub fn event_change(&mut self, ev: Ev) -> ViewChange {
         // Replacing an existing reply during a turn leaves earlier rows and
         // their copy buttons intact. Its first timestamp needs a snapshot.
         let change = match (&ev, self.items.last()) {
@@ -600,7 +610,7 @@ impl Chat {
         self.apply(ev);
         // A Worked note may have put the history over its limit. Replacing
         // the tail then also trims the head and changes the older-page flag.
-        Some(if self.items.len() == previous_len { change } else { ViewChange::Snapshot })
+        if self.items.len() == previous_len { change } else { ViewChange::Snapshot }
     }
 
     /// After a burst consisting solely of `LastReply` changes, lay out just
@@ -617,8 +627,27 @@ impl Chat {
         Some(ReplyUpdate { row: self.row(item, false)?, writing: self.writing.contains(id), limits })
     }
 
+    pub fn binding(&self) -> Option<&str> {
+        self.binding.as_deref()
+    }
+
     pub fn apply(&mut self, ev: Ev) {
         match ev {
+            Ev::RemoveItems { ids } => {
+                let removed: HashSet<_> = ids.into_iter().collect();
+                self.items.retain(|item| !removed.contains(item.id()));
+                self.writing.retain(|id| !removed.contains(id));
+                self.times.retain(|id, _| !removed.contains(id));
+            }
+            Ev::Submission { .. } => {}
+            Ev::Unconfirmed => self.notify(tr("chat-submission-unconfirmed")),
+            Ev::Binding { id, session_key } => {
+                if self.binding.as_ref() != Some(&id) {
+                    *self = Self::new(self.pane, &self.agent);
+                    self.binding = Some(id);
+                }
+                self.session_key = session_key;
+            }
             Ev::Hello {
                 agent,
                 title,
@@ -1044,6 +1073,10 @@ impl Chat {
         self.more && !self.loading_older
     }
 
+    pub fn draft_kept(&mut self) {
+        self.notify(tr("chat-draft-kept"));
+    }
+
     fn notify(&mut self, text: String) {
         self.notify_keeping(text, None);
     }
@@ -1180,7 +1213,9 @@ impl Chat {
             }),
             placeholder: tr_args("chat-placeholder", &args),
             pane: self.pane,
-            can_send: self.problem.is_none(),
+            binding: self.binding.clone(),
+            session_key: self.session_key.clone(),
+            can_send: self.problem.is_none() && (self.agent != "soul" || (self.binding.is_some() && self.connected())),
             can_stop: self.problem.is_none() && self.state == Some(AgentState::Working),
             can_attach: self.problem.is_none() && self.protocol >= 2,
             commands: self.command_views(),
@@ -1254,7 +1289,7 @@ impl Chat {
     /// Something said while it works goes into the turn under way. Claude
     /// Code's bridge hands it over once the turn ends instead.
     fn agent_steers(&self) -> bool {
-        self.agent != "claude"
+        !matches!(self.agent.as_str(), "claude" | "soul")
     }
 
     /// `id` is said now: noted as said while the agent worked, if it does.
@@ -2785,6 +2820,19 @@ mod tests {
             target: target.into(),
             path: None,
         }
+    }
+
+    #[test]
+    fn switching_a_native_binding_drops_held_messages_and_the_old_transcript() {
+        let mut chat = Chat::new(2, "soul");
+        chat.apply(Ev::Binding { id: "a".into(), session_key: Some("session-a".into()) });
+        chat.apply(Ev::History { items: vec![Item::Text {id:"one".into(),text:"first".into()}], more: false, reset: true });
+        let id = chat.sending("for the first conversation", &[]).unwrap();
+        chat.hold(&id);
+        chat.apply(Ev::Binding { id: "b".into(), session_key: Some("session-b".into()) });
+        assert!(chat.view().rows.is_empty());
+        assert!(chat.take_held().is_empty());
+        assert_eq!(chat.view().binding.as_deref(),Some("b"));
     }
 
     #[test]

@@ -17,7 +17,8 @@ publish = false
 [features]
 default = []
 view = ["dep:pulldown-cmark", "dep:thinkterm-i18n"]
-host = ["dep:libc", "dep:image", "dep:base64", "dep:thinkterm-syntax"]
+soul-status = ["dep:libc"]
+host = ["soul-status", "dep:image", "dep:base64", "dep:thinkterm-syntax"]
 
 [dependencies]
 anyhow.workspace = true

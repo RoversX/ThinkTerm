@@ -5435,6 +5435,7 @@ dependencies = [
  "termwiz 0.24.0",
  "termwiz-funcs",
  "textwrap",
+ "thinkterm-agent-chat",
  "thinkterm-proto",
  "thinkterm-reverse-access",
  "thiserror 1.0.69",

@@ -292,6 +292,9 @@ pub enum Cmd {
     },
     /// The chat with the agent in a pane (`Core::chat_*`).
     Chat(ChatCmd),
+    /// The conversation the shell was showing when the person acted.
+    ChatAction(Option<String>, ChatCmd),
+    ChatSubmit { request: String, binding: String, text: String, attachments: Vec<thinkterm_agent_chat::Attachment> },
 }
 
 /// What the shell asks of the chat on show.
@@ -313,6 +316,7 @@ pub enum ChatCmd {
         ask: String,
         choice: String,
         answers: Vec<String>,
+        selections: Vec<Vec<String>>,
     },
     Interrupt,
     Older,
@@ -474,6 +478,7 @@ struct State {
     /// Openings of a chat's channel so far: each is numbered, and only the
     /// latest one's lines count.
     chat_openings: u64,
+    pending_submission: Option<String>,
     /// Chats left a while ago, newest last.
     chats_kept: Vec<KeptChat>,
     /// The chat's channel ended by itself: when it is opened again, how
@@ -612,6 +617,7 @@ impl State {
             views_dirty: Rc::new(Cell::new(true)),
             chat: None,
             chat_openings: 0,
+            pending_submission: None,
             chats_kept: Vec::new(),
             chat_redial_at: None,
             chat_redial_wait: CHAT_REDIAL_FIRST,
@@ -832,7 +838,51 @@ impl State {
         }
     }
 
+    fn publish_submission(&self, request: &str, accepted: bool) {
+        let result = serde_json::json!({"request": request, "accepted": accepted});
+        self.notify.on_published("chat_submission".into(), result.to_string());
+    }
+
+    fn end_submission(&mut self, accepted: bool) {
+        if let Some(request) = self.pending_submission.take() {
+            self.publish_submission(&request, accepted);
+        }
+    }
+
+    fn chat_accepts(&self, binding: Option<&str>) -> bool {
+        self.chat.as_ref().is_some_and(|c| c.model.binding() == binding &&
+            (c.agent != "soul" || (binding.is_some_and(|id| !id.is_empty()) && c.model.connected())))
+    }
+
+    fn chat_submit(&mut self, request: String, binding: String, text: String, attachments: Vec<thinkterm_agent_chat::Attachment>) {
+        if !self.chat_accepts(Some(&binding)) || self.pending_submission.is_some() {
+            self.publish_submission(&request, false);
+            if let Some(chat) = self.chat.as_mut() {
+                chat.model.draft_kept();
+                self.publish_chat();
+            }
+            return;
+        }
+        let chat = self.chat.as_mut().expect("matching chat");
+        if attachments.is_empty() && !chat.model.may_send(&text) {
+            self.publish_submission(&request, false);
+            self.publish_chat();
+            return;
+        }
+        // Keep the editor's draft until the host confirms this exact request.
+        let row = chat.model.sending(&text, &attachments);
+        if self.chat_op_with_request(ChatOp::Send { text, attachments }, Some(&request)) {
+            self.pending_submission = Some(request);
+            self.chat.as_mut().unwrap().model.sent_as(row);
+        } else {
+            self.publish_submission(&request, false);
+            self.chat_ended(false, "chat channel closed before sending");
+        }
+        self.publish_chat();
+    }
+
     fn chat_cmd(&mut self, cmd: ChatCmd) {
+        if matches!(cmd, ChatCmd::Open { .. } | ChatCmd::Close) { self.end_submission(false); }
         match cmd {
             ChatCmd::Open { pane, agent, subscription } => {
                 if let Some(chat) = self.chat.take() {
@@ -902,13 +952,13 @@ impl State {
             ChatCmd::SetModel { model, effort } => {
                 self.chat_op_or_end(ChatOp::SetModel { model, effort });
             }
-            ChatCmd::Answer { ask, choice, answers } => {
+            ChatCmd::Answer { ask, choice, answers, selections } => {
                 let choice = match choice.as_str() {
                     "accept" => ChatChoice::Accept,
                     "accept_for_session" => ChatChoice::AcceptForSession,
                     _ => ChatChoice::Decline,
                 };
-                self.chat_op_or_end(ChatOp::Answer { ask, choice, answers });
+                self.chat_op_or_end(ChatOp::Answer { ask, choice, answers, selections });
             }
             ChatCmd::Interrupt => {
                 self.chat_op_or_end(ChatOp::Interrupt);
@@ -995,6 +1045,7 @@ impl State {
     /// reconnecting meanwhile -- unless its bridge said what is wrong,
     /// which a new channel would only say again, or it was tried enough.
     fn chat_ended(&mut self, missing: bool, reason: &str) {
+        self.end_submission(false);
         let Some(chat) = self.chat.as_mut() else {
             return;
         };
@@ -1035,6 +1086,7 @@ impl State {
     /// failed for good, or was tried enough): a chat said as reconnecting
     /// says it was cut off, and a tap tries again.
     fn chat_off(&mut self, reason: &str) {
+        self.end_submission(false);
         self.chat_redial_at = None;
         self.forget_kept_channels();
         if let Some(chat) = self.chat.as_mut() {
@@ -1076,6 +1128,14 @@ impl State {
     /// it is there at once. One still connecting is not kept going: a load
     /// the bridge would make by itself is for a chat on show only.
     fn keep_chat(&mut self, chat: ChatSession) {
+        // A Soul pane can /new or resume while its chat is closed. Revalidate
+        // the live binding before publishing any rows on the next open.
+        if chat.agent == "soul" {
+            if let Some(link) = &self.link {
+                link.chat_close(chat.generation);
+            }
+            return;
+        }
         let now = Instant::now();
         let live = chat.generation != 0 && chat.model.connected() && self.link.is_some();
         if !live && chat.generation != 0 {
@@ -1185,10 +1245,23 @@ impl State {
 
     /// Whether `op` went out to the chat's bridge.
     fn chat_op(&mut self, op: ChatOp) -> bool {
+        self.chat_op_with_request(op, None)
+    }
+
+    fn chat_op_with_request(&mut self, op: ChatOp, request: Option<&str>) -> bool {
         let Some(chat) = self.chat.as_mut() else {
             return false;
         };
-        let sent = match (&self.link, serde_json::to_string(&op)) {
+        let encoded = if let Some(id) = chat.model.binding() {
+            serde_json::to_value(&op).and_then(|mut v| {
+                v["binding"] = serde_json::json!(id);
+                if let Some(request) = request { v["request"] = serde_json::json!(request); }
+                serde_json::to_string(&v)
+            })
+        } else {
+            serde_json::to_string(&op)
+        };
+        let sent = match (&self.link, encoded) {
             (Some(link), Ok(line)) => link.chat_send(chat.generation, line),
             _ => false,
         };
@@ -1273,7 +1346,7 @@ impl State {
                 self.notify.on_published("chat_picture".into(), picture.to_string());
             }
             for file in chat.model.take_files() {
-                let shown = serde_json::json!({ "pane": chat.pane, "file": file });
+                let shown = serde_json::json!({ "pane": chat.pane, "binding": chat.model.binding(), "file": file });
                 self.notify.on_published("chat_file".into(), shown.to_string());
             }
             let view = chat.model.view();
@@ -1587,6 +1660,12 @@ impl State {
                 }
             }
             Cmd::Chat(cmd) => self.chat_cmd(cmd),
+            Cmd::ChatSubmit { request, binding, text, attachments } => self.chat_submit(request, binding, text, attachments),
+            Cmd::ChatAction(binding, cmd) => {
+                if self.chat_accepts(binding.as_deref()) {
+                    self.chat_cmd(cmd);
+                }
+            }
             Cmd::AgentToggleSubtasks(pane) => {
                 if let Some(app) = &self.app {
                     app.agent_toggle_subtasks(pane as usize);
@@ -2268,7 +2347,15 @@ impl State {
             }
             Net::ChatLine { generation, line } => {
                 if let Some(chat) = self.chat.as_mut().filter(|chat| chat.generation == generation) {
-                    if let Some(change) = chat.model.line_change(&line) {
+                    if let Ok(event) = serde_json::from_str::<thinkterm_agent_chat::Ev>(&line) {
+                        if let thinkterm_agent_chat::Ev::Submission { request, accepted } = &event {
+                            if self.pending_submission.as_ref() == Some(request) { self.end_submission(*accepted); }
+                            return;
+                        }
+                        let rebound = matches!(&event, thinkterm_agent_chat::Ev::Binding { id, .. }
+                            if chat.model.binding() != Some(id.as_str()));
+                        let change = chat.model.event_change(event);
+                        if rebound { self.end_submission(false); }
                         // What was said while it connected goes once it is.
                         self.chat_send_held();
                         // Lines close together are shown together.
@@ -3070,6 +3157,57 @@ mod tests {
         state.forget_kept_channels();
         assert_eq!(state.wait(left), CHAT_KEPT_FOR);
         assert_eq!(state.wait(left + CHAT_KEPT_FOR), Duration::ZERO);
+    }
+
+    #[test]
+    fn soul_uses_the_binding_shown_by_the_shell_and_revalidates_on_reopen() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        state.link = Some(link);
+        let open = || ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: None };
+        state.chat_cmd(open());
+        let bind = |state: &mut State, id: &str| {
+            let model = &mut state.chat.as_mut().unwrap().model;
+            model.apply(Ev::Binding { id: id.into(), session_key: Some(id.into()) });
+            model.apply(Ev::Hello { protocol: 3, agent: "soul".into(), title: None, guessed: false });
+        };
+        let (published, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(published) });
+        bind(&mut state, "A");
+        bind(&mut state, "B");
+        let send = |state: &mut State, id: &str| {
+            state.handle(Cmd::ChatSubmit {
+                request: id.into(), binding: id.into(), text: id.into(), attachments: vec![],
+            });
+        };
+        send(&mut state, "A");
+        send(&mut state, "B");
+        let mut sent = Vec::new();
+        while let Ok(message) = wire.try_recv() {
+            if let Out::ChatLine { line, .. } = message {
+                sent.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            }
+        }
+        assert_eq!(sent, [serde_json::json!({"binding":"B","request":"B","op":"send","text":"B"})]);
+        let receipts = || publications.try_iter().filter(|(key, _)| key == "chat_submission")
+            .map(|(_, value)| serde_json::from_str::<serde_json::Value>(&value).unwrap()).collect::<Vec<_>>();
+        assert_eq!(receipts(), [serde_json::json!({"request":"A","accepted":false})]);
+        let generation = state.chat.as_ref().unwrap().generation;
+        let receipt = |state: &mut State, id: &str| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::json!({
+                "ev":"submission","request":id,"accepted":true
+            }).to_string() });
+        };
+        receipt(&mut state, "A");
+        assert!(receipts().is_empty());
+        receipt(&mut state, "B");
+        assert_eq!(receipts(), [serde_json::json!({"request":"B","accepted":true})]);
+        state.chat_cmd(ChatCmd::Close);
+        assert!(state.chats_kept.is_empty());
+        state.chat_cmd(open());
+        assert!(state.chat.as_ref().unwrap().model.binding().is_none());
     }
 
     #[test]

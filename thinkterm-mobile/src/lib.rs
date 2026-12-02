@@ -476,6 +476,18 @@ pub struct Core {
     icons: std::sync::Arc<icons::Shown>,
 }
 
+fn chat_attachments(attachments: Vec<ChatAttachment>) -> Vec<thinkterm_agent_chat::Attachment> {
+    attachments
+        .into_iter()
+        .map(|file| thinkterm_agent_chat::Attachment {
+            name: file.name,
+            image: file.image,
+            path: Some(file.path),
+            thumb: None,
+        })
+        .collect()
+}
+
 #[uniffi::export]
 impl Core {
     #[uniffi::constructor]
@@ -944,22 +956,28 @@ impl Core {
     /// Say `text` to the agent, with the files uploaded for it: a turn of
     /// its own, or added to the running one.
     pub fn chat_send(&self, text: String, attachments: Vec<ChatAttachment>) {
-        let attachments = attachments
-            .into_iter()
-            .map(|file| thinkterm_agent_chat::Attachment {
-                name: file.name,
-                image: file.image,
-                path: Some(file.path),
-                thumb: None,
-            })
-            .collect();
-        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Send { text, attachments }));
+        self.chat_send_bound(text, attachments, None);
+    }
+
+    pub fn chat_send_bound(&self, text: String, attachments: Vec<ChatAttachment>, binding: Option<String>) {
+        let attachments = chat_attachments(attachments);
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Send { text, attachments }));
+    }
+
+    /// An acknowledged Soul submission. The matching chat_submission event
+    /// releases the draft after the host accepts it.
+    pub fn chat_submit(&self, request: String, binding: String, text: String, attachments: Vec<ChatAttachment>) -> bool {
+        self.tx.send(core::Cmd::ChatSubmit { request, binding, text, attachments: chat_attachments(attachments) }).is_ok()
     }
 
     /// Talk to another model (an id of the view's `model.models`), or
     /// think harder or less (an id of its `model.efforts`).
     pub fn chat_set_model(&self, model: String, effort: Option<String>) {
-        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::SetModel { model, effort }));
+        self.chat_set_model_bound(model, effort, None);
+    }
+
+    pub fn chat_set_model_bound(&self, model: String, effort: Option<String>, binding: Option<String>) {
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::SetModel { model, effort }));
     }
 
     /// Upload `id` is for a chat: its path is not pasted into a pane.
@@ -970,30 +988,56 @@ impl Core {
     /// Answer the question on show (its `ask.id`) with one of its
     /// `choices` (a choice's `id`).
     pub fn chat_answer(&self, ask: String, choice: String) {
-        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Answer {
+        self.chat_answer_bound(ask, choice, None);
+    }
+
+    pub fn chat_answer_bound(&self, ask: String, choice: String, binding: Option<String>) {
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Answer {
             ask,
             choice,
             answers: Vec::new(),
+            selections: Vec::new(),
         }));
     }
 
     /// Answer the questions on show (an ask with `questions`): what was
     /// picked for each, in order, several picks of one joined by ", ".
     pub fn chat_answer_questions(&self, ask: String, answers: Vec<String>) {
-        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Answer {
+        self.chat_answer_questions_bound(ask, answers, None);
+    }
+
+    pub fn chat_answer_questions_bound(&self, ask: String, answers: Vec<String>, binding: Option<String>) {
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Answer {
             ask,
             choice: "accept".into(),
             answers,
+            selections: Vec::new(),
+        }));
+    }
+
+    pub fn chat_answer_selections_bound(&self, ask: String, selections: Vec<Vec<String>>, binding: Option<String>) {
+        // Older hosts and other providers use one display string per question.
+        let answers = selections.iter().map(|picks| picks.join(", ")).collect();
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Answer {
+            ask, choice: "accept".into(), answers, selections,
         }));
     }
 
     /// Send again what was said as the user row `id` and did not go.
     pub fn chat_resend(&self, id: String) {
-        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Resend(id)));
+        self.chat_resend_bound(id, None);
+    }
+
+    pub fn chat_resend_bound(&self, id: String, binding: Option<String>) {
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Resend(id)));
     }
 
     pub fn chat_interrupt(&self) {
-        let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::Interrupt));
+        self.chat_interrupt_bound(None);
+    }
+
+    pub fn chat_interrupt_bound(&self, binding: Option<String>) {
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Interrupt));
     }
 
     /// History from before the first row, when the chat says there is more.
@@ -1020,6 +1064,10 @@ impl Core {
     /// a picture looked at): it comes as a "chat_file" publication, once.
     pub fn chat_open_file(&self, path: String) {
         let _ = self.tx.send(core::Cmd::Chat(core::ChatCmd::OpenFile(path)));
+    }
+
+    pub fn chat_open_file_bound(&self, path: String, binding: Option<String>) {
+        let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::OpenFile(path)));
     }
 
     /// A touch on the terminal, in points: "down", "move" or "up".

@@ -518,6 +518,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
         if draftsOf != host.id {
             chatDrafts = [:]
+            for files in draftFiles.values { for file in files { chatDetach(file) } }
+            draftFiles.removeAll()
             draftsOf = host.id
         }
         let account = host.id.uuidString
@@ -948,6 +950,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                     let note: String?
                 }
                 let pane: Int
+                let binding: String?
                 let file: File
             }
             guard let shown = ViewJSON.decode(Shown.self, value) else { return }
@@ -963,7 +966,16 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 note: f.note
             )
             DispatchQueue.main.async {
-                if self.chatWith?.pane == shown.pane { self.keepShown(file) }
+                if self.chatWith?.pane == shown.pane, self.chatFeed.chat?.binding == shown.binding { self.keepShown(file) }
+            }
+        case "chat_submission":
+            guard let receipt = ViewJSON.decode(ChatSubmissionReceipt.self, value) else { return }
+            DispatchQueue.main.async {
+                guard self.pendingChatSubmission?.id == receipt.request else { return }
+                let completion = self.pendingChatSubmission?.accepted
+                self.pendingChatSubmission = nil
+                self.chatFeed.submitting = false
+                if receipt.accepted { completion?() }
             }
         case "chat_snapshot":
             let snapshot = ViewJSON.decode(ChatPublication<ChatState>.self, value)
@@ -976,6 +988,20 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 guard snapshot.subscription == self.chatSubscription, self.chatWith?.pane == snapshot.value.pane,
                       snapshot.revision > (self.chatFeed.snapshot?.revision ?? 0) else { return }
                 self.chatSnapshotRequested = false
+                let previous = self.chatFeed.chat
+                if previous?.binding != snapshot.value.binding {
+                    self.chatFeed.shown = [:]
+                    self.chatFeed.shownLate = []
+                    self.chatFeed.fileOpen = nil
+                    self.chatFileAsked = [:]
+                    self.chatShownKept = []
+                }
+                if previous?.session_key != snapshot.value.session_key {
+                    self.parkChatFiles(previous)
+                    if let key = self.fileDraftKey(snapshot.value) {
+                        self.chatFiles = self.draftFiles.removeValue(forKey: key) ?? []
+                    }
+                }
                 self.chatFeed.snapshot = snapshot
             }
         case "chat_reply":
@@ -1211,6 +1237,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         @Published fileprivate(set) var with: ChatTarget?
         @Published fileprivate(set) var snapshot: ChatPublication<ChatState>?
         var chat: ChatState? { snapshot?.value }
+        @Published fileprivate(set) var submitting = false
         @Published fileprivate(set) var files: [ChatFile] = []
         @Published fileprivate(set) var pictures: [String: URL] = [:]
         @Published fileprivate(set) var thumbs: [String: UIImage] = [:]
@@ -1244,8 +1271,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Show the agent in `pane` as a chat, in place of one on show.
     func openChat(pane: Int, agent: String, place: String) {
         // Files picked for another chat are not for this one.
-        if let shown = chatWith, shown.pane != pane || shown.agent != agent {
-            for file in chatFiles { chatDetach(file) }
+        if let shown = chatWith, shown.pane != pane || shown.agent != agent || agent == "soul" {
+            parkChatFiles(chatFeed.chat)
         }
         chromeClick("pane", pane: pane)
         chatSubscription += 1
@@ -1277,10 +1304,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The chat ends, and the terminal under it shows.
     func closeChat() {
         guard chatWith != nil else { return }
+        parkChatFiles(chatFeed.chat)
         chatWith = nil
         chatFeed.snapshot = nil
         core.chatClose()
-        for file in chatFiles { chatDetach(file) }
         // What the terminal came to meanwhile, drawn as the chat goes.
         _ = drawingHeld.take()
         heldFrames?.invalidate()
@@ -1322,7 +1349,24 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// What was typed in each pane's chat and not sent: there again when
     /// the chat is. A pane's number is its host's: another host's drafts
     /// are let go.
-    var chatDrafts: [Int: String] = [:]
+    var chatDrafts: [String: String] = [:]
+    private var draftFiles: [String: [ChatFile]] = [:]
+    private struct ChatSubmissionReceipt: Decodable { let request: String; let accepted: Bool }
+    private var pendingChatSubmission: (id: String, accepted: () -> Void)?
+
+    private func fileDraftKey(_ chat: ChatState?) -> String? {
+        guard let chat, let key = chat.session_key else { return nil }
+        return "\(chat.pane)/\(key)"
+    }
+
+    private func parkChatFiles(_ chat: ChatState?) {
+        if let key = fileDraftKey(chat) {
+            let ready = chatFiles.filter { $0.path != nil }
+            if !ready.isEmpty { draftFiles[key] = ready }
+            chatFiles.removeAll { $0.path != nil }
+        }
+        for file in chatFiles { chatDetach(file) }
+    }
     private var draftsOf: UUID?
 
     /// Put what the phone has -- a photo, the clipboard's picture -- in the
@@ -1463,28 +1507,50 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     /// Say `text`, with the files picked that have reached the host.
-    func chatSend(_ text: String) {
+    func chatSend(_ text: String, binding: String?, accepted: @escaping () -> Void) {
         let ready = chatFiles.filter { $0.path != nil }
-        for file in ready {
-            if file.image, let path = file.path {
-                chatPictures[path] = file.file
-            } else {
-                try? FileManager.default.removeItem(at: file.file.deletingLastPathComponent())
+        let attachments = ready.map { ChatAttachment(name: $0.name, image: $0.image, path: $0.path ?? "") }
+        let key = fileDraftKey(chatFeed.chat)
+        submitChat(text, binding: binding, attachments: attachments) { [weak self] in
+            guard let self else { return }
+            let sent = Set(ready.map(\.id))
+            for file in ready {
+                if file.image, let path = file.path { self.chatPictures[path] = file.file }
+                else { try? FileManager.default.removeItem(at: file.file.deletingLastPathComponent()) }
             }
+            self.chatFiles.removeAll { sent.contains($0.id) }
+            if let key { self.draftFiles[key]?.removeAll { sent.contains($0.id) } }
+            accepted()
         }
-        chatFiles.removeAll { $0.path != nil }
-        core.chatSend(text: text, attachments: ready.map { ChatAttachment(name: $0.name, image: $0.image, path: $0.path ?? "") })
     }
 
-    /// A command picked from the field's list, sent as typed: the files
-    /// picked wait for what is said next.
-    func chatCommand(_ text: String) { core.chatSend(text: text, attachments: []) }
-    func chatSetModel(_ model: String, effort: String?) { core.chatSetModel(model: model, effort: effort) }
-    func chatAnswer(ask: String, choice: String) { core.chatAnswer(ask: ask, choice: choice) }
-    func chatAnswerQuestions(ask: String, answers: [String]) { core.chatAnswerQuestions(ask: ask, answers: answers) }
-    func chatInterrupt() { core.chatInterrupt() }
+    func chatCommand(_ text: String, binding: String?, accepted: @escaping () -> Void = {}) {
+        submitChat(text, binding: binding, attachments: [], accepted: accepted)
+    }
+
+    private func submitChat(_ text: String, binding: String?, attachments: [ChatAttachment], accepted: @escaping () -> Void) {
+        guard binding == chatFeed.chat?.binding else { return }
+        if let binding, chatFeed.chat?.session_key != nil {
+            guard pendingChatSubmission == nil else { return }
+            let id = UUID().uuidString
+            pendingChatSubmission = (id, accepted)
+            chatFeed.submitting = true
+            if !core.chatSubmit(request: id, binding: binding, text: text, attachments: attachments) {
+                pendingChatSubmission = nil
+                chatFeed.submitting = false
+            }
+        } else {
+            core.chatSendBound(text: text, attachments: attachments, binding: binding)
+            accepted()
+        }
+    }
+
+    func chatSetModel(_ model: String, effort: String?, binding: String?) { core.chatSetModelBound(model: model, effort: effort, binding: binding) }
+    func chatAnswer(ask: String, choice: String) { core.chatAnswerBound(ask: ask, choice: choice, binding: chatFeed.chat?.binding) }
+    func chatAnswerQuestions(ask: String, answers: [[String]]) { core.chatAnswerSelectionsBound(ask: ask, selections: answers, binding: chatFeed.chat?.binding) }
+    func chatInterrupt(binding: String?) { core.chatInterruptBound(binding: binding) }
     /// Send again what was said as the user row `id` and did not go.
-    func chatResend(_ id: String) { core.chatResend(id: id) }
+    func chatResend(_ id: String) { core.chatResendBound(id: id, binding: chatFeed.chat?.binding) }
     func chatOlder() { core.chatOlder() }
     /// The chat's problem's action. Try again with the connection down
     /// dials it again, as the terminal's own Retry does: the chat says it
@@ -1526,7 +1592,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatFileAsks += 1
         let asked = chatFileAsks
         chatFileAsked[path] = asked
-        core.chatOpenFile(path: path)
+        core.chatOpenFileBound(path: path, binding: chatFeed.chat?.binding)
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
             guard let self, self.chatFileAsked[path] == asked, self.chatFeed.shown[path] == nil else { return }
             self.chatFeed.shownLate.insert(path)

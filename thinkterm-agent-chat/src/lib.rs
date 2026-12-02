@@ -13,6 +13,16 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(feature = "soul-status", unix))]
+#[path = "host/process.rs"]
+mod process;
+#[cfg(all(feature = "soul-status", unix))]
+#[path = "host/ws.rs"]
+mod ws;
+#[cfg(all(feature = "soul-status", unix))]
+#[path = "host/soul/gateway.rs"]
+pub mod soul_gateway;
+
 pub mod diff;
 #[cfg(all(feature = "host", unix))]
 pub mod host;
@@ -35,7 +45,7 @@ pub fn reload_command(agent_id: &str) -> &'static str {
 /// Whether a chat can be had with an agent, by the id its detection gives
 /// it (`thinkterm_proto::AgentStatus::agent_id`).
 pub fn chat_agent(agent_id: &str) -> bool {
-    matches!(agent_id, "codex" | "pi" | "omp" | "opencode" | "claude")
+    matches!(agent_id, "codex" | "soul" | "pi" | "omp" | "opencode" | "claude")
 }
 
 /// Bumped when a line changes meaning. Either side ignores the fields it
@@ -74,6 +84,9 @@ pub enum Op {
         choice: Choice,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<String>,
+        /// Selected labels per question, preserved verbatim by native clients.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selections: Vec<Vec<String>>,
     },
     /// History from before the oldest item sent so far.
     Older,
@@ -102,6 +115,18 @@ pub enum Op {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Ev {
+    /// Identity of a live terminal binding. A change invalidates conversation-local state.
+    Binding {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_key: Option<String>,
+    },
+    /// Completion of a specific native composer submission.
+    Submission { request: String, accepted: bool },
+    /// The terminal accepted an offer but its final outcome is unavailable.
+    Unconfirmed,
+    /// Live items replaced by their persisted transcript records.
+    RemoveItems { ids: Vec<String> },
     /// The first line once the pane's conversation is found.
     Hello {
         protocol: u32,
@@ -707,6 +732,7 @@ mod tests {
                 ask: "7".into(),
                 choice: Choice::AcceptForSession,
                 answers: Vec::new(),
+                selections: Vec::new(),
             }
         );
     }
