@@ -86,6 +86,7 @@ fun SidebarPanel(
     onHost: (Host, Boolean) -> Unit,
     /// The overview is up: its row is lit.
     overviewOn: Boolean,
+    drawerOpen: Boolean = false,
 ) {
     SpaceList(
         place = ListPlace.PANEL,
@@ -98,6 +99,7 @@ fun SidebarPanel(
         overview = overviewOn to onOverview,
         done = done,
         inFront = model,
+        drawerOpen = drawerOpen,
         onSwitch = { onHost(it, true) },
     )
 }

@@ -32,6 +32,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -51,7 +52,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -65,6 +69,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
@@ -76,17 +82,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -173,6 +185,7 @@ fun SpaceList(
     done: () -> Unit = {},
     /// The terminal on screen's own session: it reads its views already.
     inFront: TerminalModel? = null,
+    drawerOpen: Boolean = false,
     /// A sidebar: a Space of another host was picked (or swiped to): that
     /// host's terminal, with its sidebar out.
     onSwitch: ((Host) -> Unit)? = null,
@@ -183,6 +196,7 @@ fun SpaceList(
     val settings = AppSettings.get(context)
     val entries = listedHosts(context, store)
     val model = host?.let { Sessions.existing(it.id) }
+    var centeredDrawer by remember(drawerOpen) { mutableStateOf(false) }
     var searching by rememberSaveable(place) { mutableStateOf(false) }
     var query by rememberSaveable(place) { mutableStateOf("") }
     val backdrop = rememberLayerBackdrop()
@@ -327,8 +341,23 @@ fun SpaceList(
             val (keyHost, keySpace) = if (repos) "" to "" else key.split("/", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
             val listHost = entries.firstOrNull { it.id == keyHost }
             val listModel = listHost?.let { Sessions.existing(it.id) }
+            val listState = rememberLazyListState()
+            val seeking = drawerOpen && !centeredDrawer && !searching && key == shownKey
+            var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            var selectedRow by remember(seeking) { mutableStateOf<LayoutCoordinates?>(null) }
+            LaunchedEffect(seeking, viewport, selectedRow) {
+                val list = viewport ?: return@LaunchedEffect
+                val row = selectedRow ?: return@LaunchedEffect
+                if (seeking && list.isAttached && row.isAttached) {
+                    val rowCenter = list.localPositionOf(row, Offset(0f, row.size.height / 2f)).y
+                    listState.scrollBy(rowCenter - list.size.height / 2f)
+                    centeredDrawer = true
+                }
+            }
             LazyColumn(
-                Modifier.fillMaxSize().layerBackdrop(backdrop).background(ground),
+                Modifier.fillMaxSize().layerBackdrop(backdrop).background(ground)
+                    .then(if (seeking) Modifier.onGloballyPositioned { viewport = it } else Modifier),
+                state = listState,
                 contentPadding = PaddingValues(
                     start = 10.dp + extra,
                     end = 10.dp + extra,
@@ -366,7 +395,13 @@ fun SpaceList(
                     }
                 }
                 item(key = "list") {
-                    CompositionLocalProvider(LocalRowGlass provides groundGlass) {
+                    CompositionLocalProvider(
+                        LocalRowGlass provides groundGlass,
+                        LocalDrawerThreadModifier provides { rowModel ->
+                            if (seeking && rowModel === inFront) Modifier.onGloballyPositioned { selectedRow = it }
+                            else Modifier
+                        },
+                    ) {
                         Column {
                             when {
                                 searching -> Found(entries, query, dark, ::openRow)
@@ -1018,50 +1053,80 @@ private fun SpaceRows(
     // theirs, above, and only the rest here.
     fun listedHere(project: TreeProject) = listedProject(project, agentsOnly) && !(skipGrouped && project.repo?.remote != null)
 
-    // As the desktop pins them: they leave their projects' lists. A
-    // repository's are in its group, above, with the rest of its threads.
-    val pinned = space.projects
-        .filter { !(skipGrouped && it.repo?.remote != null) }
-        .flatMap { project -> project.threads.filter { it.pinned }.map { project to it } }
-    Shown(pinned.any { shownThread(it.second, agentsOnly) }) {
-        SectionTitle(tr("pinned"))
-        for ((project, thread) in pinned) key("pin:" + thread.id) {
-            Shown(shownThread(thread, agentsOnly)) {
-                ThreadItem(model, thread, 0, dark, project.name) { onRow(host, model, space, project, thread) }
+    // Projects and their threads put in another order by hand, the
+    // desktop's way: each among its own siblings.
+    val scope = rememberCoroutineScope()
+    val view = LocalView.current
+    val reorder = remember(model) { Reorder(model, scope, view) }
+    reorder.siblings = { kind, id ->
+        when (kind) {
+            "project" -> {
+                val all = reorder.ordered("p:" + space.id, space.projects) { it.id }
+                all.filter { listedHere(it) }.map { it.id } to all.map { it.id }
+            }
+            "thread" -> space.projects.firstOrNull { p -> p.threads.any { it.id == id } }?.let { project ->
+                val all = reorder.ordered("t:" + project.id, project.threads.filter { !it.pinned }) { it.id }
+                all.filter { shownThread(it, agentsOnly) }.map { it.id } to all.map { it.id }
+            }
+            else -> null
+        }
+    }
+    val density = LocalDensity.current
+    val topBar = WindowInsets.statusBars.getTop(density)
+    val bottomBar = WindowInsets.navigationBars.getBottom(density)
+    reorder.edges = with(density) {
+        // The bars over the list (`SpaceList`'s padding), and room to aim.
+        Reorder.Edges(topBar + 62.dp.toPx(), bottomBar + 88.dp.toPx(), 56.dp.toPx(), 900.dp.toPx())
+    }
+    Box(reorder.area()) {
+        Column {
+            // As the desktop pins them: they leave their projects' lists. A
+            // repository's are in its group, above, with the rest of its threads.
+            val pinned = space.projects
+                .filter { !(skipGrouped && it.repo?.remote != null) }
+                .flatMap { project -> project.threads.filter { it.pinned }.map { project to it } }
+            Shown(pinned.any { shownThread(it.second, agentsOnly) }) {
+                SectionTitle(tr("pinned"))
+                for ((project, thread) in pinned) key("pin:" + thread.id) {
+                    Shown(shownThread(thread, agentsOnly)) {
+                        ThreadItem(model, thread, 0, dark, project.name) { onRow(host, model, space, project, thread) }
+                    }
+                }
+            }
+
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle(tr("workspaces")) }
+                Box(
+                    Modifier.size(36.dp).clip(CircleShape).clickable { model.sideClick("new-project") },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    DesktopIcon("project-add", size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            // Each row's showing is its own, kept by its id: a row added or gone
+            // elsewhere in the list does not play another's fold.
+            for (project in reorder.ordered("p:" + space.id, space.projects) { it.id }) key(project.id) {
+                Shown(listedHere(project)) {
+                    ProjectItem(model, space, project, folded, dark, agentsOnly, onOpen, reorder) { thread -> onRow(host, model, space, project, thread) }
+                }
+            }
+            TailRows(model, agentsOnly, onOpen)
+
+            val windows = (model.sidebar?.rows ?: emptyList()).filterIsInstance<SideRow.Window>()
+            val none = space.projects.none { listedHere(it) } && (if (agentsOnly) windows.none { it.agent } else windows.isEmpty())
+            // Only when the groups do list one of them: with the eye on, a
+            // repository's projects without agents are in neither place.
+            val above = skipGrouped && space.projects.any { it.repo?.remote != null && listedProject(it, agentsOnly) }
+            if (none) {
+                Text(
+                    tr(if (above) "home.repos.above" else if (agentsOnly) "home.agents.none" else "overview.none"),
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                )
             }
         }
-    }
-
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) { SectionTitle(tr("workspaces")) }
-        Box(
-            Modifier.size(36.dp).clip(CircleShape).clickable { model.sideClick("new-project") },
-            contentAlignment = Alignment.Center,
-        ) {
-            DesktopIcon("project-add", size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-    // Each row's showing is its own, kept by its id: a row added or gone
-    // elsewhere in the list does not play another's fold.
-    for (project in space.projects) key(project.id) {
-        Shown(listedHere(project)) {
-            ProjectItem(model, space, project, folded, dark, agentsOnly, onOpen) { thread -> onRow(host, model, space, project, thread) }
-        }
-    }
-    TailRows(model, agentsOnly, onOpen)
-
-    val windows = (model.sidebar?.rows ?: emptyList()).filterIsInstance<SideRow.Window>()
-    val none = space.projects.none { listedHere(it) } && (if (agentsOnly) windows.none { it.agent } else windows.isEmpty())
-    // Only when the groups do list one of them: with the eye on, a
-    // repository's projects without agents are in neither place.
-    val above = skipGrouped && space.projects.any { it.repo?.remote != null && listedProject(it, agentsOnly) }
-    if (none) {
-        Text(
-            tr(if (above) "home.repos.above" else if (agentsOnly) "home.agents.none" else "overview.none"),
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-        )
+        ReorderGhost(reorder, model, space, dark)
     }
 }
 
@@ -1095,44 +1160,58 @@ private fun ProjectItem(
     dark: Boolean,
     agentsOnly: Boolean,
     onOpen: () -> Unit,
+    /// Its Space's list, where it and its threads can be moved by hand.
+    reorder: Reorder? = null,
     onThread: (ThreadRow) -> Unit,
 ) {
     val key = "project:" + project.id
     val isFolded = key in folded
     var menu by remember(project.id) { mutableStateOf(false) }
-    Box {
-        HomeRow(
-            icon = if (isFolded) "folder" else "folder-open",
-            title = project.name,
-            dim = true,
-            trailing = {
-                Box(
-                    Modifier.size(32.dp).clip(CircleShape).clickable {
-                        model.setSpace(space.id)
-                        model.sideClick("new-thread", project.id)
-                        onOpen()
-                    },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    DesktopIcon("circle-plus", size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            },
-            onLongClick = { menu = true },
-        ) {
-            if (isFolded) folded.remove(key) else folded.add(key)
+    val group = "p:" + space.id
+    // Picked up, its menu goes and its threads fold away under it.
+    val carried = reorder?.isCarried("project", project.id) == true
+    LaunchedEffect(carried) { if (carried) menu = false }
+    if (reorder != null) DisposableEffect(reorder, project.id) { onDispose { reorder.forget("project", project.id) } }
+    Column(if (reorder != null) reorder.block(project.id, group) else Modifier) {
+        Box(if (reorder != null) reorder.row("project", project.id, group) else Modifier) {
+            HomeRow(
+                icon = if (isFolded) "folder" else "folder-open",
+                title = project.name,
+                dim = true,
+                trailing = {
+                    Box(
+                        Modifier.size(32.dp).clip(CircleShape).clickable {
+                            model.setSpace(space.id)
+                            model.sideClick("new-thread", project.id)
+                            onOpen()
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        DesktopIcon("circle-plus", size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                onLongClick = { menu = true },
+                rowModifier = reorder?.moves("project", project.id, group) ?: Modifier,
+            ) {
+                if (isFolded) folded.remove(key) else folded.add(key)
+            }
+            AppContextMenu(model, "project", project.id, expanded = menu && !carried, onDismiss = { menu = false })
         }
-        AppContextMenu(model, "project", project.id, expanded = menu, onDismiss = { menu = false })
-    }
-    if (!isFolded) {
-        // Under the project's name, not stepped in: the desktop's rows all
-        // start at one edge. Pinned threads are above, in their own list.
-        for (thread in project.threads) key(thread.id) {
-            Shown(shownThread(thread, agentsOnly) && !thread.pinned) {
-                ThreadItem(model, thread, 0, dark, null) { onThread(thread) }
+        if (!isFolded && !carried) {
+            // Under the project's name, not stepped in: the desktop's rows all
+            // start at one edge. Pinned threads are above, in their own list.
+            val threads = reorder?.ordered("t:" + project.id, project.threads) { it.id } ?: project.threads
+            for (thread in threads) key(thread.id) {
+                Shown(shownThread(thread, agentsOnly) && !thread.pinned) {
+                    ThreadItem(model, thread, 0, dark, null, reorder?.takeIf { !thread.pinned }?.let { it to "t:" + project.id }) { onThread(thread) }
+                }
             }
         }
     }
 }
+
+// A repository group can contain selected rows from several hosts.
+private val LocalDrawerThreadModifier = compositionLocalOf<(TerminalModel) -> Modifier> { { Modifier } }
 
 @Composable
 private fun ThreadItem(
@@ -1141,10 +1220,18 @@ private fun ThreadItem(
     depth: Int,
     dark: Boolean,
     subtitle: String?,
+    /// Its project's list and the group of its siblings there, where it
+    /// can be moved by hand.
+    reorder: Pair<Reorder, String>? = null,
     onClick: () -> Unit,
 ) {
     var menu by remember(thread.id) { mutableStateOf(false) }
-    Box {
+    // Picked up, its menu goes.
+    val carried = reorder?.first?.isCarried("thread", thread.id) == true
+    LaunchedEffect(carried) { if (carried) menu = false }
+    if (reorder != null) DisposableEffect(reorder.first, thread.id) { onDispose { reorder.first.forget("thread", thread.id) } }
+    val movable = reorder?.let { (list, group) -> list.row("thread", thread.id, group) } ?: Modifier
+    Box((if (thread.selected) LocalDrawerThreadModifier.current(model) else Modifier).then(movable)) {
         HomeRow(
             lead = { ThreadCards(model.core, thread.icons, 30.dp, dark) },
             mark = { ThreadMark(thread.markStatus, thread.dot, thread.live, 9.dp, dark) },
@@ -1154,9 +1241,47 @@ private fun ThreadItem(
             dim = !thread.live,
             selected = thread.selected,
             onLongClick = { menu = true },
+            rowModifier = reorder?.let { (list, group) -> list.moves("thread", thread.id, group) } ?: Modifier,
             onClick = onClick,
         )
-        AppContextMenu(model, "thread", thread.id, expanded = menu, onDismiss = { menu = false })
+        AppContextMenu(model, "thread", thread.id, expanded = menu && !carried, onDismiss = { menu = false })
+    }
+}
+
+/// The row in the hand, over the list where the finger has it: lifted off
+/// it, on a card of its own; its place in the list a gap.
+@Composable
+private fun ReorderGhost(reorder: Reorder, model: TerminalModel, space: TreeSpace, dark: Boolean) {
+    val held = reorder.carried ?: return
+    val box = reorder.ghost
+    val density = LocalDensity.current
+    val card = if (dark) Color(0xFF2C2C2E) else Color.White
+    val shape = RoundedCornerShape(22.dp)
+    Box(
+        Modifier
+            .offset { androidx.compose.ui.unit.IntOffset(box.left.toInt(), reorder.ghostY.toInt()) }
+            .requiredSize(with(density) { box.width.toDp() }, with(density) { box.height.toDp() })
+            .zIndex(1f)
+            .graphicsLayer {
+                scaleX = 1.02f
+                scaleY = 1.02f
+            }
+            .shadow(10.dp, shape)
+            .background(card, shape),
+    ) {
+        when (held.kind) {
+            "project" -> space.projects.firstOrNull { it.id == held.id }?.let { project ->
+                HomeRow(icon = "folder", title = project.name, dim = true) {}
+            }
+            "thread" -> space.projects.firstNotNullOfOrNull { p -> p.threads.firstOrNull { it.id == held.id } }?.let { thread ->
+                HomeRow(
+                    lead = { ThreadCards(model.core, thread.icons, 30.dp, dark) },
+                    mark = { ThreadMark(thread.markStatus, thread.dot, thread.live, 9.dp, dark) },
+                    title = thread.name,
+                    dim = !thread.live,
+                ) {}
+            }
+        }
     }
 }
 

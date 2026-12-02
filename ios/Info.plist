@@ -18,5 +18,22 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<!-- What a list row dragged to a new place carries (`RowDrag`): the
+	     app's own, never offered to another app. -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.roversx.thinkterm.list-row</string>
+			<key>UTTypeDescription</key>
+			<string>ThinkTerm list row</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict/>
+		</dict>
+	</array>
 </dict>
 </plist>

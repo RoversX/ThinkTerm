@@ -132,6 +132,7 @@ struct SpaceList: View {
     /// The terminal on screen's own session: it reads its views already,
     /// and its screen asks what its App asks.
     var inFront: TerminalModel? = nil
+    var drawerOpen = false
     /// Someone sees it. A drawer shut under the screen makes no rows, and
     /// keeps its folds and search for when it opens; Threads home under a
     /// page pushed over it keeps its rows and asks nothing.
@@ -144,6 +145,7 @@ struct SpaceList: View {
     /// Moves on as any host's tree or connection changes: the head, the
     /// menu and the swipe read every host's.
     @StateObject private var watch = TreesWatch()
+    @State private var centeredDrawer = false
     @State private var searching = false
     @State private var search = ThreadSearch()
     /// Folded projects, by id, the list over.
@@ -180,10 +182,21 @@ struct SpaceList: View {
         let _ = watch.watch(made ? entries.compactMap { sessions.existing($0.id) } : [])
         Group {
             if made {
-                list(entries)
+                ScrollViewReader { reader in
+                    list(entries)
+                        .environment(\.drawerScrollHost, drawerOpen && !centeredDrawer && !searching ? inFront.map(ObjectIdentifier.init) : nil)
+                        .onPreferenceChange(DrawerThreadPreference.self) { target in
+                            guard drawerOpen, !centeredDrawer, let target else { return }
+                            reader.scrollTo(target, anchor: .center)
+                            centeredDrawer = true
+                        }
+                }
             } else {
                 Color.clear
             }
+        }
+        .onChange(of: drawerOpen) { _, open in
+            if !open { centeredDrawer = false }
         }
         .foregroundColor(.primary)
         .background(Self.backdrop.ignoresSafeArea())
@@ -893,6 +906,9 @@ private struct SpaceRows: View {
     /// told already.
     var openHost: () -> Void
     var openRow: (UUID, TerminalModel, TreeSpace, TreeProject, ThreadRow) -> Void
+    /// Projects and their threads put in another order by hand, the
+    /// desktop's way: each among its own siblings.
+    @StateObject private var reorder = ListReorder()
 
     private var agentsOnly: Bool { settings.agentsOnly }
 
@@ -913,15 +929,40 @@ private struct SpaceRows: View {
                     // The screen shuts the drawer itself, and waits for it.
                     SidebarRow(icon: "grid-2x2", title: tr("overview"), selected: overview.on, action: overview.tap)
                 }
-                if let space = model.tree?.spaces.first(where: { $0.id == spaceId }) ?? model.shownSpace {
+                if let space = shownSpace {
                     spaceRows(space)
                 }
             }
         }
+        // Where its rows are, and the one place they are dropped.
+        .coordinateSpace(.named(RowDrag.space))
+        .onDrop(of: [RowDrag.type], delegate: ReorderDrop(reorder: reorder, model: model, siblings: siblings))
+    }
+
+    private var shownSpace: TreeSpace? {
+        model.tree?.spaces.first(where: { $0.id == spaceId }) ?? model.shownSpace
     }
 
     private func listedHere(_ project: TreeProject) -> Bool {
         listedProject(project, agentsOnly: agentsOnly) && !(skipGrouped && project.repo?.remote != nil)
+    }
+
+    /// A row's siblings as the list shows them, in order, and every one of
+    /// them, shown or not: a project's in its Space, a thread's among its
+    /// project's unpinned threads. Nil for a row that does not move.
+    private func siblings(_ kind: String, _ id: String) -> (shown: [String], all: [String])? {
+        guard let space = shownSpace else { return nil }
+        switch kind {
+        case "project":
+            let all = reorder.ordered("p:" + space.id, space.projects) { $0.id }
+            return (all.filter { listedHere($0) }.map(\.id), all.map(\.id))
+        case "thread":
+            guard let project = space.projects.first(where: { $0.threads.contains { $0.id == id } }) else { return nil }
+            let all = reorder.ordered("t:" + project.id, project.threads.filter { !$0.pinned }) { $0.id }
+            return (all.filter { shownThread($0, agentsOnly: agentsOnly) }.map(\.id), all.map(\.id))
+        default:
+            return nil
+        }
     }
 
     @ViewBuilder
@@ -956,7 +997,7 @@ private struct SpaceRows: View {
             .buttonStyle(.plain)
             .accessibilityLabel(tr("project.new"))
         }
-        ForEach(space.projects.filter { listedHere($0) }) { project in
+        ForEach(reorder.ordered("p:" + space.id, space.projects) { $0.id }.filter { listedHere($0) }) { project in
             projectRows(space, project)
         }
         tailRows
@@ -983,7 +1024,10 @@ private struct SpaceRows: View {
     }
 
     private func projectRows(_ space: TreeSpace, _ project: TreeProject) -> some View {
-        ProjectRows(model: model, host: host, space: space, project: project, folded: $folded, agentsOnly: agentsOnly, openHost: openHost, openRow: openRow)
+        ProjectRows(
+            model: model, host: host, space: space, project: project, folded: $folded, agentsOnly: agentsOnly,
+            openHost: openHost, openRow: openRow, reorder: reorder, siblings: siblings
+        )
     }
 
     /// Windows no thread claims that the list shows: with the eye on, the
@@ -1051,16 +1095,39 @@ private struct ListSection: View {
     }
 }
 
+private struct ThreadScrollID: Hashable {
+    var host: ObjectIdentifier
+    var thread: String
+}
+
+private extension EnvironmentValues {
+    @Entry var drawerScrollHost: ObjectIdentifier? = nil
+}
+
+/// The selected row reports itself once it is present in the drawer's layout.
+private struct DrawerThreadPreference: PreferenceKey {
+    static let defaultValue: ThreadScrollID? = nil
+    static func reduce(value: inout ThreadScrollID?, nextValue: () -> ThreadScrollID?) {
+        value = value ?? nextValue()
+    }
+}
+
 /// A thread's row: its cards, its name and its mark, the desktop's pill on
 /// the one on show. A tap opens it (`SpaceList.openRow`); a long press is
 /// its App's menu for it.
 private struct ThreadItem: View {
+    @Environment(\.drawerScrollHost) private var drawerScrollHost
     @ObservedObject var model: TerminalModel
     var thread: ThreadRow
     var subtitle: String? = nil
+    /// Its project's list and the group of its siblings there, where it
+    /// can be moved by hand, and those siblings.
+    var reorder: (list: ListReorder, group: String)? = nil
+    var siblings: (shown: [String], all: [String])? = nil
     var open: () -> Void
 
     var body: some View {
+        let target = ThreadScrollID(host: ObjectIdentifier(model), thread: thread.id)
         SidebarRow(
             lead: AnyView(ThreadCards(core: model.core, icons: thread.icons ?? [], revision: model.iconsRevision)),
             mark: AnyView(ThreadMark(status: thread.markStatus, dot: thread.dot, live: thread.live, size: 9)),
@@ -1071,6 +1138,9 @@ private struct ThreadItem: View {
             action: open
         )
         .contextMenu { AppMenuItems(model: model, kind: "thread", id: thread.id) }
+        .id(target)
+        .preference(key: DrawerThreadPreference.self, value: thread.selected && target.host == drawerScrollHost ? target : nil)
+        .reorderRow(reorder?.list, model: model, kind: "thread", id: thread.id, group: reorder?.group ?? "", siblings: siblings)
     }
 }
 
@@ -1534,43 +1604,68 @@ private struct ProjectRows: View {
     var agentsOnly: Bool
     var openHost: () -> Void
     var openRow: (UUID, TerminalModel, TreeSpace, TreeProject, ThreadRow) -> Void
+    /// Its Space's list, where it and its threads can be moved by hand,
+    /// and a row's siblings there (`SpaceRows.siblings`).
+    var reorder: ListReorder? = nil
+    var siblings: (@MainActor (String, String) -> (shown: [String], all: [String])?)? = nil
 
     var body: some View {
+        if let reorder {
+            ReorderWatch(reorder: reorder) { rows(reorder) }
+        } else {
+            rows(nil)
+        }
+    }
+
+    private func rows(_ reorder: ListReorder?) -> some View {
         let key = "project:" + project.id
         let isFolded = folded.contains(key)
-        SidebarRow(
-            icon: isFolded ? "folder" : "folder-open",
-            title: project.name,
-            dim: true,
-            trailing: AnyView(
-                Button {
-                    model.setSpace(space.id)
-                    model.sideClick("new-thread", id: project.id)
-                    openHost()
-                } label: {
-                    DesktopIcon(name: "circle-plus", size: 18)
-                        .foregroundColor(.secondary)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+        // Picked up, its threads fold away under it.
+        let carried = reorder?.isCarried("project", project.id) ?? false
+        let threads = reorder?.ordered("t:" + project.id, project.threads) { $0.id } ?? project.threads
+        return VStack(alignment: .leading, spacing: 2) {
+            SidebarRow(
+                icon: isFolded ? "folder" : "folder-open",
+                title: project.name,
+                dim: true,
+                trailing: AnyView(
+                    Button {
+                        model.setSpace(space.id)
+                        model.sideClick("new-thread", id: project.id)
+                        openHost()
+                    } label: {
+                        DesktopIcon(name: "circle-plus", size: 18)
+                            .foregroundColor(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(tr("thread.new"))
+                )
+            ) {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    if isFolded { folded.remove(key) } else { folded.insert(key) }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tr("thread.new"))
-            )
-        ) {
-            withAnimation(.easeOut(duration: 0.18)) {
-                if isFolded { folded.remove(key) } else { folded.insert(key) }
+            }
+            .contextMenu { AppMenuItems(model: model, kind: "project", id: project.id) }
+            .reorderRow(reorder, model: model, kind: "project", id: project.id, group: "p:" + space.id, siblings: siblings?("project", project.id))
+            if !isFolded && !carried {
+                // Under the project's name, not stepped in: the desktop's rows
+                // all start at one edge. Pinned threads are above, in their own
+                // list.
+                ForEach(threads.filter { !$0.pinned && shownThread($0, agentsOnly: agentsOnly) }) { thread in
+                    ThreadItem(
+                        model: model, thread: thread,
+                        reorder: reorder.map { ($0, "t:" + project.id) }, siblings: siblings?("thread", thread.id)
+                    ) {
+                        openRow(host, model, space, project, thread)
+                    }
+                }
             }
         }
-        .contextMenu { AppMenuItems(model: model, kind: "project", id: project.id) }
-        if !isFolded {
-            // Under the project's name, not stepped in: the desktop's rows
-            // all start at one edge. Pinned threads are above, in their own
-            // list.
-            ForEach(project.threads.filter { !$0.pinned && shownThread($0, agentsOnly: agentsOnly) }) { thread in
-                ThreadItem(model: model, thread: thread) {
-                    openRow(host, model, space, project, thread)
-                }
-            }
+        // The project with its threads: what makes room as one.
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(RowDrag.space)) } action: { frame in
+            reorder?.placeBlock(project.id, frame)
         }
     }
 }

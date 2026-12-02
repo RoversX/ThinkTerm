@@ -916,6 +916,10 @@ class TerminalModel(
 
     fun setSpace(id: String) = core.setSpace(id)
 
+    /// A row dragged among its siblings and let go (`Core::move_row`):
+    /// "thread" or "project", before `before` (null: last).
+    fun moveRow(kind: String, id: String, before: String?) = core.moveRow(kind, id, before)
+
     /// One pane of a tab at a time, whole, where the screen has no room
     /// for a split's panes side by side.
     fun setOnePane(one: Boolean) = core.setOnePane(one)

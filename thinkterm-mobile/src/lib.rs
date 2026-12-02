@@ -898,6 +898,15 @@ impl Core {
         let _ = self.tx.send(core::Cmd::SetSpace(id));
     }
 
+    /// A row dragged among its siblings in a list and let go: `kind`
+    /// "thread" (among its project's unpinned threads) or "project" (among
+    /// its Space's projects), put before `before` (None: last). A move the
+    /// App or the server refuses changes nothing; the tree that comes back
+    /// says which.
+    pub fn move_row(&self, kind: String, id: String, before: Option<String>) {
+        let _ = self.tx.send(core::Cmd::MoveRow { kind, id, before });
+    }
+
     pub fn take_over(&self) {
         let _ = self.tx.send(core::Cmd::TakeOver);
     }

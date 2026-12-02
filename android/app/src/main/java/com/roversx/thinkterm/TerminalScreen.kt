@@ -366,6 +366,7 @@ fun TerminalScreen(
                         onLeave = { onBack() },
                         onHost = onHost,
                         overviewOn = overviewShown,
+                        drawerOpen = showTree,
                     )
                 }
             }

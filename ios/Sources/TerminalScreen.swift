@@ -410,6 +410,7 @@ struct TerminalScreen: View {
                 }
             },
             overviewOn: overviewOpen,
+            drawerOpen: drawerOpen,
             live: live
         )
     }

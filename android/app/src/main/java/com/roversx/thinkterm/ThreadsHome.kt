@@ -149,6 +149,9 @@ fun HomeRow(
     /// keeps the lead and the end in line with it.
     below: (@Composable () -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    /// More for the row's own node, after its click: what a screen reader
+    /// can do with it besides.
+    rowModifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.onSurface
@@ -175,6 +178,7 @@ fun HomeRow(
                 }
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .then(rowModifier)
             .padding(start = (12 + depth * 18).dp, end = 10.dp),
         verticalAlignment = if (grows) Alignment.Top else Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),

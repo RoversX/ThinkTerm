@@ -20,6 +20,7 @@ struct SidebarPanel: View {
     var onHost: ((UUID, Bool) -> Void)?
     /// The overview is up: its row is lit.
     var overviewOn = false
+    var drawerOpen = false
     /// Someone sees it: a drawer shut under the screen makes no rows, and
     /// keeps its folds and search for when it opens.
     var live = true
@@ -38,6 +39,7 @@ struct SidebarPanel: View {
             overview: (on: overviewOn, tap: onOverview),
             done: done,
             inFront: model,
+            drawerOpen: drawerOpen,
             live: live
         )
     }

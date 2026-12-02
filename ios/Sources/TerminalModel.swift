@@ -1156,6 +1156,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     func setSpace(_ id: String) { core.setSpace(id: id) }
 
+    /// A row dragged among its siblings and let go (`Core::move_row`):
+    /// "thread" or "project", before `before` (nil: last).
+    func moveRow(_ kind: String, id: String, before: String?) { core.moveRow(kind: kind, id: id, before: before) }
+
     func contextMenu(_ kind: String, id: String) -> [MenuItem] {
         ViewJSON.decode([MenuItem].self, core.contextMenu(kind: kind, id: id)) ?? []
     }

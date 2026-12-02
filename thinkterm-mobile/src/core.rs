@@ -188,6 +188,12 @@ pub enum Cmd {
         reply: Sender<String>,
     },
     SetSpace(String),
+    /// `Core::move_row`.
+    MoveRow {
+        kind: String,
+        id: String,
+        before: Option<String>,
+    },
     TakeOver,
     /// Open or fold an agent's sub-task list in the Agents panel.
     AgentToggleSubtasks(u32),
@@ -1554,6 +1560,19 @@ impl State {
             Cmd::SetSpace(id) => {
                 if let Some(app) = &self.app {
                     app.set_space(&id);
+                }
+            }
+            Cmd::MoveRow { kind, id, before } => {
+                if let Some(app) = self.app.clone() {
+                    let moved = match kind.as_str() {
+                        "thread" => app.move_thread(&id, before.as_deref()),
+                        "project" => app.move_project(&id, before.as_deref()),
+                        _ => false,
+                    };
+                    if !moved {
+                        self.notify
+                            .on_log(format!("move {kind} {id:?} before {before:?} refused"));
+                    }
                 }
             }
             Cmd::TakeOver => {
