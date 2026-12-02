@@ -1739,6 +1739,31 @@ mod tests {
         evict_pane(pane.id);
     }
 
+    /// A program known only by its own reports, still running after a turn
+    /// that failed: a look at the result must not drop it from the list
+    /// until its next turn.
+    #[test]
+    fn a_seen_result_keeps_a_running_program_listed() {
+        let pane = FakeAgentPane::new(Some("/usr/local/bin/tool"));
+        pane.set_foreground(9810, false);
+        pane.report(ProgramState::Error, Some("soul"), |report| {
+            report.msg = Some("Not logged in".to_string());
+        });
+        evaluate_pane(pane.as_ref());
+        assert_eq!(status_for_pane(pane.id).unwrap().state, AgentState::Error);
+
+        assert!(pane.program.lock().seen());
+        evaluate_pane(pane.as_ref());
+        let status = status_for_pane(pane.id).expect("still running, still listed");
+        assert_eq!(status.agent_id, "soul");
+        assert_eq!(status.state, AgentState::Idle);
+        assert_eq!(status.evidence, AgentEvidence::Report);
+        let report = status.report.expect("published");
+        assert_eq!(report.state, ProgramReportState::Idle);
+        assert!(!report.has_unseen_result());
+        evict_pane(pane.id);
+    }
+
     /// OMP's shell tool emits nested OSC 133 command markers. The terminal
     /// retires the OSC 7501 record at the `133;A` prompt, just as it does
     /// when a real shell gets its prompt back. OMP's process and its

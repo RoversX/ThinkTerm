@@ -4,7 +4,9 @@
 //! (no id) for itself, `/`-separated paths for parts of its work such as
 //! sub-tasks. The terminal keeps them until they are replaced, cleared, or
 //! outlived by the program they describe, and answers questions about them;
-//! deciding what they mean for the interface is the mux's business.
+//! deciding what they mean for the interface is the mux's business. A
+//! result someone has looked at is retired early (see
+//! [`ProgramStatusRecords::seen`]).
 
 use std::collections::HashMap;
 pub use wezterm_escape_parser::osc::{ProgramBlockedKind, ProgramState, ProgramStatusReport};
@@ -154,12 +156,29 @@ impl ProgramStatusRecords {
 
     /// Someone has looked: a `done` or `error` result has been seen and
     /// need not be announced any longer. Returns whether anything changed.
+    ///
+    /// A sub-task's result goes, and so does a result whose program has
+    /// gone. A program still running keeps its own record, now idle, with
+    /// its name and label. The protocol keeps a record until it is replaced
+    /// or cleared. The program is never told of the look, so without its
+    /// record it would drop out of sight until its next report.
     pub fn seen(&mut self) -> bool {
-        let before = self.records.len();
-        self.records.retain(|record| {
-            !matches!(record.state, ProgramState::Done | ProgramState::Error)
+        let mut changed = false;
+        self.records.retain_mut(|record| {
+            if !matches!(record.state, ProgramState::Done | ProgramState::Error) {
+                return true;
+            }
+            changed = true;
+            if record.id.is_some() || record.orphaned {
+                return false;
+            }
+            record.state = ProgramState::Idle;
+            record.kind = None;
+            record.progress = None;
+            record.msg = None;
+            true
         });
-        self.records.len() != before
+        changed
     }
 
     pub fn clear(&mut self) {
@@ -336,6 +355,37 @@ mod tests {
         // behind.
         records.apply(report(ProgramState::Done, Some("c"), None));
         assert!(!records.snapshot(usize::MAX).children[0].orphaned);
+        assert!(records.seen());
+        assert!(records.is_empty());
+    }
+
+    #[test]
+    fn a_seen_result_leaves_a_running_program_its_name() {
+        let mut records = ProgramStatusRecords::default();
+        let mut failed = report(ProgramState::Error, None, Some("soul"));
+        failed.title = Some("Fix the build".to_string());
+        failed.msg = Some("Not logged in".to_string());
+        failed.progress = Some(100);
+        records.apply(failed);
+        records.apply(report(ProgramState::Done, Some("explore"), None));
+        records.apply(report(ProgramState::Working, Some("plan"), None));
+        let serial = records.snapshot(0).root.unwrap().serial;
+
+        assert!(records.seen());
+        let snapshot = records.snapshot(usize::MAX);
+        let root = snapshot.root.unwrap();
+        assert_eq!(root.state, ProgramState::Idle);
+        assert_eq!(root.app.as_deref(), Some("soul"));
+        assert_eq!(root.title.as_deref(), Some("Fix the build"));
+        assert_eq!((root.msg, root.progress, root.serial), (None, None, serial));
+        let ids: Vec<_> = snapshot.children.into_iter().map(|c| c.id.unwrap()).collect();
+        assert_eq!(ids, ["plan"]);
+        assert!(!records.seen(), "nothing left to retire");
+
+        // Left behind by a program that has gone, it goes on sight.
+        records.apply(report(ProgramState::Done, None, Some("soul")));
+        records.end_of_program();
+        assert!(records.snapshot(0).root.unwrap().orphaned);
         assert!(records.seen());
         assert!(records.is_empty());
     }
