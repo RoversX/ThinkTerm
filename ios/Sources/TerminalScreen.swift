@@ -310,6 +310,7 @@ struct TerminalScreen: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        .performancePage(performancePageShown)
     }
 
     /// Wide enough for the sidebar to stay beside the terminal.
@@ -323,6 +324,17 @@ struct TerminalScreen: View {
     private static let barHeight: CGFloat = 54
     /// How far in from an end of the tab strip its tabs fade.
     private static let stripFade: CGFloat = 28
+    private var performancePageShown: PerformancePage {
+        if drawerOpen { return .sidebar }
+        if showRight { return .rightPanel }
+        if model.chatWith != nil { return .chat }
+        if overviewOpen { return .overview }
+        if showPanes { return .paneMap }
+        if connectionCovers { return .connection }
+        if model.panelOpen { return .keyboardPanel }
+        return .terminal
+    }
+
     private var drawerOpen: Bool { showTree && !wide }
 
     /// A drag that pulls the drawer out: from the screen's left edge and
@@ -678,7 +690,7 @@ struct TerminalScreen: View {
                         Button(tr("hostkey.approve.accept")) { model.approveHostKey(challenge) }
                     }
                 }.padding(24)
-            }.presentationDetents([.medium, .large])
+            }.performancePage(.hostApproval).presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -755,6 +767,7 @@ struct TerminalScreen: View {
         }
         .sheet(item: $menu) { sheet in
             MenuList(model: model, sheet: sheet) { menu = nil }
+                .performancePage(.menu)
                 .presentationDetents([.medium, .large])
         }
         .sheet(item: $editingHost) { host in

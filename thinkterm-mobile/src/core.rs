@@ -3023,6 +3023,8 @@ impl State {
         if self.app.is_some() {
             if self.platform.run_frame() && !self.terminal_covered {
                 self.stats.frames += 1;
+                #[cfg(target_os = "ios")]
+                crate::performance::record(&crate::performance::FRAMES, 1);
                 self.stats.last_frame_us = started.elapsed().as_micros();
                 // Output changes the rows without changing a view.
                 self.screen_dirty = true;
@@ -3041,6 +3043,8 @@ impl State {
             return;
         }
         self.stats.frames += 1;
+        #[cfg(target_os = "ios")]
+        crate::performance::record(&crate::performance::FRAMES, 1);
         self.stats.last_frame_us = started.elapsed().as_micros();
     }
 

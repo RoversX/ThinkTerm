@@ -56,6 +56,7 @@ struct Onboarding: View {
             UISelectionFeedbackGenerator().selectionChanged()
             go(next)
         })
+        .performancePage(.onboarding)
         .foregroundStyle(Self.ink)
         // The pages are on the sky; the screens they open follow the phone.
         .environment(\.colorScheme, .dark)

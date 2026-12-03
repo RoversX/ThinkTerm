@@ -62,6 +62,7 @@ struct HostsView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(Color.pageBackdrop.ignoresSafeArea())
+        .performancePage(.hosts)
         .navigationTitle(tr("hosts"))
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $search, placement: .navigationBarDrawer, prompt: tr("hosts.search"))

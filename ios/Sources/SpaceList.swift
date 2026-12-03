@@ -195,6 +195,7 @@ struct SpaceList: View {
                 Color.clear
             }
         }
+        .performancePage(place == .home ? homePerformancePage : nil)
         .onChange(of: drawerOpen) { _, open in
             if !open { centeredDrawer = false }
         }
@@ -284,6 +285,11 @@ struct SpaceList: View {
                 }
             )
         }
+    }
+
+    private var homePerformancePage: PerformancePage {
+        if searching { return .search }
+        return settings.byRepo && settings.homeView == "repos" ? .repositories : .threads
     }
 
     /// The Space after the one left comes in from the right, the one left
@@ -1817,6 +1823,7 @@ private struct HomeViewSheet: View {
                 }
             }
             .navigationTitle(tr("home.view.pick"))
+            .performancePage(.spacePicker)
             .navigationBarTitleDisplayMode(.inline)
             .alert(item: $deleting) { asked in
                 Alert(

@@ -236,6 +236,8 @@ impl Chat {
         let mut bytes = line.as_bytes().to_vec();
         bytes.push(b'\n');
         self.writer.data(&bytes[..]).await.context("writing to the chat")?;
+        #[cfg(target_os = "ios")]
+        crate::performance::record(&crate::performance::CHAT_TX, bytes.len() as u64);
         Ok(())
     }
 
@@ -249,6 +251,8 @@ impl Chat {
     fn take(&mut self, msg: Option<ChannelMsg>, deliver: &dyn Fn(Net)) -> Option<Net> {
         match msg {
             Some(ChannelMsg::Data { data }) => {
+                #[cfg(target_os = "ios")]
+                crate::performance::record(&crate::performance::CHAT_RX, data.len() as u64);
                 self.partial.extend_from_slice(&data);
                 while let Some(at) = self.partial.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = self.partial.drain(..=at).collect();
@@ -615,6 +619,8 @@ async fn upload(
                     () = given_up(cancel) => anyhow::bail!("cancelled"),
                     written = writer.data(&chunk[..read]) => written.context("writing the file")?,
                 }
+                #[cfg(target_os = "ios")]
+                crate::performance::record(&crate::performance::UPLOAD_TX, read as u64);
                 sent += read as u64;
                 progress(sent, total);
             }
@@ -1109,10 +1115,11 @@ async fn run(
     let mut sender = tokio::spawn(async move {
         while let Some(out) = out_rx.recv().await {
             match out {
-                Out::Bytes(bytes) => writer
-                    .data(&bytes[..])
-                    .await
-                    .context("writing to the channel")?,
+                Out::Bytes(bytes) => {
+                    writer.data(&bytes[..]).await.context("writing to the channel")?;
+                    #[cfg(target_os = "ios")]
+                    crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+                }
                 beside @ (Out::Upload { .. }
                 | Out::CancelUpload(_)
                 | Out::Probe
@@ -1266,7 +1273,11 @@ async fn run(
                 };
             }
             msg = reader.wait() => match msg {
-                Some(ChannelMsg::Data { data }) => deliver(Net::Data(data.to_vec())),
+                Some(ChannelMsg::Data { data }) => {
+                    #[cfg(target_os = "ios")]
+                    crate::performance::record(&crate::performance::MUX_RX, data.len() as u64);
+                    deliver(Net::Data(data.to_vec()));
+                }
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
                     let text = String::from_utf8_lossy(&data).to_string();
                     if let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty()) {

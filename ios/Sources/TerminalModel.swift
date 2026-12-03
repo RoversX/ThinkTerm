@@ -519,7 +519,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let account = host.id.uuidString
         let secret = Keychain.load(account: account) ?? ""
         let passphrase = Keychain.load(account: account + ".passphrase")
-        log("shell: \(host.auth == .password ? "password" : "key text") \(secret.count) chars from the Keychain" + (passphrase == nil ? "" : ", with a passphrase") + (jump.map { " via \($0.address)" } ?? ""))
         connect(
             hostname: host.hostname, port: host.port, otherAddresses: host.otherAddresses, user: host.user,
             authKind: host.auth == .password ? "password" : "key", secret: secret,
@@ -715,6 +714,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let sticky = toast?.sticky ?? false
         if reconnecting != sticky {
             reconnecting = sticky
+            Task { @MainActor in PerformanceHistory.shared.contextChanged() }
             redialSpoken?.cancel()
             redialQuiet = sticky && autoReconnect
             if redialQuiet {
@@ -999,6 +999,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                     }
                 }
                 self.chatFeed.snapshot = snapshot
+                PerformanceHistory.shared.chatApplied(previous: previous, next: snapshot.value, reply: false)
             }
         case "chat_reply":
             let update = ViewJSON.decode(ChatPublication<ChatReplyUpdate>.self, value)
@@ -1010,7 +1011,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                     self.requestChatSnapshot()
                     return
                 }
+                let previous = self.chatFeed.chat
                 self.chatFeed.snapshot = next
+                PerformanceHistory.shared.chatApplied(previous: previous, next: next.value, reply: true)
             }
         case "via":
             let via = value.isEmpty ? nil : value
@@ -1751,7 +1754,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             attach(layer, width: width, height: height, scale: scale)
         } else if lastSize != (width, height, scale) {
             lastSize = (width, height, scale)
-            log("shell: surface \(width)x\(height) @\(scale)")
             core.resize(generation: generation, width: UInt32(width), height: UInt32(height), scale: scale)
         }
     }
@@ -1776,10 +1778,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private func detach() {
         failedSurface = nil
         guard generation != 0 else { return }
-        let started = CACurrentMediaTime()
         core.detachSurface(generation: generation)
-        let ms = (CACurrentMediaTime() - started) * 1000
-        log(String(format: "shell: detach %d took %.2f ms", generation, ms))
         generation = 0
         attached = false
     }
@@ -1803,7 +1802,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if listed { core.setViewsListed(listed: false) }
         updateShown()
         detach()
-        report("background")
+        #if DEBUG
+        if Self.automated { report("background") }
+        #endif
         if settings.keepSessionInBackground {
             // iOS grants about half a minute; the socket lives that long.
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "thinkterm-connection") { [weak self] in
@@ -1860,7 +1861,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
         guard wantsSurface, generation == 0, let layer, let size = drawableSize(of: layer) else { return }
         attach(layer, width: size.0, height: size.1, scale: size.2)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.report("foreground") }
+        #if DEBUG
+        if Self.automated {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.report("foreground") }
+        }
+        #endif
     }
 
     func cycleAttachDetach(times: Int) {
@@ -2064,7 +2069,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }()
 
     fileprivate func coreLogged(_ line: String) {
-        print("core: " + line)
         DispatchQueue.main.async { self.log("core: " + line) }
     }
 
@@ -2077,6 +2081,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     // MARK: automated flows (launch arguments; results on the console)
 
+    #if DEBUG
     private func report(_ step: String) {
         let line = "AUTOTEST \(step): \(core.stats())"
         print(line)
@@ -2084,7 +2089,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         log(line)
     }
 
-    #if DEBUG
     private func scheduleAutotest() {
         let q = DispatchQueue.main
         q.asyncAfter(deadline: .now() + 2.0) { self.report("start") }

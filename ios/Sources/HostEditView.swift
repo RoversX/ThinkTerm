@@ -108,6 +108,7 @@ struct HostEditView: View {
         }
         .scrollContentBackground(.hidden)
         .background(Color.pageBackdrop.ignoresSafeArea())
+        .performancePage(page == nil ? .hostEditor : .hostDetails)
         .onAppear {
             hasStoredSecret = Keychain.load(account: host.id.uuidString) != nil
             if kept == nil { kept = host }

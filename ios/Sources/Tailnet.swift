@@ -19,7 +19,10 @@ final class TailnetStore: ObservableObject {
     /// Why the settings as they stand start no node.
     @Published private(set) var settingsError = ""
     @Published var enabled: Bool {
-        didSet { defaults.set(enabled, forKey: "tailnet.enabled") }
+        didSet {
+            defaults.set(enabled, forKey: "tailnet.enabled")
+            if enabled != oldValue { Task { @MainActor in PerformanceHistory.shared.contextChanged() } }
+        }
     }
     /// Blank for Tailscale's own.
     @Published var controlURL: String {
@@ -143,7 +146,16 @@ final class TailnetStore: ObservableObject {
 
     private func refresh() {
         let now = tailnetStatus()
-        if now.revision != status.revision || now.state != status.state { status = now }
+        let changedState = now.state != status.state
+        if now.revision != status.revision || changedState { status = now }
+        if changedState { Task { @MainActor in PerformanceHistory.shared.contextChanged() } }
+    }
+
+    var performanceState: String {
+        switch status.state {
+        case "off", "starting", "needs_login", "needs_approval", "connected", "failed": return status.state
+        default: return "unknown"
+        }
     }
 
     /// The machines of the tailnet other than this one, those that answer
@@ -366,6 +378,7 @@ struct TailnetSettingsView: View {
             }
         }
         .onPageBackdrop()
+        .performancePage(.tailscale)
         .navigationTitle("Tailscale")
         .navigationBarTitleDisplayMode(.inline)
         // The login stays in the app: the system's own browser sheet, which
@@ -516,6 +529,7 @@ private struct TailnetAdvancedView: View {
             }
         }
         .onPageBackdrop()
+        .performancePage(.tailscale)
         .navigationTitle(tr("f.advanced"))
         .navigationBarTitleDisplayMode(.inline)
         // What was typed and left is kept, as a field's return keeps it.

@@ -88,18 +88,33 @@ final class Sessions: ObservableObject {
     /// interface (the one the system prefers), or none while there is none.
     private var network: String?
     private var networkSeen = false
+    private(set) var performanceNetwork = "unknown"
 
     init() {
         memoryWarning = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            Task { @MainActor in PerformanceHistory.shared.memoryWarning() }
             self?.all.forEach { $0.core.memoryWarning() }
         }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let network = path.status == .satisfied
                 ? path.availableInterfaces.first.map { "\($0.type)/\($0.name)" }
                 : nil
-            DispatchQueue.main.async { self?.networkIs(network) }
+            let kind: String
+            if path.status != .satisfied { kind = "offline" }
+            else if path.usesInterfaceType(.wifi) { kind = "wifi" }
+            else if path.usesInterfaceType(.cellular) { kind = "cellular" }
+            else if path.usesInterfaceType(.wiredEthernet) { kind = "wired" }
+            else { kind = "other" }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.performanceNetwork != kind {
+                    self.performanceNetwork = kind
+                    PerformanceHistory.shared.contextChanged()
+                }
+                self.networkIs(network)
+            }
         }
         pathMonitor.start(queue: DispatchQueue(label: "thinkterm.network"))
     }

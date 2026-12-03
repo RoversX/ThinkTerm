@@ -20,6 +20,8 @@ mod core;
 mod icons;
 mod link;
 pub mod painter;
+#[cfg(any(target_os = "ios", test))]
+mod performance;
 mod platform;
 mod qr;
 mod repos;

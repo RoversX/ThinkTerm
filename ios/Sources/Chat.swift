@@ -757,13 +757,15 @@ struct ChatPage: View {
                     model.chatOpenFile(path, sheet: false)
                 }
             ) { shownPictures = nil }
+            .performancePage(.media)
         }
         .sheet(item: $feed.fileOpen) { open in
-            FileSheet(path: open.path, feed: feed)
+            FileSheet(path: open.path, feed: feed).performancePage(.files)
         }
         .sheet(isPresented: $showSubtasks) {
             if let pane = chat?.pane {
                 SubtasksSheet(model: model, pane: pane)
+                    .performancePage(.subtasks)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
@@ -1277,6 +1279,7 @@ struct ChatPage: View {
                 showContext = false
                 model.chatCommand("/compact", binding: feed.chat?.binding)
             }
+            .performancePage(.menu)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -1863,6 +1866,7 @@ private struct ChatComposer: View, Equatable {
                 if let kept = notice?.kept, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = kept }
             }
             .sensoryFeedback(.impact(weight: .light), trigger: sent)
+            .performancePage(pickingPhotos ? .media : pickingFiles ? .files : nil)
             .photosPicker(
                 isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: 5,
                 matching: .images, preferredItemEncoding: .compatible
@@ -2131,7 +2135,7 @@ private struct ChatComposer: View, Equatable {
         .sensoryFeedback(.selection, trigger: menu.label)
         .accessibilityLabel("\(tr("chat.model")): \(menu.label)")
         .sheet(isPresented: $pickingModel) {
-            ModelSheet(menu: menu) { id, effort in model.chatSetModel(id, effort: effort, binding: binding) }
+            ModelSheet(menu: menu) { id, effort in model.chatSetModel(id, effort: effort, binding: binding) }.performancePage(.menu)
         }
     }
 }

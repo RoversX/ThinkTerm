@@ -32,11 +32,12 @@ struct SettingsView: View {
                 }
             }
             Section {
-                if showLog != nil { row(.diagnostics) }
+                row(.diagnostics)
                 row(.about)
             }
         }
         .onPageBackdrop()
+        .performancePage(.settings)
         .navigationTitle(tr("settings"))
     }
 
@@ -181,6 +182,7 @@ struct SettingsPageView: View {
     var body: some View {
         List { content }
             .onPageBackdrop()
+            .performancePage(page == .diagnostics ? .diagnostics : .settings)
             .navigationTitle(page.title)
             .navigationBarTitleDisplayMode(.inline)
     }
@@ -326,6 +328,7 @@ struct SettingsPageView: View {
                 Toggle(tr("c.background"), isOn: $settings.keepSessionInBackground)
             }
         case .diagnostics:
+            PerformanceSection(history: .shared)
             if let showLog {
                 Section {
                     Toggle(tr("showlog"), isOn: showLog)
@@ -679,5 +682,119 @@ struct ThemePicker: View {
                 }
             }
         }
+    }
+}
+
+private struct PerformanceSection: View {
+    @ObservedObject var history: PerformanceHistory
+    @State private var copied = false
+
+    var body: some View {
+        Section {
+            Toggle(tr("perf.record"), isOn: Binding(get: { history.enabled }, set: history.setEnabled))
+            if let peak = history.samples.map(\.cpu).max() {
+                LabeledContent(tr("perf.mean"), value: String(format: "%.1f%%", history.averageCPU))
+                LabeledContent(tr("perf.peak"), value: String(format: "%.1f%%", peak))
+                if let memory = history.samples.compactMap(\.footprintMiB).max() {
+                    LabeledContent(tr("perf.memory"), value: "\(memory) MiB")
+                }
+                NavigationLink(tr("perf.timeline")) { PerformanceTimeline(history: history) }
+                Button {
+                    UIPasteboard.general.string = history.report()
+                    copied = true
+                } label: {
+                    Label(tr(copied ? "copied" : "perf.copy"), systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .task(id: copied) {
+                    if copied {
+                        try? await Task.sleep(for: .seconds(2))
+                        copied = false
+                    }
+                }
+            } else if history.enabled {
+                Text(tr("perf.wait")).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text(tr("perf.title"))
+        } footer: {
+            Text(tr("perf.foot"))
+        }
+        .onAppear { history.loadHistory() }
+    }
+}
+
+private struct PerformanceTimeline: View {
+    @ObservedObject var history: PerformanceHistory
+
+    var body: some View {
+        List {
+            ForEach(history.samples.reversed(), id: \.time) { row in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(row.time.formatted(date: .abbreviated, time: .standard))
+                        .font(.headline)
+                    Text(verbatim: String(format: "%.1f%% CPU · %.1f s", row.cpu, row.seconds)
+                        + (row.footprintMiB.map { " · \($0) MiB" } ?? ""))
+                    if let main = row.mainCPUSeconds {
+                        Text(tr("perf.main", String(format: "%.1f", 100 * main / row.seconds)))
+                    }
+                    if let timeline = row.timeline {
+                        ForEach(Array(timeline.enumerated()), id: \.offset) { index, event in
+                            let previous = index == 0 ? nil : timeline[index - 1].context
+                            Text(verbatim: String(format: "+%.1f s", event.offset) + "  " + label(event.context, after: previous))
+                        }
+                        if let n = row.omittedChanges, n > 0 { Text(tr("perf.omitted", String(n))) }
+                        if let replies = row.replyUpdates, let snapshots = row.snapshots {
+                            Text(tr("perf.updates", String(snapshots), String(replies)))
+                        }
+                    } else {
+                        Text(verbatim: row.scene)
+                    }
+                }
+                .font(.caption.monospacedDigit())
+            }
+        }
+        .navigationTitle(tr("perf.timeline"))
+        .performancePage(.timeline)
+    }
+
+    private func label(_ context: PerformanceHistory.Context, after previous: PerformanceHistory.Context?) -> String {
+        var parts = [PerformancePage(rawValue: context.page)?.title ?? tr("perf.unknown")]
+        switch context.agent {
+        case "none": break
+        case "connecting": parts.append(tr("connecting"))
+        case "working": parts.append(tr("st.running"))
+        case "streaming": parts.append(tr("perf.streaming"))
+        case "idle": parts.append(tr("st.idle"))
+        case "blocked": parts.append(tr("perf.blocked"))
+        case "problem": parts.append(tr("perf.problem"))
+        default: parts.append(tr("perf.unknown"))
+        }
+        switch context.network {
+        case "wifi": parts.append("Wi-Fi")
+        case "cellular": parts.append(tr("perf.cellular"))
+        case "wired": parts.append(tr("perf.wired"))
+        case "other": parts.append(tr("perf.othernet"))
+        case "offline": parts.append(tr("offline"))
+        default: parts.append(tr("perf.unknown"))
+        }
+        if previous?.reconnecting != context.reconnecting && (context.reconnecting || previous != nil) {
+            parts.append(tr("reconnect") + " " + tr(context.reconnecting ? "perf.on" : "off"))
+        }
+        if previous?.tailnetState != context.tailnetState || previous?.tailnetEnabled != context.tailnetEnabled {
+            parts.append("Tailscale " + (context.tailnetEnabled ? context.tailnetState : tr("off")))
+        }
+        if previous?.thermal != context.thermal {
+            parts.append(tr("perf.thermal") + " " + PerformanceHistory.thermalName(context.thermal))
+        }
+        if previous?.lowPower != context.lowPower && (context.lowPower || previous != nil) {
+            parts.append(tr("perf.lowpower") + " " + tr(context.lowPower ? "perf.on" : "off"))
+        }
+        if previous?.charging != context.charging {
+            parts.append(tr("perf.charge") + " " + context.charging)
+        }
+        if let visible = context.keyboardVisible, visible != previous?.keyboardVisible {
+            parts.append(tr(visible ? "keyboard.show" : "keyboard.hide"))
+        }
+        return parts.joined(separator: " · ")
     }
 }

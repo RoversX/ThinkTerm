@@ -45,6 +45,10 @@ struct ThinkTermApp: App {
         }
         // Every open connection hears about the background, on screen or
         // not, whichever way the app was opened.
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { PerformanceHistory.shared.foreground(sessions) }
+            else { PerformanceHistory.shared.pause() }
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background: sessions.detachForBackground()
@@ -99,6 +103,7 @@ struct LockGate: ViewModifier {
             Image("OnboardingIcon")
                 .resizable()
                 .frame(width: 84, height: 84)
+                .performancePage(.lock)
         })
     }
 }

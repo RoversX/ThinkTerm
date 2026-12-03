@@ -53,6 +53,7 @@ struct LaunchSky: ViewModifier {
                     ZStack {
                         StarSky(start: start, rushAt: rushAt, travel: travel)
                             .ignoresSafeArea()
+                            .performancePage(onboard ? nil : .launch)
                             // An app not yet in sight takes no touches.
                             .contentShape(Rectangle())
                             .onTapGesture {}
