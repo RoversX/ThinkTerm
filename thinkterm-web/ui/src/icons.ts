@@ -100,6 +100,7 @@ import brandDevin from '../../../third_party/lobe-icons/devin.svg?raw';
 import brandGrok from '../../../third_party/lobe-icons/grok.svg?raw';
 import brandOpenCode from '../../../third_party/lobe-icons/opencode.svg?raw';
 import brandPi from '../../../third_party/lobe-icons/pi.svg?raw';
+import brandSoul from '../../../thinkterm-tab-icons/glyphs/soul.svg?raw';
 
 export {
   archive,
@@ -267,6 +268,7 @@ const AGENT_ICONS: Record<string, string> = {
   'brand-grok': brandGrok,
   'brand-opencode': brandOpenCode,
   'brand-pi': brandPi,
+  'brand-soul': brandSoul,
   bot,
 };
 

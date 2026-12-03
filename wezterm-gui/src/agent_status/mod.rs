@@ -475,16 +475,15 @@ pub(crate) enum AgentIcon {
 ///
 /// `agent_id` is not a closed set — a native contract or a user manifest
 /// can name any agent — so callers must have a fallback glyph rather than
-/// assuming a mark exists. Soul is a known id with no upstream logo and
-/// lands in the same fallback. OMP has none either; a fork of Pi, it
-/// borrows Pi's.
+/// assuming a mark exists. OMP has no logo; a fork of Pi, it borrows Pi's.
+/// Soul's is its own, the glyph its tab icon card wears.
 ///
 /// Colored marks are only used where they read on both themes. Kimi's
 /// colored mark is a white glyph with a blue dot: fine on dark chrome,
 /// all but invisible on light, so it drops to its monochrome form there.
-/// Cursor, Devin, Grok, OpenCode, Pi and OpenAI (Codex) are drawn in their
-/// monochrome form: their logos are monochrome by design, or (Devin) read
-/// best that way beside the others.
+/// Cursor, Devin, Grok, OpenCode, Pi, Soul and OpenAI (Codex) are drawn in
+/// their monochrome form: their logos are monochrome by design, or (Devin)
+/// read best that way beside the others.
 pub(crate) fn brand_icon(agent_id: &str, appearance: Appearance) -> Option<AgentIcon> {
     let dark = !matches!(
         appearance,
@@ -502,6 +501,7 @@ pub(crate) fn brand_icon(agent_id: &str, appearance: Appearance) -> Option<Agent
         "grok" => AgentIcon::Mono(SvgIcon::AgentGrok),
         "opencode" => AgentIcon::Mono(SvgIcon::AgentOpenCode),
         "pi" | "omp" => AgentIcon::Mono(SvgIcon::AgentPi),
+        "soul" => AgentIcon::Mono(SvgIcon::AgentSoul),
         _ => return None,
     })
 }
@@ -918,13 +918,14 @@ mod tests {
                 "omp",
                 "opencode",
                 "pi",
+                "soul",
             ] {
                 assert!(
                     brand_icon(id, appearance).is_some(),
                     "{id} should have a brand mark in {appearance:?}"
                 );
             }
-            for id in ["soul", "some-custom-agent", ""] {
+            for id in ["some-custom-agent", ""] {
                 assert!(
                     brand_icon(id, appearance).is_none(),
                     "{id} should fall back in {appearance:?}"
@@ -955,19 +956,14 @@ mod tests {
 
     /// Every agent the settings list calls supported must have a tab icon
     /// of its own, or a pane's tab would keep the generic bot while its
-    /// agents row says which agent it is. Soul is native and has no mark;
-    /// it keeps the catch-all.
+    /// agents row says which agent it is.
     #[test]
     fn every_supported_agent_has_a_tab_icon_card() {
         let catalog =
             thinkterm_tab_icons::Catalog::build(&Default::default(), |key| key.to_string());
         for (id, _, _) in super::SUPPORTED_AGENTS {
             let card = catalog.card_for(Some(id), None);
-            if *id == "soul" {
-                assert_eq!(card.id, "agent", "soul should keep the catch-all");
-            } else {
-                assert_eq!(card.id, *id, "{id} has no tab icon card");
-            }
+            assert_eq!(card.id, *id, "{id} has no tab icon card");
         }
     }
 

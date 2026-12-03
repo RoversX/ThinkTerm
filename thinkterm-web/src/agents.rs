@@ -248,6 +248,7 @@ pub fn icon(agent_id: &str) -> &'static str {
         "grok" => "brand-grok",
         "opencode" => "brand-opencode",
         "pi" | "omp" => "brand-pi",
+        "soul" => "brand-soul",
         _ => FALLBACK_ICON,
     }
 }
@@ -448,6 +449,7 @@ mod tests {
         assert_eq!(icon("devin"), "brand-devin");
         assert_eq!(icon("grok"), "brand-grok");
         assert_eq!(icon("omp"), "brand-pi");
+        assert_eq!(icon("soul"), "brand-soul");
         assert_eq!(icon("gemini"), "bot");
     }
 

@@ -173,6 +173,8 @@ pub enum SvgIcon {
     AgentKimi,
     AgentOpenCode,
     AgentPi,
+    // Soul's mark, the tab icon card's glyph without its circle.
+    AgentSoul,
     // VS Code's mark, from the Material Icon Theme's file icons. Its own
     // blue is ignored like any glyph's colour: it takes the caller's tint.
     VsCode,
@@ -497,6 +499,7 @@ impl SvgIcon {
                 include_bytes!("../../../../third_party/lobe-icons/opencode.svg")
             }
             Self::AgentPi => include_bytes!("../../../../third_party/lobe-icons/pi.svg"),
+            Self::AgentSoul => include_bytes!("../../../../thinkterm-tab-icons/glyphs/soul.svg"),
             Self::Cmux => include_bytes!("../../../../assets/ui/cmux.svg"),
             Self::VsCode => {
                 include_bytes!("../../../../third_party/material-icon-theme/icons/vscode.svg")
@@ -1043,6 +1046,7 @@ mod tests {
             SvgIcon::AgentKimi,
             SvgIcon::AgentOpenCode,
             SvgIcon::AgentPi,
+            SvgIcon::AgentSoul,
             SvgIcon::VsCode,
             SvgIcon::Cmux,
         ] {

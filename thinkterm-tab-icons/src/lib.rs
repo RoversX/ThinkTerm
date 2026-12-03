@@ -97,6 +97,7 @@ pub enum BuiltinGlyph {
     Ruby,
     Rust,
     Server,
+    Soul,
     Sqlite,
     Swift,
     Terminal,
@@ -126,10 +127,12 @@ impl BuiltinGlyph {
     }
 
     /// How big the mark is drawn against the others: a narrow one reads as
-    /// small at their size.
+    /// small at their size. Soul's carries its own ring, so it fills nearly
+    /// the whole circle: at the usual size its figure is lost.
     pub fn scale(self) -> f32 {
         match self {
             Self::Homebrew => 68.0 / 56.0,
+            Self::Soul => 86.0 / 56.0,
             _ => 1.0,
         }
     }
@@ -201,6 +204,7 @@ impl BuiltinGlyph {
             Self::Ruby => simple!("ruby"),
             Self::Rust => simple!("rust"),
             Self::Server => lucide!("server"),
+            Self::Soul => include_bytes!("../glyphs/soul.svg"),
             Self::Sqlite => simple!("sqlite"),
             Self::Swift => simple!("swift"),
             Self::Terminal => lucide!("terminal"),
@@ -407,6 +411,16 @@ pub const BUILTIN_CARDS: &[BuiltinCard] = &[
         glyph_color: WHITE,
         agents: &["codebuddy"],
         programs: &["codebuddy", "codebuddy-code", "cbc", "codebuddy-lowmem"],
+    },
+    BuiltinCard {
+        id: "soul",
+        name: "Soul",
+        glyph: BuiltinGlyph::Soul,
+        // Between the two ends of Soul's orange-to-red backdrop.
+        circle: Rgb(0xFF, 0x47, 0x0E),
+        glyph_color: WHITE,
+        agents: &["soul"],
+        programs: &["soul"],
     },
     BuiltinCard {
         id: "agent",
@@ -1267,12 +1281,10 @@ mod tests {
             "omp",
             "opencode",
             "pi",
+            "soul",
         ] {
             assert_eq!(catalog.card_for(Some(id), None).id, id, "{id}");
         }
-        // Soul is native and ships no mark of its own, so it keeps the
-        // catch-all rather than wearing a brand it does not have.
-        assert_eq!(catalog.card_for(Some("soul"), None).id, "agent");
     }
 
     #[test]
