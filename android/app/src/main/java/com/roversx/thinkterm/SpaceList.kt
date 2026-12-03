@@ -1408,14 +1408,9 @@ private val listHolds = HashMap<TerminalModel, Int>()
 /// from the first part that reads them to the last.
 internal suspend fun keepViewsListed(model: TerminalModel) {
     listHolds[model] = (listHolds[model] ?: 0) + 1
-    model.setViewsListed(true)
     try {
-        while (true) {
-            kotlinx.coroutines.delay(1000)
-            // The terminal's own surface went with its screen, or the
-            // last lend was refused: the list's is lent again.
-            if (model.generation == 0uL && model.isInFront) model.setViewsListed(true)
-        }
+        if (listHolds[model] == 1) model.setViewsListed(true)
+        kotlinx.coroutines.awaitCancellation()
     } finally {
         val left = (listHolds[model] ?: 1) - 1
         if (left > 0) {

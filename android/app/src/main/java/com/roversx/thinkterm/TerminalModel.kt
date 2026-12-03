@@ -4,9 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
-import android.graphics.PixelFormat
-import android.hardware.HardwareBuffer
-import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -45,7 +42,7 @@ private const val QUIET_REDIAL_MS = 2_500L
 /// Frames in a row with nothing to draw or read before the frame loop
 /// rests (`TerminalModel.tick`): about half a second at 60 Hz.
 private const val IDLE_FRAMES_BEFORE_REST = 30
-/// How often a frame is made while a chat covers the terminal (`heldFrame`).
+/// Minimum interval between maintenance frames while chat covers the terminal.
 private const val HELD_FRAME_MS = 1000L
 
 /// How long the connection card waits for a dial back from the background
@@ -201,6 +198,11 @@ class TerminalModel(
         private set
     /// The log view is open: the stats are worth refreshing.
     var wantsStats = false
+        set(value) {
+            if (field == value) return
+            field = value
+            updateStatsPolling()
+        }
     /// Where the caret is, in dp from the terminal's origin (the App's
     /// IME anchor), for the selection handles and the composition popup.
     var cursorLeft = 8.0
@@ -208,9 +210,13 @@ class TerminalModel(
     var cursorWidth = 2.0
     var cursorHeight = 20.0
 
-    /// Set by the view once the surface is attached; the connection waits
-    /// for it so the first frame has somewhere to go.
+    /// Only the visible terminal lends a surface. A frame requested before
+    /// its arrival is still owed when the render loop wakes.
     var generation: ULong = 0uL
+        set(value) {
+            field = value
+            if (value != 0uL) wakeForFrame()
+        }
 
     /// The view sets these so the core can ask for the keyboard and the
     /// selection can be redrawn when the screen changes.
@@ -266,8 +272,6 @@ class TerminalModel(
     /// while nobody looks at it here, as iOS tells it.
     private var onScreen = false
     private var inFront = true
-    /// The app is in front (not in the background).
-    val isInFront: Boolean get() = inFront
     private fun updateShown() = core.setShown(onScreen && inFront)
 
     /// A list shows this host's threads while its terminal is off screen
@@ -292,23 +296,23 @@ class TerminalModel(
     private var connectionBefore = 0uL
 
     private val frameNeeded = AtomicBoolean(false)
-    /// Up while a chat covers the terminal: a frame the core asks for
-    /// waits, unseen, for the chat to go (`closeChat` draws it). An agent
-    /// at work changes its terminal many times a second, and drawing every
-    /// one under the chat kept the phone warm for nothing.
     private val drawingHeld = AtomicBoolean(false)
+    private val heldFrameQueued = AtomicBoolean(false)
+    // The core still services stalled requests and completed uploads under chat.
+    // Coalesce those requests, and let an idle chat sleep.
+    private val heldFrame = Runnable {
+        heldFrameQueued.set(false)
+        if (drawingHeld.get() && running && generation != 0uL && frameNeeded.getAndSet(false)) core.render()
+    }
 
-    /// Under a chat a frame asked for is still made, once a second: the
-    /// frame is also what keeps the pane's title current and asks again
-    /// for rows a stalled fetch left out. Only its drawing is wasted, and
-    /// once a second that is nothing.
-    private val heldFrame = object : Runnable {
-        override fun run() {
-            if (!drawingHeld.get()) return
-            if (running && !onListSurface && frameNeeded.getAndSet(false)) core.render()
-            main.postDelayed(this, HELD_FRAME_MS)
+    private fun wakeForFrame() {
+        if (!drawingHeld.get()) {
+            wakeLoop()
+        } else if (frameNeeded.get() && heldFrameQueued.compareAndSet(false, true)) {
+            main.postDelayed(heldFrame, HELD_FRAME_MS)
         }
     }
+
     private val changePending = AtomicBoolean(false)
     /// The frame loop rests while there is nothing to draw or read: up while
     /// it rests, and taken by whatever wakes it (`wakeLoop`). Every frame
@@ -334,8 +338,7 @@ class TerminalModel(
             tickPosted = false
             if (!running) return
             var busy = false
-            // Nothing is drawn onto the list's stand-in surface.
-            if (!onListSurface && !drawingHeld.get() && frameNeeded.getAndSet(false)) {
+            if (generation != 0uL && !drawingHeld.get() && frameNeeded.getAndSet(false)) {
                 core.render()
                 busy = true
             }
@@ -354,7 +357,7 @@ class TerminalModel(
             // wake it: looked at again now that the flag is up.
             idleFrames = 0
             loopResting.set(true)
-            if ((!onListSurface && !drawingHeld.get() && frameNeeded.get()) || changePending.get()) wakeLoop()
+            if ((generation != 0uL && !drawingHeld.get() && frameNeeded.get()) || changePending.get()) wakeLoop()
         }
     }
 
@@ -372,13 +375,16 @@ class TerminalModel(
 
     private val statsTick = object : Runnable {
         override fun run() {
-            if (!running) return
-            if (wantsStats || settings.devMode) {
-                val s = core.stats()
-                if (s != stats) stats = s
-            }
+            if (!running || !wantsStats || chatWith != null) return
+            val current = core.stats()
+            if (current != stats) stats = current
             main.postDelayed(this, 500)
         }
+    }
+
+    private fun updateStatsPolling() {
+        main.removeCallbacks(statsTick)
+        if (running && wantsStats && chatWith == null) main.post(statsTick)
     }
 
     init {
@@ -478,8 +484,8 @@ class TerminalModel(
             loopResting.set(false)
             idleFrames = 0
             postTick()
-            main.removeCallbacks(statsTick)
-            main.postDelayed(statsTick, 500)
+            if (drawingHeld.get()) wakeForFrame()
+            updateStatsPolling()
             changePending.set(true)
         } else {
             choreographer.removeFrameCallback(tick)
@@ -697,11 +703,12 @@ class TerminalModel(
     /// Leaving the screen for good: the frame loop stops, then the core.
     fun shutdown() {
         clearHostKeyRequest()
-        dropListSurface()
         main.removeCallbacks(pollUploads)
         // Their copies, which nothing reads once the core is down.
         for (upload in uploads) if (upload.ended == null) upload.file.parentFile?.deleteRecursively()
         copier.shutdown()
+        drawingHeld.set(false)
+        main.removeCallbacks(heldFrame)
         running = false
         listed = false
         choreographer.removeFrameCallback(tick)
@@ -723,6 +730,7 @@ class TerminalModel(
         if (listed) core.setViewsListed(false)
         updateShown()
         updateRunning()
+        core.memoryWarning()
         // Attached, or on its way (a failed dial waiting to be made again
         // reads "connecting" too): dropped now, and dialled again on return.
         val wanted = connection.startsWith("pane ") || connection.startsWith("connecting")
@@ -954,6 +962,16 @@ class TerminalModel(
         private set
 
 
+    private var chatSubscription = 0L
+    private var chatRevision = 0L
+    private var snapshotRequested = false
+
+    private fun requestChatSnapshot() {
+        if (chatWith == null || snapshotRequested) return
+        snapshotRequested = true
+        core.chatRequestSnapshot(chatSubscription.toULong())
+    }
+
     /// Show `row`'s agent as a chat. The terminal under it goes to the
     /// agent's pane first, as a tap on the row always did: the chat's
     /// terminal button shows that terminal.
@@ -974,9 +992,16 @@ class TerminalModel(
         chatShownLate.clear()
         chatFileAsked.clear()
         chatFileOpen = null
+        chatSubscription++
+        chatRevision = 0
+        snapshotRequested = false
         chatWith = ChatTarget(pane, agent, place.ifEmpty { agent })
-        core.chatOpen(pane.toUInt(), agent)
-        if (!drawingHeld.getAndSet(true)) main.postDelayed(heldFrame, HELD_FRAME_MS)
+        if (!drawingHeld.getAndSet(true)) {
+            main.removeCallbacks(statsTick)
+            core.setTerminalCovered(true)
+            wakeForFrame()
+        }
+        core.chatSubscribe(pane.toUInt(), agent, chatSubscription.toULong())
     }
 
     /// The agent a notification was about: its chat when it has one, else
@@ -997,9 +1022,10 @@ class TerminalModel(
         chatWith = null
         chat = null
         core.chatClose()
+        updateStatsPolling()
         // What the terminal came to meanwhile, drawn as the chat goes.
+        core.setTerminalCovered(false)
         drawingHeld.set(false)
-        main.removeCallbacks(heldFrame)
         frameNeeded.set(true)
         wakeLoop()
     }
@@ -1486,66 +1512,20 @@ class TerminalModel(
 
     // MARK: listed with the other hosts
 
-    /// The surface lent for the list, and whether the core is on it.
-    private var listReader: ImageReader? = null
-    private var listWindow = 0L
-    private var onListSurface = false
-
-    /// The list of every host's threads shows this one's, or stopped:
-    /// while it does the core keeps the views current with the terminal
-    /// off screen, and the list reads them (`refreshViews`).
-    ///
-    /// The core attaches to the server -- and has threads to list -- only
-    /// once it has a surface to draw on, so a host listed while its
-    /// terminal is off screen is lent one of the screen's size that
-    /// nothing shows: an ImageReader that drops whatever reaches it. The
-    /// terminal's own takes its place when it comes (`dropListSurface`),
-    /// as iOS lends a layer nothing shows.
+    /// A listed host gets the screen geometry for its handshake. The terminal
+    /// view attaches the native window when the user opens that host.
     fun setViewsListed(listed: Boolean) {
         this.listed = listed
-        core.setViewsListed(listed && inFront)
-        if (listed && inFront && !onScreen) {
-            changePending.set(true)
-            queueListRefresh()
-        }
-        if (listed && inFront && generation == 0uL) {
+        if (listed && inFront) {
             val metrics = context.resources.displayMetrics
-            val width = metrics.widthPixels
-            val height = metrics.heightPixels
-            val reader = listReader ?: ImageReader.newInstance(
-                width, height, PixelFormat.RGBA_8888, 2,
-                HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE,
-            ).also {
-                it.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.close() }, main)
-                listReader = it
+            core.listViewsAt(metrics.widthPixels.toUInt(), metrics.heightPixels.toUInt(), metrics.density.toDouble())
+            if (!onScreen) {
+                changePending.set(true)
+                queueListRefresh()
             }
-            if (listWindow == 0L) listWindow = NativeWindow.fromSurface(reader.surface)
-            val gen = core.attachSurface(listWindow.toULong(), width.toUInt(), height.toUInt(), metrics.density.toDouble())
-            generation = gen
-            // Refused, the surface is kept for the list's next try.
-            onListSurface = gen != 0uL
-        } else if (!listed) {
-            dropListSurface()
+        } else {
+            core.setViewsListed(false)
         }
-    }
-
-    /// The list's surface given back: the terminal's own is coming, or the
-    /// list has gone.
-    fun dropListSurface() {
-        if (onListSurface && generation != 0uL) {
-            core.detachSurface(generation)
-            generation = 0uL
-        }
-        onListSurface = false
-        if (listWindow != 0L) {
-            NativeWindow.release(listWindow)
-            listWindow = 0L
-        }
-        listReader?.close()
-        listReader = null
-        // The loop may have rested while frames went to the list's surface,
-        // with one still owed: it is owed to this surface now.
-        wakeLoop()
     }
 
     // MARK: the preferences the App honours
@@ -1620,8 +1600,7 @@ class TerminalModel(
     private inner class Sink : Notify {
         override fun onFrameNeeded() {
             frameNeeded.set(true)
-            // Under a chat it waits for the chat to go.
-            if (!drawingHeld.get()) wakeLoop()
+            wakeForFrame()
         }
 
         override fun onStatus(status: String) {
@@ -1729,24 +1708,47 @@ class TerminalModel(
                         if (chatWith?.pane == shown.pane && chat?.binding == shown.binding) keepShown(shown.file)
                     }
                 }
-                "chat" -> {
-                    val parsed = ChatViews.parse(value)
-                    // Only the chat on show: a late view of the one before
-                    // is dropped.
+                "chat_snapshot" -> {
+                    val snapshot = ChatViews.snapshot(value)
                     main.post {
-                        if (parsed != null && chatWith?.pane == parsed.pane) {
-                            if (chat?.binding != parsed.binding) {
-                                chatShown.clear()
-                                chatShownLate.clear()
-                                chatShownKept.clear()
-                                chatFileAsked.clear()
-                                chatFileOpen = null
-                            }
-                            if (chat?.sessionKey != parsed.sessionKey) {
-                                parkChatFiles(chat)
-                                fileDraftKey(parsed)?.let { chatFiles.addAll(draftFiles.remove(it).orEmpty()) }
-                            }
-                            chat = parsed
+                        if (snapshot == null) {
+                            if (snapshotRequested) snapshotRequested = false else requestChatSnapshot()
+                            return@post
+                        }
+                        val parsed = snapshot.value
+                        if (snapshot.subscription != chatSubscription || chatWith?.pane != parsed.pane ||
+                            snapshot.revision <= chatRevision) return@post
+                        snapshotRequested = false
+                        if (chat?.binding != parsed.binding) {
+                            chatShown.clear()
+                            chatShownLate.clear()
+                            chatShownKept.clear()
+                            chatFileAsked.clear()
+                            chatFileOpen = null
+                        }
+                        if (chat?.sessionKey != parsed.sessionKey) {
+                            parkChatFiles(chat)
+                            fileDraftKey(parsed)?.let { chatFiles.addAll(draftFiles.remove(it).orEmpty()) }
+                        }
+                        chat = parsed
+                        chatRevision = snapshot.revision
+                    }
+                }
+                "chat_reply" -> {
+                    val reply = ChatViews.reply(value)
+                    main.post {
+                        if (reply == null) {
+                            requestChatSnapshot()
+                            return@post
+                        }
+                        if (chatWith == null || reply.subscription != chatSubscription || snapshotRequested ||
+                            reply.revision <= chatRevision) return@post
+                        val next = if (reply.revision == chatRevision + 1) chat?.let(reply.value::applyTo) else null
+                        if (next == null) {
+                            requestChatSnapshot()
+                        } else {
+                            chat = next
+                            chatRevision = reply.revision
                         }
                     }
                 }

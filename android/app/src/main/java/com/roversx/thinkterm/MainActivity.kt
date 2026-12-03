@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
         // The tailnet ThinkTerm joins by itself is up before any host of it
         // is dialled.
         TailnetStore.init(this, store)
-        Sessions.watchNetwork(this)
+        Sessions.watchSystem(this)
         if (debuggable && intent.getBooleanExtra("tailnet_test", false)) TailnetStore.debugJoin() else TailnetStore.apply()
         // A fresh start opens on the starry sky; a screen made again does
         // not. A first run with no host kept has its pages on it, and so

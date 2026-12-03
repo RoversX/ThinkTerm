@@ -60,8 +60,6 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
         model.onShowKeyboard = { input.focusAndShowKeyboard() }
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                // The surface lent while the host was only listed goes first.
-                model.dropListSurface()
                 val s = Surface(st)
                 surface = s
                 window = NativeWindow.fromSurface(s)

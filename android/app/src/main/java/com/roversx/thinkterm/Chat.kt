@@ -440,9 +440,41 @@ data class ChatAction(val id: String, val label: String)
 /// `kept`: what was typed and not sent, back in the field to be put right.
 data class ChatNotice(val seq: Long, val text: String, val kept: String? = null)
 
+internal data class ChatPublication<T>(val subscription: Long, val revision: Long, val value: T)
+internal data class ChatReply(val row: ChatRow.Text, val writing: Boolean, val limits: List<ChatLimit>?) {
+    fun applyTo(chat: ChatView): ChatView? {
+        val last = chat.rows.lastOrNull() as? ChatRow.Text ?: return null
+        if (last.id != row.id) return null
+        val rows = chat.rows.toMutableList()
+        rows[rows.lastIndex] = row
+        val active = when {
+            writing == (row.id in chat.writing) -> chat.writing
+            writing -> chat.writing + row.id
+            else -> chat.writing - row.id
+        }
+        return chat.copy(rows = rows, writing = active,
+            context = if (limits == null) chat.context else chat.context?.copy(limits = limits))
+    }
+}
+
 object ChatViews {
-    fun parse(json: String): ChatView? = runCatching {
+    private fun <T> publication(json: String, read: (JSONObject) -> T): ChatPublication<T>? = runCatching {
         val o = JSONObject(json)
+        ChatPublication(o.getLong("subscription"), o.getLong("revision"), read(o.getJSONObject("value")))
+    }.getOrNull()
+
+    internal fun snapshot(json: String) = publication(json, ::view)
+
+    internal fun reply(json: String) = publication(json) { value ->
+        val text = row(value.getJSONObject("row")) as? ChatRow.Text ?: error("expected a reply")
+        ChatReply(text, value.getBoolean("writing"), value.optJSONArray("limits")?.let(::limits))
+    }
+
+    private fun limits(array: JSONArray?): List<ChatLimit> = array.objects().map {
+        ChatLimit(it.optString("label"), it.optString("value"), it.optDouble("fill", 0.0).toFloat().coerceIn(0f, 1f), it.optString("level"))
+    }
+
+    private fun view(o: JSONObject): ChatView =
         ChatView(
             binding = o.optStringOrNull("binding"),
             sessionKey = o.optStringOrNull("session_key"),
@@ -545,14 +577,11 @@ object ChatViews {
                     totalsHeading = c.optString("totals_heading"),
                     totals = c.optJSONArray("totals").objects().map { it.optString("label") to it.optString("value") },
                     limitsHeading = c.optString("limits_heading"),
-                    limits = c.optJSONArray("limits").objects().map {
-                        ChatLimit(it.optString("label"), it.optString("value"), it.optDouble("fill", 0.0).toFloat().coerceIn(0f, 1f), it.optString("level"))
-                    },
+                    limits = limits(c.optJSONArray("limits")),
                     compact = c.optStringOrNull("compact"),
                 )
             },
         )
-    }.getOrNull()
 
     private fun row(r: JSONObject): ChatRow? {
         val id = r.optString("id")
@@ -783,6 +812,8 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     // there are any; it comes and goes with no row of the chat's changing.
     val subtasks = chat?.let { shown -> model.agents?.rows?.firstOrNull { it.pane == shown.pane } }
         ?.subtasksSummary.orEmpty()
+    val plainLoading = chat == null || (chat.state == "connecting" && rows.isEmpty() &&
+        !chat.more && chat.guessed == null && chat.busy == null && subtasks.isEmpty())
     // Past the last row: the busy line, and the sub-tasks' line.
     val after = (if (chat?.busy != null) 1 else 0) + (if (chat != null && subtasks.isNotEmpty()) 1 else 0)
     var opened by remember(target.pane) { mutableStateOf(false) }
@@ -876,6 +907,9 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     val gutterPx = with(density) { TIME_GUTTER.toPx() }
 
     Box(Modifier.fillMaxSize().background(ground)) {
+        // The bars sample a uniform ground while only the loading indicator is shown.
+        // Its animation stays in the list and does not invalidate the blur source.
+        if (plainLoading) Spacer(Modifier.matchParentSize().layerBackdrop(backdrop).background(ground))
         // Whatever no part of the page takes stays here: under the page is
         // the terminal, which a tap would focus and raise its keyboard for.
         Box(
@@ -895,7 +929,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer { alpha = if (opened || rows.isEmpty()) 1f else 0f }
-                .layerBackdrop(backdrop)
+                .then(if (plainLoading) Modifier else Modifier.layerBackdrop(backdrop))
                 .background(ground)
                 .pointerInput(target.pane) {
                     // Only a touch that sets off to the left, and plainly

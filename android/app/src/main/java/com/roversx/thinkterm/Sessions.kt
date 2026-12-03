@@ -1,7 +1,9 @@
 package com.roversx.thinkterm
 
 import android.annotation.SuppressLint
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
@@ -35,7 +37,7 @@ object Sessions {
 
     val all: Collection<TerminalModel> get() = models.values
 
-    /// The app's own context, once it has started (`watchNetwork`): the
+    /// The app's own context, once it has started (`watchSystem`): the
     /// application's, which lives as long as the process does.
     @SuppressLint("StaticFieldLeak")
     private var app: Context? = null
@@ -123,13 +125,22 @@ object Sessions {
         all.forEach { it.checkConnection() }
     }
 
-    /// Hear from the system when the default network changes: another one,
-    /// or one back after none. Once per process.
-    fun watchNetwork(context: Context) {
-        app = context.applicationContext
+    /// Observe process-wide memory and connectivity events once.
+    fun watchSystem(context: Context) {
         if (watching) return
-        val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
+        val application = context.applicationContext
+        app = application
         watching = true
+        @Suppress("DEPRECATION")
+        application.registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(config: Configuration) {}
+            override fun onLowMemory() = trim()
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trim()
+            }
+            private fun trim() = all.forEach { it.core.memoryWarning() }
+        })
+        val connectivity = application.getSystemService(ConnectivityManager::class.java) ?: return
         // With a network now, the system tells of it at once, and that word
         // is no change. With none, the first that comes is one back.
         if (connectivity.activeNetwork == null) networkSeen = true

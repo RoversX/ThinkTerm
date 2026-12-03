@@ -244,7 +244,11 @@ fun TerminalScreen(
     LaunchedEffect(model) {
         snapshotFlow { model.followedSettings() }.drop(1).collect { model.settingsChanged() }
     }
-    LaunchedEffect(showLog.value, settings.devMode) { model.wantsStats = showLog.value || settings.devMode }
+    val showStats = showLog.value || settings.devMode
+    DisposableEffect(model, showStats) {
+        model.wantsStats = showStats
+        onDispose { model.wantsStats = false }
+    }
 
 
     /// Back to the terminal. A tapped card hands over its thread and its
