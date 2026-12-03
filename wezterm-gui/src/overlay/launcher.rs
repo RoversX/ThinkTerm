@@ -55,12 +55,13 @@ fn pane_entries(mux: &Mux, window_id: WindowId) -> Vec<Entry> {
                 crate::termwindow::ui::terminal_title_for_display(&pane.title_without_waiting())
                     .to_string()
             });
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("title", title);
+            args.set("tab", (tab_idx + 1).to_string());
+            args.set("tab_title", tab_title.clone());
+            args.set("pane", (pane_idx + 1).to_string());
             entries.push(Entry {
-                label: format!(
-                    "{title} (Tab {}: {tab_title}, Pane {})",
-                    tab_idx + 1,
-                    pane_idx + 1
-                ),
+                label: crate::i18n::tr_args("pane-navigator-entry", &args),
                 action: KeyAssignment::ActivatePaneById(pane_id),
             });
         }

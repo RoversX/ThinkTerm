@@ -283,8 +283,8 @@ npx skills add RoversX/ThinkTerm --skill thinkterm -g
 
 ## Configuration and privacy
 
-Use Ctrl+Alt+PageUp/PageDown to cycle through a pane stack, or Ctrl+Alt+P to
-search pane names across tabs. See [pane stack shortcuts](docs/thinkterm/pane-stacks.md)
+Use Ctrl+Alt+PageUp/PageDown to cycle through a pane stack, or "Search panes
+across tabs" in the command palette to find a pane by name. See [pane stack shortcuts](docs/thinkterm/pane-stacks.md)
 for `thinkterm.lua` bindings and search behavior.
 
 ThinkTerm uses Lua configuration with its own default ThinkTerm paths and supports many WezTerm options. **Settings → Compatibility** can import selected fields from an existing WezTerm configuration. Explicit file overrides, including `THINKTERM_CONFIG_FILE` and the compatibility variable `WEZTERM_CONFIG_FILE`, can select another file.

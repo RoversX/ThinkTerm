@@ -1136,10 +1136,7 @@ mod tests {
             action_for(&map, 'n', ctrl_alt),
             Some(KeyAssignment::ActivatePaneInStackRelative(1))
         );
-        assert_eq!(
-            action_for(&map, 'p', ctrl_alt),
-            Some(KeyAssignment::ShowPaneNavigator)
-        );
+        assert_eq!(action_for(&map, 'p', ctrl_alt), None);
     }
 
     #[test]

@@ -1603,7 +1603,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             }
         }
         ActivatePaneById(id) => CommandDef {
-            brief: format!("Activate pane {id}").into(),
+            brief: named("command-activate-pane-by-id", &id.to_string()).into(),
             doc: "Activates a pane by id, switching tabs when needed".into(),
             keys: vec![],
             args: &[ArgType::ActiveWindow],
@@ -1612,9 +1612,9 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         },
         ActivatePaneInStackRelative(delta) => CommandDef {
             brief: match delta {
-                -1 => "Activate previous pane in stack".into(),
-                1 => "Activate next pane in stack".into(),
-                _ => format!("Activate pane in stack at offset {delta}").into(),
+                -1 => tr("command-activate-previous-pane-in-stack").into(),
+                1 => tr("command-activate-next-pane-in-stack").into(),
+                _ => counted("command-activate-pane-in-stack-at-offset", *delta as i64, None).into(),
             },
             doc: "Cycles within the focused pane stack in tab order, wrapping at either end".into(),
             keys: match delta {
@@ -2238,9 +2238,11 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             icon: None,
         },
         ShowPaneNavigator => CommandDef {
-            brief: "Search panes across tabs".into(),
+            brief: tr("command-search-panes").into(),
             doc: "Fuzzy search pane names in every tab of the current window".into(),
-            keys: vec![(Modifiers::CTRL | Modifiers::ALT, "p".into())],
+            // None by default: Ctrl+Alt+P belongs to programs in the terminal
+            // (Emacs' C-M-p). Bind it in Settings > Keymap or thinkterm.lua.
+            keys: vec![],
             args: &[ArgType::ActiveWindow],
             menubar: &["Window", "Select Pane"],
             icon: Some("cod_list_flat"),
@@ -2873,7 +2875,6 @@ mod tests {
         let actions = [
             (ActivatePaneInStackRelative(-1), KeyCode::PageUp),
             (ActivatePaneInStackRelative(1), KeyCode::PageDown),
-            (ShowPaneNavigator, KeyCode::Char('p')),
         ];
         let defaults = super::compute_default_actions();
         for (action, key) in actions {
@@ -2883,6 +2884,9 @@ mod tests {
             );
             assert!(defaults.contains(&action));
         }
+        // In the palette, with no key taken from programs in the terminal.
+        assert!(default_chords(&ShowPaneNavigator).is_empty());
+        assert!(defaults.contains(&ShowPaneNavigator));
         assert!(default_chords(&ActivateTabRelative(-1))
             .contains(&(KeyCode::PageUp, Modifiers::CTRL)));
         assert!(default_chords(&MoveTabRelative(1))

@@ -13091,7 +13091,7 @@ impl TermWindow {
             ShowPaneNavigator => self.show_launcher_impl(
                 LauncherActionArgs {
                     flags: LauncherFlags::FUZZY | LauncherFlags::PANES,
-                    title: Some("Pane Navigator".to_string()),
+                    title: Some(crate::i18n::tr("pane-navigator-title")),
                     ..Default::default()
                 },
                 0,

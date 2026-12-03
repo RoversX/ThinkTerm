@@ -6,7 +6,6 @@ These shortcuts apply to the native desktop client:
 | --- | --- |
 | Ctrl+Alt+PageUp | Previous pane in the focused stack |
 | Ctrl+Alt+PageDown | Next pane in the focused stack |
-| Ctrl+Alt+P | Search pane names across tabs |
 
 Cycling follows the second-level tab bar's order and wraps at either end.
 It stays within the focused stack when the tab also contains splits, preserves
@@ -15,6 +14,9 @@ switches top-level tabs; Ctrl+Shift+PageUp/PageDown still reorders them.
 
 The command palette and Settings > Keymap list "Activate previous pane in
 stack", "Activate next pane in stack", and "Search panes across tabs".
+Searching has no default shortcut, so that Ctrl+Alt+P still reaches programs
+in the terminal (Emacs' C-M-p); open it from the command palette, or give it a
+key as below.
 
 ## Configure in thinkterm.lua
 
@@ -29,6 +31,7 @@ local config = wezterm.config_builder()
 config.keys = {
   { key = 'PageUp', mods = 'CTRL|ALT', action = act.ActivatePaneInStackRelative(-1) },
   { key = 'PageDown', mods = 'CTRL|ALT', action = act.ActivatePaneInStackRelative(1) },
+  -- Searching has no default; this gives it one.
   { key = 'p', mods = 'CTRL|ALT', action = act.ShowPaneNavigator },
 }
 
