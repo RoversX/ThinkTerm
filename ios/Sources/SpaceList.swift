@@ -937,7 +937,7 @@ private struct SpaceRows: View {
         // Where its rows are, and the one place they are dropped.
         .coordinateSpace(.named(RowDrag.space))
         .contentShape(Rectangle())
-        .onDrop(of: [RowDrag.type], delegate: ReorderDrop(reorder: reorder, model: model))
+        .background { ReorderDrop(reorder: reorder, model: model) }
     }
 
     private var shownSpace: TreeSpace? {

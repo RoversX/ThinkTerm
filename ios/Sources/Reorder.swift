@@ -33,8 +33,6 @@ import UniformTypeIdentifiers
 
     /// What a drag of a row carries: nothing another app can read.
     static let type = RowDrag.type
-    /// The list's coordinate space, where its rows are and the finger is.
-    static let space = RowDrag.space
     /// How long a dropped order shows with no word from the server.
     private static let heldFor: Duration = .seconds(4)
 
@@ -45,9 +43,22 @@ import UniformTypeIdentifiers
     @Published private(set) var draft: [String] = []
     @Published private var held: Held?
 
-    /// The row a drag began from: the system asks for what it carries as
-    /// the row lifts, before any move, and the menu may be all it was.
-    private var lifted: Carried?
+    /// SwiftUI can ask every row for a provider again while the rows animate.
+    /// Only the item in UIKit's local drag session may start or finish a move.
+    @MainActor fileprivate final class Source {
+        let row: Carried
+        let siblings: RowDrag.Siblings
+
+        init(row: Carried, siblings: RowDrag.Siblings) {
+            self.row = row
+            self.siblings = siblings
+        }
+    }
+
+    private let sources = NSMapTable<NSUUID, Source>.weakToWeakObjects()
+    private var activeSource: Source?
+    /// A preview can move the source view before the drop target is entered again.
+    private var liftFrame: CGRect?
     private var picked: [String] = []
     private var every: [String] = []
     /// The settled gap in list coordinates. A swap advances it by the
@@ -59,7 +70,6 @@ import UniformTypeIdentifiers
     private var rows: [String: CGRect] = [:]
     private var blocks: [String: CGRect] = [:]
     private let selection = UISelectionFeedbackGenerator()
-
     func placeRow(_ kind: String, _ id: String, _ frame: CGRect) {
         rows[kind + ":" + id] = frame
     }
@@ -74,13 +84,15 @@ import UniformTypeIdentifiers
 
     /// What a drag of a row carries, kept to this app.
     func provider(_ kind: String, _ id: String, group: String, siblings: RowDrag.Siblings) -> NSItemProvider {
-        if carried != nil { leave() }
-        lifted = Carried(kind: kind, id: id, group: group)
-        picked = siblings.shown
-        every = siblings.all
+        let source = Source(row: Carried(kind: kind, id: id, group: group),
+                            siblings: siblings)
+        let token = NSUUID()
+        sources.setObject(source, forKey: token)
         let provider = NSItemProvider()
-        provider.registerDataRepresentation(forTypeIdentifier: Self.type.identifier, visibility: .ownProcess) { done in
-            done(Data((kind + ":" + id).utf8), nil)
+        provider.suggestedName = token.uuidString
+        // The provider owns its lookup entry for as long as UIKit holds the drag item.
+        provider.registerDataRepresentation(forTypeIdentifier: Self.type.identifier, visibility: .ownProcess) { [source] done in
+            withExtendedLifetime(source) { done(Data(token.uuidString.utf8), nil) }
             return nil
         }
         return provider
@@ -113,18 +125,41 @@ import UniformTypeIdentifiers
 
     // MARK: the drop
 
-    fileprivate func accepts(_ info: DropInfo) -> Bool {
-        lifted != nil && info.hasItemsConforming(to: [Self.type])
+    fileprivate func source(for provider: NSItemProvider?) -> Source? {
+        guard let name = provider?.suggestedName, let token = NSUUID(uuidString: name) else { return nil }
+        return sources.object(forKey: token)
     }
 
-    /// The drag came over the list: the row leaves a gap.
-    fileprivate func enter() {
-        guard carried == nil, let lifted, picked.count > 1, let source = picked.firstIndex(of: lifted.id),
-              let row = rows[lifted.kind + ":" + lifted.id], row.height > 0 else { return }
+    fileprivate func begin(_ source: Source) {
+        guard activeSource !== source else { return }
+        if carried != nil { leave() }
+        activeSource = source
+        picked = source.siblings.shown
+        every = source.siblings.all
+        liftFrame = nil
+    }
+
+    fileprivate func end(_ source: Source) {
+        guard activeSource === source else { return }
+        if carried != nil { leave() }
+        activeSource = nil
+    }
+
+    private func startGap(for lifted: Carried) -> Bool {
+        guard picked.count > 1, let source = picked.firstIndex(of: lifted.id),
+              let row = liftFrame ?? rows[lifted.kind + ":" + lifted.id],
+              row.height > 0 else { return false }
+        liftFrame = row
         // A carried project folds to its header. Its neighbours keep their threads.
         gapTop = row.minY
         gapHeight = row.height
         gapIndex = source
+        return true
+    }
+
+    /// The drag came over the list: the row leaves a gap.
+    fileprivate func enter() {
+        guard carried == nil, let lifted = activeSource?.row, startGap(for: lifted) else { return }
         selection.prepare()
         withAnimation(.easeOut(duration: 0.18)) {
             draft = picked
@@ -132,52 +167,63 @@ import UniformTypeIdentifiers
         }
     }
 
-    /// Only cross a neighbour once the finger passes its settled centre.
+    /// Cross a neighbour when the finger reaches its settled centre.
     /// Neighbours below the gap are one gap further down the list.
-    fileprivate func follow(_ y: CGFloat) {
-        guard let carried else { return }
+    private func moveGap(to y: CGFloat, kind: String, in order: [String]) -> [String]? {
         func height(at index: Int) -> CGFloat? {
-            let id = draft[index]
-            let frame = carried.kind == "project" ? blocks[id] : rows[carried.kind + ":" + id]
+            let id = order[index]
+            let frame = kind == "project" ? blocks[id] : rows[kind + ":" + id]
             return frame?.height
         }
         var landing = gapIndex
         if y > gapTop + gapHeight {
-            while landing + 1 < draft.count, let h = height(at: landing + 1), h > 0,
-                  y > gapTop + gapHeight + RowDrag.spacing + h / 2 {
+            while landing + 1 < order.count, let h = height(at: landing + 1), h > 0,
+                  y >= gapTop + gapHeight + RowDrag.spacing + h / 2 {
                 gapTop += h + RowDrag.spacing
                 landing += 1
             }
         } else if y < gapTop {
             while landing > 0, let h = height(at: landing - 1), h > 0,
-                  y < gapTop - RowDrag.spacing - h / 2 {
+                  y <= gapTop - RowDrag.spacing - h / 2 {
                 gapTop -= h + RowDrag.spacing
                 landing -= 1
             }
         }
-        guard landing != gapIndex else { return }
-        var next = draft
+        guard landing != gapIndex else { return nil }
+        var next = order
         let row = next.remove(at: gapIndex)
         next.insert(row, at: landing)
         gapIndex = landing
+        return next
+    }
+
+    fileprivate func follow(_ y: CGFloat) {
+        guard let carried, let next = moveGap(to: y, kind: carried.kind, in: draft) else { return }
         selection.selectionChanged()
         withAnimation(.easeOut(duration: 0.16)) { draft = next }
     }
 
     /// Gone off the list: back as it was, unless it comes back.
     fileprivate func leave() {
+        guard carried != nil else { return }
         withAnimation(.easeOut(duration: 0.18)) {
             carried = nil
             draft = []
         }
     }
 
-    fileprivate func drop(_ model: TerminalModel) -> Bool {
-        guard let carried else { return false }
-        let order = draft
-        lifted = nil
+    fileprivate func drop(_ model: TerminalModel, at y: CGFloat) -> Bool {
+        // The release can cross a row after the last hover update, or re-enter the list.
+        guard let source = activeSource else { return false }
+        let row = source.row
+        activeSource = nil
+        if carried == nil && !startGap(for: row) {
+            return false
+        }
+        let current = carried == nil ? picked : draft
+        let order = moveGap(to: y, kind: row.kind, in: current) ?? current
         if order != picked {
-            send(model, carried, order, before: picked, all: every)
+            send(model, row, order, before: picked, all: every)
         }
         withAnimation(.easeOut(duration: 0.18)) {
             self.carried = nil
@@ -214,7 +260,8 @@ import UniformTypeIdentifiers
         model.moveRow(row.kind, id: row.id, before: anchor)
         Task { [weak self] in
             try? await Task.sleep(for: Self.heldFor)
-            if self?.held == kept { self?.held = nil }
+            guard let self, self.held == kept else { return }
+            self.held = nil
         }
     }
 }
@@ -228,35 +275,96 @@ enum RowDrag {
     static let spacing: CGFloat = 2
 }
 
-/// The list, the one place its rows are dropped: where the finger is
-/// over it says where the held row lands.
-@MainActor
-struct ReorderDrop: DropDelegate {
+/// Keep one drop interaction on the scroll view as SwiftUI moves its rows.
+struct ReorderDrop: UIViewRepresentable {
     let reorder: ListReorder
     let model: TerminalModel
 
-    func validateDrop(info: DropInfo) -> Bool {
-        reorder.accepts(info)
+    func makeUIView(context: Context) -> Target {
+        let target = Target()
+        target.isUserInteractionEnabled = false
+        return target
     }
 
-    func dropEntered(info: DropInfo) {
-        reorder.enter()
-        reorder.follow(info.location.y)
+    func updateUIView(_ target: Target, context: Context) {
+        target.reorder = reorder
+        target.model = model
     }
 
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        // Layout may still have been measuring the source on entry.
-        reorder.enter()
-        reorder.follow(info.location.y)
-        return DropProposal(operation: .move)
-    }
+    static func dismantleUIView(_ target: Target, coordinator: ()) { target.detach() }
 
-    func dropExited(info: DropInfo) {
-        reorder.leave()
-    }
+    final class Target: UIView, UIDropInteractionDelegate {
+        weak var reorder: ListReorder?
+        weak var model: TerminalModel?
+        private lazy var interaction = UIDropInteraction(delegate: self)
+        private weak var currentSession: UIDropSession?
+        private weak var completedSession: UIDropSession?
+        private var currentSource: ListReorder.Source?
 
-    func performDrop(info: DropInfo) -> Bool {
-        reorder.drop(model)
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            var ancestor = window == nil ? nil : superview
+            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+            guard interaction.view !== ancestor else { return }
+            detach()
+            ancestor?.addInteraction(interaction)
+        }
+
+        fileprivate func detach() {
+            if let source = currentSource { reorder?.end(source) }
+            currentSource = nil
+            currentSession = nil
+            interaction.view?.removeInteraction(interaction)
+        }
+
+        private func source(_ session: UIDropSession) -> ListReorder.Source? {
+            guard session !== completedSession, let items = session.localDragSession?.items, items.count == 1 else { return nil }
+            return reorder?.source(for: items[0].itemProvider)
+        }
+
+        private func track(_ session: UIDropSession, source: ListReorder.Source, in reorder: ListReorder) {
+            if currentSession !== session, let previous = currentSource { reorder.end(previous) }
+            currentSession = session
+            currentSource = source
+            reorder.begin(source)
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+            source(session) != nil
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+            guard let reorder, let source = source(session) else { return UIDropProposal(operation: .cancel) }
+            let point = session.location(in: self)
+            guard bounds.contains(point) else {
+                reorder.leave()
+                return UIDropProposal(operation: .cancel)
+            }
+            track(session, source: source, in: reorder)
+            reorder.enter()
+            reorder.follow(point.y)
+            return UIDropProposal(operation: .move)
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) {
+            if currentSession === session { reorder?.leave() }
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+            let point = session.location(in: self)
+            guard bounds.contains(point), let reorder, let model, let source = source(session) else { return }
+            track(session, source: source, in: reorder)
+            completedSession = session
+            _ = reorder.drop(model, at: point.y)
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) {
+            guard currentSession === session else { return }
+            if let source = currentSource { reorder?.end(source) }
+            currentSource = nil
+            currentSession = nil
+            completedSession = session
+        }
     }
 }
 
@@ -292,7 +400,9 @@ private struct ReorderRow: ViewModifier {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(RowDrag.space)) } action: { frame in
                 reorder.placeRow(kind, id, frame)
             }
-            .onDrag { reorder.provider(kind, id, group: group, siblings: siblings) }
+            .onDrag {
+                reorder.provider(kind, id, group: group, siblings: siblings)
+            }
             .accessibilityActions {
                 if siblings.shown.first != id {
                     Button(tr("move.up")) { reorder.step(model, kind, id, group: group, by: -1, siblings: siblings) }
