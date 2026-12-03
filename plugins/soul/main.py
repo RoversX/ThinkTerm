@@ -126,7 +126,7 @@ def settings():
         ):
             return {
                 "host": "127.0.0.1",
-                "port": int(os.environ.get("SOUL_GATEWAY_PORT") or 9300),
+                "port": int((os.environ.get("SOUL_GATEWAY_PORT") or "9300").strip()),
                 "channel": config.get("id", ""),
                 "token": external["token"],
                 "user": getpass.getuser(),
@@ -308,7 +308,12 @@ class Link:
     def _run(self):
         delay = 1
         while True:
-            self.where = settings()
+            try:
+                self.where = settings()
+            except Exception as error:
+                # A setting it cannot read: said, and looked at again.
+                log("cannot read where soul is: %s" % error)
+                self.where = None
             if self.where is None:
                 self._set("setup")
                 time.sleep(5)
@@ -333,7 +338,8 @@ class Link:
                         continue
                     self._take(message)
                 self._set("closed", "the gateway closed the connection")
-            except (OSError, ConnectionError, ValueError) as error:
+            except Exception as error:
+                # Whatever went wrong, the connection is made again.
                 self._set("error", str(error))
             finally:
                 if self.ws is not None:
@@ -373,6 +379,8 @@ class Link:
         ws.send(json.dumps(message, ensure_ascii=False))
 
     def _take(self, message):
+        if not isinstance(message, dict):
+            return
         if "method" in message:
             if "id" in message:
                 # Each request on a thread of its own: soul answers our
