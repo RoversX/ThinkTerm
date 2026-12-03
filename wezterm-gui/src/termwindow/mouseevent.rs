@@ -9021,29 +9021,10 @@ impl super::TermWindow {
                 }
             }
             PaneNavAction::Activate(target_pane_id) => {
-                if let Some(tab) = mux.get_active_tab_for_window(self.mux_window_id) {
-                    if let Some(stack_id) = tab.pane_stack_id(target_pane_id) {
-                        if let Some(layout) = self.collapsed_pane_layouts.remove(&stack_id) {
-                            if !tab.restore_collapsed_pane(layout) {
-                                self.collapsed_pane_layouts.insert(stack_id, layout);
-                                context.invalidate();
-                                return;
-                            }
-                        }
-                    }
-                }
-                if let Err(err) = mux.activate_pane_in_stack(target_pane_id) {
+                if let Err(err) = self.activate_pane_in_stack(target_pane_id) {
                     log::error!("pane nav activate failed: {err:#}");
-                } else if let Some(pane) = mux.get_pane(target_pane_id) {
-                    // For a remote mux pane, mirror the activation on the
-                    // server so its notion of the stack's visible pane
-                    // matches ours; otherwise the next resync would flip
-                    // the local stack back to the server's stale value.
-                    if let Some(client_pane) =
-                        pane.downcast_ref::<wezterm_client::pane::ClientPane>()
-                    {
-                        client_pane.activate_in_stack_on_server();
-                    }
+                    context.invalidate();
+                    return;
                 }
                 self.arm_pane_tab_drag(item, target_pane_id, event);
             }

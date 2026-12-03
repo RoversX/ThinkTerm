@@ -1160,6 +1160,15 @@ impl Tab {
         self.inner.lock().pane_stack_tabs(pane_id)
     }
 
+    /// The pane `delta` places from `pane_id` in its stack, wrapping in tab order.
+    pub fn pane_in_stack_relative(&self, pane_id: PaneId, delta: isize) -> Option<PaneId> {
+        let tabs = self.pane_stack_tabs(pane_id);
+        let active = tabs.iter().position(|tab| tab.pane_id == pane_id)?;
+        let delta = delta.rem_euclid(tabs.len() as isize) as usize;
+        let target = tabs[(active + delta) % tabs.len()].pane_id;
+        (target != pane_id).then_some(target)
+    }
+
     pub fn pane_stack_id(&self, pane_id: PaneId) -> Option<PaneStackId> {
         self.inner.lock().pane_stack_id(pane_id)
     }
@@ -5638,6 +5647,41 @@ mod test {
             None,
             "the merely-active pane was never zoomed and must not be told to unzoom"
         );
+    }
+
+    #[test]
+    fn relative_stack_navigation_wraps_without_leaving_the_stack() {
+        let _mux = install_mux();
+        let size = test_size();
+        let tab = Tab::new(&size);
+        assert_eq!(tab.pane_in_stack_relative(1, 1), None);
+        tab.assign_pane(&FakePane::new(1, size));
+        assert_eq!(tab.pane_in_stack_relative(1, 1), None);
+
+        let split = tab.compute_split_size(0, SplitRequest::default()).unwrap();
+        tab.split_and_insert(0, SplitRequest::default(), FakePane::new(2, split.second))
+            .unwrap();
+        tab.add_pane_to_stack(1, FakePane::new(3, size)).unwrap();
+        tab.add_pane_to_stack(1, FakePane::new(4, size)).unwrap();
+
+        assert_eq!(tab.pane_in_stack_relative(4, 1), Some(1));
+        assert_eq!(tab.pane_in_stack_relative(1, -1), Some(4));
+        assert_eq!(tab.pane_in_stack_relative(4, -1), Some(3));
+        assert_eq!(tab.pane_in_stack_relative(1, 7), Some(3));
+        assert_eq!(tab.pane_in_stack_relative(1, -7), Some(4));
+        assert_eq!(tab.pane_in_stack_relative(1, isize::MIN), Some(3));
+        assert_eq!(tab.pane_in_stack_relative(1, isize::MAX), Some(3));
+        assert_eq!(tab.pane_in_stack_relative(1, 0), None);
+        assert_eq!(tab.pane_in_stack_relative(1, 3), None);
+        assert_eq!(tab.pane_in_stack_relative(2, -1), None);
+        assert_eq!(tab.pane_in_stack_relative(999, 1), None);
+
+        tab.set_zoomed(true);
+        let target = tab.pane_in_stack_relative(4, 1).unwrap();
+        tab.activate_pane_in_stack(target).unwrap();
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 1);
+        assert_eq!(tab.get_zoomed_pane().unwrap().pane_id(), 1);
+        assert_eq!(tab.pane_stack_tabs(2).len(), 1);
     }
 
     #[test]

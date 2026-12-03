@@ -848,6 +848,37 @@ mod test {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn pane_navigation_actions_are_available_in_lua() -> anyhow::Result<()> {
+        use crate::keyassignment::{KeyAssignment, LauncherFlags};
+
+        let lua = make_lua_context(Path::new("testing"))?;
+        let actions: Vec<KeyAssignment> = lua
+            .load(
+                r#"
+                local act = require('wezterm').action
+                return {
+                    act.ActivatePaneInStackRelative(-1),
+                    act.ActivatePaneInStackRelative(1),
+                    act.ActivatePaneById(42),
+                    act.ShowPaneNavigator,
+                    act.ShowLauncherArgs { flags = 'FUZZY|PANES' },
+                }
+                "#,
+            )
+            .eval()?;
+        assert_eq!(actions[0], KeyAssignment::ActivatePaneInStackRelative(-1));
+        assert_eq!(actions[1], KeyAssignment::ActivatePaneInStackRelative(1));
+        assert_eq!(actions[2], KeyAssignment::ActivatePaneById(42));
+        assert_eq!(actions[3], KeyAssignment::ShowPaneNavigator);
+        let KeyAssignment::ShowLauncherArgs(args) = &actions[4] else {
+            panic!("expected launcher arguments");
+        };
+        assert_eq!(args.flags, LauncherFlags::FUZZY | LauncherFlags::PANES);
+        assert_eq!(args.flags.to_string(), "FUZZY|PANES");
+        Ok(())
+    }
+
+    #[test]
     fn can_register_and_emit_multiple_events() -> anyhow::Result<()> {
         let _ = env_logger::Builder::new()
             .is_test(true)

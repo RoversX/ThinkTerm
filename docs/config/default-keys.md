@@ -71,6 +71,9 @@ in a form that you can copy and paste into your own configuration.
 | `SUPER+SHIFT` | `]` | `ActivateTabRelative=1` |
 | `CTRL`           | `Tab` | `ActivateTabRelative=1` |
 | `CTRL`           | `PageDown` | `ActivateTabRelative=1` |
+| `CTRL+ALT`       | `PageUp` | [`ActivatePaneInStackRelative=-1`](../thinkterm/pane-stacks.md) |
+| `CTRL+ALT`       | `PageDown` | [`ActivatePaneInStackRelative=1`](../thinkterm/pane-stacks.md) |
+| `CTRL+ALT`       | `p` | [`ShowPaneNavigator`](../thinkterm/pane-stacks.md#search-pane-names-across-tabs) |
 | `CTRL+SHIFT`     | `PageUp`      | `MoveTabRelative=-1` |
 | `CTRL+SHIFT`     | `PageDown`      | `MoveTabRelative=1` |
 | `SHIFT`          | `PageUp`      | `ScrollByPage=-1` |

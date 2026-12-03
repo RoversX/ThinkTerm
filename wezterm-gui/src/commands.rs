@@ -1602,6 +1602,30 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
                 icon: None,
             }
         }
+        ActivatePaneById(id) => CommandDef {
+            brief: format!("Activate pane {id}").into(),
+            doc: "Activates a pane by id, switching tabs when needed".into(),
+            keys: vec![],
+            args: &[ArgType::ActiveWindow],
+            menubar: &[],
+            icon: None,
+        },
+        ActivatePaneInStackRelative(delta) => CommandDef {
+            brief: match delta {
+                -1 => "Activate previous pane in stack".into(),
+                1 => "Activate next pane in stack".into(),
+                _ => format!("Activate pane in stack at offset {delta}").into(),
+            },
+            doc: "Cycles within the focused pane stack in tab order, wrapping at either end".into(),
+            keys: match delta {
+                -1 => vec![(Modifiers::CTRL | Modifiers::ALT, "PageUp".into())],
+                1 => vec![(Modifiers::CTRL | Modifiers::ALT, "PageDown".into())],
+                _ => vec![],
+            },
+            args: &[ArgType::ActivePane],
+            menubar: &["Window", "Select Pane"],
+            icon: None,
+        },
         ActivatePaneByIndex(n) => {
             let n = *n;
             let ordinal = english_ordinal(n as isize);
@@ -2213,6 +2237,14 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &["Shell"],
             icon: None,
         },
+        ShowPaneNavigator => CommandDef {
+            brief: "Search panes across tabs".into(),
+            doc: "Fuzzy search pane names in every tab of the current window".into(),
+            keys: vec![(Modifiers::CTRL | Modifiers::ALT, "p".into())],
+            args: &[ArgType::ActiveWindow],
+            menubar: &["Window", "Select Pane"],
+            icon: Some("cod_list_flat"),
+        },
         ShowTabNavigator => CommandDef {
             brief: tr("command-navigate-tabs").into(),
             doc: "Shows the tab navigator".into(),
@@ -2789,6 +2821,8 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         ActivateTab(-1),
         ActivateTabRelative(-1),
         ActivateTabRelative(1),
+        ActivatePaneInStackRelative(-1),
+        ActivatePaneInStackRelative(1),
         ActivateWindow(0),
         ActivateWindow(1),
         ActivateWindow(2),
@@ -2817,6 +2851,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         ActivateLastTab,
         ShowLauncher,
         ShowTabNavigator,
+        ShowPaneNavigator,
         // ----------------- Help
         OpenUri("https://github.com/RoversX/thinkterm".to_string()),
         OpenUri("https://github.com/RoversX/thinkterm/discussions/".to_string()),
@@ -2829,6 +2864,31 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pane_navigation_has_default_shortcuts_and_palette_entries() {
+        use super::KeyAssignment::*;
+        use crate::inputmap::default_chords;
+        use window::{KeyCode, Modifiers};
+
+        let actions = [
+            (ActivatePaneInStackRelative(-1), KeyCode::PageUp),
+            (ActivatePaneInStackRelative(1), KeyCode::PageDown),
+            (ShowPaneNavigator, KeyCode::Char('p')),
+        ];
+        let defaults = super::compute_default_actions();
+        for (action, key) in actions {
+            assert_eq!(
+                default_chords(&action),
+                vec![(key, Modifiers::CTRL | Modifiers::ALT)]
+            );
+            assert!(defaults.contains(&action));
+        }
+        assert!(default_chords(&ActivateTabRelative(-1))
+            .contains(&(KeyCode::PageUp, Modifiers::CTRL)));
+        assert!(default_chords(&MoveTabRelative(1))
+            .contains(&(KeyCode::PageDown, Modifiers::CTRL | Modifiers::SHIFT)));
+    }
+
     #[test]
     fn number_keys_reach_threads_and_ctrl_reaches_tabs() {
         use super::KeyAssignment::{ActivateTab, ActivateWorkspaceThreadByIndex};
