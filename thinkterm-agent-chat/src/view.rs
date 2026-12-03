@@ -52,6 +52,8 @@ pub struct Chat {
     title: Option<String>,
     guessed: bool,
     items: Vec<Item>,
+    /// Previous user rows that cannot acknowledge an unresolved send on the next history replay.
+    evicted_user_ids: HashSet<String>,
     /// The first work item from before a prepend that joined two runs.
     earlier_item: Option<String>,
     more: bool,
@@ -154,6 +156,34 @@ struct Outgoing {
     /// Said while the chat was not connected: it goes once it is
     /// (`take_held`), as nothing of it left the phone.
     held: bool,
+}
+
+/// The user's unresolved sends after the reopenable transcript has been evicted.
+pub struct PendingSends {
+    agent: String,
+    protocol: u32,
+    binding: Option<String>,
+    session_key: Option<String>,
+    sent_count: u64,
+    rows: Vec<(Outgoing, Option<u64>, Option<MidTurn>)>,
+    previous_user_ids: HashSet<String>,
+}
+
+impl PendingSends {
+    pub fn into_chat(self, pane: u32) -> Chat {
+        let mut chat = Chat::new(pane, &self.agent);
+        chat.protocol = self.protocol;
+        chat.binding = self.binding;
+        chat.session_key = self.session_key;
+        chat.sent_count = self.sent_count;
+        chat.evicted_user_ids = self.previous_user_ids;
+        for (out, time, how) in self.rows {
+            if let Some(time) = time { chat.times.insert(out.id.clone(), time); }
+            if let Some(how) = how { chat.mid_turn.insert(out.id.clone(), how); }
+            chat.outgoing.push(out);
+        }
+        chat
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -577,6 +607,34 @@ pub struct NoticeView {
 }
 
 impl Chat {
+    pub fn into_pending_sends(mut self) -> Option<PendingSends> {
+        if self.outgoing.is_empty() {
+            return None;
+        }
+        // An old identical message must not acknowledge a newer send on replay.
+        let uncertain: HashSet<&str> = self.outgoing.iter().filter(|out| !out.held)
+            .map(|out| out.text.trim()).collect();
+        if !uncertain.is_empty() {
+            for item in self.items {
+                if let Item::User { id, text, .. } = item {
+                    if uncertain.contains(uploads_named(&text).0.trim()) {
+                        self.evicted_user_ids.insert(id);
+                    }
+                }
+            }
+        }
+        let rows = self.outgoing.into_iter().map(|out| {
+            let time = self.times.remove(&out.id);
+            let how = self.mid_turn.remove(&out.id);
+            (out, time, how)
+        }).collect();
+        Some(PendingSends {
+            agent: self.agent, protocol: self.protocol, binding: self.binding,
+            session_key: self.session_key, sent_count: self.sent_count, rows,
+            previous_user_ids: self.evicted_user_ids,
+        })
+    }
+
     pub fn new(pane: u32, agent: &str) -> Self {
         Self {
             pane,
@@ -705,6 +763,7 @@ impl Chat {
                     }
                 }
                 if reset {
+                    self.evicted_user_ids.clear();
                     self.history_seen = true;
                     self.items = items;
                     let held: HashSet<&str> = self.items.iter().map(Item::id).collect();
@@ -1442,7 +1501,7 @@ impl Chat {
         let Item::User { id, text, .. } = item else {
             return;
         };
-        if self.outgoing.is_empty() || self.stand_ins.contains_key(id) {
+        if self.outgoing.is_empty() || self.stand_ins.contains_key(id) || self.evicted_user_ids.contains(id) {
             return;
         }
         let words = uploads_named(text).0;
@@ -3525,6 +3584,26 @@ mod tests {
         let id = chat.sending("lost", &[]).unwrap();
         chat.not_sent(&id, "gone");
         assert_eq!(note_of(&chat, "lost"), Some(None));
+    }
+
+    #[test]
+    fn replaying_an_old_identical_message_does_not_acknowledge_an_evicted_send() {
+        let hello = || Ev::Hello { protocol: 3, agent: "pi".into(), title: None, guessed: false };
+        let user = |id: &str| Item::User { id: id.into(), text: "again".into(), attachments: vec![] };
+        let history = |items| Ev::History { items, more: false, reset: true };
+        let mut chat = Chat::new(1, "pi");
+        chat.apply(hello());
+        chat.apply(history(vec![user("previous")]));
+        let pending = chat.sending("again", &[]).unwrap();
+        let mut chat = chat.into_pending_sends().unwrap().into_chat(1);
+        chat.reconnecting();
+        chat.apply(hello());
+        chat.apply(history(vec![user("previous")]));
+        assert!(chat.take_held().is_empty(), "a send that may have arrived is never resent automatically");
+        assert_eq!(chat.outgoing[0].id, pending);
+        assert!(chat.outgoing[0].failed.is_some());
+        chat.apply(history(vec![user("previous"), user("received")]));
+        assert!(chat.outgoing.is_empty(), "a new matching server row confirms delivery");
     }
 
     #[test]
