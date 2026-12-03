@@ -13,6 +13,7 @@ use thinkterm_render::pipeline::{
 use thinkterm_render::vertex::Vertex;
 
 pub struct Gpu {
+    adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: Arc<wgpu::Queue>,
     /// The surface drawn on, when there is one: a phone takes it away in
@@ -45,20 +46,20 @@ impl Gpu {
         let surface = instance
             .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
             .map_err(|e| anyhow!("creating the canvas surface: {e}"))?;
-        Self::from_surface(&instance, surface, width, height).await
+        Self::for_viewport(&instance, Some(surface), width, height).await
     }
 
-    /// A device for `surface` and the pipeline for its format.
-    pub async fn from_surface(
+    /// A listed mobile session has a viewport for the handshake before it has a window.
+    pub async fn for_viewport(
         instance: &wgpu::Instance,
-        surface: wgpu::Surface<'static>,
+        surface: Option<wgpu::Surface<'static>>,
         width: u32,
         height: u32,
     ) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
+                compatible_surface: surface.as_ref(),
                 force_fallback_adapter: false,
             })
             .await
@@ -83,24 +84,25 @@ impl Gpu {
         // it is lost, the next one is tried.
         device.on_uncaptured_error(Box::new(|err| log::error!("wgpu: {err}")));
 
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .first()
-            .copied()
-            .ok_or_else(|| anyhow!("the canvas offers no texture format"))?;
+        let (format, usage, alpha_mode) = match &surface {
+            Some(surface) => Self::surface_format(surface, &adapter)?,
+            None => (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT,
+                     wgpu::CompositeAlphaMode::Opaque),
+        };
         let view_format = srgb_format(format);
         let config = wgpu::SurfaceConfiguration {
-            usage: Self::surface_usage(&caps),
+            usage,
             format,
             width: width.max(1),
             height: height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: Self::alpha_mode(&caps),
+            alpha_mode,
             view_formats: if view_format != format { vec![view_format] } else { vec![] },
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &config);
+        if let Some(surface) = &surface {
+            surface.configure(&device, &config);
+        }
 
         let pipeline = Pipeline::new(&device, view_format);
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -115,9 +117,10 @@ impl Gpu {
         let index_quads = vertex_capacity / 4;
         let index_buffer = Self::make_index_buffer(&device, &queue, index_quads);
         Ok(Self {
+            adapter,
             device,
             queue,
-            surface: Some(surface),
+            surface,
             config,
             view_format,
             pipeline,
@@ -196,6 +199,12 @@ impl Gpu {
     /// The device, the pipeline and every atlas stay.
     pub fn detach_surface(&mut self) {
         self.surface = None;
+        self.release_draw_cache();
+    }
+
+    pub(crate) fn release_draw_cache(&mut self) {
+        self.atlas_bind_groups.clear();
+        self.scratch = Vec::new();
     }
 
     /// Reading the frame back (the smoke tests' snapshots) needs the
@@ -219,26 +228,27 @@ impl Gpu {
         }
     }
 
-    /// Draw on `surface` from now on. Its format may differ from the last
-    /// one's, in which case the pipeline is rebuilt for it; the atlases
-    /// are unaffected, and their bind groups are made again on first use.
-    pub fn attach_surface(
-        &mut self,
-        adapter: &wgpu::Adapter,
-        surface: wgpu::Surface<'static>,
-        width: u32,
-        height: u32,
-    ) -> Result<()> {
+    fn surface_format(
+        surface: &wgpu::Surface<'_>, adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::TextureFormat, wgpu::TextureUsages, wgpu::CompositeAlphaMode)> {
         let caps = surface.get_capabilities(adapter);
         let format = caps
             .formats
             .first()
             .copied()
             .ok_or_else(|| anyhow!("the surface offers no texture format"))?;
+        Ok((format, Self::surface_usage(&caps), Self::alpha_mode(&caps)))
+    }
+
+    /// Rebuild the pipeline if the new surface has a different view format.
+    pub fn attach_surface(
+        &mut self, surface: wgpu::Surface<'static>, width: u32, height: u32,
+    ) -> Result<()> {
+        let (format, usage, alpha_mode) = Self::surface_format(&surface, &self.adapter)?;
         let view_format = srgb_format(format);
         self.config.format = format;
-        self.config.usage = Self::surface_usage(&caps);
-        self.config.alpha_mode = Self::alpha_mode(&caps);
+        self.config.usage = usage;
+        self.config.alpha_mode = alpha_mode;
         self.config.width = width.max(1);
         self.config.height = height.max(1);
         self.config.view_formats = if view_format != format { vec![view_format] } else { vec![] };
@@ -310,14 +320,8 @@ impl Gpu {
             window_border: [0.0; 4],
             projection: centred_projection(w as f32, h as f32),
         };
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-        let ranges = self.prepare_batches(batches);
-
         let Some(surface) = &self.surface else {
-            // Nothing to draw on: the quads were built for nothing, which
-            // is cheap, and the next attached surface asks for a frame.
+            // A later attach requests a fresh frame.
             return Ok(());
         };
         let frame = match surface.get_current_texture() {
@@ -330,6 +334,11 @@ impl Gpu {
             }
             Err(err) => return Err(anyhow!("acquiring the frame: {err}")),
         };
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        let ranges = self.prepare_batches(batches);
+
         let view = view_as(&frame.texture, self.view_format);
         let mut encoder = self
             .device

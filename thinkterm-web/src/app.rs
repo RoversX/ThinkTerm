@@ -379,6 +379,8 @@ pub struct Setup<P: Platform, L: Link> {
     pub rows: usize,
     /// `?font=` was given: the size is the user's, not the desktop's.
     pub font_pinned: bool,
+    /// The original size to return to when unpinning the font.
+    pub boot_size_pt: f64,
     /// The browser's languages, for switching the locale by preference.
     pub languages: Vec<String>,
     /// The server's version, as it answered the handshake.
@@ -853,6 +855,7 @@ pub struct App<P: Platform, L: Link> {
     retry: RefCell<Option<(f64, crate::platform::Timeout)>>,
     animation_wake: RefCell<Option<(f64, crate::platform::Timeout)>>,
     animations_visible: Cell<bool>,
+    terminal_covered: Cell<bool>,
     /// When a timer set to come back to the plugin panel is due, while
     /// one is: to tell its plugin a size, or to open it again.
     panel_wake: Cell<Option<f64>>,
@@ -985,7 +988,7 @@ impl<P: Platform, L: Link> App<P, L> {
             remote_tab_id: setup.remote_tab_id,
             gpu: setup.gpu,
             base_size_pt: setup.glyphs.size_pt,
-            boot_size_pt: setup.glyphs.size_pt,
+            boot_size_pt: setup.boot_size_pt,
             glyphs: setup.glyphs,
             fonts: setup.fonts,
             tab_id: setup.tab_id,
@@ -1097,6 +1100,7 @@ impl<P: Platform, L: Link> App<P, L> {
             retry: RefCell::new(None),
             animation_wake: RefCell::new(None),
             animations_visible: Cell::new(true),
+            terminal_covered: Cell::new(false),
             panel_wake: Cell::new(None),
             retired: Cell::new(false),
         });
@@ -7168,10 +7172,8 @@ impl<P: Platform, L: Link> App<P, L> {
     /// The base font: a size of the page's own, or the desktop's cell
     /// again. Pinning rasterises at that size and refits the grid.
     pub fn set_font_mode(self: &Rc<Self>, mode: crate::settings::FontMode) {
-        use crate::settings::FontMode;
-        match mode {
-            FontMode::Pinned { pt } => {
-                let pt = pt.clamp(6.0, 72.0);
+        match mode.pinned_pt() {
+            Some(pt) => {
                 let mut inner = self.inner.borrow_mut();
                 inner.font_pinned = true;
                 inner.base_size_pt = pt;
@@ -7184,7 +7186,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 self.resize();
                 self.request_frame();
             }
-            FontMode::Follow => {
+            None => {
                 let mut inner = self.inner.borrow_mut();
                 inner.font_pinned = false;
                 inner.base_size_pt = inner.boot_size_pt;
@@ -7985,6 +7987,61 @@ impl<P: Platform, L: Link> App<P, L> {
         f(&mut self.inner.borrow_mut().gpu)
     }
 
+    pub fn glyph_atlas_side(&self) -> usize {
+        self.inner.borrow().glyphs.atlas.size()
+    }
+
+    pub fn image_cache_bytes(&self) -> (usize, usize) {
+        self.inner.borrow().graphics.cache_bytes()
+    }
+
+    pub fn detach_surface(&self) {
+        let inner = &mut *self.inner.borrow_mut();
+        inner.graphics.clear_images(&mut inner.gpu);
+        inner.gpu.detach_surface();
+    }
+
+    /// Keep the session and pane font scales while shedding caches on a memory warning.
+    /// A real window restores a working atlas before its first frame. Returns whether
+    /// atlas or image resources may still have GPU work to finish.
+    pub fn fit_mobile_atlases(&self, visible: bool, normal_side: u32) -> bool {
+        let inner = &mut *self.inner.borrow_mut();
+        let fit = |glyphs: &mut GlyphCache| {
+            let side = glyphs.atlas.size() as u32;
+            let wanted = if visible {
+                normal_side.max(side)
+            } else {
+                glyphs.metrics.idle_atlas_side(side)
+            };
+            if wanted == side { return false; }
+            match glyphs.resize_atlas(&inner.gpu, wanted) {
+                Ok(()) => true,
+                Err(err) => {
+                    log::warn!("resizing a mobile glyph cache: {err:#}");
+                    false
+                }
+            }
+        };
+        let mut changed = fit(&mut inner.glyphs);
+        for font in inner.pane_fonts.values_mut() {
+            changed |= fit(&mut font.glyphs);
+            if !visible {
+                font.quads = HeapQuadAllocator::default();
+                font.vertices = Vec::new();
+            }
+        }
+        if changed { inner.capacity.reset(); }
+        if !visible {
+            changed |= inner.graphics.clear_images(&mut inner.gpu);
+            inner.gpu.release_draw_cache();
+            inner.quads = HeapQuadAllocator::default();
+            inner.ground = HeapQuadAllocator::default();
+            inner.scratch = HeapQuadAllocator::default();
+            inner.vertices = Vec::new();
+        }
+        changed
+    }
+
     /// Let the link go, ahead of `into_gpu`. The link's handlers hold the
     /// App and the App holds the link; cutting that, and telling the
     /// link's pending requests they will not be answered, lets every task
@@ -8023,21 +8080,12 @@ impl<P: Platform, L: Link> App<P, L> {
     /// so the atlas backoff starts over rather than carrying a grudge
     /// from the old one.
     fn rerasterise(inner: &mut Inner<P, L>, size_pt: f64, dpi: u32) {
-        let side = inner.glyphs.atlas.size() as u32;
-        match GpuTexture::new(&inner.gpu.device, Arc::clone(&inner.gpu.queue), side, side).and_then(
-            |t| {
-                GlyphCache::new(
-                    Rc::clone(&inner.fonts),
-                    size_pt,
-                    dpi,
-                    Rc::new(t),
-                    Rc::clone(&inner.glyphs.families),
-                    Rc::clone(&inner.glyphs.platform),
-                )
-            },
-        ) {
+        match inner.glyphs.at_font_size(&inner.gpu, size_pt, dpi) {
             Ok(glyphs) => inner.glyphs = glyphs,
-            Err(err) => log::error!("glyph cache at {size_pt} pt, {dpi} dpi: {err:#}"),
+            Err(err) => {
+                log::error!("glyph cache at {size_pt} pt, {dpi} dpi: {err:#}");
+                return;
+            }
         }
         inner.capacity.reset();
         Self::rebuild_pane_fonts(inner);
@@ -8047,21 +8095,10 @@ impl<P: Platform, L: Link> App<P, L> {
     /// side; a cache that cannot be built leaves the pane at the page's
     /// size.
     fn rebuild_pane_fonts(inner: &mut Inner<P, L>) {
-        let side = inner.glyphs.atlas.size() as u32;
         let (size_pt, dpi) = (inner.glyphs.size_pt, inner.glyphs.dpi);
         let mut failed = Vec::new();
         for (pane_id, font) in inner.pane_fonts.iter_mut() {
-            let built = GpuTexture::new(&inner.gpu.device, Arc::clone(&inner.gpu.queue), side, side).and_then(|t| {
-                GlyphCache::new(
-                    Rc::clone(&inner.fonts),
-                    size_pt * font.scale,
-                    dpi,
-                    Rc::new(t),
-                    Rc::clone(&inner.glyphs.families),
-                    Rc::clone(&inner.glyphs.platform),
-                )
-            });
-            match built {
+            match inner.glyphs.at_font_size(&inner.gpu, size_pt * font.scale, dpi) {
                 Ok(glyphs) => font.glyphs = glyphs,
                 Err(err) => {
                     log::error!("glyph cache for pane {pane_id} at scale {}: {err:#}", font.scale);
@@ -8176,12 +8213,8 @@ impl<P: Platform, L: Link> App<P, L> {
             if (scale - 1.0).abs() < 1e-6 {
                 inner.pane_fonts.remove(&pane_id);
             } else {
-                let side = inner.glyphs.atlas.size() as u32;
-                let (size_pt, dpi) = (inner.glyphs.size_pt, inner.glyphs.dpi);
-                let built = GpuTexture::new(&inner.gpu.device, Arc::clone(&inner.gpu.queue), side, side).and_then(|t| {
-                    GlyphCache::new(Rc::clone(&inner.fonts), size_pt * scale, dpi, Rc::new(t), Rc::clone(&inner.glyphs.families), Rc::clone(&inner.glyphs.platform))
-                });
-                match built {
+                let (size_pt, dpi) = (inner.glyphs.size_pt * scale, inner.glyphs.dpi);
+                match inner.glyphs.at_font_size(&inner.gpu, size_pt, dpi) {
                     Ok(glyphs) => {
                         inner.pane_fonts.insert(
                             pane_id,
@@ -8399,6 +8432,22 @@ impl<P: Platform, L: Link> App<P, L> {
         }
     }
 
+    /// A native overlay covers the terminal but still reads its session state.
+    pub fn set_terminal_covered(self: &Rc<Self>, covered: bool) {
+        if self.terminal_covered.replace(covered) == covered { return; }
+        if covered {
+            self.schedule_animation(None);
+            let inner = &mut *self.inner.borrow_mut();
+            if inner.graphics.clear_images(&mut inner.gpu) {
+                // No more paints will submit pending uploads while the chat is open.
+                inner.gpu.queue.submit([]);
+                self.request_frame();
+            }
+        } else {
+            self.request_frame();
+        }
+    }
+
     /// Paint. Lines the session does not have yet come back blank and are
     /// fetched; their arrival marks the page dirty again.
     pub fn frame(self: &Rc<Self>) {
@@ -8439,6 +8488,16 @@ impl<P: Platform, L: Link> App<P, L> {
             drop(inner);
             self.plugin_panel_follow_place();
             inner = self.inner.borrow_mut();
+        }
+        if self.terminal_covered.get() {
+            // On native wgpu the last submission owns its resources until polled.
+            let gpu_busy = inner.gpu.device.poll(wgpu::PollType::Poll)
+                .is_ok_and(|status| !status.is_queue_empty());
+            if self.retry_stalled_rows(&inner) || gpu_busy { self.request_frame(); }
+            return;
+        }
+        if !inner.gpu.has_surface() {
+            return;
         }
         // One budget for the whole frame, not one per attempt. The loop
         // below calls `paint` more than once, so a fresh budget each time
@@ -8514,28 +8573,8 @@ impl<P: Platform, L: Link> App<P, L> {
             }
         }
 
-        // Lines still in flight, a stalled fetch, or glyphs the budget put
-        // off: come back for them.
-        // Exactly the rows shown: asking about rows past a shorter page's
-        // bottom, which may not exist, would repaint forever.
-        // Called first, and never behind a `||`. This is not a predicate:
-        // it re-issues line fetches that timed out and resets the poll
-        // interval. Short-circuiting it on a frame that deferred a glyph
-        // meant a dropped `GetLines` was never retried, and those rows
-        // stayed blank for the rest of the stream. Every pane, every frame.
-        let mut stalled = false;
-        for place in Self::placements(&inner) {
-            let Some(cell) = inner.panes.get(&place.pane_id) else {
-                continue;
-            };
-            let dims = Self::shown_dims(&cell.session);
-            // The extra row a fractional scroll draws is one whose fetch can
-            // stall like any other; asking about the range that was painted
-            // is what keeps a dropped `GetLines` for it being retried.
-            let visible =
-                visible_rows_px(&dims, Self::shown_in(&inner, &place).1, cell.scroll_from_bottom, cell.scroll_px);
-            stalled |= cell.session.render_looks_stalled_in(visible);
-        }
+        // Retrying a stalled fetch must also run when there are deferred glyphs.
+        let stalled = self.retry_stalled_rows(&inner);
         let mut again = owed > 0 || stalled;
 
         let mut retry_in = None;
@@ -8583,6 +8622,25 @@ impl<P: Platform, L: Link> App<P, L> {
             let retry = self.retry.borrow_mut().take();
             drop(retry);
         }
+    }
+
+    /// Re-issue timed-out fetches for the visible rows of every pane, including
+    /// the extra row used by fractional scrolling.
+    fn retry_stalled_rows(&self, inner: &Inner<P, L>) -> bool {
+        let mut stalled = false;
+        for place in Self::placements(inner) {
+            let Some(cell) = inner.panes.get(&place.pane_id) else {
+                continue;
+            };
+            let dims = Self::shown_dims(&cell.session);
+            // The extra row a fractional scroll draws is one whose fetch can
+            // stall like any other; asking about the range that was painted
+            // is what keeps a dropped `GetLines` for it being retried.
+            let visible =
+                visible_rows_px(&dims, Self::shown_in(inner, &place).1, cell.scroll_from_bottom, cell.scroll_px);
+            stalled |= cell.session.check_line_fetches_in(visible, self.terminal_covered.get());
+        }
+        stalled
     }
 
     /// Grow the atlas past what would not fit.

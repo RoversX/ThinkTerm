@@ -270,6 +270,7 @@ async fn start_attached(
         cols,
         rows,
         font_pinned,
+        boot_size_pt: size_pt,
         languages,
         server_version: attached.server_version.clone(),
     });

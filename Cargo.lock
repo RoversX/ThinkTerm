@@ -9462,6 +9462,7 @@ dependencies = [
  "jni-sys",
  "log",
  "ndk-sys",
+ "objc2",
  "qrcode",
  "rand_core 0.10.1",
  "raw-window-handle",

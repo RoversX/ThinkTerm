@@ -504,7 +504,7 @@ impl Core {
                 let published = std::sync::Arc::clone(&published);
                 let views_read = std::sync::Arc::clone(&views_read);
                 let icons = std::sync::Arc::clone(&icons);
-                move || core::run(tx, rx, notify, published, views_read, icons)
+                move || core::with_autorelease_pool(|| core::run(tx, rx, notify, published, views_read, icons))
             })
             .expect("spawning the core thread");
         std::sync::Arc::new(Self {
@@ -567,6 +567,11 @@ impl Core {
     /// calls this from its display callback and returns immediately.
     pub fn render(&self) {
         let _ = self.tx.send(core::Cmd::Render);
+    }
+
+    /// Keep session maintenance running without drawing behind an opaque overlay.
+    pub fn set_terminal_covered(&self, covered: bool) {
+        let _ = self.tx.send(core::Cmd::SetTerminalCovered(covered));
     }
 
     /// Start or stop the demo animation drawn while no pane is attached.
@@ -649,7 +654,7 @@ impl Core {
 
     /// The focused pane's visible rows as the core last published them
     /// (`screen_text`'s JSON), current while the shell wants them. Output
-    /// changes them without an `on_change`: `screen_revision` says when.
+    /// that changes the rows alone sends `on_published("screen_changed", "")`.
     pub fn screen(&self) -> String {
         self.published.lock().map(|p| p.screen.clone()).unwrap_or_else(|_| "null".into())
     }
@@ -839,7 +844,19 @@ impl Core {
     /// a list with other hosts' -- while its terminal is off screen: they
     /// are kept current for it, which `set_shown(false)` alone stops.
     pub fn set_views_listed(&self, listed: bool) {
-        let _ = self.tx.send(core::Cmd::ListViews(listed));
+        let _ = self.tx.send(core::Cmd::ListViews(listed, None));
+    }
+
+    /// Start reading a host's list at the screen's grid without lending a drawable.
+    pub fn list_views_at(&self, width: u32, height: u32, scale: f64) {
+        if width > 0 && height > 0 && scale.is_finite() && scale > 0.0 {
+            let _ = self.tx.send(core::Cmd::ListViews(true, Some((width, height, scale))));
+        }
+    }
+
+    /// Discard reopenable transcripts when the OS asks the app to free memory.
+    pub fn memory_warning(&self) {
+        let _ = self.tx.send(core::Cmd::MemoryWarning);
     }
 
     /// Whether the shell groups projects by git repository. Only then is

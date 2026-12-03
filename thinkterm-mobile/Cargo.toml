@@ -55,6 +55,9 @@ wezterm-color-types.workspace = true
 wezterm-term = { workspace = true, features = ["use_serde"] }
 wgpu.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2.workspace = true
+
 # The Android shell hands over a java.lang.Surface; the native window
 # behind it, and logcat, are NDK calls.
 [target.'cfg(target_os = "android")'.dependencies]

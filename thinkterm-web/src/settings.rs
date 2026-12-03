@@ -209,6 +209,15 @@ pub enum FontMode {
     Pinned { pt: f64 },
 }
 
+impl FontMode {
+    pub fn pinned_pt(self) -> Option<f64> {
+        match self {
+            Self::Follow => None,
+            Self::Pinned { pt } => Some(pt.clamp(6.0, 72.0)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Hotkey {

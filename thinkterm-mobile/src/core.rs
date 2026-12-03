@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thinkterm_font_core::FontShaper as _;
 use thinkterm_font_web::{Face, FontSet};
-use thinkterm_agent_chat::view::{Chat as ChatModel, ViewChange};
+use thinkterm_agent_chat::view::{Chat as ChatModel, PendingSends, ViewChange};
 use thinkterm_agent_chat::{Choice as ChatChoice, Op as ChatOp};
 use thinkterm_render::pipeline::GpuTexture;
 use thinkterm_web::app::{build_session, grid_for, App, PaneCell, Setup};
@@ -41,7 +41,7 @@ use wezterm_term::KeyModifiers;
 pub type MobileApp = App<MobilePlatform, SshLink>;
 
 /// Each core owns its surface and device. Initialize the shared backend only
-/// when a surface is needed and keep its native driver loaded across core lifetimes.
+/// when a renderer is needed and keep its native driver loaded across core lifetimes.
 fn gpu_instance() -> &'static wgpu::Instance {
     static INSTANCE: std::sync::LazyLock<wgpu::Instance> = std::sync::LazyLock::new(|| {
         wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -58,6 +58,7 @@ fn gpu_instance() -> &'static wgpu::Instance {
 /// The views are made again at most this often: a burst of output is
 /// one publication per frame, not one per change.
 const VIEWS_EVERY: Duration = Duration::from_millis(16);
+const MOBILE_ATLAS_SIDE: u32 = 1024;
 const TERMINAL_LAYOUT_EVERY: Duration = Duration::from_secs(5);
 const LIST_LAYOUT_EVERY: Duration = Duration::from_secs(30);
 /// A dial that failed before its connection was up is made again by
@@ -123,6 +124,7 @@ pub enum Cmd {
         reply: Sender<()>,
     },
     Render,
+    SetTerminalCovered(bool),
     Animate(bool),
     Stats {
         reply: Sender<String>,
@@ -281,7 +283,8 @@ pub enum Cmd {
     WantScreen(bool),
     /// The shell shows the views though the terminal is off screen: a list
     /// of this host's threads among other hosts'.
-    ListViews(bool),
+    ListViews(bool, Option<(u32, u32, f64)>),
+    MemoryWarning,
     /// The shell groups projects by git repository: the App asks the
     /// server for them (`App::set_wants_repos`).
     WantRepos(bool),
@@ -338,6 +341,7 @@ pub enum ChatCmd {
 /// whose lines count, and what its bridge said.
 struct ChatSession {
     pane: u32,
+    server: Option<String>,
     /// The agent as the shell named it at the opening.
     agent: String,
     generation: u64,
@@ -412,9 +416,12 @@ enum Conn {
 
 struct State {
     cmd_tx: Sender<Cmd>,
-    adapter: Option<wgpu::Adapter>,
+    /// Screen geometry for a host listed before its terminal is opened.
+    list_viewport: Option<(u32, u32, f64)>,
     /// The GPU state until the App takes it over.
     gpu: Option<Gpu>,
+    /// A hidden renderer has submitted its last uploads and awaits completion.
+    gpu_poll_at: Option<Instant>,
     app: Option<Rc<MobileApp>>,
     /// The App's connection was down when last told (`report_link`).
     link_down: bool,
@@ -481,6 +488,8 @@ struct State {
     pending_submission: Option<String>,
     /// Chats left a while ago, newest last.
     chats_kept: Vec<KeptChat>,
+    /// User-owned rows survive transcript expiry, capacity eviction and memory warnings.
+    pending_sends: std::collections::HashMap<(Option<String>, u32, String), PendingSends>,
     /// The chat's channel ended by itself: when it is opened again, how
     /// long the wait after that, and how many tries were made.
     chat_redial_at: Option<Instant>,
@@ -512,6 +521,7 @@ struct State {
     agents_dirty: Rc<Cell<bool>>,
     /// The shell's text input reads the rows: keep them current.
     screen_wanted: bool,
+    terminal_covered: bool,
     /// The views are on show without the terminal (`Cmd::ListViews`): they
     /// are made off screen too.
     views_listed: bool,
@@ -531,6 +541,19 @@ struct State {
     views_made: Instant,
 }
 
+/// The core is a Rust thread, so UIKit does not drain autoreleased Metal
+/// and Objective-C temporaries for it between frames.
+pub(crate) fn with_autorelease_pool<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(target_vendor = "apple")]
+    {
+        objc2::rc::autoreleasepool(|_| work())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        work()
+    }
+}
+
 pub fn run(
     cmd_tx: Sender<Cmd>,
     rx: Receiver<Cmd>,
@@ -544,27 +567,30 @@ pub fn run(
     state.set_status("idle");
 
     loop {
-        match rx.recv_timeout(state.wait(Instant::now())) {
-            Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(cmd) => state.handle(cmd),
-            Err(RecvTimeoutError::Timeout) => {
-                if state.app.is_none() && state.animating {
-                    state.stats.phase = state.stats.phase.wrapping_add(1);
-                    state.request_frame();
-                }
-            }
+        let event = rx.recv_timeout(state.wait(Instant::now()));
+        if matches!(event, Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected)) {
+            break;
         }
-        state.pool.run_until_stalled();
-        state.platform.fire_due();
-        state.poll_layout_if_due();
-        state.pool.run_until_stalled();
-        state.report_link();
-        state.report_agents();
-        state.publish_chat_owed();
-        state.redial_if_due();
-        state.chat_redial_if_due();
-        state.expire_kept_chats();
-        state.publish_views();
+        with_autorelease_pool(|| {
+            if let Ok(cmd) = event {
+                state.handle(cmd);
+            } else if state.app.is_none() && state.animating {
+                state.stats.phase = state.stats.phase.wrapping_add(1);
+                state.request_frame();
+            }
+            state.pool.run_until_stalled();
+            state.platform.fire_due();
+            state.poll_idle_gpu();
+            state.poll_layout_if_due();
+            state.pool.run_until_stalled();
+            state.report_link();
+            state.report_agents();
+            state.publish_chat_owed();
+            state.redial_if_due();
+            state.chat_redial_if_due();
+            state.expire_kept_chats();
+            state.publish_views();
+        });
     }
     state.disconnect();
     state.notify.on_log("core thread down".into());
@@ -583,8 +609,9 @@ impl State {
         let platform = Rc::new(MobilePlatform::new(pool.spawner(), Arc::clone(&notify)));
         Self {
             cmd_tx,
-            adapter: None,
+            list_viewport: None,
             gpu: None,
+            gpu_poll_at: None,
             app: None,
             link_down: false,
             via: None,
@@ -619,6 +646,7 @@ impl State {
             chat_openings: 0,
             pending_submission: None,
             chats_kept: Vec::new(),
+            pending_sends: Default::default(),
             chat_redial_at: None,
             chat_redial_wait: CHAT_REDIAL_FIRST,
             chat_redial_tries: 0,
@@ -634,6 +662,7 @@ impl State {
             agents_server: None,
             agents_dirty: Rc::new(Cell::new(false)),
             screen_wanted: false,
+            terminal_covered: false,
             views_listed: false,
             layout_polled: Instant::now(),
             repos_wanted: false,
@@ -654,6 +683,9 @@ impl State {
             wait = Duration::from_millis(100);
         }
         if let Some(due) = self.platform.next_deadline() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        if let Some(due) = self.gpu_poll_at {
             wait = wait.min(due.saturating_duration_since(now));
         }
         if let Some(due) = self.next_layout_poll() {
@@ -739,6 +771,7 @@ impl State {
         // A change of view (another pane focused) changes the rows too.
         let rows = (self.screen_wanted && self.platform.shown()).then(|| self.screen_json());
         let fresh = std::mem::take(&mut self.screen_fresh);
+        let mut screen_changed = false;
         if let Ok(mut published) = self.published.lock() {
             if let Some(mut views) = views {
                 views.revision = published.views.revision + 1;
@@ -748,13 +781,15 @@ impl State {
                 if fresh || rows != published.screen {
                     published.screen = rows;
                     published.screen_revision += 1;
+                    screen_changed = true;
                 }
             }
         }
-        // Rows alone come without it: a shell that reads none (Android)
-        // would otherwise pull every view at each paint.
+        // Either notification wakes the reader. Rows alone need no view reload.
         if views_dirty {
             self.notify.on_change();
+        } else if screen_changed {
+            self.notify.on_published("screen_changed".into(), String::new());
         }
     }
 
@@ -892,10 +927,12 @@ impl State {
                 // One left a while ago shows what it held at once; with its
                 // channel still open it is as it is now, else its bridge
                 // sends it anew as a channel opens.
+                let server = self.chat_server();
                 match self.kept_chat(pane, &agent) {
                     Some((model, Some((generation, since)))) => {
                         self.chat = Some(ChatSession {
                             pane,
+                            server,
                             agent,
                             generation,
                             since,
@@ -909,6 +946,7 @@ impl State {
                         let model = kept.map(|(model, _)| model).unwrap_or_else(|| ChatModel::new(pane, &agent));
                         self.chat = Some(ChatSession {
                             pane,
+                            server,
                             agent,
                             generation: 0,
                             since: Instant::now(),
@@ -1148,19 +1186,19 @@ impl State {
             .extract_if(.., |kept| now.duration_since(kept.left) >= CHAT_KEPT_FOR || kept.pane == chat.pane)
             .collect();
         for kept in gone {
-            self.close_kept_channel(kept);
+            self.evict_chat(kept);
         }
         self.chats_kept.push(KeptChat {
             pane: chat.pane,
             agent: chat.agent,
-            server: self.chat_server(),
+            server: chat.server.or_else(|| self.chat_server()),
             left: now,
             model: chat.model,
             channel: live.then_some((chat.generation, chat.since)),
         });
         if self.chats_kept.len() > CHATS_KEPT {
             let oldest = self.chats_kept.remove(0);
-            self.close_kept_channel(oldest);
+            self.evict_chat(oldest);
         }
         // Only so many channels stay open: the oldest left closes first.
         while self.chats_kept.iter().filter(|kept| kept.channel.is_some()).count() > CHANNELS_KEPT {
@@ -1172,10 +1210,12 @@ impl State {
         }
     }
 
-    /// A kept chat let go: its channel, if it is open, closes with it.
-    fn close_kept_channel(&self, kept: KeptChat) {
+    fn evict_chat(&mut self, kept: KeptChat) {
         if let (Some((generation, _)), Some(link)) = (kept.channel, &self.link) {
             link.chat_close(generation);
+        }
+        if let Some(pending) = kept.model.into_pending_sends() {
+            self.pending_sends.insert((kept.server, kept.pane, kept.agent), pending);
         }
     }
 
@@ -1184,14 +1224,17 @@ impl State {
     fn kept_chat(&mut self, pane: u32, agent: &str) -> Option<(ChatModel, Option<(u64, Instant)>)> {
         self.expire_kept_chats();
         let server = self.chat_server();
-        let at = self
+        if let Some(at) = self
             .chats_kept
             .iter()
-            .position(|kept| kept.pane == pane && kept.agent == agent && kept.server == server)?;
-        let kept = self.chats_kept.remove(at);
-        let mut model = kept.model;
-        model.shown_again();
-        Some((model, kept.channel))
+            .position(|kept| kept.pane == pane && kept.agent == agent && kept.server == server)
+        {
+            let mut kept = self.chats_kept.remove(at);
+            kept.model.shown_again();
+            return Some((kept.model, kept.channel));
+        }
+        self.pending_sends.remove(&(server, pane, agent.to_string()))
+            .map(|pending| (pending.into_chat(pane), None))
     }
 
     /// Kept chats left too long ago go, and the channels of ones left a
@@ -1203,7 +1246,7 @@ impl State {
             .extract_if(.., |kept| now.duration_since(kept.left) >= CHAT_KEPT_FOR)
             .collect();
         for kept in gone {
-            self.close_kept_channel(kept);
+            self.evict_chat(kept);
         }
         for kept in &mut self.chats_kept {
             if kept.channel.is_some() && now.duration_since(kept.left) >= CHANNEL_KEPT_FOR {
@@ -1422,6 +1465,18 @@ impl State {
                 let _ = reply.send(());
             }
             Cmd::Render => self.render(),
+            Cmd::SetTerminalCovered(covered) => {
+                self.terminal_covered = covered;
+                if let Some(app) = &self.app {
+                    if !covered && self.platform.shown() && self.target.is_some() {
+                        app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE);
+                        self.gpu_poll_at = None;
+                    }
+                    app.set_terminal_covered(covered);
+                } else if !covered {
+                    self.request_frame();
+                }
+            }
             Cmd::Animate(on) => {
                 self.animating = on;
                 if on {
@@ -1852,6 +1907,10 @@ impl State {
                     // again, so a tab it shows is claimed now.
                     app.visibility_changed(shown);
                     if shown {
+                        if self.target.is_some() && !self.terminal_covered {
+                            app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE);
+                            self.gpu_poll_at = None;
+                        }
                         app.resize();
                         self.refresh_layout();
                         self.tell_palette(&app);
@@ -1877,7 +1936,22 @@ impl State {
                     app.set_wants_repos(wanted);
                 }
             }
-            Cmd::ListViews(listed) => {
+            Cmd::MemoryWarning => {
+                for kept in std::mem::take(&mut self.chats_kept) {
+                    self.evict_chat(kept);
+                }
+                if (self.target.is_none() || self.terminal_covered || !self.platform.shown()) && self.app.as_ref()
+                    .is_some_and(|app| app.fit_mobile_atlases(false, MOBILE_ATLAS_SIDE)) {
+                    self.finish_idle_uploads();
+                }
+            }
+            Cmd::ListViews(listed, viewport) => {
+                if let Some((width, height, scale)) = viewport {
+                    self.list_viewport = viewport;
+                    if self.target.is_none() {
+                        self.platform.set_viewport(width, height, scale);
+                    }
+                }
                 if listed && !self.views_listed && !self.platform.shown() {
                     self.refresh_layout();
                 }
@@ -1885,6 +1959,9 @@ impl State {
                 // What changed while nobody looked is made now.
                 if listed {
                     self.views_dirty.set(true);
+                    if matches!(self.conn, Conn::Attaching) && self.list_viewport.is_some() {
+                        self.start_attach();
+                    }
                 }
             }
             Cmd::WantScreen(wanted) => {
@@ -2045,6 +2122,7 @@ impl State {
             self.icons_host = Some(host);
             // Another host's panes are other agents.
             self.chats_kept.clear();
+            self.pending_sends.clear();
         }
         self.device_id = params.device_id.clone();
         let mut faces = Vec::new();
@@ -2165,6 +2243,12 @@ impl State {
             self.platform.clear_timers();
             self.views_dirty.set(true);
         }
+        if self.target.is_none() {
+            self.gpu = None;
+            self.gpu_poll_at = None;
+        }
+        self.fonts = None;
+        self.glyph_platform = None;
         self.conn = Conn::Idle;
     }
 
@@ -2176,7 +2260,7 @@ impl State {
         };
         let (layer, width, height) = (target.layer, target.width, target.height);
         let made = self.surface_from_layer(layer).and_then(|surface| {
-            futures::executor::block_on(Gpu::from_surface(gpu_instance(), surface, width, height))
+            futures::executor::block_on(Gpu::for_viewport(gpu_instance(), Some(surface), width, height))
         });
         match made {
             Ok(gpu) => {
@@ -2191,6 +2275,14 @@ impl State {
                 ));
             }
         }
+    }
+
+    /// Start with the size that settings replay will apply to this connection.
+    fn attach_font_pt(&self) -> f64 {
+        self.settings.iter().find(|(key, _)| key == "font")
+            .and_then(|(_, json)| serde_json::from_str::<thinkterm_web::settings::FontMode>(json).ok())
+            .and_then(|mode| mode.pinned_pt())
+            .unwrap_or(self.size_pt)
     }
 
     /// Whether a lost connection is dialled again by itself: the shell's
@@ -2455,6 +2547,10 @@ impl State {
         self.views_dirty.set(true);
     }
 
+    fn attach_viewport(&self) -> Option<(u32, u32, f64)> {
+        self.target.as_ref().map(|t| (t.width, t.height, t.scale)).or(self.list_viewport)
+    }
+
     /// The link is up: attach to the server's active pane at the grid the
     /// surface holds (measured with the glyph metrics for this screen).
     fn start_attach(&mut self) {
@@ -2466,14 +2562,16 @@ impl State {
             // when it lands; the App resizes to it then.
             return;
         }
-        if self.gpu.is_none() {
+        if self.gpu.is_none() && !(self.views_listed && self.list_viewport.is_some()) {
             // Not a failure: the surface's arrival attaches.
             self.notify.on_log("connected before the surface; attaching when it comes".into());
             return;
         }
-        let scale = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
+        let viewport = self.attach_viewport();
+        let scale = viewport.map(|(_, _, scale)| scale).unwrap_or(1.0);
         let dpi = (self.platform.units_per_inch() * scale) as u32;
-        let metrics = match fonts.metrics(self.size_pt, dpi) {
+        let size_pt = self.attach_font_pt();
+        let metrics = match fonts.metrics(size_pt, dpi) {
             Ok(m) => thinkterm_web::glyphs::RenderMetrics::with_font_metrics(&m),
             Err(err) => {
                 self.fail(format!("font metrics: {err:#}"));
@@ -2484,8 +2582,8 @@ impl State {
             metrics.cell_size.width as u32,
             metrics.cell_size.height as u32,
         );
-        let size = self.target.as_ref().and_then(|t| {
-            grid_for(t.width.saturating_sub(2 * cw), t.height, cw, ch).map(|(cols, rows)| {
+        let size = viewport.and_then(|(width, height, _)| {
+            grid_for(width.saturating_sub(2 * cw), height, cw, ch).map(|(cols, rows)| {
                 wezterm_term::TerminalSize {
                     rows,
                     cols,
@@ -2497,7 +2595,7 @@ impl State {
         });
         self.notify.on_log(format!(
             "cell {cw}x{ch} px at {} pt, {dpi} dpi; reporting {:?}",
-            self.size_pt,
+            size_pt,
             size.map(|s| (s.cols, s.rows))
         ));
         // The identity the server compares leases against, derived from
@@ -2529,6 +2627,23 @@ impl State {
         }
     }
 
+    fn attach_failed(&mut self, error: String) {
+        self.fail(format!("attach: {error}"));
+        // A link lost during the handshake may already have a more specific reason.
+        let reason = match &self.conn {
+            Conn::Disconnected(reason) => reason.clone(),
+            _ => error,
+        };
+        self.conn = Conn::Disconnected(reason.clone());
+        if let Some(link) = self.link.take() {
+            link.shutdown();
+        }
+        if !self.dial_failed(&reason) {
+            self.set_status(&format!("failed: {reason}"));
+            self.chat_off(&reason);
+        }
+    }
+
     fn on_attached(&mut self, serial: u64, outcome: Result<Attached, String>) {
         if serial != self.link_serial {
             return;
@@ -2537,51 +2652,49 @@ impl State {
         let attached = match outcome {
             Ok(attached) => attached,
             Err(err) => {
-                self.fail(format!("attach: {err}"));
-                // A link that closed under the handshake already said why;
-                // that reason beats "closed before the server answered".
-                let reason = match &self.conn {
-                    Conn::Disconnected(reason) => reason.clone(),
-                    _ => err.clone(),
-                };
-                self.conn = Conn::Disconnected(reason.clone());
-                if let Some(link) = self.link.take() {
-                    link.shutdown();
-                }
-                if !self.dial_failed(&reason) {
-                    self.set_status(&format!("failed: {reason}"));
-                    self.chat_off(&reason);
-                }
+                self.attach_failed(err);
                 return;
             }
         };
-        // Up: its App dials again from here on, its waits its own.
-        self.redial_at = None;
-        self.redial_tries = 0;
-        self.redial_wait = REDIAL_FIRST;
-        // The GPU state is taken only once the rest is known to be there:
-        // taken inside a pattern that then fails to match, it would be
-        // dropped with the match, and the target left over it would draw
-        // on nothing.
-        let (Some(link), Some(fonts), Some(glyph_platform), true) = (
-            self.link.clone(),
-            self.fonts.clone(),
-            self.glyph_platform.clone(),
-            self.gpu.is_some(),
-        ) else {
-            self.fail("attached without a link, fonts or a GPU".into());
+        let (Some(link), Some(fonts), Some(glyph_platform)) =
+            (self.link.clone(), self.fonts.clone(), self.glyph_platform.clone())
+        else {
+            self.attach_failed("attached without a link or fonts".into());
             return;
         };
-        let gpu = self.gpu.take().expect("checked just above");
-        let scale = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
+        let viewport = self.attach_viewport();
+        let scale = viewport.map(|(_, _, scale)| scale).unwrap_or(1.0);
+        let gpu = if let Some(gpu) = self.gpu.take() {
+            gpu
+        } else if let Some((width, height, _)) = self.list_viewport {
+            // The session model uses the renderer's font metrics, but a list
+            // neither presents frames nor lends a surface to the device.
+            match futures::executor::block_on(Gpu::for_viewport(gpu_instance(), None, width, height)) {
+                Ok(gpu) => gpu,
+                Err(err) => {
+                    self.attach_failed(format!("preparing the listed session: {err:#}"));
+                    return;
+                }
+            }
+        } else {
+            self.attach_failed("attached without a viewport".into());
+            return;
+        };
         let dpi = (self.platform.units_per_inch() * scale) as u32;
-        let side = 1024u32.min(gpu.max_texture_dimension());
+        let normal_side = MOBILE_ATLAS_SIDE.min(gpu.max_texture_dimension());
+        let side = if gpu.has_surface() && !self.terminal_covered {
+            normal_side
+        } else {
+            fonts.metrics(self.attach_font_pt(), dpi)
+                .map(|m| thinkterm_web::glyphs::RenderMetrics::with_font_metrics(&m).idle_atlas_side(normal_side))
+                .unwrap_or(normal_side)
+        };
         let glyphs = GpuTexture::new(&gpu.device, Arc::clone(&gpu.queue), side, side)
             .map(Rc::new)
             .and_then(|texture| {
                 GlyphCache::new(
                     Rc::clone(&fonts),
-                    self.size_pt,
+                    self.attach_font_pt(),
                     dpi,
                     texture,
                     Rc::from(""),
@@ -2591,8 +2704,8 @@ impl State {
         let glyphs = match glyphs {
             Ok(g) => g,
             Err(err) => {
-                self.fail(format!("glyph cache: {err:#}"));
-                self.gpu = Some(gpu);
+                self.gpu = self.target.as_ref().map(|_| gpu);
+                self.attach_failed(format!("glyph cache: {err:#}"));
                 return;
             }
         };
@@ -2600,10 +2713,8 @@ impl State {
             glyphs.metrics.cell_size.width as u32,
             glyphs.metrics.cell_size.height as u32,
         );
-        let (cols, rows) = self
-            .target
-            .as_ref()
-            .and_then(|t| grid_for(t.width.saturating_sub(2 * cw), t.height, cw, ch))
+        let (cols, rows) = viewport
+            .and_then(|(width, height, _)| grid_for(width.saturating_sub(2 * cw), height, cw, ch))
             .unwrap_or((attached.dims.cols, attached.dims.viewport_rows));
 
         let host = Arc::new(AppHost::new(Rc::clone(&self.platform), link.clone()));
@@ -2639,9 +2750,11 @@ impl State {
             cols,
             rows,
             font_pinned: true,
+            boot_size_pt: self.size_pt,
             languages: vec![],
             server_version: attached.server_version.clone(),
         });
+        app.set_terminal_covered(self.terminal_covered);
         host.events.set_wake(app.wake());
         {
             let platform = Rc::clone(&app.platform);
@@ -2705,7 +2818,13 @@ impl State {
             attached.pane_id, attached.tab_id, attached.server_version, attached.server_id
         ));
         self.app = Some(app);
+        if self.target.is_none() || self.terminal_covered {
+            self.finish_idle_uploads();
+        }
         self.views_dirty.set(true);
+        self.redial_at = None;
+        self.redial_tries = 0;
+        self.redial_wait = REDIAL_FIRST;
         self.conn = Conn::Ready;
         self.set_status(&format!("pane {} · {}", attached.pane_id, attached.title));
     }
@@ -2717,27 +2836,18 @@ impl State {
             anyhow::bail!("a surface is already attached; detach it first");
         }
         let surface = self.surface_from_layer(layer)?;
-        if self.adapter.is_none() {
-            let adapter = futures::executor::block_on(gpu_instance().request_adapter(
-                &wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: Some(&surface),
-                    force_fallback_adapter: false,
-                },
-            ))
-            .context("requesting a GPU adapter")?;
-            self.adapter = Some(adapter);
-        }
-        let adapter = self.adapter.as_ref().expect("adapter just made");
         match (&self.app, &mut self.gpu) {
             (Some(app), _) => {
-                app.with_gpu(|g| g.attach_surface(adapter, surface, width, height))?
+                app.with_gpu(|g| g.attach_surface(surface, width, height))?;
+                if self.platform.shown() && !self.terminal_covered {
+                    app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE);
+                }
             }
-            (None, Some(gpu)) => gpu.attach_surface(adapter, surface, width, height)?,
+            (None, Some(gpu)) => gpu.attach_surface(surface, width, height)?,
             (None, None) => {
-                let gpu = futures::executor::block_on(Gpu::from_surface(
+                let gpu = futures::executor::block_on(Gpu::for_viewport(
                     gpu_instance(),
-                    surface,
+                    Some(surface),
                     width,
                     height,
                 ))?;
@@ -2747,6 +2857,7 @@ impl State {
             }
         }
         self.platform.set_viewport(width, height, scale);
+        self.gpu_poll_at = None;
         let generation = self.next_generation;
         self.next_generation += 1;
         self.target = Some(Target {
@@ -2855,10 +2966,14 @@ impl State {
         match self.target.take() {
             Some(target) if target.generation == generation => {
                 if let Some(app) = &self.app {
-                    app.with_gpu(|g| g.detach_surface());
+                    app.detach_surface();
                 } else if let Some(gpu) = self.gpu.as_mut() {
                     gpu.detach_surface();
                 }
+                if self.app.is_none() && self.link.is_none() {
+                    self.gpu = None;
+                }
+                self.finish_idle_uploads();
                 self.stats.detaches += 1;
                 self.notify
                     .on_log(format!("detached generation {generation}"));
@@ -2876,12 +2991,37 @@ impl State {
         }
     }
 
+    fn finish_idle_uploads(&mut self) {
+        let submit = |gpu: &mut Gpu| { gpu.queue.submit([]); };
+        if let Some(app) = &self.app {
+            app.with_gpu(submit);
+        } else if let Some(gpu) = &mut self.gpu {
+            submit(gpu);
+        } else {
+            return;
+        }
+        self.gpu_poll_at = Some(Instant::now());
+        self.poll_idle_gpu();
+    }
+
+    fn poll_idle_gpu(&mut self) {
+        if !self.gpu_poll_at.is_some_and(|at| Instant::now() >= at) { return; }
+        let busy = |gpu: &mut Gpu| gpu.device.poll(wgpu::PollType::Poll)
+            .is_ok_and(|status| !status.is_queue_empty());
+        let pending = if let Some(app) = &self.app {
+            app.with_gpu(busy)
+        } else {
+            self.gpu.as_mut().is_some_and(busy)
+        };
+        self.gpu_poll_at = pending.then(|| Instant::now() + Duration::from_millis(32));
+    }
+
     // ----- frames -----
 
     fn render(&mut self) {
         let started = Instant::now();
         if self.app.is_some() {
-            if self.platform.run_frame() {
+            if self.platform.run_frame() && !self.terminal_covered {
                 self.stats.frames += 1;
                 self.stats.last_frame_us = started.elapsed().as_micros();
                 // Output changes the rows without changing a view.
@@ -2892,6 +3032,7 @@ impl State {
         // No App yet: a bare ground, so the surface path can be seen
         // working without drawing anything that looks like content.
         self.platform.run_frame();
+        if self.terminal_covered { return; }
         let (Some(_), Some(gpu)) = (self.target.as_ref(), self.gpu.as_mut()) else {
             return;
         };
@@ -2910,6 +3051,8 @@ impl State {
             .as_ref()
             .map(|a| a.layout_view())
             .unwrap_or_else(|| "null".into());
+        let (image_texture_bytes, image_decoded_bytes) = self.app.as_ref()
+            .map_or((0, 0), |app| app.image_cache_bytes());
         // The App's own grid is in its layout JSON as "canvas":[cols,rows].
         let grid = layout
             .split("\"canvas\":[")
@@ -2918,7 +3061,7 @@ impl State {
             .map(|cr| cr.replace(',', "x"))
             .unwrap_or_default();
         format!(
-            "{{\"attached\":{},\"generation\":{},\"size\":\"{}x{}@{}\",\"attaches\":{},\"detaches\":{},\"resizes\":{},\"frames\":{},\"frames_requested\":{},\"last_frame_us\":{},\"phase\":{},\"animating\":{},\"errors\":{},\"last_error\":{:?},\"conn\":{:?},\"grid\":{:?},\"bytes_in\":{},\"inputs_sent\":{},\"composing\":{},\"layout\":{}}}",
+            "{{\"attached\":{},\"generation\":{},\"size\":\"{}x{}@{}\",\"attaches\":{},\"detaches\":{},\"resizes\":{},\"frames\":{},\"frames_requested\":{},\"last_frame_us\":{},\"phase\":{},\"animating\":{},\"errors\":{},\"last_error\":{:?},\"conn\":{:?},\"grid\":{:?},\"bytes_in\":{},\"inputs_sent\":{},\"composing\":{},\"cached_chats\":{},\"glyph_atlas_side\":{},\"image_texture_bytes\":{},\"image_decoded_bytes\":{},\"layout\":{}}}",
             self.target.is_some(),
             s.generation,
             s.width,
@@ -2939,6 +3082,10 @@ impl State {
             s.bytes_in,
             s.inputs_sent,
             self.composing,
+            self.chats_kept.len(),
+            self.app.as_ref().map_or(0, |app| app.glyph_atlas_side()),
+            image_texture_bytes,
+            image_decoded_bytes,
             layout,
         )
     }
@@ -3100,7 +3247,7 @@ mod tests {
         let mut state = state_with(&changes, true);
         state.platform.set_shown(false);
         state.views_dirty.set(false);
-        state.handle(Cmd::ListViews(true));
+        state.handle(Cmd::ListViews(true, None));
         assert!(state.views_dirty.get(), "what changed unseen is made as the list comes up");
         state.views_made = Instant::now() - VIEWS_EVERY;
         assert_eq!(state.wait(Instant::now()), Duration::ZERO);
@@ -3113,7 +3260,7 @@ mod tests {
         assert!(!state.screen_dirty);
         assert_eq!(state.published.lock().unwrap().screen_revision, 0);
 
-        state.handle(Cmd::ListViews(false));
+        state.handle(Cmd::ListViews(false, None));
         state.views_dirty.set(true);
         state.views_made = Instant::now() - VIEWS_EVERY;
         state.publish_views();
@@ -3130,11 +3277,11 @@ mod tests {
         assert_eq!(state.next_layout_poll(), Some(now + Duration::from_secs(5)));
         state.handle(Cmd::SetShown(false));
         assert_eq!(state.next_layout_poll(), None);
-        state.handle(Cmd::ListViews(true));
+        state.handle(Cmd::ListViews(true, None));
         let listed_at = state.layout_polled;
         assert!(listed_at >= now);
         assert_eq!(state.next_layout_poll(), Some(listed_at + Duration::from_secs(30)));
-        state.handle(Cmd::ListViews(true));
+        state.handle(Cmd::ListViews(true, None));
         assert_eq!(state.layout_polled, listed_at, "another reader doesn't start another query");
         state.link_down = true;
         assert_eq!(state.next_layout_poll(), None);
@@ -3507,18 +3654,45 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_kept_only_while_wanted_and_tell_nothing() {
+    fn attach_uses_the_replayed_font_without_changing_the_connection_default() {
+        let mut state = state();
+        state.size_pt = 18.0;
+        for (value, expected) in [
+            (r#"{"mode":"pinned","pt":11}"#, 11.0),
+            (r#"{"mode":"pinned","pt":90}"#, 72.0),
+            (r#"{"mode":"follow"}"#, 18.0),
+        ] {
+            state.handle(Cmd::SetSetting { key: "font".into(), value: value.into() });
+            assert_eq!(state.attach_font_pt(), expected);
+        }
+    }
+
+    #[test]
+    fn only_new_or_fresh_rows_wake_the_reader_without_reloading_views() {
         let changes = Arc::default();
         let mut state = state_with(&changes, true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::clone(&changes), publications: Some(tx) });
         state.views_dirty.set(false);
         state.screen_dirty = true;
         state.views_made = Instant::now() - VIEWS_EVERY;
         state.publish_views();
         assert!(!state.screen_dirty, "a paint makes no rows nobody wants");
+        assert!(rx.try_recv().is_err());
         state.handle(Cmd::WantScreen(true));
         assert!(state.screen_wanted && state.screen_dirty, "wanted rows are made at once");
         state.publish_views();
         assert!(!state.screen_dirty);
+        assert_eq!(rx.try_recv().unwrap().0, "screen_changed");
+        state.screen_dirty = true;
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert!(rx.try_recv().is_err(), "unchanged rows leave the reader asleep");
+        state.published.lock().unwrap().screen = "old rows".into();
+        state.screen_dirty = true;
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        assert_eq!(rx.try_recv().unwrap().0, "screen_changed");
         assert_eq!(changes.load(Ordering::Relaxed), 0, "rows alone come without on_change");
     }
 
@@ -3528,6 +3702,21 @@ mod tests {
         state.views_dirty.set(false);
         state.set_status("connecting to example");
         assert!(state.views_dirty.get());
+    }
+
+    #[test]
+    fn uncovering_requests_the_terminal_even_after_a_covered_frame_was_serviced() {
+        let mut state = state();
+        state.handle(Cmd::SetTerminalCovered(true));
+        state.request_frame();
+        state.handle(Cmd::Render);
+        assert!(state.terminal_covered);
+        assert_eq!(state.stats.frames, 0);
+        assert!(!state.platform.frame_pending());
+
+        state.handle(Cmd::SetTerminalCovered(false));
+        assert!(!state.terminal_covered);
+        assert!(state.platform.frame_pending());
     }
 
     #[test]
@@ -3552,6 +3741,148 @@ mod tests {
             alt_screen: false,
             server_version: String::new(),
             server_id: String::new(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn listed_session_attaches_without_a_drawable() {
+        use thinkterm_web::raster::{GlyphPlatform, ScratchGeometry, TextPainter};
+        struct ListPainter;
+        impl GlyphPlatform for ListPainter {
+            fn now_ms(&self) -> f64 { 0.0 }
+            fn painter(&self, _: &ScratchGeometry, _: &str) -> Result<Box<dyn TextPainter>> {
+                panic!("a listed session must not paint")
+            }
+        }
+        let mut state = state();
+        state.handle(Cmd::SetShown(false));
+        let (link, _out) = crate::link::test_link_open();
+        state.link = Some(link);
+        let face = Face::new("mono", include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec(), 0).unwrap();
+        state.fonts = Some(Rc::new(FontSet::new(vec![face]).unwrap()));
+        state.glyph_platform = Some(Rc::new(ListPainter));
+        let font = |pt| Cmd::SetSetting {
+            key: "font".into(), value: format!(r#"{{"mode":"pinned","pt":{pt}}}"#),
+        };
+        state.handle(font(6));
+        state.conn = Conn::Attaching;
+        state.handle(Cmd::ListViews(true, Some((1170, 2532, 3.0))));
+        assert!(state.attaching && state.gpu.is_none(), "the handshake starts without a device");
+        let mut reply = attached();
+        reply.dims.cols = 80;
+        reply.dims.viewport_rows = 24;
+        state.on_attached(state.link_serial, Ok(reply));
+        assert_eq!(state.conn, Conn::Ready);
+        let app = state.app.as_ref().unwrap();
+        assert_eq!(app.focused_pane(), 1);
+        assert_eq!(app.with_gpu(|gpu| (gpu.has_surface(), gpu.size())), (false, (1170, 2532)));
+        app.frame();
+        assert!(!app.fit_mobile_atlases(false, MOBILE_ATLAS_SIDE), "already compact on attach");
+        // iOS replays the pending size before showing a listed host or uncovering chat.
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&app.layout_view()).unwrap()["font_pt"], 6.0);
+        state.handle(font(40));
+        let app = state.app.as_ref().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&app.layout_view()).unwrap()["font_pt"], 40.0);
+        assert!(app.fit_mobile_atlases(true, MOBILE_ATLAS_SIDE), "restore before displaying");
+        state.handle(Cmd::SetTerminalCovered(true));
+        state.handle(font(6));
+        state.handle(Cmd::MemoryWarning);
+        assert!(!state.app.as_ref().unwrap().fit_mobile_atlases(false, MOBILE_ATLAS_SIDE));
+        state.handle(font(40));
+        state.handle(Cmd::SetTerminalCovered(false));
+        let restored = state.app.as_ref().unwrap().layout_view();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&restored).unwrap()["font_pt"], 40.0);
+        state.handle(Cmd::ListViews(false, None));
+        assert_eq!(state.conn, Conn::Ready);
+        state.disconnect();
+        assert!(state.gpu.is_none() && state.fonts.is_none());
+    }
+
+    #[test]
+    fn a_memory_warning_evicts_only_closed_chats() {
+        let mut state = state();
+        let open = |state: &mut State, pane| state.chat_cmd(ChatCmd::Open {
+            pane, agent: "pi".into(), subscription: None,
+        });
+        open(&mut state, 1);
+        state.chat_cmd(ChatCmd::Close);
+        open(&mut state, 2);
+        assert_eq!(state.chats_kept.len(), 1);
+        state.handle(Cmd::MemoryWarning);
+        assert!(state.chats_kept.is_empty());
+        assert_eq!(state.chat.as_ref().unwrap().pane, 2);
+    }
+
+    #[test]
+    fn queued_sends_survive_chat_eviction_and_wait_for_the_matching_history() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::{Attachment, Ev, Item};
+
+        for eviction in ["memory warning", "capacity", "expiry"] {
+            let mut state = state();
+            let (link, mut wire) = crate::link::test_link_open();
+            state.link = Some(link);
+            state.agents_server = Some("server-a".into());
+            let open = |state: &mut State, pane, agent: &str| state.chat_cmd(ChatCmd::Open {
+                pane, agent: agent.into(), subscription: None,
+            });
+            open(&mut state, 3, "pi");
+            let model = &mut state.chat.as_mut().unwrap().model;
+            model.apply(Ev::History {
+                items: vec![Item::Text { id: "old".into(), text: "evict this transcript".into() }],
+                more: false, reset: true,
+            });
+            model.lost();
+            let file = Attachment { name: "example.txt".into(), path: Some("/tmp/example.txt".into()), ..Default::default() };
+            state.chat_say("first".into(), vec![file.clone()]);
+            state.chat_say("second".into(), vec![]);
+            state.chat_cmd(ChatCmd::Close);
+            match eviction {
+                "capacity" => for i in 0..CHATS_KEPT {
+                    open(&mut state, 10 + i as u32, "pi");
+                    state.chat_cmd(ChatCmd::Close);
+                },
+                "expiry" => {
+                    state.chats_kept[0].left -= CHAT_KEPT_FOR;
+                    state.expire_kept_chats();
+                }
+                _ => state.handle(Cmd::MemoryWarning),
+            }
+            assert_eq!(state.pending_sends.len(), 1, "{eviction}");
+            state.handle(Cmd::MemoryWarning);
+            assert!(state.chats_kept.is_empty());
+            // The same pane number on another server or with another agent cannot take the sends.
+            state.agents_server = Some("server-b".into());
+            open(&mut state, 3, "pi");
+            state.agents_server = Some("server-a".into());
+            open(&mut state, 3, "codex");
+            assert_eq!(state.pending_sends.len(), 1);
+            open(&mut state, 3, "pi");
+            assert!(state.pending_sends.is_empty());
+            let chat = state.chat.as_ref().unwrap();
+            assert_eq!(chat.model.view().rows.len(), 2, "only the outgoing rows survive");
+            let generation = chat.generation;
+            let event = |state: &mut State, event: Ev| state.on_net(state.link_serial, 0,
+                Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+            let take_sends = |wire: &mut tokio::sync::mpsc::UnboundedReceiver<Out>| {
+                let mut sends = Vec::new();
+                while let Ok(msg) = wire.try_recv() {
+                    if let Out::ChatLine { line, .. } = msg {
+                        if let ChatOp::Send { text, attachments } = serde_json::from_str(&line).unwrap() {
+                            sends.push((text, attachments));
+                        }
+                    }
+                }
+                sends
+            };
+            event(&mut state, Ev::Hello { protocol: 3, agent: "pi".into(), title: None, guessed: false });
+            assert!(take_sends(&mut wire).is_empty());
+            event(&mut state, Ev::History { items: vec![], more: false, reset: true });
+            assert_eq!(take_sends(&mut wire), [("first".into(), vec![file]), ("second".into(), vec![])]);
+            event(&mut state, Ev::History { items: vec![], more: false, reset: true });
+            assert!(take_sends(&mut wire).is_empty());
         }
     }
 
