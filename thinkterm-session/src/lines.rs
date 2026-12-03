@@ -105,6 +105,8 @@ pub struct FetchRetryBatch {
 #[derive(Debug, Default)]
 pub struct LineWatchdogDecision {
     pub repaint: bool,
+    /// A request already on the wire may still need its retry deadline checked.
+    pub pending_fetch: bool,
     pub retries: Vec<FetchRetryBatch>,
 }
 
@@ -134,6 +136,7 @@ pub fn line_watchdog_decision(
                 LineEntry::Stale(line)
             }
             Some(LineEntry::Fetching(token)) => {
+                decision.pending_fetch = true;
                 if fetch_should_be_retried(token, now) {
                     let replacement = token.retry(now);
                     decision.retry(row, replacement);
@@ -143,6 +146,7 @@ pub fn line_watchdog_decision(
                 }
             }
             Some(LineEntry::LineAndFetching(line, token)) => {
+                decision.pending_fetch = true;
                 if fetch_should_be_retried(token, now) {
                     let replacement = token.retry(now);
                     decision.retry(row, replacement);

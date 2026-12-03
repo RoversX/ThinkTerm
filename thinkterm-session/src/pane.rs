@@ -864,18 +864,24 @@ impl<H: SessionHost> PaneSession<H> {
     /// its bottom: those may not exist, and a row that does not exist
     /// reads as "repaint" forever.
     pub fn render_looks_stalled_in(self: &Arc<Self>, range: Range<StableRowIndex>) -> bool {
+        self.check_line_fetches_in(range, false)
+    }
+
+    /// A covered terminal services outstanding requests; only a paint can
+    /// start a fetch for an absent or stale row.
+    pub fn check_line_fetches_in(self: &Arc<Self>, range: Range<StableRowIndex>, covered: bool) -> bool {
         let mut st = self.state();
         if !crate::decide::render_watchdog_should_run(st.dead) {
             return false;
         }
         let decision = line_watchdog_decision(&mut st.lines, range, self.now());
-        if decision.repaint {
+        if (!covered && decision.repaint) || !decision.retries.is_empty() {
             st.poll_interval = BASE_POLL_INTERVAL;
         }
         for batch in decision.retries {
             self.schedule_fetch_lines(st.dead, batch.rows, batch.token);
         }
-        decision.repaint
+        if covered { decision.pending_fetch } else { decision.repaint }
     }
 
     // ---- pushes ---------------------------------------------------------
@@ -1928,6 +1934,24 @@ mod tests {
             pixel_height: 480,
             dpi: 96,
         }
+    }
+
+    #[test]
+    fn covered_rows_sleep_unless_a_fetch_is_outstanding() {
+        let (host, pane) = session(&[(0, "cached")]);
+        pane.make_all_stale();
+        assert!(!pane.check_line_fetches_in(0..2, true), "stale and missing rows wait for paint");
+        assert!(host.spawner.0.borrow().is_empty());
+        assert!(pane.render_looks_stalled_in(0..2));
+        pane.get_lines(0..2);
+        assert!(pane.check_line_fetches_in(0..2, true));
+        let first = host.spawner.0.borrow().len();
+        assert!(first > 0);
+        host.clock.0.set(60_000_000);
+        assert!(pane.check_line_fetches_in(0..2, true));
+        assert!(host.spawner.0.borrow().len() > first, "the timed-out request was reissued");
+        host.spawner.run_all();
+        assert!(!pane.check_line_fetches_in(0..2, true));
     }
 
     fn session(rows: &[(StableRowIndex, &str)]) -> (Arc<TestHost>, Arc<PaneSession<TestHost>>) {
