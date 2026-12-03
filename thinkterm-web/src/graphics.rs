@@ -1206,10 +1206,14 @@ impl Graphics {
         self.batches.is_empty()
     }
 
-    pub fn clear_images(&mut self, gpu: &mut Gpu) {
+    /// Drop presentation resources while retaining the host's frame selections.
+    /// Returns whether there were GPU images with potentially outstanding writes.
+    pub fn clear_images(&mut self, gpu: &mut Gpu) -> bool {
+        let had_textures = !self.textures.is_empty() || !self.atlases.is_empty();
         let selections = std::mem::take(&mut self.selections);
         self.clear(gpu);
         self.selections = selections;
+        had_textures
     }
 
     pub fn clear(&mut self, gpu: &mut Gpu) {
@@ -1224,6 +1228,10 @@ impl Graphics {
             gpu.forget_texture(texture.gpu.id());
         }
         *self = Self::default();
+    }
+
+    pub(crate) fn cache_bytes(&self) -> (usize, usize) {
+        (self.texture_bytes, self.decoded.bytes)
     }
 
     #[cfg(target_arch = "wasm32")]

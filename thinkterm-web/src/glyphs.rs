@@ -32,6 +32,12 @@ pub struct RenderMetrics {
 }
 
 impl RenderMetrics {
+    /// A hidden session only needs room for its two padded utility cells.
+    pub fn idle_atlas_side(&self, limit: u32) -> u32 {
+        let cell = self.cell_size.width.max(self.cell_size.height).clamp(1, limit as isize) as u32;
+        ((cell + 2) * 2).next_power_of_two().min(limit)
+    }
+
     pub fn with_font_metrics(metrics: &FontMetrics) -> Self {
         let (cell_height, cell_width) = (
             metrics.cell_height.get().ceil() as usize,
@@ -205,7 +211,11 @@ impl GlyphCache {
         let base_metrics = fonts.metrics(size_pt, dpi)?;
         let metrics = RenderMetrics::with_font_metrics(&base_metrics);
         let surface: Rc<dyn Texture2d> = texture.clone();
-        let mut atlas = Atlas::new(&surface)?;
+        let mut atlas = if texture.is_known_zeroed() {
+            Atlas::from_zeroed_texture(&surface)?
+        } else {
+            Atlas::new(&surface)?
+        };
         // utilsprites.rs `UtilSprites`: a white cell and a blank cell.
         let mut buffer = Image::new(
             metrics.cell_size.width as usize,
@@ -251,6 +261,24 @@ impl GlyphCache {
     /// which is how the atlas gets cleared.
     pub fn texture_rc(&self) -> Rc<GpuTexture> {
         Rc::clone(&self.texture)
+    }
+
+    pub(crate) fn at_font_size(&self, gpu: &crate::gpu::Gpu, size_pt: f64, dpi: u32) -> Result<Self> {
+        // A listed session may still have an atlas sized for two much smaller cells.
+        let metrics = RenderMetrics::with_font_metrics(&self.fonts.metrics(size_pt, dpi)?);
+        let side = (self.atlas.size() as u32).max(metrics.idle_atlas_side(gpu.max_texture_dimension()));
+        self.on_new_atlas(gpu, size_pt, dpi, side)
+    }
+
+    fn on_new_atlas(&self, gpu: &crate::gpu::Gpu, size_pt: f64, dpi: u32, side: u32) -> Result<Self> {
+        let texture = GpuTexture::new(&gpu.device, std::sync::Arc::clone(&gpu.queue), side, side)?;
+        Self::new(Rc::clone(&self.fonts), size_pt, dpi, Rc::new(texture),
+                  Rc::clone(&self.families), Rc::clone(&self.platform))
+    }
+
+    pub(crate) fn resize_atlas(&mut self, gpu: &crate::gpu::Gpu, side: u32) -> Result<()> {
+        *self = self.on_new_atlas(gpu, self.size_pt, self.dpi, side)?;
+        Ok(())
     }
 
     /// Start a frame. While `frozen`, nothing new is allocated and nothing

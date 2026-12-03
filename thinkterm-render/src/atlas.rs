@@ -127,6 +127,13 @@ pub struct Atlas {
 
 impl Atlas {
     pub fn new(texture: &Rc<dyn Texture2d>) -> Fallible<Self> {
+        let atlas = Self::from_zeroed_texture(texture)?;
+        zero(texture, atlas.side);
+        Ok(atlas)
+    }
+
+    /// Pack sprites into a texture whose unused pixels are already transparent.
+    pub fn from_zeroed_texture(texture: &Rc<dyn Texture2d>) -> Fallible<Self> {
         ensure!(
             texture.width() == texture.height(),
             "texture must be square!"
@@ -140,7 +147,6 @@ impl Atlas {
         // nothing, with no way back.
         let allocator =
             SimpleAtlasAllocator::new(AtlasSize::new(side.try_into()?, side.try_into()?));
-        zero(texture, side);
         Ok(Self {
             texture: Rc::clone(texture),
             side,

@@ -52,8 +52,9 @@ async fn run(names: Vec<String>, fonts: Vec<js_sys::Uint8Array>, size: f64) -> R
         1024,
         1024,
     )?);
+    let fonts = Rc::new(FontSet::new(faces)?);
     let mut cache = GlyphCache::new(
-        Rc::new(FontSet::new(faces)?),
+        Rc::clone(&fonts),
         size,
         (96.0 * dpr) as u32,
         texture,
@@ -211,7 +212,38 @@ async fn run(names: Vec<String>, fonts: Vec<js_sys::Uint8Array>, size: f64) -> R
     field.set_value("");
     image_check(&mut gpu, &mut cache, (w, h), (cw, ch)).await?;
     image_atlas_check(&mut gpu, (w, h), (cw, ch)).await?;
+    atlas_reset_check(&mut gpu, cache.texture_rc(), fonts, size, (96.0 * dpr) as u32).await?;
     Ok(format!("{{\"ok\":true,\"seams\":0,\"warm_allocations\":0,\"frozen_recovered\":true,\"ime_anchor\":true,\"image_pixels\":true,\"image_release\":true,\"timer_cancel\":true,\"cell\":[{cw},{ch}],\"dpr\":{dpr},\"cold_emit_ms\":{cold_ms:.2},\"warm_emit_ms\":{warm_ms:.2}}}"))
+}
+
+/// Sample a texel outside the utility sprites before and after reusing a glyph texture.
+async fn atlas_reset_check(gpu: &mut Gpu, texture: Rc<GpuTexture>, fonts: Rc<FontSet>, size: f64, dpi: u32) -> Result<()> {
+    use thinkterm_render::bitmaps::{Image, Texture2d};
+    use thinkterm_render::geom::{Point, Rect, Size};
+    use thinkterm_render::quad::{QuadTrait, TripleLayerQuadAllocatorTrait};
+    let (w, h) = gpu.size();
+    let mut quads = HeapQuadAllocator::default();
+    let side = texture.width();
+    let texel = side - 1;
+    let uv = (texel as f32 + 0.5) / side as f32;
+    let mut quad = quads.allocate(0)?;
+    quad.set_position(-(w as f32) / 2.0, -(h as f32) / 2.0, w as f32 / 2.0, h as f32 / 2.0);
+    quad.set_texture_discrete(uv, uv, uv, uv);
+    quad.set_has_color(true);
+    quad.set_fg_color(wezterm_color_types::LinearRgba::with_components(1.0, 1.0, 1.0, 1.0));
+    quad.set_hsv(None);
+    let mut vertices = Vec::new();
+    quads.extract_vertices(&mut vertices);
+    let blank = gpu.draw_and_read_pixel(&vertices, &texture, w / 2, h / 2).await?;
+    ensure!(blank[..3] == [0, 0, 0], "fresh atlas padding contains pixels");
+    texture.write(Rect::new(Point::new(texel as isize, texel as isize), Size::new(1, 1)),
+                  &Image::from_raw(1, 1, vec![255; 4]));
+    let marked = gpu.draw_and_read_pixel(&vertices, &texture, w / 2, h / 2).await?;
+    ensure!(marked[..3] == [255; 3], "atlas marker was not visible");
+    let rebuilt = GlyphCache::new(fonts, size, dpi, texture, crate::canvas::DEFAULT_FAMILIES.into(), crate::canvas::platform())?;
+    let cleared = gpu.draw_and_read_pixel(&vertices, rebuilt.texture(), w / 2, h / 2).await?;
+    ensure!(cleared == blank, "reused atlas retained old glyph pixels");
+    Ok(())
 }
 
 async fn image_atlas_check(gpu: &mut Gpu, surface: (u32, u32), cell: (u32, u32)) -> Result<()> {
@@ -711,6 +743,38 @@ async fn image_check(
         let pixel = gpu.draw_batches_and_read_pixel(&batches, cell.0 / 2, cell.1 / 2).await?;
         ensure!(pixel == color, "automatic frame has wrong pixels: {pixel:?}");
     }
+    // Paint an encoded image alongside the animation to exercise the decoded-pixel cache.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba(pixel)))
+        .write_to(&mut png, image::ImageFormat::Png)?;
+    let mut encoded_attrs = CellAttributes::default();
+    encoded_attrs.attach_image(Box::new(ImageCell::new(
+        TextureCoordinate::new_f32(0.0, 0.0),
+        TextureCoordinate::new_f32(1.0, 1.0),
+        Arc::new(ImageData::with_data(ImageDataType::EncodedFile(png.into_inner()))),
+    )));
+    let encoded_line = Line::from_text(" ", &encoded_attrs, 0, None);
+    let encoded_params = emit::LineParams { line: &encoded_line, selection: 0..0, ..animated_params };
+    graphics.begin_frame(150);
+    graphics.collect_line(gpu, 0, &animated_params, (cw, ch), (1.0, 1.0), [0.0, 0.0, w, h])?;
+    graphics.collect_line(gpu, 0, &encoded_params, (cw, ch), (1.0, 1.0), [0.0, 0.0, w, h])?;
+    graphics.finish_frame(gpu, (w, h));
+    ensure!(graphics.cache_bytes().1 == 16, "encoded image did not enter the decoded cache");
+    // A covered terminal releases its image storage but the host's selection
+    // still picks the right pixels when the terminal becomes visible again.
+    ensure!(graphics.clear_images(gpu), "image eviction must signal pending GPU work");
+    ensure!(!graphics.clear_images(gpu), "an empty image cache needs no second GPU poll");
+    ensure!(graphics.is_empty() && graphics.cache_bytes() == (0, 0) && graphics.staging_bytes() == 0,
+        "covered terminal retained image storage");
+    graphics.begin_frame(150);
+    graphics.collect_line(gpu, 0, &animated_params, (cw, ch), (1.0, 1.0), [0.0, 0.0, w, h])?;
+    graphics.finish_frame(gpu, (w, h));
+    let mut restored = Vec::new();
+    graphics.append_batches(2, &mut restored);
+    ensure!(restored.first().is_some_and(|(_, t)| Some(t.id()) != texture), "old image texture survived");
+    let pixel = gpu.draw_batches_and_read_pixel(&restored, cell.0 / 2, cell.1 / 2).await?;
+    ensure!(pixel == [0, 255, 0, 255] && graphics.next_animation_at() == Some(200),
+        "uncovered terminal lost the selected animation frame");
     graphics.begin_frame(150);
     graphics.collect_line(gpu, 0, &animated_params, (cw, ch), (1.0, 1.0), [w, h, w + cw, h + ch])?;
     graphics.finish_frame(gpu, (w, h));

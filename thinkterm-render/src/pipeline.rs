@@ -7,6 +7,7 @@
 use crate::bitmaps::{BitmapImage, Texture2d};
 use crate::geom::Rect;
 use crate::vertex::Vertex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Matches `ShaderUniform` in shader.wgsl field for field.
@@ -232,6 +233,7 @@ pub fn quad_indices(num_quads: usize) -> Vec<u32> {
 /// An RGBA sRGB texture on the device that the `Atlas` writes sprites into.
 pub struct GpuTexture {
     texture: wgpu::Texture,
+    pristine: AtomicBool,
     queue: Arc<wgpu::Queue>,
     width: u32,
     height: u32,
@@ -275,6 +277,7 @@ impl GpuTexture {
         });
         Ok(Self {
             texture,
+            pristine: AtomicBool::new(true),
             queue,
             width,
             height,
@@ -287,16 +290,24 @@ impl GpuTexture {
     }
 
     pub fn view(&self) -> wgpu::TextureView {
+        self.pristine.store(false, Ordering::Relaxed);
         self.texture.create_view(&Default::default())
     }
 
     pub fn texture(&self) -> &wgpu::Texture {
+        // The caller can write directly through this handle.
+        self.pristine.store(false, Ordering::Relaxed);
         &self.texture
+    }
+    /// WebGPU guarantees transparent black until the first use of this RGBA texture.
+    pub fn is_known_zeroed(&self) -> bool {
+        self.pristine.load(Ordering::Relaxed)
     }
 }
 
 impl Texture2d for GpuTexture {
     fn write(&self, rect: Rect, im: &dyn BitmapImage) {
+        self.pristine.store(false, Ordering::Relaxed);
         let (im_width, im_height) = im.image_dimensions();
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
