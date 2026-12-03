@@ -20,20 +20,24 @@ key as below.
 
 ## Configure in thinkterm.lua
 
-The Lua module keeps the name `wezterm` for compatibility. Add bindings to
-your existing `config.keys` table:
+The Lua module keeps the name `wezterm` for compatibility. Add the bindings
+to `config.keys` after any keys your file already sets: this appends to them,
+where `config.keys = { ... }` would replace them all.
 
 ```lua
 local wezterm = require 'wezterm'
 local act = wezterm.action
 local config = wezterm.config_builder()
 
-config.keys = {
+config.keys = config.keys or {}
+for _, binding in ipairs {
   { key = 'PageUp', mods = 'CTRL|ALT', action = act.ActivatePaneInStackRelative(-1) },
   { key = 'PageDown', mods = 'CTRL|ALT', action = act.ActivatePaneInStackRelative(1) },
   -- Searching has no default; this gives it one.
   { key = 'p', mods = 'CTRL|ALT', action = act.ShowPaneNavigator },
-}
+} do
+  table.insert(config.keys, binding)
+end
 
 return config
 ```

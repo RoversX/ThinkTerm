@@ -306,12 +306,22 @@ impl super::TermWindow {
     }
 
     fn frontend_gate(&self, for_input: bool) -> RemoteFrontendGate {
-        let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
+        let Some((gate, tab_id)) = self.frontend_connection_gate() else {
             return RemoteFrontendGate::Visible;
         };
-        let Some(pane) = tab.get_active_pane() else {
-            return RemoteFrontendGate::Visible;
-        };
+        frontend_gate_with_geometry(
+            gate,
+            self.frontend_geometry_phases.get(&tab_id).copied(),
+            for_input,
+        )
+    }
+
+    /// The active tab's gate as its connection and its holder set it, before
+    /// any resize or takeover this window began itself is laid over it; and
+    /// that tab. `None` with no active pane.
+    fn frontend_connection_gate(&self) -> Option<(RemoteFrontendGate, mux::tab::TabId)> {
+        let tab = Mux::get().get_active_tab_for_window(self.mux_window_id)?;
+        let pane = tab.get_active_pane()?;
         let gate = if let Some(client) = pane.downcast_ref::<ClientPane>() {
             client.remote_frontend_gate()
         } else {
@@ -341,13 +351,9 @@ impl super::TermWindow {
         {
             // The explicit connection has not selected and prepared its final
             // landing tab yet. Do not reveal the old renderer's grid first.
-            return RemoteFrontendGate::Connecting;
+            return Some((RemoteFrontendGate::Connecting, tab.tab_id()));
         }
-        frontend_gate_with_geometry(
-            gate,
-            self.frontend_geometry_phases.get(&tab.tab_id()).copied(),
-            for_input,
-        )
+        Some((gate, tab.tab_id()))
     }
 
     /// Connection/recovery waits cover the terminal. An explicit takeover
@@ -364,6 +370,15 @@ impl super::TermWindow {
     /// another device holds until it is taken.
     pub(crate) fn frontend_layout_locked(&self) -> bool {
         self.frontend_terminal_gate().obscures_terminal()
+    }
+
+    /// As `frontend_layout_locked`, except that a resize or takeover this
+    /// window began itself does not lock it: a click on a pane tab starts a
+    /// takeover on its way to switching the tab. Another device holding the
+    /// terminal, or a connection that is not up, still does.
+    pub(crate) fn frontend_stack_locked(&self) -> bool {
+        self.frontend_connection_gate()
+            .is_some_and(|(gate, _)| gate.obscures_terminal())
     }
 
     /// Whether a takeover of `tab` waits for a confirmed resized screen.

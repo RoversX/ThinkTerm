@@ -1614,7 +1614,16 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             brief: match delta {
                 -1 => tr("command-activate-previous-pane-in-stack").into(),
                 1 => tr("command-activate-next-pane-in-stack").into(),
-                _ => counted("command-activate-pane-in-stack-at-offset", *delta as i64, None).into(),
+                _ => counted(
+                    if *delta < 0 {
+                        "command-activate-pane-in-stack-back"
+                    } else {
+                        "command-activate-pane-in-stack-ahead"
+                    },
+                    delta.unsigned_abs() as i64,
+                    None,
+                )
+                .into(),
             },
             doc: "Cycles within the focused pane stack in tab order, wrapping at either end".into(),
             keys: match delta {
@@ -2887,6 +2896,17 @@ mod tests {
         // In the palette, with no key taken from programs in the terminal.
         assert!(default_chords(&ShowPaneNavigator).is_empty());
         assert!(defaults.contains(&ShowPaneNavigator));
+        // A longer step says which way, the number never signed.
+        let brief = |delta| {
+            crate::i18n::in_english(|| {
+                super::derive_command_from_key_assignment(&ActivatePaneInStackRelative(delta))
+                    .unwrap()
+                    .brief
+                    .into_owned()
+            })
+        };
+        assert_eq!(brief(-2), "Activate pane 2 back in stack");
+        assert_eq!(brief(3), "Activate pane 3 ahead in stack");
         assert!(default_chords(&ActivateTabRelative(-1))
             .contains(&(KeyCode::PageUp, Modifiers::CTRL)));
         assert!(default_chords(&MoveTabRelative(1))

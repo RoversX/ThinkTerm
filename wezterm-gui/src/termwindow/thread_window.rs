@@ -276,6 +276,7 @@ pub(crate) fn needs_a_terminal(assignment: &KeyAssignment) -> bool {
             | ShowLauncher
             | ShowLauncherArgs(_)
             | ShowTabNavigator
+            | ShowPaneNavigator
             | Search(_)
             | ActivateCopyMode
             | QuickSelect
@@ -1781,5 +1782,7 @@ mod tests {
             &KeyAssignment::ActivateWorkspaceThreadByIndex(0)
         ));
         assert!(!needs_a_terminal(&KeyAssignment::ToggleWorkspaceSidebar));
+        // Every launcher, the pane search among them.
+        assert!(needs_a_terminal(&KeyAssignment::ShowPaneNavigator));
     }
 }

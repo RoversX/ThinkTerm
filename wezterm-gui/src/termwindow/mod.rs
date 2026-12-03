@@ -11470,40 +11470,44 @@ impl TermWindow {
         self.activate_tab(tab)
     }
 
+    /// Bring `pane_id` forward in its stack, going to its tab first when it
+    /// is in another. Going to a tab is plain navigation; bringing a pane
+    /// forward changes the layout, so like other pane switches it is refused
+    /// while another device holds the terminal or its connection is not up,
+    /// and takes the terminal otherwise. All that can be refused is checked
+    /// before anything changes, and a layout that did change is synced even
+    /// when a later step fails.
     fn activate_pane_in_stack(&mut self, pane_id: PaneId) -> anyhow::Result<()> {
         let mux = Mux::get();
         let (_, window_id, tab_id) = mux
             .resolve_pane_id(pane_id)
             .ok_or_else(|| anyhow!("pane {pane_id} no longer exists"))?;
         ensure!(window_id == self.mux_window_id, "pane is in another window");
-        let tab_idx = {
-            let window = mux
-                .get_window(self.mux_window_id)
-                .ok_or_else(|| anyhow!("no such window"))?;
-            let tab_idx = window
-                .iter()
-                .position(|tab| tab.tab_id() == tab_id)
-                .ok_or_else(|| anyhow!("pane's tab no longer exists"))?;
-            tab_idx
-        };
         let tab = mux.get_tab(tab_id).ok_or_else(|| anyhow!("no such tab"))?;
+        let stack_id = tab
+            .pane_stack_id(pane_id)
+            .ok_or_else(|| anyhow!("pane is no longer in its tab"))?;
         let switching_tabs = mux
             .get_active_tab_for_window(self.mux_window_id)
             .map(|tab| tab.tab_id())
             != Some(tab_id);
-        if !switching_tabs && self.frontend_layout_locked() {
-            return Ok(());
-        }
-        // Check the gate before switching: activate_tab starts geometry sync,
-        // whose temporary input gate must not discard the selected search result.
         if switching_tabs {
+            let tab_idx = mux
+                .get_window(self.mux_window_id)
+                .ok_or_else(|| anyhow!("no such window"))?
+                .iter()
+                .position(|tab| tab.tab_id() == tab_id)
+                .ok_or_else(|| anyhow!("pane's tab no longer exists"))?;
             self.activate_tab(tab_idx as isize)?;
+        }
+        // The tab's own gate, now that it is the active one. A resize or
+        // takeover this window began does not count: switching tabs starts
+        // one, and so does the click that brought a pane tab here.
+        if self.frontend_stack_locked() {
+            return Ok(());
         }
         self.claim_frontend_viewport_for_interaction();
 
-        let stack_id = tab
-            .pane_stack_id(pane_id)
-            .ok_or_else(|| anyhow!("pane is no longer in its tab"))?;
         let mut layout_changed = false;
         // A search result in another split must be revealed; cycling within
         // the zoomed stack keeps zoom and transfers it to the selected pane.
@@ -11514,18 +11518,25 @@ impl TermWindow {
             tab.set_zoomed(false);
             layout_changed = true;
         }
+        let mut result = Ok(());
+        // Restoring needs the tab unzoomed, so it cannot come first.
         if let Some(layout) = self.collapsed_pane_layouts.remove(&stack_id) {
-            if !tab.restore_collapsed_pane(layout) {
+            if tab.restore_collapsed_pane(layout) {
+                layout_changed = true;
+            } else {
                 self.collapsed_pane_layouts.insert(stack_id, layout);
-                anyhow::bail!("cannot restore collapsed pane stack");
+                result = Err(anyhow!("cannot restore collapsed pane stack"));
             }
-            layout_changed = true;
         }
-        mux.activate_pane_in_stack(pane_id)?;
-        if let Some(pane) = mux.get_pane(pane_id) {
-            // Keep the server's selected stack entry in step with the GUI.
-            if let Some(client_pane) = pane.downcast_ref::<wezterm_client::pane::ClientPane>() {
-                client_pane.activate_in_stack_on_server();
+        if result.is_ok() {
+            result = mux.activate_pane_in_stack(pane_id);
+        }
+        if result.is_ok() {
+            if let Some(pane) = mux.get_pane(pane_id) {
+                // Keep the server's selected stack entry in step with the GUI.
+                if let Some(client_pane) = pane.downcast_ref::<wezterm_client::pane::ClientPane>() {
+                    client_pane.activate_in_stack_on_server();
+                }
             }
         }
         if layout_changed {
@@ -11533,7 +11544,7 @@ impl TermWindow {
         }
         self.update_title();
         self.update_scrollbar();
-        Ok(())
+        result
     }
 
     fn activate_last_tab(&mut self) -> anyhow::Result<()> {
@@ -13291,15 +13302,18 @@ impl TermWindow {
             }
             ActivatePaneById(pane_id) => self.activate_pane_in_stack(*pane_id)?,
             ActivatePaneInStackRelative(delta) => {
-                if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
-                    if self.tab_state(tab.tab_id()).overlay.is_none() {
-                        if let Some(pane_id) = tab
-                            .get_active_pane()
-                            .and_then(|pane| tab.pane_in_stack_relative(pane.pane_id(), *delta))
-                        {
-                            self.activate_pane_in_stack(pane_id)?;
-                        }
-                    }
+                let target = Mux::get()
+                    .get_active_tab_for_window(self.mux_window_id)
+                    .filter(|tab| self.tab_state(tab.tab_id()).overlay.is_none())
+                    .and_then(|tab| {
+                        let active = tab.get_active_pane()?.pane_id();
+                        tab.pane_in_stack_relative(active, *delta)
+                    });
+                match target {
+                    Some(pane_id) => self.activate_pane_in_stack(pane_id)?,
+                    // Nothing to cycle through: the key goes on to the
+                    // program in the terminal, which may use it.
+                    None => return Ok(PerformAssignmentResult::Unhandled),
                 }
             }
             ActivatePaneByIndex(index) => {
