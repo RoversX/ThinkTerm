@@ -6,6 +6,40 @@ import SwiftUI
 import CoreText
 import CoreGraphics
 
+/// Read by the diagnostic overlays. Updating them should not redraw the terminal.
+@Observable final class TerminalDiagnostics {
+    var stats = ""
+    private(set) var lines: [String] = []
+
+    func append(_ line: String) {
+        if lines.count == 60 { lines.removeFirst() }
+        lines.append(line)
+    }
+}
+
+/// Only the scrollbar and the IME preview observe these updates.
+@Observable final class TerminalInputOverlay {
+    var composing: String?
+    var cellHeight: Double = 20
+    private(set) var scroll: (Double, Int) = (0, 0)
+    private(set) var scrollShown = false
+    @ObservationIgnored private var hideScroll: Timer?
+
+    func updateScroll(_ position: (Double, Int)) {
+        guard position != scroll else { return }
+        scroll = position
+        if !scrollShown { scrollShown = true }
+        if let timer = hideScroll, timer.isValid {
+            timer.fireDate = Date(timeIntervalSinceNow: 1)
+        } else {
+            hideScroll = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
+                self?.scrollShown = false
+                self?.hideScroll = nil
+            }
+        }
+    }
+}
+
 /// The shell's side of the thread contract. `Notify` calls arrive on the
 /// core thread; nothing here blocks them, and nothing here calls back into
 /// the core from inside them. The display link is the only place `render`
@@ -89,11 +123,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         !connection.isEmpty && !connection.hasPrefix("disconnected") && !connection.hasPrefix("failed") && !connection.hasPrefix("idle")
     }
     @Published var attached = false
-    @Published var composing: String?
+    let inputOverlay = TerminalInputOverlay()
     @Published var ctrlSticky = false
     @Published var altSticky = false
-    @Published var logText = ""
-    @Published var stats = ""
+    let diagnostics = TerminalDiagnostics()
     @Published var inset: CGFloat = 0
     /// A selection was just copied; the status line says so for a moment.
     @Published var copied = false
@@ -139,20 +172,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
     /// The App's font size in points, from its layout view.
     @Published private(set) var fontPt: Double = 11
-    /// The focused pane's place in its scrollback: rows above the bottom,
-    /// and rows there are; changes for a moment show the scrollbar.
-    @Published private(set) var scroll: (Double, Int) = (0, 0)
-    @Published private(set) var scrollShown = false
-    private var scrollTimer: Timer?
     /// The background task that holds the connection after the app leaves
     /// the screen, for as long as iOS allows.
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     @Published var animating = false
-    /// The log view is open.
-    var logShown = false
-    /// The log view is open or developer mode is on: the stats are worth
-    /// refreshing.
-    var wantsStats: Bool { logShown || settings.devMode }
     /// The views last read from the core.
     private var lastViews: ViewSet?
     /// The focused pane's rows for the text input, kept current by the
@@ -168,7 +191,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private var onScreen = false
     private var inFront = true
     /// The app is in front (not in the background).
-    var isInFront: Bool { inFront }
     /// The terminal's screen shows this host.
     var isOnScreen: Bool { onScreen }
     /// A list shows this host's threads while its terminal is off screen
@@ -181,8 +203,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     let settings = AppSettings.shared
     var smoothScroll: Bool { settings.smoothScroll }
     private var subscriptions: [AnyCancellable] = []
-    /// The App's cell height in points, from its layout view.
-    private(set) var cellHeight: Double = 20
 
     let core: Core
     /// The host this screen shows; edited in place from the failure card.
@@ -228,10 +248,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// at work changes its terminal many times a second, and drawing every
     /// one under the chat kept the phone warm for nothing.
     private let drawingHeld = AtomicFlag()
-    /// Under a chat a frame asked for is still made, once a second: the
-    /// frame is also what keeps the pane's title current and asks again
-    /// for rows a stalled fetch left out. Only its drawing is wasted, and
-    /// once a second that is nothing.
+    /// Service titles and stalled row requests once a second under the chat.
+    /// The core skips paint and GPU uploads until the terminal is visible.
     private var heldFrames: Timer?
     private var displayLink: CADisplayLink?
     /// The display link rests while there is nothing to draw or read: up
@@ -243,11 +261,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private var idleTicks = 0
     /// About half a second at 60 Hz: past a passing pause between frames.
     private static let idleTicksBeforeRest = 30
-    private var statsTimer: Timer?
-    private var logLines: [String] = []
     private var hostKeyToRemember: String?
 
     weak var layer: CAMetalLayer?
+    private weak var failedSurface: CAMetalLayer?
     private(set) var generation: UInt64 = 0
     private var wantsSurface = false
     private var lastSize: (Int, Int, Double) = (0, 0, 0)
@@ -290,13 +307,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         displayLink = link
-        // Every published change redraws the screen (and closes an open
-        // menu): the stats tick only while the log shows them.
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self, self.wantsStats else { return }
-            let stats = self.core.stats()
-            if stats != self.stats { self.stats = stats }
-        }
         #if DEBUG
         if let name = arg("--scheme") { settings.schemeName = name }
         #endif
@@ -324,9 +334,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             self.disconnect()
             self.connect()
         }.store(in: &subscriptions)
-        // The size, though, every pane takes live, from either settings page.
-        applyFontSize(settings.fontSize)
-        settings.$fontSize.dropFirst().removeDuplicates().sink { [weak self] pt in self?.applyFontSize(pt) }.store(in: &subscriptions)
+        setFontSizeIfChanged(settings.fontSize)
+        settings.$fontSize.dropFirst().removeDuplicates().sink { [weak self] pt in self?.applyVisibleFontSize(pt) }.store(in: &subscriptions)
         #if DEBUG
         if args.contains("--autotest") { scheduleAutotest() }
         if args.contains("--autoconnect") { scheduleAutoconnect() }
@@ -367,44 +376,30 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         updateShown()
     }
 
-    private func updateShown() { core.setShown(shown: onScreen && inFront) }
+    private func updateShown() {
+        applyVisibleFontSize(settings.fontSize)
+        core.setShown(shown: onScreen && inFront)
+    }
 
     /// The list of every host's threads shows this one's, or stopped:
     /// while it does the core keeps the views current with the terminal
     /// off screen, and the list reads them (`refreshViews`).
     ///
-    /// The core attaches to the server -- and has threads to list -- only
-    /// once it has a surface to draw on, so a host listed while its
-    /// terminal is off screen is lent one of the screen's size that
-    /// nothing shows. The terminal's own takes its place when it comes
-    /// (`surfaceReady`), and it is taken back when the list goes.
+    /// Give the handshake the same grid as a terminal opened on this screen.
     func setViewsListed(_ listed: Bool) {
         self.listed = listed
-        core.setViewsListed(listed: listed && inFront)
-        queueListRefresh()
-        if listed, inFront, generation == 0 {
+        if listed && inFront {
             let screen = UIApplication.shared.connectedScenes
                 .compactMap { ($0 as? UIWindowScene)?.screen }.first
             let scale = Double(screen?.scale ?? 3)
             let points = screen?.bounds.size ?? CGSize(width: 390, height: 844)
-            let width = Int((Double(points.width) * scale).rounded())
-            let height = Int((Double(points.height) * scale).rounded())
-            let standIn = listSurface ?? CAMetalLayer()
-            standIn.contentsScale = CGFloat(scale)
-            standIn.bounds = CGRect(origin: .zero, size: points)
-            standIn.drawableSize = CGSize(width: width, height: height)
-            listSurface = standIn
-            attach(standIn, width: width, height: height, scale: scale)
-            onListSurface = generation != 0
-        } else if !listed, onListSurface {
-            onListSurface = false
-            detach()
+            core.listViewsAt(width: UInt32((points.width * scale).rounded()),
+                             height: UInt32((points.height * scale).rounded()), scale: scale)
+        } else {
+            core.setViewsListed(listed: false)
         }
+        queueListRefresh()
     }
-
-    /// The surface lent for the list, and whether the core draws on it.
-    private var listSurface: CAMetalLayer?
-    private var onListSurface = false
 
     /// From the core thread: the views changed. On screen the frame loop
     /// reads them; off it, a list may be.
@@ -429,7 +424,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func shutdown() {
         clearHostKeyRequest()
         displayLink?.invalidate()
-        statsTimer?.invalidate()
         // Uploads end with the core: their copies go now, as nothing reads
         // them, and nothing is asked of it after.
         uploadTimer?.invalidate()
@@ -922,6 +916,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     fileprivate func corePublished(_ key: String, _ value: String) {
         switch key {
+        case "screen_changed":
+            wakeLink()
         case "bg":
             guard let color = Color(hex: value) else { return }
             DispatchQueue.main.async {
@@ -1044,9 +1040,18 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         core.setSetting(key: "language", value: "\"\(L10n.currentTag)\"")
     }
 
-    /// The text size every pane takes, pinned: the settings' size, which a
-    /// pinch steps (`stepFont`).
-    private func applyFontSize(_ pt: Double) {
+    // Hidden terminals have no frames to submit the atlas uploads from a
+    // pinch. Pick up the final size when the terminal comes back on screen.
+    private var appliedFontSize: Double?
+
+    private func applyVisibleFontSize(_ pt: Double) {
+        guard onScreen, inFront, chatWith == nil else { return }
+        setFontSizeIfChanged(pt)
+    }
+
+    private func setFontSizeIfChanged(_ pt: Double) {
+        guard appliedFontSize != pt else { return }
+        appliedFontSize = pt
         core.setSetting(key: "font", value: "{\"mode\":\"pinned\",\"pt\":\(pt)}")
     }
 
@@ -1288,6 +1293,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatWith = ChatTarget(pane: pane, agent: agent, place: place)
         core.chatSubscribe(pane: UInt32(pane), agent: agent, subscription: chatSubscription)
         drawingHeld.set()
+        core.setTerminalCovered(covered: true)
         if heldFrames == nil {
             heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
@@ -1309,6 +1315,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatFeed.snapshot = nil
         core.chatClose()
         // What the terminal came to meanwhile, drawn as the chat goes.
+        applyVisibleFontSize(settings.fontSize)
+        core.setTerminalCovered(covered: false)
         _ = drawingHeld.take()
         heldFrames?.invalidate()
         heldFrames = nil
@@ -1631,10 +1639,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The input view's word (`setScreenWanted`), whatever covers it.
     private var screenAsked = false
 
-    /// The rows are read while the input view wants them and no chat
-    /// covers the terminal: read, they keep the display link from ever
-    /// resting and are made again at every change, for nobody under a
-    /// chat.
+    /// Keep input rows current only while the terminal is visible under the keyboard or selection.
     private func applyScreenWanted() {
         let wanted = screenAsked && chatWith == nil
         guard wanted != screenWanted else { return }
@@ -1644,9 +1649,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             // core makes one at once) is read, and until then the rows are
             // asked for. Taken before asking, so that one is not missed.
             screenRevision = core.screenRevision()
-            // Rows come without a word from the core: the tick reads them,
-            // so it runs while they are wanted.
-            wakeLink()
         } else {
             screenJSON = "null"
         }
@@ -1713,18 +1715,15 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if let r = layout.range(of: "\"cell\":["),
            let end = layout[r.upperBound...].firstIndex(of: "]") {
             let parts = layout[r.upperBound..<end].split(separator: ",")
-            if parts.count == 2, let h = Double(parts[1]), h > 0 { cellHeight = h }
+            if parts.count == 2, let h = Double(parts[1]), h > 0, h != inputOverlay.cellHeight {
+                inputOverlay.cellHeight = h
+            }
         }
         if let r = layout.range(of: "\"scroll\":["),
            let end = layout[r.upperBound...].firstIndex(of: "]") {
             let parts = layout[r.upperBound..<end].split(separator: ",")
-            if parts.count == 2, let a = Double(parts[0]), let b = Int(parts[1]), (a, b) != scroll {
-                scroll = (a, b)
-                scrollShown = true
-                scrollTimer?.invalidate()
-                scrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
-                    self?.scrollShown = false
-                }
+            if parts.count == 2, let a = Double(parts[0]), let b = Int(parts[1]) {
+                inputOverlay.updateScroll((a, b))
             }
         }
         if let r = layout.range(of: "\"font_pt\":"),
@@ -1736,14 +1735,18 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     // MARK: surface lifecycle, all on the main thread
 
+    func shouldRetrySurface(_ layer: CAMetalLayer) -> Bool {
+        inFront && failedSurface === layer
+    }
+
     func surfaceReady(_ layer: CAMetalLayer, width: Int, height: Int, scale: Double) {
-        if onListSurface {
-            // The terminal's own surface, in the place of the list's.
-            onListSurface = false
+        if self.layer !== layer {
+            // A new view can appear before the old view is dismantled.
             detach()
         }
         self.layer = layer
         wantsSurface = true
+        guard inFront else { return }
         if generation == 0 {
             attach(layer, width: width, height: height, scale: scale)
         } else if lastSize != (width, height, scale) {
@@ -1753,7 +1756,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func surfaceGone() {
+    func surfaceGone(_ departing: CAMetalLayer) {
+        guard layer === departing else { return }
+        layer = nil
         wantsSurface = false
         detach()
     }
@@ -1762,12 +1767,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let ptr = UInt64(UInt(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
         let gen = core.attachSurface(layer: ptr, width: UInt32(width), height: UInt32(height), scale: scale)
         generation = gen
+        failedSurface = gen == 0 ? layer : nil
         lastSize = (width, height, scale)
         attached = gen != 0
         if gen == 0 { log("shell: attach failed") }
     }
 
     private func detach() {
+        failedSurface = nil
         guard generation != 0 else { return }
         let started = CACurrentMediaTime()
         core.detachSurface(generation: generation)
@@ -1837,7 +1844,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func reattachAfterBackground() {
         inFront = true
         updateShown()
-        if listed { core.setViewsListed(listed: true) }
+        if listed { setViewsListed(true) }
         queueListRefresh()
         endBackgroundTask()
         if pausedForBackground {
@@ -1887,9 +1894,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             lastTickAt = now
         }
         #endif
-        // Rows read while wanted come without a word from the core, so a
-        // tick that wants them is never idle.
-        var busy = screenWanted
+        var busy = false
         if !drawingHeld.get(), frameNeeded.take() {
             busy = true
             core.render()
@@ -1903,6 +1908,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if screenWanted {
             let revision = core.screenRevision()
             if revision != screenRevision {
+                busy = true
                 screenRevision = revision
                 screenJSON = core.screen()
                 inputView?.screenChanged()
@@ -1929,7 +1935,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // A frame or views asked for between this tick's look and the flag
         // going up found the link awake and did not wake it: looked at
         // again now that the flag is up, so neither waits for the next.
-        if (frameNeeded.get() && !drawingHeld.get()) || core.viewsRevision() != lastViews?.revision {
+        if (frameNeeded.get() && !drawingHeld.get()) || core.viewsRevision() != lastViews?.revision
+            || (screenWanted && core.screenRevision() != screenRevision) {
             wakeLink()
         }
     }
@@ -1957,14 +1964,16 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     func toggleInset() { inset = inset > 0 ? 0 : 60 }
 
-    func focusKeyboard() { inputView?.becomeFirstResponder() }
+    func focusKeyboard() { inputView?.showKeyboard() }
     func showCopied() {
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.copied = false }
     }
     func dismissKeyboard() { inputView?.resignFirstResponder() }
     func compositionChanged(_ text: String?) {
-        DispatchQueue.main.async { self.composing = text }
+        DispatchQueue.main.async {
+            if self.inputOverlay.composing != text { self.inputOverlay.composing = text }
+        }
     }
 
     // MARK: notify (core thread)
@@ -2063,9 +2072,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         #if DEBUG
         NSLog("%@", line)
         #endif
-        logLines.append(line)
-        if logLines.count > 60 { logLines.removeFirst(logLines.count - 60) }
-        logText = logLines.joined(separator: "\n")
+        diagnostics.append(line)
     }
 
     // MARK: automated flows (launch arguments; results on the console)

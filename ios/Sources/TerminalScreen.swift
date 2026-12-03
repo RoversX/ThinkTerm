@@ -9,9 +9,13 @@ struct TerminalScreen: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var lang = AppLanguage.shared
     @EnvironmentObject private var sessions: Sessions
+    @Environment(\.scenePhase) private var phase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var scheme
+    private var showsDiagnostics: Bool {
+        phase == .active && model.chatWith == nil && (settings.devMode || showLog)
+    }
     /// The drawer is out (a narrow screen).
     @State private var showTree = false
     /// The screen is wide enough to keep the sidebar beside the terminal,
@@ -684,7 +688,14 @@ struct TerminalScreen: View {
                     }
             }
         }
-        .onChange(of: showLog) { _, on in model.logShown = on }
+        .task(id: showsDiagnostics) {
+            guard showsDiagnostics else { return }
+            while !Task.isCancelled {
+                let stats = model.core.stats()
+                if stats != model.diagnostics.stats { model.diagnostics.stats = stats }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
         .onChange(of: model.sidebar?.editing) { _, editing in
             // A new project has no id yet: the same field, asking for the
             // name of what is about to exist.
@@ -1348,11 +1359,11 @@ struct TerminalScreen: View {
             if model.navs.count > 1 && settings.paneBars {
                 navBars
             }
-            if settings.scrollbar && model.scroll.1 > 0 && model.scrollShown {
-                scrollbar
+            if settings.scrollbar {
+                TerminalScrollbar(overlay: model.inputOverlay)
             }
             if settings.devMode {
-                Text(model.stats)
+                TerminalDiagnosticsText(diagnostics: model.diagnostics, includeLog: false)
                     .font(.system(size: 8, design: .monospaced))
                     .foregroundColor(.white.opacity(0.7))
                     .padding(4)
@@ -1360,14 +1371,7 @@ struct TerminalScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                     .allowsHitTesting(false)
             }
-            if let composing = model.composing {
-                Text(composing)
-                    .font(.system(size: 14, design: .monospaced))
-                    .padding(4)
-                    .background(Color.yellow.opacity(0.9))
-                    .foregroundColor(.black)
-                    .padding(8)
-            }
+            TerminalComposition(overlay: model.inputOverlay)
             if let card = model.status?.card {
                 takeOverCard(card)
             }
@@ -1389,24 +1393,6 @@ struct TerminalScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(model.inset)
         .background(model.background)
-    }
-
-    /// A thin bar at the right: where the view is in the scrollback.
-    private var scrollbar: some View {
-        GeometryReader { geo in
-            let (above, max) = model.scroll
-            let total = CGFloat(max) + geo.size.height / Swift.max(model.cellHeight, 1)
-            let visible = geo.size.height / Swift.max(model.cellHeight, 1)
-            let thumb = Swift.max(geo.size.height * visible / Swift.max(total, 1), 24)
-            let track = geo.size.height - thumb
-            let y = track * (1 - CGFloat(above) / CGFloat(Swift.max(max, 1)))
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color.white.opacity(0.35))
-                .frame(width: 3, height: thumb)
-                .offset(x: geo.size.width - 6, y: y)
-        }
-        .allowsHitTesting(false)
-        .transition(.opacity)
     }
 
     /// The App leaves rows above each pane for its bar; these draw it,
@@ -1632,7 +1618,7 @@ struct TerminalScreen: View {
 
     private var logView: some View {
         ScrollView {
-            Text(model.logText + "\n" + model.stats)
+            TerminalDiagnosticsText(diagnostics: model.diagnostics, includeLog: true)
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1695,6 +1681,52 @@ struct MenuSheet: Identifiable {
     var id: String
     var title: String
     var key: String { kind + ":" + id }
+}
+
+private struct TerminalDiagnosticsText: View {
+    let diagnostics: TerminalDiagnostics
+    let includeLog: Bool
+
+    var body: some View {
+        Text(verbatim: includeLog ? diagnostics.lines.joined(separator: "\n") + "\n" + diagnostics.stats : diagnostics.stats)
+    }
+}
+
+private struct TerminalComposition: View {
+    let overlay: TerminalInputOverlay
+
+    var body: some View {
+        if let text = overlay.composing {
+            Text(text)
+                .font(.system(size: 14, design: .monospaced))
+                .padding(4)
+                .background(Color.yellow.opacity(0.9))
+                .foregroundColor(.black)
+                .padding(8)
+        }
+    }
+}
+
+private struct TerminalScrollbar: View {
+    let overlay: TerminalInputOverlay
+
+    var body: some View {
+        if overlay.scrollShown, overlay.scroll.1 > 0 {
+            GeometryReader { geo in
+                let (above, maximum) = overlay.scroll
+                let visible = geo.size.height / max(overlay.cellHeight, 1)
+                let total = CGFloat(maximum) + visible
+                let thumb = max(geo.size.height * visible / max(total, 1), 24)
+                let y = (geo.size.height - thumb) * (1 - CGFloat(above) / CGFloat(max(maximum, 1)))
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.white.opacity(0.35))
+                    .frame(width: 3, height: thumb)
+                    .offset(x: geo.size.width - 6, y: y)
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
 }
 
 /// A thread's mark as the desktop's sidebar draws it: the core's picture

@@ -278,8 +278,8 @@ struct KeyBar: View {
         Button {
             // Opening the panel puts the keyboard away: the panel is its
             // stand-in, not a shelf on top of it.
-            if !model.panelOpen { model.dismissKeyboard() }
             withAnimation(.easeOut(duration: 0.16)) { model.panelOpen.toggle() }
+            if model.panelOpen { model.dismissKeyboard() }
             KeyCaps.tap()
         } label: {
             Image(systemName: model.panelOpen ? "chevron.down" : "square.grid.2x2")
@@ -306,9 +306,12 @@ enum KeyboardCover {
     static let softKeyboard: CGFloat = 120
 
     static func height(_ note: Notification, in window: UIWindow?) -> CGFloat {
-        guard let window, let screen = window.windowScene?.screen,
-              let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
-              frame.height > 0 else { return 0 }
+        guard let window, let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return 0 }
+        return height(frame, in: window)
+    }
+
+    static func height(_ frame: CGRect, in window: UIWindow) -> CGFloat {
+        guard let screen = window.windowScene?.screen, frame.height > 0 else { return 0 }
         let covered = window.convert(frame, from: screen.coordinateSpace).intersection(window.bounds)
         guard !covered.isNull, covered.height > 0, covered.maxY >= window.bounds.maxY - 1 else { return 0 }
         return covered.height

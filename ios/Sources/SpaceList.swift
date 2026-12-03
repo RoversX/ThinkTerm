@@ -1265,13 +1265,11 @@ private struct SearchField: UIViewRepresentable {
 @MainActor func keepViewsListed(_ model: TerminalModel) async {
     let key = ObjectIdentifier(model)
     listHolds[key, default: 0] += 1
-    model.setViewsListed(true)
-    while !Task.isCancelled {
-        try? await Task.sleep(for: .seconds(1))
-        // The terminal's own surface went with its screen, or the last
-        // lend was refused: the list's is lent again.
-        if !Task.isCancelled, model.generation == 0, model.isInFront { model.setViewsListed(true) }
-    }
+    if listHolds[key] == 1 { model.setViewsListed(true) }
+    // A cancelled task ends the stream, releasing this reader without a polling timer.
+    let (lifetime, continuation) = AsyncStream<Void>.makeStream()
+    defer { continuation.finish() }
+    for await _ in lifetime {}
     let left = (listHolds[key] ?? 1) - 1
     if left > 0 {
         listHolds[key] = left

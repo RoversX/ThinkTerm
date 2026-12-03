@@ -83,12 +83,18 @@ final class Sessions: ObservableObject {
     // MARK: the network
 
     private let pathMonitor = NWPathMonitor()
+    private var memoryWarning: NSObjectProtocol?
     /// The network in use, as the last word about it named it: its first
     /// interface (the one the system prefers), or none while there is none.
     private var network: String?
     private var networkSeen = false
 
     init() {
+        memoryWarning = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.all.forEach { $0.core.memoryWarning() }
+        }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let network = path.status == .satisfied
                 ? path.availableInterfaces.first.map { "\($0.type)/\($0.name)" }
@@ -98,7 +104,10 @@ final class Sessions: ObservableObject {
         pathMonitor.start(queue: DispatchQueue(label: "thinkterm.network"))
     }
 
-    deinit { pathMonitor.cancel() }
+    deinit {
+        pathMonitor.cancel()
+        if let memoryWarning { NotificationCenter.default.removeObserver(memoryWarning) }
+    }
 
     /// How long a new network is let settle before the node is made anew on
     /// it: one that comes and goes, or hands over and back, costs one

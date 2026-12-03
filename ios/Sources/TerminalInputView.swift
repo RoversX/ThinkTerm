@@ -226,7 +226,7 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
             model.wheelPx(at: centre, px: Double(delta))
         } else {
             // Whole rows, at the App's own row height.
-            let row = CGFloat(max(model.cellHeight, 1))
+            let row = CGFloat(max(model.inputOverlay.cellHeight, 1))
             rowRemainder += delta
             let rows = (rowRemainder / row).rounded(.towardZero)
             if rows != 0 {
@@ -474,6 +474,10 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
 
     override var canBecomeFirstResponder: Bool { true }
 
+    func showKeyboard() {
+        if !isFirstResponder || quiet { becomeFirstResponder() }
+    }
+
     @discardableResult
     override func becomeFirstResponder() -> Bool {
         // The system's own tap asks for the keyboard as ours does.
@@ -527,11 +531,10 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     }
 
     private func endComposing() {
-        if marked != nil {
-            marked = nil
-            markedSelection = NSRange(location: 0, length: 0)
-            model?.core.setComposing(on: false)
-        }
+        guard marked != nil else { return }
+        marked = nil
+        markedSelection = NSRange(location: 0, length: 0)
+        model?.core.setComposing(on: false)
         model?.compositionChanged(nil)
     }
 
@@ -698,13 +701,18 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
             inputDelegate?.textDidChange(self)
             return
         }
-        let reshaped = before.cols != after.cols || before.rows != after.rows
-            || before.origin != after.origin || before.cell != after.cell
-        if reshaped {
+        if before.cols != after.cols || before.rows != after.rows {
             screen = before
             inputDelegate?.textWillChange(self)
             screen = after
             inputDelegate?.textDidChange(self)
+        } else if (selected != nil || typedSelection != nil || pressMenuUp),
+                  before.origin != after.origin || before.cell != after.cell {
+            // Scrolling can move the handles without changing any document offsets.
+            screen = before
+            inputDelegate?.selectionWillChange(self)
+            screen = after
+            inputDelegate?.selectionDidChange(self)
         }
     }
 

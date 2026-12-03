@@ -632,31 +632,42 @@ private struct ChatRowSlot<Content: View>: View {
     @State private var measured: CGFloat?
     @State private var pending: CGFloat?
 
+    private struct Geometry: Equatable {
+        var near: Bool
+        var height: CGFloat
+    }
+
     var body: some View {
+        let placeholder = !near && measured != nil
+        let pinned = scrolling ? measured : nil
         Group {
-            if let measured, !near {
+            if let measured, placeholder {
                 Color.clear.frame(height: measured).accessibilityHidden(true)
             } else {
                 content()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { size in
-                        if scrolling && measured != nil {
-                            pending = size
-                        } else {
-                            measured = size
-                            pending = nil
-                        }
-                    }
             }
         }
-        .frame(height: scrolling ? measured : nil, alignment: .top)
-        .clipped()
-        .onGeometryChange(for: Bool.self) { geo in
+        // Measure natural height before pinning the slot. Both share a top
+        // edge, so visibility uses the displayed height during a drag.
+        .onGeometryChange(for: Geometry.self) { geo in
             let viewport = geo.bounds(of: .scrollView(axis: .vertical)) ?? .zero
             let buffer = viewport.insetBy(dx: 0, dy: -viewport.height)
-            return buffer.maxY >= 0 && buffer.minY <= geo.size.height
-        } action: { near = $0 }
+            let height = geo.size.height
+            return Geometry(near: buffer.maxY >= 0 && buffer.minY <= (pinned ?? height), height: height)
+        } action: { sample in
+            if near != sample.near { near = sample.near }
+            guard !placeholder else { return }
+            if scrolling && measured != nil {
+                if pending != sample.height { pending = sample.height }
+            } else {
+                if measured != sample.height { measured = sample.height }
+                if pending != nil { pending = nil }
+            }
+        }
+        .frame(height: pinned, alignment: .top)
+        .clipped()
         .onChange(of: scrolling) { _, dragging in
             if !dragging, let pending {
                 measured = pending
@@ -3517,6 +3528,7 @@ private struct BusyLine: View {
 
     /// How long each word is said.
     private static let wordFor: Double = 4
+    private static let dotInterval: TimeInterval = 0.4
     /// Each word's two colours, across it, in turn: sunset, sea, mint,
     /// berry, dusk. The system's own, so each fits a light page and a
     /// dark one.
@@ -3528,22 +3540,23 @@ private struct BusyLine: View {
         [.indigo, .purple],
     ]
 
-    /// How often the dots and the light move: enough to read as moving, a
-    /// fraction of the screen's rate. An endless animation at the screen's
-    /// own rate (120 a second on ProMotion) had the whole page -- its glass
-    /// with it -- drawn every frame, as long as the agent worked. Still,
-    /// only the seconds move.
-    private static let fps: Double = 30
-
     var body: some View {
-        TimelineView(.animation(minimumInterval: still ? 1 : 1 / Self.fps, paused: !visible)) { context in
-            if words.isEmpty {
-                dotted(context.date)
+        VStack(alignment: .leading, spacing: 0) {
+            if !visible || (still && since == nil) {
+                line(at: .now)
             } else {
-                playful(context.date)
+                // Only the dots and elapsed time need SwiftUI updates.
+                TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: words.isEmpty && !still ? Self.dotInterval : 1)) {
+                    line(at: $0.date)
+                }
             }
         }
         .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+    }
+
+    @ViewBuilder
+    private func line(at date: Date) -> some View {
+        if words.isEmpty { dotted(date) } else { playful(date) }
     }
 
     @ViewBuilder
@@ -3557,7 +3570,6 @@ private struct BusyLine: View {
         let first = Int((since ?? 0) % Int64(words.count))
         let turn = still ? 0 : step
         let word = words[(first + turn) % words.count]
-        let sweep = -0.6 + 1.8 * (date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8)
         HStack(spacing: 6) {
             // The next word rolls in whole, as on a picker's wheel: up from
             // below, turning towards the eye, as the last one turns away
@@ -3566,26 +3578,10 @@ private struct BusyLine: View {
             ZStack(alignment: .leading) {
                 Text(word + "…")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Self.gradient(of: turn))
                     .lineLimit(1)
                     .fixedSize()
-                    .overlay {
-                        // A light: white in either appearance (the ink, black
-                        // on a light page, passed as a shadow).
-                        if !still {
-                            GeometryReader { box in
-                                LinearGradient(colors: [.clear, .white.opacity(0.6), .clear], startPoint: .leading, endPoint: .trailing)
-                                    .frame(width: box.size.width * 0.5)
-                                    .offset(x: CGFloat(sweep) * box.size.width)
-                            }
-                            .mask {
-                                Text(word + "…")
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                            }
-                            .allowsHitTesting(false)
-                        }
-                    }
+                    .busyHighlight(visible && !still, opacity: 0.6)
+                    .foregroundStyle(Self.gradient(of: turn))
                     .id(word)
                     .transition(WheelTransition())
             }
@@ -3614,11 +3610,8 @@ private struct BusyLine: View {
 
     @ViewBuilder
     private func dotted(_ date: Date) -> some View {
-        let t = date.timeIntervalSinceReferenceDate
-        // A dot lit in turn, as the Android app's.
-        let lit = still ? 0 : Int(t / 0.4) % 3
-        // A light passes over the words, as long as it works.
-        let sweep = -0.6 + 1.8 * (t.truncatingRemainder(dividingBy: 1.8) / 1.8)
+        // A scheduled date may fall a fraction of a millisecond either side of its tick.
+        let lit = still ? 0 : Int((date.timeIntervalSince1970 / Self.dotInterval).rounded()) % 3
         HStack(spacing: 9) {
             HStack(spacing: 4) {
                 ForEach(0..<3, id: \.self) { i in
@@ -3629,23 +3622,9 @@ private struct BusyLine: View {
             }
             Text(said(at: date))
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .overlay {
-                    if !still {
-                        GeometryReader { box in
-                            LinearGradient(colors: [.clear, .white.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
-                                .frame(width: box.size.width * 0.5)
-                                .offset(x: CGFloat(sweep) * box.size.width)
-                        }
-                        .mask {
-                            Text(said(at: date))
-                                .font(.subheadline)
-                                .lineLimit(1)
-                        }
-                        .allowsHitTesting(false)
-                    }
-                }
+                .busyHighlight(visible && !still, opacity: 0.75)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -3653,6 +3632,66 @@ private struct BusyLine: View {
         guard let since else { return text }
         let secs = max(0, Int64(date.timeIntervalSince1970) - since)
         return "\(text) · \(tr("chat.secs", Int(secs)))"
+    }
+}
+
+private extension View {
+    func busyHighlight(_ active: Bool, opacity: Double) -> some View {
+        overlay {
+            if active {
+                BusyHighlight()
+                    .opacity(opacity)
+                    .mask { self.foregroundStyle(.white) }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+/// SwiftUI supplies the glyph mask. Core Animation only moves the light.
+private struct BusyHighlight: UIViewRepresentable {
+    func makeUIView(context: Context) -> BandView { BandView() }
+    func updateUIView(_ view: BandView, context: Context) {}
+
+    final class BandView: UIView {
+        private let band = CAGradientLayer()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            band.colors = [UIColor.clear.cgColor, UIColor.white.cgColor, UIColor.clear.cgColor]
+            band.startPoint = CGPoint(x: 0, y: 0.5)
+            band.endPoint = CGPoint(x: 1, y: 0.5)
+            isOpaque = false
+            clipsToBounds = true
+            isUserInteractionEnabled = false
+            layer.addSublayer(band)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { band.removeAnimation(forKey: "sweep") }
+            else { setNeedsLayout() }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard window != nil, bounds.width > 0 else { return }
+            let frame = CGRect(x: -0.6 * bounds.width, y: 0, width: 0.5 * bounds.width, height: bounds.height)
+            guard band.frame != frame || band.animation(forKey: "sweep") == nil else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            band.frame = frame
+            let sweep = CABasicAnimation(keyPath: "transform.translation.x")
+            sweep.fromValue = 0
+            sweep.toValue = 1.8 * bounds.width
+            sweep.duration = 1.8
+            sweep.repeatCount = .infinity
+            band.add(sweep, forKey: "sweep")
+            CATransaction.commit()
+        }
     }
 }
 
