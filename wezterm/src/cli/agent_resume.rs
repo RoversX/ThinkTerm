@@ -59,10 +59,34 @@ pub(crate) fn report() {
             mux::program_resume::resume_sequence(agent.pid, now, &argv, cwd.as_deref(), &token);
         // The agent's terminal, not the agent: what the hook prints goes to
         // the agent as context.
-        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-            tty.write_all(sequence.as_bytes()).ok();
+        match open_terminal(agent.pid) {
+            Some(mut tty) => {
+                tty.write_all(sequence.as_bytes()).ok();
+            }
+            None => log::debug!(
+                "agent resume: no terminal to report on for pid {}",
+                agent.pid
+            ),
         }
     }
+}
+
+/// The terminal the agent runs on: the hook's own, where it has one, else the
+/// one the agent's own process is on, as Claude Code starts its hooks with
+/// no terminal. Opened without making it this process's.
+#[cfg(unix)]
+fn open_terminal(agent: u32) -> Option<std::fs::File> {
+    use std::io::IsTerminal;
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+            .ok()
+            .filter(|tty| tty.is_terminal())
+    };
+    open(Path::new("/dev/tty")).or_else(|| open(&procinfo::LocalProcessInfo::terminal(agent)?))
 }
 
 /// What the agent told the hook on its standard input, read in full or not

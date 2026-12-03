@@ -130,6 +130,12 @@ impl LocalProcessInfo {
         None
     }
 
+    /// The terminal `pid` runs on: known on Linux and macOS only.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn terminal(_pid: u32) -> Option<PathBuf> {
+        None
+    }
+
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub fn current_working_dir(_pid: u32) -> Option<PathBuf> {
         None

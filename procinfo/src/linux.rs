@@ -58,6 +58,24 @@ impl LocalProcessInfo {
         std::fs::read_link(format!("/proc/{}/exe", pid)).ok()
     }
 
+    /// The terminal `pid` runs on, its controlling terminal, as a path that
+    /// opens it: the first of its standard streams that is that terminal.
+    /// `None` when it has none, or reads and writes it through none of them.
+    pub fn terminal(pid: u32) -> Option<PathBuf> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (major, minor) = terminal_of_stat(&stat)?;
+        (0..3)
+            .map(|fd| PathBuf::from(format!("/proc/{pid}/fd/{fd}")))
+            .find(|path| {
+                std::fs::metadata(path).is_ok_and(|meta| {
+                    meta.file_type().is_char_device()
+                        && libc::major(meta.rdev()) == major
+                        && libc::minor(meta.rdev()) == minor
+                })
+            })
+    }
+
     /// The argument vector of one process: a single `/proc` file read,
     /// unlike `with_root_pid` which scans the whole process table. `None`
     /// when the process is gone or exposes no cmdline (kernel threads).
@@ -181,5 +199,45 @@ impl LocalProcessInfo {
         } else {
             None
         }
+    }
+}
+
+/// The major and minor numbers of the controlling terminal named in a
+/// `/proc/<pid>/stat` line, its `tty_nr`; `None` when there is none.
+fn terminal_of_stat(stat: &str) -> Option<(u32, u32)> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    // After the name: state, ppid, pgrp, session, tty_nr. Printed signed.
+    let tty_nr = fields.split_whitespace().nth(4)?.parse::<i64>().ok()? as u32;
+    if tty_nr == 0 {
+        return None;
+    }
+    // The kernel's own packing of a device number, not glibc's.
+    Some((
+        (tty_nr >> 8) & 0xfff,
+        (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stat(name: &str, tty_nr: i64) -> String {
+        format!("4242 ({name}) S 1 4242 4242 {tty_nr} 4242 4194560 0 0 0 0 0 0 0 0 20 0 1 0 1")
+    }
+
+    #[test]
+    fn a_stat_line_names_its_terminal() {
+        // /dev/pts/13.
+        assert_eq!(terminal_of_stat(&stat("claude", 34829)), Some((136, 13)));
+        // /dev/pts/300: the minor's high bits sit above the major.
+        assert_eq!(terminal_of_stat(&stat("claude", 1083436)), Some((136, 300)));
+        // Whatever the name holds.
+        assert_eq!(
+            terminal_of_stat(&stat("a) S 1 2 3 0 (b", 34829)),
+            Some((136, 13))
+        );
+        assert_eq!(terminal_of_stat(&stat("daemon", 0)), None);
+        assert_eq!(terminal_of_stat("4242 (cut short) S 1"), None);
     }
 }

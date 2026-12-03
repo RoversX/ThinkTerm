@@ -16,21 +16,29 @@ impl From<u32> for LocalProcessStatus {
     }
 }
 
+/// The kernel's block of facts on `pid`: `None` when it is gone.
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    // SAFETY: plain C data, for which all zeroes is a value; proc_pidinfo
+    // writes no more than `wanted` bytes, its size, into it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let wanted = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as _,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut _,
+            wanted,
+        )
+    };
+    (got == wanted).then_some(info)
+}
+
 impl ProcessIdentity {
     pub fn of(pid: u32) -> Option<Self> {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let wanted = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let got = unsafe {
-            libc::proc_pidinfo(
-                pid as _,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                &mut info as *mut _ as *mut _,
-                wanted,
-            )
-        };
+        let info = bsd_info(pid)?;
         // SZOMB: exited, not yet reaped.
-        if got != wanted || info.pbi_status == 5 {
+        if info.pbi_status == 5 {
             return None;
         }
         Some(Self {
@@ -43,6 +51,27 @@ impl ProcessIdentity {
 }
 
 impl LocalProcessInfo {
+    /// The terminal `pid` runs on, its controlling terminal, as its path in
+    /// `/dev`. `None` when it has none.
+    pub fn terminal(pid: u32) -> Option<PathBuf> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let device = bsd_info(pid)?.e_tdev;
+        // NODEV: no terminal.
+        if device == u32::MAX {
+            return None;
+        }
+        std::fs::read_dir("/dev")
+            .ok()?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().as_bytes().starts_with(b"tty"))
+            .map(|entry| entry.path())
+            .find(|path| {
+                std::fs::metadata(path).is_ok_and(|meta| {
+                    meta.file_type().is_char_device() && meta.rdev() as u32 == device
+                })
+            })
+    }
+
     pub fn current_working_dir(pid: u32) -> Option<PathBuf> {
         let mut pathinfo: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&pathinfo) as libc::c_int;
