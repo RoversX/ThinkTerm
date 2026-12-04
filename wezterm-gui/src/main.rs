@@ -1498,6 +1498,27 @@ pub(crate) fn cli_socket() -> Option<&'static std::path::Path> {
     CLI_SOCKET.get().map(PathBuf::as_path)
 }
 
+/// Whether a domain's terminals run on another machine: a connection to a
+/// server -- to the session server there, or a plain SSH session; not the
+/// one this machine's own terminals are kept by.
+pub(crate) fn domain_is_another_machine(domain_id: mux::domain::DomainId) -> bool {
+    !crate::local_sessions::is_host_domain_id(domain_id)
+        && mux::Mux::get().get_domain(domain_id).is_some_and(|domain| {
+            domain
+                .downcast_ref::<wezterm_client::domain::ClientDomain>()
+                .is_some_and(|client| client_domain_is_foreign(client.client_domain_config()))
+                || domain.downcast_ref::<mux::ssh::RemoteSshDomain>().is_some()
+        })
+}
+
+/// What a window calls the machine a domain connects to.
+pub(crate) fn machine_of_domain(domain_id: mux::domain::DomainId) -> String {
+    mux::Mux::get()
+        .get_domain(domain_id)
+        .map(|domain| crate::ssh_hosts::machine_label(domain.domain_name()))
+        .unwrap_or_else(|| format!("domain {domain_id}"))
+}
+
 fn client_domain_is_foreign(config: &wezterm_client::domain::ClientDomainConfig) -> bool {
     !matches!(config, wezterm_client::domain::ClientDomainConfig::Unix(unix)
         if unix.proxy_command.is_none())
@@ -1535,23 +1556,8 @@ fn keep_servers_terminals() {
         // A connection to a server -- to the session server there, or a
         // plain SSH session; not the one this machine's own terminals are
         // kept by.
-        foreign: |domain_id| {
-            !crate::local_sessions::is_host_domain_id(domain_id)
-                && mux::Mux::get().get_domain(domain_id).is_some_and(|domain| {
-                    domain
-                        .downcast_ref::<wezterm_client::domain::ClientDomain>()
-                        .is_some_and(|client| {
-                            client_domain_is_foreign(client.client_domain_config())
-                        })
-                        || domain.downcast_ref::<mux::ssh::RemoteSshDomain>().is_some()
-                })
-        },
-        machine: |domain_id| {
-            mux::Mux::get()
-                .get_domain(domain_id)
-                .map(|domain| crate::ssh_hosts::machine_label(domain.domain_name()))
-                .unwrap_or_else(|| format!("domain {domain_id}"))
-        },
+        foreign: domain_is_another_machine,
+        machine: machine_of_domain,
     });
 }
 

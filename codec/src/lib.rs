@@ -35,6 +35,7 @@ use termwiz::hyperlink::Hyperlink;
 use termwiz::image::TextureCoordinate;
 #[cfg(test)]
 use termwiz::image::ImageData;
+pub use thinkterm_proto::file::{ReadPaneFile, ReadPaneFileResponse};
 pub use thinkterm_proto::image::{image_reply, GetImageCellResponse, GetKittyImage};
 use termwiz::input::KeyboardEncoding;
 use termwiz::surface::{Line, SequenceNo};
@@ -1053,6 +1054,8 @@ pdu! {
     GetProjectRepos: 148,
     ProjectRepos: 149,
     OpenFromStart: 150,
+    ReadPaneFile: 151,
+    ReadPaneFileResponse: 152,
 }
 
 /// A folder to open and a program to run, as `thinkterm start` names them,

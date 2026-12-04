@@ -34,6 +34,14 @@ pub type BatchRead = Box<dyn FnOnce(&dyn Pane) + Send>;
 
 pub type KittyImageFuture = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<thinkterm_proto::image::GetImageCellResponse>> + Send>>;
 
+pub type ReadFileFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = anyhow::Result<thinkterm_proto::file::ReadPaneFileResponse>,
+            > + Send,
+    >,
+>;
+
 pub fn alloc_pane_id() -> PaneId {
     PANE_ID.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed)
 }
@@ -462,6 +470,12 @@ pub trait Pane: Downcast + Send + Sync {
     }
     fn get_kitty_image(&self, _request: thinkterm_proto::image::GetKittyImage) -> KittyImageFuture {
         Box::pin(async { anyhow::bail!("pane does not provide canonical Kitty images") })
+    }
+    /// A slice of a file on the machine that owns this pane, for a client
+    /// opening a terminal link to it. Only a pane whose programs run on
+    /// this machine has its files here.
+    fn read_file(&self, _request: thinkterm_proto::file::ReadPaneFile) -> ReadFileFuture {
+        Box::pin(async { anyhow::bail!("this pane's files are not on this machine") })
     }
     fn subscribe_kitty_frames(&self) -> Option<Box<dyn KittyFrameSubscription>> {
         None

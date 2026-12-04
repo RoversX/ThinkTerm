@@ -806,6 +806,32 @@ impl Pane for ClientPane {
         }
     }
 
+    fn read_file(&self, request: codec::ReadPaneFile) -> mux::pane::ReadFileFuture {
+        let client = Arc::clone(&self.client);
+        let (remote_pane, local_pane) = (self.remote_pane_id, self.local_pane_id);
+        Box::pin(async move {
+            let response = client
+                .client
+                .send_pdu(Pdu::ReadPaneFile(codec::ReadPaneFile {
+                    pane_id: remote_pane,
+                    ..request
+                }))
+                .await?;
+            match response {
+                Pdu::ReadPaneFileResponse(mut response) => {
+                    anyhow::ensure!(response.pane_id == remote_pane, "a file for another pane");
+                    response.pane_id = local_pane;
+                    Ok(response)
+                }
+                Pdu::ErrorResponse(err) if err.reason.contains("invalid PDU") => {
+                    anyhow::bail!("the server there is too old to send files")
+                }
+                Pdu::ErrorResponse(err) => anyhow::bail!("{}", err.reason),
+                other => anyhow::bail!("unexpected answer {}", other.pdu_name()),
+            }
+        })
+    }
+
     fn get_kitty_image(&self, request: codec::GetKittyImage) -> mux::pane::KittyImageFuture {
         let relay = self.kitty_relay.lock().clone();
         let client = Arc::clone(&self.client);

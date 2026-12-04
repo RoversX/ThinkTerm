@@ -343,6 +343,10 @@ pub fn reveal_path(path: &std::path::Path) {
     });
 }
 
+/// Show `path` in its folder: selected, where the desktop's file manager
+/// takes the freedesktop `ShowItems` call; else the folder that holds it is
+/// opened. Never the item itself handed to an opener, which would open it
+/// -- run it, were it a program.
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn reveal_path(path: &std::path::Path) {
     if is_opener_option(&path.to_string_lossy()) {
@@ -350,20 +354,75 @@ pub fn reveal_path(path: &std::path::Path) {
     }
     let path = path.to_path_buf();
     std::thread::spawn(move || {
+        let quiet = |mut cmd: std::process::Command| {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        if let Some(uri) = file_uri(&path) {
+            let mut gdbus = std::process::Command::new("gdbus");
+            gdbus.args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.FileManager1",
+                "--object-path",
+                "/org/freedesktop/FileManager1",
+                "--method",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("['{uri}']"),
+                "''",
+            ]);
+            let mut dbus_send = std::process::Command::new("dbus-send");
+            dbus_send.args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.FileManager1",
+                "--type=method_call",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("array:string:{uri}"),
+                "string:",
+            ]);
+            if quiet(gdbus) || quiet(dbus_send) {
+                return;
+            }
+        }
+        let Some(folder) = path.parent() else {
+            return;
+        };
         for candidate in ["xdg-open", "gio", "gnome-open", "kde-open", "wslview"] {
             let mut cmd = std::process::Command::new(candidate);
             if candidate == "gio" {
                 cmd.arg("open");
             }
-            cmd.arg(&path);
-
-            if let Ok(status) = cmd.status() {
-                if status.success() {
-                    return;
-                }
+            cmd.arg(folder);
+            if quiet(cmd) {
+                return;
             }
         }
     });
+}
+
+/// `path` as a `file://` URI with every byte but letters, digits and
+/// `/-_.~` escaped: so it can stand inside the quotes and lists of the
+/// D-Bus command lines above as it is. None for a relative path.
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn file_uri(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(uri)
 }
 
 #[cfg(windows)]
@@ -807,4 +866,19 @@ fn desktop_name(path: &Path) -> Option<String> {
             .filter(|name| !name.is_empty())
             .map(str::to_string)
     })
+}
+
+#[cfg(all(test, not(windows), not(target_os = "macos")))]
+mod reveal_tests {
+    use super::file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn a_revealed_path_is_escaped_to_stand_in_a_d_bus_call() {
+        assert_eq!(
+            file_uri(Path::new("/home/me/My Files/a,b'c\".png")).as_deref(),
+            Some("file:///home/me/My%20Files/a%2Cb%27c%22.png")
+        );
+        assert_eq!(file_uri(Path::new("relative/a.png")), None);
+    }
 }

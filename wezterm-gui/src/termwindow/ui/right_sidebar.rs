@@ -16098,7 +16098,7 @@ impl crate::TermWindow {
         .detach();
     }
 
-    fn next_remote_transfer_id(&mut self) -> u64 {
+    pub(crate) fn next_remote_transfer_id(&mut self) -> u64 {
         self.right_sidebar_remote_transfer_next_id = self
             .right_sidebar_remote_transfer_next_id
             .wrapping_add(1)
@@ -17922,7 +17922,7 @@ impl crate::TermWindow {
         ))
     }
 
-    fn finish_remote_transfer(&mut self, id: u64, status: RemoteTransferStatus) {
+    pub(crate) fn finish_remote_transfer(&mut self, id: u64, status: RemoteTransferStatus) {
         let now = Instant::now();
         let toast = self
             .right_sidebar_remote_transfers
@@ -17940,7 +17940,7 @@ impl crate::TermWindow {
 
     /// A folder's free name is reserved only once its walk is complete, so its
     /// destination arrives with the result rather than at creation.
-    fn finish_remote_transfer_with_destination(
+    pub(crate) fn finish_remote_transfer_with_destination(
         &mut self,
         id: u64,
         status: RemoteTransferStatus,
