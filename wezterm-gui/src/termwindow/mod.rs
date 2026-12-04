@@ -3295,7 +3295,7 @@ pub struct TermWindow {
     /// Window dimensions and dpi
     pub dimensions: Dimensions,
     pub window_state: WindowState,
-    pub resizes_pending: usize,
+    pub resizes_pending: resize::PendingResizes,
     is_repaint_pending: bool,
     pending_scale_changes: LinkedList<resize::ScaleChange>,
     /// Terminal dimensions
@@ -5571,7 +5571,7 @@ impl TermWindow {
             render_metrics,
             dimensions,
             window_state: WindowState::default(),
-            resizes_pending: 0,
+            resizes_pending: resize::PendingResizes::default(),
             is_repaint_pending: false,
             pending_scale_changes: LinkedList::new(),
             terminal_size,
@@ -6446,12 +6446,18 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::SetInnerSizeCompleted => {
-                self.resizes_pending -= 1;
-                if self.is_repaint_pending {
-                    self.is_repaint_pending = false;
-                    self.paint_or_hold(window)?;
+                let now = Instant::now();
+                self.resizes_pending.complete(now);
+                if self.resizes_pending.holds_paint(now) {
+                    // Others are still out: their wait starts over.
+                    resize::PendingResizes::wake_after_wait(window);
+                } else {
+                    if self.is_repaint_pending {
+                        self.is_repaint_pending = false;
+                        self.paint_or_hold(window)?;
+                    }
+                    self.apply_pending_scale_changes();
                 }
-                self.apply_pending_scale_changes();
                 Ok(true)
             }
             WindowEvent::AdviseModifiersLedStatus(modifiers, leds) => {
@@ -6529,11 +6535,18 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::NeedRepaint => {
-                if self.resizes_pending > 0 {
+                if self.resizes_pending.holds_paint(Instant::now()) {
                     self.is_repaint_pending = true;
                     Ok(true)
                 } else {
-                    self.paint_or_hold(window)
+                    self.is_repaint_pending = false;
+                    let painted = self.paint_or_hold(window);
+                    // Scale changes queued behind requests given up on,
+                    // after the paint, as when the last one is answered:
+                    // one asks for a resize of its own, which the next
+                    // paint then waits for.
+                    self.apply_pending_scale_changes();
+                    painted
                 }
             }
             WindowEvent::Notification(item) => {
@@ -7287,8 +7300,9 @@ impl TermWindow {
     }
 
     fn set_inner_size(&mut self, window: &Window, width: usize, height: usize) {
-        self.resizes_pending += 1;
+        self.resizes_pending.begin(Instant::now());
         window.set_inner_size(width, height);
+        resize::PendingResizes::wake_after_wait(window);
     }
 
     /// Whether this is the window `space_owner_id` names.

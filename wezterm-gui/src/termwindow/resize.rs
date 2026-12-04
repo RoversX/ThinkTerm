@@ -236,6 +236,71 @@ pub struct RowsAndCols {
     pub cols: usize,
 }
 
+/// The resizes this window asked of the system (`set_inner_size`) and has
+/// not heard back about, and when it last heard anything of them: a paint
+/// waits for them, as a frame drawn now would be of the size being left --
+/// but not for ever. A system that drops a request without a word (Windows
+/// ignored one for a maximized window) otherwise held every paint back, and
+/// the window stayed blank for its life.
+#[derive(Debug, Default)]
+pub struct PendingResizes {
+    count: usize,
+    since: Option<Instant>,
+}
+
+impl PendingResizes {
+    /// How long a paint waits with no word of the requests. Generous: a
+    /// window manager on a slow machine can take over a second to answer.
+    pub const WAIT_MOST: Duration = Duration::from_secs(3);
+
+    pub fn begin(&mut self, now: Instant) {
+        self.count += 1;
+        self.since = Some(now);
+    }
+
+    /// One answered, at `now`; the wait for the rest starts over. One given
+    /// up on that is answered late is let go: the systems that answer late
+    /// (X11) count answers, not which request each is for, so neither can
+    /// this.
+    pub fn complete(&mut self, now: Instant) {
+        self.count = self.count.saturating_sub(1);
+        self.since = (self.count > 0).then_some(now);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Whether a paint waits, at `now`: not once [`Self::WAIT_MOST`] has
+    /// passed with no word, which gives them all up.
+    pub fn holds_paint(&mut self, now: Instant) -> bool {
+        match self.since {
+            Some(since) if now.saturating_duration_since(since) >= Self::WAIT_MOST => {
+                log::warn!(
+                    "{} window resize(s) not answered after {:?}; painting without them",
+                    self.count,
+                    Self::WAIT_MOST
+                );
+                *self = Self::default();
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Has `window` asked to paint again once the wait from now is over,
+    /// should no answer come before: the paint held back is not lost.
+    pub fn wake_after_wait(window: &Window) {
+        let window = window.clone();
+        promise::spawn::spawn(async move {
+            smol::Timer::after(Self::WAIT_MOST + Duration::from_millis(50)).await;
+            window.invalidate();
+        })
+        .detach();
+    }
+}
+
 #[derive(Debug)]
 pub enum ScaleChange {
     Absolute(f64),
@@ -2861,7 +2926,7 @@ impl super::TermWindow {
     }
 
     pub fn apply_pending_scale_changes(&mut self) {
-        while self.resizes_pending == 0 {
+        while self.resizes_pending.is_empty() {
             match self.pending_scale_changes.pop_front() {
                 Some(ScaleChange::Relative(change)) => {
                     if let Some(window) = self.window.as_ref().map(|w| w.clone()) {
@@ -3740,5 +3805,48 @@ mod frontend_geometry_tests {
         assert!(!remote_divider_target_is_owed(Some(&first), None, &first));
         assert!(remote_divider_target_is_owed(Some(&first), None, &latest));
         assert!(!remote_divider_target_is_owed(None, Some(&latest), &latest));
+    }
+}
+
+#[cfg(test)]
+mod pending_resizes_tests {
+    use super::PendingResizes;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_paint_waits_for_resizes_but_not_for_ever() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let wait = PendingResizes::WAIT_MOST.as_millis() as u64;
+        let mut pending = PendingResizes::default();
+        assert!(!pending.holds_paint(start), "nothing asked");
+        pending.begin(start);
+        pending.begin(ms(10));
+        assert!(pending.holds_paint(ms(500)));
+        pending.complete(ms(600));
+        assert!(pending.holds_paint(ms(700)), "one is still out");
+        pending.complete(ms(800));
+        assert!(pending.is_empty());
+        assert!(!pending.holds_paint(ms(900)));
+
+        // The wait counts from the last word: a request made just before
+        // an older one is answered gets the whole of it.
+        pending.begin(start);
+        pending.begin(ms(wait - 100));
+        pending.complete(ms(wait - 50));
+        assert!(pending.holds_paint(ms(wait + 50)));
+        assert!(pending.holds_paint(ms(2 * wait - 51)));
+        assert!(!pending.holds_paint(ms(2 * wait - 50)), "given up");
+        assert!(pending.is_empty());
+
+        // An answer that never comes is waited for, then given up.
+        pending.begin(start);
+        assert!(pending.holds_paint(ms(wait - 1)));
+        assert!(!pending.holds_paint(ms(wait)));
+        assert!(pending.is_empty());
+        // And it coming late is let go, not counted below nothing.
+        pending.complete(ms(wait + 100));
+        assert!(pending.is_empty());
+        assert!(!pending.holds_paint(ms(wait + 200)));
     }
 }

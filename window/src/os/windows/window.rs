@@ -1958,6 +1958,17 @@ impl WindowOps for Window {
                         "ignoring set_inner_size({width}, {height}) call \
                                 because window_state is {window_state:?}"
                     );
+                    // Answered all the same: the window waits for every
+                    // request it made before it paints again, and one left
+                    // unanswered -- a maximized window's, at start -- kept
+                    // it blank for good. Its size first: the window took the
+                    // one it asked for as already its own.
+                    if let Some(inner) = rc_from_hwnd(hwnd.0) {
+                        let mut inner = inner.borrow_mut();
+                        inner.last_size = None;
+                        inner.check_and_call_resize_if_needed();
+                        inner.events.dispatch(WindowEvent::SetInnerSizeCompleted);
+                    }
                 }
             })
             .detach();
