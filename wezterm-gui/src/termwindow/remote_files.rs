@@ -296,13 +296,13 @@ impl RemoteTransferProgress {
         }
     }
 
-    fn set_total(&self, total: u64) {
+    pub(crate) fn set_total(&self, total: u64) {
         // Clamp so a pathological size cannot be mistaken for "unknown".
         self.total
             .store(total.min(TRANSFER_TOTAL_UNKNOWN - 1), Ordering::Relaxed);
     }
 
-    fn advance(&self, bytes: u64) {
+    pub(crate) fn advance(&self, bytes: u64) {
         self.transferred.fetch_add(bytes, Ordering::Relaxed);
     }
 
@@ -1773,7 +1773,7 @@ impl RemoteFileBackend for SftpRemoteFileBackend {
 /// file has exactly one disposal site. Split from the transfer itself because
 /// this half touches only the filesystem, and is therefore the half that can
 /// be tested without a server.
-async fn finish_download(
+pub(crate) async fn finish_download(
     outcome: Result<u64, String>,
     partial: &Path,
     local: &Path,

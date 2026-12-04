@@ -598,6 +598,25 @@ impl Pane for LocalPane {
         self.terminal.lock().kitty_frame_selections(known).map(|(revision, selections)| (revision, 0, selections))
     }
 
+    fn read_file(
+        &self,
+        request: thinkterm_proto::file::ReadPaneFile,
+    ) -> crate::pane::ReadFileFuture {
+        // Only where the pane's programs run on this machine are its files
+        // here: not an SSH, WSL, exec or serial domain's.
+        let here = crate::Mux::get()
+            .get_domain(self.domain_id)
+            .is_some_and(|domain| {
+                domain
+                    .downcast_ref::<crate::domain::LocalDomain>()
+                    .is_some_and(crate::domain::LocalDomain::is_plain_local)
+            });
+        Box::pin(async move {
+            anyhow::ensure!(here, "this pane's files are not on this machine");
+            smol::unblock(move || crate::pane_file::read_slice(&request)).await
+        })
+    }
+
     fn get_kitty_image(&self, request: thinkterm_proto::image::GetKittyImage) -> crate::pane::KittyImageFuture {
         // A program streaming frames replaces its picture before a fetch for
         // the previous one lands, which left the row blank, so a named image

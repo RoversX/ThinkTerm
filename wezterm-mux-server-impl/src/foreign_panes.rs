@@ -75,6 +75,9 @@ fn subject(pdu: &Pdu) -> Vec<(Subject, Use)> {
         Pdu::GetKittyFrameSelections(req) => vec![(Pane(req.pane_id), Read)],
         Pdu::GetImageCell(req) => vec![(Pane(req.pane_id), Read)],
         Pdu::WriteToPane(req) => vec![(Pane(req.pane_id), Act)],
+        // The machine's files, not the terminal: as much as typing there,
+        // which could `cat` them.
+        Pdu::ReadPaneFile(req) => vec![(Pane(req.pane_id), Act)],
         Pdu::SendKeyDown(req) => vec![(Pane(req.pane_id), Act)],
         Pdu::SendMouseEvent(req) => vec![(Pane(req.pane_id), Act)],
         Pdu::SendPaste(req) => vec![(Pane(req.pane_id), Act)],
@@ -180,9 +183,15 @@ fn gate_with_policy(mux: &Mux, policy: &Policy, pdu: &Pdu) -> anyhow::Result<()>
         return Ok(());
     }
     let reach = (policy.reach)();
+    // Typing, and reading the machine's files, which typing could do: held
+    // back as typing is while the terminal is not the window's to use.
     let types = matches!(
         pdu,
-        Pdu::WriteToPane(_) | Pdu::SendPaste(_) | Pdu::SendKeyDown(_) | Pdu::SendMouseEvent(_)
+        Pdu::WriteToPane(_)
+            | Pdu::SendPaste(_)
+            | Pdu::SendKeyDown(_)
+            | Pdu::SendMouseEvent(_)
+            | Pdu::ReadPaneFile(_)
     );
     for (subject, what) in subjects {
         if let Some(domain) = foreign_domain_in(mux, policy, &subject) {
@@ -194,6 +203,14 @@ fn gate_with_policy(mux: &Mux, policy: &Policy, pdu: &Pdu) -> anyhow::Result<()>
                 if let Some(why) = held_back(*pane_id, &machine) {
                     anyhow::bail!(why);
                 }
+            }
+            // Unlike typing, a file read leaves nothing on the screen.
+            if let Pdu::ReadPaneFile(read) = pdu {
+                log::info!(
+                    "a program here read {} on {machine}, through pane {}",
+                    read.path,
+                    read.pane_id
+                );
             }
         }
     }
@@ -491,6 +508,16 @@ mod tests {
             data: b"ls\r".to_vec(),
         });
         assert_eq!(subject(&types), vec![(Subject::Pane(4), Use::Act)]);
+        // The machine's files, read as typing `cat` would: never on a reach
+        // that only reads the screen.
+        let reads_a_file = Pdu::ReadPaneFile(codec::ReadPaneFile {
+            pane_id: 4,
+            path: "/home/me/.ssh/id_ed25519".into(),
+            host: None,
+            offset: 0,
+            length: 4096,
+        });
+        assert_eq!(subject(&reads_a_file), vec![(Subject::Pane(4), Use::Act)]);
         let lists = Pdu::ListPanes(codec::ListPanes {});
         assert!(subject(&lists).is_empty());
     }

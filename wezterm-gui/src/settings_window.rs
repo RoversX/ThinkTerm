@@ -1985,6 +1985,16 @@ fn localized_server_terminals_label(reach: crate::native_settings::NativeServerT
     })
 }
 
+fn localized_linked_file_action_label(
+    action: crate::native_settings::NativeLinkedFileAction,
+) -> String {
+    use crate::native_settings::NativeLinkedFileAction;
+    crate::i18n::tr(match action {
+        NativeLinkedFileAction::Open => "settings-linked-file-open",
+        NativeLinkedFileAction::Reveal => "settings-linked-file-reveal",
+    })
+}
+
 fn localized_server_placement_label(
     placement: crate::native_settings::NativeServerPlacement,
 ) -> String {
@@ -2466,6 +2476,7 @@ enum SettingsAction {
     SetShadeAppearance(bool),
     SetWindowTabs(crate::native_settings::NativeWindowTabs),
     SetServerPlacement(crate::native_settings::NativeServerPlacement),
+    SetLinkedFileAction(crate::native_settings::NativeLinkedFileAction),
     SetServerTerminals(crate::native_settings::NativeServerTerminals),
     ReverseSourceMenu,
     ReverseHostMenu,
@@ -7364,6 +7375,7 @@ impl SettingsWindow {
             }
             SettingsAction::SetWindowTabs(mode) => self.apply_window_tabs(mode),
             SettingsAction::SetServerPlacement(placement) => self.apply_server_placement(placement),
+            SettingsAction::SetLinkedFileAction(action) => self.apply_linked_file_action(action),
             SettingsAction::SetServerTerminals(reach) => self.apply_server_terminals(reach),
             action @ (SettingsAction::ReverseSourceMenu
             | SettingsAction::ReverseHostMenu
@@ -13048,6 +13060,43 @@ impl SettingsWindow {
                 &download_folder,
                 rows.rule(),
             )?);
+            {
+                use crate::native_settings::NativeLinkedFileAction;
+                let options: Vec<(String, SettingsAction)> = NativeLinkedFileAction::ALL
+                    .iter()
+                    .map(|action| {
+                        (
+                            localized_linked_file_action_label(*action),
+                            SettingsAction::SetLinkedFileAction(*action),
+                        )
+                    })
+                    .collect();
+                let selected = NativeLinkedFileAction::ALL
+                    .iter()
+                    .position(|action| {
+                        *action == this.native_settings.workspaces.linked_file_action
+                    })
+                    .unwrap_or(0);
+                let (tx, tw) = this.paint_row_tile(
+                    layers,
+                    row_x,
+                    rows.y,
+                    row_width,
+                    SvgIcon::ExternalLink,
+                    TileColor::Teal,
+                )?;
+                rows.add(this.paint_segmented_setting_row(
+                    layers,
+                    tx,
+                    rows.y,
+                    tw,
+                    &crate::i18n::tr("settings-linked-file-action"),
+                    &crate::i18n::tr("settings-linked-file-action-description"),
+                    &options,
+                    selected,
+                    rows.rule(),
+                )?);
+            }
             let (tx, tw) = this.paint_row_tile(
                 layers,
                 row_x,
@@ -21146,6 +21195,41 @@ impl SettingsWindow {
                 self.status = settings_tr(
                     "settings-status-value-now",
                     &[("setting", setting), ("value", localized_window_tabs_label(mode))],
+                );
+            }
+            Err(err) => {
+                self.set_native_settings(crate::native_settings::load());
+                self.status = settings_tr(
+                    "settings-status-save-error",
+                    &[("setting", setting), ("error", format!("{err:#}"))],
+                );
+            }
+        }
+    }
+
+    /// What a link to a file on another machine does once it is downloaded:
+    /// read as each link is clicked, so saving is all it owes.
+    fn apply_linked_file_action(&mut self, action: crate::native_settings::NativeLinkedFileAction) {
+        self.ui.open_dropdown = None;
+        if crate::native_settings::load_shared()
+            .workspaces
+            .linked_file_action
+            == action
+        {
+            return;
+        }
+        let mut merged = crate::native_settings::load();
+        merged.workspaces.linked_file_action = action;
+        self.set_native_settings(merged);
+        let setting = crate::i18n::tr("settings-linked-file-action");
+        match crate::native_settings::save(&self.native_settings) {
+            Ok(()) => {
+                self.status = settings_tr(
+                    "settings-status-value-now",
+                    &[
+                        ("setting", setting),
+                        ("value", localized_linked_file_action_label(action)),
+                    ],
                 );
             }
             Err(err) => {

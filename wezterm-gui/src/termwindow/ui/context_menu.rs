@@ -643,6 +643,14 @@ impl crate::TermWindow {
             crate::termwindow::ContextMenuApplicationAction::ResolveRemoteConfirm(proceed) => {
                 self.resolve_pending_remote_confirm(proceed);
             }
+            crate::termwindow::ContextMenuApplicationAction::FetchRemoteFile {
+                pane_id,
+                path,
+                host,
+                reveal,
+            } => {
+                self.fetch_remote_file(pane_id, path, host, reveal);
+            }
             crate::termwindow::ContextMenuApplicationAction::ResolveTerminalLink(link) => {
                 if let Some(link) = link {
                     log::info!("opening terminal link");

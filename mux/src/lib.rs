@@ -47,6 +47,7 @@ pub mod localpane;
 mod output_buffer;
 pub mod pagepane;
 pub mod pane;
+pub mod pane_file;
 mod parse_watchdog;
 pub mod program_resume;
 pub mod renderable;

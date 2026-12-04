@@ -1903,6 +1903,22 @@ impl AgentsSortBy {
 
 pub(crate) const DEFAULT_REMOTE_SFTP_IDLE_MINUTES: u32 = 15;
 
+/// What a terminal link to a file on another machine does once the file is
+/// downloaded: open it in the app this system opens such files with, or
+/// show it in its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NativeLinkedFileAction {
+    #[default]
+    Open,
+    Reveal,
+}
+
+impl NativeLinkedFileAction {
+    /// Every choice, in the order the settings window offers them.
+    pub(crate) const ALL: [Self; 2] = [Self::Open, Self::Reveal];
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct NativeWorkspaceSettings {
@@ -1911,6 +1927,9 @@ pub(crate) struct NativeWorkspaceSettings {
     /// puts downloads", which is what most people want and what keeps the
     /// setting meaningful after moving between machines.
     pub(crate) remote_download_directory: String,
+    /// What a link to a file on another machine does once it is downloaded.
+    #[serde(deserialize_with = "choice_or_default")]
+    pub(crate) linked_file_action: NativeLinkedFileAction,
     /// Where files dropped onto a REMOTE terminal are uploaded, as a remote
     /// path. Empty means [`DEFAULT_REMOTE_DROP_DESTINATION`]; the literal
     /// `cwd` means the shell's current directory at drop time.
@@ -1955,6 +1974,7 @@ impl Default for NativeWorkspaceSettings {
         Self {
             remote_sftp_idle_minutes: DEFAULT_REMOTE_SFTP_IDLE_MINUTES,
             remote_download_directory: String::new(),
+            linked_file_action: NativeLinkedFileAction::default(),
             remote_drop_destination: String::new(),
             notification_sounds_enabled: true,
             system_notifications_enabled: true,
@@ -2605,6 +2625,11 @@ pub(crate) fn remote_download_directory() -> Option<PathBuf> {
     }
     let path = PathBuf::from(trimmed);
     path.is_dir().then_some(path)
+}
+
+/// What a link to a file on another machine does once it is downloaded.
+pub(crate) fn linked_file_action() -> NativeLinkedFileAction {
+    load_shared().workspaces.linked_file_action
 }
 
 /// The folder downloads will actually use, for display and for saving into.
@@ -4925,6 +4950,36 @@ mod tests {
                 out
             );
         }
+    }
+
+    /// A choice a newer build offers falls back to opening, and costs this
+    /// one none of the rest of the file.
+    #[test]
+    fn a_file_link_opens_unless_set_to_be_shown_and_an_unknown_choice_opens() {
+        let read = |json: &str| -> ThinkTermNativeSettings { serde_json::from_str(json).unwrap() };
+        assert_eq!(
+            read("{}").workspaces.linked_file_action,
+            NativeLinkedFileAction::Open
+        );
+        let shown =
+            read(r#"{"workspaces":{"linked_file_action":"reveal","remote_sftp_idle_minutes":7}}"#);
+        assert_eq!(
+            shown.workspaces.linked_file_action,
+            NativeLinkedFileAction::Reveal
+        );
+        let unknown = read(
+            r#"{"workspaces":{"linked_file_action":"teleport","remote_sftp_idle_minutes":7}}"#,
+        );
+        assert_eq!(
+            unknown.workspaces.linked_file_action,
+            NativeLinkedFileAction::Open
+        );
+        assert_eq!(
+            unknown.workspaces.remote_sftp_idle_minutes, 7,
+            "the rest is kept"
+        );
+        let saved = serde_json::to_value(&shown).unwrap();
+        assert_eq!(saved["workspaces"]["linked_file_action"], "reveal");
     }
 
     /// Same reasoning as the theme mode below: a ratio a newer build offers

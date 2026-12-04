@@ -800,6 +800,14 @@ pub(crate) enum ContextMenuApplicationAction {
     /// Answer to "open this terminal link in another app?": the link to
     /// open, or `None` to leave it.
     ResolveTerminalLink(Option<String>),
+    /// Fetch a file a link names on the machine the pane runs on, then open
+    /// it (or show it in its folder).
+    FetchRemoteFile {
+        pane_id: PaneId,
+        path: String,
+        host: Option<String>,
+        reveal: bool,
+    },
     /// Answer to "this paste could run commands, paste anyway?": the pane
     /// and the text to paste into it, or `None` to leave it.
     ResolvePaste(Option<(PaneId, String)>),
@@ -13784,6 +13792,7 @@ impl TermWindow {
                 anchor: ::window::Point,
             ) -> anyhow::Result<()> {
                 let term_window = window.window.clone();
+                let pane_id = pane.0;
                 let default_click = match lua {
                     Some(lua) => {
                         let args = lua.pack_multi((window, pane, link.clone()))?;
@@ -13802,7 +13811,7 @@ impl TermWindow {
                         wezterm_open_url::open_url(&link);
                     } else {
                         term_window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
-                            myself.open_terminal_link(link, anchor);
+                            myself.open_terminal_link(link, anchor, pane_id);
                         })));
                     }
                 }

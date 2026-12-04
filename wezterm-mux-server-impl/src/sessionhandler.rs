@@ -3447,6 +3447,20 @@ impl SessionHandler {
                 .detach();
             }
 
+            // Web and share peers never get here: their lists of what they
+            // may send leave it out, as seeing a terminal is not reading
+            // the machine's files.
+            Pdu::ReadPaneFile(request) => {
+                spawn_into_main_thread(async move {
+                    let result = match Mux::get().get_pane(request.pane_id) {
+                        Some(pane) => pane.read_file(request).await.map(Pdu::ReadPaneFileResponse),
+                        None => Err(anyhow!("no such pane {}", request.pane_id)),
+                    };
+                    send_response(result);
+                })
+                .detach();
+            }
+
             Pdu::GetKittyImage(request) => {
                 let sender = self.to_write_tx.clone();
                 spawn_into_main_thread(async move {
@@ -4125,6 +4139,7 @@ impl SessionHandler {
             | Pdu::ShareStateChanged { .. }
             | Pdu::ShareDiscoverResponse { .. }
             | Pdu::ShareCandidatesResponse { .. }
+            | Pdu::ReadPaneFileResponse { .. }
             | Pdu::ErrorResponse { .. } => {
                 send_response(Err(anyhow!("expected a request, got {:?}", decoded.pdu)))
             }
