@@ -519,6 +519,13 @@ fn ssh_connect_with_silence_limit(
                     return Err(failed.into());
                 }
                 SessionEvent::Error(err) => {
+                    // The security key's request was turned down, and
+                    // nothing else signed in: as final as a dismissed
+                    // prompt, or a reconnect would only ask again.
+                    if session.security_key_declined() {
+                        ui.output_str(&format!("Error: {}\n", err));
+                        return Err(AuthCancelledError.into());
+                    }
                     anyhow::bail!("Error: {}", err);
                 }
                 SessionEvent::AuthenticationRefused(err) => {
@@ -762,6 +769,11 @@ fn host_ssh_config(
     if let Some(port) = port {
         config.insert("port".to_string(), port.to_string());
     }
+    // For the sign-in to be told to whoever saved the host by this address.
+    config.insert(
+        wezterm_ssh::DIALED_AS.to_string(),
+        remote_address.to_string(),
+    );
     Ok(config)
 }
 

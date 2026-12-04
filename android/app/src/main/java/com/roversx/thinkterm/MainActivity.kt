@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -44,9 +45,12 @@ class MainActivity : ComponentActivity() {
         AppLanguage.tag = AppSettings.get(this).language
         // On, a fresh start opens locked (Settings > Security).
         AppLock.init(this)
+        // A security key signs SSH sign-ins through its sheet.
+        SecurityKeys.install(this)
         restoreHeld(savedInstanceState)
         val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         GlassProbe.on = debuggable && intent.getBooleanExtra("glass_probe", false)
+        if (debuggable) intent.getStringExtra("security_key_preview")?.let { SecurityKeys.preview(it) }
         // Opened from an agent's notification: it is shown once the app is up.
         if (savedInstanceState == null) AgentLinks.take(intent)
         val store = HostStore.get(this)
@@ -66,13 +70,28 @@ class MainActivity : ComponentActivity() {
             // The app follows the system's light or dark; the terminal's
             // screen follows its scheme instead (TerminalChrome).
             MaterialTheme(colorScheme = appColors(isSystemInDarkTheme()), shapes = appShapes) {
-                LaunchSkyHost(
-                    play = sky,
-                    onboard = firstRun,
-                    pages = { enter, travel -> Onboarding(store, travel) { settings.onboarded = true; enter() } },
-                ) { Locked { Root(store, debuggable) } }
+                Box(Modifier.fillMaxSize()) {
+                    LaunchSkyHost(
+                        play = sky,
+                        onboard = firstRun,
+                        pages = { enter, travel -> Onboarding(store, travel) { settings.onboarded = true; enter() } },
+                    ) { Locked { Root(store, debuggable) } }
+                    // Over everything while a security key is asked for.
+                    SecurityKeySheet()
+                }
             }
         }
+    }
+
+    // A key held to the phone is read while the app is in front.
+    override fun onResume() {
+        super.onResume()
+        SecurityKeys.attach(this)
+    }
+
+    override fun onPause() {
+        SecurityKeys.detach(this)
+        super.onPause()
     }
 
     /// A notification's tap while the app is up: its agent is shown.

@@ -163,6 +163,9 @@ fn test_inner(root: &Path) -> (SessionInner, Receiver<SessionEvent>) {
             shutdown: Arc::new(SessionShutdown::default()),
             authentication: Arc::new(OnceLock::new()),
             transport: None,
+            key_step: None,
+            security_key_agent: None,
+            security_key_declined: Default::default(),
         },
         events,
     )

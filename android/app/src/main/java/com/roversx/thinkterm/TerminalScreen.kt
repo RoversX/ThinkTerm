@@ -1761,6 +1761,9 @@ private fun connectionCovers(model: TerminalModel): Boolean {
 private fun hintFor(reason: String): String? {
     val r = reason.lowercase()
     return when {
+        // Before "auth": the host refused nothing, the key never signed.
+        r.contains("security key") && r.contains("cancelled") -> tr("hint.sk.cancelled")
+        r.contains("security key") -> tr("hint.sk.failed")
         r.contains("refused the login") || r.contains("auth") -> tr("hint.auth")
         r.contains("key changed") -> tr("hint.keychanged")
         r.contains("timed out") || r.contains("connection refused") || r.contains("unreachable") || r.contains("no route") -> tr("hint.unreachable")

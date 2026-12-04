@@ -740,6 +740,54 @@ ssh-error-jump-host = Can't connect through that host: { $error }
 ssh-field-user = User
 ssh-field-password = Password
 ssh-field-identity = Identity file
+ssh-login-key = Key sign-in
+ssh-login-password = Password sign-in
+ssh-login-interactive = Keyboard-interactive sign-in
+ssh-login-key-password = Key + password sign-in
+ssh-login-none = Signed in without credentials
+ssh-identity-auto-none = Empty: no ssh-agent or key files found
+ssh-identity-auto = Empty: tries { $order }
+ssh-identity-security-key = { $file } (security key)
+ssh-login-security-key = security key
+sk-card-insert-title = Plug in your security key
+sk-card-insert-detail = The one that made { $key }
+sk-card-touch-title = Touch your security key
+sk-card-touch-detail = { $device } is blinking: touch its metal contact
+sk-card-pin-title = Security key PIN
+sk-card-pin-detail = The key needs its PIN to sign in
+sk-card-pin-retries = { $retries ->
+    [one] One try left
+   *[other] { $retries } tries left
+}
+sk-card-pin-wrong = { $retries ->
+    [one] Wrong PIN: one try left
+   *[other] Wrong PIN: { $retries } tries left
+}
+sk-card-pin-wrong-plain = Wrong PIN
+sk-card-pin-placeholder = PIN
+sk-card-for-host = Signing in to { $host } · { $key }
+sk-card-cancel = Cancel
+sk-card-ok = OK
+ssh-create-security-key = New key on a security key…
+sk-card-create-insert-detail = The one to make the new SSH key on
+sk-card-create-touch-detail = Touch { $device } to make a new SSH key
+sk-card-create-for = New key { $key }
+sk-card-create-for-host = New key { $key } for { $host }
+sk-card-created-title = Key made
+sk-card-created-detail = Saved as { $file }
+sk-card-created-hint = Add this line to the server's ~/.ssh/authorized_keys
+sk-card-copy-public = Copy public key
+sk-card-done = Done
+sk-card-failed-title = The security key didn't sign in
+sk-card-create-failed-title = Couldn't make the key
+sk-error-wrong-key = This isn't the security key that made this SSH key
+sk-error-no-permission = No permission to use { $device }: a udev rule for security keys is missing
+sk-error-several-keys = More than one security key is plugged in: leave just one
+sk-error-u2f-only = { $device } only speaks the older U2F protocol
+sk-error-pin-not-set = This security key has no PIN set yet
+sk-error-pin-blocked = The PIN is blocked: too many wrong tries
+sk-error-pin-auth-blocked = Too many wrong PINs: unplug the key and plug it back in
+sk-error-unsupported = This security key can't make this kind of key
 ssh-field-workspace = Workspace
 ssh-field-mosh-server = Mosh server command
 ssh-error-duplicate = A saved host already uses { $endpoint }. Change the host, user or port, or edit that host instead.

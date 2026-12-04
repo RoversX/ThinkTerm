@@ -36,6 +36,10 @@ pub(crate) enum ButtonVariant {
     /// like it, where the surface's `DrawContext` draws glass, and the plain
     /// capsule it stands for where it does not.
     Glass,
+    /// The one action a panel exists for, on the surfaces whose other
+    /// buttons are glass: `Primary`'s blue, with glass laid over it. Where
+    /// the surface draws no glass, `Primary` as it is.
+    GlassPrimary,
 }
 
 impl ButtonVariant {
@@ -88,6 +92,8 @@ impl ButtonVariant {
                 };
                 (fill, palette.sidebar_row_active_border, label_for_neutral)
             }
+            // The filled button's own blue; the glass goes on over it.
+            Self::GlassPrimary => Self::Primary.colors(state, palette),
         }
     }
 }
@@ -138,6 +144,32 @@ impl ScrollbarSpec {
             y: area.origin.y + tokens.scrollbar_margin_y,
             width: tokens.scrollbar_width,
             height: (area.size.height - tokens.scrollbar_margin_y * 2.0).max(0.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use window::Appearance;
+
+    /// The blue under the glass is the filled button's own, in every state:
+    /// the glass goes on over it, never thins it.
+    #[test]
+    fn a_glass_primary_is_the_filled_primary_under_its_glass() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let palette = UiPalette::for_appearance(appearance);
+            for state in [
+                ControlState::Normal,
+                ControlState::Hovered,
+                ControlState::Pressed,
+                ControlState::Disabled,
+            ] {
+                assert_eq!(
+                    ButtonVariant::GlassPrimary.colors(state, palette),
+                    ButtonVariant::Primary.colors(state, palette)
+                );
+            }
         }
     }
 }

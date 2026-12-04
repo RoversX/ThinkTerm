@@ -194,6 +194,10 @@ const LIGHT_GLASS_OUTLINE: f32 = 0.1;
 /// the alpha of white at its bottom edge, none at its top: the iPhone's row
 /// is 246 through its lower half against 242 through the middle.
 const LIGHT_GLASS_LIFT: f32 = 0.4;
+/// The light a glass laid over a strong fill gathers at its bottom, as the
+/// alpha of white (`paint_glass_over_fill`): the iPhone's blue glass button
+/// is about 6% lighter there than through its middle.
+const GLASS_OVER_LIFT: f32 = 0.06;
 /// What the outline darkens by at the very ends, on top of that: the
 /// iPhone's goes to about 160 there.
 const LIGHT_GLASS_OUTLINE_ENDS: f32 = 0.27;
@@ -772,9 +776,84 @@ impl crate::ui::draw::GlassPainter for GroundGlass<'_> {
             hovered,
         )
     }
+
+    fn paint_glass_over(
+        &self,
+        layers: &mut crate::quad::TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        rect: RectF,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        strength: f32,
+    ) -> anyhow::Result<()> {
+        self.window
+            .paint_glass_over_fill(layers, layer_num, rect, radius, fill, border, strength)
+    }
 }
 
 impl crate::TermWindow {
+    /// `fill`'s capsule, solid, with glass laid on it, as the iPhone's
+    /// Liquid Glass button in the accent: the fill as it is, a lit hairline
+    /// along the top and bottom fading round each end with a faint glow
+    /// inside it (the dark glass's edge, `glass_light_on_dark`), and light
+    /// gathering faintly towards the bottom (`GLASS_OVER_LIFT`). Nothing of
+    /// the light glass's: its white glows a few points into the fill, far
+    /// too bright on a strong colour. Nor the dark line outside the ends,
+    /// which would smudge a light page. The fill is drawn whole on a
+    /// see-through window too -- it is the button's colour, not glass
+    /// letting the window's back through. High contrast keeps the fill in
+    /// its hairline, without the light.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_glass_over_fill(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: RectF,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        strength: f32,
+    ) -> anyhow::Result<()> {
+        if self.glass_high_contrast() {
+            return self.fill_rounded_rectangle_with_border(
+                layers,
+                layer_num,
+                rect,
+                fill,
+                border,
+                radius,
+                crate::termwindow::ui::tokens::CAPSULE_BORDER_WIDTH,
+            );
+        }
+        self.fill_rounded_rectangle(layers, layer_num, rect, fill, radius)?;
+        let opaque = LinearRgba::with_components(fill.0, fill.1, fill.2, 1.0);
+        let mix = GlassMix::new(self.glass_mixes_in_linear(), fill, opaque);
+        if let Some(gl_state) = self.render_state.as_ref() {
+            crate::ui::draw::DrawContext::new(gl_state, self.dimensions, &self.render_metrics)
+                .draw_rounded_rect_vertical_gradient(
+                    layers,
+                    layer_num,
+                    rect,
+                    snapped_rounded_corner_radius(rect, radius),
+                    mix.light(0.0),
+                    mix.light(GLASS_OVER_LIFT * strength),
+                )?;
+        }
+        self.paint_glass_edge_at(
+            layers,
+            layer_num,
+            rect,
+            radius,
+            GlassEdge::Dark,
+            false,
+            false,
+            fill,
+            opaque,
+            strength,
+        )
+    }
+
     /// Whether the chrome is in high contrast, which keeps a glass capsule's
     /// shadow, hairline and full fill under its edge.
     pub(crate) fn glass_high_contrast(&self) -> bool {
@@ -870,106 +949,9 @@ impl crate::TermWindow {
         ground: LinearRgba,
         strength: f32,
     ) -> anyhow::Result<()> {
-        let radius = snapped_rounded_corner_radius(rect, radius);
-        // Pixels to a point: the chrome is authored in 2x backing pixels.
-        let pixel = self.ui_f32(2.0);
-        if !(pixel > 0.0) || radius < 1.0 {
-            return Ok(());
-        }
-        let mix = GlassMix::new(self.glass_mixes_in_linear(), fill, ground);
-        // Where the light starts, in pixels in from the edge: inside a line
-        // drawn under the glass, which it would otherwise cover.
-        let mut light_from = if over_line { 1.0_f32 } else { 0.0 };
-        // What the lower half's lift covers: the same, so it leaves that
-        // line's bottom as it is.
-        let lifted = if over_line {
-            euclid::rect(
-                rect.min_x() + 1.0,
-                rect.min_y() + 1.0,
-                (rect.width() - 2.0).max(0.0),
-                (rect.height() - 2.0).max(0.0),
-            )
-        } else {
-            rect
-        };
-        let light: fn(f32) -> f32 = match edge {
-            GlassEdge::Dark => {
-                let mut outset = 1.0_f32;
-                while dark {
-                    let alpha =
-                        across_pixel(glass_shade_on_dark, (outset - 1.0) / pixel, outset / pixel);
-                    if alpha <= 0.0 {
-                        break;
-                    }
-                    self.paint_glass_edge_ring(
-                        layers,
-                        layer_num,
-                        rect,
-                        radius,
-                        -outset,
-                        mix.shade_outside(alpha * strength),
-                        GlassRing::Ends,
-                    )?;
-                    outset += 1.0;
-                }
-                glass_light_on_dark
-            }
-            GlassEdge::Light => {
-                // The lower half a little lighter, as light gathers there.
-                if let Some(gl_state) = self.render_state.as_ref() {
-                    crate::ui::draw::DrawContext::new(
-                        gl_state,
-                        self.dimensions,
-                        &self.render_metrics,
-                    )
-                    .draw_rounded_rect_vertical_gradient(
-                        layers,
-                        layer_num,
-                        lifted,
-                        (radius - light_from).max(0.0),
-                        mix.light(0.0),
-                        mix.light(LIGHT_GLASS_LIFT * strength),
-                    )?;
-                }
-                if dark {
-                    for (alpha, ring) in [
-                        (LIGHT_GLASS_OUTLINE, GlassRing::Even),
-                        (LIGHT_GLASS_OUTLINE_ENDS, GlassRing::Ends),
-                    ] {
-                        self.paint_glass_edge_ring(
-                            layers,
-                            layer_num,
-                            rect,
-                            radius,
-                            0.0,
-                            mix.shade(alpha * strength),
-                            ring,
-                        )?;
-                    }
-                    light_from = 1.0;
-                }
-                glass_light_on_light
-            }
-        };
-        let mut inset = light_from;
-        loop {
-            let depth = (inset - light_from) / pixel;
-            let alpha = across_pixel(light, depth, depth + 1.0 / pixel);
-            if radius - inset < 1.0 || alpha <= 0.0 {
-                break;
-            }
-            self.paint_glass_edge_ring(
-                layers,
-                layer_num,
-                rect,
-                radius,
-                inset,
-                mix.light(alpha * strength),
-                GlassRing::Lit,
-            )?;
-            inset += 1.0;
-        }
-        Ok(())
+        paint_glass_edge_on(
+            self, layers, layer_num, rect, radius, edge, dark, over_line, fill, ground, strength,
+        )
     }
 
     /// Whether a glass capsule is drawn as glass that lets what is behind a
@@ -1298,74 +1280,299 @@ impl crate::TermWindow {
         color: LinearRgba,
         ring: GlassRing,
     ) -> anyhow::Result<()> {
-        let r = radius - inset;
-        let x = rect.min_x() + inset;
-        let y = rect.min_y() + inset;
-        let width = rect.width() - inset * 2.0;
-        let height = rect.height() - inset * 2.0;
-        let full = color;
-        let clear = color.mul_alpha(0.0);
-        if ring != GlassRing::Ends {
-            let straight = (width - r * 2.0).max(0.0);
-            for line_y in [y, y + height - 1.0] {
-                self.filled_rectangle(
-                    layers,
-                    layer_num,
-                    euclid::rect(x + r, line_y, straight, 1.0),
-                    full,
+        paint_glass_edge_ring_on(self, layers, layer_num, rect, radius, inset, color, ring)
+    }
+}
+
+/// What a glass edge is drawn on: a window's own quads, in its pixels.
+/// The main window draws with its own (`TermWindow`); a window that is
+/// not one -- Settings -- with its `DrawContext`, so the two edges are
+/// one and the same.
+pub(crate) trait GlassSurface {
+    /// A point in this window's pixels: what the edge's profiles are in.
+    fn glass_point(&self) -> f32;
+    /// Whether this window's frame mixes colours in linear light
+    /// (`TermWindow::glass_mixes_in_linear`).
+    fn glass_mixes_linear(&self) -> bool;
+    fn glass_fill_rect(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: RectF,
+        color: LinearRgba,
+    ) -> anyhow::Result<()>;
+    /// A rounded corner's outline, `size` at `at`, in `color` shaded
+    /// across by `shading` (top left, top right, bottom left, bottom right).
+    #[allow(clippy::too_many_arguments)]
+    fn glass_corner(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        at: euclid::Point2D<f32, window::PixelUnit>,
+        polys: &'static [crate::customglyph::Poly],
+        size: euclid::Size2D<f32, window::PixelUnit>,
+        color: LinearRgba,
+        shading: [LinearRgba; 4],
+    ) -> anyhow::Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    fn glass_vertical_gradient(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: RectF,
+        radius: f32,
+        top: LinearRgba,
+        bottom: LinearRgba,
+    ) -> anyhow::Result<()>;
+}
+
+impl GlassSurface for crate::TermWindow {
+    fn glass_point(&self) -> f32 {
+        self.ui_f32(2.0)
+    }
+
+    fn glass_mixes_linear(&self) -> bool {
+        self.glass_mixes_in_linear()
+    }
+
+    fn glass_fill_rect(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: RectF,
+        color: LinearRgba,
+    ) -> anyhow::Result<()> {
+        self.filled_rectangle(layers, layer_num, rect, color)?;
+        Ok(())
+    }
+
+    fn glass_corner(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        at: euclid::Point2D<f32, window::PixelUnit>,
+        polys: &'static [crate::customglyph::Poly],
+        size: euclid::Size2D<f32, window::PixelUnit>,
+        color: LinearRgba,
+        shading: [LinearRgba; 4],
+    ) -> anyhow::Result<()> {
+        let mut quad = self.poly_quad(layers, layer_num, at, polys, 0, size, color)?;
+        quad.set_grayscale();
+        let [top_left, top_right, bottom_left, bottom_right] = shading;
+        quad.set_corner_gradient(top_left, top_right, bottom_left, bottom_right);
+        Ok(())
+    }
+
+    fn glass_vertical_gradient(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: RectF,
+        radius: f32,
+        top: LinearRgba,
+        bottom: LinearRgba,
+    ) -> anyhow::Result<()> {
+        if let Some(gl_state) = self.render_state.as_ref() {
+            crate::ui::draw::DrawContext::new(gl_state, self.dimensions, &self.render_metrics)
+                .draw_rounded_rect_vertical_gradient(
+                    layers, layer_num, rect, radius, top, bottom,
                 )?;
-            }
-        }
-        if ring != GlassRing::Lit {
-            // The sides between the corners, when the pill is taller than
-            // its two corners.
-            let upright = (height - r * 2.0).max(0.0);
-            for line_x in [x, x + width - 1.0] {
-                self.filled_rectangle(
-                    layers,
-                    layer_num,
-                    euclid::rect(line_x, y + r, 1.0, upright),
-                    full,
-                )?;
-            }
-        }
-        // The colour at the pill's side and where the straight edge begins;
-        // the vertex colours carry it across each corner.
-        let (side, inner) = match ring {
-            GlassRing::Lit => (clear, full),
-            GlassRing::Ends => (full, clear),
-            GlassRing::Even => (full, full),
-        };
-        let size = euclid::size2(r, r);
-        for (polys, corner_x, corner_y, left) in [
-            (TOP_LEFT_ROUNDED_CORNER_OUTLINE, x, y, true),
-            (TOP_RIGHT_ROUNDED_CORNER_OUTLINE, x + width - r, y, false),
-            (BOTTOM_LEFT_ROUNDED_CORNER_OUTLINE, x, y + height - r, true),
-            (
-                BOTTOM_RIGHT_ROUNDED_CORNER_OUTLINE,
-                x + width - r,
-                y + height - r,
-                false,
-            ),
-        ] {
-            let mut quad = self.poly_quad(
-                layers,
-                layer_num,
-                euclid::point2(corner_x, corner_y),
-                polys,
-                0,
-                size,
-                full,
-            )?;
-            quad.set_grayscale();
-            if left {
-                quad.set_corner_gradient(side, inner, side, inner);
-            } else {
-                quad.set_corner_gradient(inner, side, inner, side);
-            }
         }
         Ok(())
     }
+}
+
+/// `TermWindow::paint_glass_edge_at`, on any `surface`.
+pub(crate) fn paint_glass_edge_on<S: GlassSurface + ?Sized>(
+    surface: &S,
+    layers: &mut TripleLayerQuadAllocator,
+    layer_num: usize,
+    rect: RectF,
+    radius: f32,
+    edge: GlassEdge,
+    dark: bool,
+    over_line: bool,
+    fill: LinearRgba,
+    ground: LinearRgba,
+    strength: f32,
+) -> anyhow::Result<()> {
+    let radius = snapped_rounded_corner_radius(rect, radius);
+    // Pixels to a point: the chrome is authored in 2x backing pixels.
+    let pixel = surface.glass_point();
+    if !(pixel > 0.0) || radius < 1.0 {
+        return Ok(());
+    }
+    let mix = GlassMix::new(surface.glass_mixes_linear(), fill, ground);
+    // Where the light starts, in pixels in from the edge: inside a line
+    // drawn under the glass, which it would otherwise cover.
+    let mut light_from = if over_line { 1.0_f32 } else { 0.0 };
+    // What the lower half's lift covers: the same, so it leaves that
+    // line's bottom as it is.
+    let lifted = if over_line {
+        euclid::rect(
+            rect.min_x() + 1.0,
+            rect.min_y() + 1.0,
+            (rect.width() - 2.0).max(0.0),
+            (rect.height() - 2.0).max(0.0),
+        )
+    } else {
+        rect
+    };
+    let light: fn(f32) -> f32 = match edge {
+        GlassEdge::Dark => {
+            let mut outset = 1.0_f32;
+            while dark {
+                let alpha =
+                    across_pixel(glass_shade_on_dark, (outset - 1.0) / pixel, outset / pixel);
+                if alpha <= 0.0 {
+                    break;
+                }
+                paint_glass_edge_ring_on(
+                    surface,
+                    layers,
+                    layer_num,
+                    rect,
+                    radius,
+                    -outset,
+                    mix.shade_outside(alpha * strength),
+                    GlassRing::Ends,
+                )?;
+                outset += 1.0;
+            }
+            glass_light_on_dark
+        }
+        GlassEdge::Light => {
+            // The lower half a little lighter, as light gathers there.
+            surface.glass_vertical_gradient(
+                layers,
+                layer_num,
+                lifted,
+                (radius - light_from).max(0.0),
+                mix.light(0.0),
+                mix.light(LIGHT_GLASS_LIFT * strength),
+            )?;
+            if dark {
+                for (alpha, ring) in [
+                    (LIGHT_GLASS_OUTLINE, GlassRing::Even),
+                    (LIGHT_GLASS_OUTLINE_ENDS, GlassRing::Ends),
+                ] {
+                    paint_glass_edge_ring_on(
+                        surface,
+                        layers,
+                        layer_num,
+                        rect,
+                        radius,
+                        0.0,
+                        mix.shade(alpha * strength),
+                        ring,
+                    )?;
+                }
+                light_from = 1.0;
+            }
+            glass_light_on_light
+        }
+    };
+    let mut inset = light_from;
+    loop {
+        let depth = (inset - light_from) / pixel;
+        let alpha = across_pixel(light, depth, depth + 1.0 / pixel);
+        if radius - inset < 1.0 || alpha <= 0.0 {
+            break;
+        }
+        paint_glass_edge_ring_on(
+            surface,
+            layers,
+            layer_num,
+            rect,
+            radius,
+            inset,
+            mix.light(alpha * strength),
+            GlassRing::Lit,
+        )?;
+        inset += 1.0;
+    }
+    Ok(())
+}
+
+/// One ring of a glass edge, a pixel wide, `inset` pixels in from the edge
+/// of `rect` (out from it when negative), in `color`, running round the
+/// pill as `ring` says; on any `surface`.
+fn paint_glass_edge_ring_on<S: GlassSurface + ?Sized>(
+    surface: &S,
+    layers: &mut TripleLayerQuadAllocator,
+    layer_num: usize,
+    rect: RectF,
+    radius: f32,
+    inset: f32,
+    color: LinearRgba,
+    ring: GlassRing,
+) -> anyhow::Result<()> {
+    let r = radius - inset;
+    let x = rect.min_x() + inset;
+    let y = rect.min_y() + inset;
+    let width = rect.width() - inset * 2.0;
+    let height = rect.height() - inset * 2.0;
+    let full = color;
+    let clear = color.mul_alpha(0.0);
+    if ring != GlassRing::Ends {
+        let straight = (width - r * 2.0).max(0.0);
+        for line_y in [y, y + height - 1.0] {
+            surface.glass_fill_rect(
+                layers,
+                layer_num,
+                euclid::rect(x + r, line_y, straight, 1.0),
+                full,
+            )?;
+        }
+    }
+    if ring != GlassRing::Lit {
+        // The sides between the corners, when the pill is taller than
+        // its two corners.
+        let upright = (height - r * 2.0).max(0.0);
+        for line_x in [x, x + width - 1.0] {
+            surface.glass_fill_rect(
+                layers,
+                layer_num,
+                euclid::rect(line_x, y + r, 1.0, upright),
+                full,
+            )?;
+        }
+    }
+    // The colour at the pill's side and where the straight edge begins;
+    // the vertex colours carry it across each corner.
+    let (side, inner) = match ring {
+        GlassRing::Lit => (clear, full),
+        GlassRing::Ends => (full, clear),
+        GlassRing::Even => (full, full),
+    };
+    let size = euclid::size2(r, r);
+    for (polys, corner_x, corner_y, left) in [
+        (TOP_LEFT_ROUNDED_CORNER_OUTLINE, x, y, true),
+        (TOP_RIGHT_ROUNDED_CORNER_OUTLINE, x + width - r, y, false),
+        (BOTTOM_LEFT_ROUNDED_CORNER_OUTLINE, x, y + height - r, true),
+        (
+            BOTTOM_RIGHT_ROUNDED_CORNER_OUTLINE,
+            x + width - r,
+            y + height - r,
+            false,
+        ),
+    ] {
+        let shading = if left {
+            [side, inner, side, inner]
+        } else {
+            [inner, side, inner, side]
+        };
+        surface.glass_corner(
+            layers,
+            layer_num,
+            euclid::point2(corner_x, corner_y),
+            polys,
+            size,
+            full,
+            shading,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

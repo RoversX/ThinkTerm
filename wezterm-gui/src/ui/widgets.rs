@@ -105,7 +105,10 @@ fn draw_button_with_layers<A: Copy + PartialEq>(
     // A pill rather than a rounded rectangle: at a glance that is what
     // separates a button from the text field sitting next to it.
     let radius = spec.rect.size.height / 2.0;
-    if spec.variant == crate::ui::ButtonVariant::Glass {
+    if matches!(
+        spec.variant,
+        crate::ui::ButtonVariant::Glass | crate::ui::ButtonVariant::GlassPrimary
+    ) {
         // As the sidebar's glass buttons: one step fainter than its selected
         // row, and as strong under the pointer.
         let hovered = matches!(
@@ -121,16 +124,38 @@ fn draw_button_with_layers<A: Copy + PartialEq>(
             }
             _ => crate::termwindow::ui::glass::GLASS_BUTTON_STRENGTH,
         };
-        ctx.draw_glass(
-            layers,
-            background_layer,
-            spec.rect,
-            radius,
-            background,
-            border,
-            strength,
-            hovered,
-        )?;
+        // On whole pixels: set between them, the capsule's round ends come
+        // out with a line through their middle, which a bold fill (the
+        // accent's) shows.
+        let capsule = spec.rect.round();
+        if spec.variant == crate::ui::ButtonVariant::GlassPrimary {
+            // Its hairline whole, or it would not show on the accent; the
+            // pointer shows in the fill, which lightens.
+            let strength = match spec.state {
+                crate::ui::ControlState::Disabled => 0.45,
+                _ => 1.0,
+            };
+            ctx.draw_glass_over(
+                layers,
+                background_layer,
+                capsule,
+                capsule.size.height / 2.0,
+                background,
+                border,
+                strength,
+            )?;
+        } else {
+            ctx.draw_glass(
+                layers,
+                background_layer,
+                capsule,
+                capsule.size.height / 2.0,
+                background,
+                border,
+                strength,
+                hovered,
+            )?;
+        }
     } else {
         ctx.draw_rounded_frame(
             layers,

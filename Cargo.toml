@@ -9,6 +9,7 @@ members = [
   "thinkterm-agent-chat",
   "thinkterm-core",
   "thinkterm-reverse-access",
+  "thinkterm-security-key",
   "thinkterm-connect-auth",
   "thinkterm-tailnet",
   "thinkterm-tailnet-engine",

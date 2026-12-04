@@ -1488,6 +1488,7 @@ impl State {
             }
             Cmd::Shutdown => {}
             Cmd::Connect { params, painter } => {
+                crate::security_key::ask_again();
                 if let Err(err) = self.connect(params, painter) {
                     self.fail(format!("connect: {err:#}"));
                     self.conn = Conn::Disconnected(format!("{err:#}"));
@@ -1622,6 +1623,7 @@ impl State {
             Cmd::CheckConnection => {
                 // A dial that failed is made again now, its waits forgiven:
                 // the phone came back to the app, or to a network.
+                crate::security_key::ask_again();
                 if self.redialing && !self.redial_lasting && self.app.is_none() && matches!(self.conn, Conn::Disconnected(_)) {
                     self.redial_tries = 0;
                     self.redial_wait = REDIAL_FIRST;
@@ -2325,6 +2327,9 @@ impl State {
             "private key",
             "loading the key",
             "passphrase",
+            // Cancelled, or no key came: dialling again would only put the
+            // sheet up again.
+            "security key",
         ]
         .iter()
         .any(|word| said.contains(word));

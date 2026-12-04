@@ -71,6 +71,22 @@ pub(crate) trait GlassPainter {
         strength: f32,
         hovered: bool,
     ) -> anyhow::Result<()>;
+
+    /// A capsule filled with `fill`, as solid as it is without glass, with
+    /// the glass laid on it: an edge chosen for `fill` rather than for the
+    /// ground, so it shows on a strong colour too. `border` is the hairline
+    /// high contrast keeps.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_glass_over(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        rect: euclid::Rect<f32, window::PixelUnit>,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        strength: f32,
+    ) -> anyhow::Result<()>;
 }
 
 impl<'a> DrawContext<'a> {
@@ -135,6 +151,37 @@ impl<'a> DrawContext<'a> {
                 strength,
                 hovered,
             ),
+            None => self.draw_rounded_frame(
+                layers,
+                layer_num,
+                rect.min_x(),
+                rect.min_y(),
+                rect.width(),
+                rect.height(),
+                fill,
+                border,
+                radius,
+            ),
+        }
+    }
+
+    /// `fill`'s capsule with glass on it, where this surface draws glass
+    /// (`GlassPainter::paint_glass_over`); elsewhere the capsule alone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_glass_over(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        rect: euclid::Rect<f32, window::PixelUnit>,
+        radius: f32,
+        fill: LinearRgba,
+        border: LinearRgba,
+        strength: f32,
+    ) -> anyhow::Result<()> {
+        match self.glass {
+            Some(glass) => {
+                glass.paint_glass_over(layers, layer_num, rect, radius, fill, border, strength)
+            }
             None => self.draw_rounded_frame(
                 layers,
                 layer_num,

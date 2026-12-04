@@ -79,6 +79,15 @@ pub(crate) struct SessionInner {
     /// What to connect over instead of dialing: the channel a jump host
     /// opened to this one. Taken by the first attempt.
     pub transport: Option<Socket>,
+    /// What the key step came to, where one succeeded: for the sign-in
+    /// shown to the user (`crate::login`), never for a grant.
+    pub key_step: Option<crate::login::KeyStep>,
+    /// The agent for this session's security keys, while it has any.
+    pub security_key_agent: Option<crate::security_key::SecurityKeyAgent>,
+    /// Set once the person turns down a security key's request in this
+    /// sign-in: cancels it, or reads why it failed (`Session`'s
+    /// `security_key_declined`).
+    pub security_key_declined: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for SessionInner {
@@ -215,6 +224,8 @@ impl SessionInner {
             }
         }
 
+        self.start_security_key_agent();
+
         // A session per address tried: see `connect_to_host`.
         let mut not_this_host = vec![];
         let (sess, _child, reached) = loop {
@@ -290,9 +301,10 @@ impl SessionInner {
         self.tx_event
             .try_send(SessionEvent::Authenticated)
             .context("notifying user that session is authenticated")?;
+        self.report_login();
 
         if let Some("yes") = self.config.get("forwardagent").map(|s| s.as_str()) {
-            if self.identity_agent().is_some() {
+            if self.forwarded_agent().is_some() {
                 sess.enable_accept_agent_forward(true);
             } else {
                 log::error!("ForwardAgent is set to yes, but IdentityAgent is not set");
@@ -327,7 +339,24 @@ impl SessionInner {
             sess.set_option(libssh_rs::SshOption::IdentityAgent(Some(agent.clone())))?;
         }
         if let Some(files) = self.config.get("identityfile") {
+            // A security key's file is signed with through the agent. With
+            // IdentitiesOnly, though, libssh takes a key the agent offers
+            // only if its file is listed: those are, after every other,
+            // since libssh, trying them as files after the agent, gives up
+            // at the first it cannot sign with.
+            let identities_only = self
+                .config
+                .get("identitiesonly")
+                .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+            let mut security_keys = vec![];
             for file in crate::config::split_file_list(files) {
+                if self.file_for_libssh(&file) {
+                    sess.set_option(libssh_rs::SshOption::AddIdentity(file))?;
+                } else if identities_only {
+                    security_keys.push(file);
+                }
+            }
+            for file in security_keys {
                 sess.set_option(libssh_rs::SshOption::AddIdentity(file))?;
             }
         }
@@ -454,6 +483,7 @@ impl SessionInner {
         self.tx_event
             .try_send(SessionEvent::Authenticated)
             .context("notifying user that session is authenticated")?;
+        self.report_login();
 
         sess.set_blocking(false);
 
@@ -749,8 +779,15 @@ impl SessionInner {
             }
         };
         self.shutdown.link(session.shutdown_handle());
+        let declined = Arc::clone(&session.security_key_declined);
         chain.sessions.push(session);
-        self.relay_hop_events(&hop, &events)
+        let relayed = self.relay_hop_events(&hop, &events);
+        // Turned down for the jump host is turned down for this sign-in.
+        if relayed.is_err() && declined.load(std::sync::atomic::Ordering::SeqCst) {
+            self.security_key_declined
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        relayed
     }
 
     /// Passes on what `hop` says and asks while it signs in, until it has.
@@ -1470,7 +1507,7 @@ impl SessionInner {
         let mut made_progress = false;
         fn process_one(sess: &mut SessionInner, channel: ChannelWrap) -> anyhow::Result<()> {
             let identity_agent = sess
-                .identity_agent()
+                .forwarded_agent()
                 .ok_or_else(|| anyhow!("no identity agent in config"))?;
             let mut fd = {
                 use wezterm_uds::UnixStream;
@@ -1540,7 +1577,7 @@ impl SessionInner {
         let mut channel = sess.open_session()?;
 
         if let Some("yes") = self.config.get("forwardagent").map(|s| s.as_str()) {
-            if self.identity_agent().is_some() {
+            if self.forwarded_agent().is_some() {
                 if let Err(err) = channel.request_auth_agent_forwarding() {
                     log::error!("Failed to request agent forwarding: {:#}", err);
                 }
@@ -1731,6 +1768,20 @@ impl SessionInner {
             .get("identityagent")
             .map(|s| s.to_owned())
             .or_else(|| std::env::var("SSH_AUTH_SOCK").ok())
+    }
+
+    /// The agent `ForwardAgent` hands the host: the person's own, never the
+    /// session's for its security keys. A key's card says it signs to sign
+    /// in here, so the host must not be able to have it sign for anything
+    /// else.
+    pub fn forwarded_agent(&self) -> Option<String> {
+        match &self.security_key_agent {
+            Some(agent) => agent
+                .upstream
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            None => self.identity_agent(),
+        }
     }
 }
 

@@ -102,6 +102,7 @@ pub struct Session {
     tx: SessionSender,
     shutdown: Arc<SessionShutdown>,
     authentication: Arc<OnceLock<AuthenticationInfo>>,
+    pub(crate) security_key_declined: Arc<AtomicBool>,
 }
 
 /// Shutting down a duplicate interrupts even a backend blocked in its
@@ -176,6 +177,14 @@ impl Session {
         self.authentication.get()
     }
 
+    /// Whether the person turned down a security key's request while this
+    /// session signed in -- cancelled it, or read why it failed -- rather
+    /// than the key not coming. A sign-in that then failed is not one to
+    /// make again by itself: it would only ask again.
+    pub fn security_key_declined(&self) -> bool {
+        self.security_key_declined.load(Ordering::SeqCst)
+    }
+
     /// Abort this session, including open channels and pending requests.
     /// All clones refer to the same connection; ordinary drop still lets
     /// its existing channels finish.
@@ -234,6 +243,7 @@ impl Session {
         let now = Instant::now();
         let shutdown = Arc::new(SessionShutdown::default());
         let authentication = Arc::new(OnceLock::new());
+        let security_key_declined = Arc::new(AtomicBool::new(false));
 
         let mut inner = SessionInner {
             config,
@@ -252,6 +262,9 @@ impl Session {
             shutdown: Arc::clone(&shutdown),
             authentication: Arc::clone(&authentication),
             transport,
+            key_step: None,
+            security_key_agent: None,
+            security_key_declined: Arc::clone(&security_key_declined),
         };
         std::thread::spawn(move || inner.run());
         Ok((
@@ -259,6 +272,7 @@ impl Session {
                 tx: session_sender,
                 shutdown,
                 authentication,
+                security_key_declined,
             },
             rx_event,
         ))

@@ -1,0 +1,43 @@
+[package]
+name = "thinkterm-security-key"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "SSH sign-in with FIDO2 security keys (sk-ecdsa, sk-ed25519): key files, CTAP2 over USB, and a session agent"
+
+[features]
+# A security key in software, for tests that sign in to a real sshd.
+soft = ["dep:ed25519-dalek", "p256/ecdsa"]
+
+[dependencies]
+anyhow.workspace = true
+base64 = { workspace = true, features = ["std"] }
+ciborium = "0.2"
+getrandom.workspace = true
+hkdf = "0.12"
+hmac = "0.12"
+log.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "std"] }
+aes = "0.9"
+sha2.workspace = true
+thiserror.workspace = true
+wezterm-uds.workspace = true
+ed25519-dalek = { version = "3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WindowsWebServices",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
+
+[dev-dependencies]
+ed25519-dalek = "3"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
+tempfile.workspace = true

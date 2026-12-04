@@ -12,7 +12,9 @@ mod dirwrap;
 mod filewrap;
 mod host;
 mod jump;
+mod login;
 mod pty;
+mod security_key;
 mod session;
 mod sessioninner;
 mod sessionwrap;
@@ -29,7 +31,12 @@ pub use jump::{
     has_jump_hosts, jump_hosts, parse_proxy_jump, set_jump_hosts, take_jump_hosts, JumpHop,
     JumpSpec, JUMP_TAG, MAX_JUMP_HOSTS,
 };
+pub use login::{key_files_tried, on_login, Login, LoginKey, DIALED_AS};
 pub use pty::*;
+pub use security_key::{
+    on_security_key_prompt, security_key_files, SecurityKeyError, SecurityKeyPrompt,
+    SecurityKeyStatus, SecurityKeyUse,
+};
 pub use session::*;
 pub use sftp::error::*;
 pub use sftp::types::*;

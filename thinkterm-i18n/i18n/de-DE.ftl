@@ -740,6 +740,54 @@ ssh-error-jump-host = Verbindung über diesen Host nicht möglich: { $error }
 ssh-field-user = Benutzer
 ssh-field-password = Passwort
 ssh-field-identity = Identitätsdatei
+ssh-login-key = Anmeldung mit Schlüssel
+ssh-login-password = Anmeldung mit Passwort
+ssh-login-interactive = Anmeldung per Tastatur-Interaktion
+ssh-login-key-password = Anmeldung mit Schlüssel + Passwort
+ssh-login-none = Anmeldung ohne Zugangsdaten
+ssh-identity-auto-none = Leer: weder ssh-agent noch Schlüsseldateien gefunden
+ssh-identity-auto = Leer: probiert { $order }
+ssh-identity-security-key = { $file } (Sicherheitsschlüssel)
+ssh-login-security-key = Sicherheitsschlüssel
+sk-card-insert-title = Sicherheitsschlüssel einstecken
+sk-card-insert-detail = Den, der { $key } erstellt hat
+sk-card-touch-title = Sicherheitsschlüssel berühren
+sk-card-touch-detail = { $device } blinkt: berühre den Metallkontakt
+sk-card-pin-title = PIN des Sicherheitsschlüssels
+sk-card-pin-detail = Der Schlüssel braucht seine PIN für die Anmeldung
+sk-card-pin-retries = { $retries ->
+    [one] Noch ein Versuch
+   *[other] Noch { $retries } Versuche
+}
+sk-card-pin-wrong = { $retries ->
+    [one] Falsche PIN: noch ein Versuch
+   *[other] Falsche PIN: noch { $retries } Versuche
+}
+sk-card-pin-wrong-plain = Falsche PIN
+sk-card-pin-placeholder = PIN
+sk-card-for-host = Anmeldung bei { $host } · { $key }
+sk-card-cancel = Abbrechen
+sk-card-ok = OK
+ssh-create-security-key = Neuer Schlüssel auf einem Sicherheitsschlüssel…
+sk-card-create-insert-detail = Den, auf dem der neue SSH-Schlüssel entstehen soll
+sk-card-create-touch-detail = Berühre { $device }, um einen neuen SSH-Schlüssel zu erstellen
+sk-card-create-for = Neuer Schlüssel { $key }
+sk-card-create-for-host = Neuer Schlüssel { $key } für { $host }
+sk-card-created-title = Schlüssel erstellt
+sk-card-created-detail = Gespeichert als { $file }
+sk-card-created-hint = Füge diese Zeile in ~/.ssh/authorized_keys auf dem Server ein
+sk-card-copy-public = Öffentlichen Schlüssel kopieren
+sk-card-done = Fertig
+sk-card-failed-title = Anmeldung mit dem Sicherheitsschlüssel fehlgeschlagen
+sk-card-create-failed-title = Schlüssel konnte nicht erstellt werden
+sk-error-wrong-key = Das ist nicht der Sicherheitsschlüssel, der diesen SSH-Schlüssel erstellt hat
+sk-error-no-permission = Keine Berechtigung für { $device }: eine udev-Regel für Sicherheitsschlüssel fehlt
+sk-error-several-keys = Mehrere Sicherheitsschlüssel stecken: lass nur einen stecken
+sk-error-u2f-only = { $device } spricht nur das ältere U2F
+sk-error-pin-not-set = Dieser Sicherheitsschlüssel hat noch keine PIN
+sk-error-pin-blocked = Die PIN ist gesperrt: zu viele Fehlversuche
+sk-error-pin-auth-blocked = Zu viele falsche PINs: Schlüssel abziehen und wieder einstecken
+sk-error-unsupported = Dieser Sicherheitsschlüssel kann diese Art Schlüssel nicht erstellen
 ssh-field-workspace = Workspace
 ssh-field-mosh-server = Mosh-Server-Befehl
 ssh-error-duplicate = Ein gespeicherter Host verwendet { $endpoint } bereits. Ändern Sie Host, Benutzer oder Port, oder bearbeiten Sie stattdessen jenen Host.

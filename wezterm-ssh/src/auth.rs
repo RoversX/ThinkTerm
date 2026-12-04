@@ -68,6 +68,17 @@ impl crate::sessioninner::SessionInner {
                 sess.authenticated(),
             );
             if result.is_ok() {
+                let file = self.config.get("identityfile").and_then(|files| {
+                    crate::config::split_file_list(files)
+                        .into_iter()
+                        .map(std::path::PathBuf::from)
+                        .find(|file| {
+                            crate::login::public_key_of(file).as_deref() == Some(identity.blob())
+                        })
+                });
+                self.key_step = Some(crate::login::KeyStep::Known(crate::login::LoginKey::Agent(
+                    file,
+                )));
                 return Ok(true);
             }
         }
@@ -93,6 +104,12 @@ impl crate::sessioninner::SessionInner {
                 if !file.exists() {
                     continue;
                 }
+                if crate::security_key::is_security_key_file(file) {
+                    // libssh2 cannot have a security key sign: the
+                    // libssh backend can.
+                    log::warn!("{}: security keys need the libssh backend", file.display());
+                    continue;
+                }
 
                 let pubkey = if pubkey.exists() {
                     Some(pubkey.as_ref())
@@ -110,6 +127,9 @@ impl crate::sessioninner::SessionInner {
                 match result {
                     Ok(_) => {
                         log::info!("pubkey_file immediately ok for {}", file.display());
+                        self.key_step = Some(crate::login::KeyStep::Known(
+                            crate::login::LoginKey::File(file.to_path_buf()),
+                        ));
                         return Ok(true);
                     }
                     Err(_) => {
@@ -152,6 +172,9 @@ impl crate::sessioninner::SessionInner {
                         );
                         match result {
                             Ok(_) => {
+                                self.key_step = Some(crate::login::KeyStep::Known(
+                                    crate::login::LoginKey::File(file.to_path_buf()),
+                                ));
                                 return Ok(true);
                             }
                             Err(err) => {
@@ -177,9 +200,19 @@ impl crate::sessioninner::SessionInner {
         let mut progress = AuthenticationProgress::new(AuthenticationBackend::LibSsh);
         let cancelled = Arc::new(AtomicBool::new(false));
         let callback_cancelled = Arc::clone(&cancelled);
+        // The key files a passphrase is asked for, for the sign-in shown to
+        // the user: the automatic key step does not say which key signed.
+        let prompted = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+        let callback_prompted = Arc::clone(&prompted);
 
         // Set the callback for pubkey auth
         sess.set_auth_callback(move |prompt, echo, _verify, identity| {
+            if let Some(file) = &identity {
+                callback_prompted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(file.into());
+            }
             let (reply, answers) = bounded(1);
             tx.try_send(SessionEvent::Authenticate(AuthenticationEvent {
                 username: "".to_string(),
@@ -231,6 +264,27 @@ impl crate::sessioninner::SessionInner {
                 }
                 let status = result?;
                 progress.observe_libssh(AuthenticationMethod::PublicKey, status);
+                if matches!(status, AuthStatus::Success | AuthStatus::Partial) {
+                    // The session's own agent says when a security key
+                    // signed; libssh's key step says nothing of what did.
+                    let security_key = self.security_key_agent.as_ref().and_then(|agent| {
+                        agent
+                            .signed_with
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                    });
+                    self.key_step = Some(match security_key {
+                        Some(path) => {
+                            crate::login::KeyStep::Known(crate::login::LoginKey::SecurityKey(path))
+                        }
+                        None => crate::login::KeyStep::Automatic {
+                            prompted: std::mem::take(
+                                &mut *prompted.lock().unwrap_or_else(|e| e.into_inner()),
+                            ),
+                        },
+                    });
+                }
                 match status {
                     AuthStatus::Success => return Ok(progress),
                     AuthStatus::Partial => continue,

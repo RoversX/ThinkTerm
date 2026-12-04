@@ -69,6 +69,7 @@ mod resize_increment_calculator;
 mod scripting;
 mod scrollbar;
 mod secret;
+mod security_key_prompt;
 mod selection;
 mod settings_window;
 mod web_settings;
@@ -76,6 +77,7 @@ mod shapecache;
 mod shell_catalog;
 mod snippets;
 mod spawn;
+mod ssh_host_logins;
 mod ssh_hosts;
 mod start_request;
 mod state_backup;
@@ -1624,6 +1626,13 @@ fn setup_mux(
     // host on one are kept for the configuration it goes through.
     crate::tailnet::register_ssh_ways();
     crate::ssh_hosts::register_saved_hosts();
+    // Each sign-in from now on is kept for its host's card.
+    crate::ssh_host_logins::install();
+    // A security key asks for a touch or its PIN through a card.
+    crate::security_key_prompt::install();
+    if let Ok(stage) = std::env::var("THINKTERM_SECURITY_KEY_CARD") {
+        crate::security_key_prompt::preview(&stage);
+    }
     crate::ssh_hosts::move_spaces_off_record_ids();
     // Both sources of domain names are registered by now, so a Space naming
     // one that still does not exist belongs to a host that has been deleted.

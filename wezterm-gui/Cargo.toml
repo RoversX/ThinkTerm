@@ -47,6 +47,7 @@ embed-resource.workspace = true
 
 [dependencies]
 thinkterm-reverse-access = { path = "../thinkterm-reverse-access" }
+thinkterm-security-key = { path = "../thinkterm-security-key" }
 thinkterm-tailnet = { workspace = true, optional = true }
 # WireGuard tunnels, set up in Remote Hosts beside the tailnet.
 thinkterm-wireguard = { workspace = true, optional = true }
@@ -64,6 +65,7 @@ colorgrad.workspace = true
 config.workspace = true
 dhat = {workspace=true, optional=true}
 dirs-next.workspace = true
+gethostname.workspace = true
 downcast-rs.workspace = true
 emojis.workspace = true
 env-bootstrap.workspace = true

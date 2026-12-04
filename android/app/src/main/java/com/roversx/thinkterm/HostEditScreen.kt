@@ -63,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -84,9 +85,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.roversx.thinkterm.core.createSecurityKey
 import com.roversx.thinkterm.core.generateSshKey
 import com.roversx.thinkterm.core.sshPublicLine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /// What a host's own page has beyond the editor: the way into its
 /// terminal, and the ways to copy or remove the host.
@@ -114,6 +119,7 @@ fun HostEditScreen(
     page: HostPageActions? = null,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf(host) }
     var forgottenHostKey by remember { mutableStateOf<String?>(null) }
     var portText by remember { mutableStateOf(host.port.toString()) }
@@ -310,7 +316,12 @@ fun HostEditScreen(
                 }
             }
             if (draft.auth == "key") {
-                KeyStatusRow(hasNewSecret = secret.isNotEmpty(), ed25519 = draft.publicKey != null, stored = hasStoredSecret)
+                KeyStatusRow(
+                    hasNewSecret = secret.isNotEmpty(),
+                    ed25519 = draft.publicKey != null,
+                    stored = hasStoredSecret,
+                    securityKey = draft.publicKey?.startsWith("sk-") == true,
+                )
                 ActionRow("clipboard", tr("key.paste")) {
                     val pasted = clipboardText(context)
                     if (!pasted.isNullOrBlank()) loadKey(pasted)
@@ -327,6 +338,25 @@ fun HostEditScreen(
                         secret = pair.privatePem
                         draft = draft.copy(publicKey = pair.publicLine)
                         copied = false
+                    }
+                }
+                // A key whose secret stays on a security key: made there
+                // while the sheet asks for it, so off the main thread.
+                ActionRow("shield", tr("key.create.sk")) {
+                    scope.launch {
+                        val pair = withContext(Dispatchers.IO) {
+                            try {
+                                createSecurityKey(keyComment)
+                            } catch (e: Throwable) {
+                                Log.w("thinkterm", "security key failed: $e")
+                                null
+                            }
+                        }
+                        if (pair != null) {
+                            secret = pair.privatePem
+                            draft = draft.copy(publicKey = pair.publicLine)
+                            copied = false
+                        }
                     }
                 }
                 draft.publicKey?.takeIf { it.isNotEmpty() }?.let { publicKey ->
@@ -450,9 +480,10 @@ private fun plainKeyboard(keyboard: KeyboardType) = KeyboardOptions(
 )
 
 @Composable
-private fun KeyStatusRow(hasNewSecret: Boolean, ed25519: Boolean, stored: Boolean) {
+private fun KeyStatusRow(hasNewSecret: Boolean, ed25519: Boolean, stored: Boolean, securityKey: Boolean) {
     val green = Color(0xFF30D158)
     val (icon, tint, text) = when {
+        hasNewSecret && securityKey -> Triple("circle-check", green, tr("key.loaded.sk"))
         hasNewSecret && ed25519 -> Triple("circle-check", green, tr("key.loaded.ed25519"))
         hasNewSecret -> Triple("circle-check", green, tr("key.loaded"))
         stored -> Triple("lock", green, tr("key.stored"))

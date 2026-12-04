@@ -25,6 +25,7 @@ mod performance;
 mod platform;
 mod qr;
 mod repos;
+mod security_key;
 mod ssh;
 mod tailnet;
 
@@ -458,6 +459,11 @@ pub fn generate_ssh_key(comment: String) -> Option<SshKeyPair> {
 /// is wrong).
 #[uniffi::export]
 pub fn ssh_public_line(pem: String, passphrase: Option<String>, comment: String) -> Option<String> {
+    // A security key's file: its line as the key made it, under `comment`.
+    if let Some(mut key) = security_key::parse(&pem) {
+        key.comment = comment;
+        return Some(key.public_line());
+    }
     let key = russh::keys::decode_secret_key(&pem, passphrase.as_deref().filter(|p| !p.is_empty())).ok()?;
     let mut public = key.public_key().clone();
     public.set_comment(comment.as_str());

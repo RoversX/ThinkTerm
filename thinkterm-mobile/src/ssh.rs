@@ -769,10 +769,30 @@ where
 
 /// Sign in to a session's host as `user`. `who` names that host in what
 /// goes wrong, so a jump host's key or password that fails is not taken
-/// for the host's behind it.
-async fn sign_in(session: &mut client::Handle<HostKeyCheck>, user: &str, auth: &Auth, who: &str) -> Result<()> {
+/// for the host's behind it; `host` and `port` are its address as saved,
+/// for the security key's sheet to name it.
+async fn sign_in(
+    session: &mut client::Handle<HostKeyCheck>,
+    user: &str,
+    auth: &Auth,
+    who: &str,
+    (host, port): (&str, u16),
+) -> Result<()> {
+    let target = || crate::security_key::SecurityKeyTarget {
+        host: host.to_string(),
+        port,
+        user: user.to_string(),
+    };
     let auth = async {
         anyhow::Ok(match auth {
+            Auth::KeyPath(path) if read_security_key(path).is_some() => {
+                let key = read_security_key(path).expect("just read");
+                security_key_auth(session, user, key, target()).await?
+            }
+            Auth::KeyPem { pem, .. } if crate::security_key::parse(pem).is_some() => {
+                let key = crate::security_key::parse(pem).expect("just parsed");
+                security_key_auth(session, user, key, target()).await?
+            }
             Auth::KeyPath(path) => {
                 let key = russh::keys::load_secret_key(path, None).with_context(|| format!("loading the key {path}"))?;
                 bounded(
@@ -800,6 +820,39 @@ async fn sign_in(session: &mut client::Handle<HostKeyCheck>, user: &str, auth: &
         anyhow::bail!("{who} refused the login for {user}");
     }
     Ok(())
+}
+
+/// The security key credential in the key file at `path`, if it is one.
+fn read_security_key(path: &str) -> Option<thinkterm_security_key::SkKey> {
+    std::fs::read_to_string(path).ok().and_then(|text| crate::security_key::parse(&text))
+}
+
+/// Sign in with a security key's credential: the key signs on the phone's
+/// side, through the shell, held to it or plugged in. Not held to `STEP`:
+/// the person may first have to find the key.
+async fn security_key_auth(
+    session: &mut client::Handle<HostKeyCheck>,
+    user: &str,
+    key: thinkterm_security_key::SkKey,
+    target: crate::security_key::SecurityKeyTarget,
+) -> Result<client::AuthResult> {
+    let public = russh::keys::ssh_key::PublicKey::from_bytes(&key.public_blob())
+        .context("reading the security key's public key")?;
+    let mut signer = crate::security_key::SkSigner {
+        key_name: key.comment.clone(),
+        key,
+        target,
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(180),
+        session.authenticate_publickey_with(user, public, None, &mut signer),
+    )
+    .await
+    {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(err)) => Err(anyhow!("security key auth: {err}")),
+        Err(_) => Err(anyhow!("security key auth timed out")),
+    }
 }
 
 /// A stream to a host, however it was reached: the system's network, the
@@ -973,7 +1026,7 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
         }
     }
     let mut session = dial.context("the jump host's ssh transport")?;
-    sign_in(&mut session, &jump.user, &jump.auth, "the jump host").await?;
+    sign_in(&mut session, &jump.user, &jump.auth, "the jump host", (&jump.host, jump.port)).await?;
     if several {
         addresses::remember_reached(&own.0, own.1, "", &address);
     }
@@ -1084,7 +1137,7 @@ async fn run(
         }
     }
     let mut session = dial.context("ssh transport")?;
-    sign_in(&mut session, &params.user, &params.auth, "the host").await?;
+    sign_in(&mut session, &params.user, &params.auth, "the host", (&params.host, params.port)).await?;
     if several {
         addresses::remember_reached(&own.0, own.1, &way, &address);
     }
@@ -1999,3 +2052,185 @@ mod upload_tests {
         }
     }
 }
+
+/// Sign-in with a security key, end to end: the phone's signer, the key
+/// held to the phone (a key in software, behind NFC's framing, as the
+/// shell would pass its APDUs), and a real sshd checking the signature.
+#[cfg(test)]
+mod security_key_tests {
+    use super::*;
+    use crate::security_key::{SecurityKeyFailure, SecurityKeyHost, SecurityKeyLink, SecurityKeyPurpose, SecurityKeyTarget};
+    use std::process::Command;
+    use std::sync::Mutex;
+    use thinkterm_security_key::nfc::ApduTransport;
+    use thinkterm_security_key::soft::{SoftCard, SoftKey};
+    use thinkterm_security_key::SkAlgorithm;
+
+    struct HeldToThePhone {
+        card: Mutex<SoftCard>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SecurityKeyHost for HeldToThePhone {
+        fn begin(&self, purpose: SecurityKeyPurpose, target: Option<SecurityKeyTarget>, _key_name: String) {
+            let target = target.map(|t| format!("{}@{}:{}", t.user, t.host, t.port)).unwrap_or_default();
+            self.asked.lock().unwrap().push(format!("begin {purpose:?} {target}"));
+        }
+        fn end(&self) {
+            self.asked.lock().unwrap().push("end".into());
+        }
+        fn ask_for_key(&self) {
+            self.asked.lock().unwrap().push("key".into());
+        }
+        fn ask_for_touch(&self) {
+            self.asked.lock().unwrap().push("touch".into());
+        }
+        fn ask_pin(&self, _retries: Option<u32>, _wrong: bool) -> Option<String> {
+            None
+        }
+        fn show_failure(&self, failure: SecurityKeyFailure) {
+            self.asked.lock().unwrap().push(format!("failed {failure:?}"));
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn link(&self) -> SecurityKeyLink {
+            SecurityKeyLink::Nfc
+        }
+        fn link_name(&self) -> String {
+            "Soft Key".into()
+        }
+        fn nfc_transceive(&self, apdu: Vec<u8>) -> Option<Vec<u8>> {
+            self.card.lock().unwrap().transceive(&apdu).ok()
+        }
+        fn usb_write(&self, _report: Vec<u8>) -> bool {
+            false
+        }
+        fn usb_read(&self, _timeout_ms: u32) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    fn sshd_binary() -> Option<&'static str> {
+        ["/usr/sbin/sshd", "/usr/bin/sshd"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+    }
+
+    #[tokio::test]
+    async fn a_security_key_held_to_the_phone_signs_in() {
+        let Some(sshd) = sshd_binary() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(path("host_key"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let listed = Command::new("ssh-keygen")
+            .args(["-l", "-E", "sha256", "-f"])
+            .arg(path("host_key.pub"))
+            .output()
+            .unwrap();
+        let fingerprint = String::from_utf8(listed.stdout)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string();
+
+        let soft = SoftKey::new("Soft Key");
+        let key = soft.credential(SkAlgorithm::EcdsaP256, 0);
+        std::fs::write(path("authorized_keys"), format!("{}\n", key.public_line())).unwrap();
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        std::fs::write(
+            path("sshd_config"),
+            format!(
+                "ListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\n\
+                 AuthenticationMethods publickey\nUsePAM no\nStrictModes no\nPrintMotd no\n",
+                path("host_key").display(),
+                path("authorized_keys").display(),
+                path("sshd.pid").display(),
+            ),
+        )
+        .unwrap();
+        let mut server = Command::new(sshd)
+            .arg("-D")
+            .arg("-e")
+            .arg("-p")
+            .arg(port.to_string())
+            .arg("-f")
+            .arg(path("sshd_config"))
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let _turn = crate::security_key::TEST_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = Arc::new(Mutex::new(vec![]));
+        crate::security_key::set_security_key_host(Box::new(HeldToThePhone {
+            card: Mutex::new(SoftCard::new(soft.clone())),
+            asked: Arc::clone(&asked),
+        }));
+        let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let begun = format!("begin SignIn {user}@127.0.0.1:{port}");
+        let params = SshParams {
+            request_id: "security-key".into(),
+            host: "127.0.0.1".into(),
+            port,
+            other_addresses: Vec::new(),
+            user,
+            auth: Auth::KeyPem {
+                pem: key.private_file(),
+                passphrase: None,
+            },
+            known_host: Some(fingerprint),
+            remote_command: "echo signed-in-with-a-security-key".into(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let (_sender, receiver) = unbounded_channel();
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            run(params, receiver, &|event| events.borrow_mut().push(event)),
+        )
+        .await;
+        let _ = server.kill();
+        let _ = server.wait();
+        let events = events.into_inner();
+        let output: Vec<u8> = events
+            .iter()
+            .filter_map(|event| match event {
+                Net::Data(data) => Some(data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            events.iter().any(|event| matches!(event, Net::Connected { .. })),
+            "not signed in: {result:?}, asked {:?}",
+            asked.lock().unwrap()
+        );
+        assert!(String::from_utf8_lossy(&output).contains("signed-in-with-a-security-key"));
+        assert!(soft.touches() > 0);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.first(), Some(&begun));
+        assert_eq!(asked.last().map(String::as_str), Some("end"));
+    }
+}
+

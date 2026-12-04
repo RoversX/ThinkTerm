@@ -2373,7 +2373,10 @@ impl super::TermWindow {
         // Not while the command palette's scrim covers the window, or a share
         // panel is open: the hover-reveal machinery would slide the sidebar
         // out underneath it.
-        if self.command_palette.is_none() && !self.share_panel_open() {
+        if self.command_palette.is_none()
+            && !self.share_panel_open()
+            && self.security_key_card_up().is_none()
+        {
             self.update_workspace_sidebar_hover(context);
             self.update_right_sidebar_hover(context);
             self.update_window_tab_reveal(context);
@@ -2384,6 +2387,11 @@ impl super::TermWindow {
             return;
         }
 
+        // A security key waiting on the person owns the pointer first.
+        if self.mouse_event_security_key_card(&event, context) {
+            self.release_pointer_ownership(&event);
+            return;
+        }
         // The command palette owns all pointer traffic while open.
         if self.mouse_event_command_palette(&event, context) {
             self.release_pointer_ownership(&event);

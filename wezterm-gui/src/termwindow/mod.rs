@@ -167,6 +167,7 @@ pub mod remote_thread_view;
 pub(crate) mod remote_walk;
 pub mod render;
 pub mod resize;
+pub(crate) mod security_key_card;
 pub(crate) mod share;
 mod selection;
 mod sidebar_hover;
@@ -3628,6 +3629,9 @@ pub struct TermWindow {
     right_press_claimed: bool,
     recording_overlay: ui::recording_overlay::RecordingOverlay,
     command_palette: Option<ui::command_palette::CommandPaletteState>,
+    /// What a security key's sign-in asks, while it does: see
+    /// `security_key_card`.
+    security_key_card: security_key_card::SecurityKeyCard,
     /// The contrast floor text is held to, or `None` to leave the
     /// application's colours alone. Resolved from the settings window's
     /// choice and the configuration file once per reload rather than per
@@ -5716,6 +5720,7 @@ impl TermWindow {
             right_press_claimed: false,
             recording_overlay: Default::default(),
             command_palette: None,
+            security_key_card: Default::default(),
             text_min_contrast: crate::native_settings::text_min_contrast_ratio(&config),
             min_contrast_memo: RefCell::new(HashMap::new()),
             scheme_preview: None,
@@ -14473,6 +14478,14 @@ impl Drop for TermWindow {
             let mut holder = FOCUSED_WINDOW.lock();
             if *holder == Some(self.space_owner_id) {
                 *holder = None;
+            }
+        }
+        // Nor be the window things are shown in, such as a security key's
+        // card, which would then show in none.
+        {
+            let mut last = LAST_FOCUSED_WINDOW.lock();
+            if *last == Some(self.space_owner_id) {
+                *last = None;
             }
         }
         self.close_plugin_panel();

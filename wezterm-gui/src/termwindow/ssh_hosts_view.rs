@@ -237,6 +237,8 @@ enum SshViewAction {
     /// The Files panel connects to the host by itself.
     ToggleFilesAutoConnect,
     RevealPassword,
+    /// Make a new SSH key on a security key, for this host.
+    CreateSecurityKey,
     Save,
     SaveAndConnect,
     Cancel,
@@ -722,6 +724,9 @@ pub(crate) struct SshHostsView {
     /// In a see-through window, the ground Settings has the terminal take
     /// (`set_terminal_ground`), which the page takes instead of its own.
     terminal_ground: Option<LinearRgba>,
+    /// What the empty Identity file field says the connection does
+    /// instead, as last worked out, with what it was worked out from.
+    identity_hint: Option<(String, String)>,
 }
 
 impl SshHostsView {
@@ -769,6 +774,7 @@ impl SshHostsView {
             wireguard: WireguardGroup::default(),
             ground_opacity: 1.0,
             terminal_ground: None,
+            identity_hint: None,
         };
         view.refresh();
         view
@@ -1497,6 +1503,22 @@ impl SshHostsView {
             }
             SshViewAction::RevealPassword => {
                 self.password_visible = !self.password_visible;
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::CreateSecurityKey => {
+                let host = self
+                    .form
+                    .as_ref()
+                    .map(|form| {
+                        let name = form.fields[FIELD_NAME].text().trim().to_string();
+                        if name.is_empty() {
+                            form.fields[FIELD_HOST].text().trim().to_string()
+                        } else {
+                            name
+                        }
+                    })
+                    .unwrap_or_default();
+                crate::security_key_prompt::create_key(host, self.form_generation as u64);
                 ContentViewResponse::Redraw
             }
             SshViewAction::FocusField(n) => {
@@ -3212,10 +3234,23 @@ impl SshHostsView {
         let header_h = ctx.px(GROUP_HEADER_H);
         let max_w = ctx.px(CARD_MAX_W);
 
-        let own_grid = card_grid(own.len(), content_w, columns, max_w, gap, card_h);
+        // Host cards make room for how a host was last signed in to, where
+        // one of them says it: the same height across the page.
+        let signed_in = own.iter().chain(system.iter()).any(|&index| {
+            self.filtered
+                .get(index)
+                .is_some_and(|entry| crate::ssh_host_logins::last_login(&entry.id).is_some())
+        });
+        let host_card_h = if signed_in {
+            card_h + caption_ctx.metrics.cell_size.height as f32 + ctx.px(4.0)
+        } else {
+            card_h
+        };
+
+        let own_grid = card_grid(own.len(), content_w, columns, max_w, gap, host_card_h);
         let tailnet_grid = card_grid(machines, content_w, columns, max_w, gap, card_h);
         let wireguard_grid = card_grid(tunnel_cards, content_w, columns, max_w, gap, card_h);
-        let system_grid = card_grid(system.len(), content_w, columns, max_w, gap, card_h);
+        let system_grid = card_grid(system.len(), content_w, columns, max_w, gap, host_card_h);
 
         let title_gap = ctx.px(GROUP_TITLE_GAP);
         let caption_h = if grouped { header_h + title_gap } else { 0.0 };
@@ -3747,7 +3782,11 @@ impl SshHostsView {
         let text_x = icon_x + icon + ctx.px(14.0);
         let text_w = (card.max_x() - pad - text_x).max(0.0);
         let line_gap = ctx.px(4.0);
-        let stack = line_h * 2.0 + line_gap;
+        // How it was last signed in to, a step quieter, under the endpoint.
+        let login =
+            crate::ssh_host_logins::last_login(&entry.id).map(|login| login_caption(&login));
+        let caption_h = caption_ctx.metrics.cell_size.height as f32;
+        let stack = line_h * 2.0 + line_gap + login.as_ref().map_or(0.0, |_| line_gap + caption_h);
         let title_y = card.origin.y + ((card.size.height - stack) / 2.0).max(ctx.px(8.0));
 
         // A host that keeps nothing offers the way to the kind that does,
@@ -3821,6 +3860,17 @@ impl SshHostsView {
             palette.muted_text,
             text_w,
         )?;
+        if let Some(login) = &login {
+            caption_ctx.draw_text(
+                layers,
+                caption_font,
+                text_x,
+                title_y + (line_h + line_gap) * 2.0,
+                login,
+                palette.muted_text,
+                text_w,
+            )?;
+        }
         Ok(())
     }
 
@@ -3938,7 +3988,7 @@ impl SshHostsView {
                 rect: rect(text_x, ty, button_w, ctx.px(BTN_H)),
                 state,
                 kind: WidgetKind::Button,
-                variant: ButtonVariant::Primary,
+                variant: ButtonVariant::GlassPrimary,
             },
         )?;
         self.widgets.clip_since(widgets_start, viewport);
@@ -4301,6 +4351,29 @@ impl SshHostsView {
             (area.size.width - pad * 2.0).max(0.0),
         )?;
         Ok(area.origin.y + pad + section_h + ctx.px(12.0))
+    }
+
+    /// What the empty Identity file field says, for the host the form
+    /// has now: worked out again only once what it depends on changes.
+    fn identity_hint(
+        &mut self,
+        fields: &[TextInputState],
+        options: &[(TextInputState, TextInputState)],
+    ) -> String {
+        let host = fields[FIELD_HOST].text().trim().to_string();
+        let port = fields[FIELD_PORT].text().trim().to_string();
+        let user = fields[FIELD_USER].text().trim().to_string();
+        let mut rows: Vec<(String, String)> = ssh_options_from_rows(options).into_iter().collect();
+        rows.sort();
+        let key = format!("{host}\n{port}\n{user}\n{rows:?}");
+        if let Some((worked_out_for, hint)) = &self.identity_hint {
+            if *worked_out_for == key {
+                return hint.clone();
+            }
+        }
+        let hint = identity_hint_for(&host, &port, &user, rows.into_iter().collect());
+        self.identity_hint = Some((key, hint.clone()));
+        hint
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4737,6 +4810,23 @@ impl SshHostsView {
         cursor_on: bool,
         area: RectF,
     ) -> anyhow::Result<()> {
+        // A key made on a security key for this form: one at OpenSSH's
+        // default name is tried by every host, so only another names it.
+        if let Some(path) = crate::security_key_prompt::take_created(self.form_generation as u64) {
+            self.identity_hint = None;
+            let default = dirs_next::home_dir()
+                .map(|home| home.join(".ssh").join("id_ecdsa_sk"))
+                .is_some_and(|default| default == path);
+            if let (false, Some(form)) = (default, self.form.as_mut()) {
+                let shown = match dirs_next::home_dir()
+                    .and_then(|home| path.strip_prefix(home).ok().map(|p| p.to_path_buf()))
+                {
+                    Some(rest) => format!("~/{}", rest.display()),
+                    None => path.display().to_string(),
+                };
+                form.fields[FIELD_IDENTITY].set_text_end(shown);
+            }
+        }
         let Some(form) = self.form.as_ref() else {
             return Ok(());
         };
@@ -4829,13 +4919,13 @@ impl SshHostsView {
             buttons.push((
                 crate::i18n::tr("ssh-save-open"),
                 SshViewAction::SaveAndConnect,
-                ButtonVariant::Primary,
+                ButtonVariant::GlassPrimary,
             ));
         } else {
             buttons.push((
                 crate::i18n::tr("ssh-save"),
                 SshViewAction::Save,
-                ButtonVariant::Primary,
+                ButtonVariant::GlassPrimary,
             ));
         }
         // Natural widths while they fit in one row; stacked full width when
@@ -4941,13 +5031,46 @@ impl SshHostsView {
             };
             let tunnel_row_h = ctx.px(INPUT_H) + ctx.px(6.0);
             let tunnels_h = tunnel_rows as f32 * tunnel_row_h;
+            let mut choices = vec![
+                (SshNetwork::System, "ssh-network-system"),
+                (SshNetwork::Tailnet, "ssh-network-tailnet"),
+            ];
+            if wireguard || network == SshNetwork::WireGuard {
+                choices.push((SshNetwork::WireGuard, "ssh-network-wireguard"));
+            }
+            // Each as wide as its word, the room left shared out, where that
+            // leaves each some air; otherwise three go one under another,
+            // as wide as the panel, rather than squeezed into a row, and two
+            // share the row evenly.
+            let count = choices.len() as f32;
+            let gaps = ctx.px(8.0) * (count - 1.0);
+            let words: Vec<f32> = choices
+                .iter()
+                .map(|(_, label)| ctx.measure_text_width(font, &crate::i18n::tr(label)))
+                .collect();
+            let spare = (inner - gaps - words.iter().sum::<f32>()) / count;
+            let roomy = spare >= ctx.px(28.0);
+            let stacked = !roomy && choices.len() > 2;
+            let widths: Vec<f32> = if roomy {
+                words.iter().map(|word| word + spare).collect()
+            } else if stacked {
+                vec![inner; choices.len()]
+            } else {
+                vec![(inner - gaps) / count; choices.len()]
+            };
+            let choice_step = ctx.px(INPUT_H) + ctx.px(6.0);
+            let choices_extra_h = if stacked {
+                (choices.len() - 1) as f32 * choice_step
+            } else {
+                0.0
+            };
             let conn_h = Self::inspector_card_height(
                 ctx,
                 section_h,
                 &[
                     field_h,
                     field_h,
-                    field_h + lock_note_h + tunnels_h,
+                    field_h + choices_extra_h + lock_note_h + tunnels_h,
                     field_h + jump_note_h,
                     field_h,
                     field_h,
@@ -4997,28 +5120,6 @@ impl SshHostsView {
                 palette.text,
                 inner,
             )?;
-            let mut choices = vec![
-                (SshNetwork::System, "ssh-network-system"),
-                (SshNetwork::Tailnet, "ssh-network-tailnet"),
-            ];
-            if wireguard || network == SshNetwork::WireGuard {
-                choices.push((SshNetwork::WireGuard, "ssh-network-wireguard"));
-            }
-            // Each as wide as its word, the room left shared out, so that
-            // three fit a narrow inspector whole; the same width each where
-            // even that does not fit.
-            let count = choices.len() as f32;
-            let gaps = ctx.px(8.0) * (count - 1.0);
-            let words: Vec<f32> = choices
-                .iter()
-                .map(|(_, label)| ctx.measure_text_width(font, &crate::i18n::tr(label)))
-                .collect();
-            let spare = (inner - gaps - words.iter().sum::<f32>()) / count;
-            let widths: Vec<f32> = if spare >= ctx.px(28.0) {
-                words.iter().map(|word| word + spare).collect()
-            } else {
-                vec![(inner - gaps) / count; choices.len()]
-            };
             let mut button_x = x + pad;
             for (index, (choice, label)) in choices.iter().copied().enumerate() {
                 let action = SshViewAction::SetNetwork(choice);
@@ -5036,16 +5137,25 @@ impl SshHostsView {
                     ButtonSpec {
                         label: &crate::i18n::tr(label),
                         action,
-                        rect: rect(
-                            button_x,
-                            fy + line_h + ctx.px(LABEL_GAP),
-                            widths[index],
-                            ctx.px(INPUT_H),
-                        ),
+                        rect: if stacked {
+                            rect(
+                                x + pad,
+                                fy + line_h + ctx.px(LABEL_GAP) + index as f32 * choice_step,
+                                widths[index],
+                                ctx.px(INPUT_H),
+                            )
+                        } else {
+                            rect(
+                                button_x,
+                                fy + line_h + ctx.px(LABEL_GAP),
+                                widths[index],
+                                ctx.px(INPUT_H),
+                            )
+                        },
                         state,
                         kind: WidgetKind::Button,
                         variant: if network == choice {
-                            ButtonVariant::Primary
+                            ButtonVariant::GlassPrimary
                         } else {
                             ButtonVariant::Glass
                         },
@@ -5053,7 +5163,8 @@ impl SshHostsView {
                 )?;
                 button_x += widths[index] + ctx.px(8.0);
             }
-            let mut note_y = fy + line_h + ctx.px(LABEL_GAP) + ctx.px(INPUT_H) + ctx.px(6.0);
+            let mut note_y =
+                fy + line_h + ctx.px(LABEL_GAP) + ctx.px(INPUT_H) + ctx.px(6.0) + choices_extra_h;
             for line in &lock_note {
                 caption_ctx.draw_text(
                     &mut body_layers,
@@ -5092,7 +5203,7 @@ impl SshHostsView {
                             state,
                             kind: WidgetKind::Button,
                             variant: if wireguard_tunnel.as_deref() == Some(name.as_str()) {
-                                ButtonVariant::Primary
+                                ButtonVariant::GlassPrimary
                             } else {
                                 ButtonVariant::Glass
                             },
@@ -5100,7 +5211,7 @@ impl SshHostsView {
                     )?;
                 }
             }
-            fy += field_h + lock_note_h + tunnels_h + gap;
+            fy += field_h + choices_extra_h + lock_note_h + tunnels_h + gap;
             self.paint_jump_host_row(
                 ctx,
                 &mut body_layers,
@@ -5207,7 +5318,14 @@ impl SshHostsView {
             y += mode_h + card_gap;
 
             // ---- Authentication
-            let auth_h = Self::inspector_card_height(ctx, section_h, &[field_h, field_h]);
+            // The identity file field, with the button that makes a key on a
+            // security key under it.
+            let create_h = ctx.px(INPUT_H) * 0.8;
+            let auth_h = Self::inspector_card_height(
+                ctx,
+                section_h,
+                &[field_h, field_h + gap * 0.5 + create_h],
+            );
             let mut fy = Self::paint_inspector_card(
                 ctx,
                 section_ctx,
@@ -5257,7 +5375,12 @@ impl SshHostsView {
                 SshViewAction::RevealPassword,
             )?;
             fy += field_h + gap;
-            self.paint_field(
+            let identity_hint = if fields[FIELD_IDENTITY].text().trim().is_empty() {
+                self.identity_hint(&fields, &options)
+            } else {
+                String::new()
+            };
+            self.paint_field_hinted(
                 ctx,
                 &mut body_layers,
                 font,
@@ -5267,9 +5390,29 @@ impl SshHostsView {
                 &crate::i18n::tr("ssh-field-identity"),
                 FIELD_IDENTITY,
                 &fields[FIELD_IDENTITY].text(),
+                &identity_hint,
                 x + pad,
                 fy,
                 inner,
+            )?;
+            let create_label = crate::i18n::tr("ssh-create-security-key");
+            let create_w = (ctx.measure_text_width(font, &create_label) + ctx.px(56.0)).min(inner);
+            let create_action = SshViewAction::CreateSecurityKey;
+            let create_state = self.button_state(create_action);
+            draw_button(
+                ctx,
+                &mut body_layers,
+                font,
+                &mut self.widgets,
+                palette,
+                ButtonSpec {
+                    label: &create_label,
+                    action: create_action,
+                    rect: rect(x + pad, fy + field_h + gap * 0.5, create_w, create_h),
+                    state: create_state,
+                    kind: WidgetKind::Button,
+                    variant: ButtonVariant::Glass,
+                },
             )?;
             y += auth_h + card_gap;
 
@@ -5674,7 +5817,7 @@ impl SshHostsView {
                     rect: rect(x, hy, w, ctx.px(BTN_H)),
                     state,
                     kind: WidgetKind::Button,
-                    variant: ButtonVariant::Primary,
+                    variant: ButtonVariant::GlassPrimary,
                 },
                 2,
             )?;
@@ -6733,7 +6876,7 @@ impl SshHostsView {
                     variant: if *action == SshViewAction::OpenTailnetSettings {
                         ButtonVariant::Glass
                     } else {
-                        ButtonVariant::Primary
+                        ButtonVariant::GlassPrimary
                     },
                 },
             )?;
@@ -7033,7 +7176,7 @@ impl SshHostsView {
                     (
                         &open_label,
                         SshViewAction::OpenTailnetLogin,
-                        ButtonVariant::Primary,
+                        ButtonVariant::GlassPrimary,
                         x + pad,
                         open_w,
                     ),
@@ -8048,6 +8191,97 @@ impl ContentView for SshHostsView {
             return None;
         }
         self.take_focused_selection()
+    }
+}
+
+/// How a host was last signed in to, as its card says it: the way, and
+/// the key where it is known -- "Key sign-in · id_ed25519".
+fn login_caption(login: &crate::ssh_host_logins::LastLogin) -> String {
+    use crate::ssh_host_logins::LoginStep;
+    let key = login.steps.contains(&LoginStep::Key);
+    let asked = login
+        .steps
+        .iter()
+        .any(|step| matches!(step, LoginStep::Password | LoginStep::Interactive));
+    let way = if key && asked {
+        "ssh-login-key-password"
+    } else if key {
+        "ssh-login-key"
+    } else if login.steps.contains(&LoginStep::Password) {
+        "ssh-login-password"
+    } else if asked {
+        "ssh-login-interactive"
+    } else {
+        "ssh-login-none"
+    };
+    let mut caption = crate::i18n::tr(way);
+    if key {
+        if let Some(file) = &login.key_file {
+            caption.push_str("  ·  ");
+            caption.push_str(file);
+        }
+        if login.agent {
+            caption.push_str("  ·  ssh-agent");
+        }
+        if login.security_key {
+            caption.push_str("  ·  ");
+            caption.push_str(&crate::i18n::tr("ssh-login-security-key"));
+        }
+    }
+    caption
+}
+
+/// What a host with no identity file of its own signs in with, as the
+/// field says it: the SSH agent, where there is one, then the key files
+/// tried, in order -- "Empty: tries ssh-agent, then id_rsa → id_ed25519".
+fn identity_hint_for(
+    host: &str,
+    port: &str,
+    user: &str,
+    options: std::collections::HashMap<String, String>,
+) -> String {
+    let host = if host.is_empty() { "*" } else { host };
+    let Ok(mut spec) =
+        serde_json::from_value::<SshHostSpec>(serde_json::json!({"label": host, "host": host}))
+    else {
+        return String::new();
+    };
+    spec.port = port.parse().ok();
+    spec.username = (!user.is_empty()).then(|| user.to_string());
+    spec.ssh_options = options;
+    let domain = thinkterm_core::ssh_hosts::build_ssh_domain(&spec);
+    let Ok(config) = mux::ssh::ssh_domain_to_ssh_config(&domain) else {
+        return String::new();
+    };
+    let name = |path: &std::path::Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    // In the order a session tries them: the agent's keys, then the
+    // security keys it offers through its own agent, then key files.
+    let mut order: Vec<String> = vec![];
+    if config
+        .get("identityagent")
+        .is_some_and(|socket| !socket.trim().is_empty())
+    {
+        order.push("ssh-agent".to_string());
+    }
+    for path in wezterm_ssh::security_key_files(&config) {
+        if let Some(file) = name(&path) {
+            order.push(tr_named("ssh-identity-security-key", &[("file", file)]));
+        }
+    }
+    for path in wezterm_ssh::key_files_tried(&config) {
+        if let Some(file) = name(&path) {
+            if !order.contains(&file) {
+                order.push(file);
+            }
+        }
+    }
+    if order.is_empty() {
+        crate::i18n::tr("ssh-identity-auto-none")
+    } else {
+        tr_named("ssh-identity-auto", &[("order", order.join(" → "))])
     }
 }
 

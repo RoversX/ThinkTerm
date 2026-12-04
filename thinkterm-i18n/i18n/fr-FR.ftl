@@ -740,6 +740,54 @@ ssh-error-jump-host = Impossible de se connecter via cet hôte : { $error }
 ssh-field-user = Utilisateur
 ssh-field-password = Mot de passe
 ssh-field-identity = Fichier d’identité
+ssh-login-key = Connexion par clé
+ssh-login-password = Connexion par mot de passe
+ssh-login-interactive = Connexion interactive au clavier
+ssh-login-key-password = Connexion par clé + mot de passe
+ssh-login-none = Connexion sans identifiants
+ssh-identity-auto-none = Vide : ni ssh-agent ni fichier de clé trouvé
+ssh-identity-auto = Vide : essaie { $order }
+ssh-identity-security-key = { $file } (clé de sécurité)
+ssh-login-security-key = clé de sécurité
+sk-card-insert-title = Branchez votre clé de sécurité
+sk-card-insert-detail = Celle qui a créé { $key }
+sk-card-touch-title = Touchez votre clé de sécurité
+sk-card-touch-detail = { $device } clignote : touchez son contact métallique
+sk-card-pin-title = Code PIN de la clé de sécurité
+sk-card-pin-detail = La clé demande son code PIN pour se connecter
+sk-card-pin-retries = { $retries ->
+    [one] Un essai restant
+   *[other] { $retries } essais restants
+}
+sk-card-pin-wrong = { $retries ->
+    [one] Code PIN incorrect : un essai restant
+   *[other] Code PIN incorrect : { $retries } essais restants
+}
+sk-card-pin-wrong-plain = Code PIN incorrect
+sk-card-pin-placeholder = PIN
+sk-card-for-host = Connexion à { $host } · { $key }
+sk-card-cancel = Annuler
+sk-card-ok = OK
+ssh-create-security-key = Nouvelle clé sur une clé de sécurité…
+sk-card-create-insert-detail = Celle sur laquelle créer la nouvelle clé SSH
+sk-card-create-touch-detail = Touchez { $device } pour créer une nouvelle clé SSH
+sk-card-create-for = Nouvelle clé { $key }
+sk-card-create-for-host = Nouvelle clé { $key } pour { $host }
+sk-card-created-title = Clé créée
+sk-card-created-detail = Enregistrée sous { $file }
+sk-card-created-hint = Ajoutez cette ligne au fichier ~/.ssh/authorized_keys du serveur
+sk-card-copy-public = Copier la clé publique
+sk-card-done = Terminé
+sk-card-failed-title = La clé de sécurité n'a pas pu vous connecter
+sk-card-create-failed-title = Impossible de créer la clé
+sk-error-wrong-key = Ce n'est pas la clé de sécurité qui a créé cette clé SSH
+sk-error-no-permission = Pas l'autorisation d'utiliser { $device } : il manque une règle udev pour les clés de sécurité
+sk-error-several-keys = Plusieurs clés de sécurité sont branchées : n’en laissez qu’une
+sk-error-u2f-only = { $device } ne parle que l’ancien protocole U2F
+sk-error-pin-not-set = Cette clé de sécurité n'a pas encore de code PIN
+sk-error-pin-blocked = Le code PIN est bloqué : trop d’essais erronés
+sk-error-pin-auth-blocked = Trop de codes PIN erronés : débranchez la clé puis rebranchez-la
+sk-error-unsupported = Cette clé de sécurité ne peut pas créer ce type de clé
 ssh-field-workspace = Espace de travail
 ssh-field-mosh-server = Commande du serveur Mosh
 ssh-error-duplicate = Un hôte enregistré utilise déjà { $endpoint }. Changez l'hôte, l'utilisateur ou le port, ou modifiez cet hôte.

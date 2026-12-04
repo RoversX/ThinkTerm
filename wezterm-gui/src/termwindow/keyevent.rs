@@ -983,6 +983,7 @@ impl super::TermWindow {
         if self.command_palette.is_some()
             || self.recording_overlay.owns_keyboard()
             || self.share_panel_open()
+            || self.security_key_card_up().is_some()
         {
             return;
         }
@@ -1197,6 +1198,10 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
+        // A security key waiting on the person takes the keyboard first.
+        if self.security_key_card_key(&window_key, context) {
+            return;
+        }
         if self.recording_overlay_key(&window_key, context) {
             return;
         }

@@ -46,6 +46,8 @@ thinkterm-tailnet-engine = { workspace = true, features = ["node"] }
 thinkterm-font-web.workspace = true
 thinkterm-proto.workspace = true
 thinkterm-render = { workspace = true, features = ["wgpu"] }
+# SSH sign-in with a FIDO2 security key: its CTAP over NFC or USB.
+thinkterm-security-key = { path = "../thinkterm-security-key" }
 thinkterm-session.workspace = true
 thinkterm-tab-icons.workspace = true
 thinkterm-web.workspace = true
@@ -67,4 +69,5 @@ raw-window-handle.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+thinkterm-security-key = { path = "../thinkterm-security-key", features = ["soft"] }
 tokio = { workspace = true, features = ["test-util"] }

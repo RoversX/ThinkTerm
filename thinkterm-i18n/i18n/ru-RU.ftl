@@ -723,6 +723,56 @@ ssh-error-jump-host = Не удалось подключиться через э
 ssh-field-user = Пользователь
 ssh-field-password = Пароль
 ssh-field-identity = Файл ключа
+ssh-login-key = Вход по ключу
+ssh-login-password = Вход по паролю
+ssh-login-interactive = Вход с вводом с клавиатуры
+ssh-login-key-password = Вход по ключу + паролю
+ssh-login-none = Вход без учётных данных
+ssh-identity-auto-none = Пусто: нет ни ssh-agent, ни файлов ключей
+ssh-identity-auto = Пусто: пробует { $order }
+ssh-identity-security-key = { $file } (ключ безопасности)
+ssh-login-security-key = ключ безопасности
+sk-card-insert-title = Вставьте ключ безопасности
+sk-card-insert-detail = Тот, которым создан { $key }
+sk-card-touch-title = Коснитесь ключа безопасности
+sk-card-touch-detail = { $device } мигает: коснитесь металлического контакта
+sk-card-pin-title = PIN ключа безопасности
+sk-card-pin-detail = Для входа ключу нужен PIN
+sk-card-pin-retries = { $retries ->
+    [one] Осталась { $retries } попытка
+    [few] Осталось { $retries } попытки
+   *[other] Осталось { $retries } попыток
+}
+sk-card-pin-wrong = { $retries ->
+    [one] Неверный PIN: осталась { $retries } попытка
+    [few] Неверный PIN: осталось { $retries } попытки
+   *[other] Неверный PIN: осталось { $retries } попыток
+}
+sk-card-pin-wrong-plain = Неверный PIN
+sk-card-pin-placeholder = PIN
+sk-card-for-host = Вход на { $host } · { $key }
+sk-card-cancel = Отмена
+sk-card-ok = OK
+ssh-create-security-key = Новый ключ на ключе безопасности…
+sk-card-create-insert-detail = Тот, на котором создать новый SSH-ключ
+sk-card-create-touch-detail = Коснитесь { $device }, чтобы создать новый SSH-ключ
+sk-card-create-for = Новый ключ { $key }
+sk-card-create-for-host = Новый ключ { $key } для { $host }
+sk-card-created-title = Ключ создан
+sk-card-created-detail = Сохранён как { $file }
+sk-card-created-hint = Добавьте эту строку в ~/.ssh/authorized_keys на сервере
+sk-card-copy-public = Копировать открытый ключ
+sk-card-done = Готово
+sk-card-failed-title = Не удалось войти с ключом безопасности
+sk-card-create-failed-title = Не удалось создать ключ
+sk-error-wrong-key = Это не тот ключ безопасности, которым создан этот SSH-ключ
+sk-error-no-permission = Нет доступа к { $device }: не хватает правила udev для ключей безопасности
+sk-error-several-keys = Вставлено несколько ключей безопасности: оставьте один
+sk-error-u2f-only = { $device } поддерживает только старый протокол U2F
+sk-error-pin-not-set = У этого ключа безопасности ещё нет PIN
+sk-error-pin-blocked = PIN заблокирован: слишком много неверных попыток
+sk-error-pin-auth-blocked = Слишком много неверных PIN: выньте ключ и вставьте снова
+sk-error-unsupported = Этот ключ безопасности не может создать такой ключ
 ssh-field-workspace = Рабочая область
 ssh-field-mosh-server = Команда сервера Mosh
 ssh-error-duplicate = Узел с адресом { $endpoint } уже сохранён. Измените узел, пользователя или порт либо отредактируйте существующий узел.

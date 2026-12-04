@@ -9479,6 +9479,7 @@ dependencies = [
  "thinkterm-font-web",
  "thinkterm-proto",
  "thinkterm-render",
+ "thinkterm-security-key",
  "thinkterm-session",
  "thinkterm-tab-icons",
  "thinkterm-tailnet-engine",
@@ -9634,6 +9635,29 @@ dependencies = [
  "tokio",
  "tokio-util",
  "widestring",
+]
+
+[[package]]
+name = "thinkterm-security-key"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "base64 0.22.1",
+ "ciborium",
+ "core-foundation-sys",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "libc",
+ "log",
+ "p256",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "wezterm-uds",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -12155,6 +12179,7 @@ dependencies = [
  "fluent-langneg",
  "frecency",
  "futures",
+ "gethostname 0.5.0",
  "hdrhistogram",
  "hostname",
  "image",
@@ -12214,6 +12239,7 @@ dependencies = [
  "thinkterm-proto",
  "thinkterm-render",
  "thinkterm-reverse-access",
+ "thinkterm-security-key",
  "thinkterm-snippets",
  "thinkterm-syntax",
  "thinkterm-tab-icons",
@@ -12420,7 +12446,9 @@ dependencies = [
  "smol",
  "socket2 0.5.10",
  "ssh2",
+ "tempfile",
  "termwiz 0.24.0",
+ "thinkterm-security-key",
  "thiserror 1.0.69",
  "tokio",
  "wezterm-uds",
