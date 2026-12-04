@@ -856,6 +856,8 @@ pub struct App<P: Platform, L: Link> {
     animation_wake: RefCell<Option<(f64, crate::platform::Timeout)>>,
     animations_visible: Cell<bool>,
     terminal_covered: Cell<bool>,
+    /// The pane selected in the sidebar and whether its chat history has loaded.
+    chat_pane: Cell<Option<(PaneId, bool)>>,
     /// When a timer set to come back to the plugin panel is due, while
     /// one is: to tell its plugin a size, or to open it again.
     panel_wake: Cell<Option<f64>>,
@@ -1101,6 +1103,7 @@ impl<P: Platform, L: Link> App<P, L> {
             animation_wake: RefCell::new(None),
             animations_visible: Cell::new(true),
             terminal_covered: Cell::new(false),
+            chat_pane: Cell::new(None),
             panel_wake: Cell::new(None),
             retired: Cell::new(false),
         });
@@ -2083,6 +2086,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 return;
             }
             inner.disconnected = Some(reason.clone());
+            self.chat_pane.set(None);
             // The server's connection to the plugin host went with it.
             inner.snippets.connection_lost();
             inner.plugin_list.connection_lost();
@@ -2306,6 +2310,15 @@ impl<P: Platform, L: Link> App<P, L> {
     fn reconnected(self: &Rc<Self>) {
         {
             let mut inner = self.inner.borrow_mut();
+            let changed_server = inner.tree.session.as_ref().is_some_and(|session| {
+                inner.link.lease().server_id.as_ref() != Some(&session.server_id)
+            });
+            if changed_server {
+                self.chat_pane.set(None);
+                inner.tree.session = None;
+                inner.tree.replace_agents(Vec::new());
+                inner.agents_known = false;
+            }
             inner.disconnected = None;
             inner.reconnect_attempts = 0;
             inner.reconnect_hurry = false;
@@ -2608,6 +2621,17 @@ impl<P: Platform, L: Link> App<P, L> {
     /// one after a reconnect to a server that started anew.
     pub fn server_id(&self) -> Option<String> {
         self.inner.borrow().link.lease().server_id.clone()
+    }
+
+    pub fn take_observed_runs(&self) -> Option<crate::tree::ObservedRuns> {
+        let mut inner = self.inner.borrow_mut();
+        let server = inner.tree.session.as_ref().map(|s| s.server_id.clone())
+            .or_else(|| inner.link.lease().server_id.clone())?;
+        Some(inner.tree.take_observed_runs(server))
+    }
+
+    pub fn restore_observed_runs(&self, saved: crate::tree::ObservedRuns, server: &str) {
+        self.inner.borrow_mut().tree.restore_observed_runs(saved, server);
     }
 
     /// Paste into `pane`, focused or not, while it is on show here; a pane
@@ -3177,8 +3201,37 @@ impl<P: Platform, L: Link> App<P, L> {
 
     /// A machine or tab has come on show, including one whose focus stayed put.
     pub fn mark_focused_program_status_seen(self: &Rc<Self>) {
-        let focused = self.inner.borrow().focused_pane;
+        let focused = self.chat_pane.get().map(|(pane, _)| pane).unwrap_or_else(|| self.inner.borrow().focused_pane);
         self.mark_seen(focused);
+    }
+
+    pub fn set_chat_pane(self: &Rc<Self>, pane: Option<(PaneId, bool)>) {
+        if self.chat_pane.replace(pane) != pane {
+            self.mark_focused_program_status_seen();
+        }
+    }
+
+    /// Mark the containing thread read and recent once its conversation is actually shown.
+    /// A fresh connection can publish chat history before its first session snapshot.
+    pub fn touch_loaded_chat(self: &Rc<Self>, pane: PaneId) -> bool {
+        let (thread, generation) = {
+            let inner = self.inner.borrow();
+            let Some(session) = &inner.tree.session else { return false };
+            if self.chat_pane.get() != Some((pane, true)) || inner.disconnected.is_some()
+                || inner.link.lease().server_id.as_ref() != Some(&session.server_id) {
+                return false;
+            }
+            (inner.tree.place_of_pane(pane).2, inner.link.connection_generation())
+        };
+        if let Some(thread) = thread {
+            let app = Rc::clone(self);
+            self.spawn(async move {
+                if app.inner.borrow().link.connection_generation() == generation {
+                    app.touch_thread(thread).await;
+                }
+            });
+        }
+        true
     }
 
     /// Tell the server a pane has been looked at, when a program in it left
@@ -3189,16 +3242,24 @@ impl<P: Platform, L: Link> App<P, L> {
             return;
         }
         let link = {
-            let inner = self.inner.borrow();
-            if inner.focused_pane != pane_id
-                || !inner.panes.contains_key(&pane_id)
-                || !inner.tree.has_unseen_result(pane_id)
-            {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disconnected.is_some() { return; }
+            let visible = match self.chat_pane.get() {
+                Some((chat, loaded)) => loaded && chat == pane_id,
+                None => !self.terminal_covered.get() && inner.focused_pane == pane_id && inner.panes.contains_key(&pane_id),
+            };
+            if !visible { return; }
+            if inner.tree.see_observed_run(pane_id) {
+                Self::notify(&inner);
+            }
+            if !inner.tree.has_unseen_result(pane_id) {
                 return;
             }
             inner.link.clone()
         };
+        let generation = link.connection_generation();
         self.platform.spawn(Box::pin(async move {
+            if link.connection_generation() != generation { return; }
             let pdu = Pdu::MarkProgramStatusSeen(codec::MarkProgramStatusSeen { pane_id });
             if let Err(err) = thinkterm_session::host::request(&link, pdu, |p| match p {
                 Pdu::UnitResponse(_) => Ok(()),
@@ -3968,7 +4029,11 @@ impl<P: Platform, L: Link> App<P, L> {
     /// Every Space with its projects and threads: the TUI's sidebar tree.
     pub fn tree_view(&self) -> crate::tree::TreeView {
         let inner = self.inner.borrow();
-        let mut tree = inner.tree.tree(inner.tab_id, &inner.workspace, Self::deleting(&inner));
+        let deleting = Self::deleting(&inner);
+        let mut tree = match self.chat_pane.get() {
+            Some((pane, _)) => inner.tree.tree_for_chat(pane, deleting),
+            None => inner.tree.tree(inner.tab_id, &inner.workspace, deleting),
+        };
         // What each thread runs, for the cards its row leads with.
         if let Some(cards) = Self::tab_icons(&inner) {
             let threads = tree
@@ -4017,11 +4082,7 @@ impl<P: Platform, L: Link> App<P, L> {
             match agents {
                 Ok(entries) => {
                     let mut inner = app.inner.borrow_mut();
-                    inner.tree.clear_agents();
-                    for e in entries {
-                        inner.tree.apply_agent(e.pane_id, Some(&e.status));
-                        inner.tree.record_agent_details(e.pane_id, &e.status.agent_id, &e.title);
-                    }
+                    inner.tree.replace_agents(entries);
                     inner.agents_known = true;
                 }
                 Err(err) => log::warn!("fetching agent statuses: {err:#}"),
@@ -8444,6 +8505,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 self.request_frame();
             }
         } else {
+            self.mark_focused_program_status_seen();
             self.request_frame();
         }
     }

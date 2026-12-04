@@ -78,7 +78,17 @@ final class AppSettings: ObservableObject {
     /// Threads, opens its chat (Codex, Pi, OpenCode) rather than its
     /// terminal; off, its chat button still does.
     @Published var chatFirst: Bool {
-        didSet { defaults.set(chatFirst, forKey: "chat.first") }
+        didSet {
+            defaults.set(chatFirst, forKey: "chat.first")
+            chatFirstAsked = true
+        }
+    }
+
+    /// Whether such a tap opens the chat or the terminal was chosen:
+    /// asked at the first tap on an agent with a chat (`ChatFirstAsk`), or
+    /// set here. Whoever had set it before it was asked is not asked.
+    @Published var chatFirstAsked: Bool {
+        didSet { defaults.set(chatFirstAsked, forKey: "chat.first.asked") }
     }
 
     /// How large the chat's text is: "s", "m", "l" or "xl".
@@ -216,6 +226,7 @@ final class AppSettings: ObservableObject {
         resizeMode = d.string(forKey: "resize.mode") ?? "auto"
         paneBars = d.object(forKey: "ui.panebars") as? Bool ?? true
         chatFirst = d.object(forKey: "chat.first") as? Bool ?? false
+        chatFirstAsked = d.object(forKey: "chat.first.asked") as? Bool ?? (d.object(forKey: "chat.first") != nil)
         chatText = d.string(forKey: "chat.text") ?? "m"
         chatReveal = d.string(forKey: "chat.reveal") ?? "stream"
         spaces = d.string(forKey: "ui.spaces") ?? "list"

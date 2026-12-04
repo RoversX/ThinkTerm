@@ -145,7 +145,7 @@ struct SpaceList: View {
     /// Moves on as any host's tree or connection changes: the head, the
     /// menu and the swipe read every host's.
     @StateObject private var watch = TreesWatch()
-    @State private var centeredDrawer = false
+    @State private var centeredTarget: ThreadScrollID?
     @State private var searching = false
     @State private var search = ThreadSearch()
     /// Folded projects, by id, the list over.
@@ -166,6 +166,9 @@ struct SpaceList: View {
     /// What the sheet left to do once it is gone: a rename asks for the
     /// name, which a sheet on its way out would not let show.
     @State private var afterSheet: (() -> Void)?
+    /// The first tap on an agent with a chat asks what such a tap opens
+    /// (`ChatFirstAsk`): the tap, held until it is answered.
+    @State private var chatAsk: (() -> Void)?
 
     private static let backdrop = Color.chromeBackdrop
     /// The header's row and the footer's, their padding included.
@@ -180,15 +183,22 @@ struct SpaceList: View {
         let entries = listedHosts(store)
         let made = live || place == .home
         let _ = watch.watch(made ? entries.compactMap { sessions.existing($0.id) } : [])
+        let active = made && place == .panel ? drawerSelection : nil
+        let chatPane = inFront?.chatWith?.pane
+        let centered = centeredTarget != nil && (chatPane == nil || centeredTarget == active?.target)
+        let selection = drawerOpen && !centered && !searching ? active : nil
+        let ready = chatPane == nil || selection?.space == inFront?.shownSpace?.id
         Group {
             if made {
                 ScrollViewReader { reader in
                     list(entries)
-                        .environment(\.drawerScrollHost, drawerOpen && !centeredDrawer && !searching ? inFront.map(ObjectIdentifier.init) : nil)
+                        .environment(\.sidebarSelection, place == .panel
+                            ? SidebarSelection(target: active?.target, center: ready && selection != nil) : nil)
                         .onPreferenceChange(DrawerThreadPreference.self) { target in
-                            guard drawerOpen, !centeredDrawer, let target else { return }
+                            guard drawerOpen, let target, ready, target == selection?.target,
+                                  target == drawerSelection?.target else { return }
                             reader.scrollTo(target, anchor: .center)
-                            centeredDrawer = true
+                            centeredTarget = target
                         }
                 }
             } else {
@@ -196,11 +206,41 @@ struct SpaceList: View {
             }
         }
         .performancePage(place == .home ? homePerformancePage : nil)
+        .onChange(of: selection, initial: true) { _, selection in
+            guard chatPane != nil, let selection else { return }
+            if selection.space != inFront?.shownSpace?.id { inFront?.setSpace(selection.space) }
+            if let project = selection.unfold { folded.remove("project:" + project) }
+        }
+        .onChange(of: chatPane) { centeredTarget = nil }
         .onChange(of: drawerOpen) { _, open in
-            if !open { centeredDrawer = false }
+            if !open { centeredTarget = nil }
         }
         .foregroundColor(.primary)
         .background(Self.backdrop.ignoresSafeArea())
+        .modifier(ChatFirstAsk(then: $chatAsk))
+    }
+
+    private struct DrawerSelection: Equatable {
+        let target: ThreadScrollID
+        let space: String
+        let unfold: String?
+    }
+
+    private var drawerSelection: DrawerSelection? {
+        guard let model = inFront, let tree = model.tree else { return nil }
+        let matches = tree.chat_pane == model.chatWith?.pane
+        let opened = model.chatWith?.thread
+        guard matches || opened != nil else { return nil }
+        for space in tree.spaces {
+            for project in space.projects {
+                if let thread = project.threads.first(where: { matches ? $0.selected : $0.id == opened }) {
+                    let inRepo = settings.byRepo && project.repo?.remote != nil
+                    return DrawerSelection(target: ThreadScrollID(host: ObjectIdentifier(model), thread: thread.id),
+                                           space: space.id, unfold: thread.pinned || inRepo ? nil : project.id)
+                }
+            }
+        }
+        return nil
     }
 
     /// The host on show: the sidebar's own, or the one looked at last.
@@ -441,13 +481,16 @@ struct SpaceList: View {
     /// A thread's row tapped, wherever it is listed: its agent's chat when
     /// chats come first, else the thread; then its host's terminal.
     private func openRow(_ on: UUID, _ model: TerminalModel, _ space: TreeSpace, _ project: TreeProject, _ thread: ThreadRow) {
+        if thread.chat != nil, !settings.chatFirstAsked {
+            chatAsk = { openRow(on, model, space, project, thread) }
+            return
+        }
         if settings.chatFirst, let chat = thread.chat {
             // Its agent's chat, over the terminal of the agent's pane; the
             // sidebar comes out over it as over the terminal. The thread is
             // read and recent all the same, as an opened one is.
             if !space.current { model.setSpace(space.id) }
-            model.sideClick("touch-thread", id: thread.id)
-            model.openChat(pane: chat.pane, agent: chat.agent, place: project.name + " · " + thread.name)
+            model.openChat(pane: chat.pane, agent: chat.agent, place: project.name + " · " + thread.name, thread: thread.id)
         } else {
             // Its terminal, in front: a chat over it goes.
             model.closeChat()
@@ -1088,8 +1131,13 @@ private struct ThreadScrollID: Hashable {
     var thread: String
 }
 
+private struct SidebarSelection {
+    let target: ThreadScrollID?
+    let center: Bool
+}
+
 private extension EnvironmentValues {
-    @Entry var drawerScrollHost: ObjectIdentifier? = nil
+    @Entry var sidebarSelection: SidebarSelection? = nil
 }
 
 /// The selected row reports itself once it is present in the drawer's layout.
@@ -1104,7 +1152,7 @@ private struct DrawerThreadPreference: PreferenceKey {
 /// the one on show. A tap opens it (`SpaceList.openRow`); a long press is
 /// its App's menu for it.
 private struct ThreadItem: View {
-    @Environment(\.drawerScrollHost) private var drawerScrollHost
+    @Environment(\.sidebarSelection) private var sidebarSelection
     @ObservedObject var model: TerminalModel
     var thread: ThreadRow
     var subtitle: String? = nil
@@ -1116,18 +1164,20 @@ private struct ThreadItem: View {
 
     var body: some View {
         let target = ThreadScrollID(host: ObjectIdentifier(model), thread: thread.id)
+        let selected = sidebarSelection.map { $0.target == target }
+            ?? (thread.selected && model.tree?.chat_pane == model.chatWith?.pane)
         SidebarRow(
             lead: AnyView(ThreadCards(core: model.core, icons: thread.icons ?? [], revision: model.iconsRevision)),
-            mark: AnyView(ThreadMark(status: thread.markStatus, dot: thread.dot, live: thread.live, size: 9)),
+            mark: AnyView(ThreadMark(status: thread.markStatus, dot: thread.markDot(selected: selected), live: thread.live, size: 9)),
             title: thread.name,
             subtitle: subtitle,
             dim: !thread.live,
-            selected: thread.selected,
+            selected: selected,
             action: open
         )
         .contextMenu { AppMenuItems(model: model, kind: "thread", id: thread.id) }
         .id(target)
-        .preference(key: DrawerThreadPreference.self, value: thread.selected && target.host == drawerScrollHost ? target : nil)
+        .preference(key: DrawerThreadPreference.self, value: selected && sidebarSelection?.center == true ? target : nil)
         .reorderRow(reorder?.list, model: model, kind: "thread", id: thread.id, group: reorder?.group ?? "", siblings: siblings)
     }
 }
@@ -1306,6 +1356,37 @@ private struct ListChores: View {
     }
 }
 
+/// Asked at the first tap on an agent a chat can be had with, on Threads
+/// or in the Agents list: whether such a tap opens its chat or its terminal
+/// from now on (`AppSettings.chatFirst`), and where that is changed after.
+/// `then` is the tap, held until answered, then gone on with.
+struct ChatFirstAsk: ViewModifier {
+    @Binding var then: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        content.alert(
+            tr("chat.ask.title"),
+            isPresented: Binding(get: { then != nil }, set: { if !$0 { then = nil } })
+        ) {
+            // Taken now: the alert may let go of `then` before a button's
+            // action runs.
+            let tap = then
+            Button(tr("chat.ask.chat")) { answer(true, tap) }
+            Button(tr("chat.ask.terminal")) { answer(false, tap) }
+        } message: {
+            Text(tr("chat.ask.body"))
+        }
+    }
+
+    private func answer(_ chat: Bool, _ tap: (() -> Void)?) {
+        let settings = AppSettings.shared
+        settings.chatFirst = chat
+        settings.chatFirstAsked = true
+        then = nil
+        tap?()
+    }
+}
+
 /// What the App asks of the user from a row's menu in a list -- a new
 /// name, a new project's folder, whether to delete a thread -- asked
 /// there, not later on the terminal's screen; that screen asks for itself
@@ -1403,6 +1484,7 @@ private final class TreesWatch: ObservableObject {
         subscription = Publishers.MergeMany(models.flatMap { model -> [AnyPublisher<Void, Never>] in
             [
                 model.$tree.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                model.$chatWith.map { $0?.pane }.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
                 model.$connection.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
                 model.$reconnecting.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
                 model.$pendingHostKey.map { $0 != nil }.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),

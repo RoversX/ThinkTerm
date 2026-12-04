@@ -90,9 +90,9 @@ pub fn snapshot() -> anyhow::Result<ThinkTermSessionState> {
                         materialized_workspace_name: thread.materialized_workspace_name.clone(),
                         is_pinned: thread.is_pinned,
                         is_unread: thread.is_unread,
-                        work_status: if thread.is_unread {
-                            ThinkTermSessionWorkStatus::FinishedUnseen
-                        } else if needs_attention {
+                        // Unread is a separate user flag. Agent results are
+                        // published through AgentStatusChanged and GetAgentStatuses.
+                        work_status: if needs_attention {
                             ThinkTermSessionWorkStatus::NeedsAttention
                         } else if running {
                             ThinkTermSessionWorkStatus::Running

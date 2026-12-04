@@ -12,6 +12,9 @@ struct RightPanel: View {
     var done: () -> Void
     @State private var face: Face = .agents
     @State private var room = EdgeInsets()
+    /// The first tap on an agent with a chat asks what such a tap opens
+    /// (`ChatFirstAsk`): the tap, held until it is answered.
+    @State private var chatAsk: (() -> Void)?
 
     enum Face: String, CaseIterable, Identifiable {
         case agents, snippets
@@ -37,6 +40,7 @@ struct RightPanel: View {
         .floatingBar(edge: .top, fading: Color.chromeBackdrop, scrim: true) { faces }
         .barRoom(.top, height: Self.headerHeight, $room)
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .modifier(ChatFirstAsk(then: $chatAsk))
     }
 
     /// Which panel: one piece of glass, the one on show lit.
@@ -112,12 +116,19 @@ struct RightPanel: View {
             trailing: chats ? AnyView(chatButton(row)) : nil,
             below: more ? AnyView(agentMore(row)) : nil
         ) {
-            if chats && AppSettings.shared.chatFirst {
-                model.openChat(row)
-            } else {
-                model.chromeClick("pane", pane: row.pane)
+            let open = {
+                if chats && AppSettings.shared.chatFirst {
+                    model.openChat(row)
+                } else {
+                    model.chromeClick("pane", pane: row.pane)
+                }
+                done()
             }
-            done()
+            if chats && !AppSettings.shared.chatFirstAsked {
+                chatAsk = open
+            } else {
+                open()
+            }
         }
         // The row is one element to VoiceOver: the fold is one of its
         // actions there.

@@ -140,6 +140,19 @@ internal fun TerminalModel.listReady() = connection.startsWith("pane ") && !(rec
 /// The Space a host's lists show: the one on show in its App.
 private fun TerminalModel.shownSpace(): TreeSpace? = tree?.spaces?.let { all -> all.firstOrNull { it.current } ?: all.firstOrNull() }
 
+private data class DrawerSelection(val thread: String, val space: String, val unfold: String?)
+
+private fun TreeView.drawerSelection(chat: TerminalModel.ChatTarget?, byRepo: Boolean): DrawerSelection? {
+    val matches = chatPane == chat?.pane
+    if (!matches && chat?.thread == null) return null
+    for (space in spaces) for (project in space.projects) {
+        val thread = project.threads.firstOrNull { if (matches) it.selected else it.id == chat?.thread } ?: continue
+        val inRepo = byRepo && project.repo?.remote != null
+        return DrawerSelection(thread.id, space.id, project.id.takeUnless { thread.pinned || inRepo })
+    }
+    return null
+}
+
 /// The threads the list shows: with the eye on, only the ones the Status
 /// panel has something in -- an agent, a program saying how it is doing.
 internal fun shownThread(thread: ThreadRow, agentsOnly: Boolean) = !agentsOnly || thread.agent
@@ -196,7 +209,8 @@ fun SpaceList(
     val settings = AppSettings.get(context)
     val entries = listedHosts(context, store)
     val model = host?.let { Sessions.existing(it.id) }
-    var centeredDrawer by remember(drawerOpen) { mutableStateOf(false) }
+    val chat = inFront?.chatWith
+    val chatPane = chat?.pane
     var searching by rememberSaveable(place) { mutableStateOf(false) }
     var query by rememberSaveable(place) { mutableStateOf("") }
     val backdrop = rememberLayerBackdrop()
@@ -211,6 +225,18 @@ fun SpaceList(
     val reposView = place == ListPlace.HOME && byRepo && settings.homeView == "repos"
     // Folded projects, by id, the list over.
     val folded = remember { mutableStateListOf<String>() }
+    val tree = inFront?.tree
+    val active = remember(tree, chat, byRepo) { tree?.drawerSelection(chat, byRepo) }
+    val chatThread = if (chat != null) active?.thread else null
+    var centeredDrawer by remember(drawerOpen, inFront, chatPane, chatThread) { mutableStateOf(false) }
+    val seekingRow = drawerOpen && !centeredDrawer && !searching
+    val selection = active.takeIf { seekingRow }
+    LaunchedEffect(selection, chatPane) {
+        if (inFront != null && selection != null && chatPane != null) {
+            if (selection.space != inFront.shownSpace()?.id) inFront.setSpace(selection.space)
+            selection.unfold?.let { folded.remove("project:" + it) }
+        }
+    }
 
     // Threads home reads every host's views, its rows on the screen or
     // not: the Space menu and a search name them all. A sidebar reads the
@@ -245,15 +271,21 @@ fun SpaceList(
         onOpen(on)
     }
 
+    // The first tap on an agent with a chat asks what such a tap opens.
+    var chatAsk by remember { mutableStateOf<(() -> Unit)?>(null) }
+
     fun openRow(on: Host, session: TerminalModel, space: TreeSpace, project: TreeProject, thread: ThreadRow) {
         val chat = thread.chat
+        if (chat != null && !settings.chatFirstAsked) {
+            chatAsk = { openRow(on, session, space, project, thread) }
+            return
+        }
         if (settings.chatFirst && chat != null) {
             // Its agent's chat, over the terminal of the agent's pane; back
             // from it brings out the sidebar, as from the terminal. The
             // thread is read and recent all the same, as an opened one is.
             if (!space.current) session.setSpace(space.id)
-            session.sideClick("touch-thread", thread.id)
-            session.openChat(chat.pane, chat.agent, project.name + " · " + thread.name)
+            session.openChat(chat.pane, chat.agent, project.name + " · " + thread.name, thread.id)
         } else {
             // Its terminal, in front: a chat over it goes.
             session.closeChat()
@@ -342,10 +374,10 @@ fun SpaceList(
             val listHost = entries.firstOrNull { it.id == keyHost }
             val listModel = listHost?.let { Sessions.existing(it.id) }
             val listState = rememberLazyListState()
-            val seeking = drawerOpen && !centeredDrawer && !searching && key == shownKey
+            val seeking = selection != null && key == shownKey && (chatPane == null || keySpace == selection.space)
             var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
-            var selectedRow by remember(seeking) { mutableStateOf<LayoutCoordinates?>(null) }
-            LaunchedEffect(seeking, viewport, selectedRow) {
+            var selectedRow by remember(seeking, selection) { mutableStateOf<LayoutCoordinates?>(null) }
+            LaunchedEffect(seeking, selection, viewport, selectedRow) {
                 val list = viewport ?: return@LaunchedEffect
                 val row = selectedRow ?: return@LaunchedEffect
                 if (seeking && list.isAttached && row.isAttached) {
@@ -397,8 +429,9 @@ fun SpaceList(
                 item(key = "list") {
                     CompositionLocalProvider(
                         LocalRowGlass provides groundGlass,
-                        LocalDrawerThreadModifier provides { rowModel ->
-                            if (seeking && rowModel === inFront) Modifier.onGloballyPositioned { selectedRow = it }
+                        LocalSidebarSelection provides if (place == ListPlace.PANEL) SidebarSelection(inFront, active?.thread) else null,
+                        LocalDrawerThreadModifier provides { rowModel, threadId ->
+                            if (seeking && rowModel === inFront && threadId == selection.thread) Modifier.onGloballyPositioned { selectedRow = it }
                             else Modifier
                         },
                     ) {
@@ -535,6 +568,33 @@ fun SpaceList(
             onOpen = ::toTerminal,
         ) { picking = false }
     }
+    chatAsk?.let { again ->
+        ChatFirstAsk(settings, onDismiss = { chatAsk = null }) {
+            chatAsk = null
+            again()
+        }
+    }
+}
+
+/// Asked at the first tap on an agent a chat can be had with, on Threads or
+/// in the Agents list: whether such a tap opens its chat or its terminal
+/// from now on (`AppSettings.chatFirst`), and where that is changed after.
+/// `then` goes on with the tap, as answered; put aside, nothing opens, and
+/// the next such tap asks again.
+@Composable
+internal fun ChatFirstAsk(settings: AppSettings, onDismiss: () -> Unit, then: () -> Unit) {
+    fun answer(chat: Boolean) {
+        settings.chatFirst = chat
+        settings.chatFirstAsked = true
+        then()
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("chat.ask.title")) },
+        text = { Text(tr("chat.ask.body")) },
+        confirmButton = { TextButton(onClick = { answer(true) }) { Text(tr("chat.ask.chat")) } },
+        dismissButton = { TextButton(onClick = { answer(false) }) { Text(tr("chat.ask.terminal")) } },
+    )
 }
 
 /// The key of Threads home's view of every computer's repositories, in
@@ -1211,7 +1271,15 @@ private fun ProjectItem(
 }
 
 // A repository group can contain selected rows from several hosts.
-private val LocalDrawerThreadModifier = compositionLocalOf<(TerminalModel) -> Modifier> { { Modifier } }
+private val LocalDrawerThreadModifier = compositionLocalOf<(TerminalModel, String) -> Modifier> { { _, _ -> Modifier } }
+
+private data class SidebarSelection(val host: TerminalModel?, val id: String?)
+private val LocalSidebarSelection = compositionLocalOf<SidebarSelection?> { null }
+
+@Composable
+private fun ThreadRow.selectedInList(model: TerminalModel): Boolean =
+    LocalSidebarSelection.current?.let { it.host === model && it.id == id }
+        ?: (selected && model.tree?.chatPane == model.chatWith?.pane)
 
 @Composable
 private fun ThreadItem(
@@ -1231,15 +1299,16 @@ private fun ThreadItem(
     LaunchedEffect(carried) { if (carried) menu = false }
     if (reorder != null) DisposableEffect(reorder.first, thread.id) { onDispose { reorder.first.forget("thread", thread.id) } }
     val movable = reorder?.let { (list, group) -> list.row("thread", thread.id, group) } ?: Modifier
-    Box((if (thread.selected) LocalDrawerThreadModifier.current(model) else Modifier).then(movable)) {
+    val selected = thread.selectedInList(model)
+    Box((if (selected) LocalDrawerThreadModifier.current(model, thread.id) else Modifier).then(movable)) {
         HomeRow(
             lead = { ThreadCards(model.core, thread.icons, 30.dp, dark) },
-            mark = { ThreadMark(thread.markStatus, thread.dot, thread.live, 9.dp, dark) },
+            mark = { ThreadMark(thread.markStatus, thread.markDot(selected), thread.live, 9.dp, dark) },
             title = thread.name,
             subtitle = subtitle,
             depth = depth,
             dim = !thread.live,
-            selected = thread.selected,
+            selected = selected,
             onLongClick = { menu = true },
             rowModifier = reorder?.let { (list, group) -> list.moves("thread", thread.id, group) } ?: Modifier,
             onClick = onClick,
@@ -1276,7 +1345,7 @@ private fun ReorderGhost(reorder: Reorder, model: TerminalModel, space: TreeSpac
             "thread" -> space.projects.firstNotNullOfOrNull { p -> p.threads.firstOrNull { it.id == held.id } }?.let { thread ->
                 HomeRow(
                     lead = { ThreadCards(model.core, thread.icons, 30.dp, dark) },
-                    mark = { ThreadMark(thread.markStatus, thread.dot, thread.live, 9.dp, dark) },
+                    mark = { ThreadMark(thread.markStatus, thread.markDot(thread.selectedInList(model)), thread.live, 9.dp, dark) },
                     title = thread.name,
                     dim = !thread.live,
                 ) {}

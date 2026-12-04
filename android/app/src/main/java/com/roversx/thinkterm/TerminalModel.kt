@@ -952,7 +952,7 @@ class TerminalModel(
 
     /// Whom the chat on show is with: the pane, the agent as its detection
     /// names it, and where it is ("Project · Thread").
-    data class ChatTarget(val pane: Int, val agent: String, val place: String)
+    data class ChatTarget(val pane: Int, val agent: String, val place: String, val thread: String?)
 
     /// The chat on show, over the terminal of its agent's pane; null when
     /// none is (`chat` is null too until its first view comes).
@@ -975,13 +975,18 @@ class TerminalModel(
     /// Show `row`'s agent as a chat. The terminal under it goes to the
     /// agent's pane first, as a tap on the row always did: the chat's
     /// terminal button shows that terminal.
-    fun openChat(row: AgentRow) = openChat(row.pane, row.agentId, row.place.ifEmpty { row.name })
+    fun openChat(row: AgentRow) = openChat(row.pane, row.agentId, row.place.ifEmpty { row.name }, row.thread)
 
     /// Show the agent in `pane` as a chat, in place of one on show.
-    fun openChat(pane: Int, agent: String, place: String) {
+    fun openChat(pane: Int, agent: String, place: String, thread: String? = null) {
         // Files picked for another chat are not for this one.
         if (chatWith?.let { it.pane != pane || it.agent != agent || agent == "soul" } == true) {
             parkChatFiles(chat)
+        }
+        if (!drawingHeld.getAndSet(true)) {
+            main.removeCallbacks(statsTick)
+            core.setTerminalCovered(true)
+            wakeForFrame()
         }
         chromeClick("pane", pane = pane)
         chat = null
@@ -995,12 +1000,7 @@ class TerminalModel(
         chatSubscription++
         chatRevision = 0
         snapshotRequested = false
-        chatWith = ChatTarget(pane, agent, place.ifEmpty { agent })
-        if (!drawingHeld.getAndSet(true)) {
-            main.removeCallbacks(statsTick)
-            core.setTerminalCovered(true)
-            wakeForFrame()
-        }
+        chatWith = ChatTarget(pane, agent, place.ifEmpty { agent }, thread)
         core.chatSubscribe(pane.toUInt(), agent, chatSubscription.toULong())
     }
 
@@ -1676,6 +1676,7 @@ class TerminalModel(
                     main.post { if (background != color) background = color }
                 }
                 "link" -> main.post { linkIs(down = value == "down") }
+                "chat_closed" -> main.post { if (chatSubscription == value.toLongOrNull()) closeChat() }
                 "via" -> main.post { reachedVia = value.ifEmpty { null } }
                 "chat_picture" -> {
                     // Each small picture once, decoded here, off the screen's thread.

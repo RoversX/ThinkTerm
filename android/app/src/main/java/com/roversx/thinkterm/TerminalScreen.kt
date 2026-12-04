@@ -410,6 +410,7 @@ fun TerminalScreen(
                                 onLeave = { onBack() },
                                 onHost = onHost,
                                 overviewOn = overviewShown,
+                                drawerOpen = model.chatWith != null,
                             )
                         }
                         Box(Modifier.width(1.dp).fillMaxHeight().background(ink.copy(alpha = 0.08f)))

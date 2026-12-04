@@ -350,6 +350,7 @@ struct ChatSession {
     model: ChatModel,
     subscription: Option<u64>,
     revision: u64,
+    touch_pending: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -462,6 +463,7 @@ struct State {
     /// is on: handed to the next App on that server, which puts it back
     /// when it leaves it (`App::one_pane_zoomed`).
     one_pane_zoomed: Option<(String, (thinkterm_proto::TabId, thinkterm_proto::PaneId))>,
+    observed_runs: Option<thinkterm_web::tree::ObservedRuns>,
     /// The shell's preferences, applied to each App as it is made.
     settings: Vec<(String, String)>,
     /// The chosen scheme's colours as JSON, applied to every App made.
@@ -635,6 +637,7 @@ impl State {
             upload_panes: Default::default(),
             upload_hosts: Default::default(),
             one_pane_zoomed: None,
+            observed_runs: None,
             settings: Vec::new(),
             palette: None,
             fallback: None,
@@ -765,6 +768,7 @@ impl State {
             return;
         }
         self.views_dirty.set(false);
+        self.touch_loaded_chat();
         self.screen_dirty = false;
         self.views_made = now;
         let views = (views_dirty && self.views_read.load(Ordering::Relaxed)).then(|| self.view_set());
@@ -806,6 +810,9 @@ impl State {
             self.layout_polled = Instant::now();
             let said = if down { "down" } else { "up" };
             self.notify.on_published("link".into(), said.into());
+            if !down && self.app.is_some() {
+                self.resume_chat();
+            }
         }
     }
 
@@ -920,6 +927,7 @@ impl State {
         if matches!(cmd, ChatCmd::Open { .. } | ChatCmd::Close) { self.end_submission(false); }
         match cmd {
             ChatCmd::Open { pane, agent, subscription } => {
+                self.views_dirty.set(true);
                 if let Some(chat) = self.chat.take() {
                     self.keep_chat(chat);
                 }
@@ -939,6 +947,7 @@ impl State {
                             model,
                             subscription,
                             revision: 0,
+                            touch_pending: true,
                         });
                         self.chat_send_held();
                     }
@@ -953,6 +962,7 @@ impl State {
                             model,
                             subscription,
                             revision: 0,
+                            touch_pending: true,
                         });
                         self.chat_connect();
                     }
@@ -965,6 +975,8 @@ impl State {
                 }
             }
             ChatCmd::Close => {
+                if let Some(app) = &self.app { app.set_chat_pane(None); }
+                self.views_dirty.set(true);
                 self.chat_owed = None;
                 if let Some(chat) = self.chat.take() {
                     self.keep_chat(chat);
@@ -1045,6 +1057,15 @@ impl State {
     /// an opening of its own, which lines of any before do not count in.
     fn chat_connect(&mut self) {
         let back = self.coming_back();
+        let server = self.attached_chat_server();
+        if self.link.is_some() && server.is_none() {
+            // The SSH transport can be up before the mux handshake identifies the server.
+            if let Some(chat) = &mut self.chat { chat.model.lost(); }
+            return;
+        }
+        if let Some(server) = server.as_deref() {
+            if !self.bind_chat_server(server) { return; }
+        }
         let Some(chat) = self.chat.as_mut() else {
             return;
         };
@@ -1061,12 +1082,35 @@ impl State {
         chat.model.reconnecting();
         let opened = self.link.as_ref().is_some_and(|link| link.chat_open(chat.pane, chat.generation));
         if !opened {
-            // The connection's return opens it (`Net::Connected`).
+            // The next successful mux handshake opens it again.
             if back {
                 chat.model.lost();
             } else {
                 chat.model.ended(false, "not connected");
             }
+        }
+    }
+
+    /// Pane numbers belong to one running mux. An SSH address can be edited or its mux restarted.
+    fn bind_chat_server(&mut self, server: &str) -> bool {
+        let Some(chat) = &mut self.chat else { return false };
+        if chat.server.as_deref().is_some_and(|prior| prior != server) {
+            let subscription = chat.subscription;
+            self.chat_cmd(ChatCmd::Close);
+            if let Some(subscription) = subscription {
+                self.notify.on_published("chat_closed".into(), subscription.to_string());
+            }
+            return false;
+        }
+        if chat.server.is_none() { chat.server = Some(server.to_owned()); }
+        true
+    }
+
+    fn resume_chat(&mut self) {
+        if self.chat.is_some() {
+            self.chat_redial_at = None;
+            self.chat_connect();
+            self.publish_chat();
         }
     }
 
@@ -1106,7 +1150,7 @@ impl State {
 
     /// The connection the chat's channel went over went: said as
     /// reconnecting while the connection comes back by itself; the chat
-    /// opens again with it (`Net::Connected`).
+    /// opens after the mux handshake confirms its server.
     fn chat_cut(&mut self, reason: &str) {
         self.chat_redial_at = None;
         self.forget_kept_channels();
@@ -1158,7 +1202,15 @@ impl State {
     /// The server the chats are of: the App's, or with it gone (the
     /// connection down) the one last heard from.
     fn chat_server(&self) -> Option<String> {
-        self.app.as_ref().and_then(|app| app.server_id()).or_else(|| self.agents_server.clone())
+        self.attached_chat_server().or_else(|| self.agents_server.clone())
+    }
+
+    fn attached_chat_server(&self) -> Option<String> {
+        if self.app.as_ref().is_some_and(|app| !app.connected())
+            || (self.app.is_none() && matches!(self.conn, Conn::Connecting | Conn::Attaching)) {
+            return None;
+        }
+        self.link.as_ref().filter(|link| link.is_open())?.lease().server_id.clone()
     }
 
     /// Keep a chat left, for a while, in place of one kept for its pane --
@@ -1269,7 +1321,7 @@ impl State {
     /// phone was away (in the background, on another network) it may be
     /// gone without having said so, and the chat's channel would wait on it
     /// in vain. A dead one is found in seconds and dialled again, and the
-    /// chat opens again on the new one (`Net::Connected`).
+    /// chat opens again after the new connection identifies its server.
     fn probe_for_chat(&self) {
         if let Some(link) = &self.link {
             link.probe();
@@ -1375,6 +1427,10 @@ impl State {
     fn publish_chat_change(&mut self, change: ViewChange) {
         self.chat_owed = None;
         self.chat_made = Instant::now();
+        if let (Some(app), Some(chat)) = (&self.app, &self.chat) {
+            app.set_chat_pane(Some((chat.pane as usize, chat.model.history_ready())));
+        }
+        self.touch_loaded_chat();
         if let Some(chat) = self.chat.as_mut() {
             chat.revision += 1;
             if let (Some(subscription), ViewChange::LastReply) = (chat.subscription, change) {
@@ -1407,6 +1463,14 @@ impl State {
         if let Some(change) = self.chat_owed {
             if self.chat_made.elapsed() >= CHAT_EVERY {
                 self.publish_chat_change(change);
+            }
+        }
+    }
+
+    fn touch_loaded_chat(&mut self) {
+        if let (Some(app), Some(chat)) = (&self.app, &mut self.chat) {
+            if chat.touch_pending && chat.model.history_ready() && self.platform.shown() {
+                chat.touch_pending = !app.touch_loaded_chat(chat.pane as usize);
             }
         }
     }
@@ -1502,7 +1566,6 @@ impl State {
                 // Asked for (not a redial, which `connect` makes): no word
                 // will come of the agents now, so none is left waiting.
                 self.forget_agents();
-                self.agents_server = None;
             }
             Cmd::Net { serial, dial, net } => self.on_net(serial, dial, net),
             Cmd::Dialed { serial, outcome } => self.on_dialed(serial, outcome),
@@ -2215,6 +2278,7 @@ impl State {
             link.shutdown();
         }
         if let Some(app) = self.app.take() {
+            self.observed_runs = app.take_observed_runs();
             // A tab it zoomed for want of room is the next App's to put
             // back, should that be on the same server.
             self.one_pane_zoomed = app.one_pane_zoomed().zip(app.server_id()).map(|(zoomed, server)| (server, zoomed));
@@ -2436,11 +2500,6 @@ impl State {
                 // A chat on show lost its channel with the last connection,
                 // and the chats left theirs.
                 self.forget_kept_channels();
-                if self.chat.is_some() {
-                    self.chat_redial_at = None;
-                    self.chat_connect();
-                    self.publish_chat();
-                }
             }
             Net::ChatLine { generation, line } => {
                 if let Some(chat) = self.chat.as_mut().filter(|chat| chat.generation == generation) {
@@ -2760,6 +2819,9 @@ impl State {
             server_version: attached.server_version.clone(),
         });
         app.set_terminal_covered(self.terminal_covered);
+        if let Some(runs) = self.observed_runs.take() {
+            app.restore_observed_runs(runs, &attached.server_id);
+        }
         host.events.set_wake(app.wake());
         {
             let platform = Rc::clone(&app.platform);
@@ -2823,6 +2885,7 @@ impl State {
             attached.pane_id, attached.tab_id, attached.server_version, attached.server_id
         ));
         self.app = Some(app);
+        self.resume_chat();
         if self.target.is_none() || self.terminal_covered {
             self.finish_idle_uploads();
         }
@@ -3178,6 +3241,13 @@ mod tests {
         state_with(&Arc::default(), true)
     }
 
+    fn chat_link(state: &mut State) -> tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out> {
+        let (link, wire) = crate::link::test_link_open();
+        link.lease_mut().server_id = Some("server-a".into());
+        state.link = Some(link);
+        wire
+    }
+
     fn state_with(changes: &Arc<std::sync::atomic::AtomicUsize>, views_read: bool) -> State {
         let (tx, _) = std::sync::mpsc::channel();
         State::new(
@@ -3320,8 +3390,7 @@ mod tests {
         use crate::ssh::Out;
         use thinkterm_agent_chat::Ev;
         let mut state = state();
-        let (link, mut wire) = crate::link::test_link_open();
-        state.link = Some(link);
+        let mut wire = chat_link(&mut state);
         let open = || ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: None };
         state.chat_cmd(open());
         let bind = |state: &mut State, id: &str| {
@@ -3370,8 +3439,7 @@ mod tests {
     fn streamed_replies_coalesce_and_resync_on_the_current_subscription() {
         use serde_json::{json, Value};
         let mut state = state();
-        let (link, _commands) = crate::link::test_link_open();
-        state.link = Some(link);
+        let _commands = chat_link(&mut state);
         let (sent, publications) = std::sync::mpsc::channel();
         state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(sent) });
         let receive = |key: &str| {
@@ -3512,12 +3580,53 @@ mod tests {
     }
 
     #[test]
+    fn reopening_chat_waits_for_the_mux_and_rejects_a_reused_pane_number() {
+        use crate::ssh::Out;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let (sent, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(sent) });
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "pi".into(), subscription: Some(4) });
+        let original = state.chat.as_ref().unwrap().generation;
+        assert_eq!(state.chat.as_ref().unwrap().server.as_deref(), Some("server-a"));
+
+        state.conn = Conn::Attaching;
+        state.on_net(state.link_serial, 0, Net::Connected { via: None });
+        state.chat_cmd(ChatCmd::Retry);
+        assert_eq!(state.chat.as_ref().unwrap().generation, original);
+        state.conn = Conn::Ready;
+        state.resume_chat();
+        assert!(state.chat.as_ref().unwrap().generation > original);
+
+        while wire.try_recv().is_ok() {}
+        state.link.as_ref().unwrap().lease_mut().server_id = Some("server-b".into());
+        state.resume_chat();
+        assert!(state.chat.is_none());
+        assert!(publications.try_iter().any(|(key, value)| key == "chat_closed" && value == "4"));
+        assert!(!std::iter::from_fn(|| wire.try_recv().ok()).any(|out| matches!(out, Out::ChatOpen { .. })));
+    }
+
+    #[test]
+    fn switching_chat_refreshes_sidebar_selection_without_a_terminal_event() {
+        let mut state = state();
+        for pane in [3, 4] {
+            state.views_dirty.set(false);
+            state.chat_cmd(ChatCmd::Open { pane, agent: "pi".into(), subscription: Some(pane.into()) });
+            assert!(state.views_dirty.get());
+            assert_eq!(state.chat.as_ref().unwrap().pane, pane);
+        }
+        state.views_dirty.set(false);
+        state.chat_cmd(ChatCmd::Close);
+        assert!(state.views_dirty.get());
+        assert!(state.chat.is_none());
+    }
+
+    #[test]
     fn a_chat_left_keeps_its_channel_a_while_and_comes_back_on_it() {
         use crate::ssh::Out;
         use thinkterm_agent_chat::Ev;
         let mut state = state();
-        let (link, mut sent) = crate::link::test_link_open();
-        state.link = Some(link);
+        let mut sent = chat_link(&mut state);
         let mut out = || {
             let mut all = Vec::new();
             while let Ok(one) = sent.try_recv() {
@@ -3831,9 +3940,7 @@ mod tests {
 
         for eviction in ["memory warning", "capacity", "expiry"] {
             let mut state = state();
-            let (link, mut wire) = crate::link::test_link_open();
-            state.link = Some(link);
-            state.agents_server = Some("server-a".into());
+            let mut wire = chat_link(&mut state);
             let open = |state: &mut State, pane, agent: &str| state.chat_cmd(ChatCmd::Open {
                 pane, agent: agent.into(), subscription: None,
             });
@@ -3863,9 +3970,9 @@ mod tests {
             state.handle(Cmd::MemoryWarning);
             assert!(state.chats_kept.is_empty());
             // The same pane number on another server or with another agent cannot take the sends.
-            state.agents_server = Some("server-b".into());
+            state.link.as_ref().unwrap().lease_mut().server_id = Some("server-b".into());
             open(&mut state, 3, "pi");
-            state.agents_server = Some("server-a".into());
+            state.link.as_ref().unwrap().lease_mut().server_id = Some("server-a".into());
             open(&mut state, 3, "codex");
             assert_eq!(state.pending_sends.len(), 1);
             open(&mut state, 3, "pi");

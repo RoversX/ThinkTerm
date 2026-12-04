@@ -174,6 +174,7 @@ struct PaneRef: Decodable, Hashable, Identifiable {
 /// The tree whole, every Space with its projects and threads: `App::tree_view`.
 struct TreeView: Decodable, Hashable {
     var spaces: [TreeSpace]
+    var chat_pane: Int?
 }
 
 struct TreeSpace: Decodable, Hashable, Identifiable {
@@ -343,6 +344,13 @@ struct ThreadRow: Decodable, Hashable, Identifiable {
 
     /// The status word its mark is drawn for (`threadMark`).
     var markStatus: String { failed == true ? "Failed" : status }
+
+    func markDot(selected: Bool) -> String {
+        if selected { return "Active" }
+        if unread { return "Unread" }
+        if pinned { return "Pinned" }
+        return live ? "Open" : "Quiet"
+    }
 }
 
 /// An agent a thread's row opens the chat of: its pane, and the agent as

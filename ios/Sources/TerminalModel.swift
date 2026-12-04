@@ -918,6 +918,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         switch key {
         case "screen_changed":
             wakeLink()
+        case "chat_closed":
+            guard let subscription = UInt64(value) else { return }
+            DispatchQueue.main.async {
+                if self.chatSubscription == subscription { self.closeChat() }
+            }
         case "bg":
             guard let color = Color(hex: value) else { return }
             DispatchQueue.main.async {
@@ -1222,6 +1227,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let pane: Int
         let agent: String
         let place: String
+        let thread: String?
     }
 
     /// The chat on show, over the terminal of its agent's pane; nil when
@@ -1273,15 +1279,17 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// agent's pane first, as a tap on the row always did: the chat's
     /// terminal button shows that terminal.
     func openChat(_ row: AgentRow) {
-        openChat(pane: row.pane, agent: row.agent_id, place: row.place.isEmpty ? row.name : row.place)
+        openChat(pane: row.pane, agent: row.agent_id, place: row.place.isEmpty ? row.name : row.place, thread: row.thread)
     }
 
     /// Show the agent in `pane` as a chat, in place of one on show.
-    func openChat(pane: Int, agent: String, place: String) {
+    func openChat(pane: Int, agent: String, place: String, thread: String? = nil) {
         // Files picked for another chat are not for this one.
         if let shown = chatWith, shown.pane != pane || shown.agent != agent || agent == "soul" {
             parkChatFiles(chatFeed.chat)
         }
+        drawingHeld.set()
+        core.setTerminalCovered(covered: true)
         chromeClick("pane", pane: pane)
         chatSubscription += 1
         chatSnapshotRequested = false
@@ -1293,10 +1301,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatFeed.fileOpen = nil
         chatFileAsked = [:]
         chatShownKept = []
-        chatWith = ChatTarget(pane: pane, agent: agent, place: place)
+        chatWith = ChatTarget(pane: pane, agent: agent, place: place, thread: thread)
         core.chatSubscribe(pane: UInt32(pane), agent: agent, subscription: chatSubscription)
-        drawingHeld.set()
-        core.setTerminalCovered(covered: true)
         if heldFrames == nil {
             heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }

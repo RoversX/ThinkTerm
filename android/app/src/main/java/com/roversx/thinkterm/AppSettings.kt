@@ -95,7 +95,11 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     /// A tap on an agent in the Agents list, or on a thread one runs in on
     /// Threads, opens its chat (Codex, Pi, OpenCode) rather than its
     /// terminal; off, its chat button still does.
-    var chatFirst by pref("chat.first", false)
+    var chatFirst by pref("chat.first", false) { chatFirstAsked = true }
+    /// Whether such a tap opens the chat or the terminal was chosen:
+    /// asked at the first tap on an agent with a chat (`ChatFirstAsk`), or
+    /// set here. Whoever had set it before it was asked is not asked.
+    var chatFirstAsked by pref("chat.first.asked", prefs.contains("chat.first"))
     /// How large the chat's text is: "s", "m", "l" or "xl".
     var chatText by pref("chat.text", "m")
     /// How a reply shows while the agent writes it: "stream", growing as it

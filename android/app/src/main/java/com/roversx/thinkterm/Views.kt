@@ -127,7 +127,7 @@ data class ThreadTab(
 data class PaneRef(val pane: Int, val title: String)
 
 /// The tree whole, every Space with its projects and threads: `App::tree_view`.
-data class TreeView(val spaces: List<TreeSpace>)
+data class TreeView(val spaces: List<TreeSpace>, val chatPane: Int? = null)
 
 data class TreeSpace(val id: String, val name: String, val current: Boolean, val projects: List<TreeProject>)
 
@@ -212,6 +212,14 @@ data class ThreadRow(
 ) {
     /// The status word its mark is drawn for (`threadMark`).
     val markStatus: String get() = if (failed) "Failed" else status
+
+    fun markDot(selected: Boolean): String = when {
+        selected -> "Active"
+        unread -> "Unread"
+        pinned -> "Pinned"
+        live -> "Open"
+        else -> "Quiet"
+    }
 }
 
 /// An agent a thread's row opens the chat of: its pane, and the agent as
@@ -360,7 +368,8 @@ object Views {
                         )
                     },
                 )
-            }
+            },
+            chatPane = if (root.isNull("chat_pane")) null else root.getInt("chat_pane"),
         )
     }
 

@@ -121,6 +121,8 @@ private val ORDER = listOf("blocked", "error", "working", "done", "idle", "unkno
 @Composable
 private fun Agents(model: TerminalModel, dark: Boolean, done: () -> Unit) {
     val rows = model.agents?.rows ?: emptyList()
+    // The first tap on an agent with a chat asks what such a tap opens.
+    var chatAsk by remember { mutableStateOf<(() -> Unit)?>(null) }
     Column {
         if (rows.isEmpty()) {
             Text(
@@ -164,14 +166,23 @@ private fun Agents(model: TerminalModel, dark: Boolean, done: () -> Unit) {
                     }) else null,
                     below = if (more) ({ AgentMore(model, row, dark) }) else null,
                 ) {
-                    if (row.chat && model.settings.chatFirst) {
-                        model.openChat(row)
-                    } else {
-                        model.chromeClick("pane", pane = row.pane)
+                    val open = {
+                        if (row.chat && model.settings.chatFirst) {
+                            model.openChat(row)
+                        } else {
+                            model.chromeClick("pane", pane = row.pane)
+                        }
+                        done()
                     }
-                    done()
+                    if (row.chat && !model.settings.chatFirstAsked) chatAsk = open else open()
                 }
             }
+        }
+    }
+    chatAsk?.let { again ->
+        ChatFirstAsk(model.settings, onDismiss = { chatAsk = null }) {
+            chatAsk = null
+            again()
         }
     }
 }

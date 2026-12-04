@@ -131,6 +131,9 @@ pub struct Chat {
     /// what is held goes only then, so that what the history shows arrived
     /// already is not sent twice.
     history_seen: bool,
+    /// This channel has supplied the displayed history. A greeting that only
+    /// updates its title can arrive without another history snapshot.
+    history_loaded: bool,
     /// When the agent took what was said here (unix seconds), its turn not
     /// begun yet: shown as on its way meanwhile, for a while at most.
     taken_at: Option<u64>,
@@ -717,6 +720,7 @@ impl Chat {
                 // pane, is not sure to be it -- left for the person to send.
                 if guessed || (self.protocol != 0 && agent != self.agent) {
                     self.give_up("the conversation changed");
+                    self.history_loaded = false;
                 }
                 self.history_seen = false;
                 self.agent = agent;
@@ -765,6 +769,7 @@ impl Chat {
                 if reset {
                     self.evicted_user_ids.clear();
                     self.history_seen = true;
+                    self.history_loaded = true;
                     self.items = items;
                     let held: HashSet<&str> = self.items.iter().map(Item::id).collect();
                     self.stand_ins.retain(|id, _| held.contains(id.as_str()));
@@ -904,6 +909,7 @@ impl Chat {
     /// has no bridge (an older one).
     pub fn ended(&mut self, missing: bool, reason: &str) {
         self.give_up(reason);
+        self.history_loaded = false;
         self.taken_at = None;
         if missing {
             self.problem = Some((Some(Need::Bridge), reason.to_string()));
@@ -924,6 +930,7 @@ impl Chat {
         self.unsure("the connection dropped");
         self.taken_at = None;
         self.history_seen = false;
+        self.history_loaded = false;
         self.problem = None;
         self.state = None;
         self.asks.clear();
@@ -962,6 +969,7 @@ impl Chat {
         self.last_sent = None;
         self.taken_at = None;
         self.history_seen = false;
+        self.history_loaded = false;
         self.problem = None;
         self.state = None;
         self.asks.clear();
@@ -1343,6 +1351,11 @@ impl Chat {
     /// The agent can be spoken to now: greeted, and nothing wrong.
     pub fn connected(&self) -> bool {
         self.problem.is_none() && self.state.is_some()
+    }
+
+    /// The current channel has delivered the conversation, including an empty one.
+    pub fn history_ready(&self) -> bool {
+        self.connected() && self.history_loaded
     }
 
     /// Something said while it works goes into the turn under way. Claude
@@ -3733,6 +3746,25 @@ mod tests {
         assert_eq!(chat.view().notice.and_then(|notice| notice.kept), Some("/compact".to_string()));
         assert!(chat.sending("/etc/hosts is wrong", &[]).is_some());
         assert!(chat.sending("$HOME is unset", &[]).is_some());
+    }
+
+    #[test]
+    fn opening_or_failing_a_chat_does_not_mean_its_history_was_shown() {
+        let mut chat = Chat::new(7, "pi");
+        let hello = || Ev::Hello { protocol: 3, agent: "pi".into(), title: None, guessed: false };
+        chat.apply(hello());
+        assert!(!chat.history_ready());
+        chat.ended(true, "bridge missing");
+        assert!(!chat.history_ready());
+        chat.reconnecting();
+        chat.apply(hello());
+        chat.apply(Ev::History { items: vec![], more: false, reset: true });
+        assert!(chat.history_ready());
+        chat.apply(Ev::Hello { protocol: 3, agent: "pi".into(), title: Some("new title".into()), guessed: false });
+        assert!(chat.history_ready());
+        assert!(!chat.history_seen, "sending still waits for the history after a greeting");
+        chat.lost();
+        assert!(!chat.history_ready());
     }
 
     #[test]

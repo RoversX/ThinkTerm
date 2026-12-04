@@ -10,7 +10,7 @@
 
 use codec::{ListPanesResponse, ThinkTermSessionState, ThinkTermSessionThread, ThinkTermTree, TreeOp};
 use std::collections::{HashMap, HashSet};
-use thinkterm_proto::{AgentState, AgentStatus, PaneId, ProgramReport, TabId, WindowId};
+use thinkterm_proto::{AgentState, AgentStatus, PaneId, ProgramReport, ProgramReportState, TabId, WindowId};
 use thinkterm_tab_icons::look::{self, Mark, Tone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -128,6 +128,9 @@ pub struct ThreadChat {
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct TreeView {
     pub spaces: Vec<TreeSpace>,
+    /// Which conversation this selection belongs to while a chat covers the terminal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_pane: Option<PaneId>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -160,6 +163,11 @@ pub struct SpaceEntry {
     pub default: bool,
 }
 
+pub struct ObservedRuns {
+    server: String,
+    panes: HashMap<PaneId, (String, Option<String>)>,
+}
+
 #[derive(Default)]
 pub struct TreeModel {
     pub session: Option<ThinkTermSessionState>,
@@ -171,6 +179,9 @@ pub struct TreeModel {
     agents_ended: HashSet<PaneId>,
     /// What each pane's program said about itself (OSC 7501), when it did.
     agent_reports: HashMap<PaneId, ProgramReport>,
+    /// A run observed on this client. While its agent is idle, the entry
+    /// represents a completed run until that pane is viewed.
+    observed_runs: HashMap<PaneId, (String, Option<String>)>,
     pub collapsed: HashSet<String>,
     pub archived_open: bool,
     /// The Space the sidebar shows; the first one until chosen.
@@ -185,6 +196,16 @@ pub struct TreeModel {
 }
 
 impl TreeModel {
+    pub(crate) fn take_observed_runs(&mut self, server: String) -> ObservedRuns {
+        ObservedRuns { server, panes: std::mem::take(&mut self.observed_runs) }
+    }
+
+    pub(crate) fn restore_observed_runs(&mut self, saved: ObservedRuns, server: &str) {
+        if saved.server == server {
+            self.observed_runs = saved.panes;
+        }
+    }
+
     /// A newer snapshot from the same server, or any from another.
     pub fn apply_session(&mut self, state: ThinkTermSessionState) -> bool {
         if self
@@ -193,6 +214,9 @@ impl TreeModel {
             .is_some_and(|prior| prior.server_id == state.server_id && state.generation <= prior.generation)
         {
             return false;
+        }
+        if self.session.as_ref().is_some_and(|prior| prior.server_id != state.server_id) {
+            self.observed_runs.clear();
         }
         self.session = Some(state);
         true
@@ -264,6 +288,19 @@ impl TreeModel {
     pub fn apply_agent(&mut self, pane_id: PaneId, status: Option<&AgentStatus>) {
         match status {
             Some(s) => {
+                let same_run = self.observed_runs.get(&pane_id)
+                    .is_some_and(|(agent, session)| agent == &s.agent_id && session == &s.session_id);
+                match s.state {
+                    AgentState::Working if !s.ended && s.report.is_none() => {
+                        if !same_run {
+                            self.observed_runs.insert(pane_id, (s.agent_id.clone(), s.session_id.clone()));
+                        }
+                    }
+                    // A program that reports its own state also owns its acknowledgement:
+                    // its Idle may be a Done already viewed on another device.
+                    AgentState::Idle if same_run && !s.ended && s.report.is_none() => {}
+                    _ => { self.observed_runs.remove(&pane_id); }
+                }
                 self.agents.insert(pane_id, s.state);
                 let title = self.agent_details.get(&pane_id).map(|(_, t)| t.clone()).unwrap_or_default();
                 self.agent_details.insert(pane_id, (s.agent_id.clone(), title));
@@ -282,6 +319,7 @@ impl TreeModel {
                 }
             }
             None => {
+                self.observed_runs.remove(&pane_id);
                 self.agents.remove(&pane_id);
                 self.agent_details.remove(&pane_id);
                 self.agents_ended.remove(&pane_id);
@@ -305,13 +343,22 @@ impl TreeModel {
                 .is_some_and(ProgramReport::has_unseen_result)
     }
 
-    /// Forget every agent, before a fresh list replaces them: what a pane
-    /// lost while the page was away must not linger in any of the maps.
-    pub fn clear_agents(&mut self) {
+    pub fn see_observed_run(&mut self, pane: PaneId) -> bool {
+        self.agents.get(&pane) == Some(&AgentState::Idle) && self.observed_runs.remove(&pane).is_some()
+    }
+
+    /// Keep locally observed runs for agents that survived a refresh.
+    pub fn replace_agents(&mut self, entries: Vec<codec::AgentStatusEntry>) {
+        let present: HashSet<_> = entries.iter().map(|e| e.pane_id).collect();
+        self.observed_runs.retain(|pane, _| present.contains(pane));
         self.agents.clear();
         self.agent_details.clear();
         self.agents_ended.clear();
         self.agent_reports.clear();
+        for e in entries {
+            self.apply_agent(e.pane_id, Some(&e.status));
+            self.record_agent_details(e.pane_id, &e.status.agent_id, &e.title);
+        }
     }
 
     /// The agent a pane runs, by id, until it reports its own end: what
@@ -471,10 +518,20 @@ impl TreeModel {
     /// as the TUI's sidebar shows it; `rows` is one Space of it flattened
     /// the desktop's way.
     pub fn tree(&self, current_tab: TabId, current_workspace: &str, deleting: Option<&str>) -> TreeView {
+        self.tree_with_selection(self.selected_thread(current_tab, current_workspace), deleting)
+    }
+
+    pub fn tree_for_chat(&self, pane: PaneId, deleting: Option<&str>) -> TreeView {
+        let (_, _, thread) = self.place_of_pane(pane);
+        let mut tree = self.tree_with_selection(thread.as_deref(), deleting);
+        tree.chat_pane = Some(pane);
+        tree
+    }
+
+    fn tree_with_selection(&self, selected: Option<&str>, deleting: Option<&str>) -> TreeView {
         let Some(session) = &self.session else {
             return TreeView::default();
         };
-        let selected = self.selected_thread(current_tab, current_workspace);
         let current = self.current_space().map(|s| s.id.clone()).unwrap_or_default();
         let spaces = session
             .spaces
@@ -497,7 +554,7 @@ impl TreeModel {
                     .collect(),
             })
             .collect();
-        TreeView { spaces }
+        TreeView { spaces, chat_pane: None }
     }
 
     /// The worst of what the thread's panes are doing, the desktop's way:
@@ -505,18 +562,20 @@ impl TreeModel {
     /// one still working, which outranks having finished unseen.
     pub fn status_of(&self, thread: &ThinkTermSessionThread) -> Status {
         use codec::ThinkTermSessionWorkStatus as W;
-        let agents = thread
-            .tabs
-            .iter()
-            .flat_map(|t| t.pane_ids.iter())
-            .filter_map(|p| self.agents.get(p));
+        let panes = thread.tabs.iter().flat_map(|t| &t.pane_ids);
         let mut working = false;
-        for state in agents {
-            match state {
+        let mut finished = false;
+        for pane in panes {
+            match self.agents.get(pane) {
                 // A program stopped on an error wants a look as much as one
                 // that asked something, as the desktop's sidebar has it.
-                AgentState::Blocked | AgentState::Error => return Status::NeedsAttention,
-                AgentState::Working => working = true,
+                Some(AgentState::Blocked | AgentState::Error) => return Status::NeedsAttention,
+                Some(AgentState::Working) => working = true,
+                // The coarse agent state for a completed program report is idle.
+                Some(AgentState::Idle) => {
+                    finished |= self.observed_runs.contains_key(pane)
+                        || self.agent_report(*pane).is_some_and(|report| report.state == ProgramReportState::Done);
+                }
                 _ => {}
             }
         }
@@ -524,10 +583,12 @@ impl TreeModel {
             W::NeedsAttention => Status::NeedsAttention,
             W::Running => Status::Running,
             _ if working => Status::Running,
-            W::FinishedUnseen => Status::Done,
+            _ if finished => Status::Done,
+            // Older mux servers encoded a manual unread flag as FinishedUnseen.
+            W::FinishedUnseen if !thread.is_unread => Status::Done,
             // Output nobody saw is the row's own brighter dot (`Dot::Unread`),
             // as on the desktop: a tick is for a result.
-            W::Idle => Status::Idle,
+            W::Idle | W::FinishedUnseen => Status::Idle,
         }
     }
 
@@ -1121,7 +1182,112 @@ mod tests {
     }
 
     #[test]
-    fn a_resync_forgets_what_the_agents_reported() {
+    fn chat_selection_follows_its_pane_while_the_terminal_still_shows_another_thread() {
+        let mut model = TreeModel::default();
+        model.apply_session(session(vec![
+            thread("a", Some("ws-a"), vec![(7, vec![70])]),
+            thread("b", Some("ws-b"), vec![(8, vec![80, 81])]),
+        ]));
+        let selected = |tree: TreeView| {
+            tree.spaces.into_iter()
+                .flat_map(|space| space.projects)
+                .flat_map(|project| project.threads)
+                .filter(|thread| thread.selected)
+                .map(|thread| {
+                    assert_eq!(thread.dot, Dot::Active);
+                    thread.id
+                })
+                .collect::<Vec<_>>()
+        };
+        let chat = model.tree_for_chat(81, None);
+        assert_eq!(chat.chat_pane, Some(81));
+        assert_eq!(selected(chat), ["b"]);
+        assert!(selected(model.tree_for_chat(99, None)).is_empty());
+        let terminal = model.tree(7, "ws-a", None);
+        assert_eq!(terminal.chat_pane, None);
+        assert_eq!(selected(terminal), ["a"]);
+    }
+
+    #[test]
+    fn an_observed_run_finishes_once_even_across_a_status_refresh() {
+        let mut m = TreeModel::default();
+        let mut t = thread("a", None, vec![(1, vec![5, 6])]);
+        // A legacy server used FinishedUnseen for any manually unread thread.
+        t.is_unread = true;
+        t.work_status = ThinkTermSessionWorkStatus::FinishedUnseen;
+        let mut s = AgentStatus {
+            agent_id: "codex".into(), state: AgentState::Idle,
+            evidence: thinkterm_proto::AgentEvidence::Screen, session_id: Some("one".into()),
+            since_unix: 0, ended: false, report: None,
+        };
+        m.apply_agent(5, Some(&s));
+        assert_eq!(m.status_of(&t), Status::Idle);
+        s.state = AgentState::Working;
+        m.apply_agent(5, Some(&s));
+        assert!(!m.see_observed_run(5));
+        assert_eq!(m.status_of(&t), Status::Running);
+        s.state = AgentState::Idle;
+        let idle = codec::AgentStatusEntry { pane_id: 5, status: s.clone(), title: String::new(), workspace: String::new() };
+        m.replace_agents(vec![idle.clone()]);
+        m.apply_agent(5, Some(&s));
+        assert_eq!(m.status_of(&t), Status::Done);
+        assert!(!m.see_observed_run(6));
+        assert!(m.see_observed_run(5));
+        m.replace_agents(vec![idle]);
+        assert_eq!(m.status_of(&t), Status::Idle);
+        assert!(!m.see_observed_run(5));
+
+        // A different session in the same pane cannot complete the old run.
+        s.state = AgentState::Working;
+        m.apply_agent(5, Some(&s));
+        s.session_id = Some("two".into());
+        s.state = AgentState::Idle;
+        m.apply_agent(5, Some(&s));
+        assert_eq!(m.status_of(&t), Status::Idle);
+        s.state = AgentState::Working;
+        m.apply_agent(5, Some(&s));
+        m.replace_agents(vec![]);
+        s.state = AgentState::Idle;
+        m.apply_agent(5, Some(&s));
+        assert_eq!(m.status_of(&t), Status::Idle);
+    }
+
+    #[test]
+    fn reconnect_infers_only_an_unreported_completion_on_the_same_server() {
+        use thinkterm_proto::AgentEvidence;
+        let thread = thread("a", None, vec![(1, vec![5])]);
+        let working = AgentStatus {
+            agent_id: "pi".into(), state: AgentState::Working, session_id: Some("one".into()),
+            evidence: AgentEvidence::Screen, since_unix: 0, ended: false, report: None,
+        };
+        let mut prior = TreeModel::default();
+        for (server, reported_idle, expected) in [
+            ("same", false, Status::Done),
+            ("new", false, Status::Idle),
+            ("same", true, Status::Idle),
+        ] {
+            prior.apply_agent(5, Some(&working));
+            let saved = prior.take_observed_runs("same".into());
+            let mut next = TreeModel::default();
+            next.restore_observed_runs(saved, server);
+            let mut idle = working.clone();
+            idle.state = AgentState::Idle;
+            if reported_idle {
+                idle.report = Some(ProgramReport {
+                    state: ProgramReportState::Idle, kind: None, progress: None, app: None,
+                    title: None, msg: None, children: vec![],
+                });
+            }
+            next.replace_agents(vec![codec::AgentStatusEntry {
+                pane_id: 5, status: idle, title: String::new(), workspace: String::new(),
+            }]);
+            assert_eq!(next.status_of(&thread), expected);
+            assert_eq!(next.see_observed_run(5), expected == Status::Done);
+        }
+    }
+
+    #[test]
+    fn a_completed_report_marks_the_thread_until_seen_or_resynced() {
         use thinkterm_proto::{AgentEvidence, ProgramReport, ProgramReportState};
         let mut m = TreeModel::default();
         let status = AgentStatus {
@@ -1143,7 +1309,20 @@ mod tests {
         };
         m.apply_agent(5, Some(&status));
         assert!(m.has_unseen_result(5));
-        m.clear_agents();
+        let t = thread("a", None, vec![(1, vec![5, 6])]);
+        assert_eq!(m.status_of(&t), Status::Done);
+        m.agents.insert(6, AgentState::Working);
+        assert_eq!(m.status_of(&t), Status::Running);
+        m.agents.insert(6, AgentState::Blocked);
+        assert_eq!(m.status_of(&t), Status::NeedsAttention);
+        m.agents.remove(&6);
+        let mut seen = status.clone();
+        seen.report.as_mut().unwrap().state = ProgramReportState::Idle;
+        m.apply_agent(5, Some(&seen));
+        assert_eq!(m.status_of(&t), Status::Idle);
+        m.apply_agent(5, Some(&status));
+        m.replace_agents(Vec::new());
+        assert_eq!(m.status_of(&t), Status::Idle);
         assert!(!m.has_unseen_result(5));
         assert!(m.agent_report(5).is_none());
     }

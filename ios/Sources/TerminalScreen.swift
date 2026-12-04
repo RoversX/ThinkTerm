@@ -123,7 +123,7 @@ struct TerminalScreen: View {
             ZStack(alignment: .topLeading) {
                 if !wide {
                     // The drawer lies under the screen, which slides off it.
-                    sidebar(live: pulled || drawerShown)
+                    sidebar(live: pulled || drawerShown, locateSelection: drawerOpen)
                         .frame(width: drawerWidth)
                         .opacity(pulled ? 1 : 0)
                         .allowsHitTesting(drawerOpen)
@@ -139,7 +139,7 @@ struct TerminalScreen: View {
                 }
                 HStack(spacing: 0) {
                     if wide && sidebarPinned {
-                        sidebar(live: true).frame(width: Self.columnWidth)
+                        sidebar(live: true, locateSelection: model.chatWith != nil).frame(width: Self.columnWidth)
                         Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1).ignoresSafeArea()
                     }
                     screen
@@ -405,7 +405,7 @@ struct TerminalScreen: View {
         return ""
     }
 
-    private func sidebar(live: Bool) -> some View {
+    private func sidebar(live: Bool, locateSelection: Bool) -> some View {
         SidebarPanel(
             model: model,
             done: { if !wide { showTree = false } },
@@ -426,7 +426,7 @@ struct TerminalScreen: View {
                 }
             },
             overviewOn: overviewOpen,
-            drawerOpen: drawerOpen,
+            drawerOpen: locateSelection,
             live: live
         )
     }
