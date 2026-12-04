@@ -1,9 +1,9 @@
 //! The phone joins the live Soul session registered for this mux and pane.
-use super::{files, head, read_line, Out, Target};
+use super::{files, head, now, read_line, Out, Target};
 use crate::soul_gateway::{mux_name, Endpoint, Gateway, Input, PaneState};
 use crate::{
-    Ask, AskKind, Attachment, Choice, CommandInfo, Ev, Item, ModelChoice, NoteKind, Op, Question,
-    QuestionOption, Status,
+    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, ContextInfo, ContextPart, Ev, Item,
+    ModelChoice, NoteKind, Op, PartKind, Question, QuestionOption, Status, Usage,
 };
 use anyhow::{bail, ensure, Context, Result};
 
@@ -27,9 +27,10 @@ struct Operation {
 pub(super) fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> Result<()> {
     let connection = (|| -> Result<_> {
         let endpoint = Endpoint::of(target)?;
-        Ok((Gateway::connect(&endpoint)?, mux_name(target)?))
+        let gw = Gateway::connect(&endpoint)?;
+        Ok((endpoint, gw, mux_name(target)?))
     })();
-    let (gw, mux) = match connection {
+    let (endpoint, gw, mux) = match connection {
         Ok(connection) => connection,
         Err(err) => {
             out.error(Some(crate::Need::Unsupported), format!("Soul: {err:#}"))?;
@@ -37,7 +38,7 @@ pub(super) fn run(target: &Target, input: impl BufRead + Send + 'static, out: Ou
         }
     };
     // A channel that breaks after attaching is redialled by the phone.
-    bridge(target, input, &out, gw, mux)
+    bridge(target, input, &out, gw, mux, endpoint)
 }
 
 fn bridge(
@@ -46,6 +47,7 @@ fn bridge(
     out: &Out,
     mut gw: Gateway,
     mux: String,
+    endpoint: Endpoint,
 ) -> Result<()> {
     let tx = gw.tx.clone();
     std::thread::spawn(move || {
@@ -60,7 +62,7 @@ fn bridge(
     'attach: loop {
         let snapshot = gw.watch(&mux, Some(target.pane))?.pop();
         let binding = snapshot.as_ref().map(|p| p.binding.clone());
-        if let Err(err) = refresh(&mut chat, snapshot, &mut gw, out) {
+        if let Err(err) = refresh(&mut chat, snapshot, &mut gw, out, &endpoint) {
             if gw.watch(&mux, Some(target.pane))?.pop().map(|p| p.binding) != binding {
                 continue;
             }
@@ -69,7 +71,8 @@ fn bridge(
         loop {
             let wait = if let Some(chat) = chat.as_mut() {
                 chat.stream.flush(out)?;
-                chat.stream.wait()
+                chat.due(&mut gw, out)?;
+                chat.stream.wait().min(chat.until_due())
             } else {
                 Duration::from_secs(30)
             };
@@ -141,6 +144,7 @@ fn refresh(
     snapshot: Option<PaneState>,
     gw: &mut Gateway,
     out: &Out,
+    endpoint: &Endpoint,
 ) -> Result<()> {
     match snapshot {
         Some(pane) => {
@@ -149,11 +153,25 @@ fn refresh(
             });
             if same {
                 let chat = chat.as_mut().expect("matching live binding");
-                let finished = chat.pane.active_run.is_some() && pane.active_run.is_none();
                 let previous = std::mem::replace(&mut chat.pane, pane);
-                if finished {
-                    chat.clear_stream(out)?;
+                let (was, now_running) =
+                    (previous.active_run.clone(), chat.pane.active_run.clone());
+                if let Some(ended) = was
+                    .as_deref()
+                    .filter(|run| now_running.as_deref() != Some(*run))
+                {
+                    // A run ended, another perhaps started at once.
+                    if chat.stream.run == ended {
+                        chat.clear_stream(out)?;
+                    }
                     chat.history(gw, out, Page::Refresh)?;
+                    chat.run_over(gw, out, ended)?;
+                }
+                if let Some(started) = now_running
+                    .as_deref()
+                    .filter(|run| was.as_deref() != Some(*run))
+                {
+                    chat.run_started(gw, out, started)?;
                 }
                 {
                     for ask in previous.asks.iter().filter_map(ask_of) {
@@ -176,19 +194,31 @@ fn refresh(
                     total: 0,
                     replies: 0,
                     stream: Stream::default(),
+                    endpoint: endpoint.clone(),
+                    title: None,
+                    shown: None,
+                    run: None,
+                    newest_said: None,
+                    over: None,
+                    ledger: None,
+                    title_due: None,
                 };
                 out.send(&Ev::Binding {
                     id: next.identity(),
                     session_key: Some(next.pane.session_key.clone()),
                 })?;
                 let info = next.call(gw, "sessions.get", json!({}))?;
+                next.title = next.title_of(&info);
                 out.send(&Ev::Hello {
                     agent: "soul".into(),
                     protocol: crate::PROTOCOL,
                     guessed: false,
-                    title: info["title"].as_str().map(String::from),
+                    title: next.title.clone(),
                 })?;
                 next.history(gw, out, Page::Initial)?;
+                if let Some(run) = next.pane.active_run.clone() {
+                    next.joined_run(run, out)?;
+                }
                 if let (Some(run), Some(snapshot)) =
                     (&next.pane.active_run, next.pane.stream.take())
                 {
@@ -206,6 +236,7 @@ fn refresh(
                 next.state(out)?;
                 let menu = next.action(gw, json!({"kind":"models"}))?;
                 next.action_result(menu, out)?;
+                next.context(gw, out, &info)?;
                 *chat = Some(next);
             }
         }
@@ -281,6 +312,57 @@ struct Chat {
     total: u64,
     replies: u64,
     stream: Stream,
+    /// Where Soul's gateway is, for what a terminal's connection may not
+    /// ask (the usage ledger).
+    endpoint: Endpoint,
+    /// The conversation's own name, as last said.
+    title: Option<String>,
+    /// The state last said, and since when (unix seconds).
+    shown: Option<(AgentState, u64)>,
+    /// The run under way, as this bridge saw it start.
+    run: Option<Run>,
+    /// The newest of the person's records read: its index and time.
+    newest_said: Option<(u64, u64)>,
+    /// The last run whose end was taken in: its stream and the terminal
+    /// both tell of it.
+    over: Option<String>,
+    /// A connection of its own for the usage ledger, which one watching a
+    /// terminal may not ask for: opened once, kept.
+    ledger: Option<Gateway>,
+    /// When to read the conversation's name again: Soul writes it a while
+    /// after the first answer, with a model call of its own.
+    title_due: Option<Instant>,
+}
+
+/// A run of Soul's, from when it started to when it ends: how long its turn
+/// worked is said after the last thing that came of it.
+struct Run {
+    id: String,
+    /// When it started (unix seconds).
+    since: u64,
+    /// Records from this index on came of it.
+    from: u64,
+    /// The last item that came of it.
+    last: Option<String>,
+}
+
+/// How far back the start of a run the chat joins under way is looked for.
+const JOINED_RUN_AT_MOST: Duration = Duration::from_secs(30 * 60);
+
+/// How long the phone waits after a turn to read the conversation's name
+/// again.
+const TITLE_AGAIN: Duration = Duration::from_secs(10);
+
+/// When a record was kept, in unix seconds: Soul keeps most in seconds and
+/// some in milliseconds. None for one without a believable time.
+fn kept_at(record: &Value) -> Option<u64> {
+    let time = record["timestamp"].as_u64()?;
+    let secs = if time > 100_000_000_000 {
+        time / 1000
+    } else {
+        time
+    };
+    (secs > 1_000_000_000).then_some(secs)
 }
 
 impl Chat {
@@ -298,15 +380,67 @@ impl Chat {
         self.call(gw, "terminal.action", json!({"action":action}))
     }
 
-    fn state(&self, out: &Out) -> Result<()> {
+    fn state(&mut self, out: &Out) -> Result<()> {
+        let state = self.pane.state();
+        let since = match (state, &self.run) {
+            // Working counts from the run's start, a question asked on the
+            // way included.
+            (AgentState::Working, Some(run)) => run.since,
+            _ => match self.shown {
+                Some((shown, at)) if shown == state => at,
+                _ => now(),
+            },
+        };
+        self.shown = Some((state, since));
         out.send(&Ev::State {
-            state: self.pane.state(),
-            since: None,
+            state,
+            since: Some(since),
         })?;
         for ask in self.pane.asks.iter().filter_map(ask_of) {
             out.send(&Ev::Ask { ask })?;
         }
         Ok(())
+    }
+
+    /// A run this bridge saw start. Soul keeps the person's words as it
+    /// starts but tells of new records only once it ends: they are read
+    /// now, so what was sent shows as taken. Nothing more hangs on that
+    /// read, so a failed one is let go.
+    fn run_started(&mut self, gw: &mut Gateway, out: &Out, run: &str) -> Result<()> {
+        if self.run.as_ref().is_some_and(|r| r.id == run) {
+            return Ok(());
+        }
+        self.run = Some(Run {
+            id: run.to_owned(),
+            since: now(),
+            from: self.total,
+            last: None,
+        });
+        if let Err(err) = self.history(gw, out, Page::Refresh) {
+            log::debug!("agent chat: Soul records not read as a run started: {err:#}");
+        }
+        Ok(())
+    }
+
+    /// A run already under way when the chat opened: taken to have started
+    /// with the newest of the person's records, Soul's own notes kept among
+    /// them being as new -- unless that is older than [`JOINED_RUN_AT_MOST`],
+    /// when the run may well have been started by something else (a
+    /// scheduled job), and it is taken to have started now. Soul does not
+    /// say when a run began.
+    fn joined_run(&mut self, run: String, out: &Out) -> Result<()> {
+        let (from, since) = self
+            .newest_said
+            .filter(|(_, at)| now().saturating_sub(*at) < JOINED_RUN_AT_MOST.as_secs())
+            .unwrap_or((self.total, now()));
+        self.run = Some(Run {
+            id: run,
+            since,
+            from,
+            last: None,
+        });
+        self.shown = None;
+        self.state(out)
     }
 
     fn action_result(&mut self, value: Value, out: &Out) -> Result<()> {
@@ -358,18 +492,43 @@ impl Chat {
             .first()
             .and_then(|v| v["index"].as_u64())
             .unwrap_or(total);
+        // When each item came about, said after the items; the newest of the
+        // person's records; and the last item of the run under way.
+        let mut times = Vec::new();
+        let older = page == Page::Older;
+        let mut read = |chat: &mut Chat, message: &Value| {
+            let items = history_items(message);
+            let secs = kept_at(message);
+            if let Some(secs) = secs {
+                times.extend(items.iter().map(|item| (item.id().to_owned(), secs)));
+            }
+            let index = message["index"].as_u64().unwrap_or_default();
+            if !older {
+                if message["type"] == "user" {
+                    if let Some(secs) = secs {
+                        chat.newest_said = Some((index, secs));
+                    }
+                } else if let (Some(run), Some(item)) = (chat.run.as_mut(), items.last()) {
+                    if index >= run.from {
+                        run.last = Some(item.id().to_owned());
+                    }
+                }
+            }
+            items
+        };
         if page == Page::Refresh && start <= self.total && self.total <= total {
             // Append only new persisted records. In particular, keep any older pages the phone opened.
+            let total_before = self.total;
             for message in messages
                 .iter()
-                .filter(|v| v["index"].as_u64().is_some_and(|i| i >= self.total))
+                .filter(|v| v["index"].as_u64().is_some_and(|i| i >= total_before))
             {
-                for item in history_items(message) {
+                for item in read(self, message) {
                     out.send(&Ev::item(item))?;
                 }
             }
         } else {
-            let items = messages.iter().flat_map(history_items).collect();
+            let items = messages.iter().flat_map(|m| read(self, m)).collect();
             self.older = (listed["has_more"] == true).then_some(start);
             out.send(&Ev::History {
                 items,
@@ -379,6 +538,9 @@ impl Chat {
             if page != Page::Older {
                 self.state(out)?;
             }
+        }
+        if !times.is_empty() {
+            out.send(&Ev::Times { times })?;
         }
         if page != Page::Older {
             self.total = total;
@@ -397,12 +559,157 @@ impl Chat {
         Ok(())
     }
 
+    /// A run ended: how long it worked, said after the last thing that came
+    /// of it; the name the conversation may have been given since; how full
+    /// the context is now. Taken in once a run, as both its stream and the
+    /// terminal tell of the end -- and only for the run this pane had: one
+    /// queued behind it ends unstarted when it is stopped.
+    fn run_over(&mut self, gw: &mut Gateway, out: &Out, run: &str) -> Result<()> {
+        if self.over.as_deref() == Some(run) || !self.run.as_ref().is_some_and(|r| r.id == run) {
+            return Ok(());
+        }
+        self.over = Some(run.to_owned());
+        if let Some(Run {
+            since,
+            last: Some(after),
+            ..
+        }) = self.run.take()
+        {
+            out.send(&Ev::Worked {
+                id: format!("{run}-worked"),
+                after,
+                seconds: now().saturating_sub(since),
+            })?;
+        }
+        self.title_due = Some(Instant::now() + TITLE_AGAIN);
+        self.session_changed(gw, out)
+    }
+
+    /// How long until something is due: the conversation's name read again.
+    fn until_due(&self) -> Duration {
+        self.title_due.map_or(Duration::from_secs(30), |at| {
+            at.saturating_duration_since(Instant::now())
+        })
+    }
+
+    fn due(&mut self, gw: &mut Gateway, out: &Out) -> Result<()> {
+        if self.title_due.is_some_and(|at| at <= Instant::now()) {
+            self.title_due = None;
+            self.session_changed(gw, out)?;
+        }
+        Ok(())
+    }
+
+    /// What Soul says of the session now: its name, sent when it changed,
+    /// and the context for its model. What cannot be read is left out, not
+    /// the chat.
+    fn session_changed(&mut self, gw: &mut Gateway, out: &Out) -> Result<()> {
+        let info = match self.call(gw, "sessions.get", json!({})) {
+            Ok(info) => info,
+            Err(err) => {
+                log::debug!("agent chat: Soul session not read: {err:#}");
+                return Ok(());
+            }
+        };
+        let title = self.title_of(&info);
+        if title != self.title {
+            self.title = title.clone();
+            out.send(&Ev::Title { title })?;
+        }
+        self.context(gw, out, &info)
+    }
+
+    /// The conversation's own name in what `sessions.get` says: none where
+    /// Soul has only its key for it.
+    fn title_of(&self, info: &Value) -> Option<String> {
+        info["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|title| !title.is_empty() && *title != self.pane.session_key)
+            .map(String::from)
+    }
+
+    /// How full the context is and what fills it, with the session's tokens
+    /// so far, worked out as the Soul in the pane does: where it runs, and
+    /// with the model it talks to (`info`, from `sessions.get`).
+    fn context(&mut self, gw: &mut Gateway, out: &Out, info: &Value) -> Result<()> {
+        let mut params = json!({});
+        let location = self
+            .action(gw, json!({"kind":"working_directory"}))
+            .unwrap_or_default();
+        if let Some(cwd) = location["cwd"].as_str() {
+            params["cwd"] = json!(cwd);
+        }
+        if let Some(provider) = info["provider_id"].as_str() {
+            params["provider_override"] = json!(provider);
+        }
+        if let Some(model) = info["model_id"].as_str() {
+            params["model_override"] = json!(model);
+        }
+        let snapshot = match self.call(gw, "sessions.context", params) {
+            Ok(result) => result["snapshot"].clone(),
+            Err(err) => {
+                log::debug!("agent chat: Soul context not read: {err:#}");
+                return Ok(());
+            }
+        };
+        let totals = self.totals().unwrap_or_else(|err| {
+            log::debug!("agent chat: Soul usage not read: {err:#}");
+            Usage::default()
+        });
+        out.send(&Ev::Context {
+            context: context_of(&snapshot, totals),
+        })?;
+        Ok(())
+    }
+
+    /// The session's tokens so far, from Soul's usage ledger. The ledger
+    /// holds what the gateway has seen since it started. Soul counts cached
+    /// input within input; the phone shows the two apart.
+    fn totals(&mut self) -> Result<Usage> {
+        if self.ledger.is_none() {
+            self.ledger = Some(Gateway::connect(&self.endpoint)?);
+        }
+        let gw = self.ledger.as_mut().expect("ledger connection");
+        let ledger = match gw.call(
+            "usage.ledger",
+            json!({"session_key": self.pane.session_key}),
+        ) {
+            Ok(ledger) => ledger,
+            Err(err) => {
+                // Dialled again the next time.
+                self.ledger = None;
+                return Err(err);
+            }
+        };
+        // Nothing else is asked of this connection: let what it was told go.
+        while let Ok(Some(_)) = gw.next(Duration::ZERO) {}
+        let entries = ledger["entries"]
+            .as_array()
+            .context("invalid Soul usage ledger")?;
+        let sum = |key: &str| entries.iter().filter_map(|e| e[key].as_u64()).sum::<u64>();
+        let some = |n: u64| (n > 0).then_some(n);
+        let cached = sum("cached_input_tokens");
+        Ok(Usage {
+            input: some(sum("input_tokens").saturating_sub(cached)),
+            output: some(sum("output_tokens")),
+            cache_read: some(cached),
+            reasoning: some(sum("reasoning_tokens")),
+            ..Default::default()
+        })
+    }
+
     fn stream_event(&mut self, gw: &mut Gateway, out: &Out, p: &Value) -> Result<()> {
         let Some(run) = p["run_id"].as_str() else {
             return Ok(());
         };
         let terminal = matches!(p["state"].as_str(), Some("Final" | "Aborted" | "Error"));
-        if !terminal && self.pane.active_run.as_deref() != Some(run) {
+        let ours = self.pane.active_run.as_deref() == Some(run)
+            || self.stream.run == run
+            || self.run.as_ref().is_some_and(|r| r.id == run);
+        // Only this pane's run: one queued behind it that a stop ended
+        // unstarted must not take the stream it has.
+        if !ours || (!terminal && self.pane.active_run.as_deref() != Some(run)) {
             return Ok(());
         }
         if self.stream.run != run {
@@ -411,10 +718,16 @@ impl Chat {
                 run: run.into(),
                 ..Default::default()
             };
+            if !terminal {
+                // Its first words, should the terminal not have told of its
+                // start yet.
+                self.run_started(gw, out, run)?;
+            }
         }
         if terminal {
             self.clear_stream(out)?;
             self.history(gw, out, Page::Refresh)?;
+            self.run_over(gw, out, run)?;
             if p["state"] == "Error" {
                 out.send(&Ev::item(Item::Note {
                     id: format!("{run}-error"),
@@ -552,6 +865,8 @@ impl Chat {
                 let result =
                     self.action(gw, json!({"kind":"model","model":model,"effort":effort}))?;
                 self.action_result(result, out)?;
+                // Another model may have another window.
+                self.session_changed(gw, out)?;
             }
             Op::Send { .. } => unreachable!("handled at submission"),
             Op::Open { path } => {
@@ -727,6 +1042,44 @@ fn history_items(v: &Value) -> Vec<Item> {
     }
 }
 
+/// What `sessions.context` says of the context, as the phone shows it.
+fn context_of(snapshot: &Value, totals: Usage) -> ContextInfo {
+    let tokens = |key: &str| snapshot[key].as_u64().filter(|n| *n > 0);
+    let window = tokens("context_window_tokens");
+    let mut parts: Vec<ContextPart> = Vec::new();
+    for category in snapshot["categories"].as_array().into_iter().flatten() {
+        let Some(n) = category["display_tokens"]
+            .as_u64()
+            .or(category["estimated_tokens"].as_u64())
+            .filter(|n| *n > 0)
+        else {
+            continue;
+        };
+        let kind = match category["id"].as_str() {
+            Some("system_prompt") => PartKind::System,
+            Some("system_tools") => PartKind::Tools,
+            Some("instruction_files" | "skills" | "memory") => PartKind::Instructions,
+            Some("messages") => PartKind::Messages,
+            _ => PartKind::Other,
+        };
+        match parts.iter_mut().find(|part| part.kind == kind) {
+            Some(part) => part.tokens += n,
+            None => parts.push(ContextPart { kind, tokens: n }),
+        }
+    }
+    ContextInfo {
+        // The model's own count of the last request, where it gave one.
+        used: tokens("provider_input_tokens").or(tokens("display_input_tokens")),
+        window,
+        parts,
+        // Soul says how much is left before it compacts, which shrinks with
+        // the fill, not where that is: none rather than a moving mark.
+        compacts_at: None,
+        totals,
+        limits: Vec::new(),
+    }
+}
+
 fn append(out: &mut String, delta: &str) {
     let mut n = (256usize << 10).saturating_sub(out.len()).min(delta.len());
     while !delta.is_char_boundary(n) {
@@ -839,6 +1192,65 @@ fn attached_prompt(text: &str, attachments: &[Attachment]) -> Result<(String, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soul_keeps_seconds_or_milliseconds_and_an_unbelievable_time_is_none() {
+        assert_eq!(
+            kept_at(&json!({"timestamp": 1_764_800_000_u64})),
+            Some(1_764_800_000)
+        );
+        assert_eq!(
+            kept_at(&json!({"timestamp": 1_764_800_000_123_u64})),
+            Some(1_764_800_000)
+        );
+        assert_eq!(kept_at(&json!({"timestamp": 1})), None);
+        assert_eq!(kept_at(&json!({})), None);
+    }
+
+    #[test]
+    fn soul_s_context_reads_as_the_phone_shows_it() {
+        let snapshot = json!({
+            "context_window_tokens": 200_000,
+            "display_input_tokens": 50_000,
+            "provider_input_tokens": 52_000,
+            "autocompact_buffer_tokens": 40_000,
+            "categories": [
+                {"id": "system_prompt", "display_tokens": 3_000},
+                {"id": "system_tools", "display_tokens": 9_000},
+                {"id": "skills", "display_tokens": 1_000},
+                {"id": "memory", "display_tokens": 500},
+                {"id": "instruction_files", "display_tokens": 2_000},
+                {"id": "messages", "display_tokens": 34_500},
+                {"id": "something_new", "display_tokens": 0},
+            ],
+        });
+        let totals = Usage {
+            cache_read: Some(7),
+            ..Default::default()
+        };
+        let context = context_of(&snapshot, totals.clone());
+        assert_eq!(context.used, Some(52_000));
+        assert_eq!(context.window, Some(200_000));
+        // Soul's buffer shrinks as the context fills: no mark made of it.
+        assert_eq!(context.compacts_at, None);
+        assert_eq!(context.totals, totals);
+        let part = |kind, tokens| ContextPart { kind, tokens };
+        assert_eq!(
+            context.parts,
+            [
+                part(PartKind::System, 3_000),
+                part(PartKind::Tools, 9_000),
+                part(PartKind::Instructions, 3_500),
+                part(PartKind::Messages, 34_500),
+            ]
+        );
+        // Before the first answer: Soul's own estimate, and nothing made up.
+        let early = context_of(&json!({"display_input_tokens": 900}), Usage::default());
+        assert_eq!(
+            (early.used, early.window, early.compacts_at),
+            (Some(900), None, None)
+        );
+    }
 
     #[test]
     fn question_selections_keep_punctuation_and_reject_ambiguous_legacy_answers() {
