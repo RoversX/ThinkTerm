@@ -10872,16 +10872,19 @@ impl TermWindow {
     pub(crate) fn preview_window_opacity(&mut self, percent: Option<u8>) {
         let config = match percent {
             Some(percent) => {
-                let (opacity, blur) = crate::native_settings::window_opacity_preview(percent);
+                let (opacity, blur, kde_blur) =
+                    crate::native_settings::window_opacity_preview(percent);
                 // A step that shows what is shown already copies nothing.
                 if self.config.window_background_opacity == opacity
                     && self.config.macos_window_background_blur == blur
+                    && self.config.kde_window_background_blur == kde_blur
                 {
                     return;
                 }
                 self.configured_config.adjusted(|config| {
                     config.window_background_opacity = opacity;
                     config.macos_window_background_blur = blur;
+                    config.kde_window_background_blur = kde_blur;
                 })
             }
             None => self.configured_config.clone(),
@@ -10899,6 +10902,7 @@ impl TermWindow {
         let platform_changed = (config.window_background_opacity >= 1.0)
             != (before.window_background_opacity >= 1.0)
             || config.macos_window_background_blur != before.macos_window_background_blur
+            || config.kde_window_background_blur != before.kde_window_background_blur
             || config.win32_system_backdrop != before.win32_system_backdrop
             || config.win32_backdrop_trial != before.win32_backdrop_trial
             || config.macos_window_glass != before.macos_window_glass;

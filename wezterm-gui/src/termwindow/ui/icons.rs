@@ -884,6 +884,276 @@ pub fn rasterize_png_icon(png: &[u8], size: usize) -> Result<Image> {
     Ok(Image::from_raw(size, size, data))
 }
 
+/// What the small window in an Appearance tile is made of, drawn into the
+/// tile's picture: nothing (the window is drawn over it, solid), or one of
+/// the see-through windows' materials, each over the picture as it shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PreviewGlass {
+    None,
+    /// The picture blurred, and much of it frosted over.
+    Frosted,
+    /// A little blurred, a light rim where the glass bends it.
+    Liquid,
+    /// Hardly anything over it but the rim.
+    Clear,
+    /// The picture blurred, its colour kept.
+    Blur,
+}
+
+/// An Appearance tile's proportions in design pixels: the tile's width and
+/// height, and the window in it -- its left, top, width, height and corner
+/// radius -- the rest of the tile the desktop it stands on.
+pub const SETTINGS_TILE: (f32, f32) = (1195.0, 1053.0);
+pub const SETTINGS_TILE_WINDOW: (f32, f32, f32, f32, f32) = (128.0, 128.0, 952.0, 798.0, 103.0);
+
+/// Where the small window sits in a tile `width` by `height` pixels: its
+/// left, top, width, height and corner radius, in whole pixels, so the
+/// window drawn over the picture and the one drawn into it agree.
+pub fn settings_preview_window(width: usize, height: usize) -> (usize, usize, usize, usize, usize) {
+    let (tile_width, tile_height) = SETTINGS_TILE;
+    let (left, top, window_width, window_height, corner) = SETTINGS_TILE_WINDOW;
+    let across = width as f32 / tile_width;
+    let down = height as f32 / tile_height;
+    let window_width = (window_width * across).round();
+    (
+        (left * across).round() as usize,
+        (top * down).round() as usize,
+        window_width as usize,
+        (window_height * down).round() as usize,
+        (corner * window_width / SETTINGS_TILE_WINDOW.2).round() as usize,
+    )
+}
+
+/// The picture the Appearance page's tiles stand their small windows on: a
+/// blue desktop, deep at the bottom and bright at the top, lit by soft
+/// pools of light -- cyan, pale blue, a little indigo -- with two ribbons
+/// of light flowing across it, `width` by `height` pixels with corners of
+/// `radius` cut round. With `glass`, the window's part of it is that
+/// material over the picture, in the light interface's tint or, `dark`, the
+/// dark one's; its sidebar a little more see-through. Drawn here rather
+/// than shipped, so it is sharp at any size.
+pub fn rasterize_settings_backdrop(
+    width: usize,
+    height: usize,
+    radius: f32,
+    glass: PreviewGlass,
+    dark: bool,
+) -> Result<Image> {
+    const TOP: [f64; 3] = [36.0, 126.0, 255.0];
+    const BOTTOM: [f64; 3] = [8.0, 74.0, 214.0];
+    /// Pools of light: where (as shares of the width and height), how far
+    /// they spread (in heights), their colour and strength.
+    const POOLS: [(f64, f64, f64, [f64; 3], f64); 4] = [
+        (0.92, 0.08, 0.38, [110.0, 214.0, 255.0], 0.55),
+        (0.05, 0.95, 0.42, [96.0, 160.0, 255.0], 0.45),
+        (0.95, 0.95, 0.35, [52.0, 58.0, 214.0], 0.45),
+        (0.18, 0.12, 0.30, [150.0, 200.0, 255.0], 0.30),
+    ];
+    /// Ribbons of light: how far they swing and how often across, where
+    /// the swing starts, where they start and how they climb, how wide
+    /// they are (in heights), their colour and strength.
+    const RIBBONS: [(f64, f64, f64, f64, f64, f64, [f64; 3], f64); 2] = [
+        (
+            0.07,
+            0.9,
+            0.4,
+            0.78,
+            -0.42,
+            0.10,
+            [160.0, 220.0, 255.0],
+            0.32,
+        ),
+        (
+            0.05,
+            1.2,
+            2.1,
+            0.98,
+            -0.55,
+            0.07,
+            [210.0, 236.0, 255.0],
+            0.28,
+        ),
+    ];
+
+    fn mix(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    }
+    fn hash(x: f64, y: f64) -> f64 {
+        let (mut x, mut y) = ((x * 123.34).fract(), (y * 456.21).fract());
+        let d = x * (x + 45.32) + y * (y + 45.32);
+        x += d;
+        y += d;
+        (x * y).fract().abs()
+    }
+    /// `pixels` blurred as a Gaussian of `sigma` would, near enough: three
+    /// box blurs each way, the edges held.
+    fn blurred(pixels: &[[f64; 3]], width: usize, height: usize, sigma: f64) -> Vec<[f64; 3]> {
+        let box_width = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
+        let reach = (((box_width - 1.0) / 2.0).round() as isize).max(1);
+        let mut out = pixels.to_vec();
+        let mut scratch = out.clone();
+        let span = (2 * reach + 1) as f64;
+        for _ in 0..3 {
+            for (along, across, step, other) in
+                [(width, height, 1, width), (height, width, width, 1)]
+            {
+                for line in 0..across {
+                    for at in 0..along {
+                        let mut sum = [0.0; 3];
+                        for offset in -reach..=reach {
+                            let index =
+                                (at as isize + offset).clamp(0, along as isize - 1) as usize;
+                            let pixel = out[line * other + index * step];
+                            for channel in 0..3 {
+                                sum[channel] += pixel[channel];
+                            }
+                        }
+                        scratch[line * other + at * step] = sum.map(|value| value / span);
+                    }
+                }
+                std::mem::swap(&mut out, &mut scratch);
+            }
+        }
+        out
+    }
+
+    let (width, height) = (width.max(1), height.max(1));
+    let (w, h) = (width as f64, height as f64);
+    let aspect = w / h;
+    let mut colors = Vec::with_capacity(width * height);
+    for row in 0..height {
+        for column in 0..width {
+            let (u, v) = ((column as f64 + 0.5) / w, (row as f64 + 0.5) / h);
+            let mut color = mix(TOP, BOTTOM, (0.75 * v + 0.25 * u).clamp(0.0, 1.0));
+            for (x, y, spread, light, strength) in POOLS {
+                let distance = ((u - x) * aspect).powi(2) + (v - y).powi(2);
+                color = mix(
+                    color,
+                    light,
+                    (-distance / (spread * spread)).exp() * strength,
+                );
+            }
+            for (swing, often, start, from, climb, across, light, strength) in RIBBONS {
+                let middle =
+                    from + climb * u + swing * (std::f64::consts::TAU * often * u + start).sin();
+                let off = v - middle;
+                // A soft body round a brighter line.
+                let body = (-(off / across).powi(2)).exp();
+                let line = (-(off / (across * 0.18)).powi(2)).exp();
+                color = mix(
+                    color,
+                    light,
+                    (body * strength + line * strength * 0.6).min(1.0),
+                );
+            }
+            // A little darker towards the corners.
+            let corner = (((u - 0.5) * aspect).powi(2) + (v - 0.45).powi(2)) / 0.6;
+            let shade = 1.0 - 0.10 * corner.clamp(0.0, 1.0);
+            colors.push(color.map(|channel| channel * shade));
+        }
+    }
+
+    // The window's part, as its material shows the picture.
+    if glass != PreviewGlass::None {
+        let (left, top, window_width, window_height, corner) =
+            settings_preview_window(width, height);
+        let (x0, y0) = (left as f64, top as f64);
+        let (ww, wh, corner) = (window_width as f64, window_height as f64, corner as f64);
+        let sidebar = x0 + (ww * 0.3).round();
+        let sigma = match glass {
+            PreviewGlass::Frosted => h * 0.09,
+            PreviewGlass::Blur => h * 0.06,
+            PreviewGlass::Liquid => h * 0.025,
+            _ => 0.0,
+        };
+        let behind = if sigma > 0.0 {
+            blurred(&colors, width, height, sigma)
+        } else {
+            colors.clone()
+        };
+        let light_tint = [246.0, 246.0, 248.0];
+        // How much of the interface's tint is over the picture, in the
+        // sidebar and in the rest, and in what tint.
+        let (tint, wash_sidebar, wash_rest) = match (glass, dark) {
+            (PreviewGlass::Frosted, false) => ([238.0, 238.0, 242.0], 0.55, 0.68),
+            (PreviewGlass::Frosted, true) => ([62.0, 62.0, 70.0], 0.50, 0.62),
+            (PreviewGlass::Blur, false) => (light_tint, 0.36, 0.50),
+            (PreviewGlass::Blur, true) => ([20.0, 20.0, 24.0], 0.32, 0.42),
+            (PreviewGlass::Liquid, false) => (light_tint, 0.20, 0.30),
+            (PreviewGlass::Liquid, true) => ([28.0, 28.0, 32.0], 0.20, 0.30),
+            (_, false) => (light_tint, 0.06, 0.12),
+            (_, true) => ([28.0, 28.0, 32.0], 0.06, 0.12),
+        };
+        let (cx, cy) = (x0 + ww / 2.0, y0 + wh / 2.0);
+        for row in top..(top + window_height).min(height) {
+            for column in left..(left + window_width).min(width) {
+                let (x, y) = (column as f64 + 0.5, row as f64 + 0.5);
+                // How far inside the window's rounded outline this is.
+                let qx = (x - cx).abs() - (ww / 2.0 - corner);
+                let qy = (y - cy).abs() - (wh / 2.0 - corner);
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                    + qx.max(qy).min(0.0)
+                    - corner;
+                let inside = -outside;
+                let cover = (inside + 0.5).clamp(0.0, 1.0);
+                if cover <= 0.0 {
+                    continue;
+                }
+                let index = row * width + column;
+                let mut seen = behind[index];
+                if glass == PreviewGlass::Frosted {
+                    // Frost takes some of the colour away, and has a grain.
+                    let grey = (seen[0] + seen[1] + seen[2]) / 3.0;
+                    seen = mix(seen, [grey; 3], 0.45);
+                }
+                let wash = if x < sidebar { wash_sidebar } else { wash_rest };
+                let mut color = mix(seen, tint, wash);
+                if glass == PreviewGlass::Frosted {
+                    let grain = (hash(column as f64 * 0.731, row as f64 * 0.917) - 0.5) * 4.4;
+                    color = color.map(|channel| channel + grain);
+                }
+                // The rim where glass bends the light, lit from the top left.
+                let (rim, rim_width, glow) = match glass {
+                    PreviewGlass::Liquid => (0.55, h * 0.018, 0.10),
+                    PreviewGlass::Clear => (0.70, h * 0.014, 0.0),
+                    _ => (0.0, 1.0, 0.0),
+                };
+                if rim > 0.0 {
+                    let lit = (1.0 - ((x - x0) / ww * 0.5 + (y - y0) / wh * 0.5)).clamp(0.22, 1.0);
+                    let edge = (-(inside / rim_width).powi(2)).exp() * rim * lit
+                        + (-(inside / (h * 0.06)).powi(2)).exp() * glow;
+                    color = mix(color, [255.0; 3], edge.min(1.0));
+                }
+                colors[index] = mix(colors[index], color, cover);
+            }
+        }
+    }
+
+    // The corners cut round, their edge smoothed over a pixel; the colour
+    // premultiplied, as the atlas holds it.
+    let radius = (radius as f64).clamp(0.0, w.min(h) / 2.0);
+    let mut data = Vec::with_capacity(width * height * 4);
+    for (index, color) in colors.iter().enumerate() {
+        let (x, y) = ((index % width) as f64 + 0.5, (index / width) as f64 + 0.5);
+        let out_x = (radius - x).max(x - (w - radius)).max(0.0);
+        let out_y = (radius - y).max(y - (h - radius)).max(0.0);
+        let alpha = if out_x > 0.0 && out_y > 0.0 {
+            (0.5 - ((out_x * out_x + out_y * out_y).sqrt() - radius)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for channel in color {
+            data.push((channel * alpha).round().clamp(0.0, 255.0) as u8);
+        }
+        data.push((alpha * 255.0).round() as u8);
+    }
+    Ok(Image::from_raw(width, height, data))
+}
+
 /// How far down the CloseX logo its wordmark's baseline sits, as a fraction
 /// of the logo's height: 190 of the SVG's 234 units.
 pub const CLOSEX_LOGO_BASELINE: f32 = 190.0 / 234.0;

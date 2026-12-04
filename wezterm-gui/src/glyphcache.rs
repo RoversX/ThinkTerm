@@ -625,6 +625,9 @@ const IMAGE_ALLOC_LOG_LEN: usize = 16;
 /// Sixteen offsets per diameter, and a window drawing at one size uses one
 /// or two diameters; this only bounds a run of resizes.
 const MAX_DISCS: usize = 256;
+/// The most pictures under Appearance's tiles kept at once: the page shows
+/// six, in one or two looks.
+const MAX_SETTINGS_BACKDROPS: usize = 24;
 
 /// A number of items here are HashMaps rather than LfuCaches;
 /// eviction is managed by recreating Self when the Atlas is filled
@@ -650,6 +653,19 @@ pub struct GlyphCache {
     /// The app icons Appearance offers to switch between, from their small
     /// copies; two icons at whatever size the page draws them.
     pub(crate) app_icon_choices: HashMap<(crate::native_settings::NativeAppIcon, u16), Sprite>,
+    /// The picture under Appearance's tiles, keyed by its width, height and
+    /// corner radius in pixels, the window's material in it and whether
+    /// that is the dark interface's.
+    pub(crate) settings_backdrops: HashMap<
+        (
+            u16,
+            u16,
+            u16,
+            crate::termwindow::ui::icons::PreviewGlass,
+            bool,
+        ),
+        Sprite,
+    >,
     pub material_icons: HashMap<SizedMaterialIconKey, Sprite>,
     /// Pane tab glyphs, white masks keyed by shape and pixel size. The
     /// shapes are the tab icon cards', which are capped, so this stays
@@ -670,6 +686,10 @@ pub struct GlyphCache {
     /// offset (see `ui::draw::rasterize_disc`). Emptied once it holds
     /// `MAX_DISCS`, and gone with the atlas like the rest.
     pub(crate) discs: HashMap<crate::ui::draw::DiscKey, Sprite>,
+    /// Bars with round ends, masks like the discs, keyed by their whole
+    /// pixel size (see `ui::draw::rasterize_capsule`). Emptied at
+    /// `MAX_DISCS` too.
+    pub(crate) capsules: HashMap<crate::ui::draw::CapsuleKey, Sprite>,
     min_frame_duration: Duration,
 }
 
@@ -746,12 +766,14 @@ impl GlyphCache {
             app_icons: HashMap::new(),
             closex_logos: HashMap::new(),
             app_icon_choices: HashMap::new(),
+            settings_backdrops: HashMap::new(),
             material_icons: HashMap::new(),
             tab_glyphs: HashMap::new(),
             tab_glyph_failures: HashMap::new(),
             rotated_svg_icons: HashMap::new(),
             shadows: HashMap::new(),
             discs: HashMap::new(),
+            capsules: HashMap::new(),
             cursor_glyphs: HashMap::new(),
             color: HashMap::new(),
             min_frame_duration: Duration::from_millis(1000 / fonts.config().max_fps as u64),
@@ -788,12 +810,14 @@ impl GlyphCache {
             app_icons: HashMap::new(),
             closex_logos: HashMap::new(),
             app_icon_choices: HashMap::new(),
+            settings_backdrops: HashMap::new(),
             material_icons: HashMap::new(),
             tab_glyphs: HashMap::new(),
             tab_glyph_failures: HashMap::new(),
             rotated_svg_icons: HashMap::new(),
             shadows: HashMap::new(),
             discs: HashMap::new(),
+            capsules: HashMap::new(),
             cursor_glyphs: HashMap::new(),
             color: HashMap::new(),
             min_frame_duration: Duration::from_millis(1000 / fonts.config().max_fps as u64),
@@ -1462,6 +1486,22 @@ impl GlyphCache {
         Ok(sprite)
     }
 
+    pub(crate) fn cached_capsule(
+        &mut self,
+        key: crate::ui::draw::CapsuleKey,
+    ) -> anyhow::Result<Sprite> {
+        if let Some(sprite) = self.capsules.get(&key) {
+            return Ok(sprite.clone());
+        }
+        if self.capsules.len() >= MAX_DISCS {
+            self.capsules.clear();
+        }
+        let image = crate::ui::draw::rasterize_capsule(key);
+        let sprite = self.atlas.allocate(&image)?;
+        self.capsules.insert(key, sprite.clone());
+        Ok(sprite)
+    }
+
     pub(crate) fn cached_shadow(
         &mut self,
         key: crate::ui::shadow::ShadowKey,
@@ -1519,6 +1559,36 @@ impl GlyphCache {
         let image = crate::termwindow::ui::icons::rasterize_png_icon(icon.thumbnail(), size)?;
         let sprite = self.atlas.allocate(&image)?;
         self.app_icon_choices.insert(key, sprite.clone());
+        Ok(sprite)
+    }
+
+    pub(crate) fn cached_settings_backdrop(
+        &mut self,
+        width: usize,
+        height: usize,
+        radius: usize,
+        glass: crate::termwindow::ui::icons::PreviewGlass,
+        dark: bool,
+    ) -> anyhow::Result<Sprite> {
+        let clamp = |value: usize| value.max(1).min(u16::MAX as usize) as u16;
+        let key = (clamp(width), clamp(height), clamp(radius), glass, dark);
+        if let Some(sprite) = self.settings_backdrops.get(&key) {
+            return Ok(sprite.clone());
+        }
+        // A window being resized asks for a new size each frame: keep the
+        // few the page shows, not every size it passed through.
+        if self.settings_backdrops.len() >= MAX_SETTINGS_BACKDROPS {
+            self.settings_backdrops.clear();
+        }
+        let image = crate::termwindow::ui::icons::rasterize_settings_backdrop(
+            key.0 as usize,
+            key.1 as usize,
+            key.2 as f32,
+            glass,
+            dark,
+        )?;
+        let sprite = self.atlas.allocate(&image)?;
+        self.settings_backdrops.insert(key, sprite.clone());
         Ok(sprite)
     }
 

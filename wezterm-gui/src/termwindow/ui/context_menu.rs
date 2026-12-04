@@ -60,7 +60,7 @@ fn menu_padding_y(term: &crate::TermWindow) -> usize {
 
 /// How strong the card's glass rim is: under the hovered row's, which is
 /// the one that stands out.
-const MENU_GLASS_RIM_STRENGTH: f32 = 0.6;
+pub(crate) const MENU_GLASS_RIM_STRENGTH: f32 = 0.6;
 
 pub(crate) fn reveal_in_folder_label() -> String {
     if cfg!(target_os = "macos") {

@@ -816,6 +816,55 @@ impl<'a> DrawContext<'a> {
         Ok(())
     }
 
+    /// `draw_corner`'s outline piece as a glass edge draws it: its cover
+    /// worked out without an underline, as the main window's are, and
+    /// shaded across by `shading` (top left, top right, bottom left,
+    /// bottom right).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_corner_shaded(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        x: f32,
+        y: f32,
+        polys: &'static [Poly],
+        size: euclid::Size2D<f32, window::PixelUnit>,
+        color: LinearRgba,
+        shading: [LinearRgba; 4],
+    ) -> anyhow::Result<()> {
+        let sprite = self
+            .render_state
+            .glyph_cache
+            .borrow_mut()
+            .cached_block(
+                BlockKey::PolyWithCustomMetrics {
+                    polys,
+                    underline_height: 0,
+                    cell_size: euclid::size2(size.width as isize, size.height as isize),
+                },
+                self.metrics,
+            )?
+            .texture_coords();
+        let mut quad = layers.allocate(layer_num)?;
+        let left_offset = self.dimensions.pixel_width as f32 / 2.0;
+        let top_offset = self.dimensions.pixel_height as f32 / 2.0;
+        quad.set_position(
+            x - left_offset,
+            y - top_offset,
+            x + size.width - left_offset,
+            y + size.height - top_offset,
+        );
+        quad.set_texture(sprite);
+        quad.set_fg_color(color);
+        quad.set_alt_color_and_mix_value(color, 0.0);
+        quad.set_hsv(None);
+        quad.set_has_color(false);
+        quad.set_grayscale();
+        let [top_left, top_right, bottom_left, bottom_right] = shading;
+        quad.set_corner_gradient(top_left, top_right, bottom_left, bottom_right);
+        Ok(())
+    }
+
     /// A rounded corner's coverage in the atlas, `size` pixels square.
     fn corner_sprite(
         &self,
@@ -990,6 +1039,53 @@ impl<'a> DrawContext<'a> {
             y - top_offset,
             x + side - left_offset,
             y + side - top_offset,
+        );
+        quad.set_texture(sprite);
+        quad.set_fg_color(color);
+        quad.set_alt_color_and_mix_value(color, 0.0);
+        quad.set_hsv(None);
+        quad.set_has_color(false);
+        quad.set_grayscale();
+        Ok(())
+    }
+
+    /// A bar with round ends, anti-aliased however thin: a rounded rect
+    /// snaps its radius to whole pixels, which leaves a bar two or three
+    /// pixels high square. It lands on whole pixels.
+    pub(crate) fn draw_capsule(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: LinearRgba,
+    ) -> anyhow::Result<()> {
+        let left = x.round();
+        let top = y.round();
+        let width = ((x + width).round() - left).min(u16::MAX as f32);
+        let height = ((y + height).round() - top).min(u16::MAX as f32);
+        if width < 1.0 || height < 1.0 || color.3 <= 0.0 {
+            return Ok(());
+        }
+        let sprite = self
+            .render_state
+            .glyph_cache
+            .borrow_mut()
+            .cached_capsule(CapsuleKey {
+                width: width as u16,
+                height: height as u16,
+            })?
+            .texture_coords();
+        let mut quad = layers.allocate(layer_num)?;
+        let left_offset = self.dimensions.pixel_width as f32 / 2.0;
+        let top_offset = self.dimensions.pixel_height as f32 / 2.0;
+        quad.set_position(
+            left - left_offset,
+            top - top_offset,
+            left + width - left_offset,
+            top + height - top_offset,
         );
         quad.set_texture(sprite);
         quad.set_fg_color(color);
@@ -1330,6 +1426,36 @@ pub(crate) fn rasterize_disc(key: DiscKey) -> Image {
     image
 }
 
+/// A bar's whole pixel size, for its round-ended mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CapsuleKey {
+    pub width: u16,
+    pub height: u16,
+}
+
+/// The bar for `key` in the alpha channel, filling its box, its ends half
+/// circles (a circle when it is no wider than high); colour channels
+/// black, as the grayscale quad path only reads alpha.
+pub(crate) fn rasterize_capsule(key: CapsuleKey) -> Image {
+    let width = key.width.max(1) as usize;
+    let height = key.height.max(1) as usize;
+    let radius = (width.min(height) as f32) / 2.0;
+    let cy = height as f32 / 2.0;
+    let (from, to) = (radius, width as f32 - radius);
+    let mut image = Image::new(width, height);
+    let pixels = image.pixel_data_slice_mut();
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f32 + 0.5;
+            let dx = px - px.clamp(from, to);
+            let dy = y as f32 + 0.5 - cy;
+            let coverage = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            pixels[(y * width + x) * 4 + 3] = (coverage * 255.0).round() as u8;
+        }
+    }
+    image
+}
+
 /// Text going out towards its right end: whole up to `from`, and down by
 /// `amount` at `to` and past it. It is held in the glyphs' own colour, not
 /// painted over them, so it reads the same over any ground, a see-through
@@ -1615,9 +1741,24 @@ impl RoundedFramePainter for DrawContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        fit_ellipsized, glyph_fits, pixel_snap_rounded_rect, rasterize_disc, DiscKey, TextFade,
+        fit_ellipsized, glyph_fits, pixel_snap_rounded_rect, rasterize_capsule, rasterize_disc,
+        CapsuleKey, DiscKey, TextFade,
     };
     use window::bitmaps::BitmapImage;
+
+    #[test]
+    fn a_thin_capsule_has_soft_ends_and_a_full_middle() {
+        let image = rasterize_capsule(CapsuleKey {
+            width: 12,
+            height: 3,
+        });
+        let alpha = |x: usize, y: usize| image.pixel_data_slice()[(y * 12 + x) * 4 + 3];
+        assert_eq!(alpha(6, 1), 255);
+        assert_eq!(alpha(6, 0), 255);
+        assert!(alpha(0, 0) < 200, "corner {}", alpha(0, 0));
+        assert_eq!(alpha(0, 1), 255);
+        assert_eq!(alpha(11, 0), alpha(0, 0));
+    }
 
     #[test]
     fn a_text_fade_leaves_the_start_whole_and_takes_out_the_end() {

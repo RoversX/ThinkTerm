@@ -1287,6 +1287,16 @@ impl SettingsSection {
             Self::Accessibility => &["Accessibility", "Button Shapes", "Buttons", "Hover"],
             Self::Appearance => &[
                 "Theme Mode",
+                "Color Mode",
+                "Window Material",
+                "Material",
+                "Opaque",
+                "See-through",
+                "Glass",
+                "Frosted",
+                "Liquid Glass",
+                "Blur",
+                "Shades",
                 "Tab Bar",
                 "Top Tab Bar",
                 "Auto-hide",
@@ -2458,12 +2468,14 @@ enum SettingsAction {
     WindowOpacitySlider,
     ToggleMainRendererMenu,
     SetMainRenderer(NativeRendererBackend),
-    ToggleMacGlassMenu,
-    SetMacGlass(crate::native_settings::NativeMacGlass),
     /// The sidebars' shade, for a light interface (true) or a dark one.
     SetSidebarShade(crate::native_settings::NativeShade, bool),
-    /// Which interface's shades the two rows below it change: light or not.
-    SetShadeAppearance(bool),
+    ToggleMacGlassMenu,
+    SetMacGlass(crate::native_settings::NativeMacGlass),
+    /// What the window is made of: solid or see-through.
+    SetWindowMaterial(WindowMaterial),
+    /// Show or hide the text sizes and the weight under the interface font.
+    ToggleTypographySizes,
     SetWindowTabs(crate::native_settings::NativeWindowTabs),
     SetServerPlacement(crate::native_settings::NativeServerPlacement),
     SetServerTerminals(crate::native_settings::NativeServerTerminals),
@@ -2649,6 +2661,14 @@ enum SettingsDrag {
     /// The window-opacity slider's knob: previewed while it moves, saved
     /// when it is let go.
     WindowOpacity,
+}
+
+/// What the window is made of, as the Appearance page offers it: solid or
+/// see-through. On macOS, which see-through material is picked under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowMaterial {
+    Opaque,
+    SeeThrough,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3243,9 +3263,12 @@ struct SettingsUiState {
     version_info_copied_until: Option<Instant>,
     sidebar_scrollbar_visible_until: Option<Instant>,
     content_scrollbar_visible_until: Option<Instant>,
-    /// Whose sidebar and terminal shades the page changes: the light
-    /// interface's (true) or the dark one's. None, the one on show.
-    shade_appearance: Option<bool>,
+    /// The see-through window glass last had, while classic is picked:
+    /// glass picked again comes back to it.
+    glass_opacity: Option<u8>,
+    /// Whether the text sizes and the weight are shown under the interface
+    /// font; folded away until asked for.
+    typography_open: bool,
     /// How many lines a row's description may take before it is cut short:
     /// the card being painted says (`paint_card_as`); rows placed at fixed
     /// steps outside one keep to one, or they would overlap.
@@ -3362,7 +3385,8 @@ impl SettingsUiState {
             version_info_copied_until: None,
             sidebar_scrollbar_visible_until: None,
             content_scrollbar_visible_until: None,
-            shade_appearance: None,
+            glass_opacity: None,
+            typography_open: false,
             row_description_lines: 1,
             dropdown_anchors: Vec::new(),
             native_menu: Vec::new(),
@@ -3446,6 +3470,131 @@ struct CardLayout {
     top: f32,
     bottom: f32,
     description_lines: usize,
+}
+
+/// The widest an appearance tile gets, and the least it may be for all six
+/// to stand in one row, in design pixels.
+const APPEARANCE_TILE_MOST: f32 = 200.0;
+const APPEARANCE_TILE_LEAST: f32 = 104.0;
+/// The tiles' corners, in the tile's design pixels: the window's own and
+/// the desktop round it, so the two curves run together.
+const APPEARANCE_TILE_CORNER: f32 = crate::termwindow::ui::icons::SETTINGS_TILE_WINDOW.4
+    + crate::termwindow::ui::icons::SETTINGS_TILE_WINDOW.0;
+
+/// The appearance page's tiles: each `width` by `height` with corners of
+/// `radius`, `gap` apart in a group and the two groups `group_gap` apart
+/// when `side_by_side`; the chosen one's ring `ring` wide, `ring_gap` off
+/// it; its name `label_gap` under the ring.
+struct AppearanceTiles {
+    width: f32,
+    height: f32,
+    gap: f32,
+    group_gap: f32,
+    side_by_side: bool,
+    radius: f32,
+    ring: f32,
+    ring_gap: f32,
+    label_gap: f32,
+}
+
+impl AppearanceTiles {
+    /// Where tile `index` of a row starting at `x` is.
+    fn tile_x(&self, x: f32, index: usize) -> f32 {
+        (x + (self.width + self.gap) * index as f32).round()
+    }
+
+    /// How wide a row of `count` tiles is.
+    fn group_width(&self, count: usize) -> f32 {
+        self.width * count as f32 + self.gap * count.saturating_sub(1) as f32
+    }
+
+    /// The window drawn in the tile at `x`, `y`: where the tile's picture
+    /// has its material drawn in (`settings_preview_window`).
+    fn window(&self, x: f32, y: f32) -> (f32, f32, f32, f32, f32) {
+        let (left, top, width, height, radius) =
+            crate::termwindow::ui::icons::settings_preview_window(
+                self.width as usize,
+                self.height as usize,
+            );
+        (
+            x + left as f32,
+            y + top as f32,
+            width as f32,
+            height as f32,
+            radius as f32,
+        )
+    }
+}
+
+/// The settings window draws glass's edge, as its menus have it, with
+/// its own quads.
+impl crate::termwindow::ui::glass::GlassSurface for SettingsWindow {
+    fn glass_point(&self) -> f32 {
+        self.ui_px(2.0)
+    }
+
+    fn glass_mixes_linear(&self) -> bool {
+        self.webgpu
+            .as_ref()
+            .map_or(false, |webgpu| webgpu.config.borrow().format.is_srgb())
+    }
+
+    fn glass_fill_rect(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: window::RectF,
+        color: LinearRgba,
+    ) -> anyhow::Result<()> {
+        self.draw_rect(
+            layers,
+            layer_num,
+            rect.min_x(),
+            rect.min_y(),
+            rect.width(),
+            rect.height(),
+            color,
+        )
+    }
+
+    fn glass_corner(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        at: euclid::Point2D<f32, window::PixelUnit>,
+        polys: &'static [crate::customglyph::Poly],
+        size: euclid::Size2D<f32, window::PixelUnit>,
+        color: LinearRgba,
+        shading: [LinearRgba; 4],
+    ) -> anyhow::Result<()> {
+        crate::ui::draw::DrawContext::new(
+            self.render_state
+                .as_ref()
+                .context("settings render state")?,
+            self.dimensions,
+            &self.metrics,
+        )
+        .draw_corner_shaded(layers, layer_num, at.x, at.y, polys, size, color, shading)
+    }
+
+    fn glass_vertical_gradient(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer_num: usize,
+        rect: window::RectF,
+        radius: f32,
+        top: LinearRgba,
+        bottom: LinearRgba,
+    ) -> anyhow::Result<()> {
+        crate::ui::draw::DrawContext::new(
+            self.render_state
+                .as_ref()
+                .context("settings render state")?,
+            self.dimensions,
+            &self.metrics,
+        )
+        .draw_rounded_rect_vertical_gradient(layers, layer_num, rect, radius, top, bottom)
+    }
 }
 
 /// `color` made solid: the pictures of windows are opaque, so nothing under
@@ -6226,6 +6375,64 @@ impl SettingsWindow {
         self.apply_window_opacity(opacity);
     }
 
+    /// Whether the window is see-through now: the opacity Settings set, or
+    /// the configuration's where it set none (or cannot set one here).
+    fn window_is_glass(&self) -> bool {
+        let configured = configuration().window_background_opacity < 1.0;
+        if !crate::native_settings::window_opacity_supported() {
+            return false;
+        }
+        self.native_settings
+            .appearance
+            .window_opacity
+            .map_or(configured, |percent| percent < 100)
+    }
+
+    /// What the window is made of now.
+    fn window_material(&self) -> WindowMaterial {
+        if self.window_is_glass() {
+            WindowMaterial::SeeThrough
+        } else {
+            WindowMaterial::Opaque
+        }
+    }
+
+    fn apply_window_material(&mut self, material: WindowMaterial) {
+        self.apply_interface_glass(material == WindowMaterial::SeeThrough);
+    }
+
+    /// Classic is an opaque window; glass a see-through one, as see-through
+    /// as it was last, or as a new install's.
+    fn apply_interface_glass(&mut self, glass: bool) {
+        if glass == self.window_is_glass() {
+            return;
+        }
+        if glass {
+            if !crate::native_settings::window_opacity_supported() {
+                return;
+            }
+            let percent = self
+                .ui
+                .glass_opacity
+                .unwrap_or(crate::native_settings::NEW_INSTALL_WINDOW_OPACITY);
+            self.apply_window_opacity(Some(percent));
+        } else {
+            let percent = self
+                .native_settings
+                .appearance
+                .window_opacity
+                .unwrap_or_else(|| {
+                    (configuration().window_background_opacity.clamp(0.0, 1.0) * 100.0).round()
+                        as u8
+                });
+            if percent < 100 {
+                self.ui.glass_opacity =
+                    Some(percent.max(crate::native_settings::WINDOW_OPACITY_LEAST));
+            }
+            self.apply_window_opacity(Some(100));
+        }
+    }
+
     fn apply_window_opacity(&mut self, opacity: Option<u8>) {
         self.ui.open_dropdown = None;
         // Merged into the freshest settings, as `apply_text_contrast` does:
@@ -7358,9 +7565,10 @@ impl SettingsWindow {
                 localized_shade_label(shade),
                 |appearance| appearance.set_sidebar_shade_in(light, shade),
             ),
-            SettingsAction::SetShadeAppearance(light) => {
+            SettingsAction::SetWindowMaterial(material) => self.apply_window_material(material),
+            SettingsAction::ToggleTypographySizes => {
                 self.ui.open_dropdown = None;
-                self.ui.shade_appearance = Some(light);
+                self.ui.typography_open = !self.ui.typography_open;
             }
             SettingsAction::SetWindowTabs(mode) => self.apply_window_tabs(mode),
             SettingsAction::SetServerPlacement(placement) => self.apply_server_placement(placement),
@@ -10064,8 +10272,54 @@ impl SettingsWindow {
         let (card_y, _) = self.settings_card_geometry(section_y, 0);
         let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
             let mut rows = RowCursor::new(top, this);
-            let end = this.paint_theme_choices(layers, row_x, rows.y, row_width)?;
+            let end = this.paint_appearance_choices(layers, row_x, rows.y, row_width)?;
             rows.add(end - (rows.y + rows.visual));
+            // What glass is made of: shown while it is picked, and while
+            // the slider is held, which can take it to opaque.
+            let dragging = matches!(this.ui.drag, Some(SettingsDrag::WindowOpacity));
+            if this.window_is_glass() || dragging {
+                let (tx, tw) = this.paint_row_tile(
+                    layers,
+                    row_x,
+                    rows.y,
+                    row_width,
+                    SvgIcon::Contrast,
+                    TileColor::Blue,
+                )?;
+                rows.add(this.paint_window_opacity_row(layers, tx, rows.y, tw, rows.rule())?);
+                if cfg!(target_os = "macos") {
+                    let (tx, tw) = this.paint_row_tile(
+                        layers,
+                        row_x,
+                        rows.y,
+                        row_width,
+                        SvgIcon::Contrast,
+                        TileColor::Indigo,
+                    )?;
+                    let current =
+                        localized_mac_glass_label(this.native_settings.appearance.mac_glass);
+                    rows.add(this.paint_choice_dropdown_row(
+                        layers,
+                        tx,
+                        rows.y,
+                        tw,
+                        rows.rule(),
+                        SettingsDropdown::MacGlass,
+                        SettingsAction::ToggleMacGlassMenu,
+                        "settings-mac-glass",
+                        current,
+                    )?);
+                }
+                let (tx, tw) = this.paint_row_tile(
+                    layers,
+                    row_x,
+                    rows.y,
+                    row_width,
+                    SvgIcon::Contrast,
+                    TileColor::Teal,
+                )?;
+                rows.add(this.paint_shades_row(layers, tx, rows.y, tw, rows.rule())?);
+            }
             let (tx, tw) = this.paint_row_tile(
                 layers,
                 row_x,
@@ -10113,115 +10367,6 @@ impl SettingsWindow {
         )?;
         let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
             let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Contrast,
-                TileColor::Blue,
-            )?;
-            rows.add(this.paint_window_opacity_row(layers, tx, rows.y, tw, rows.rule())?);
-            if cfg!(target_os = "macos") {
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Contrast,
-                    TileColor::Indigo,
-                )?;
-                let current = localized_mac_glass_label(this.native_settings.appearance.mac_glass);
-                rows.add(this.paint_choice_dropdown_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    rows.rule(),
-                    SettingsDropdown::MacGlass,
-                    SettingsAction::ToggleMacGlassMenu,
-                    "settings-mac-glass",
-                    current,
-                )?);
-            }
-            // Only where Settings can make the window see-through.
-            if crate::native_settings::window_opacity_supported() {
-                // Each interface keeps its own: the one on show, unless
-                // the other is picked here to change.
-                let light = this.ui.shade_appearance.unwrap_or(!palette.is_dark);
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Contrast,
-                    TileColor::Teal,
-                )?;
-                let appearances = [
-                    (
-                        crate::i18n::tr("settings-shade-appearance-light"),
-                        SettingsAction::SetShadeAppearance(true),
-                    ),
-                    (
-                        crate::i18n::tr("settings-shade-appearance-dark"),
-                        SettingsAction::SetShadeAppearance(false),
-                    ),
-                ];
-                rows.add(this.paint_segmented_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-shade-appearance"),
-                    &crate::i18n::tr("settings-shade-appearance-description"),
-                    &appearances,
-                    if light { 0 } else { 1 },
-                    rows.rule(),
-                )?);
-                let appearance = &this.native_settings.appearance;
-                let shades = [
-                    (
-                        "settings-sidebar-shade",
-                        appearance.sidebar_shade_in(light),
-                        SettingsAction::SetSidebarShade as fn(_, _) -> SettingsAction,
-                    ),
-                    (
-                        "settings-terminal-shade",
-                        appearance.terminal_shade_in(light),
-                        SettingsAction::SetTerminalShade as fn(_, _) -> SettingsAction,
-                    ),
-                ];
-                for (title, current, action) in shades {
-                    let options: Vec<(String, SettingsAction)> =
-                        crate::native_settings::NativeShade::ALL
-                            .iter()
-                            .map(|shade| (localized_shade_label(*shade), action(*shade, light)))
-                            .collect();
-                    let selected = crate::native_settings::NativeShade::ALL
-                        .iter()
-                        .position(|shade| *shade == current)
-                        .unwrap_or(0);
-                    let (tx, tw) = this.paint_row_tile(
-                        layers,
-                        row_x,
-                        rows.y,
-                        row_width,
-                        SvgIcon::Contrast,
-                        TileColor::Teal,
-                    )?;
-                    rows.add(this.paint_segmented_setting_row(
-                        layers,
-                        tx,
-                        rows.y,
-                        tw,
-                        &crate::i18n::tr(title),
-                        &crate::i18n::tr(&format!("{title}-description")),
-                        &options,
-                        selected,
-                        rows.rule(),
-                    )?);
-                }
-            }
             {
                 use crate::native_settings::NativeWindowTabs;
                 let options: Vec<(String, SettingsAction)> = NativeWindowTabs::ALL
@@ -10327,45 +10472,51 @@ impl SettingsWindow {
             max_width,
             &crate::i18n::tr("settings-appearance-servers-heading"),
         )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            use crate::native_settings::NativeServerPlacement;
-            let mut rows = RowCursor::new(top, this);
-            let options: Vec<(String, SettingsAction)> = NativeServerPlacement::ALL
-                .iter()
-                .map(|placement| {
-                    (
-                        localized_server_placement_label(*placement),
-                        SettingsAction::SetServerPlacement(*placement),
-                    )
-                })
-                .collect();
-            let selected = NativeServerPlacement::ALL
-                .iter()
-                .position(|placement| {
-                    *placement == this.native_settings.appearance.server_placement
-                })
-                .unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Server,
-                TileColor::Teal,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-server-placement"),
-                &crate::i18n::tr("settings-server-placement-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })?;
+        // Three lines: where servers go takes a sentence more than most.
+        let layout = CardLayout {
+            description_lines: 3,
+            ..self.card_layout()
+        };
+        let bottom =
+            self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
+                use crate::native_settings::NativeServerPlacement;
+                let mut rows = RowCursor::new(top, this);
+                let options: Vec<(String, SettingsAction)> = NativeServerPlacement::ALL
+                    .iter()
+                    .map(|placement| {
+                        (
+                            localized_server_placement_label(*placement),
+                            SettingsAction::SetServerPlacement(*placement),
+                        )
+                    })
+                    .collect();
+                let selected = NativeServerPlacement::ALL
+                    .iter()
+                    .position(|placement| {
+                        *placement == this.native_settings.appearance.server_placement
+                    })
+                    .unwrap_or(0);
+                let (tx, tw) = this.paint_row_tile(
+                    layers,
+                    row_x,
+                    rows.y,
+                    row_width,
+                    SvgIcon::Server,
+                    TileColor::Teal,
+                )?;
+                rows.add(this.paint_segmented_setting_row(
+                    layers,
+                    tx,
+                    rows.y,
+                    tw,
+                    &crate::i18n::tr("settings-server-placement"),
+                    &crate::i18n::tr("settings-server-placement-description"),
+                    &options,
+                    selected,
+                    rows.rule(),
+                )?);
+                Ok(rows.bottom)
+            })?;
 
         self.ui.content_scroll.set_extents(
             self.content_viewport_extent(),
@@ -10459,71 +10610,100 @@ impl SettingsWindow {
     /// The theme modes as pictures of a window in each, side by side: what a
     /// mode looks like says more than its name. Each is drawn from the
     /// colours that mode really resolves to. Returns where the block ends.
-    fn paint_theme_choices(
+    /// The colour modes and what the window is made of: two groups of
+    /// tiles, side by side with a rule between them, or -- where that would
+    /// make the tiles too small -- one under the other. Returns where they
+    /// end.
+    fn paint_appearance_choices(
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         x: f32,
         y: f32,
         width: f32,
     ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let count = NativeThemeMode::ALL.len() as f32;
-        let gap = self.ui_px(28.0);
-        let thumb_width = ((width - gap * (count - 1.0)) / count)
-            .min(self.ui_px(220.0))
-            .floor();
-        if thumb_width <= 0.0 {
+        let Some(tiles) = self.appearance_tiles(width) else {
             return Ok(y);
+        };
+        let x = x.round();
+        let y = y.round();
+        let modes_end = self.paint_theme_choices(layers, &tiles, x, y)?;
+        let modes_width = tiles.group_width(NativeThemeMode::ALL.len());
+        let (materials_x, materials_y) = if tiles.side_by_side {
+            (x + modes_width + tiles.group_gap, y)
+        } else {
+            (x, (modes_end + self.ui_px(24.0)).round())
+        };
+        let materials_end = self.paint_window_materials(
+            layers,
+            &tiles,
+            materials_x,
+            materials_y,
+            (x + width - materials_x).max(0.0),
+        )?;
+        if tiles.side_by_side {
+            let palette = self.palette();
+            let rule = self.ui_px(2.0).max(1.0).round();
+            self.draw_rect(
+                layers,
+                0,
+                (x + modes_width + (tiles.group_gap - rule) / 2.0).round(),
+                y + self.ui_px(6.0),
+                rule,
+                (modes_end.max(materials_end) - y - self.ui_px(12.0)).max(0.0),
+                palette.separator,
+            )?;
         }
-        let thumb_height = (thumb_width * 0.62).round();
-        let radius = self.ui_px(14.0).min(thumb_height / 4.0).round();
-        let ring = self.ui_px(3.0).max(2.0).round();
-        let label_y = y + thumb_height + self.ui_px(16.0);
-        let label_room = thumb_width + gap * 0.75;
-        let line_step = self.description_line_step();
-        let cell_height = self.metrics.cell_size.height as f32;
-        let chosen = self.native_settings.appearance.theme_mode;
-        let accent = self.chrome_palette.accent;
+        Ok(modes_end.max(materials_end) + self.ui_px(10.0))
+    }
 
+    /// The colour modes, under their caption at `x`, `y`: each a window,
+    /// solid, on the picture. Returns where they end.
+    fn paint_theme_choices(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        tiles: &AppearanceTiles,
+        x: f32,
+        y: f32,
+    ) -> anyhow::Result<f32> {
+        let y = self.paint_tile_caption(
+            layers,
+            x,
+            y,
+            tiles.group_width(NativeThemeMode::ALL.len()),
+            &crate::i18n::tr("settings-appearance-color-mode"),
+        )?;
+        let chosen = self.native_settings.appearance.theme_mode;
         let ThemePreviews {
             light,
             dark,
             follow,
             follow_ink,
         } = self.theme_previews();
+        let plain = crate::termwindow::ui::icons::PreviewGlass::None;
 
-        let mut end = y + thumb_height;
+        let mut end = y + tiles.height;
         for (index, mode) in NativeThemeMode::ALL.iter().copied().enumerate() {
-            let thumb_x = x + (thumb_width + gap) * index as f32;
+            let tile_x = tiles.tile_x(x, index);
             let action = SettingsAction::SetThemeMode(mode);
-            let selected = chosen == mode;
-            let hovered = self.ui.interaction.hovered == Some(action)
-                || self.ui.interaction.pressed == Some(action);
-            if selected || hovered {
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    thumb_x - ring,
-                    y - ring,
-                    thumb_width + ring * 2.0,
-                    thumb_height + ring * 2.0,
-                    if selected {
-                        accent
-                    } else {
-                        accent.mul_alpha(0.4)
-                    },
-                    radius + ring,
-                )?;
-            }
-            let window = (thumb_x, y, thumb_width, thumb_height, radius);
+            self.paint_appearance_tile_ground(
+                layers,
+                tiles,
+                tile_x,
+                y,
+                chosen == mode,
+                action,
+                true,
+                plain,
+                false,
+            )?;
+            let window = tiles.window(tile_x, y);
             match mode {
                 // Half of each, split down the middle.
                 NativeThemeMode::System => {
-                    let middle = (thumb_x + thumb_width / 2.0).round();
+                    let middle = (window.0 + window.2 / 2.0).round();
                     for (colors, left, right) in [
-                        (&light, thumb_x - 1.0, middle),
-                        (&dark, middle, thumb_x + thumb_width + 1.0),
+                        (&light, window.0 - 1.0, middle),
+                        (&dark, middle, window.0 + window.2 + 1.0),
                     ] {
                         let mut half = HeapQuadAllocator::default();
                         self.paint_mini_window(
@@ -10531,174 +10711,498 @@ impl SettingsWindow {
                             window,
                             colors,
                             None,
+                            false,
                         )?;
                         let clip = crate::quad::QuadClipRect::from_top_left_pixels(
                             left,
                             y - 1.0,
                             right,
-                            y + thumb_height + 1.0,
+                            y + tiles.height + 1.0,
                             &self.dimensions,
                         );
                         half.apply_to_clipped(layers, clip, 1.0)?;
                     }
                 }
-                NativeThemeMode::Light => self.paint_mini_window(layers, window, &light, None)?,
-                NativeThemeMode::Dark => self.paint_mini_window(layers, window, &dark, None)?,
+                NativeThemeMode::Light => {
+                    self.paint_mini_window(layers, window, &light, None, false)?
+                }
+                NativeThemeMode::Dark => {
+                    self.paint_mini_window(layers, window, &dark, None, false)?
+                }
                 NativeThemeMode::FollowTerminal => {
-                    self.paint_mini_window(layers, window, &follow, Some(follow_ink))?
+                    self.paint_mini_window(layers, window, &follow, Some(follow_ink), false)?
                 }
             }
-
             let label = localized_theme_mode_label(mode);
-            let lines = self.capped_lines(&body_font, &label, label_room, 2);
-            let color = if selected {
-                palette.text
-            } else {
-                palette.secondary_text
+            let bottom = self.paint_appearance_tile_label(
+                layers,
+                tiles,
+                tile_x,
+                y,
+                &label,
+                chosen == mode,
+                true,
+            )?;
+            end = end.max(bottom);
+            self.push_appearance_tile(tiles, tile_x, y, bottom, action);
+        }
+        Ok(end)
+    }
+
+    /// The material a see-through window has here, to show it in its tile:
+    /// on macOS the one picked; Windows lays acrylic behind, which is
+    /// frosted; a Linux desktop at most blurs.
+    fn see_through_preview(&self) -> crate::termwindow::ui::icons::PreviewGlass {
+        use crate::native_settings::NativeMacGlass;
+        use crate::termwindow::ui::icons::PreviewGlass;
+        if cfg!(target_os = "macos") {
+            match self.native_settings.appearance.mac_glass {
+                NativeMacGlass::Frosted => PreviewGlass::Frosted,
+                NativeMacGlass::Regular => PreviewGlass::Liquid,
+                NativeMacGlass::Clear => PreviewGlass::Clear,
+                NativeMacGlass::Blur => PreviewGlass::Blur,
+            }
+        } else if cfg!(windows) {
+            PreviewGlass::Frosted
+        } else {
+            PreviewGlass::Blur
+        }
+    }
+
+    /// What the window is made of: solid or see-through, each this window
+    /// in this interface over the picture, the see-through one in the
+    /// material it has here (`see_through_preview`). Where the window cannot
+    /// be see-through, that one is greyed out and a note under the two says
+    /// why, in `width`. Returns where they end.
+    fn paint_window_materials(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        tiles: &AppearanceTiles,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) -> anyhow::Result<f32> {
+        let materials = [WindowMaterial::Opaque, WindowMaterial::SeeThrough];
+        use crate::termwindow::ui::icons::PreviewGlass;
+        let palette = self.palette();
+        let body_font = Rc::clone(&self.body_font);
+        let y = self.paint_tile_caption(
+            layers,
+            x,
+            y,
+            width,
+            &crate::i18n::tr("settings-window-material"),
+        )?;
+        let supported = crate::native_settings::window_opacity_supported();
+        let chosen = self.window_material();
+        let colors = self.chrome_palette;
+        let dark = palette.is_dark;
+        let ground = self.appearance_tile_surround();
+        let mut end = y + tiles.height;
+        for (index, material) in materials.iter().copied().enumerate() {
+            let tile_x = tiles.tile_x(x, index);
+            let action = SettingsAction::SetWindowMaterial(material);
+            let enabled = supported || material == WindowMaterial::Opaque;
+            let (glass, label) = match material {
+                WindowMaterial::Opaque => (
+                    PreviewGlass::None,
+                    crate::i18n::tr("settings-window-material-opaque"),
+                ),
+                // On macOS named after the material picked under it (frosted
+                // unless another is); elsewhere there is only the one.
+                WindowMaterial::SeeThrough => (
+                    self.see_through_preview(),
+                    if cfg!(target_os = "macos") {
+                        localized_mac_glass_label(self.native_settings.appearance.mac_glass)
+                    } else {
+                        crate::i18n::tr("settings-window-material-see-through")
+                    },
+                ),
             };
-            for (line_index, line) in lines.iter().enumerate() {
-                let line_width = self.measure_text_width(&body_font, line).min(label_room);
+            self.paint_appearance_tile_ground(
+                layers,
+                tiles,
+                tile_x,
+                y,
+                material == chosen,
+                action,
+                enabled,
+                glass,
+                dark,
+            )?;
+            self.paint_mini_window(
+                layers,
+                tiles.window(tile_x, y),
+                &colors,
+                None,
+                glass != PreviewGlass::None,
+            )?;
+            if !enabled {
+                // Greyed out: what is round the tile laid over it.
+                self.draw_rounded_rect(
+                    layers,
+                    0,
+                    tile_x,
+                    y,
+                    tiles.width,
+                    tiles.height,
+                    ground.mul_alpha(0.6),
+                    tiles.radius,
+                )?;
+            }
+            let bottom = self.paint_appearance_tile_label(
+                layers,
+                tiles,
+                tile_x,
+                y,
+                &label,
+                material == chosen,
+                enabled,
+            )?;
+            end = end.max(bottom);
+            if enabled {
+                self.push_appearance_tile(tiles, tile_x, y, bottom, action);
+            }
+        }
+        if !supported {
+            let note_y = end + self.ui_px(10.0);
+            let lines = self.capped_lines(
+                &body_font,
+                &crate::i18n::tr("settings-window-material-unsupported"),
+                width,
+                3,
+            );
+            let line_step = self.description_line_step();
+            for (index, line) in lines.iter().enumerate() {
                 self.draw_text(
                     layers,
                     &body_font,
-                    thumb_x + (thumb_width - line_width) / 2.0,
-                    label_y + line_step * line_index as f32,
+                    x,
+                    note_y + line_step * index as f32,
                     line,
-                    color,
-                    label_room,
+                    palette.muted_text,
+                    width,
                 )?;
             }
-            let label_bottom =
-                label_y + line_step * lines.len().saturating_sub(1) as f32 + cell_height;
-            end = end.max(label_bottom);
-            self.ui_context.push(
-                rect(
-                    thumb_x - ring,
-                    y - ring,
-                    thumb_width + ring * 2.0,
-                    label_bottom - y + ring,
-                ),
-                WidgetKind::Button,
-                action,
-            );
+            end = note_y
+                + line_step * lines.len().saturating_sub(1) as f32
+                + self.metrics.cell_size.height as f32;
         }
-        Ok(end + self.ui_px(10.0))
+        Ok(end)
     }
 
-    /// A window drawn small in `colors`: a sidebar with its current row, and
-    /// a card holding a switch and two lines of text. `ink` recolours the
-    /// text. Everything is opaque, so a ring drawn under it shows only
-    /// around the edge. `window` is x, y, width, height and corner radius.
+    /// How the appearance tiles sit in `width`: all six in one row where
+    /// each can be at least `APPEARANCE_TILE_LEAST` wide, else the colour
+    /// modes across and the two materials under them.
+    fn appearance_tiles(&self, width: f32) -> Option<AppearanceTiles> {
+        let gap = self.ui_px(24.0).round();
+        let group_gap = self.ui_px(56.0).round();
+        let most = self.ui_px(APPEARANCE_TILE_MOST);
+        let modes = NativeThemeMode::ALL.len() as f32;
+        // Four colour modes and two materials: four gaps inside the groups.
+        let in_row = ((width - gap * modes - group_gap) / (modes + 2.0)).floor();
+        let (tile_width, side_by_side) = if in_row >= self.ui_px(APPEARANCE_TILE_LEAST) {
+            (in_row.min(most), true)
+        } else {
+            (
+                ((width - gap * (modes - 1.0)) / modes).min(most).floor(),
+                false,
+            )
+        };
+        if tile_width <= 0.0 {
+            return None;
+        }
+        let shape = crate::termwindow::ui::icons::SETTINGS_TILE;
+        let height = (tile_width * shape.1 / shape.0).round();
+        Some(AppearanceTiles {
+            width: tile_width,
+            height,
+            gap,
+            group_gap,
+            side_by_side,
+            radius: (height * APPEARANCE_TILE_CORNER / shape.1).round(),
+            ring: self.ui_px(4.0).max(2.0).round(),
+            ring_gap: self.ui_px(4.0).max(2.0).round(),
+            label_gap: self.ui_px(14.0),
+        })
+    }
+
+    /// A group of tiles' caption; returns where the tiles start.
+    fn paint_tile_caption(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        x: f32,
+        y: f32,
+        width: f32,
+        caption: &str,
+    ) -> anyhow::Result<f32> {
+        let palette = self.palette();
+        let ui_font = Rc::clone(&self.ui_font);
+        self.draw_text(
+            layers,
+            &ui_font,
+            x,
+            y,
+            caption,
+            palette.secondary_text,
+            width,
+        )?;
+        Ok((y + self.metrics.cell_size.height as f32 + self.ui_px(18.0)).round())
+    }
+
+    /// What is round the tiles, opaque: the card over the page. The gap
+    /// between a tile and its ring is filled with it.
+    fn appearance_tile_surround(&self) -> LinearRgba {
+        let palette = self.palette();
+        opaque(crate::termwindow::ui::sidebar::over(
+            palette.card_bg,
+            palette.window_bg,
+        ))
+    }
+
+    /// A tile's ring, when it is the one chosen or under the pointer, kept
+    /// off it by a gap, and the desktop its window stands on, `glass` in the
+    /// window's part in the light interface's tint or, `dark`, the dark
+    /// one's.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_appearance_tile_ground(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        tiles: &AppearanceTiles,
+        x: f32,
+        y: f32,
+        selected: bool,
+        action: SettingsAction,
+        enabled: bool,
+        glass: crate::termwindow::ui::icons::PreviewGlass,
+        dark: bool,
+    ) -> anyhow::Result<()> {
+        let accent = self.chrome_palette.accent;
+        let hovered = enabled
+            && (self.ui.interaction.hovered == Some(action)
+                || self.ui.interaction.pressed == Some(action));
+        if selected || hovered {
+            let outset = tiles.ring + tiles.ring_gap;
+            self.draw_rounded_rect(
+                layers,
+                0,
+                x - outset,
+                y - outset,
+                tiles.width + outset * 2.0,
+                tiles.height + outset * 2.0,
+                if selected {
+                    accent
+                } else {
+                    accent.mul_alpha(0.4)
+                },
+                tiles.radius + outset,
+            )?;
+            self.draw_rounded_rect(
+                layers,
+                0,
+                x - tiles.ring_gap,
+                y - tiles.ring_gap,
+                tiles.width + tiles.ring_gap * 2.0,
+                tiles.height + tiles.ring_gap * 2.0,
+                self.appearance_tile_surround(),
+                tiles.radius + tiles.ring_gap,
+            )?;
+        }
+        let render_state = self
+            .render_state
+            .as_ref()
+            .context("settings render state")?;
+        let desktop = render_state
+            .glyph_cache
+            .borrow_mut()
+            .cached_settings_backdrop(
+                tiles.width as usize,
+                tiles.height as usize,
+                tiles.radius as usize,
+                glass,
+                dark,
+            )?
+            .texture_coords();
+        self.draw_picture_rect(layers, 0, desktop, x, y, tiles.width, tiles.height)
+    }
+
+    /// A tile's name under it, in up to two lines; returns where it ends.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_appearance_tile_label(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        tiles: &AppearanceTiles,
+        x: f32,
+        y: f32,
+        label: &str,
+        selected: bool,
+        enabled: bool,
+    ) -> anyhow::Result<f32> {
+        let palette = self.palette();
+        let font = Rc::clone(if selected {
+            &self.ui_font
+        } else {
+            &self.body_font
+        });
+        let label_y = y + tiles.height + tiles.ring + tiles.ring_gap + tiles.label_gap;
+        let room = tiles.width + tiles.gap * 0.75;
+        let line_step = self.description_line_step();
+        let lines = self.capped_lines(&font, label, room, 2);
+        let color = if !enabled {
+            palette.muted_text
+        } else if selected {
+            palette.text
+        } else {
+            palette.secondary_text
+        };
+        for (index, line) in lines.iter().enumerate() {
+            let line_width = self.measure_text_width(&font, line).min(room);
+            self.draw_text(
+                layers,
+                &font,
+                x + (tiles.width - line_width) / 2.0,
+                label_y + line_step * index as f32,
+                line,
+                color,
+                room,
+            )?;
+        }
+        Ok(label_y
+            + line_step * lines.len().saturating_sub(1) as f32
+            + self.metrics.cell_size.height as f32)
+    }
+
+    /// A tile, its ring and its name, as one thing to click.
+    fn push_appearance_tile(
+        &mut self,
+        tiles: &AppearanceTiles,
+        x: f32,
+        y: f32,
+        bottom: f32,
+        action: SettingsAction,
+    ) {
+        let outset = tiles.ring + tiles.ring_gap;
+        self.ui_context.push(
+            rect(
+                x - outset,
+                y - outset,
+                tiles.width + outset * 2.0,
+                bottom - y + outset,
+            ),
+            WidgetKind::Button,
+            action,
+        );
+    }
+
+    /// A ThinkTerm window drawn small in `colors`, kept plain: a sidebar of
+    /// three threads, the one on show brighter; and a terminal with a command
+    /// after its prompt, a line it printed, and the cursor. `ink` recolours
+    /// the command and what it printed. Solid, unless `glass`: then its
+    /// ground is the picture under it, where the material is drawn in, and
+    /// what is on it lets a little of that through. `window` is x, y,
+    /// width, height and corner radius.
     fn paint_mini_window(
         &self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         window: (f32, f32, f32, f32, f32),
         colors: &crate::ui::UiPalette,
         ink: Option<[LinearRgba; 2]>,
+        glass: bool,
     ) -> anyhow::Result<()> {
         let (x, y, width, height, radius) = window;
         let sidebar = (width * 0.3).round();
         let pad = (width * 0.05).round();
-        let bar = (height * 0.055).max(self.ui_px(5.0)).round();
-        self.paint_window_shape(
-            layers,
-            window,
-            sidebar,
-            opaque(colors.window_bg),
-            opaque(colors.workspace_sidebar_bg),
-        )?;
+        // In proportion to the window, however small the tile draws it.
+        let bar = (height * 0.05).max(self.ui_px(2.0)).round().max(1.0);
+        // Glass has its ground in the picture under it, as the material
+        // shows what is behind; a solid window is drawn whole.
+        if !glass {
+            self.paint_window_shape(
+                layers,
+                window,
+                sidebar,
+                opaque(colors.window_bg),
+                opaque(colors.workspace_sidebar_bg),
+            )?;
+        }
+        let accent = opaque(colors.accent);
+        // The bars are a few pixels high: drawn as capsules, their ends
+        // stay round.
+        let ctx = crate::ui::draw::DrawContext::new(
+            self.render_state.as_ref().unwrap(),
+            self.dimensions,
+            &self.metrics,
+        );
+        let [command_ink, output_ink] =
+            ink.unwrap_or([colors.text.mul_alpha(0.7), colors.muted_text.mul_alpha(0.6)]);
 
-        let row_height = (bar * 3.4).round();
-        let rows_y = y + (height * 0.2).round();
-        self.draw_rounded_rect(
-            layers,
-            0,
-            x + pad * 0.5,
-            rows_y,
-            sidebar - pad,
-            row_height,
-            opaque(colors.sidebar_row_active_bg),
-            (row_height * 0.3).round(),
-        )?;
+        // The threads, the first on show a little brighter.
+        let row_height = (bar * 3.0).round();
+        let rows_y = y + (height * 0.16).round();
         for (index, length) in [0.62, 0.48, 0.55].iter().copied().enumerate() {
-            self.draw_rounded_rect(
+            let row_y = rows_y + (row_height * 1.1 * index as f32).round();
+            ctx.draw_capsule(
                 layers,
                 0,
-                x + pad * 1.2,
-                rows_y + (row_height - bar) / 2.0 + row_height * 1.05 * index as f32,
-                (sidebar - pad * 2.4) * length,
+                x + pad * 1.1,
+                row_y + ((row_height - bar) / 2.0).round(),
+                ((sidebar - pad * 2.2) * length).max(bar),
                 bar,
-                colors.muted_text.mul_alpha(0.7),
-                bar / 2.0,
+                if index == 0 {
+                    colors.text.mul_alpha(0.6)
+                } else {
+                    colors.muted_text.mul_alpha(0.55)
+                },
             )?;
         }
 
-        let card_x = x + sidebar + pad;
-        let card_width = width - sidebar - pad * 2.0;
-        let card_y = rows_y;
-        let card_height = (height * 0.6).round();
-        self.draw_rounded_rect(
+        // A command after its prompt, a line it printed, and the cursor,
+        // in the middle of the terminal.
+        let content_x = x + sidebar + pad;
+        let content_width = width - sidebar - pad * 2.0;
+        let step = (bar * 2.8).round();
+        let lines_y = (y + (height - step * 2.0 - bar) / 2.0).round();
+        let prompt = (bar * 2.0).round();
+        let text_x = content_x + prompt + (pad * 0.3).round();
+        self.draw_svg_icon(
             layers,
-            0,
-            card_x,
-            card_y,
-            card_width,
-            card_height,
-            opaque(colors.card_bg),
-            self.ui_px(8.0).round(),
+            SvgIcon::ChevronRight,
+            content_x - (prompt * 0.2).round(),
+            lines_y + ((bar - prompt) / 2.0).round(),
+            prompt,
+            accent,
         )?;
-        let [first_ink, second_ink] = ink.unwrap_or([
-            colors.text.mul_alpha(0.55),
-            colors.muted_text.mul_alpha(0.6),
-        ]);
-        let first_y = card_y + (card_height * 0.3).round();
-        self.draw_rounded_rect(
+        ctx.draw_capsule(
             layers,
             0,
-            card_x + pad,
-            first_y,
-            card_width * 0.42,
+            text_x,
+            lines_y,
+            (content_width * 0.5).round(),
             bar,
-            first_ink,
-            bar / 2.0,
+            command_ink,
         )?;
-        let switch_height = (bar * 2.6).round();
-        let switch_width = (switch_height * 1.7).round();
-        let switch_x = card_x + card_width - pad - switch_width;
-        let switch_y = (first_y + bar / 2.0 - switch_height / 2.0).round();
-        self.draw_rounded_rect(
+        ctx.draw_capsule(
             layers,
             0,
-            switch_x,
-            switch_y,
-            switch_width,
-            switch_height,
-            opaque(colors.accent),
-            switch_height / 2.0,
-        )?;
-        let inset = (switch_height * 0.14).max(1.0).round();
-        let knob = switch_height - inset * 2.0;
-        self.draw_rounded_rect(
-            layers,
-            0,
-            switch_x + switch_width - inset - knob,
-            switch_y + inset,
-            knob,
-            knob,
-            colors.on_accent,
-            knob / 2.0,
-        )?;
-        self.draw_rounded_rect(
-            layers,
-            0,
-            card_x + pad,
-            card_y + (card_height * 0.64).round(),
-            card_width * 0.64,
+            content_x,
+            lines_y + step,
+            (content_width * 0.72).round(),
             bar,
-            second_ink,
-            bar / 2.0,
+            output_ink,
+        )?;
+        let cursor_y = lines_y + step * 2.0;
+        self.draw_rect(
+            layers,
+            0,
+            content_x,
+            cursor_y - (bar * 0.35).round(),
+            (bar * 1.1).round(),
+            (bar * 1.7).round(),
+            accent,
         )?;
 
+        // A faint light edge: the window stands on the picture, where a
+        // dark one would otherwise run into it.
         self.draw_rounded_frame(
             layers,
             0,
@@ -10707,7 +11211,7 @@ impl SettingsWindow {
             width,
             height,
             LinearRgba::TRANSPARENT,
-            colors.control_border,
+            LinearRgba::with_srgba(255, 255, 255, 46),
             radius,
         )
     }
@@ -10886,8 +11390,13 @@ impl SettingsWindow {
         };
         let (status_action, current_status): (fn(NativeThreadStatus) -> SettingsAction, _) =
             match choice {
-                ThreadChoice::AgentStatus => (SettingsAction::SetAgentStatus, appearance.agents_status),
-                _ => (SettingsAction::SetThreadStatus, appearance.sidebar_thread_status),
+                ThreadChoice::AgentStatus => {
+                    (SettingsAction::SetAgentStatus, appearance.agents_status)
+                }
+                _ => (
+                    SettingsAction::SetThreadStatus,
+                    appearance.sidebar_thread_status,
+                ),
             };
         let choices: Vec<(String, SettingsAction, bool)> = if choice == ThreadChoice::Icons {
             NativeThreadIcons::ALL
@@ -10938,33 +11447,57 @@ impl SettingsWindow {
             .min(self.ui_px(220.0))
             .floor();
         let tile_height = (tile_width * 0.44).round();
-        let ring = self.ui_px(3.0).max(2.0).round();
+        let ring = self.ui_px(4.0).max(2.0).round();
+        let ring_gap = self.ui_px(4.0).max(2.0).round();
         let edge = self.ui_px(2.0).max(1.0).round();
         let radius = self.ui_px(20.0);
         let accent = self.chrome_palette.accent;
         let tile_bg = self.chrome_palette.workspace_sidebar_bg;
+        let surround = self.appearance_tile_surround();
         let cell_height = self.metrics.cell_size.height as f32;
-        let label_y = tiles_y + tile_height + self.ui_px(10.0);
+        let label_y = tiles_y + tile_height + ring + ring_gap + self.ui_px(10.0);
         for (index, (label, action, selected)) in choices.iter().enumerate() {
             let tile_x = x + (tile_width + gap) * index as f32;
             let hovered = self.ui.interaction.hovered == Some(*action)
                 || self.ui.interaction.pressed == Some(*action);
-            let (outline, outline_width) = if *selected {
-                (accent, ring)
-            } else if hovered {
-                (accent.mul_alpha(0.4), ring)
-            } else {
-                (palette.rule, edge)
-            };
+            // As the theme's tiles: the chosen one's ring kept off it by a
+            // gap; the others edged with a hairline.
+            if *selected || hovered {
+                let outset = ring + ring_gap;
+                self.draw_rounded_rect(
+                    layers,
+                    0,
+                    tile_x - outset,
+                    tiles_y - outset,
+                    tile_width + outset * 2.0,
+                    tile_height + outset * 2.0,
+                    if *selected {
+                        accent
+                    } else {
+                        accent.mul_alpha(0.4)
+                    },
+                    radius + outset,
+                )?;
+                self.draw_rounded_rect(
+                    layers,
+                    0,
+                    tile_x - ring_gap,
+                    tiles_y - ring_gap,
+                    tile_width + ring_gap * 2.0,
+                    tile_height + ring_gap * 2.0,
+                    surround,
+                    radius + ring_gap,
+                )?;
+            }
             self.draw_rounded_rect(
                 layers,
                 0,
-                tile_x - outline_width,
-                tiles_y - outline_width,
-                tile_width + outline_width * 2.0,
-                tile_height + outline_width * 2.0,
-                outline,
-                radius + outline_width,
+                tile_x - edge,
+                tiles_y - edge,
+                tile_width + edge * 2.0,
+                tile_height + edge * 2.0,
+                palette.rule,
+                radius + edge,
             )?;
             self.draw_rounded_rect(
                 layers,
@@ -10985,7 +11518,8 @@ impl SettingsWindow {
                     tile_width,
                     tile_height,
                 )?,
-                SettingsAction::SetThreadStatus(status) | SettingsAction::SetAgentStatus(status) => self.draw_thread_status_preview(
+                SettingsAction::SetThreadStatus(status)
+                | SettingsAction::SetAgentStatus(status) => self.draw_thread_status_preview(
                     layers,
                     *status,
                     tile_x,
@@ -10995,10 +11529,11 @@ impl SettingsWindow {
                 )?,
                 _ => {}
             }
-            let label_width = self.measure_text_width(&body_font, label).min(tile_width);
+            let font = if *selected { &ui_font } else { &body_font };
+            let label_width = self.measure_text_width(font, label).min(tile_width);
             self.draw_text(
                 layers,
-                &body_font,
+                font,
                 tile_x + (tile_width - label_width) / 2.0,
                 label_y,
                 label,
@@ -11009,7 +11544,7 @@ impl SettingsWindow {
                 },
                 tile_width,
             )?;
-            let top = tiles_y - ring;
+            let top = tiles_y - ring - ring_gap;
             self.ui_context.push(
                 rect(tile_x, top, tile_width, label_y + cell_height - top),
                 WidgetKind::Button,
@@ -11224,19 +11759,33 @@ impl SettingsWindow {
             let hovered = self.ui.interaction.hovered == Some(action)
                 || self.ui.interaction.pressed == Some(action);
             if selected || hovered {
+                // As the theme's tiles: the ring kept off the icon by a gap.
+                let ring_gap = self.ui_px(3.0).max(2.0).round();
+                let outset = ring + ring_gap;
+                let corner = (face * 0.2237).round();
                 self.draw_rounded_rect(
                     layers,
                     0,
-                    icon_x + inset - ring,
-                    icon_y + inset - ring,
-                    face + ring * 2.0,
-                    face + ring * 2.0,
+                    icon_x + inset - outset,
+                    icon_y + inset - outset,
+                    face + outset * 2.0,
+                    face + outset * 2.0,
                     if selected {
                         accent
                     } else {
                         accent.mul_alpha(0.4)
                     },
-                    (face * 0.2237).round() + ring,
+                    corner + outset,
+                )?;
+                self.draw_rounded_rect(
+                    layers,
+                    0,
+                    icon_x + inset - ring_gap,
+                    icon_y + inset - ring_gap,
+                    face + ring_gap * 2.0,
+                    face + ring_gap * 2.0,
+                    self.appearance_tile_surround(),
+                    corner + ring_gap,
                 )?;
             }
             self.draw_app_icon_choice(layers, icon, icon_x, icon_y, side)?;
@@ -11305,8 +11854,17 @@ impl SettingsWindow {
     ) -> anyhow::Result<f32> {
         let extra = self.paint_font_choice(layers, x, top, width, FontTarget::Interface, false)?;
         let top = top + self.settings_row_visual_height() + extra + self.ui_px(28.0);
-        let diagram_bottom = self.paint_typography_diagram(layers, x, top, width)?;
         let band = self.compact_row_step();
+        // The sizes and the weight fold away under one row until asked for;
+        // a search opens them, as it may be looking for one.
+        let fold_y = top - self.ui_px(14.0);
+        let open = self.ui.typography_open || !self.ui.search.text().is_empty();
+        self.paint_typography_fold(layers, x, fold_y, width, band, open)?;
+        if !open {
+            return Ok(fold_y + band);
+        }
+        let top = fold_y + band + self.ui_px(20.0);
+        let diagram_bottom = self.paint_typography_diagram(layers, x, top, width)?;
         let slot = self.ui_px(ROW_TILE_SIDE);
         let indent = slot + self.ui_px(ROW_TILE_GAP);
         let badge = self.ui_px(ROW_BADGE_SIDE).round();
@@ -11381,6 +11939,73 @@ impl SettingsWindow {
         )?;
         band_y += band;
         Ok(band_y)
+    }
+
+    /// The row the text sizes and the weight fold under: a band across the
+    /// card, its tile, its name, and a chevron saying which way it goes.
+    fn paint_typography_fold(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        x: f32,
+        y: f32,
+        width: f32,
+        band: f32,
+        open: bool,
+    ) -> anyhow::Result<()> {
+        let palette = self.palette();
+        let ui_font = Rc::clone(&self.ui_font);
+        let action = SettingsAction::ToggleTypographySizes;
+        self.paint_separator(layers, x, y, width)?;
+        if self.ui.interaction.hovered == Some(action)
+            || self.ui.interaction.pressed == Some(action)
+        {
+            self.draw_rounded_rect(
+                layers,
+                0,
+                x - self.ui_px(8.0),
+                y + self.ui_px(4.0),
+                width + self.ui_px(16.0),
+                band - self.ui_px(8.0),
+                palette.control_hover_bg,
+                self.ui_px(CONTROL_RADIUS),
+            )?;
+        }
+        let (tx, tw) = self.paint_band_tile(
+            layers,
+            x,
+            y,
+            band,
+            width,
+            SvgIcon::ALargeSmall,
+            TileColor::Indigo,
+        )?;
+        let chevron = self.ui_px(24.0);
+        let control_height = self.ui_px(CONTROL_HEIGHT);
+        let control_y = y + ((band - control_height) / 2.0).max(0.0);
+        self.draw_text(
+            layers,
+            &ui_font,
+            tx,
+            self.control_text_y(control_y, control_height),
+            &crate::i18n::tr("settings-typography-sizes"),
+            palette.text,
+            (tw - chevron - self.ui_px(16.0)).max(0.0),
+        )?;
+        self.draw_svg_icon(
+            layers,
+            if open {
+                SvgIcon::ChevronDown
+            } else {
+                SvgIcon::ChevronRight
+            },
+            x + width - chevron,
+            y + (band - chevron) / 2.0,
+            chevron,
+            palette.secondary_text,
+        )?;
+        self.ui_context
+            .push(rect(x, y, width, band), WidgetKind::Button, action);
+        Ok(())
     }
 
     /// The main window and the Settings window drawn small, each part a
@@ -17099,6 +17724,37 @@ impl SettingsWindow {
         self.draw_picture(layers, sprite, x, y, size)
     }
 
+    /// A full-colour sprite `width` by `height` at `x`, `y` on `layer_num`,
+    /// as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_picture_rect(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        layer_num: usize,
+        sprite: ::window::bitmaps::TextureRect,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> anyhow::Result<()> {
+        let mut quad = layers.allocate(layer_num)?;
+        let left_offset = self.dimensions.pixel_width as f32 / 2.0;
+        let top_offset = self.dimensions.pixel_height as f32 / 2.0;
+        quad.set_position(
+            x - left_offset,
+            y - top_offset,
+            x + width - left_offset,
+            y + height - top_offset,
+        );
+        quad.set_texture(sprite);
+        let white = LinearRgba::with_components(1.0, 1.0, 1.0, 1.0);
+        quad.set_fg_color(white);
+        quad.set_alt_color_and_mix_value(white, 0.0);
+        quad.set_hsv(None);
+        quad.set_has_color(true);
+        Ok(())
+    }
+
     /// A full-colour sprite `size` square at `x`, `y`, as it is: not
     /// tinted like the SVG icons.
     fn draw_picture(
@@ -19639,42 +20295,76 @@ impl SettingsWindow {
         if draw_top_rule {
             self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
         }
-        let (track_bg, segment_fill) = segmented_track_and_fill(&palette);
         let column_width = self.settings_control_width(width);
         let control_y = y + self.ui_px(4.0);
+        // The column is the target width, but three labels can need more
+        // than it offers (fonts scale with the point size, the column with
+        // the UI scale, and the two diverge at 96 dpi). Let the control
+        // borrow from the label side before ellipsising its options.
+        let max_width = column_width.max(width * 0.45);
+        let control_width = self.segmented_control_natural_width(options).min(max_width);
+        let control_x = x + width - control_width;
+        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
+
+        self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
+        let extra = self.draw_row_description(layers, x, y, description, text_width)?;
+        self.paint_segmented_control(
+            layers,
+            control_x,
+            control_y,
+            control_width,
+            options,
+            selected,
+        )?;
+        Ok(extra)
+    }
+
+    /// How wide a segmented control is when every segment fits its label.
+    fn segmented_control_natural_width(&self, options: &[(String, SettingsAction)]) -> f32 {
+        let inset = self.ui_px(3.0);
+        let segments: f32 = options
+            .iter()
+            .map(|(text, _)| self.segment_natural_width(text))
+            .sum();
+        // Neighbouring segments keep the edge's margin between them.
+        segments + inset * options.len().saturating_sub(1) as f32 + inset * 2.0
+    }
+
+    fn segment_natural_width(&self, text: &str) -> f32 {
+        (self.measure_text_width(&self.ui_font, text) + self.ui_px(28.0)).max(self.ui_px(72.0))
+    }
+
+    /// A segmented control `control_width` wide at `control_x`,
+    /// `control_y`, `options[selected]` lit. Narrower than its natural
+    /// width, the segments shrink evenly and their labels are ellipsised.
+    fn paint_segmented_control(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        control_x: f32,
+        control_y: f32,
+        control_width: f32,
+        options: &[(String, SettingsAction)],
+        selected: usize,
+    ) -> anyhow::Result<()> {
+        let palette = self.palette();
+        let ui_font = Rc::clone(&self.ui_font);
+        let (track_bg, segment_fill) = segmented_track_and_fill(&palette);
         let control_height = self.ui_px(CONTROL_HEIGHT);
         let inset = self.ui_px(3.0);
-
-        // Natural width: every segment fits its label; if that overflows the
-        // column, shrink the segments evenly and ellipsise their labels.
         let natural: Vec<f32> = options
             .iter()
-            .map(|(text, _)| {
-                (self.measure_text_width(&ui_font, text) + self.ui_px(28.0)).max(self.ui_px(72.0))
-            })
+            .map(|(text, _)| self.segment_natural_width(text))
             .collect();
         // Neighbouring segments keep the edge's margin between them, so a
         // hovered segment next to the selected one does not run into it.
         let gap = inset;
         let gaps = gap * options.len().saturating_sub(1) as f32;
         let natural_segments: f32 = natural.iter().sum();
-        let natural_total = natural_segments + gaps + inset * 2.0;
-        // The column is the target width, but three labels can need more
-        // than it offers (fonts scale with the point size, the column with
-        // the UI scale, and the two diverge at 96 dpi). Let the control
-        // borrow from the label side before ellipsising its options.
-        let max_width = column_width.max(width * 0.45);
-        let control_width = natural_total.min(max_width);
         let shrink = if natural_segments > 0.0 {
             ((control_width - inset * 2.0 - gaps) / natural_segments).max(0.0)
         } else {
             1.0
         };
-        let control_x = x + width - control_width;
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-
-        self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
-        let extra = self.draw_row_description(layers, x, y, description, text_width)?;
         self.draw_rounded_frame(
             layers,
             0,
@@ -19686,7 +20376,6 @@ impl SettingsWindow {
             palette.control_border,
             self.ui_px(CONTROL_RADIUS),
         )?;
-
         let mut segment_x = control_x + inset;
         let segment_y = control_y + inset;
         let segment_height = control_height - inset * 2.0;
@@ -19697,7 +20386,11 @@ impl SettingsWindow {
             let segment_width = natural_width * shrink;
             // Clicks in a gap go to the nearer segment.
             let reach_left = if index > 0 { gap / 2.0 } else { 0.0 };
-            let reach_right = if index + 1 < options.len() { gap / 2.0 } else { 0.0 };
+            let reach_right = if index + 1 < options.len() {
+                gap / 2.0
+            } else {
+                0.0
+            };
             let segment_rect = rect(
                 segment_x - reach_left,
                 segment_y,
@@ -19749,7 +20442,144 @@ impl SettingsWindow {
             )?;
             segment_x += segment_width + gap;
         }
-        Ok(extra)
+        Ok(())
+    }
+
+    /// The sidebars' and the terminal's shade on a see-through window, for
+    /// the light interface and the dark one: a small table on the right --
+    /// a column each, captioned, the one on show in the text's colour --
+    /// beside the row's name and explanation, as the other rows have them.
+    /// Returns how much taller than a row it is.
+    fn paint_shades_row(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        x: f32,
+        y: f32,
+        width: f32,
+        draw_top_rule: bool,
+    ) -> anyhow::Result<f32> {
+        use crate::native_settings::NativeShade;
+        let palette = self.palette();
+        let ui_font = Rc::clone(&self.ui_font);
+        let body_font = Rc::clone(&self.body_font);
+        if draw_top_rule {
+            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
+        }
+        let cell_height = self.metrics.cell_size.height as f32;
+        let control_height = self.ui_px(CONTROL_HEIGHT);
+        let rows = [
+            ("settings-shades-sidebar", true),
+            ("settings-shades-terminal", false),
+        ];
+        let labels: Vec<String> = rows.iter().map(|(key, _)| crate::i18n::tr(key)).collect();
+        let options_for = |light: bool, sidebar: bool| -> Vec<(String, SettingsAction)> {
+            NativeShade::ALL
+                .iter()
+                .map(|shade| {
+                    (
+                        localized_shade_label(*shade),
+                        if sidebar {
+                            SettingsAction::SetSidebarShade(*shade, light)
+                        } else {
+                            SettingsAction::SetTerminalShade(*shade, light)
+                        },
+                    )
+                })
+                .collect()
+        };
+
+        // The table: the rows' names, then two columns of controls.
+        let label_width = labels
+            .iter()
+            .map(|label| self.measure_text_width(&ui_font, label))
+            .fold(0.0, f32::max)
+            + self.ui_px(16.0);
+        let gap = self.ui_px(12.0);
+        let natural = self.segmented_control_natural_width(&options_for(true, true));
+        let column = natural
+            .min(((width * 0.62 - label_width - gap) / 2.0).max(self.ui_px(120.0)))
+            .floor();
+        let table_width = label_width + column * 2.0 + gap;
+        let table_x = x + width - table_width;
+        let columns_x = table_x + label_width;
+
+        // The row's name and explanation, left of it.
+        let text_width = (table_x - x - self.ui_px(24.0)).max(width * 0.3);
+        self.draw_text(
+            layers,
+            &ui_font,
+            x,
+            y,
+            &crate::i18n::tr("settings-shades"),
+            palette.text,
+            text_width,
+        )?;
+        let extra = self.draw_row_description(
+            layers,
+            x,
+            y,
+            &crate::i18n::tr("settings-shades-description"),
+            text_width,
+        )?;
+        let text_bottom = self.settings_row_description_y(y) + cell_height + extra;
+
+        let on_show_light = !palette.is_dark;
+        for (index, light) in [true, false].iter().copied().enumerate() {
+            let caption = crate::i18n::tr(if light {
+                "settings-shade-appearance-light"
+            } else {
+                "settings-shade-appearance-dark"
+            });
+            let caption_width = self.measure_text_width(&body_font, &caption).min(column);
+            self.draw_text(
+                layers,
+                &body_font,
+                columns_x + (column + gap) * index as f32 + (column - caption_width) / 2.0,
+                y,
+                &caption,
+                if light == on_show_light {
+                    palette.text
+                } else {
+                    palette.muted_text
+                },
+                column,
+            )?;
+        }
+        let mut row_y = y + cell_height + self.ui_px(10.0);
+        let appearance = self.native_settings.appearance.clone();
+        for ((_, sidebar), label) in rows.iter().zip(labels.iter()) {
+            self.draw_text(
+                layers,
+                &ui_font,
+                table_x,
+                self.control_text_y(row_y, control_height),
+                label,
+                palette.secondary_text,
+                label_width,
+            )?;
+            for (index, light) in [true, false].iter().copied().enumerate() {
+                let current = if *sidebar {
+                    appearance.sidebar_shade_in(light)
+                } else {
+                    appearance.terminal_shade_in(light)
+                };
+                let selected = NativeShade::ALL
+                    .iter()
+                    .position(|shade| *shade == current)
+                    .unwrap_or(0);
+                self.paint_segmented_control(
+                    layers,
+                    columns_x + (column + gap) * index as f32,
+                    row_y,
+                    column,
+                    &options_for(light, *sidebar),
+                    selected,
+                )?;
+            }
+            row_y += control_height + self.ui_px(8.0);
+        }
+        let bottom = text_bottom.max(row_y - self.ui_px(8.0));
+        Ok((bottom + self.ui_px(6.0) - (y + self.settings_row_visual_height())).max(0.0))
     }
 
     /// The window's opacity: a slider from `WINDOW_OPACITY_LEAST` to opaque
@@ -19921,19 +20751,38 @@ impl SettingsWindow {
             control_bottom = reset_y + step;
         }
 
-        // Where the slider is not offered, and where it is not yet reliable,
-        // said plainly, as the app icon's row says where it works.
-        let note_y = self.settings_row_description_y(y) + step + description_extra;
-        let last_note_y = note_y
-            + self.draw_row_note(
-                layers,
-                x,
-                note_y,
-                &crate::i18n::tr("settings-window-opacity-platforms"),
-                text_width,
-            )?;
+        // What this platform should know, said plainly, as the app icon's
+        // row says where it works: Windows' is not yet reliable; on Linux
+        // the desktop blurs what is behind, or -- an X11 server without a
+        // compositing manager -- the slider is not offered.
+        let note = if cfg!(windows) {
+            Some("settings-window-opacity-windows")
+        } else if cfg!(target_os = "macos") {
+            None
+        } else if supported {
+            Some("settings-window-opacity-linux")
+        } else {
+            Some("settings-window-opacity-no-compositor")
+        };
+        let last_text_y = match note {
+            Some(note) => {
+                let note_y = self.settings_row_description_y(y) + step + description_extra;
+                // Three lines, where a card's descriptions get two: who
+                // blurs what on Linux takes a sentence more.
+                note_y
+                    + self.draw_row_note_in_lines(
+                        layers,
+                        x,
+                        note_y,
+                        &crate::i18n::tr(note),
+                        text_width,
+                        3,
+                    )?
+            }
+            None => self.settings_row_description_y(y) + description_extra,
+        };
         let cell_height = self.metrics.cell_size.height as f32;
-        let bottom = (last_note_y + cell_height).max(control_bottom) + self.ui_px(6.0);
+        let bottom = (last_text_y + cell_height).max(control_bottom) + self.ui_px(6.0);
         Ok((bottom - (y + self.settings_row_visual_height())).max(0.0))
     }
 
@@ -21735,6 +22584,22 @@ impl SettingsWindow {
             LinearRgba::with_components(0.0, 0.0, 0.0, shadow),
             self.ui_px(DROPDOWN_RADIUS),
         )?;
+        // Glass as the main window's menus have it: its rim, over the
+        // hairline the card keeps.
+        let ground = card.control_bg;
+        crate::termwindow::ui::glass::paint_glass_edge_on(
+            self,
+            layers,
+            DROPDOWN_LAYER,
+            bounds,
+            self.ui_px(DROPDOWN_RADIUS),
+            crate::termwindow::ui::glass::GlassEdge::over(ground),
+            false,
+            true,
+            ground,
+            ground,
+            crate::termwindow::ui::context_menu::MENU_GLASS_RIM_STRENGTH,
+        )?;
         Ok(card)
     }
 
@@ -21783,18 +22648,52 @@ impl SettingsWindow {
             // it, as the dynamic status's buttons: the card's own hover grey
             // is a translucent white, which blends in linear light and so
             // comes out several times brighter than it reads in sRGB.
-            let step = if pressed { 0.14 } else { 0.08 };
             let height = row.size.height - inset_y * 2.0;
-            self.draw_rounded_rect(
-                layers,
-                layer,
-                row.origin.x + inset_x,
-                row.origin.y + inset_y,
-                row.size.width - inset_x * 2.0,
-                height,
-                crate::ui::color::mix(card.control_bg, card.text, step),
-                self.ui_px(DROPDOWN_ROW_RADIUS).min(height / 2.0),
-            )?;
+            let radius = self.ui_px(DROPDOWN_ROW_RADIUS).min(height / 2.0);
+            let ground = card.control_bg;
+            if card.is_dark() {
+                // As the main window's menus have it in the dark: a glass
+                // capsule on the card, on whole pixels so its edge holds.
+                use crate::termwindow::ui::glass::{paint_glass_edge_on, GlassEdge, GlassSurface};
+                let capsule = euclid::rect(
+                    row.origin.x + inset_x,
+                    row.origin.y + inset_y,
+                    row.size.width - inset_x * 2.0,
+                    height,
+                )
+                .round();
+                let fill =
+                    crate::ui::color::mix(ground, card.text, if pressed { 0.14 } else { 0.1 });
+                let edge = GlassEdge::over(ground);
+                let drawn = edge.fill(fill, ground, self.glass_mixes_linear());
+                self.draw_rounded_rect(
+                    layers,
+                    layer,
+                    capsule.origin.x,
+                    capsule.origin.y,
+                    capsule.size.width,
+                    capsule.size.height,
+                    drawn,
+                    radius,
+                )?;
+                paint_glass_edge_on(
+                    self, layers, layer, capsule, radius, edge, true, false, drawn, ground, 1.0,
+                )?;
+            } else {
+                // In the light a plain step of the card towards its text:
+                // there glass would be lighter than the card it is on.
+                let step = if pressed { 0.14 } else { 0.08 };
+                self.draw_rounded_rect(
+                    layers,
+                    layer,
+                    row.origin.x + inset_x,
+                    row.origin.y + inset_y,
+                    row.size.width - inset_x * 2.0,
+                    height,
+                    crate::ui::color::mix(ground, card.text, step),
+                    radius,
+                )?;
+            }
         }
         let color = if hovered || pressed || selected {
             card.text

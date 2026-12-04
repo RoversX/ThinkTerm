@@ -965,12 +965,23 @@ where
 pub(crate) const WINDOW_OPACITY_LEAST: u8 = 30;
 pub(crate) const WINDOW_OPACITY_STEP: u8 = 5;
 
-/// Whether Settings can make the window see-through here, with what is
-/// behind it blurred. Linux has no blur most desktops offer, so the slider
-/// is not offered there; the configuration still is.
+/// Whether Settings can make the window see-through here. On Linux only
+/// where windows can be: an X11 server without a compositing manager would
+/// draw it over black. Asked on the GUI thread, which holds the connection;
+/// anywhere else, and before the connection is made, Linux says no.
+///
+/// What is behind the window is blurred on macOS and Windows. On Linux the
+/// desktop decides: KDE blurs when asked, some others when their own
+/// settings say so, most not at all.
 pub(crate) fn window_opacity_supported() -> bool {
     cfg!(any(target_os = "macos", windows))
+        || (cfg!(all(unix, not(target_os = "macos")))
+            && Connection::get().is_some_and(|conn| conn.windows_can_be_see_through()))
 }
+
+/// Whether a new install starts see-through. Not on Linux, where most
+/// desktops have no blur and the desktop would show sharp behind the text.
+const NEW_INSTALL_SEE_THROUGH: bool = cfg!(any(target_os = "macos", windows));
 
 /// The blur behind a window Settings made see-through, unless the
 /// configuration names one: see-through alone shows the desktop sharp behind
@@ -983,10 +994,17 @@ const WINDOW_BLUR_RADIUS: i64 = 20;
 /// decides again.
 pub(crate) fn window_opacity_overrides(
     settings: &ThinkTermNativeSettings,
-) -> [(&'static str, Option<wezterm_dynamic::Value>); 4] {
-    use wezterm_dynamic::ToDynamic;
+) -> [(&'static str, Option<wezterm_dynamic::Value>); 5] {
     let changes = window_opacity_changes(settings.appearance.window_opacity);
-    let [opacity, blur, backdrop, glass] = WINDOW_OPACITY_KEYS;
+    window_opacity_overrides_with(settings, changes)
+}
+
+fn window_opacity_overrides_with(
+    settings: &ThinkTermNativeSettings,
+    changes: WindowOpacityChanges,
+) -> [(&'static str, Option<wezterm_dynamic::Value>); 5] {
+    use wezterm_dynamic::ToDynamic;
+    let [opacity, blur, backdrop, glass, kde_blur] = WINDOW_OPACITY_KEYS;
     let mac_glass = settings.appearance.mac_glass;
     [
         (opacity, changes.opacity.map(|opacity| opacity.to_dynamic())),
@@ -998,22 +1016,25 @@ pub(crate) fn window_opacity_overrides(
             glass,
             cfg!(target_os = "macos").then(|| mac_glass.glass().to_dynamic()),
         ),
+        (kde_blur, changes.kde_blur.map(|blur| blur.to_dynamic())),
     ]
 }
 
 /// The configuration keys Settings' window opacity overrides in a window.
-pub(crate) const WINDOW_OPACITY_KEYS: [&str; 4] = [
+pub(crate) const WINDOW_OPACITY_KEYS: [&str; 5] = [
     "window_background_opacity",
     "macos_window_background_blur",
     "win32_backdrop_trial",
     "macos_window_glass",
+    "kde_window_background_blur",
 ];
 
 /// What a window opacity of `percent` changes in a window's configuration:
 /// the opacity, and while it is see-through the frosted glass that goes
 /// with it -- on macOS the blur the configuration file does not ask for
 /// itself, on Windows the acrylic drawn through DirectComposition, which a
-/// window takes as it is made. `None` changes nothing.
+/// window takes as it is made, and on Linux KDE's blur, which other
+/// desktops ignore. `None` changes nothing.
 ///
 /// `win32_system_backdrop` stays the configuration's to choose: with this
 /// window frame it turns a see-through window opaque (wezterm#6265).
@@ -1021,14 +1042,25 @@ struct WindowOpacityChanges {
     opacity: Option<f64>,
     blur: Option<i64>,
     acrylic: Option<config::Win32BackdropTrial>,
+    kde_blur: Option<bool>,
 }
 
 fn window_opacity_changes(percent: Option<u8>) -> WindowOpacityChanges {
+    let config = config::configuration();
+    opacity_changes_where(percent, window_opacity_supported(), &config)
+}
+
+/// `window_opacity_changes` where Settings can make the window see-through
+/// or, with `supported` false, cannot.
+fn opacity_changes_where(
+    percent: Option<u8>,
+    supported: bool,
+    config: &ConfigHandle,
+) -> WindowOpacityChanges {
     let opacity = percent
-        .filter(|_| window_opacity_supported())
+        .filter(|_| supported)
         .map(|percent| f64::from(percent.clamp(WINDOW_OPACITY_LEAST, 100)) / 100.0);
     let see_through = opacity.is_some_and(|opacity| opacity < 1.0);
-    let config = config::configuration();
     WindowOpacityChanges {
         opacity,
         blur: (see_through
@@ -1037,13 +1069,15 @@ fn window_opacity_changes(percent: Option<u8>) -> WindowOpacityChanges {
             .then_some(WINDOW_BLUR_RADIUS),
         acrylic: (see_through && cfg!(windows))
             .then_some(config::Win32BackdropTrial::Composition),
+        kde_blur: (see_through && cfg!(all(unix, not(target_os = "macos")))).then_some(true),
     }
 }
 
 /// What `window_opacity_overrides` for a window opacity of `percent` leaves
-/// in a window's configuration -- its opacity and blur -- without the reload
-/// applying them takes. What the slider previews while dragged.
-pub(crate) fn window_opacity_preview(percent: u8) -> (f32, i64) {
+/// in a window's configuration -- its opacity, the macOS blur and KDE's --
+/// without the reload applying them takes. What the slider previews while
+/// dragged.
+pub(crate) fn window_opacity_preview(percent: u8) -> (f32, i64, bool) {
     let changes = window_opacity_changes(Some(percent));
     let file = config::configuration();
     (
@@ -1051,6 +1085,7 @@ pub(crate) fn window_opacity_preview(percent: u8) -> (f32, i64) {
             .opacity
             .map_or(file.window_background_opacity, |opacity| opacity as f32),
         changes.blur.unwrap_or(file.macos_window_background_blur),
+        changes.kde_blur.unwrap_or(file.kde_window_background_blur),
     )
 }
 
@@ -2546,13 +2581,13 @@ impl ThinkTermNativeSettings {
 }
 
 /// How see-through a new install's window is, in percent.
-const NEW_INSTALL_WINDOW_OPACITY: u8 = 70;
+pub(crate) const NEW_INSTALL_WINDOW_OPACITY: u8 = 70;
 
 /// A new install's window opacity: see-through, where Settings can make it
 /// so -- unless the configuration, opaque by default, already says how
 /// see-through the window is, which is then followed.
 fn new_install_window_opacity(configured: f32) -> Option<u8> {
-    (window_opacity_supported() && configured >= 1.0).then_some(NEW_INSTALL_WINDOW_OPACITY)
+    (NEW_INSTALL_SEE_THROUGH && configured >= 1.0).then_some(NEW_INSTALL_WINDOW_OPACITY)
 }
 
 /// Called once the configuration is loaded. Settings read before it -- a
@@ -4296,10 +4331,11 @@ mod tests {
     fn window_opacity_overrides_the_opacity_and_asks_for_a_blur() {
         use wezterm_dynamic::ToDynamic;
         let mut settings = ThinkTermNativeSettings::default();
-        let [opacity, blur, backdrop, glass] = window_opacity_overrides(&settings);
+        let [opacity, blur, backdrop, glass, kde_blur] = window_opacity_overrides(&settings);
         assert_eq!(opacity, ("window_background_opacity", None));
         assert_eq!(blur, ("macos_window_background_blur", None));
         assert_eq!(backdrop, ("win32_backdrop_trial", None));
+        assert_eq!(kde_blur, ("kde_window_background_blur", None));
         assert_eq!(
             glass,
             (
@@ -4326,12 +4362,12 @@ mod tests {
         assert_eq!(blur.1, None);
         // Opaque, Windows is asked for no acrylic either. The Windows
         // backdrop itself is never Settings' to set.
-        let [_, _, backdrop, _] = window_opacity_overrides(&settings);
+        let [_, _, backdrop, ..] = window_opacity_overrides(&settings);
         assert_eq!(backdrop.1, None);
         assert!(!WINDOW_OPACITY_KEYS.contains(&"win32_system_backdrop"));
         // See-through, it is, on Windows.
         settings.appearance.window_opacity = Some(80);
-        let [_, _, backdrop, _] = window_opacity_overrides(&settings);
+        let [_, _, backdrop, ..] = window_opacity_overrides(&settings);
         assert_eq!(
             backdrop.1,
             (cfg!(windows) && window_opacity_supported())
@@ -4339,12 +4375,44 @@ mod tests {
         );
     }
 
+    /// On Linux, where Settings can make the window see-through, it asks
+    /// KDE for the blur while it is, and leaves the key to the
+    /// configuration while it is opaque or where it cannot.
+    #[test]
+    fn a_see_through_linux_window_asks_kde_for_the_blur() {
+        use wezterm_dynamic::ToDynamic;
+        let config = ConfigHandle::default_config();
+        let linux = cfg!(all(unix, not(target_os = "macos")));
+        let mut settings = ThinkTermNativeSettings::default();
+        let kde_blur = |settings: &ThinkTermNativeSettings, supported: bool| {
+            let changes =
+                opacity_changes_where(settings.appearance.window_opacity, supported, &config);
+            let [opacity, .., kde_blur] = window_opacity_overrides_with(settings, changes);
+            (opacity.1, kde_blur.1)
+        };
+
+        settings.appearance.window_opacity = Some(70);
+        assert_eq!(
+            kde_blur(&settings, true),
+            (
+                Some(0.7f64.to_dynamic()),
+                linux.then(|| true.to_dynamic())
+            )
+        );
+        // An X11 server without a compositing manager: the configuration's.
+        assert_eq!(kde_blur(&settings, false), (None, None));
+        settings.appearance.window_opacity = Some(100);
+        assert_eq!(kde_blur(&settings, true), (Some(1.0f64.to_dynamic()), None));
+        settings.appearance.window_opacity = None;
+        assert_eq!(kde_blur(&settings, true), (None, None));
+    }
+
     #[test]
     fn the_mac_glass_is_asked_for_on_macos_and_read_whatever_was_written() {
         use wezterm_dynamic::ToDynamic;
         let mut settings = ThinkTermNativeSettings::default();
         settings.appearance.mac_glass = NativeMacGlass::Blur;
-        let [.., glass] = window_opacity_overrides(&settings);
+        let [_, _, _, glass, _] = window_opacity_overrides(&settings);
         assert_eq!(
             glass.1,
             cfg!(target_os = "macos").then(|| config::MacosWindowGlass::Blur.to_dynamic())
@@ -5256,7 +5324,7 @@ mod tests {
 
     #[test]
     fn a_new_install_is_see_through_and_an_existing_file_keeps_what_it_says() {
-        let fresh = window_opacity_supported().then_some(NEW_INSTALL_WINDOW_OPACITY);
+        let fresh = NEW_INSTALL_SEE_THROUGH.then_some(NEW_INSTALL_WINDOW_OPACITY);
         assert_eq!(new_install_window_opacity(1.0), fresh);
         // A configuration that makes the window see-through itself is
         // followed.
@@ -5273,7 +5341,7 @@ mod tests {
         assert!(!settle_new_install_opacity(&mut early.clone(), 1.0));
         assert_eq!(
             settle_new_install_opacity(&mut early, 0.85),
-            window_opacity_supported()
+            NEW_INSTALL_SEE_THROUGH
         );
         assert_eq!(early.appearance.window_opacity, None);
         // One chosen since is left alone.
