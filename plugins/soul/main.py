@@ -45,6 +45,10 @@ DATA = os.environ.get("THINKTERM_PLUGIN_DATA") or os.path.dirname(os.path.abspat
 KEEP = 200
 SHOWN = 12
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# Seconds a connection to the gateway stays quiet before it is pinged.
+QUIET = 30
+# Seconds "Soul is writing…" shows for each word that it is.
+TYPING = 6
 
 
 def log(text):
@@ -163,7 +167,11 @@ class WebSocket:
         accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest())
         if accept not in head:
             raise ConnectionError("the gateway's answer is not a WebSocket's")
-        self.sock.settimeout(None)
+        # A tunnel to the gateway can go quiet for good without closing:
+        # after a quiet while it is asked for a pong, and one that does not
+        # come in another such while ends the connection, to be made again.
+        self.sock.settimeout(QUIET)
+        self.pinged = False
         self.lock = threading.Lock()
 
     def _frame(self, opcode, data):
@@ -188,9 +196,17 @@ class WebSocket:
 
     def _read(self, size):
         while len(self.buffer) < size:
-            chunk = self.sock.recv(65536)
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                if self.pinged:
+                    raise ConnectionError("soul stopped answering")
+                self.pinged = True
+                self._frame(0x9, b"")
+                continue
             if not chunk:
                 raise ConnectionError("the gateway closed the connection")
+            self.pinged = False
             self.buffer += chunk
         data, self.buffer = self.buffer[:size], self.buffer[size:]
         return data
@@ -468,8 +484,12 @@ class Link:
             self.changed()
             return None
         if method == "send_typing":
-            self.chat.typing_until = time.time() + 6
+            self.chat.typing_until = time.time() + TYPING
             self.changed()
+            # And again once it has run out, so that it goes.
+            timer = threading.Timer(TYPING + 0.1, self.changed)
+            timer.daemon = True
+            timer.start()
             return None
         if method == "send_media":
             media = params.get("media") or {}
