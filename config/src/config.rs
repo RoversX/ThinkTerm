@@ -641,7 +641,8 @@ pub struct Config {
     #[dynamic(default)]
     pub macos_window_glass: MacosWindowGlass,
 
-    /// Only works on KDE Wayland
+    /// Blur behind a see-through window. Only KDE Plasma does it, on
+    /// Wayland and on X11; other desktops ignore it.
     #[dynamic(default)]
     pub kde_window_background_blur: bool,
 

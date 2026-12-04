@@ -419,6 +419,7 @@ impl WaylandWindow {
             config,
 
             title: None,
+            kde_blur: None,
 
             wegl_surface: None,
             gl_state: None,
@@ -436,7 +437,7 @@ impl WaylandWindow {
             .events
             .assign_window(window_handle.clone());
 
-        inner.borrow().update_window_background_blur();
+        inner.borrow_mut().update_window_background_blur();
 
         {
             let windows = &conn.wayland_state.borrow().windows;
@@ -816,6 +817,9 @@ pub struct WaylandWindowInner {
     // cache the title for comparison to avoid spamming
     // the compositor with updates that don't actually change it
     title: Option<String>,
+    /// KDE's blur behind the window while it is asked for. KWin keeps the
+    /// blur only as long as this object lives.
+    kde_blur: Option<OrgKdeKwinBlur>,
     // wegl_surface is listed before gl_state because it
     // must be dropped before gl_state otherwise the underlying
     // libraries will segfault on shutdown
@@ -1717,18 +1721,29 @@ impl WaylandWindowInner {
         self.update_window_background_blur();
     }
 
-    fn update_window_background_blur(&self) {
+    /// Ask KDE for the blur behind the window, or for none, as the
+    /// configuration says: once per change, with one blur object kept while
+    /// it is on. The surface's next commit applies it.
+    fn update_window_background_blur(&mut self) {
+        let wanted = self.config.kde_window_background_blur;
+        if wanted == self.kde_blur.is_some() {
+            return;
+        }
         let conn = WaylandConnection::get().unwrap().wayland();
         let qh = conn.event_queue.borrow().handle();
         let wayland_state = conn.wayland_state.borrow();
-        if let Some(manager) = &wayland_state.kde_blur_manager {
+        let Some(manager) = &wayland_state.kde_blur_manager else {
+            return;
+        };
+        if wanted {
             let kde_blur = manager.create(self.surface(), &qh, GlobalData);
-            if self.config.kde_window_background_blur {
-                kde_blur.set_region(None);
-            } else {
-                kde_blur.release();
-            }
+            // No region: the whole window.
+            kde_blur.set_region(None);
             kde_blur.commit();
+            self.kde_blur = Some(kde_blur);
+        } else if let Some(kde_blur) = self.kde_blur.take() {
+            manager.unset(self.surface());
+            kde_blur.release();
         }
     }
 }

@@ -2249,10 +2249,13 @@ impl XWindow {
             data: &[5u32],
         })?;
 
-        window
-            .lock()
-            .unwrap()
-            .adjust_decorations(config.window_decorations)?;
+        {
+            let mut inner = window.lock().unwrap();
+            inner.adjust_decorations(config.window_decorations)?;
+            if config.kde_window_background_blur {
+                inner.apply_kde_blur();
+            }
+        }
 
         let window_handle = Window::X11(XWindow::from_id(window_id));
 
@@ -2293,6 +2296,28 @@ impl XWindow {
 }
 
 impl XWindowInner {
+    /// KDE's blur behind the window, the X11 way: a property naming the
+    /// parts to blur, and none of them the whole window. Other window
+    /// managers ignore it.
+    fn apply_kde_blur(&self) {
+        let conn = self.conn();
+        let property = conn.atom_kde_net_wm_blur_behind_region;
+        if self.config.kde_window_background_blur {
+            conn.send_request_no_reply_log(&xcb::x::ChangeProperty {
+                mode: PropMode::Replace,
+                window: self.window_id,
+                property,
+                r#type: xcb::x::ATOM_CARDINAL,
+                data: &[] as &[u32],
+            });
+        } else {
+            conn.send_request_no_reply_log(&xcb::x::DeleteProperty {
+                window: self.window_id,
+                property,
+            });
+        }
+    }
+
     fn close(&mut self) {
         let conn = self.conn();
         conn.flush()
@@ -2421,8 +2446,13 @@ impl XWindowInner {
     fn config_did_change(&mut self, config: &ConfigHandle) {
         let dpi_changed =
             self.config.dpi != config.dpi || self.config.dpi_by_screen != config.dpi_by_screen;
+        let blur_changed =
+            self.config.kde_window_background_blur != config.kde_window_background_blur;
         self.config = config.clone();
         let _ = self.adjust_decorations(config.window_decorations);
+        if blur_changed {
+            self.apply_kde_blur();
+        }
 
         if dpi_changed {
             let _ = self.configure_notify("config reload", self.width, self.height);

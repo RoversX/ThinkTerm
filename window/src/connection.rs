@@ -160,6 +160,12 @@ pub trait ConnectionOps {
     /// Perform the system beep/notification sound
     fn beep(&self) {}
 
+    /// Whether a window can be see-through here, drawn over what is behind
+    /// it. Not on an X11 server without a compositing manager.
+    fn windows_can_be_see_through(&self) -> bool {
+        true
+    }
+
     /// Play a WAV held in memory, without blocking.
     ///
     /// This is fire-and-forget on purpose: a prompt that fails to sound must

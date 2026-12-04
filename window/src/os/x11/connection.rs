@@ -98,6 +98,7 @@ pub struct XConnection {
     pub atom_net_wm_moveresize: Atom,
     pub atom_wm_change_state: Atom,
     pub atom_net_wm_cm: Atom,
+    pub atom_kde_net_wm_blur_behind_region: Atom,
     pub atom_net_supported: Atom,
     pub atom_net_supporting_wm_check: Atom,
     pub atom_net_active_window: Atom,
@@ -114,7 +115,13 @@ pub struct XConnection {
     pub(crate) atom_names: RefCell<HashMap<Atom, String>>,
     pub(crate) supported: RefCell<HashSet<Atom>>,
     pub(crate) screens: RefCell<Option<Screens>>,
+    /// Whether a compositing manager ran when last asked, and when that was.
+    composited: RefCell<Option<(std::time::Instant, bool)>>,
 }
+
+/// How long the answer to whether a compositing manager runs is trusted: one
+/// can start or stop at any time, and the question costs a round trip.
+const COMPOSITOR_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl std::ops::Deref for XConnection {
     type Target = xcb::Connection;
@@ -228,6 +235,27 @@ impl ConnectionOps for XConnection {
 
     fn terminate_message_loop(&self) {
         *self.should_terminate.borrow_mut() = true;
+    }
+
+    /// Only with a visual that has alpha, and a compositing manager to
+    /// blend it: without one, X draws a see-through window over black.
+    fn windows_can_be_see_through(&self) -> bool {
+        if self.depth != 32 {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if let Some((at, composited)) = *self.composited.borrow() {
+            if now.duration_since(at) < COMPOSITOR_RECHECK {
+                return composited;
+            }
+        }
+        let composited = self
+            .send_and_wait_request(&xcb::x::GetSelectionOwner {
+                selection: self.atom_net_wm_cm,
+            })
+            .is_ok_and(|reply| reply.owner() != xcb::x::Window::none());
+        *self.composited.borrow_mut() = Some((now, composited));
+        composited
     }
 
     fn default_dpi(&self) -> f64 {
@@ -732,6 +760,8 @@ impl XConnection {
         let atom_net_wm_moveresize = Self::intern_atom(&conn, "_NET_WM_MOVERESIZE")?;
         let atom_wm_change_state = Self::intern_atom(&conn, "WM_CHANGE_STATE")?;
         let atom_net_wm_cm = Self::intern_atom(&conn, &format!("_NET_WM_CM_S{}", screen_num))?;
+        let atom_kde_net_wm_blur_behind_region =
+            Self::intern_atom(&conn, "_KDE_NET_WM_BLUR_BEHIND_REGION")?;
         let atom_net_supported = Self::intern_atom(&conn, "_NET_SUPPORTED")?;
         let atom_net_supporting_wm_check = Self::intern_atom(&conn, "_NET_SUPPORTING_WM_CHECK")?;
         let atom_net_active_window = Self::intern_atom(&conn, "_NET_ACTIVE_WINDOW")?;
@@ -870,6 +900,7 @@ impl XConnection {
             atom_net_wm_moveresize,
             atom_wm_change_state,
             atom_net_wm_cm,
+            atom_kde_net_wm_blur_behind_region,
             atom_net_supported,
             atom_net_supporting_wm_check,
             atom_net_active_window,
@@ -894,6 +925,7 @@ impl XConnection {
             atom_names: RefCell::new(HashMap::new()),
             supported: RefCell::new(HashSet::new()),
             screens: RefCell::new(None),
+            composited: RefCell::new(None),
         });
 
         {

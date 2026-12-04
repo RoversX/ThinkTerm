@@ -232,6 +232,14 @@ impl ConnectionOps for Connection {
         }
     }
 
+    fn windows_can_be_see_through(&self) -> bool {
+        match self {
+            Self::X11(x) => x.windows_can_be_see_through(),
+            #[cfg(feature = "wayland")]
+            Self::Wayland(w) => w.windows_can_be_see_through(),
+        }
+    }
+
     fn play_sound(&self, wav: &'static [u8]) {
         // Audio does not go through the display server, so both arms share one
         // implementation instead of each growing its own copy.

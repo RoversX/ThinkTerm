@@ -7,7 +7,11 @@ tags:
 {{since('nightly')}}
 
 When combined with `window_background_opacity`, enables background blur
-using the KDE Wayland blur protocol.
+under KDE Plasma, on Wayland and on X11. Other desktops ignore it; some
+blur see-through windows by themselves when their own settings ask for it.
+
+On Linux, Settings' window opacity turns it on while the window is
+see-through.
 
 This can be used to produce a translucent window effect rather than
 a crystal clear transparent window effect.
