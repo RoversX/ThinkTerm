@@ -1085,6 +1085,8 @@ impl State {
         if let Some(server) = server.as_deref() {
             if !self.bind_chat_server(server) { return; }
         }
+        // A receipt on the previous channel cannot arrive on its replacement.
+        self.end_submission_unanswered();
         let Some(chat) = self.chat.as_mut() else {
             return;
         };
@@ -1171,6 +1173,7 @@ impl State {
     /// reconnecting while the connection comes back by itself; the chat
     /// opens after the mux handshake confirms its server.
     fn chat_cut(&mut self, reason: &str) {
+        self.end_submission_unanswered();
         self.chat_redial_at = None;
         self.forget_kept_channels();
         let back = self.auto_reconnect() && !self.redial_lasting;
@@ -2271,6 +2274,7 @@ impl State {
     fn disconnect(&mut self) {
         // What was on its way goes with the connection: its word that it
         // ended would come from the old link, and be dropped below.
+        self.end_submission_unanswered();
         self.end_unfinished_uploads("disconnected");
         // A chat on show has no channel without it: it says so, rather than
         // take words it cannot send. The next connection opens it again.
@@ -3465,6 +3469,54 @@ mod tests {
         assert!(state.chats_kept.is_empty());
         state.chat_cmd(open());
         assert!(state.chat.as_ref().unwrap().model.binding().is_none());
+    }
+
+    #[test]
+    fn a_lost_chat_channel_releases_its_submission_before_the_next_send() {
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: None });
+        let (published, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(published) });
+        let deliver = |state: &mut State, serial, generation, event: Ev| {
+            state.on_net(serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let submit = |state: &mut State, id: &str| {
+            let serial = state.link_serial;
+            let generation = state.chat.as_ref().unwrap().generation;
+            deliver(state, serial, generation, Ev::Binding { id: "session".into(), session_key: Some("session".into()) });
+            deliver(state, serial, generation, Ev::Hello { protocol: 3, agent: "soul".into(), title: None, guessed: false });
+            state.handle(Cmd::ChatSubmit { request: id.into(), binding: "session".into(), text: id.into(), attachments: vec![] });
+            assert_eq!(state.pending_submission.as_deref(), Some(id));
+            (serial, generation)
+        };
+        let receipts = || publications.try_iter().filter(|(key, _)| key == "chat_submission")
+            .map(|(_, value)| serde_json::from_str::<serde_json::Value>(&value).unwrap()).collect::<Vec<_>>();
+        let unanswered = |id: &str| serde_json::json!({"request":id,"accepted":false,"maybe_sent":true});
+        let accepted = |id: &str| Ev::Submission { request: id.into(), accepted: true };
+
+        let (old_serial, old_channel) = submit(&mut state, "first");
+        state.handle(Cmd::Disconnect);
+        assert_eq!(receipts(), [unanswered("first")]);
+        let _new_wire = chat_link(&mut state);
+        state.resume_chat();
+        let (serial, channel) = submit(&mut state, "second");
+        deliver(&mut state, old_serial, old_channel, accepted("first"));
+        assert!(receipts().is_empty());
+
+        state.chat_cut("transport closed");
+        assert_eq!(receipts(), [unanswered("second")]);
+        state.resume_chat();
+        submit(&mut state, "third");
+        deliver(&mut state, serial, channel, accepted("second"));
+        assert!(receipts().is_empty());
+        state.resume_chat(); // Replace the chat channel even if the SSH link stayed up.
+        assert_eq!(receipts(), [unanswered("third")]);
+        let (serial, channel) = submit(&mut state, "fourth");
+        deliver(&mut state, serial, channel, accepted("fourth"));
+        state.handle(Cmd::Disconnect);
+        assert_eq!(receipts(), [serde_json::json!({"request":"fourth","accepted":true})]);
     }
 
     #[test]
