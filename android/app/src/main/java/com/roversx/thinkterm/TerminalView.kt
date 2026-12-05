@@ -587,8 +587,11 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         val px = (lastY - y) / density
         lastY = y
         if (px == 0f) return
-        val cx = (width / 2f / density).toDouble()
-        val cy = (height / 2f / density).toDouble()
+        // What is under the finger where it came down scrolls: the pane,
+        // or the part of a program's screen, such as one of lazygit's
+        // panels.
+        val cx = (downX / density).toDouble()
+        val cy = (downY / density).toDouble()
         if (settings.smoothScroll) {
             model.wheelPx(cx, cy, px.toDouble())
         } else {
@@ -621,7 +624,9 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
             val dy = y - flingLast
             flingLast = y
             if (dy != 0) {
-                model.wheelPx((width / 2f / density).toDouble(), (height / 2f / density).toDouble(), (dy / density).toDouble())
+                // Where the drag that flung it began: a new touch ends the
+                // glide before it moves that point.
+                model.wheelPx((downX / density).toDouble(), (downY / density).toDouble(), (dy / density).toDouble())
             }
             postOnAnimation(this)
         }

@@ -62,6 +62,10 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     private var recentring = false
     /// Stepped mode: finger travel not yet a whole row.
     private var rowRemainder: CGFloat = 0
+    /// Where the finger that scrolls came down, in the view: what is under
+    /// it scrolls -- the pane, or the part of a program's screen, such as
+    /// one of lazygit's panels -- for the whole drag and the glide after.
+    private var scrollAt: CGPoint?
     private let tap = UITapGestureRecognizer()
     /// When the terminal last moved under a finger or coasted on.
     private var lastScrollAt: CFTimeInterval = 0
@@ -220,10 +224,11 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
         if delta != 0 { lastScrollAt = CACurrentMediaTime() }
         guard delta != 0, let model else { return }
         // The bounds' origin is the content offset; the App wants a point
-        // in the view, so the centre is measured from the top-left corner.
-        let centre = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+        // in the view, measured from its top-left corner. A scroll no
+        // finger began goes to the centre.
+        let at = scrollAt ?? CGPoint(x: bounds.width / 2, y: bounds.height / 2)
         if model.smoothScroll {
-            model.wheelPx(at: centre, px: Double(delta))
+            model.wheelPx(at: at, px: Double(delta))
         } else {
             // Whole rows, at the App's own row height.
             let row = CGFloat(max(model.inputOverlay.cellHeight, 1))
@@ -234,22 +239,31 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
                 // The App's stepped mode counts a wheel event as one notch
                 // per line asked; the shell scrolls history up by asking
                 // for negative lines.
-                model.wheel(at: centre, lines: Double(-rows))
+                model.wheel(at: at, lines: Double(-rows))
             }
         }
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         scrolled = true
+        // Where the finger came down: it has moved past the slop since.
+        let pan = scrollView.panGestureRecognizer
+        let now = point(of: pan)
+        let moved = pan.translation(in: self)
+        scrollAt = CGPoint(x: now.x - moved.x, y: now.y - moved.y)
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate { recentre() }
+        if !decelerate {
+            recentre()
+            scrollAt = nil
+        }
         if !(model?.smoothScroll ?? true) { rowRemainder = 0 }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         recentre()
+        scrollAt = nil
     }
 
     required init?(coder: NSCoder) { fatalError() }
