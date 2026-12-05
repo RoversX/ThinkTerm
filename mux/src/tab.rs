@@ -4113,6 +4113,7 @@ mod test {
         id: PaneId,
         size: Mutex<TerminalSize>,
         remote_mirror: bool,
+        domain: DomainId,
         /// The most recent Pane::set_zoomed argument, so tests can assert
         /// which pane a zoom transition actually addressed.
         last_set_zoomed: Mutex<Option<bool>>,
@@ -4127,6 +4128,7 @@ mod test {
                 id,
                 size: Mutex::new(size),
                 remote_mirror: false,
+                domain: 1,
                 last_set_zoomed: Mutex::new(None),
                 summaries: Default::default(),
             })
@@ -4137,6 +4139,18 @@ mod test {
                 id,
                 size: Mutex::new(size),
                 remote_mirror: true,
+                domain: 1,
+                last_set_zoomed: Mutex::new(None),
+                summaries: Default::default(),
+            })
+        }
+
+        fn in_domain(id: PaneId, size: TerminalSize, domain: DomainId) -> Arc<dyn Pane> {
+            Arc::new(Self {
+                id,
+                size: Mutex::new(size),
+                remote_mirror: false,
+                domain,
                 last_set_zoomed: Mutex::new(None),
                 summaries: Default::default(),
             })
@@ -4255,7 +4269,7 @@ mod test {
             unimplemented!()
         }
         fn domain_id(&self) -> DomainId {
-            1
+            self.domain
         }
         fn is_remote_mirror(&self) -> bool {
             self.remote_mirror
@@ -6729,6 +6743,35 @@ mod test {
         fn state(&self) -> crate::domain::DomainState {
             crate::domain::DomainState::Attached
         }
+    }
+
+    /// A window no domain created belongs to the domain of the first pane
+    /// it was given: another domain's tab coming in and the first tab
+    /// closing, which leaves that one first, keep it so.
+    #[test]
+    fn a_window_keeps_the_domain_of_its_first_pane() {
+        let _guard = install_mux();
+        let mux = Mux::get();
+        let size = test_size();
+        let tab_of = |pane: Arc<dyn Pane>| {
+            let tab = Arc::new(Tab::new(&size));
+            tab.assign_pane(&pane);
+            mux.add_tab_no_panes(&tab);
+            mux.add_pane(&pane).unwrap();
+            tab
+        };
+        let window_id = *mux.new_empty_window(None, None);
+        assert_eq!(mux.get_window(window_id).unwrap().first_pane_domain(), None);
+        let local = tab_of(FakePane::in_domain(30_001, size, 1));
+        let remote = tab_of(FakePane::in_domain(30_002, size, 2));
+        mux.add_tab_to_window(&local, window_id).unwrap();
+        mux.add_tab_to_window(&remote, window_id).unwrap();
+        mux.get_window_mut(window_id)
+            .unwrap()
+            .remove_by_id(local.tab_id());
+        let window = mux.get_window(window_id).unwrap();
+        assert_eq!(window.get_by_idx(0).unwrap().tab_id(), remote.tab_id());
+        assert_eq!(window.first_pane_domain(), Some(1));
     }
 
     /// Pins the fix for "deleting one thread severed the whole connection":

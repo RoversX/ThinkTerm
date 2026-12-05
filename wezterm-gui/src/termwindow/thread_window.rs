@@ -355,9 +355,8 @@ impl TermWindow {
             return;
         }
         if mux_window_id == self.mux_window_id {
-            let return_to = return_to.filter(|thread_id| {
-                workspace_threads::live_window_for_thread(thread_id).is_some()
-            });
+            let return_to = return_to
+                .filter(|thread_id| workspace_threads::live_window_for_thread(thread_id).is_some());
             if let Some(return_to) = return_to {
                 self.activate_workspace_thread(return_to, window);
             }
@@ -1531,10 +1530,10 @@ impl ContentView for ThreadElsewhereView {
 
         // What the sidebar shows for the thread, as Settings has it laid out.
         let layout = crate::native_settings::sidebar_thread_icons();
-        let by_workspace = crate::thread_marks::icons_by_workspace();
+        let by_thread = crate::thread_marks::icons_by_thread();
         let terminal = crate::tab_icons::resolve_window_tab();
-        let icons = workspace_threads::thread_workspace_name(&self.thread_id)
-            .and_then(|workspace| by_workspace.get(&workspace))
+        let icons = by_thread
+            .get(&self.thread_id)
             .filter(|icons| !icons.is_empty())
             .map_or(std::slice::from_ref(&terminal), Vec::as_slice);
         let count_metrics =

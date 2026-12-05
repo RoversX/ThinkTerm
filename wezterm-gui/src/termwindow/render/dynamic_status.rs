@@ -3456,7 +3456,9 @@ impl crate::TermWindow {
             .any(|positioned| positioned.pane.pane_id() == pane_id);
         let place = || {
             mux.resolve_pane_id(pane_id)
-                .and_then(|(_, window_id, _)| crate::workspace_threads::thread_for_window(window_id))
+                .and_then(|(_, window_id, _)| {
+                    crate::workspace_threads::thread_for_window(window_id)
+                })
                 .map(|thread| thread.place)
                 .unwrap_or_default()
         };

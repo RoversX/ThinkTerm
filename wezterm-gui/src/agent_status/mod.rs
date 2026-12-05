@@ -227,7 +227,11 @@ pub(crate) fn agent_panes() -> std::sync::Arc<Vec<AgentPaneStatus>> {
                 None
             };
             let (thread_id, place, machine) = match thread {
-                Some(thread) => (Some(thread.id.clone()), thread.place.clone(), thread.machine.clone()),
+                Some(thread) => (
+                    Some(thread.id.clone()),
+                    thread.place.clone(),
+                    thread.machine.clone(),
+                ),
                 None => (None, workspace.clone(), String::new()),
             };
             let raw_title = pane.get_title();
@@ -385,11 +389,6 @@ pub(crate) fn report_said(
 /// the system notification; `None` when no program in it said anything.
 pub(crate) fn thread_reason(thread_id: &str) -> Option<String> {
     reason_for_agents(|agent| agent.thread_id.as_deref() == Some(thread_id))
-}
-
-/// [`thread_reason`], for the thread a workspace backs.
-pub(crate) fn workspace_reason(workspace: &str) -> Option<String> {
-    reason_for_agents(|agent| agent.workspace == workspace)
 }
 
 fn reason_for_agents(keep: impl Fn(&AgentPaneStatus) -> bool) -> Option<String> {

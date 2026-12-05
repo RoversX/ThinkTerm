@@ -1065,7 +1065,9 @@ impl TermWindow {
         let machine = match kept {
             Some(machine) => machine,
             None => {
-                let machine = agent.thread_id.as_deref()
+                let machine = agent
+                    .thread_id
+                    .as_deref()
                     .and_then(crate::workspace_threads::thread_machine_label)
                     .map(|label| label.unwrap_or_else(|| crate::i18n::tr("menu-machine-local")));
                 if let Some(hover) = self.hover_tooltip.as_mut() {

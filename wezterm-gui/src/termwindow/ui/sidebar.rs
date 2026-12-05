@@ -184,10 +184,8 @@ pub fn workspace_sidebar_width_for_metrics(render_metrics: &RenderMetrics, dpi: 
 pub(crate) struct ThreadRowMarks {
     pub(crate) layout: NativeThreadIcons,
     pub(crate) status: NativeThreadStatus,
-    /// The icons by workspace.
-    icons: Rc<HashMap<String, Vec<crate::tab_icons::ResolvedIcon>>>,
-    /// Each thread's workspace, by thread id.
-    workspaces: HashMap<workspace_threads::WorkspaceThreadId, String>,
+    /// The icons by thread id (`thread_marks::icons_by_thread`).
+    icons: Rc<HashMap<workspace_threads::WorkspaceThreadId, Vec<crate::tab_icons::ResolvedIcon>>>,
     /// The terminal's, for a thread with nothing running.
     terminal: crate::tab_icons::ResolvedIcon,
     pub(crate) count_font: Rc<LoadedFont>,
@@ -199,9 +197,8 @@ impl ThreadRowMarks {
     /// running -- closed, or not yet opened -- the terminal it would open
     /// to.
     pub(crate) fn icons(&self, thread_id: &str, live: bool) -> &[crate::tab_icons::ResolvedIcon] {
-        live.then(|| self.workspaces.get(thread_id))
+        live.then(|| self.icons.get(thread_id))
             .flatten()
-            .and_then(|workspace| self.icons.get(workspace))
             .filter(|icons| !icons.is_empty())
             .map(Vec::as_slice)
             .unwrap_or(std::slice::from_ref(&self.terminal))
@@ -240,19 +237,16 @@ fn centered_inner_start(origin: usize, outer: usize, inner: usize) -> usize {
 
 impl crate::TermWindow {
     pub(crate) fn acknowledge_active_workspace_thread_work(&self) -> bool {
-        let mux = Mux::get();
-        let Some(window) = mux.get_window(self.mux_window_id) else {
-            return false;
-        };
-        workspace_threads::acknowledge_thread_work_for_workspace(window.get_workspace())
+        // By this window's thread, not its workspace name, which another
+        // server's thread can share.
+        workspace_threads::thread_for_window(self.mux_window_id)
+            .is_some_and(|thread| workspace_threads::acknowledge_shown_thread_work(&thread.id))
     }
 
     pub(crate) fn acknowledge_active_workspace_thread_work_deferred(&self) -> bool {
-        let mux = Mux::get();
-        let Some(window) = mux.get_window(self.mux_window_id) else {
-            return false;
-        };
-        workspace_threads::acknowledge_thread_work_for_workspace_deferred(window.get_workspace())
+        workspace_threads::thread_for_window(self.mux_window_id).is_some_and(|thread| {
+            workspace_threads::acknowledge_shown_thread_work_deferred(&thread.id)
+        })
     }
 
     /// The docked width, clamped. Not "the width right now": ask
@@ -1001,8 +995,7 @@ impl crate::TermWindow {
         Ok(ThreadRowMarks {
             layout: crate::native_settings::sidebar_thread_icons(),
             status: crate::native_settings::sidebar_thread_status(),
-            icons: thread_marks::icons_by_workspace(),
-            workspaces: workspace_threads::thread_workspace_names(),
+            icons: thread_marks::icons_by_thread(),
             terminal: crate::tab_icons::resolve_window_tab(),
             count_font,
             count_metrics,

@@ -14,15 +14,20 @@ use window::WindowOps;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationTarget {
     Pane(PaneId),
-    /// A thread, by its workspace.
+    /// A thread, by its id: a workspace name can be another server's
+    /// thread's too.
     Thread(String),
+    /// A thread by its workspace, as notifications from before threads went
+    /// by id still say.
+    ThreadWorkspace(String),
 }
 
 impl NotificationTarget {
     pub fn encode(&self) -> String {
         match self {
             Self::Pane(pane_id) => format!("pane:{}:{pane_id}", this_run()),
-            Self::Thread(workspace) => format!("thread:{workspace}"),
+            Self::Thread(thread_id) => format!("thread-id:{thread_id}"),
+            Self::ThreadWorkspace(workspace) => format!("thread:{workspace}"),
         }
     }
 
@@ -37,8 +42,11 @@ impl NotificationTarget {
                 }
                 pane_id.parse().ok().map(Self::Pane)
             }
+            ("thread-id", thread_id) if !thread_id.is_empty() => {
+                Some(Self::Thread(thread_id.to_string()))
+            }
             ("thread", workspace) if !workspace.is_empty() => {
-                Some(Self::Thread(workspace.to_string()))
+                Some(Self::ThreadWorkspace(workspace.to_string()))
             }
             _ => None,
         }
@@ -47,7 +55,7 @@ impl NotificationTarget {
 
 /// This run of ThinkTerm. Pane ids start over with every run, and the system
 /// keeps notifications listed across them: one from before must not bring
-/// up whichever pane has its id now. Threads keep their names.
+/// up whichever pane has its id now. Threads keep their ids.
 fn this_run() -> &'static str {
     static RUN: OnceLock<String> = OnceLock::new();
     RUN.get_or_init(|| {
@@ -121,37 +129,59 @@ fn reveal(click: NotificationClick, may_open: bool) {
                 reveal_from_new_window(retry);
             }
         }
-        NotificationTarget::Thread(workspace) => {
-            let showing = windows.iter().find(|gui| {
-                mux.get_window(gui.mux_window_id)
-                    .is_some_and(|window| window.get_workspace() == workspace)
-            });
-            if let Some(showing) = showing {
-                let window = showing.window.clone();
-                showing
-                    .window
-                    .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                        term_window.bring_terminal_forward();
-                        window.invalidate();
-                        window.focus_with_activation_token(token.as_deref());
-                    })));
-            } else if let Some(start) = last_used(&windows) {
-                let window = start.window.clone();
-                start
-                    .window
-                    .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
-                        term_window.close_live_overview();
-                        let Some(thread_id) = crate::workspace_threads::thread_id_for_workspace_any(&workspace) else {
-                            return;
-                        };
-                        if term_window.reveal_thread(thread_id, &workspace, &window, token.clone()) {
-                            window.focus_with_activation_token(token.as_deref());
-                        }
-                    })));
-            } else if may_open && !windows.is_empty() {
-                reveal_from_new_window(retry);
+        NotificationTarget::Thread(thread_id) => {
+            reveal_thread_target(thread_id, &windows, token, retry, may_open);
+        }
+        // The name is all it has (a banner of an earlier version's): the
+        // thread of that name, where only one has it. Each server's
+        // "default" and this machine's share theirs, and guessing could
+        // open another machine's; the click has still brought ThinkTerm up.
+        NotificationTarget::ThreadWorkspace(workspace) => {
+            if let Some(thread_id) = crate::workspace_threads::only_thread_for_workspace(&workspace)
+            {
+                reveal_thread_target(thread_id, &windows, token, retry, may_open);
             }
         }
+    }
+}
+
+/// [`reveal`] for a thread.
+fn reveal_thread_target(
+    thread_id: String,
+    windows: &[GuiWin],
+    token: Option<String>,
+    retry: NotificationClick,
+    may_open: bool,
+) {
+    let showing = windows.iter().find(|gui| {
+        crate::workspace_threads::thread_for_window(gui.mux_window_id)
+            .is_some_and(|thread| thread.id == thread_id)
+    });
+    if let Some(showing) = showing {
+        let window = showing.window.clone();
+        showing
+            .window
+            .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                term_window.bring_terminal_forward();
+                window.invalidate();
+                window.focus_with_activation_token(token.as_deref());
+            })));
+    } else if let Some(start) = last_used(windows) {
+        let window = start.window.clone();
+        start
+            .window
+            .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                term_window.close_live_overview();
+                let Some(workspace) = crate::workspace_threads::thread_workspace_name(&thread_id)
+                else {
+                    return;
+                };
+                if term_window.reveal_thread(thread_id, &workspace, &window, token.clone()) {
+                    window.focus_with_activation_token(token.as_deref());
+                }
+            })));
+    } else if may_open && !windows.is_empty() {
+        reveal_from_new_window(retry);
     }
 }
 
@@ -187,7 +217,8 @@ mod tests {
     fn a_target_comes_back_from_the_system_as_it_went() {
         for target in [
             NotificationTarget::Pane(42),
-            NotificationTarget::Thread("project:p1:thread-1".to_string()),
+            NotificationTarget::Thread("thread-1".to_string()),
+            NotificationTarget::ThreadWorkspace("thinkterm:p1:thread-1".to_string()),
         ] {
             assert_eq!(
                 NotificationTarget::decode(&target.encode(), this_run()),
@@ -196,6 +227,12 @@ mod tests {
         }
         assert_eq!(NotificationTarget::decode("pane:", this_run()), None);
         assert_eq!(NotificationTarget::decode("thread:", this_run()), None);
+        assert_eq!(NotificationTarget::decode("thread-id:", this_run()), None);
+        // What builds before thread ids posted, still listed by the system.
+        assert_eq!(
+            NotificationTarget::decode("thread:default", this_run()),
+            Some(NotificationTarget::ThreadWorkspace("default".to_string()))
+        );
         assert_eq!(
             NotificationTarget::decode("https://example.com", this_run()),
             None
@@ -207,7 +244,7 @@ mod tests {
         let earlier = NotificationTarget::Pane(3).encode();
         assert_eq!(NotificationTarget::decode(&earlier, "1-0"), None);
         // A thread is the same thread in the next run.
-        let thread = NotificationTarget::Thread("project:p1:thread-1".to_string());
+        let thread = NotificationTarget::Thread("thread-1".to_string());
         assert_eq!(
             NotificationTarget::decode(&thread.encode(), "1-0"),
             Some(thread)

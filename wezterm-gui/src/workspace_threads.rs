@@ -903,10 +903,12 @@ lazy_static::lazy_static! {
     /// file again starts with an empty set and resumes saving normally.
     static ref UNREADABLE_LAYOUT_WORKSPACES: Mutex<std::collections::HashSet<String>> =
         Mutex::new(std::collections::HashSet::new());
-    static ref WORK_RUNNING_LAST_SEEN: Mutex<HashMap<String, std::time::Instant>> =
+    // The work status below goes by thread id, not workspace: two servers
+    // can each have a "default", and so can this machine.
+    static ref WORK_RUNNING_LAST_SEEN: Mutex<HashMap<WorkspaceThreadId, std::time::Instant>> =
         Mutex::new(HashMap::new());
     static ref WORK_SOUND_TIMING: Mutex<WorkSoundTiming> = Mutex::new(WorkSoundTiming::default());
-    static ref WORK_STATUS_RECHECK_PENDING: Mutex<std::collections::HashSet<String>> =
+    static ref WORK_STATUS_RECHECK_PENDING: Mutex<std::collections::HashSet<WorkspaceThreadId>> =
         Mutex::new(std::collections::HashSet::new());
     /// The sidebar tree each mux server last told us it had, keyed by domain
     /// name. A reconcile diffs against this: rows that still match it are left
@@ -2565,13 +2567,18 @@ pub fn origin_space_for_ref_workspace(host_space_id: &str, workspace: &str) -> O
     })
 }
 
-/// The human name for a thread-backed workspace ("Project · Thread"), or
-/// `None` for workspaces no thread claims. Used wherever an internal
-/// workspace id would otherwise leak into the UI (e.g. the Agents panel).
-pub fn thread_display_name_for_workspace(workspace: &str) -> Option<String> {
+/// The human name for a thread ("Project · Thread"), or `None` for one not
+/// kept here. Used wherever an internal id would otherwise leak into the UI
+/// (e.g. a system notification).
+fn thread_place_name(thread_id: &str) -> Option<String> {
     let store = THREAD_STORE.lock();
-    let (project, thread) = project_and_thread_for_workspace(store.projects.iter(), workspace)?;
-    Some(project_thread_name(project, thread))
+    store.projects.iter().find_map(|project| {
+        let thread = project
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)?;
+        Some(project_thread_name(project, thread))
+    })
 }
 
 /// The project and thread names behind a thread-backed workspace, for the
@@ -2605,7 +2612,9 @@ pub(crate) fn thread_for_window(window_id: MuxWindowId) -> Option<WindowThread> 
     let workspace = mux.get_window(window_id)?.get_workspace().to_owned();
     let source = window_server_domain(window_id);
     let lookup = |connection: Option<&str>| {
-        THREAD_STORE.lock().thread_on_connection(&workspace, connection)
+        THREAD_STORE
+            .lock()
+            .thread_on_connection(&workspace, connection)
     };
     if let Some(thread) = lookup(source.as_ref().map(|domain| domain.domain_name())) {
         return Some(thread);
@@ -2615,16 +2624,66 @@ pub(crate) fn thread_for_window(window_id: MuxWindowId) -> Option<WindowThread> 
     let source = source?;
     let server = source
         .downcast_ref::<wezterm_client::domain::ClientDomain>()?
-        .remote_server_id()?;
-    let domains = mux.iter_domains();
-    let candidates = domains.iter().filter_map(|domain| {
-        let client = domain.downcast_ref::<wezterm_client::domain::ClientDomain>()?;
-        if domain.domain_id() == source.domain_id() || client.is_local_session_host() {
-            return None;
+        .remote_server_id();
+    if let Some(server) = server.as_deref() {
+        let domains = mux.iter_domains();
+        let candidates = domains.iter().filter_map(|domain| {
+            let client = domain.downcast_ref::<wezterm_client::domain::ClientDomain>()?;
+            if domain.domain_id() == source.domain_id() || client.is_local_session_host() {
+                return None;
+            }
+            Some((
+                domain.domain_id(),
+                domain.domain_name(),
+                client.remote_server_id()?,
+            ))
+        });
+        if let Some(thread) = thread_on_server_alias(server, candidates, |name| lookup(Some(name)))
+        {
+            return Some(thread);
         }
-        Some((domain.domain_id(), domain.domain_name(), client.remote_server_id()?))
-    });
-    thread_on_server_alias(&server, candidates, |name| lookup(Some(name)))
+    }
+    // No connection is known to reach the same server: the one holding the
+    // Space is not through its handshake, or met the server before it
+    // restarted (one saved under two names). By the name alone, then,
+    // where that leaves one thread.
+    let held_elsewhere = THREAD_STORE
+        .lock()
+        .threads_held_elsewhere(&workspace, source.domain_name());
+    the_one_left(held_elsewhere, |holder| {
+        reaches_another_server(&mux, holder, server.as_deref())
+    })
+}
+
+/// The thread of `candidates`, each with the connection holding its Space,
+/// that is left once those whose connection `reaches_another` server are
+/// put aside: none when more are left, as either could be the window's.
+fn the_one_left(
+    candidates: Vec<(WindowThread, String)>,
+    reaches_another: impl Fn(&str) -> bool,
+) -> Option<WindowThread> {
+    let mut left = candidates
+        .into_iter()
+        .filter(|(_, holder)| !reaches_another(holder));
+    let (thread, _) = left.next()?;
+    left.next().is_none().then_some(thread)
+}
+
+/// Whether the connection named `name` reaches another server than
+/// `server` right now: attached, through its handshake, under another
+/// runtime id. One that is down is not ruled out: it may have met this
+/// same server before it restarted, under the id it had then.
+fn reaches_another_server(mux: &Mux, name: &str, server: Option<&str>) -> bool {
+    let Some(server) = server else {
+        return false;
+    };
+    mux.get_domain_by_name(name).is_some_and(|domain| {
+        domain.state() == mux::domain::DomainState::Attached
+            && domain
+                .downcast_ref::<wezterm_client::domain::ClientDomain>()
+                .and_then(|client| client.remote_server_id())
+                .is_some_and(|theirs| theirs != server)
+    })
 }
 
 fn thread_on_server_alias<'a>(
@@ -2654,21 +2713,54 @@ impl WorkspaceThreadStore {
             })
         });
         let (project, thread) = project_and_thread_for_workspace(projects, workspace)?;
-        Some(WindowThread {
+        Some(self.window_thread(project, thread))
+    }
+
+    /// The threads whose terminals run in `workspace` in Spaces a server
+    /// connection other than `except` holds, each with that connection's
+    /// name. This machine's own Spaces hold none of them.
+    fn threads_held_elsewhere(&self, workspace: &str, except: &str) -> Vec<(WindowThread, String)> {
+        self.projects
+            .iter()
+            .filter_map(|project| {
+                let holder = self
+                    .spaces
+                    .iter()
+                    .find(|space| space.id == project.space_id)?
+                    .client_domain
+                    .as_deref()
+                    .filter(|holder| {
+                        *holder != except && !crate::local_sessions::is_host_domain_name(holder)
+                    })?;
+                Some((project, holder))
+            })
+            .flat_map(|(project, holder)| {
+                project
+                    .threads
+                    .iter()
+                    .filter(move |thread| thread_runs_in(project, thread, workspace))
+                    .map(move |thread| (self.window_thread(project, thread), holder.to_string()))
+            })
+            .collect()
+    }
+
+    fn window_thread(&self, project: &Project, thread: &WorkspaceThread) -> WindowThread {
+        WindowThread {
             id: thread.id.clone(),
             place: project_thread_name(project, thread),
             machine: project_machine(project, &self.spaces).key(),
             mirror_holder: None,
-        })
+        }
     }
 }
 
 /// The machine's menu label for a known thread, or None for this device.
 pub(crate) fn thread_machine_label(thread_id: &str) -> Option<Option<String>> {
     let store = THREAD_STORE.lock();
-    let project = store.projects.iter().find(|project| {
-        project.threads.iter().any(|thread| thread.id == thread_id)
-    })?;
+    let project = store
+        .projects
+        .iter()
+        .find(|project| project.threads.iter().any(|thread| thread.id == thread_id))?;
     let (label, local) = origin_machine_for_project(project, &store.spaces);
     Some((!local).then_some(label))
 }
@@ -2681,20 +2773,39 @@ fn project_and_thread_for_workspace<'a>(
         project
             .threads
             .iter()
-            .find(|thread| {
-                thread.materialized_workspace_name.as_deref()
-                    .or(thread.planned_workspace_name.as_deref()) == Some(workspace)
-                    || workspace_name_for_thread(&project.id, &thread.id) == workspace
-            })
+            .find(|thread| thread_runs_in(project, thread, workspace))
             .map(|thread| (project, thread))
     })
 }
 
-/// The thread backing a workspace, for notifications that carry only its name.
-pub fn thread_id_for_workspace_any(workspace: &str) -> Option<WorkspaceThreadId> {
-    let store = THREAD_STORE.lock();
-    project_and_thread_for_workspace(store.projects.iter(), workspace)
-        .map(|(_, thread)| thread.id.clone())
+/// Whether `thread`'s terminals run in `workspace`.
+fn thread_runs_in(project: &Project, thread: &WorkspaceThread, workspace: &str) -> bool {
+    thread
+        .materialized_workspace_name
+        .as_deref()
+        .or(thread.planned_workspace_name.as_deref())
+        == Some(workspace)
+        || workspace_name_for_thread(&project.id, &thread.id) == workspace
+}
+
+/// The thread backing a workspace, for notifications that carry only its
+/// name: none when several do, as each server's "default" and this
+/// machine's.
+pub fn only_thread_for_workspace(workspace: &str) -> Option<WorkspaceThreadId> {
+    THREAD_STORE.lock().only_thread_for_workspace(workspace)
+}
+
+impl WorkspaceThreadStore {
+    fn only_thread_for_workspace(&self, workspace: &str) -> Option<WorkspaceThreadId> {
+        let mut found = self.projects.iter().flat_map(|project| {
+            project
+                .threads
+                .iter()
+                .filter(move |thread| thread_runs_in(project, thread, workspace))
+        });
+        let thread = found.next()?;
+        found.next().is_none().then(|| thread.id.clone())
+    }
 }
 
 pub fn workspace_has_thread_binding(workspace: &str) -> bool {
@@ -3436,16 +3547,12 @@ pub fn project_is_remote(project_id: &str) -> bool {
 }
 
 pub fn refresh_thread_work_for_pane(pane_id: PaneId) -> bool {
-    let mux = Mux::get();
-    let Some((_domain_id, window_id, _tab_id)) = mux.resolve_pane_id(pane_id) else {
+    let Some((_domain_id, window_id, _tab_id)) = Mux::get().resolve_pane_id(pane_id) else {
         return false;
     };
-    let Some(window) = mux.get_window(window_id) else {
-        return false;
-    };
-    let workspace = window.get_workspace().to_string();
-    drop(window);
-    refresh_thread_work_for_workspace(&workspace)
+    // By the window's connection: the workspace name alone may be another
+    // server's thread's too.
+    thread_for_window(window_id).is_some_and(|thread| refresh_thread_work(&thread.id))
 }
 
 /// The Running signal derives from pane titles / progress escapes that can
@@ -3465,15 +3572,16 @@ struct WorkRunTiming {
     panes: HashSet<PaneId>,
 }
 
+/// Each thread's current run, by thread id.
 #[derive(Debug, Default)]
 struct WorkSoundTiming {
-    runs: HashMap<String, WorkRunTiming>,
+    runs: HashMap<WorkspaceThreadId, WorkRunTiming>,
 }
 
 impl WorkSoundTiming {
     fn observe(
         &mut self,
-        workspace: &str,
+        thread_id: &str,
         observed: WorkspaceThreadWorkStatus,
         now: std::time::Instant,
     ) {
@@ -3481,7 +3589,7 @@ impl WorkSoundTiming {
             WorkspaceThreadWorkStatus::Running => {
                 let run = self
                     .runs
-                    .entry(workspace.to_string())
+                    .entry(thread_id.to_string())
                     .or_insert(WorkRunTiming {
                         started_at: now,
                         first_idle_at: None,
@@ -3493,12 +3601,12 @@ impl WorkSoundTiming {
                 run.first_idle_at = None;
             }
             WorkspaceThreadWorkStatus::Idle | WorkspaceThreadWorkStatus::FinishedUnseen => {
-                if let Some(run) = self.runs.get_mut(workspace) {
+                if let Some(run) = self.runs.get_mut(thread_id) {
                     run.first_idle_at.get_or_insert(now);
                 }
             }
             WorkspaceThreadWorkStatus::NeedsAttention => {
-                if let Some(run) = self.runs.get_mut(workspace) {
+                if let Some(run) = self.runs.get_mut(thread_id) {
                     run.first_idle_at = None;
                 }
             }
@@ -3506,73 +3614,73 @@ impl WorkSoundTiming {
     }
 
     /// Remember which panes were working, for when the run ends.
-    fn note_running_panes(&mut self, workspace: &str, panes: &[PaneId]) {
-        if let Some(run) = self.runs.get_mut(workspace) {
+    fn note_running_panes(&mut self, thread_id: &str, panes: &[PaneId]) {
+        if let Some(run) = self.runs.get_mut(thread_id) {
             run.panes.extend(panes.iter().copied());
         }
     }
 
     /// The panes that worked during the run, before it is taken.
-    fn run_panes(&self, workspace: &str) -> Vec<PaneId> {
+    fn run_panes(&self, thread_id: &str) -> Vec<PaneId> {
         self.runs
-            .get(workspace)
+            .get(thread_id)
             .map(|run| run.panes.iter().copied().collect())
             .unwrap_or_default()
     }
 
-    fn take_finished_duration(&mut self, workspace: &str) -> Option<Duration> {
-        let run = self.runs.remove(workspace)?;
+    fn take_finished_duration(&mut self, thread_id: &str) -> Option<Duration> {
+        let run = self.runs.remove(thread_id)?;
         let finished_at = run.first_idle_at.unwrap_or_else(std::time::Instant::now);
         Some(finished_at.saturating_duration_since(run.started_at))
     }
 
-    fn forget(&mut self, workspace: &str) {
-        self.runs.remove(workspace);
+    fn forget(&mut self, thread_id: &str) {
+        self.runs.remove(thread_id);
     }
 }
 
 fn debounce_work_status(
-    workspace: &str,
+    thread_id: &str,
     observed: WorkspaceThreadWorkStatus,
 ) -> WorkspaceThreadWorkStatus {
     let mut last_seen = WORK_RUNNING_LAST_SEEN.lock();
     match observed {
         WorkspaceThreadWorkStatus::Running => {
-            last_seen.insert(workspace.to_string(), std::time::Instant::now());
+            last_seen.insert(thread_id.to_string(), std::time::Instant::now());
             observed
         }
         WorkspaceThreadWorkStatus::Idle => {
-            let Some(last) = last_seen.get(workspace) else {
+            let Some(last) = last_seen.get(thread_id) else {
                 return observed;
             };
             let elapsed = last.elapsed();
             if elapsed < WORK_RUNNING_FALL_DEBOUNCE {
                 schedule_work_status_recheck(
-                    workspace.to_string(),
+                    thread_id.to_string(),
                     WORK_RUNNING_FALL_DEBOUNCE - elapsed,
                 );
                 WorkspaceThreadWorkStatus::Running
             } else {
-                last_seen.remove(workspace);
+                last_seen.remove(thread_id);
                 observed
             }
         }
         WorkspaceThreadWorkStatus::NeedsAttention | WorkspaceThreadWorkStatus::FinishedUnseen => {
-            last_seen.remove(workspace);
+            last_seen.remove(thread_id);
             observed
         }
     }
 }
 
-fn schedule_work_status_recheck(workspace: String, delay: Duration) {
-    if !WORK_STATUS_RECHECK_PENDING.lock().insert(workspace.clone()) {
+fn schedule_work_status_recheck(thread_id: String, delay: Duration) {
+    if !WORK_STATUS_RECHECK_PENDING.lock().insert(thread_id.clone()) {
         return;
     }
     std::thread::spawn(move || {
         std::thread::sleep(delay);
-        WORK_STATUS_RECHECK_PENDING.lock().remove(&workspace);
+        WORK_STATUS_RECHECK_PENDING.lock().remove(&thread_id);
         promise::spawn::spawn_into_main_thread(async move {
-            if refresh_thread_work_for_workspace(&workspace) {
+            if refresh_thread_work(&thread_id) {
                 if let Some(front_end) = crate::frontend::try_front_end() {
                     front_end.invalidate_all_windows();
                 }
@@ -3660,12 +3768,26 @@ fn first_work_moment(
         .find(|moment| moments.includes(*moment) && enabled(*moment))
 }
 
+/// The mux windows of `thread_id`'s terminals, which run in `workspace`:
+/// the ones `thread_for_window` gives that thread -- through the connection
+/// its Space is held by, or another connection's copy of the same server's.
+/// Not every window of the name: two servers can each have a "default", and
+/// so can this machine. Main thread, without the thread store held.
+fn thread_windows(thread_id: &str, workspace: &str) -> Vec<MuxWindowId> {
+    Mux::get()
+        .iter_windows_in_workspace(workspace)
+        .into_iter()
+        .filter(|&window_id| {
+            thread_for_window(window_id).is_some_and(|thread| thread.id == thread_id)
+        })
+        .collect()
+}
+
 /// A thread can have both a failed build and an agent waiting for input.
 /// Keep both kinds so a prompt's filter never masks the other one.
-fn workspace_attention_moments(workspace: &str) -> WorkMoments {
+fn thread_attention_moments(thread_id: &str, workspace: &str) -> WorkMoments {
     let mux = Mux::get();
-    let moments = mux
-        .iter_windows_in_workspace(workspace)
+    let moments = thread_windows(thread_id, workspace)
         .into_iter()
         .flat_map(|window_id| {
             let Some(window) = mux.get_window(window_id) else {
@@ -3688,7 +3810,7 @@ fn workspace_attention_moments(workspace: &str) -> WorkMoments {
 
 /// Whether a pane's own progress report says it stopped on an error. It
 /// counts only where it set the pane's status -- an agent the pane runs
-/// speaks for it instead, as in `scan_workspace_work_status`.
+/// speaks for it instead, as in `scan_thread_work_status`.
 fn reports_native_error(agent: Option<WorkspaceThreadWorkStatus>, progress: &Progress) -> bool {
     agent.is_none() && matches!(progress, Progress::Error(_))
 }
@@ -3726,7 +3848,7 @@ fn announce_work(
         WorkAnnouncement::NeedsInput => NEEDS_INPUT_WAV,
     };
     // The connection is main-thread only. Every caller of
-    // `refresh_thread_work_for_workspace` is on it today, and staying silent is
+    // `refresh_thread_work` is on it today, and staying silent is
     // the right answer if that ever stops being true.
     use ::window::ConnectionOps;
     match ::window::Connection::get() {
@@ -3740,9 +3862,9 @@ fn announce_work(
 const SYSTEM_NOTIFICATION_INTERVAL: Duration = Duration::from_secs(30);
 
 lazy_static::lazy_static! {
-    /// When each thread, by workspace, last raised a system notification.
+    /// When each thread, by id, last raised a system notification.
     /// Entries past the interval are dropped whenever one is added.
-    static ref SYSTEM_NOTIFIED: Mutex<HashMap<String, std::time::Instant>> =
+    static ref SYSTEM_NOTIFIED: Mutex<HashMap<WorkspaceThreadId, std::time::Instant>> =
         Mutex::new(HashMap::new());
 }
 
@@ -3760,7 +3882,7 @@ fn can_notify_system() -> bool {
 /// The same moments the sounds mark, with the program's own words when it
 /// gave any.
 fn notify_system(
-    workspace: &str,
+    thread_id: &str,
     moment: WorkMoment,
     announcement: WorkAnnouncement,
     finished_after: Option<Duration>,
@@ -3774,28 +3896,32 @@ fn notify_system(
     {
         return;
     }
+    // Named first: a thread no longer kept here gets no banner, and so
+    // holds back none of the next ones.
+    let Some(thread) = thread_place_name(thread_id) else {
+        return;
+    };
     {
         let now = std::time::Instant::now();
         let mut notified = SYSTEM_NOTIFIED.lock();
         if notified
-            .get(workspace)
+            .get(thread_id)
             .is_some_and(|at| now.duration_since(*at) < SYSTEM_NOTIFICATION_INTERVAL)
         {
             return;
         }
         notified.retain(|_, at| now.duration_since(*at) < SYSTEM_NOTIFICATION_INTERVAL);
-        notified.insert(workspace.to_string(), now);
+        notified.insert(thread_id.to_string(), now);
     }
     let state = crate::i18n::tr(match moment {
         WorkMoment::Finished => "notification-thread-finished",
         WorkMoment::Error => "notification-thread-error",
         WorkMoment::NeedsInput => "notification-thread-needs-input",
     });
-    let thread = thread_display_name_for_workspace(workspace).unwrap_or_else(|| workspace.to_string());
-    let reason = crate::agent_status::workspace_reason(workspace).unwrap_or_default();
+    let reason = crate::agent_status::thread_reason(thread_id).unwrap_or_default();
     // A click brings the thread up.
     let target =
-        crate::notification_click::NotificationTarget::Thread(workspace.to_string()).encode();
+        crate::notification_click::NotificationTarget::Thread(thread_id.to_string()).encode();
     wezterm_toast_notification::persistent_toast_notification_with_target(
         &format!("{thread} · {state}"),
         &reason,
@@ -3822,7 +3948,7 @@ fn unseen_work_moments(notice: PendingNotice, attention: WorkMoments) -> WorkMom
 /// lists, narrowed to `moments`.
 fn dock_badge_count(moments: WorkMoments) -> usize {
     // Collected first: asking about agents must not happen under the store.
-    let unseen: Vec<(String, PendingNotice)> = {
+    let unseen: Vec<(WorkspaceThreadId, String, PendingNotice)> = {
         let store = THREAD_STORE.lock();
         store
             .projects
@@ -3833,20 +3959,17 @@ fn dock_badge_count(moments: WorkMoments) -> usize {
                     if !notice.any() {
                         return None;
                     }
-                    let workspace = thread
-                        .materialized_workspace_name
-                        .clone()
-                        .unwrap_or_else(|| workspace_name_for_thread(&project.id, &thread.id));
-                    Some((workspace, notice))
+                    let workspace = thread.workspace_name(&project.id);
+                    Some((thread.id.clone(), workspace, notice))
                 })
             })
             .collect()
     };
     unseen
         .into_iter()
-        .filter(|(workspace, notice)| {
+        .filter(|(thread_id, workspace, notice)| {
             let attention = if notice.waiting {
-                workspace_attention_moments(workspace)
+                thread_attention_moments(thread_id, workspace)
             } else {
                 no_work_moments()
             };
@@ -3897,14 +4020,27 @@ pub fn refresh_dock_badge() {
     }
 }
 
-pub fn refresh_thread_work_for_workspace(workspace: &str) -> bool {
-    let (raw_observed, waiting_panes, running_panes) = scan_workspace_work_status(workspace);
-    let observed = debounce_work_status(workspace, raw_observed);
+/// Read `thread_id`'s panes again for its work status; whether it changed.
+fn refresh_thread_work(thread_id: &str) -> bool {
+    match thread_workspace_name(thread_id) {
+        Some(workspace) => refresh_thread_work_in(thread_id, &workspace),
+        None => false,
+    }
+}
+
+/// [`refresh_thread_work`], for the thread whose terminals run in `workspace`.
+fn refresh_thread_work_in(thread_id: &str, workspace: &str) -> bool {
+    refresh_thread_work_of(thread_id, &thread_windows(thread_id, workspace))
+}
+
+/// [`refresh_thread_work`], for the thread whose terminals are in `windows`
+/// (`thread_windows`).
+fn refresh_thread_work_of(thread_id: &str, windows: &[MuxWindowId]) -> bool {
+    let (raw_observed, waiting_panes, running_panes) = scan_thread_work_status(windows);
+    let observed = debounce_work_status(thread_id, raw_observed);
     let mut change = {
         let mut store = THREAD_STORE.lock();
-        let Some(change) =
-            store.observe_thread_work_for_workspace(workspace, observed, &waiting_panes)
-        else {
+        let Some(change) = store.observe_thread_work(thread_id, observed, &waiting_panes) else {
             return false;
         };
         change
@@ -3912,11 +4048,11 @@ pub fn refresh_thread_work_for_workspace(workspace: &str) -> bool {
     let finished = change.announce == Some(WorkAnnouncement::Finished);
     let (finished_after, finished_panes) = {
         let mut timing = WORK_SOUND_TIMING.lock();
-        timing.observe(workspace, raw_observed, std::time::Instant::now());
-        timing.note_running_panes(workspace, &running_panes);
+        timing.observe(thread_id, raw_observed, std::time::Instant::now());
+        timing.note_running_panes(thread_id, &running_panes);
         if finished {
-            let panes = timing.run_panes(workspace);
-            (timing.take_finished_duration(workspace), panes)
+            let panes = timing.run_panes(thread_id);
+            (timing.take_finished_duration(thread_id), panes)
         } else {
             (None, Vec::new())
         }
@@ -3926,9 +4062,7 @@ pub fn refresh_thread_work_for_workspace(workspace: &str) -> bool {
     // unseen for the bell. Asked only on a finish: it reads the mux.
     if finished
         && panes_are_in_front(&finished_panes)
-        && THREAD_STORE
-            .lock()
-            .see_finished_work_for_workspace(workspace)
+        && THREAD_STORE.lock().see_finished_work(thread_id)
     {
         change.should_persist = false;
     }
@@ -3942,7 +4076,7 @@ pub fn refresh_thread_work_for_workspace(workspace: &str) -> bool {
         if let Some(moment) =
             first_work_moment(moments, crate::native_settings::system_notification_for)
         {
-            notify_system(workspace, moment, announcement, finished_after);
+            notify_system(thread_id, moment, announcement, finished_after);
         }
     }
     if change.should_persist {
@@ -4008,10 +4142,7 @@ pub fn note_pane_alert(pane_id: PaneId, message: Option<&str>) -> bool {
     if speaks_through_status {
         return false;
     }
-    let Some(workspace) = mux
-        .get_window(window_id)
-        .map(|window| window.get_workspace().to_string())
-    else {
+    let Some(thread) = thread_for_window(window_id) else {
         return false;
     };
     if panes_are_in_front(&[pane_id]) {
@@ -4024,9 +4155,7 @@ pub fn note_pane_alert(pane_id: PaneId, message: Option<&str>) -> bool {
         .filter(|c| !c.is_control())
         .take(ALERT_MESSAGE_MAX_CHARS)
         .collect();
-    let changed = THREAD_STORE
-        .lock()
-        .note_thread_alert_for_workspace(&workspace, &message);
+    let changed = THREAD_STORE.lock().note_thread_alert(&thread.id, &message);
     if changed {
         publish_thinkterm_session_changed();
     }
@@ -4034,13 +4163,31 @@ pub fn note_pane_alert(pane_id: PaneId, message: Option<&str>) -> bool {
 }
 
 pub fn refresh_all_thread_work() -> bool {
-    let workspaces = {
-        let store = THREAD_STORE.lock();
-        store.thread_workspace_names()
-    };
+    let threads = thread_workspace_names();
+    // Each window's thread is looked up once (as `thread_windows` does),
+    // not once for every thread of its workspace's name: each server's
+    // "default", and this machine's, would look at all of them.
+    let mux = Mux::get();
+    let mut windows: HashMap<WorkspaceThreadId, Vec<MuxWindowId>> = HashMap::new();
+    let mut all = mux.iter_windows();
+    all.sort();
+    for window_id in all {
+        let Some(thread) = thread_for_window(window_id) else {
+            continue;
+        };
+        let in_its_workspace = threads.get(&thread.id).is_some_and(|workspace| {
+            mux.get_window(window_id)
+                .is_some_and(|window| window.get_workspace() == workspace)
+        });
+        if in_its_workspace {
+            windows.entry(thread.id).or_default().push(window_id);
+        }
+    }
     let mut changed = false;
-    for workspace in workspaces {
-        changed |= refresh_thread_work_for_workspace(&workspace);
+    for thread_id in threads.keys() {
+        // A thread with no window left is read too: its work is over.
+        let windows = windows.remove(thread_id).unwrap_or_default();
+        changed |= refresh_thread_work_of(thread_id, &windows);
     }
     // Unseen work saved by the last run counts before anything changes.
     if !DOCK_BADGE_PRIMED.swap(true, Ordering::AcqRel) {
@@ -4051,10 +4198,11 @@ pub fn refresh_all_thread_work() -> bool {
 
 static DOCK_BADGE_PRIMED: AtomicBool = AtomicBool::new(false);
 
-pub fn acknowledge_thread_work_for_workspace(workspace: &str) -> bool {
-    WORK_SOUND_TIMING.lock().forget(workspace);
+/// The thread a window shows was looked at: its work is seen.
+pub fn acknowledge_shown_thread_work(thread_id: &str) -> bool {
+    WORK_SOUND_TIMING.lock().forget(thread_id);
     let mut store = THREAD_STORE.lock();
-    let change = store.acknowledge_thread_work_for_workspace(workspace);
+    let change = store.acknowledge_shown_thread_work(thread_id);
     if change.should_persist {
         persist_locked(&store);
     }
@@ -4136,10 +4284,10 @@ pub fn hidden_statuses_cover_all(hidden: &[WorkspaceThreadWorkStatus]) -> bool {
         .all(|status| hidden.contains(status))
 }
 
-pub fn acknowledge_thread_work_for_workspace_deferred(workspace: &str) -> bool {
-    WORK_SOUND_TIMING.lock().forget(workspace);
+pub fn acknowledge_shown_thread_work_deferred(thread_id: &str) -> bool {
+    WORK_SOUND_TIMING.lock().forget(thread_id);
     let mut store = THREAD_STORE.lock();
-    let change = store.acknowledge_thread_work_for_workspace(workspace);
+    let change = store.acknowledge_shown_thread_work(thread_id);
     if change.should_persist {
         schedule_workspace_thread_store_persist();
     }
@@ -4415,7 +4563,10 @@ pub(crate) async fn materialize_thread(
         .filter(|client| !client.is_local_session_host());
     let connection = server.map(|_| domain.domain_name());
     if let Some(window_id) = window_to_show_on_connection(&workspace_name, connection) {
-        return Ok(MaterializedThread { window_id, created_here: false });
+        return Ok(MaterializedThread {
+            window_id,
+            created_here: false,
+        });
     }
 
     // A remote mux owns both its ThinkTerm tree and terminal topology.  Use
@@ -4439,13 +4590,17 @@ pub(crate) async fn materialize_thread(
                 response.workspace
             );
         }
-        let window_id = window_to_show_on_connection(&workspace_name, connection)
-            .with_context(|| format!(
-                "remote materialized thread {} but resync installed no window in {}",
-                response.thread_id,
-                workspace_name
-            ))?;
-        return Ok(MaterializedThread { window_id, created_here: false });
+        let window_id =
+            window_to_show_on_connection(&workspace_name, connection).with_context(|| {
+                format!(
+                    "remote materialized thread {} but resync installed no window in {}",
+                    response.thread_id, workspace_name
+                )
+            })?;
+        return Ok(MaterializedThread {
+            window_id,
+            created_here: false,
+        });
     }
 
     // Refuse to open a Thread whose Project directory cannot be read, before
@@ -4528,7 +4683,8 @@ pub(crate) async fn materialize_thread(
         .downcast_ref::<wezterm_client::domain::ClientDomain>()
         .filter(|_| layout.is_none())
         .map(|_| domain.domain_id());
-    let _layout_guard = layout.as_ref()
+    let _layout_guard = layout
+        .as_ref()
         .map(|_| MaterializeThreadLayoutGuard::new(workspace_name.clone()));
     let rollback_mux = Arc::clone(&mux);
     let mut rollback =
@@ -4603,7 +4759,10 @@ pub(crate) async fn materialize_thread(
     }
     rollback.commit();
     mux::kept_output::finish(&workspace_name);
-    Ok(MaterializedThread { window_id, created_here: true })
+    Ok(MaterializedThread {
+        window_id,
+        created_here: true,
+    })
 }
 
 pub async fn materialize_thread_spawn(
@@ -4702,7 +4861,7 @@ pub fn thread_layout(thread_id: &str) -> Option<WorkspaceThreadLayoutSnapshot> {
         .and_then(|session| session.layout.clone())
 }
 
-/// "Project \u{b7} Thread", matching [`thread_display_name_for_workspace`] so a
+/// "Project \u{b7} Thread", matching [`thread_place_name`] so a
 /// Thread is named the same way wherever it appears -- including collapsing
 /// the case where the two names are equal, which would otherwise render as
 /// "Foo \u{b7} Foo" on this one surface. Takes the store lock once.
@@ -10368,39 +10527,35 @@ impl WorkspaceThreadStore {
         false
     }
 
-    /// The thread `workspace` belongs to.
-    fn thread_for_workspace_mut(&mut self, workspace: &str) -> Option<&mut WorkspaceThread> {
-        self.projects.iter_mut().find_map(|project| {
-            let project_id = &project.id;
-            project.threads.iter_mut().find(|session| {
-                session.materialized_workspace_name.as_deref().map_or_else(
-                    || workspace_name_for_thread(project_id, &session.id) == workspace,
-                    |name| name == workspace,
-                )
-            })
-        })
+    /// The work status of the threads below goes by id: a workspace name
+    /// can be another server's thread's too (`thread_for_window`).
+    fn thread_record_mut(&mut self, thread_id: &str) -> Option<&mut WorkspaceThread> {
+        self.projects
+            .iter_mut()
+            .flat_map(|project| project.threads.iter_mut())
+            .find(|session| session.id == thread_id)
     }
 
-    fn observe_thread_work_for_workspace(
+    fn observe_thread_work(
         &mut self,
-        workspace: &str,
+        thread_id: &str,
         observed: WorkspaceThreadWorkStatus,
         waiting_panes: &[(PaneId, WorkMoment)],
     ) -> Option<WorkspaceThreadWorkChange> {
-        self.thread_for_workspace_mut(workspace)
+        self.thread_record_mut(thread_id)
             .map(|session| session.observe_work_status(observed, waiting_panes))
     }
 
     /// Work that finished in front of someone was seen as it finished: it
     /// must not wait on the bell as unseen.
-    fn see_finished_work_for_workspace(&mut self, workspace: &str) -> bool {
-        self.thread_for_workspace_mut(workspace)
+    fn see_finished_work(&mut self, thread_id: &str) -> bool {
+        self.thread_record_mut(thread_id)
             .is_some_and(|session| std::mem::take(&mut session.work_finished_unseen))
     }
 
-    /// A program in `workspace`'s thread rang or posted a notification.
-    fn note_thread_alert_for_workspace(&mut self, workspace: &str, message: &str) -> bool {
-        let Some(session) = self.thread_for_workspace_mut(workspace) else {
+    /// A program in the thread rang or posted a notification.
+    fn note_thread_alert(&mut self, thread_id: &str, message: &str) -> bool {
+        let Some(session) = self.thread_record_mut(thread_id) else {
             return false;
         };
         // A bare bell after a notification keeps what the notification said.
@@ -10415,11 +10570,10 @@ impl WorkspaceThreadStore {
         true
     }
 
-    fn acknowledge_thread_work_for_workspace(
-        &mut self,
-        workspace: &str,
-    ) -> WorkspaceThreadWorkChange {
-        let Some(session) = self.thread_for_workspace_mut(workspace) else {
+    /// A window shows the thread: what it did is seen, and it is not
+    /// running for anyone to wait on.
+    fn acknowledge_shown_thread_work(&mut self, thread_id: &str) -> WorkspaceThreadWorkChange {
+        let Some(session) = self.thread_record_mut(thread_id) else {
             return WorkspaceThreadWorkChange::default();
         };
         let before = (session.work_status(), session.notification_status());
@@ -10488,21 +10642,6 @@ impl WorkspaceThreadStore {
             .flat_map(|project| project.threads.iter())
             .filter(|session| session.notification_status().is_some())
             .count()
-    }
-
-    fn thread_workspace_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for project in &self.projects {
-            for session in &project.threads {
-                names.push(
-                    session
-                        .materialized_workspace_name
-                        .clone()
-                        .unwrap_or_else(|| workspace_name_for_thread(&project.id, &session.id)),
-                );
-            }
-        }
-        names
     }
 
     /// The connection of the server `space_id`'s threads run on (`client_domain_for_space`),
@@ -11412,7 +11551,9 @@ pub(crate) fn keep_pane_output() {
     // and the layout each restores from.
     let threads: HashMap<String, Option<WorkspaceThreadLayoutSnapshot>> = {
         let store = THREAD_STORE.lock();
-        store.projects.iter()
+        store
+            .projects
+            .iter()
             .filter(|project| !store.is_client_domain_space(&project.space_id))
             .flat_map(|project| &project.threads)
             .filter_map(|thread| {
@@ -11484,7 +11625,8 @@ fn panes_under_saved_ids(
         }
     }
     if pairs.is_empty() {
-        return windows.iter()
+        return windows
+            .iter()
             .filter_map(|&window_id| {
                 let window = mux.get_window(window_id)?;
                 Some(window.iter().flat_map(|tab| tab.iter_all_panes()).collect::<Vec<_>>())
@@ -12468,10 +12610,10 @@ pub(crate) fn native_pane_work_status(pane: &dyn mux::pane::Pane) -> WorkspaceTh
     WorkspaceThreadWorkStatus::Idle
 }
 
-/// The workspace's status, its waiting panes with the kind of each wait,
-/// and its working panes.
-fn scan_workspace_work_status(
-    workspace: &str,
+/// A thread's status, from its panes in `windows` (`thread_windows`): with
+/// its waiting panes and the kind of each wait, and its working panes.
+fn scan_thread_work_status(
+    windows: &[MuxWindowId],
 ) -> (
     WorkspaceThreadWorkStatus,
     Vec<(PaneId, WorkMoment)>,
@@ -12482,7 +12624,7 @@ fn scan_workspace_work_status(
     // Keep the kind too: the same pane can go straight from input to error.
     let mut waiting_panes = Vec::new();
     let agents_enabled = crate::agent_status::enabled();
-    for window_id in mux.iter_windows_in_workspace(workspace) {
+    for &window_id in windows {
         let Some(window) = mux.get_window(window_id) else {
             continue;
         };
@@ -12920,7 +13062,9 @@ pub(crate) fn window_to_show_for_thread(
 pub(crate) fn live_window_for_thread(thread_id: &str) -> Option<MuxWindowId> {
     let workspace = thread_workspace_name(thread_id)?;
     let window_id = window_to_show_for_thread(thread_id, &workspace)?;
-    Mux::get().get_active_tab_for_window(window_id).map(|_| window_id)
+    Mux::get()
+        .get_active_tab_for_window(window_id)
+        .map(|_| window_id)
 }
 
 /// `workspace`'s mux windows on the server `space_id`'s threads run on (see
@@ -12941,7 +13085,8 @@ pub(crate) fn windows_of_space_in_workspace(
 /// as a Space of that server's names it (`Space::client_domain`). None for this machine's own --
 /// this process's, the background mux its sessions may run in (`local_sessions`), a direct SSH
 /// host's -- as for a Space this device keeps itself. A mirror says so from the start, panes or
-/// none (`origin_domain`); another window, by its first pane.
+/// none (`origin_domain`); another window, by the first pane it was given (`first_pane_domain`),
+/// whatever tabs came, moved or closed since.
 fn window_server_connection(window_id: mux::window::WindowId) -> Option<String> {
     let domain = window_server_domain(window_id)?;
     Some(domain.domain_name().to_string())
@@ -12985,17 +13130,27 @@ pub(crate) fn windows_of_workspace_on(
 /// `window_server_connection`).
 fn window_server_domain(window_id: mux::window::WindowId) -> Option<Arc<dyn mux::domain::Domain>> {
     let mux = mux::Mux::get();
-    let domain_id = {
+    let (origin, first) = {
         let window = mux.get_window(window_id)?;
-        window.origin_domain().or_else(|| {
-            window
-                .iter()
-                .flat_map(|tab| tab.iter_all_panes())
-                .next()
-                .map(|pane| pane.domain_id())
-        })
-    }?;
-    let domain = mux.get_domain(domain_id)?;
+        (window.origin_domain(), window.first_pane_domain())
+    };
+    let domain = match origin {
+        Some(origin) => mux.get_domain(origin)?,
+        // The first pane's connection while it is still there: a window
+        // whose connection was removed since goes by what it holds now.
+        None => match first.and_then(|first| mux.get_domain(first)) {
+            Some(domain) => domain,
+            None => {
+                let now = mux
+                    .get_window(window_id)?
+                    .iter()
+                    .flat_map(|tab| tab.iter_all_panes())
+                    .next()
+                    .map(|pane| pane.domain_id())?;
+                mux.get_domain(now)?
+            }
+        },
+    };
     (domain
         .downcast_ref::<wezterm_client::domain::ClientDomain>()
         .is_some()
@@ -15158,7 +15313,9 @@ mod tests {
             let thread = store.thread_on_connection("default", *connection).unwrap();
             assert_eq!(&thread.id, expected);
         }
-        assert!(store.thread_on_connection("default", Some("server-c")).is_none());
+        assert!(store
+            .thread_on_connection("default", Some("server-c"))
+            .is_none());
         // A second connection to server-b sees server-b's thread even
         // though server-a's identically named workspace is first.
         let holders = [
@@ -15170,6 +15327,101 @@ mod tests {
         assert_eq!(thread.id, ids[2]);
         assert_eq!(thread.mirror_holder, Some(19));
         assert!(thread_on_server_alias("runtime-c", holders.iter().cloned(), lookup).is_none());
+
+        // With no connection known to reach the window's server, by the
+        // name alone: this machine's own thread is never among them.
+        let elsewhere = store.threads_held_elsewhere("default", "server-c");
+        let holders: Vec<&str> = elsewhere
+            .iter()
+            .map(|(_, holder)| holder.as_str())
+            .collect();
+        assert_eq!(holders, ["server-a", "server-b"]);
+        // Two left: either could be the window's.
+        assert!(the_one_left(elsewhere, |_| false).is_none());
+        // server-a reaches another server now: server-b's is the one.
+        let elsewhere = store.threads_held_elsewhere("default", "server-c");
+        let thread = the_one_left(elsewhere, |holder| holder == "server-a").unwrap();
+        assert_eq!(thread.id, ids[2]);
+        assert_eq!(thread.mirror_holder, None);
+        // A window of server-b's own connection leaves server-a's alone.
+        let elsewhere = store.threads_held_elsewhere("default", "server-b");
+        assert_eq!(the_one_left(elsewhere, |_| false).unwrap().id, ids[0]);
+    }
+
+    #[test]
+    fn a_notification_by_workspace_name_opens_only_a_thread_alone_in_it() {
+        let mut store = test_store();
+        for (connection, workspace) in [
+            (Some("server-a"), "default"),
+            (None, "default"),
+            (None, "notes"),
+        ] {
+            let space_id = store.create_space_record_for_domain(
+                "Example".to_string(),
+                connection.map(str::to_owned),
+            );
+            let mut project = default_project_for_space(&space_id);
+            project.threads = vec![WorkspaceThread::new(
+                project.id.clone(),
+                "main".into(),
+                Some(workspace.into()),
+            )];
+            store.projects.push(project);
+        }
+        let notes = store.projects[2].threads[0].id.clone();
+        assert_eq!(store.only_thread_for_workspace("notes"), Some(notes));
+        assert_eq!(
+            store.only_thread_for_workspace("default"),
+            None,
+            "two machines' default"
+        );
+        assert_eq!(store.only_thread_for_workspace("elsewhere"), None);
+    }
+
+    /// This machine's "default" and a server's are two threads: work or a
+    /// bell in the server's must not light this machine's, which the store
+    /// lists first.
+    #[cfg(unix)]
+    #[test]
+    fn same_named_workspaces_keep_their_own_work_status() -> Result<()> {
+        use super::same_name_fixture::{in_own_process, Machines};
+        if !in_own_process()? {
+            return Ok(());
+        }
+        let machines = Machines::new(&[None, Some("server-a")], None)?;
+        let (here, server) = (&machines.threads[0], &machines.threads[1]);
+        machines.page_window(false, "notes")?;
+        // Busy, as a spinner leading its title says.
+        let (_, busy) = machines.page_window(true, "\u{25d0} build")?;
+
+        let status = |thread_id: &str| {
+            THREAD_STORE
+                .lock()
+                .thread_record(thread_id)
+                .map(WorkspaceThread::work_status)
+        };
+        assert!(refresh_all_thread_work());
+        assert_eq!(status(here), Some(WorkspaceThreadWorkStatus::Idle));
+        assert_eq!(status(server), Some(WorkspaceThreadWorkStatus::Running));
+        assert!(!refresh_thread_work_for_pane(busy.pane_id()));
+        assert_eq!(status(here), Some(WorkspaceThreadWorkStatus::Idle));
+
+        assert!(note_pane_alert(busy.pane_id(), Some("Build finished")));
+        let alert = |thread_id: &str| {
+            THREAD_STORE
+                .lock()
+                .thread_record(thread_id)
+                .and_then(|thread| thread.work_alert.clone())
+        };
+        assert_eq!(alert(here), None);
+        assert_eq!(alert(server).as_deref(), Some("Build finished"));
+
+        // Looking at this machine's "default" leaves the server's unseen.
+        assert!(!acknowledge_shown_thread_work(here));
+        assert_eq!(alert(server).as_deref(), Some("Build finished"));
+        assert!(acknowledge_shown_thread_work(server));
+        assert_eq!(alert(server), None);
+        Ok(())
     }
 
     #[test]
@@ -15554,17 +15806,13 @@ mod tests {
         let mut store = work_store_with_one_thread();
         let waiting = [(7, WorkMoment::NeedsInput)];
         let first = store
-            .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting)
+            .observe_thread_work("thread-1", Status::NeedsAttention, &waiting)
             .unwrap();
         assert_eq!(first.announce, Some(WorkAnnouncement::NeedsInput));
         assert_eq!(store.pending_work_notification_count(), 1);
 
         // Keypress: off the bell, though the agent still waits.
-        assert!(
-            store
-                .acknowledge_thread_work_for_workspace("workspace-1")
-                .changed
-        );
+        assert!(store.acknowledge_shown_thread_work("thread-1").changed);
         assert_eq!(store.pending_work_notification_count(), 0);
         assert_eq!(
             store.projects[0].threads[0].work_status(),
@@ -15574,7 +15822,7 @@ mod tests {
         // Re-observed again and again: no ring, no red dot.
         for _ in 0..3 {
             let same = store
-                .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting)
+                .observe_thread_work("thread-1", Status::NeedsAttention, &waiting)
                 .unwrap();
             assert_eq!(same.announce, None, "same pane must not re-ring");
             assert!(!same.changed);
@@ -15585,30 +15833,30 @@ mod tests {
         // The same pane turning to an error is a change: back on the bell.
         let failed = [(7, WorkMoment::Error)];
         let error = store
-            .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &failed)
+            .observe_thread_work("thread-1", Status::NeedsAttention, &failed)
             .unwrap();
         assert!(error.changed);
         assert_eq!(error.announce, Some(WorkAnnouncement::NeedsInput));
         assert_eq!(store.pending_work_notification_count(), 1);
 
         // So is a second pane starting to wait.
-        store.acknowledge_thread_work_for_workspace("workspace-1");
+        store.acknowledge_shown_thread_work("thread-1");
         let both = [(7, WorkMoment::Error), (8, WorkMoment::NeedsInput)];
         let second = store
-            .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &both)
+            .observe_thread_work("thread-1", Status::NeedsAttention, &both)
             .unwrap();
         assert_eq!(second.new_waiting_panes, vec![(8, WorkMoment::NeedsInput)]);
         assert_eq!(store.pending_work_notification_count(), 1);
 
         // And one waiting pane answering while the other still waits is not.
-        store.acknowledge_thread_work_for_workspace("workspace-1");
-        store.observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &both[1..]);
+        store.acknowledge_shown_thread_work("thread-1");
+        store.observe_thread_work("thread-1", Status::NeedsAttention, &both[1..]);
         assert_eq!(store.pending_work_notification_count(), 0);
 
         // The question is answered and a new one appears: rings again.
-        store.observe_thread_work_for_workspace("workspace-1", Status::Running, &[]);
+        store.observe_thread_work("thread-1", Status::Running, &[]);
         let next = store
-            .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting)
+            .observe_thread_work("thread-1", Status::NeedsAttention, &waiting)
             .unwrap();
         assert_eq!(next.announce, Some(WorkAnnouncement::NeedsInput));
         assert_eq!(store.pending_work_notification_count(), 1);
@@ -15621,11 +15869,11 @@ mod tests {
         use WorkspaceThreadWorkStatus as Status;
         let mut store = work_store_with_one_thread();
         let waiting = [(3, WorkMoment::NeedsInput)];
-        store.observe_thread_work_for_workspace("workspace-1", Status::Running, &[]);
-        store.observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting);
+        store.observe_thread_work("thread-1", Status::Running, &[]);
+        store.observe_thread_work("thread-1", Status::NeedsAttention, &waiting);
         let thread_id = store.projects[0].threads[0].id.clone();
         assert!(store.acknowledge_thread_work_for_thread(&thread_id).changed);
-        store.observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting);
+        store.observe_thread_work("thread-1", Status::NeedsAttention, &waiting);
         let thread = &store.projects[0].threads[0];
         assert_eq!(thread.notification_status(), None);
         // Still shown as waiting, not as the run it was before.
@@ -15638,10 +15886,10 @@ mod tests {
     fn a_bell_or_notification_puts_its_thread_on_the_bell() {
         use WorkspaceThreadWorkStatus as Status;
         let mut store = work_store_with_one_thread();
-        assert!(!store.note_thread_alert_for_workspace("no-such-workspace", ""));
+        assert!(!store.note_thread_alert("no-such-thread", ""));
         assert_eq!(store.pending_work_notification_count(), 0);
 
-        assert!(store.note_thread_alert_for_workspace("workspace-1", "Build finished"));
+        assert!(store.note_thread_alert("thread-1", "Build finished"));
         let notifications = store.pending_work_notifications();
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].status, Status::NeedsAttention);
@@ -15651,25 +15899,25 @@ mod tests {
 
         // A bare bell after it keeps what the notification said; the same
         // notification again changes nothing.
-        assert!(!store.note_thread_alert_for_workspace("workspace-1", ""));
-        assert!(!store.note_thread_alert_for_workspace("workspace-1", "Build finished"));
+        assert!(!store.note_thread_alert("thread-1", ""));
+        assert!(!store.note_thread_alert("thread-1", "Build finished"));
         assert_eq!(
             store.pending_work_notifications()[0].alert.as_deref(),
             Some("Build finished")
         );
 
         // Scans of an idle or running thread do not clear it ...
-        store.observe_thread_work_for_workspace("workspace-1", Status::Running, &[]);
-        store.observe_thread_work_for_workspace("workspace-1", Status::Idle, &[]);
+        store.observe_thread_work("thread-1", Status::Running, &[]);
+        store.observe_thread_work("thread-1", Status::Idle, &[]);
         assert!(store.projects[0].threads[0].work_alert.is_some());
 
         // ... an acknowledgement does.
-        let change = store.acknowledge_thread_work_for_workspace("workspace-1");
+        let change = store.acknowledge_shown_thread_work("thread-1");
         assert!(change.changed);
         assert_eq!(store.pending_work_notification_count(), 0);
 
         // A bare bell lists without a message.
-        assert!(store.note_thread_alert_for_workspace("workspace-1", ""));
+        assert!(store.note_thread_alert("thread-1", ""));
         assert_eq!(store.pending_work_notifications()[0].alert, None);
         let thread_id = store.projects[0].threads[0].id.clone();
         assert!(store.acknowledge_thread_work_for_thread(&thread_id).changed);
@@ -15684,20 +15932,20 @@ mod tests {
         use WorkspaceThreadWorkStatus as Status;
         let mut store = work_store_with_one_thread();
         let waiting = [(4, WorkMoment::NeedsInput)];
-        store.observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting);
+        store.observe_thread_work("thread-1", Status::NeedsAttention, &waiting);
         assert!(store.pending_work_notifications()[0].work_news);
 
-        store.acknowledge_thread_work_for_workspace("workspace-1");
-        store.note_thread_alert_for_workspace("workspace-1", "Tests passed");
+        store.acknowledge_shown_thread_work("thread-1");
+        store.note_thread_alert("thread-1", "Tests passed");
         let notifications = store.pending_work_notifications();
         assert_eq!(notifications.len(), 1);
         assert!(!notifications[0].work_news);
         assert_eq!(notifications[0].alert.as_deref(), Some("Tests passed"));
 
         // Finished unseen work is the thread's own news again.
-        store.acknowledge_thread_work_for_workspace("workspace-1");
-        store.observe_thread_work_for_workspace("workspace-1", Status::Running, &[]);
-        store.observe_thread_work_for_workspace("workspace-1", Status::Idle, &[]);
+        store.acknowledge_shown_thread_work("thread-1");
+        store.observe_thread_work("thread-1", Status::Running, &[]);
+        store.observe_thread_work("thread-1", Status::Idle, &[]);
         assert!(store.pending_work_notifications()[0].work_news);
     }
 
@@ -15737,20 +15985,20 @@ mod tests {
     fn finished_work_seen_as_it_finishes_leaves_nothing_unseen() {
         use WorkspaceThreadWorkStatus as Status;
         let mut store = work_store_with_one_thread();
-        store.observe_thread_work_for_workspace("workspace-1", Status::Running, &[]);
+        store.observe_thread_work("thread-1", Status::Running, &[]);
         let finished = store
-            .observe_thread_work_for_workspace("workspace-1", Status::Idle, &[])
+            .observe_thread_work("thread-1", Status::Idle, &[])
             .unwrap();
         assert_eq!(finished.announce, Some(WorkAnnouncement::Finished));
-        assert!(store.see_finished_work_for_workspace("workspace-1"));
+        assert!(store.see_finished_work("thread-1"));
         assert_eq!(store.pending_work_notification_count(), 0);
         assert_eq!(store.projects[0].threads[0].work_status(), Status::Idle);
         // Nothing left to see the second time.
-        assert!(!store.see_finished_work_for_workspace("workspace-1"));
+        assert!(!store.see_finished_work("thread-1"));
         // The next run still announces once.
-        store.observe_thread_work_for_workspace("workspace-1", Status::Running, &[]);
+        store.observe_thread_work("thread-1", Status::Running, &[]);
         let again = store
-            .observe_thread_work_for_workspace("workspace-1", Status::Idle, &[])
+            .observe_thread_work("thread-1", Status::Idle, &[])
             .unwrap();
         assert_eq!(again.announce, Some(WorkAnnouncement::Finished));
     }
@@ -15786,11 +16034,12 @@ mod tests {
     #[test]
     fn workspace_work_observation_transitions_to_finished_unseen() {
         let mut store = test_store();
-        let session = WorkspaceThread::new(
+        let mut session = WorkspaceThread::new(
             "project-1".to_string(),
             "main".to_string(),
             Some("workspace-1".to_string()),
         );
+        session.id = "thread-1".to_string();
         store.projects.push(test_project(
             "project-1",
             "thinkterm",
@@ -15799,11 +16048,7 @@ mod tests {
         ));
 
         let change = store
-            .observe_thread_work_for_workspace(
-                "workspace-1",
-                WorkspaceThreadWorkStatus::Running,
-                &[],
-            )
+            .observe_thread_work("thread-1", WorkspaceThreadWorkStatus::Running, &[])
             .unwrap();
         assert!(change.changed);
         assert!(!change.should_persist);
@@ -15813,7 +16058,7 @@ mod tests {
         );
 
         let change = store
-            .observe_thread_work_for_workspace("workspace-1", WorkspaceThreadWorkStatus::Idle, &[])
+            .observe_thread_work("thread-1", WorkspaceThreadWorkStatus::Idle, &[])
             .unwrap();
         assert!(change.changed);
         assert!(change.should_persist);
@@ -15825,11 +16070,12 @@ mod tests {
 
     fn work_store_with_one_thread() -> WorkspaceThreadStore {
         let mut store = test_store();
-        let session = WorkspaceThread::new(
+        let mut session = WorkspaceThread::new(
             "project-1".to_string(),
             "main".to_string(),
             Some("workspace-1".to_string()),
         );
+        session.id = "thread-1".to_string();
         store.projects.push(test_project(
             "project-1",
             "thinkterm",
@@ -15850,7 +16096,7 @@ mod tests {
             _ => &[],
         };
         store
-            .observe_thread_work_for_workspace("workspace-1", status, waiting)
+            .observe_thread_work("thread-1", status, waiting)
             .unwrap()
             .announce
     }
@@ -15995,9 +16241,7 @@ mod tests {
         observe(&mut store, WorkspaceThreadWorkStatus::Idle);
 
         assert_eq!(
-            store
-                .acknowledge_thread_work_for_workspace("workspace-1")
-                .announce,
+            store.acknowledge_shown_thread_work("thread-1").announce,
             None
         );
     }
@@ -16064,7 +16308,7 @@ mod tests {
         );
 
         let mut store = work_store_with_one_thread();
-        store.note_thread_alert_for_workspace("workspace-1", "");
+        store.note_thread_alert("thread-1", "");
         assert_eq!(store.projects[0].threads[0].pending_notice(), alert);
     }
 
@@ -16117,7 +16361,7 @@ mod tests {
             error: true,
         };
         let input = store
-            .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting)
+            .observe_thread_work("thread-1", Status::NeedsAttention, &waiting)
             .unwrap();
         assert_eq!(
             first_work_moment(
@@ -16130,9 +16374,9 @@ mod tests {
         // Each keypress acknowledges the question, then the next scan
         // sees it still waiting. Neither sound nor a banner may replay.
         for _ in 0..3 {
-            store.acknowledge_thread_work_for_workspace("workspace-1");
+            store.acknowledge_shown_thread_work("thread-1");
             let same = store
-                .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &waiting)
+                .observe_thread_work("thread-1", Status::NeedsAttention, &waiting)
                 .unwrap();
             assert_eq!(same.announce, None);
             assert!(same.new_waiting_panes.is_empty());
@@ -16140,7 +16384,7 @@ mod tests {
 
         // No Running or Idle observation separates the input and error.
         let error = store
-            .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &failed)
+            .observe_thread_work("thread-1", Status::NeedsAttention, &failed)
             .unwrap();
         assert_eq!(error.new_waiting_panes, failed);
         let moments = work_moments(error.announce.unwrap(), &error.new_waiting_panes);
@@ -16151,18 +16395,18 @@ mod tests {
             "both sound and system notification filters must see the new error"
         );
         for _ in 0..3 {
-            store.acknowledge_thread_work_for_workspace("workspace-1");
+            store.acknowledge_shown_thread_work("thread-1");
             let same = store
-                .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &failed)
+                .observe_thread_work("thread-1", Status::NeedsAttention, &failed)
                 .unwrap();
             assert_eq!(same.announce, None);
         }
 
         // Leaving attention ends the episode, so a later error is new.
         for cleared in [Status::Running, Status::Idle] {
-            store.observe_thread_work_for_workspace("workspace-1", cleared, &[]);
+            store.observe_thread_work("thread-1", cleared, &[]);
             let next = store
-                .observe_thread_work_for_workspace("workspace-1", Status::NeedsAttention, &failed)
+                .observe_thread_work("thread-1", Status::NeedsAttention, &failed)
                 .unwrap();
             assert_eq!(next.announce, Some(WorkAnnouncement::NeedsInput));
             assert_eq!(next.new_waiting_panes, failed);
@@ -16380,6 +16624,7 @@ mod tests {
             "main".to_string(),
             Some("workspace-1".to_string()),
         );
+        session.id = "thread-1".to_string();
         session.work_finished_unseen = true;
         store.projects.push(test_project(
             "project-1",
@@ -16388,13 +16633,13 @@ mod tests {
             vec![session],
         ));
 
-        let change = store.acknowledge_thread_work_for_workspace("workspace-1");
+        let change = store.acknowledge_shown_thread_work("thread-1");
         assert!(change.changed);
         assert!(change.should_persist);
         assert!(!store.projects[0].threads[0].work_finished_unseen);
 
         store.projects[0].threads[0].work_is_running = true;
-        let change = store.acknowledge_thread_work_for_workspace("workspace-1");
+        let change = store.acknowledge_shown_thread_work("thread-1");
         assert!(change.changed);
         assert!(!change.should_persist);
         assert!(!store.projects[0].threads[0].work_is_running);
@@ -21479,43 +21724,10 @@ mod kept_output_layout_tests {
     #[cfg(unix)]
     #[test]
     fn materializing_default_uses_only_the_requested_threads_windows() -> Result<()> {
-        // The mux and the persisted thread store are process-wide. Exercise
-        // their real entry points in a process with a private store.
-        const CHILD: &str = "THINKTERM_TEST_ISOLATED_MATERIALIZATION";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir()?;
-            let status = std::process::Command::new(std::env::current_exe()?)
-                .arg("--exact")
-                .arg(std::thread::current().name().context("missing test name")?)
-                .env(CHILD, "1")
-                .env("HOME", home.path())
-                .env("XDG_DATA_HOME", home.path().join("data"))
-                .env("XDG_CONFIG_HOME", home.path().join("config"))
-                .env_remove("WEZTERM_CONFIG_FILE")
-                .env_remove("WEZTERM_CONFIG_DIR")
-                .env_remove("WEZTERM_UNIX_SOCKET")
-                .env_remove("THINKTERM_UNIX_SOCKET")
-                .env_remove("WEZTERM_PANE")
-                .status()?;
-            ensure!(status.success(), "isolated materialization test failed");
+        use super::same_name_fixture::{in_own_process, Machines};
+        if !in_own_process()? {
             return Ok(());
         }
-
-        use mux::domain::{Domain, LocalDomain};
-        use wezterm_client::domain::{ClientDomain, ClientDomainConfig};
-
-        let _executor = promise::spawn::SimpleExecutor::new();
-        let mux = Arc::new(Mux::new(Some(Arc::new(LocalDomain::new("local")?))));
-        Mux::set_mux(&mux);
-        let remote: Arc<dyn Domain> = Arc::new(ClientDomain::new(ClientDomainConfig::Unix(
-            config::UnixDomain {
-                name: "server-a".into(),
-                socket_path: Some(config::HOME_DIR.join("unused.sock")),
-                no_serve_automatically: true,
-                ..Default::default()
-            },
-        )));
-        mux.add_domain(&remote);
         let saved_id = 123;
         let mut saved = layout(vec![PaneNode::Leaf(entry(saved_id))], &[saved_id]);
         let page = thinkterm_proto::PageSpec {
@@ -21523,20 +21735,8 @@ mod kept_output_layout_tests {
             ..Default::default()
         };
         saved.terminal_specs[0].spec.page = Some(page.clone());
-        let mut store = WorkspaceThreadStore::default();
-        let mut ids = Vec::new();
-        for connection in [Some("server-a"), None] {
-            let space = store
-                .create_space_record_for_domain("Example".into(), connection.map(str::to_owned));
-            let mut project = default_project_for_space(&space);
-            let mut thread =
-                WorkspaceThread::new(project.id.clone(), "main".into(), Some("default".into()));
-            thread.layout = Some(saved.clone());
-            ids.push(thread.id.clone());
-            project.threads = vec![thread];
-            store.projects.push(project);
-        }
-        *THREAD_STORE.lock() = store;
+        let machines = Machines::new(&[Some("server-a"), None], Some(&saved))?;
+        let (mux, remote, ids) = (&machines.mux, &machines.server, &machines.threads);
         let size = TerminalSize::default();
         let open = |thread_id: &str, layout, domain| {
             smol::block_on(materialize_thread(
@@ -21745,5 +21945,138 @@ mod kept_output_layout_tests {
         let before = layout.clone();
         assert!(!rekey_layout(&mut layout, &[PaneNode::Leaf(entry(5))], &HashMap::new(), &HashMap::new()));
         assert_eq!(layout, before);
+    }
+}
+
+/// For tests that need the process-wide mux and thread store to themselves:
+/// this machine and a server, reached as "server-a", that each have a thread
+/// in workspace "default" -- as every server's Home does.
+#[cfg(all(test, unix))]
+pub(crate) mod same_name_fixture {
+    use super::*;
+    use mux::domain::{Domain, LocalDomain};
+    use wezterm_client::domain::{ClientDomain, ClientDomainConfig};
+
+    /// Run the calling test again in a process of its own, with a private
+    /// home and none of this process's mux sockets. True in that process,
+    /// which goes on with the test; false here, once it passed there.
+    pub(crate) fn in_own_process() -> Result<bool> {
+        const CHILD: &str = "THINKTERM_TEST_IN_OWN_PROCESS";
+        if std::env::var_os(CHILD).is_some() {
+            return Ok(true);
+        }
+        let test = std::thread::current()
+            .name()
+            .context("missing test name")?
+            .to_string();
+        let home = tempfile::tempdir()?;
+        let runtime = home.path().join("run");
+        std::fs::create_dir(&runtime)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(&test)
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env(DISABLE_SOUND_ENV, "1")
+            .env_remove("WEZTERM_CONFIG_FILE")
+            .env_remove("WEZTERM_CONFIG_DIR")
+            .env_remove("WEZTERM_UNIX_SOCKET")
+            .env_remove("THINKTERM_UNIX_SOCKET")
+            .env_remove("WEZTERM_PANE")
+            .status()?;
+        ensure!(status.success(), "{test} failed in its own process");
+        Ok(false)
+    }
+
+    /// A fresh mux of this machine's, with a connection to "server-a" that
+    /// never attaches, and as the store one thread for each of
+    /// `connections` (`None` for this machine): named "main", in workspace
+    /// "default", each in a Space of its own. `threads` has their ids in
+    /// the same order.
+    pub(crate) struct Machines {
+        pub(crate) mux: Arc<Mux>,
+        pub(crate) server: Arc<dyn Domain>,
+        pub(crate) threads: Vec<WorkspaceThreadId>,
+        _executor: promise::spawn::SimpleExecutor,
+    }
+
+    impl Machines {
+        pub(crate) fn new(
+            connections: &[Option<&str>],
+            layout: Option<&WorkspaceThreadLayoutSnapshot>,
+        ) -> Result<Self> {
+            let executor = promise::spawn::SimpleExecutor::new();
+            let mux = Arc::new(Mux::new(Some(Arc::new(LocalDomain::new("local")?))));
+            Mux::set_mux(&mux);
+            let server: Arc<dyn Domain> = Arc::new(ClientDomain::new(ClientDomainConfig::Unix(
+                config::UnixDomain {
+                    name: "server-a".into(),
+                    socket_path: Some(config::HOME_DIR.join("unused.sock")),
+                    no_serve_automatically: true,
+                    ..Default::default()
+                },
+            )));
+            mux.add_domain(&server);
+            let mut store = WorkspaceThreadStore::default();
+            let mut threads = Vec::new();
+            for &connection in connections {
+                let space = store.create_space_record_for_domain(
+                    "Example".into(),
+                    connection.map(str::to_owned),
+                );
+                let mut project = default_project_for_space(&space);
+                let mut thread =
+                    WorkspaceThread::new(project.id.clone(), "main".into(), Some("default".into()));
+                thread.layout = layout.cloned();
+                threads.push(thread.id.clone());
+                project.threads = vec![thread];
+                store.projects.push(project);
+            }
+            *THREAD_STORE.lock() = store;
+            Ok(Self {
+                mux,
+                server,
+                threads,
+                _executor: executor,
+            })
+        }
+
+        /// A window of "default" holding one page titled `title`: the
+        /// server's, as its connection mirrors one, or this machine's.
+        pub(crate) fn page_window(
+            &self,
+            on_server: bool,
+            title: &str,
+        ) -> Result<(MuxWindowId, Arc<dyn Pane>)> {
+            let domain_id = if on_server {
+                self.server.domain_id()
+            } else {
+                self.mux.default_domain().domain_id()
+            };
+            let window = self.mux.new_empty_window_for_domain(
+                Some("default".into()),
+                None,
+                on_server.then_some(domain_id),
+            );
+            let size = TerminalSize::default();
+            let pane: Arc<dyn Pane> = Arc::new(mux::pagepane::PagePane::new(
+                mux::pane::alloc_pane_id(),
+                domain_id,
+                size,
+                thinkterm_proto::PageSpec {
+                    plugin: "example".into(),
+                    title: title.into(),
+                    ..Default::default()
+                },
+            ));
+            let tab = Arc::new(mux::tab::Tab::new(&size));
+            tab.assign_pane(&pane);
+            self.mux.add_tab_and_active_pane(&tab)?;
+            self.mux.add_tab_to_window(&tab, *window)?;
+            Ok((*window, pane))
+        }
     }
 }

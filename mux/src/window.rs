@@ -34,6 +34,11 @@ pub struct Window {
     /// are owned by their domain: the GUI must not adopt them into saved
     /// workspace threads or snapshot their layout locally.
     origin_domain: Option<DomainId>,
+    /// The domain of the first pane this window was given
+    /// (`Mux::add_tab_to_window`). A window no domain created
+    /// (`origin_domain`) can come to hold another domain's tabs too; whose
+    /// it is stays this, whatever tabs move or close.
+    first_pane_domain: Option<DomainId>,
 }
 
 impl Window {
@@ -52,6 +57,7 @@ impl Window {
             workspace: workspace.unwrap_or_else(|| Mux::get().active_workspace()),
             initial_position,
             origin_domain,
+            first_pane_domain: None,
         }
     }
 
@@ -70,11 +76,27 @@ impl Window {
             workspace,
             initial_position: None,
             origin_domain,
+            first_pane_domain: None,
         }
     }
 
     pub fn origin_domain(&self) -> Option<DomainId> {
         self.origin_domain
+    }
+
+    /// The domain of the first pane this window was given, kept since; see
+    /// the field.
+    pub fn first_pane_domain(&self) -> Option<DomainId> {
+        self.first_pane_domain
+    }
+
+    /// A tab whose first pane is of `domain` came in: kept, if it is the
+    /// first that says. The caller reads the tab before it holds the
+    /// window, as the tab is not to be locked while the window is.
+    pub fn note_first_pane_domain(&mut self, domain: Option<DomainId>) {
+        if self.first_pane_domain.is_none() {
+            self.first_pane_domain = domain;
+        }
     }
 
     pub fn get_initial_position(&self) -> &Option<GuiPosition> {

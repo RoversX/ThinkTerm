@@ -3496,11 +3496,14 @@ impl Mux {
 
     pub fn add_tab_to_window(&self, tab: &Arc<Tab>, window_id: WindowId) -> anyhow::Result<()> {
         let tab_id = tab.tab_id();
+        // Read before the window is held: the tab is not to be locked then.
+        let domain = tab.iter_all_panes().first().map(|pane| pane.domain_id());
         {
             let mut window = self
                 .get_window_mut(window_id)
                 .ok_or_else(|| anyhow!("add_tab_to_window: no such window_id {}", window_id))?;
             window.push(tab);
+            window.note_first_pane_domain(domain);
         }
         self.recompute_pane_count();
         self.notify(MuxNotification::TabAddedToWindow { tab_id, window_id });

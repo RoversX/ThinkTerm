@@ -11,7 +11,9 @@ use crate::quad::{QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorT
 use crate::tab_icons::{self, Card, Catalog, GlyphKey, ResolvedIcon, RgbExt as _, TERMINAL_CARD};
 use crate::termwindow::ui::tokens::TAB_ICON_GLYPH_RATIO;
 use crate::ui::draw::{DrawContext, ShapedText};
+use crate::workspace_threads::{self, WorkspaceThreadId};
 use anyhow::Result;
+use mux::pane::Pane;
 use mux::Mux;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -47,7 +49,7 @@ struct Cached {
     generation: u64,
     at: Instant,
     catalog: Rc<Catalog>,
-    by_workspace: Rc<HashMap<String, Vec<ResolvedIcon>>>,
+    by_thread: Rc<HashMap<WorkspaceThreadId, Vec<ResolvedIcon>>>,
 }
 
 thread_local! {
@@ -57,10 +59,10 @@ thread_local! {
     static SHAPED: RefCell<ShapedText> = RefCell::new(ShapedText::default());
 }
 
-/// The icons of the programs each workspace's panes run, by workspace:
-/// agents first, then other programs, the terminal last, and each card
-/// once however many panes wear it.
-pub(crate) fn icons_by_workspace() -> Rc<HashMap<String, Vec<ResolvedIcon>>> {
+/// The icons of the programs each thread's panes run, by thread id: agents
+/// first, then other programs, the terminal last, and each card once
+/// however many panes wear it.
+pub(crate) fn icons_by_thread() -> Rc<HashMap<WorkspaceThreadId, Vec<ResolvedIcon>>> {
     let catalog = tab_icons::catalog();
     let generation = GENERATION.load(Ordering::Relaxed);
     CACHE.with(|slot| {
@@ -70,17 +72,17 @@ pub(crate) fn icons_by_workspace() -> Rc<HashMap<String, Vec<ResolvedIcon>>> {
                 && Rc::ptr_eq(&cached.catalog, &catalog)
                 && cached.at.elapsed() < ICONS_TTL
             {
-                return Rc::clone(&cached.by_workspace);
+                return Rc::clone(&cached.by_thread);
             }
         }
-        let by_workspace = Rc::new(build(&catalog));
+        let by_thread = Rc::new(build(|pane| pane_card(&catalog, pane)));
         *slot = Some(Cached {
             generation,
             at: Instant::now(),
             catalog,
-            by_workspace: Rc::clone(&by_workspace),
+            by_thread: Rc::clone(&by_thread),
         });
-        by_workspace
+        by_thread
     })
 }
 
@@ -88,36 +90,51 @@ fn rank(card: &Card) -> u8 {
     look::row_rank(!card.agents.is_empty(), card.id == TERMINAL_CARD)
 }
 
-fn build(catalog: &Catalog) -> HashMap<String, Vec<ResolvedIcon>> {
-    let mut by_workspace: HashMap<String, Vec<(u8, String, ResolvedIcon)>> = HashMap::new();
+/// The card a pane's tab would wear: its agent's, else its program's.
+fn pane_card<'a>(catalog: &'a Catalog, pane: &dyn Pane) -> &'a Card {
+    let agent = pane.agent_status().filter(|status| !status.ended);
+    catalog.card_for(
+        agent.as_ref().map(|status| status.agent_id.as_str()),
+        pane.foreground_program().as_ref(),
+    )
+}
+
+/// [`icons_by_thread`], with each pane wearing the card `card_of` gives it.
+/// A window's panes count for the thread `thread_for_window` gives it, by
+/// the connection the window came through: not for every thread of its
+/// workspace's name, which this machine and each server can all have
+/// ("default"), and a row would show both machines' programs.
+fn build<'a>(
+    card_of: impl Fn(&dyn Pane) -> &'a Card,
+) -> HashMap<WorkspaceThreadId, Vec<ResolvedIcon>> {
+    let mut by_thread: HashMap<WorkspaceThreadId, Vec<(u8, String, ResolvedIcon)>> = HashMap::new();
     let mux = Mux::get();
     for window_id in mux.iter_windows() {
+        // Before the window is borrowed: this reads it too.
+        let Some(thread) = workspace_threads::thread_for_window(window_id) else {
+            continue;
+        };
         let Some(window) = mux.get_window(window_id) else {
             continue;
         };
-        let workspace = window.get_workspace().to_string();
         let tabs = window.iter().cloned().collect::<Vec<_>>();
         drop(window);
-        let cards = by_workspace.entry(workspace).or_default();
+        let cards = by_thread.entry(thread.id).or_default();
         for tab in tabs {
             for pane in tab.iter_all_panes() {
-                let agent = pane.agent_status().filter(|status| !status.ended);
-                let card = catalog.card_for(
-                    agent.as_ref().map(|status| status.agent_id.as_str()),
-                    pane.foreground_program().as_ref(),
-                );
+                let card = card_of(pane.as_ref());
                 if !cards.iter().any(|(_, id, _)| *id == card.id) {
                     cards.push((rank(card), card.id.clone(), card.resolved()));
                 }
             }
         }
     }
-    by_workspace
+    by_thread
         .into_iter()
-        .map(|(workspace, mut cards)| {
+        .map(|(thread_id, mut cards)| {
             cards.sort_by_key(|(rank, _, _)| *rank);
             (
-                workspace,
+                thread_id,
                 cards.into_iter().map(|(_, _, icon)| icon).collect(),
             )
         })
@@ -653,5 +670,32 @@ mod tests {
         assert_eq!(dot_lift(Some(4), 1), 1.0);
         assert_eq!(dot_lift(Some(6), 2), 1.0);
         assert_eq!(dot_lift(Some(2), 2), 0.0);
+    }
+
+    /// This machine and a server each have a "default" thread: each row
+    /// shows its own machine's programs, not both machines'.
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_shows_only_the_programs_of_its_own_machine() -> Result<()> {
+        use crate::workspace_threads::same_name_fixture::{in_own_process, Machines};
+        if !in_own_process()? {
+            return Ok(());
+        }
+        let machines = Machines::new(&[None, Some("server-a")], None)?;
+        let (here, server) = (&machines.threads[0], &machines.threads[1]);
+        machines.page_window(false, "notes")?;
+        machines.page_window(true, "claude")?;
+        // A page runs no program: dress the server's as Claude.
+        let catalog = tab_icons::catalog();
+        let icons = build(|pane| {
+            let agent = (pane.get_title() == "claude").then_some("claude");
+            catalog.card_for(agent, None)
+        });
+        let terminal = catalog.terminal_card().resolved();
+        let claude = catalog.card("claude").expect("Claude's card").resolved();
+        assert_ne!(claude, terminal);
+        assert_eq!(icons.get(here), Some(&vec![terminal]));
+        assert_eq!(icons.get(server), Some(&vec![claude]));
+        Ok(())
     }
 }

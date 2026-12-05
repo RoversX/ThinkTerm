@@ -1531,7 +1531,9 @@ impl TermWindow {
             if machines.iter().any(|(key, _)| *key == agent.machine) {
                 continue;
             }
-            let label = agent.thread_id.as_deref()
+            let label = agent
+                .thread_id
+                .as_deref()
                 .and_then(crate::workspace_threads::thread_machine_label)
                 .flatten()
                 .filter(|_| !agent.machine.is_empty())
@@ -1704,31 +1706,37 @@ impl TermWindow {
         let Some(thread) = crate::workspace_threads::thread_for_window(window_id) else {
             return false;
         };
+        // The same name on every connection's copy.
+        let Some(workspace) = mux
+            .get_window(window_id)
+            .map(|window| window.get_workspace().to_string())
+        else {
+            return false;
+        };
         // Opening the thread shows its holder's mirror. Select the same
         // server pane in that mirror, whose local pane and tab IDs differ.
-        let (pane_id, window_id, tab_id) = if let Some(holder) = thread.mirror_holder {
-            let Some(id) = pane_in_server_mirror(&mux, pane_id, holder) else {
-                return false;
-            };
-            let Some((_, window_id, tab_id)) = mux.resolve_pane_id(id) else {
-                return false;
-            };
-            (id, window_id, tab_id)
-        } else {
-            (pane_id, window_id, tab_id)
+        let target = match thread.mirror_holder {
+            None => Some((pane_id, window_id, tab_id)),
+            Some(holder) => match pane_in_server_mirror(&mux, pane_id, holder) {
+                // A pane of another server runtime's (one that outlived a
+                // replaced server, say): that thread is not its own.
+                None => return false,
+                Some(id) => id.and_then(|id| {
+                    let (_, window_id, tab_id) = mux.resolve_pane_id(id)?;
+                    Some((id, window_id, tab_id))
+                }),
+            },
         };
-        let workspace = {
-            let Some(mut window) = mux.get_window_mut(window_id) else {
-                return false;
-            };
-            let Some(idx) = window.idx_by_id(tab_id) else {
-                return false;
-            };
-            window.save_and_then_set_active(idx);
-            window.get_workspace().to_string()
-        };
-        if let (Some(tab), Some(pane)) = (mux.get_tab(tab_id), mux.get_pane(pane_id)) {
-            tab.set_active_pane(&pane);
+        // Not in that mirror yet: the thread still opens, on whatever it showed.
+        if let Some((pane_id, window_id, tab_id)) = target {
+            if let Some(mut window) = mux.get_window_mut(window_id) {
+                if let Some(idx) = window.idx_by_id(tab_id) {
+                    window.save_and_then_set_active(idx);
+                }
+            }
+            if let (Some(tab), Some(pane)) = (mux.get_tab(tab_id), mux.get_pane(pane_id)) {
+                tab.set_active_pane(&pane);
+            }
         }
         self.reveal_thread(thread.id, &workspace, context, activation_token)
     }
@@ -1848,7 +1856,14 @@ impl TermWindow {
     }
 }
 
-fn pane_in_server_mirror(mux: &Mux, pane_id: PaneId, holder: mux::domain::DomainId) -> Option<PaneId> {
+/// The holder's mirror of `pane_id`'s server pane: `None` unless the pane
+/// and the holder are of the same server runtime, `Some(None)` when they
+/// are and the holder has not mirrored the pane yet.
+fn pane_in_server_mirror(
+    mux: &Mux,
+    pane_id: PaneId,
+    holder: mux::domain::DomainId,
+) -> Option<Option<PaneId>> {
     let pane = mux.get_pane(pane_id)?;
     let source = pane.downcast_ref::<ClientPane>()?;
     let server = source.created_remote_server_id()?;
@@ -1857,7 +1872,7 @@ fn pane_in_server_mirror(mux: &Mux, pane_id: PaneId, holder: mux::domain::Domain
     if holder.remote_server_id().as_deref() != Some(server) {
         return None;
     }
-    holder.remote_to_local_pane_id(source.remote_pane_id())
+    Some(holder.remote_to_local_pane_id(source.remote_pane_id()))
 }
 
 /// The slice of a list row that is actually inside the panel.
