@@ -1030,11 +1030,37 @@ const ANSWER_IDLE: Duration = Duration::from_secs(60);
 /// listening on either one alone takes it. SSH's goes as it always went
 /// (see `bridge`), the others as `bridge_to_local` carries them.
 async fn hand_to_this_machine(stream: impl AsyncRead + AsyncWrite, port: u16) {
-    let here = [
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
-    ];
-    match tokio::net::TcpStream::connect(&here[..]).await {
+    let here = connect_here(port, |addr| tokio::net::TcpStream::connect(addr)).await;
+    hand_over(stream, port, here).await
+}
+
+/// A connection to `port` here, IPv4's loopback first, then IPv6's, each
+/// tried with `connect`; the last refusal when neither answers.
+async fn connect_here<C, F>(port: u16, connect: C) -> std::io::Result<tokio::net::TcpStream>
+where
+    C: Fn(SocketAddr) -> F,
+    F: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    let mut refused = None;
+    for here in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        match connect(SocketAddr::new(here, port)).await {
+            Ok(local) => return Ok(local),
+            Err(err) => refused = Some(err),
+        }
+    }
+    Err(refused.unwrap_or_else(|| std::io::ErrorKind::ConnectionRefused.into()))
+}
+
+/// `hand_to_this_machine` once `here` is connected, or not.
+async fn hand_over(
+    stream: impl AsyncRead + AsyncWrite,
+    port: u16,
+    here: std::io::Result<tokio::net::TcpStream>,
+) {
+    match here {
         Ok(local) if port == SSH_PORT => bridge(stream, local).await,
         Ok(local) => bridge_to_local(stream, local, ANSWER_IDLE).await,
         Err(err) if port == SSH_PORT => {
@@ -1746,12 +1772,20 @@ mod tests {
     }
 
     /// What a connection handed to `port` here carries both ways, as the
-    /// server on `local` sees it, and that it ends with the server's side.
-    async fn handed_over(local: tokio::net::TcpListener) {
+    /// server on `local` sees it, and that it ends with the server's side;
+    /// with IPv4's loopback refusing it first, if `refuse_ipv4`.
+    async fn handed_over(local: tokio::net::TcpListener, refuse_ipv4: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let port = local.local_addr().unwrap().port();
         let (mut tailnet, came_in) = tokio::io::duplex(64);
-        let handed = tokio::spawn(hand_to_this_machine(came_in, port));
+        let handed = tokio::spawn(async move {
+            if refuse_ipv4 {
+                let here = connect_here(port, refusing_ipv4).await;
+                hand_over(came_in, port, here).await
+            } else {
+                hand_to_this_machine(came_in, port).await
+            }
+        });
         // Failing, not waiting forever, should it have gone elsewhere.
         let (mut server, _) = tokio::time::timeout(Duration::from_secs(5), local.accept())
             .await
@@ -1782,6 +1816,7 @@ mod tests {
             tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap(),
+            false,
         )
         .await;
     }
@@ -1850,53 +1885,50 @@ mod tests {
         drop(server);
     }
 
+    /// Refuses IPv4's loopback, as where nothing listens on it, and connects
+    /// to the others. Made up: a port held and not listened on refuses
+    /// connections on Linux alone (macOS's kernel leaves them unanswered),
+    /// and one let go could be taken by another test meanwhile.
+    async fn refusing_ipv4(addr: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+        if addr.is_ipv4() {
+            return Err(std::io::ErrorKind::ConnectionRefused.into());
+        }
+        tokio::net::TcpStream::connect(addr).await
+    }
+
     #[tokio::test]
     async fn a_server_on_ipv6_loopback_alone_takes_it_too() {
         // A machine without IPv6 loopback has nothing to tell here.
         let Ok(local) = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
             return;
         };
-        // Nothing may answer on IPv4's at that port, or it would take it:
-        // held, not listened on, it refuses connections meanwhile and
-        // nothing else can take it.
-        let port = local.local_addr().unwrap().port();
-        let held = tokio::net::TcpSocket::new_v4().unwrap();
-        if held.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).is_err() {
-            return;
-        }
-        handed_over(local).await;
-        drop(held);
+        handed_over(local, true).await;
     }
 
     #[tokio::test]
     async fn a_connection_nothing_here_answers_ends_at_once() {
         use tokio::io::AsyncReadExt;
-        // A port held on both loopbacks and listened on by neither: both
-        // refuse it meanwhile, and nothing else can take it.
-        let v4 = tokio::net::TcpSocket::new_v4().unwrap();
-        v4.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let port = v4.local_addr().unwrap().port();
-        let v6 = match tokio::net::TcpSocket::new_v6() {
-            Ok(v6) => match v6.bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
-                Ok(()) => Some(v6),
-                // Someone else's: it might answer.
-                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => return,
-                // No IPv6 loopback here: nothing answers on it either.
-                Err(_) => None,
-            },
-            Err(_) => None,
-        };
+        // Both loopbacks refuse it (made up, as `refusing_ipv4` says).
+        let tried = Mutex::new(Vec::new());
+        let here = connect_here(8080, |addr| {
+            tried.lock().unwrap().push(addr);
+            async { Err(std::io::ErrorKind::ConnectionRefused.into()) }
+        })
+        .await;
+        assert_eq!(
+            *tried.lock().unwrap(),
+            [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 8080)),
+            ]
+        );
         let (mut tailnet, came_in) = tokio::io::duplex(64);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            hand_to_this_machine(came_in, port),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), hand_over(came_in, 8080, here))
+            .await
+            .unwrap();
         let mut rest = vec![];
         tailnet.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
-        drop((v4, v6));
     }
 
     /// Shared state with nothing running, and how often it said it changed.

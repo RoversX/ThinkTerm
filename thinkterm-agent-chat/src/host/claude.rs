@@ -13,7 +13,7 @@
 //! running already takes it in on `/reload-plugins`.
 
 use super::opencode::{brief, capped, file_edit, look, questions_of, shown};
-use super::{head, read_ops, same_path, split_history, tail, AgentHere, Input, Out, PaneControl, Target};
+use super::{environ_of, has_ended, head, is_mine, read_ops, started_at, same_path, split_history, tail, AgentHere, Input, Out, PaneControl, Target};
 use crate::{
     AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, ContextPart, Done, Ev, Item, LookKind,
     ModelChoice, Need, NoteKind, Op, PartKind, Question, QuestionOption, Status, UsageLimit, PROTOCOL,
@@ -327,7 +327,11 @@ fn find(dir: &Path, target: &Target) -> Option<Note> {
         let Ok(note) = serde_json::from_str::<Note>(&text) else {
             continue;
         };
-        if note.pane != target.pane || !alive(note.pid) || !in_pane(note.pid, note.pane) {
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if note.pane != target.pane || !alive(note.pid) || !in_pane(note.pid, note.pane, modified) {
             continue;
         }
         // Pane ids are a mux's own: with both sockets known, they must be one.
@@ -336,10 +340,6 @@ fn find(dir: &Path, target: &Target) -> Option<Note> {
                 continue;
             }
         }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
         if found.as_ref().is_none_or(|(newest, _)| modified > *newest) {
             found = Some((modified, note));
         }
@@ -347,26 +347,45 @@ fn find(dir: &Path, target: &Target) -> Option<Note> {
     found.map(|(_, note)| note)
 }
 
-/// Whether process `pid` runs in pane `pane`, as its environment says
-/// where that can be read (Linux): a note left by a Claude long gone whose
-/// pid another process took is not followed.
-fn in_pane(pid: u32, pane: u64) -> bool {
-    match std::fs::read(format!("/proc/{pid}/environ")) {
-        Ok(environ) => {
-            let want = format!("WEZTERM_PANE={pane}");
-            environ.split(|&b| b == 0).any(|var| var == want.as_bytes())
-        }
-        Err(_) => true,
-    }
+/// Whether process `pid`, which left a note at `noted`, runs in pane
+/// `pane`: a note left by a Claude long gone whose pid another process took
+/// is not followed. See `pane_says`.
+fn in_pane(pid: u32, pane: u64, noted: std::time::SystemTime) -> bool {
+    pane_says(environ_of(pid).as_deref(), is_mine(pid), started_at(pid), pane, noted)
 }
 
+/// How far a process's start may seem to come after its own note.
+const START_SLACK: Duration = Duration::from_secs(2);
+
+/// `in_pane` from what the process tells: its environment names its pane.
+/// A process of the user's own can keep that back (macOS gives none of a
+/// restricted one's, Linux none of one not dumpable); then it must be the
+/// user's (`mine`), and must have been running when the note was left,
+/// where its start is told (macOS). With nothing to tell by, the note is
+/// taken at its word.
+fn pane_says(
+    environ: Option<&[u8]>,
+    mine: Option<bool>,
+    started: Option<std::time::SystemTime>,
+    pane: u64,
+    noted: std::time::SystemTime,
+) -> bool {
+    if let Some(environ) = environ.filter(|environ| !environ.is_empty()) {
+        let want = format!("WEZTERM_PANE={pane}");
+        return environ.split(|&b| b == 0).any(|var| var == want.as_bytes());
+    }
+    mine != Some(false) && started.is_none_or(|started| started <= noted + START_SLACK)
+}
+
+/// Whether process `pid` runs: is there, and has not ended (one ended and
+/// not reaped yet is there still).
 fn alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
         return false;
     };
     // Signal 0 checks without sending; EPERM is a process that is there.
-    let sent = unsafe { libc::kill(pid, 0) };
-    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let sent = unsafe { libc::kill(raw, 0) };
+    (sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)) && !has_ended(pid)
 }
 
 pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out, pane: Option<Box<dyn PaneControl>>) -> Result<()> {
@@ -2612,11 +2631,64 @@ mod tests {
         assert!(find(dir.path(), &target(7, Some("/run/b"))).is_none(), "another mux's pane 7");
         assert!(find(dir.path(), &target(8, None)).is_none(), "its Claude is gone");
         assert!(find(dir.path(), &target(9, None)).is_none(), "Pi's note");
-        // A note of pane 8's whose pid a process of another pane took.
-        std::fs::write(dir.path().join(format!("claude-{me}.json")), note(me, 8, "/run/a")).unwrap();
-        assert!(find(dir.path(), &target(8, None)).is_none(), "not that pane's process");
+        // A note whose pid a process of another pane took: this test's, whose
+        // environment is read on every system (macOS may keep `sleep`'s back).
+        let other = std::process::id();
+        std::fs::write(dir.path().join(format!("claude-{other}.json")), note(other, 987_654_321, "/run/a")).unwrap();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(find(dir.path(), &target(987_654_321, None)).is_none(), "not that pane's process");
+        }
         let _ = claude.kill();
         let _ = claude.wait();
+    }
+
+    #[test]
+    fn a_process_is_in_its_pane_as_its_environment_or_start_says() {
+        let noted = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let environ = b"HOME=/h\0WEZTERM_PANE=7\0".as_slice();
+        assert!(pane_says(Some(environ), Some(true), None, 7, noted));
+        assert!(!pane_says(Some(environ), Some(true), Some(noted), 8, noted), "another pane's, though running then");
+        // Kept back: the user's, running when the note was left.
+        for hidden in [None, Some(b"".as_slice())] {
+            assert!(pane_says(hidden, Some(true), Some(noted - Duration::from_secs(60)), 8, noted));
+            assert!(pane_says(hidden, Some(true), Some(noted + Duration::from_secs(1)), 8, noted), "told to a second");
+            assert!(!pane_says(hidden, Some(true), Some(noted + Duration::from_secs(60)), 8, noted), "a pid taken since");
+            assert!(!pane_says(hidden, Some(false), Some(noted - Duration::from_secs(60)), 8, noted), "another user's");
+            assert!(!pane_says(hidden, Some(false), None, 8, noted), "another user's");
+            assert!(pane_says(hidden, Some(true), None, 8, noted), "a start not told (Linux)");
+            assert!(pane_says(hidden, None, None, 8, noted), "nothing to tell by");
+        }
+    }
+
+    #[test]
+    fn a_process_is_told_as_the_users_and_its_start_where_it_can_be() {
+        let me = std::process::id();
+        let told = cfg!(any(target_os = "linux", target_os = "macos"));
+        assert_eq!(is_mine(me), told.then_some(true));
+        let started = started_at(me);
+        if cfg!(target_os = "macos") {
+            let started = started.expect("this process's start");
+            assert!(started <= std::time::SystemTime::now() + START_SLACK);
+            assert!(started + Duration::from_secs(24 * 3600) > std::time::SystemTime::now());
+        } else {
+            assert!(started.is_none());
+        }
+    }
+
+    #[test]
+    fn a_process_that_ended_unreaped_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        // Not waited for: it stays, ended, until reaped.
+        let ended = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            !alive(pid)
+        });
+        child.wait().unwrap();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(ended, "a zombie counted as running");
+        }
+        assert!(!alive(pid));
     }
 
     #[test]

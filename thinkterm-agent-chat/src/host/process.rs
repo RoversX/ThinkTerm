@@ -161,6 +161,86 @@ fn parse_procargs(args: &[u8]) -> Option<(Vec<String>, Vec<u8>)> {
     Some((argv, environ))
 }
 
+/// Process `pid`'s environment, each variable ended by a NUL, as `/proc`
+/// gives it (Linux) or the kernel (macOS): none for another user's
+/// process, or one gone.
+#[cfg(all(feature = "host", target_os = "linux"))]
+pub(crate) fn environ_of(pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+/// Process `pid`'s environment, as on Linux.
+#[cfg(all(feature = "host", target_os = "macos"))]
+pub(crate) fn environ_of(pid: u32) -> Option<Vec<u8>> {
+    let (_, environ) = parse_procargs(&macos::procargs(pid)?)?;
+    Some(environ)
+}
+
+/// Process `pid`'s environment: none where it cannot be read.
+#[cfg(all(feature = "host", not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn environ_of(_pid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// When process `pid` started, as the kernel tells it (macOS). Not read on
+/// Linux: what it tells there, boot time plus ticks since, follows the
+/// clock as it is now, and one stepped forward since (a Raspberry Pi's at
+/// boot) would put the start after notes the process left before.
+#[cfg(all(feature = "host", target_os = "macos"))]
+pub(crate) fn started_at(pid: u32) -> Option<std::time::SystemTime> {
+    macos::started(pid)
+}
+
+/// When process `pid` started: not read here.
+#[cfg(all(feature = "host", not(target_os = "macos")))]
+pub(crate) fn started_at(_pid: u32) -> Option<std::time::SystemTime> {
+    None
+}
+
+/// Whether process `pid` is the user's own (by its real user), where that
+/// can be read: `/proc` says so of any process (Linux), the kernel too
+/// (macOS).
+#[cfg(feature = "host")]
+pub(crate) fn is_mine(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    let owner = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:")?.split_whitespace().next()?.parse::<u32>().ok());
+    #[cfg(target_os = "macos")]
+    let owner = macos::owner(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let owner: Option<u32> = {
+        let _ = pid;
+        None
+    };
+    // SAFETY: getuid takes nothing and cannot fail.
+    let me = unsafe { libc::getuid() };
+    owner.map(|owner| owner == me)
+}
+
+/// Whether process `pid`, which is there, has ended and waits for its
+/// parent to reap it (a zombie), where that can be read.
+#[cfg(feature = "host")]
+pub(crate) fn has_ended(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    return std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            // After the name, which is in parentheses and may hold anything.
+            let rest = &stat[stat.rfind(')')? + 1..];
+            rest.split_whitespace().next()?.chars().next()
+        })
+        .is_some_and(|state| matches!(state, 'Z' | 'X'));
+    #[cfg(target_os = "macos")]
+    return macos::is_zombie(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// A variable as the agent in the pane has it, where that can be read
 /// (Linux, macOS): the bridge runs with ssh's environment, not the pane's,
 /// and an agent's own folder (`CODEX_HOME`) may be set only in the pane's

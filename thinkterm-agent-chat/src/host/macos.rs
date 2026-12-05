@@ -33,6 +33,46 @@ pub(super) fn parent(pid: u32) -> Option<u32> {
     info(pid).map(|info| info.pbi_ppid)
 }
 
+/// When a process started.
+#[cfg(feature = "host")]
+pub(super) fn started(pid: u32) -> Option<std::time::SystemTime> {
+    let info = info(pid)?;
+    let since_epoch = std::time::Duration::from_secs(info.pbi_start_tvsec)
+        + std::time::Duration::from_micros(info.pbi_start_tvusec);
+    Some(std::time::UNIX_EPOCH + since_epoch)
+}
+
+/// A process's real user.
+#[cfg(feature = "host")]
+pub(super) fn owner(pid: u32) -> Option<u32> {
+    info(pid).map(|info| info.pbi_ruid)
+}
+
+/// Whether a process has ended and waits for its parent to reap it. Asked
+/// for apart: `info` does not find such a one at all.
+#[cfg(feature = "host")]
+pub(super) fn is_zombie(pid: u32) -> bool {
+    // `sys/proc.h`'s state of a process that ended.
+    const SZOMB: u32 = 5;
+    // SAFETY: a `proc_bsdinfo` is integers and byte arrays, all zero a
+    // valid one.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into `info`, a
+    // `proc_bsdinfo` of that size; the argument 1 has it look among the
+    // processes that ended too.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    got == size && info.pbi_status == SZOMB
+}
+
 /// Every process's pid.
 fn pids() -> Vec<u32> {
     // How many there are, then room for those started meanwhile.
@@ -73,7 +113,7 @@ fn name_of(chars: &[libc::c_char]) -> String {
 
 /// A process's arguments and environment, as `KERN_PROCARGS2` lays them
 /// out; none for another user's, or one gone.
-fn procargs(pid: u32) -> Option<Vec<u8>> {
+pub(super) fn procargs(pid: u32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
     let mut argmax: libc::c_int = 0;
     let mut size = std::mem::size_of::<libc::c_int>();

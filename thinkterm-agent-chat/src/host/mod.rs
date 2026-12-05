@@ -15,7 +15,7 @@ mod rollout;
 mod thumb;
 use crate::ws;
 pub use crate::process::Target;
-use crate::process::{pane_env, pane_procs, listening_ports, connected_ports, same_path, PaneProc};
+use crate::process::{pane_env, pane_procs, listening_ports, connected_ports, environ_of, has_ended, is_mine, started_at, same_path, PaneProc};
 
 use crate::{Ev, Need, Op, MAX_LINE};
 use std::io::{self, BufRead, Write};
