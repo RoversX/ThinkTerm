@@ -781,7 +781,10 @@ jobs:
       contents: read
       actions: read
     if: inputs.android_arm64
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: its Ubuntu 26.04 image lists amd64v3 builds of
+    # packages (mesa, uuid-dev) its mirrors do not hold yet, so get-deps
+    # failed on 404s for 0.6.7.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     # The app signing key is this environment's secret, as the macOS
     # certificate is: a run only reaches it once it is approved.
