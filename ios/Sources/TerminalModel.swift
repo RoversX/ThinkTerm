@@ -1951,7 +1951,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             idleTicks = 0
         } else {
             idleTicks += 1
-            if idleTicks >= Self.idleTicksBeforeRest { restLink() }
+            // Chat covers the terminal. The next publication wakes the link
+            // when its views need reading again.
+            if drawingHeld.get() || idleTicks >= Self.idleTicksBeforeRest { restLink() }
         }
     }
 
