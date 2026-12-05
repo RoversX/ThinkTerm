@@ -631,6 +631,7 @@ jobs:
                   -e 's|http://security.ubuntu.com|http://azure.archive.ubuntu.com|g' "$list"
               fi
             done
+            echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries
             apt-get update
             apt-get install -y --no-install-recommends \
               ca-certificates curl git xz-utils
@@ -844,13 +845,24 @@ jobs:
 
       # The runner image's package lists can be older than its mirror, which
       # then no longer holds the versions they name (uuid-dev, for 0.6.7):
-      # read afresh first, as the Linux jobs do.
+      # read afresh first, as the Linux jobs do. A download that drops is
+      # tried again, up to five times.
       - name: Refresh package lists
-        run: sudo apt-get update
+        run: |
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          sudo apt-get update
 
-      # The bindings generator is built for the runner itself.
+      # The bindings generator is built for the runner itself. Should the
+      # mirror change under it meanwhile, the lists are read again and the
+      # install tried once more.
       - name: Install system deps
-        run: env CI=yes PATH=$PATH ./get-deps
+        run: |
+          if ! env CI=yes PATH=$PATH ./get-deps; then
+            echo "::warning::installing the system deps failed; reading the package lists again and retrying"
+            sleep 30
+            sudo apt-get update
+            env CI=yes PATH=$PATH ./get-deps
+          fi
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version 4.1.2 --locked
@@ -866,6 +878,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 8.14.3
+
+      # Maven Central through Google's mirror first, here only: see the
+      # script. The project's own repositories are left as they are.
+      - name: Prefer a Maven Central mirror
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp ci/gradle-maven-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
 
       - name: Install the NDK
         run: |
@@ -920,7 +939,14 @@ jobs:
             ( umask 077; printf '%s' "$ANDROID_KEYSTORE" | base64 -d > "$RUNNER_TEMP/android.p12" )
             export THINKTERM_ANDROID_KEYSTORE="$RUNNER_TEMP/android.p12"
           fi
-          android/build.sh release "$TAG_NAME"
+          # A dependency download refused (Maven Central's 429s) fails the
+          # build; a minute later it mostly goes through. Rust is done by
+          # then, so the second go is short.
+          if ! android/build.sh release "$TAG_NAME"; then
+            echo "::warning::the build failed; trying once more in a minute"
+            sleep 60
+            android/build.sh release "$TAG_NAME"
+          fi
           rm -f "$RUNNER_TEMP/android.p12"
           out=android/app/build/outputs/apk/release
           if [ -f "$out/ThinkTerm-android-arm64-$TAG_NAME.apk" ]; then

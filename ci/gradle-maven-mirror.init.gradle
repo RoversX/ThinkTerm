@@ -1,0 +1,27 @@
+// CI only (the release workflow copies it into Gradle's init.d): Maven
+// Central through Google's mirror of it first. repo.maven.apache.org
+// answers GitHub's shared runners "429 Too Many Requests" at busy times,
+// which failed the 0.6.7 Android build. The mirror holds the same files
+// (the same checksums); Maven Central itself stays listed after it, in
+// android/settings.gradle.kts, for anything the mirror lacks.
+//
+// Google's own groups are left to google(): the mirror holds none of them.
+
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+def addMirror = { repositories ->
+    repositories.maven {
+        name = 'MavenCentralMirror'
+        url = mirror
+        content {
+            excludeGroupByRegex 'androidx\\..*'
+            excludeGroupByRegex 'com\\.android(\\..*)?'
+            excludeGroupByRegex 'com\\.google\\.android\\..*'
+        }
+    }
+}
+
+beforeSettings { settings ->
+    addMirror(settings.pluginManagement.repositories)
+    addMirror(settings.dependencyResolutionManagement.repositories)
+}
