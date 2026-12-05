@@ -465,9 +465,17 @@ impl Node {
     ) -> Result<Self> {
         let library_config = config.library_config()?;
         let control = library_config.control_server_url.clone();
+        // The iOS opt-in sampler can distinguish overlapping node runtimes without keeping thread names.
+        #[cfg(target_os = "ios")]
+        let thread_name = {
+            static NEXT_NODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            format!("{NODE_THREAD}-{}", NEXT_NODE.fetch_add(1, Ordering::Relaxed))
+        };
+        #[cfg(not(target_os = "ios"))]
+        let thread_name = NODE_THREAD;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name(NODE_THREAD)
+            .thread_name(thread_name)
             .enable_all()
             .build()
             .context("starting the tailnet's runtime")?;

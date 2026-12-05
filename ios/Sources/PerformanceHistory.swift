@@ -55,6 +55,7 @@ import UIKit
         var segmentStart: Bool?
         var intervalEnd: String?
         var connectedSessions: Int?
+        var workerGroups: [String: PerformanceThreads.Interval]?
 
         var intervalLabel: String {
             guard let timeline, let first = timeline.first else { return "legacy/" + scene }
@@ -71,6 +72,7 @@ import UIKit
         let cpu: Double
         let mainCPU: Double?
         let counters: PerformanceCounters
+        let workers: PerformanceThreads?
 
         init?() {
             var usage = rusage()
@@ -82,6 +84,7 @@ import UIKit
             mainCPU = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &threadTime) == 0
                 ? Double(threadTime.tv_sec) + Double(threadTime.tv_nsec) / 1e9 : nil
             counters = performanceCounters()
+            workers = PerformanceThreads()
         }
     }
 
@@ -336,6 +339,9 @@ import UIKit
         if let before = previous.mainCPU, let after = next.mainCPU, after >= before {
             row.mainCPUSeconds = after - before
         }
+        if let before = previous.workers, let after = next.workers {
+            row.workerGroups = Dictionary(uniqueKeysWithValues: after.since(before).map { ($0.key.rawValue, $0.value) })
+        }
         row.connectedSessions = models.filter(\.connectionUp).count
         row.segmentStart = firstInterval
         row.intervalEnd = end
@@ -432,6 +438,32 @@ import UIKit
                 lines.append("\(stamp.string(from: row.time)),+\(number(event.offset)),\(c.page),\(c.agent),\(c.network),\(c.reconnecting),\(c.tailnetEnabled),\(Self.thermalName(c.thermal)),\(c.lowPower),\(c.charging),\(c.tailnetState),\(c.keyboardVisible.map { String($0) } ?? "NA")")
             }
             if let n = row.omittedChanges, n > 0 { lines.append("  \(n) intermediate transitions omitted") }
+        }
+        if samples.contains(where: { $0.workerGroups != nil }) {
+            lines.append("Worker CPU: only threads seen at both interval endpoints are attributed. Residual includes short-lived and unclassified work. Older tailnet CPU is a subset of tailnet CPU when an earlier node overlaps a newer node.")
+            let columns = PerformanceThreads.Role.allCases.flatMap { role in
+                ["cpu_percent", "seen_at_end", "newly_seen", "no_longer_seen"].map { role.rawValue + "_" + $0 }
+            }
+            lines.append((["interval_end_UTC", "residual_cpu_percent"] + columns + ["tailnet_generations_seen_at_end", "older_tailnet_threads_seen_at_end", "older_tailnet_cpu_percent"]).joined(separator: ","))
+            for row in samples {
+                guard let groups = row.workerGroups else { continue }
+                let named = groups.values.reduce(0.0) { $0 + $1.cpuSeconds }
+                let residual = row.mainCPUSeconds.map { number(100 * max(0, row.cpuSeconds - $0 - named) / row.seconds) }
+                var values = [stamp.string(from: row.time), residual ?? "NA"]
+                for role in PerformanceThreads.Role.allCases {
+                    if let group = groups[role.rawValue] {
+                        values += [number(100 * group.cpuSeconds / row.seconds), String(group.liveAtEnd),
+                                   String(group.appeared), String(group.disappeared)]
+                    } else {
+                        values += ["NA", "NA", "NA", "NA"]
+                    }
+                }
+                let node = groups[PerformanceThreads.Role.tailnet.rawValue]
+                values.append(node?.liveGenerations.map { String($0) } ?? "NA")
+                values.append(node?.olderThreads.map { String($0) } ?? "NA")
+                values.append(node?.olderCPUSeconds.map { number(100 * $0 / row.seconds) } ?? "NA")
+                lines.append(values.joined(separator: ","))
+            }
         }
         return lines.joined(separator: "\n")
     }
