@@ -711,27 +711,34 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         core.wheelPx(x: point.x, y: point.y, px: px)
     }
 
-    private func showToast(_ toast: Toast?) {
-        toastTimer?.invalidate()
-        let sticky = toast?.sticky ?? false
-        if reconnecting != sticky {
-            reconnecting = sticky
-            Task { @MainActor in PerformanceHistory.shared.contextChanged() }
-            redialSpoken?.cancel()
-            redialQuiet = sticky && autoReconnect
-            if redialQuiet {
-                let spoken = DispatchWorkItem { [weak self] in self?.redialQuiet = false }
-                redialSpoken = spoken
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.quietRedial, execute: spoken)
-            }
+    /// Transport events arrive even when this host's views are off screen.
+    private func linkChanged(down: Bool) {
+        guard reconnecting != down else { return }
+        reconnecting = down
+        Task { @MainActor in PerformanceHistory.shared.contextChanged() }
+        redialSpoken?.cancel()
+        redialQuiet = down && autoReconnect
+        if redialQuiet {
+            let spoken = DispatchWorkItem { [weak self] in self?.redialQuiet = false }
+            redialSpoken = spoken
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.quietRedial, execute: spoken)
         }
+        if !down && toastSticky {
+            toastText = nil
+            toastSticky = false
+        }
+    }
+
+    private func showToast(_ toast: Toast?) {
+        if toast?.sticky == true && !reconnecting { return }
+        toastTimer?.invalidate()
         guard let toast, !toast.text.isEmpty else {
             if toastText != nil { toastText = nil }
             return
         }
         toastText = toast.text
-        toastSticky = sticky
-        if !sticky {
+        toastSticky = toast.sticky
+        if !toast.sticky {
             toastTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
                 guard let self, self.toastText == toast.text else { return }
                 self.toastText = nil
@@ -918,6 +925,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     fileprivate func corePublished(_ key: String, _ value: String) {
         switch key {
+        case "link":
+            guard value == "down" || value == "up" else { return }
+            DispatchQueue.main.async { self.linkChanged(down: value == "down") }
         case "screen_changed":
             wakeLink()
         case "chat_closed":
@@ -1733,8 +1743,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if views.status != last?.status {
             let status = ViewJSON.decode(StatusView.self, views.status)
             if status != self.status {
+                let toastChanged = status?.toast != self.status?.toast
                 self.status = status
-                showToast(status?.toast)
+                if toastChanged { showToast(status?.toast) }
             }
         }
         guard views.layout != last?.layout else { return }

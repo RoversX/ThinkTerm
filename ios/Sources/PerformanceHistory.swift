@@ -55,6 +55,8 @@ import UIKit
         var segmentStart: Bool?
         var intervalEnd: String?
         var connectedSessions: Int?
+        var reconnectingSessions: Int?
+        var visibleSessionReconnecting: Bool?
         var workerGroups: [String: PerformanceThreads.Interval]?
 
         var intervalLabel: String {
@@ -342,7 +344,9 @@ import UIKit
         if let before = previous.workers, let after = next.workers {
             row.workerGroups = Dictionary(uniqueKeysWithValues: after.since(before).map { ($0.key.rawValue, $0.value) })
         }
-        row.connectedSessions = models.filter(\.connectionUp).count
+        row.connectedSessions = models.filter { $0.listReady && !$0.reconnecting }.count
+        row.reconnectingSessions = models.filter(\.reconnecting).count
+        row.visibleSessionReconnecting = visible?.reconnecting
         row.segmentStart = firstInterval
         row.intervalEnd = end
         firstInterval = false
@@ -405,6 +409,7 @@ import UIKit
             "CPU (100% = one core): mean \(number(averageCPU))%, peak interval \(number(peak.cpu))% at \(stamp.string(from: peak.time)) (\(peak.intervalLabel))",
             "Peak footprint: \(memory) MiB | Highest sampled system thermal state: \(worst)",
             "UTC times mark interval ends. Timeline offsets are seconds from interval start. Mixed intervals have no per-page CPU attribution. Bytes are SSH channel payloads, excluding transport overhead.",
+            "Reconnecting covers any session. Current rows count connected sessions after mux attach and exclude lost links. Older rows without a reconnecting-session count could include a session still dialing.",
         ]
         for scene in Set(samples.map(\.intervalLabel)).sorted() {
             let group = samples.filter { $0.intervalLabel == scene }
@@ -416,7 +421,7 @@ import UIKit
             let tx = group.reduce(0.0) { $0 + Double($1.sent) } / seconds / 1024
             lines.append("\(scene): \(number(seconds)) s, CPU \(number(cpu))%, \(number(fps)) terminal fps, mux RX/TX \(number(rx))/\(number(tx)) KiB/s")
         }
-        lines.append("time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end")
+        lines.append("time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end,reconnecting_sessions_at_end,visible_session_reconnecting_at_end")
         for row in samples {
             let measured = [stamp.string(from: row.time), number(row.seconds), number(row.cpu),
                             row.footprintMiB.map(String.init) ?? "NA", Self.thermalName(row.thermal), row.scene,
@@ -428,7 +433,9 @@ import UIKit
             let status: [String] = [row.lowPower.map { String($0) } ?? "NA",
                                     row.memoryWarnings.map { String($0) } ?? "NA", row.intervalLabel,
                                     mainCPU ?? "NA", row.segmentStart.map { String($0) } ?? "NA",
-                                    row.intervalEnd ?? "NA", row.connectedSessions.map { String($0) } ?? "NA"]
+                                    row.intervalEnd ?? "NA", row.connectedSessions.map { String($0) } ?? "NA",
+                                    row.reconnectingSessions.map { String($0) } ?? "NA",
+                                    row.visibleSessionReconnecting.map { String($0) } ?? "NA"]
             lines.append((measured + transfers + counts + status).joined(separator: ","))
         }
         lines.append("Timeline: interval_end_UTC,+seconds,page,agent_state,network,reconnecting,tailnet_enabled,thermal,low_power,charging,tailnet_state,keyboard_visible")
