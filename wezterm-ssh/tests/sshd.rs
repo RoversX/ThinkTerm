@@ -410,6 +410,10 @@ impl Sshd {
             }
         }
 
+        // Too slow to listen (a busy machine): not left running, holding the
+        // test's output open, while another is tried on another port.
+        let _ = child.kill();
+        let _ = child.wait();
         Err(std::io::Error::new(
             std::io::ErrorKind::Other,
             "ran out of ports when spawning sshd",
