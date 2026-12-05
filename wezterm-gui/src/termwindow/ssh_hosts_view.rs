@@ -142,7 +142,7 @@ const INSPECTOR_W: f32 = 640.0;
 const INSPECTOR_MIN_W: f32 = 480.0;
 const INSPECTOR_MAX_W: f32 = 1200.0;
 const INSPECTOR_GAP: f32 = 20.0;
-const CARD_MIN_W: f32 = 340.0;
+const CARD_MIN_W: f32 = 420.0;
 /// How wide a card may grow before the grid adds another column. Generous
 /// on purpose: cap it too low and a full row ends up narrower than the page,
 /// which is how a grid ends up with a margin it never asked for.
@@ -187,6 +187,9 @@ const SEARCH_W: f32 = 360.0;
 const INSPECTOR_CARD_GAP: f32 = 16.0;
 /// Gap between a field label and its input, and between two fields.
 const LABEL_GAP: f32 = 7.0;
+/// What a button needs beside its word: its own padding at both sides
+/// (`BUTTON_TEXT_PAD` in ui/widgets.rs), and some air.
+const BUTTON_TEXT_ROOM: f32 = 2.0 * 20.0 + 16.0;
 const FIELD_GAP: f32 = 18.0;
 /// A second click in the same spot within this long connects instead of
 /// re-selecting. Views never receive the window's click counting, so the
@@ -647,6 +650,18 @@ fn list_fade(height: f32, scroll: ScrollState) -> crate::quad::QuadEdgeFade {
             0.0
         },
         ..Default::default()
+    }
+}
+
+impl SshHostsView {
+    /// How a side panel's body fades out at its ends, as the host list does
+    /// (`list_fade`): in the body's own alpha, so it reads the same over a
+    /// see-through window, where a cover painted over the ends would show.
+    fn panel_fade(&self, ctx: &DrawContext, body_height: f32) -> crate::quad::QuadEdgeFade {
+        list_fade(
+            ctx.px(LIST_FADE_HEIGHT).min(body_height / 2.0).max(0.0),
+            self.form_scroll,
+        )
     }
 }
 
@@ -3250,23 +3265,10 @@ impl SshHostsView {
         let header_h = ctx.px(GROUP_HEADER_H);
         let max_w = ctx.px(CARD_MAX_W);
 
-        // Host cards make room for how a host was last signed in to, where
-        // one of them says it: the same height across the page.
-        let signed_in = own.iter().chain(system.iter()).any(|&index| {
-            self.filtered
-                .get(index)
-                .is_some_and(|entry| crate::ssh_host_logins::last_login(&entry.id).is_some())
-        });
-        let host_card_h = if signed_in {
-            card_h + caption_ctx.metrics.cell_size.height as f32 + ctx.px(4.0)
-        } else {
-            card_h
-        };
-
-        let own_grid = card_grid(own.len(), content_w, columns, max_w, gap, host_card_h);
+        let own_grid = card_grid(own.len(), content_w, columns, max_w, gap, card_h);
         let tailnet_grid = card_grid(machines, content_w, columns, max_w, gap, card_h);
         let wireguard_grid = card_grid(tunnel_cards, content_w, columns, max_w, gap, card_h);
-        let system_grid = card_grid(system.len(), content_w, columns, max_w, gap, host_card_h);
+        let system_grid = card_grid(system.len(), content_w, columns, max_w, gap, card_h);
 
         let title_gap = ctx.px(GROUP_TITLE_GAP);
         let caption_h = if grouped { header_h + title_gap } else { 0.0 };
@@ -3798,11 +3800,7 @@ impl SshHostsView {
         let text_x = icon_x + icon + ctx.px(14.0);
         let text_w = (card.max_x() - pad - text_x).max(0.0);
         let line_gap = ctx.px(4.0);
-        // How it was last signed in to, a step quieter, under the endpoint.
-        let login =
-            crate::ssh_host_logins::last_login(&entry.id).map(|login| login_caption(&login));
-        let caption_h = caption_ctx.metrics.cell_size.height as f32;
-        let stack = line_h * 2.0 + line_gap + login.as_ref().map_or(0.0, |_| line_gap + caption_h);
+        let stack = line_h * 2.0 + line_gap;
         let title_y = card.origin.y + ((card.size.height - stack) / 2.0).max(ctx.px(8.0));
 
         // A host that keeps nothing offers the way to the kind that does,
@@ -3860,33 +3858,31 @@ impl SshHostsView {
             palette.text,
             title_w,
         )?;
+        let mut subtitle = Self::card_subtitle(
+            &entry,
+            entry
+                .spec
+                .jump_host
+                .as_deref()
+                .map(|id| self.jump_host_label(id)),
+        );
+        // A host of ~/.ssh/config opens no panel: how it was last signed in
+        // to goes after where it connects, on the same line.
+        if system {
+            if let Some(login) = crate::ssh_host_logins::last_login(&entry.id) {
+                subtitle.push_str("  ·  ");
+                subtitle.push_str(&login_caption(&login));
+            }
+        }
         ctx.draw_text(
             layers,
             font,
             text_x,
             title_y + line_h + line_gap,
-            &Self::card_subtitle(
-                &entry,
-                entry
-                    .spec
-                    .jump_host
-                    .as_deref()
-                    .map(|id| self.jump_host_label(id)),
-            ),
+            &subtitle,
             palette.muted_text,
             text_w,
         )?;
-        if let Some(login) = &login {
-            caption_ctx.draw_text(
-                layers,
-                caption_font,
-                text_x,
-                title_y + (line_h + line_gap) * 2.0,
-                login,
-                palette.muted_text,
-                text_w,
-            )?;
-        }
         Ok(())
     }
 
@@ -4591,20 +4587,31 @@ impl SshHostsView {
         {
             let on = *mode == chosen;
             let radius = ctx.px(24.0);
-            // The chosen one is ringed and tinted; the rest sit quiet.
+            // The chosen one is ringed and tinted; the rest sit quiet. The
+            // ring is drawn as rings, one device pixel each, not as accent
+            // under the fill: faded at the panel's ends, or over a
+            // see-through window, an accent under it shows through.
             if on {
-                let ring = ctx.px(4.0);
-                ctx.draw_rounded_rect(layers, 0, x, y, inner, row_h, palette.accent, radius)?;
                 for fill in [palette.control_bg, palette.accent.mul_alpha(0.08)] {
-                    ctx.draw_rounded_rect(
+                    ctx.draw_rounded_rect(layers, 0, x, y, inner, row_h, fill, radius)?;
+                }
+                // Three-quarter-pixel steps: each overlaps the one outside
+                // it, so their antialiased arcs leave no seam in the
+                // corners, at any scale.
+                let width = ctx.px(4.0).max(1.0);
+                let rings = ((width - 1.0) / 0.75).ceil() as usize + 1;
+                for ring in 0..rings {
+                    let inset = (ring as f32 * 0.75).min(width - 1.0);
+                    ctx.draw_rounded_frame(
                         layers,
                         0,
-                        x + ring,
-                        y + ring,
-                        inner - ring * 2.0,
-                        row_h - ring * 2.0,
-                        fill,
-                        radius - ring,
+                        x + inset,
+                        y + inset,
+                        inner - inset * 2.0,
+                        row_h - inset * 2.0,
+                        LinearRgba::TRANSPARENT,
+                        palette.accent,
+                        radius - inset,
                     )?;
                 }
             } else {
@@ -4971,6 +4978,7 @@ impl SshHostsView {
         // this view's area entirely -- over the tab bar -- and painting there
         // to hide it would erase the tab bar with it.
         let mut heap = HeapQuadAllocator::default();
+        let body_start = heap.mark();
         // Where the body's hit targets start, so they can be bounded to the
         // body once its height is known. Clipping the replay below bounds the
         // pixels only; a field scrolled above `body_top` would otherwise keep
@@ -5041,32 +5049,39 @@ impl SshHostsView {
             if wireguard || network == SshNetwork::WireGuard {
                 choices.push((SshNetwork::WireGuard, "ssh-network-wireguard"));
             }
-            // Each as wide as its word, the room left shared out, where that
-            // leaves each some air; otherwise three go one under another,
-            // as wide as the panel, rather than squeezed into a row, and two
-            // share the row evenly.
-            let count = choices.len() as f32;
-            let gaps = ctx.px(8.0) * (count - 1.0);
+            // One row, each as wide as its word and the room left shared
+            // out, where every word then fits with some air beside the
+            // button's own padding. Otherwise as many to a row as fit their
+            // longest word, all as wide, wrapping onto the next row: two and
+            // one under them, or one each where even two would cut a word.
+            let choice_gap = ctx.px(8.0);
             let words: Vec<f32> = choices
                 .iter()
                 .map(|(_, label)| ctx.measure_text_width(font, &crate::i18n::tr(label)))
                 .collect();
-            let spare = (inner - gaps - words.iter().sum::<f32>()) / count;
-            let roomy = spare >= ctx.px(28.0);
-            let stacked = !roomy && choices.len() > 2;
-            let widths: Vec<f32> = if roomy {
-                words.iter().map(|word| word + spare).collect()
-            } else if stacked {
-                vec![inner; choices.len()]
+            let needs = ctx.px(BUTTON_TEXT_ROOM);
+            let one_row_spare =
+                (inner - choice_gap * (choices.len() - 1) as f32 - words.iter().sum::<f32>())
+                    / choices.len() as f32;
+            let longest = words.iter().copied().fold(0.0, f32::max);
+            let cell_w =
+                |per_row: usize| (inner - choice_gap * (per_row - 1) as f32) / per_row as f32;
+            let per_row = if one_row_spare >= needs {
+                choices.len()
             } else {
-                vec![(inner - gaps) / count; choices.len()]
+                (1..choices.len())
+                    .rev()
+                    .find(|&per_row| cell_w(per_row) >= longest + needs)
+                    .unwrap_or(1)
+            };
+            let widths: Vec<f32> = if per_row == choices.len() && one_row_spare >= needs {
+                words.iter().map(|word| word + one_row_spare).collect()
+            } else {
+                vec![cell_w(per_row); choices.len()]
             };
             let choice_step = ctx.px(INPUT_H) + ctx.px(6.0);
-            let choices_extra_h = if stacked {
-                (choices.len() - 1) as f32 * choice_step
-            } else {
-                0.0
-            };
+            let choice_rows = choices.len().div_ceil(per_row);
+            let choices_extra_h = (choice_rows - 1) as f32 * choice_step;
             let conn_h = Self::inspector_card_height(
                 ctx,
                 section_h,
@@ -5125,6 +5140,9 @@ impl SshHostsView {
             )?;
             let mut button_x = x + pad;
             for (index, (choice, label)) in choices.iter().copied().enumerate() {
+                if index > 0 && index % per_row == 0 {
+                    button_x = x + pad;
+                }
                 let action = SshViewAction::SetNetwork(choice);
                 let state = if choice == SshNetwork::Tailnet && tailnet_locked {
                     ControlState::Disabled
@@ -5140,21 +5158,14 @@ impl SshHostsView {
                     ButtonSpec {
                         label: &crate::i18n::tr(label),
                         action,
-                        rect: if stacked {
-                            rect(
-                                x + pad,
-                                fy + line_h + ctx.px(LABEL_GAP) + index as f32 * choice_step,
-                                widths[index],
-                                ctx.px(INPUT_H),
-                            )
-                        } else {
-                            rect(
-                                button_x,
-                                fy + line_h + ctx.px(LABEL_GAP),
-                                widths[index],
-                                ctx.px(INPUT_H),
-                            )
-                        },
+                        rect: rect(
+                            button_x,
+                            fy + line_h
+                                + ctx.px(LABEL_GAP)
+                                + (index / per_row) as f32 * choice_step,
+                            widths[index],
+                            ctx.px(INPUT_H),
+                        ),
                         state,
                         kind: WidgetKind::Button,
                         variant: if network == choice {
@@ -5164,7 +5175,7 @@ impl SshHostsView {
                         },
                     },
                 )?;
-                button_x += widths[index] + ctx.px(8.0);
+                button_x += widths[index] + choice_gap;
             }
             let mut note_y =
                 fy + line_h + ctx.px(LABEL_GAP) + ctx.px(INPUT_H) + ctx.px(6.0) + choices_extra_h;
@@ -5335,11 +5346,17 @@ impl SshHostsView {
             } else {
                 create_h * 2.0 + gap * 0.5
             };
-            let auth_h = Self::inspector_card_height(
-                ctx,
-                section_h,
-                &[field_h, field_h + gap * 0.5 + key_buttons_h],
-            );
+            // How the host was last signed in to, under them: labelled as
+            // the fields are, though nothing here can be typed into.
+            let last_login = editing
+                .as_deref()
+                .and_then(crate::ssh_host_logins::last_login)
+                .map(|login| login_caption(&login));
+            let mut auth_rows = vec![field_h, field_h + gap * 0.5 + key_buttons_h];
+            if last_login.is_some() {
+                auth_rows.push(line_h * 2.0 + ctx.px(LABEL_GAP));
+            }
+            let auth_h = Self::inspector_card_height(ctx, section_h, &auth_rows);
             let mut fy = Self::paint_inspector_card(
                 ctx,
                 section_ctx,
@@ -5444,6 +5461,27 @@ impl SshHostsView {
                         kind: WidgetKind::Button,
                         variant: ButtonVariant::Glass,
                     },
+                )?;
+            }
+            if let Some(last_login) = &last_login {
+                let row_y = buttons_y + key_buttons_h + gap;
+                ctx.draw_text(
+                    &mut body_layers,
+                    font,
+                    x + pad,
+                    row_y,
+                    &crate::i18n::tr("ssh-login-last"),
+                    palette.muted_text,
+                    inner,
+                )?;
+                ctx.draw_text(
+                    &mut body_layers,
+                    font,
+                    x + pad,
+                    row_y + line_h + ctx.px(LABEL_GAP),
+                    last_login,
+                    palette.text,
+                    inner,
                 )?;
             }
             y += auth_h + card_gap;
@@ -5753,7 +5791,8 @@ impl SshHostsView {
                 (capsule.origin.y - body_top).max(0.0),
             ),
         );
-        heap.apply_to_clipped(layers, clip, 1.0)?;
+        heap.cut_after(&body_start, clip, self.panel_fade(ctx, body_height));
+        heap.apply_to(layers)?;
 
         // The capsule, above the body scrolling under it.
         let radius = if row_fits {
@@ -7119,6 +7158,7 @@ impl SshHostsView {
 
         // Recorded and replayed clipped to the body, as the host form is.
         let mut heap = HeapQuadAllocator::default();
+        let body_start = heap.mark();
         let body_widgets_start = self.widgets.len();
         {
             let mut body_layers = TripleLayerQuadAllocator::Heap(&mut heap);
@@ -7392,7 +7432,8 @@ impl SshHostsView {
             body_widgets_start,
             rect(area.origin.x, body_top, area.size.width, body_height),
         );
-        heap.apply_to_clipped(layers, clip, 1.0)?;
+        heap.cut_after(&body_start, clip, self.panel_fade(ctx, body_height));
+        heap.apply_to(layers)?;
 
         // The header: the name, and the switch.
         let hy = area.origin.y;
@@ -7777,6 +7818,7 @@ impl SshHostsView {
             .is_some_and(|until| Instant::now() < until);
 
         let mut heap = HeapQuadAllocator::default();
+        let body_start = heap.mark();
         let body_widgets_start = self.widgets.len();
         {
             let mut body_layers = TripleLayerQuadAllocator::Heap(&mut heap);
@@ -8013,7 +8055,8 @@ impl SshHostsView {
             body_widgets_start,
             rect(area.origin.x, body_top, area.size.width, body_height),
         );
-        heap.apply_to_clipped(layers, clip, 1.0)?;
+        heap.cut_after(&body_start, clip, self.panel_fade(ctx, body_height));
+        heap.apply_to(layers)?;
 
         // The header: the tunnel's name, and its switch.
         let hy = area.origin.y;
@@ -8242,8 +8285,9 @@ impl ContentView for SshHostsView {
     }
 }
 
-/// How a host was last signed in to, as its card says it: the way, and
-/// the key where it is known -- "Key sign-in · id_ed25519".
+/// How a host was last signed in to, as its panel says it (a host of
+/// ~/.ssh/config, its card): the way, and the key where it is known --
+/// "Key sign-in · id_ed25519".
 fn login_caption(login: &crate::ssh_host_logins::LastLogin) -> String {
     use crate::ssh_host_logins::LoginStep;
     let key = login.steps.contains(&LoginStep::Key);
