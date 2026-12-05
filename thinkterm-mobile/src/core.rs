@@ -463,6 +463,10 @@ struct State {
     /// is on: handed to the next App on that server, which puts it back
     /// when it leaves it (`App::one_pane_zoomed`).
     one_pane_zoomed: Option<(String, (thinkterm_proto::TabId, thinkterm_proto::PaneId))>,
+    /// The scheme the server last said was its own, and which server:
+    /// what the next App on that server draws with until it says it again
+    /// (`App::assume_server_palette`).
+    server_palette: Option<(String, wezterm_term::color::ColorPalette)>,
     observed_runs: Option<thinkterm_web::tree::ObservedRuns>,
     /// The shell's preferences, applied to each App as it is made.
     settings: Vec<(String, String)>,
@@ -637,6 +641,7 @@ impl State {
             upload_panes: Default::default(),
             upload_hosts: Default::default(),
             one_pane_zoomed: None,
+            server_palette: None,
             observed_runs: None,
             settings: Vec::new(),
             palette: None,
@@ -2282,6 +2287,10 @@ impl State {
             // A tab it zoomed for want of room is the next App's to put
             // back, should that be on the same server.
             self.one_pane_zoomed = app.one_pane_zoomed().zip(app.server_id()).map(|(zoomed, server)| (server, zoomed));
+            // And the server's scheme, for the next App there to start with.
+            if let Some(kept) = app.server_id().zip(app.server_palette()) {
+                self.server_palette = Some(kept);
+            }
             // Cut the link's hold on the App, then let every task on the
             // wire see the link gone and finish, so nothing but this
             // handle is left holding it.
@@ -2861,6 +2870,11 @@ impl State {
         }
         if self.fallback.is_some() {
             Self::apply_fallback(&app, &self.notify, self.fallback.as_ref());
+        }
+        // The server's scheme from the connection before, on this server,
+        // until it says it again: not this phone's own for a frame.
+        if let Some((_, palette)) = self.server_palette.clone().filter(|(server, _)| *server == attached.server_id) {
+            app.assume_server_palette(palette);
         }
         // Made off screen, it told the server no scheme it was given. A new
         // connection holds no scheme of before to undo: the desktop's is

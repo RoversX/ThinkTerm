@@ -7764,6 +7764,30 @@ impl<P: Platform, L: Link> App<P, L> {
         }
     }
 
+    /// The server's own scheme, as its `DefaultPalette` said: for the App
+    /// made after this one's connection ended, on the same server, to draw
+    /// with until that server says it again (`assume_server_palette`).
+    pub fn server_palette(&self) -> Option<ColorPalette> {
+        self.inner.borrow().server_palette.clone()
+    }
+
+    /// That of the App before this one, on the same server
+    /// (`server_palette`): the server's scheme until it says its own, just
+    /// after the handshake. A frame drawn before that took this device's
+    /// own scheme -- a light one on a light screen -- and the terminal, and
+    /// a chat over it, flashed light on every reconnect.
+    pub fn assume_server_palette(self: &Rc<Self>, palette: ColorPalette) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.server_palette.is_some() {
+                return;
+            }
+            inner.server_palette = Some(palette);
+            inner.recompute_palettes()
+        };
+        self.repaint_palettes(&changed);
+    }
+
     /// The tab this client zoomed to show one pane at a time and the pane
     /// it shows so, to be put back when the client leaves it: for the App
     /// made after this one's connection ended, on the same server, which
@@ -8510,6 +8534,18 @@ impl<P: Platform, L: Link> App<P, L> {
         }
     }
 
+    /// The background of the pane in focus, published for the chrome
+    /// around the terminal (`data-bg` on the page, the phone's "bg") when
+    /// it changed: the cleared ground, which the page cannot read itself,
+    /// as the pixels are behind WebGPU.
+    fn publish_background(inner: &mut Inner<P, L>) {
+        let hex = inner.focused().palette.background.to_rgb_string();
+        if inner.published_bg.as_deref() != Some(hex.as_str()) {
+            inner.platform.publish("bg", &hex);
+            inner.published_bg = Some(hex);
+        }
+    }
+
     /// Paint. Lines the session does not have yet come back blank and are
     /// fetched; their arrival marks the page dirty again.
     pub fn frame(self: &Rc<Self>) {
@@ -8552,6 +8588,12 @@ impl<P: Platform, L: Link> App<P, L> {
             inner = self.inner.borrow_mut();
         }
         if self.terminal_covered.get() {
+            // The chrome around the terminal, a chat over it included, takes
+            // the scheme's colour all the same: a scheme that arrives while
+            // the terminal is covered would otherwise leave it the colour
+            // of the frame before -- a light one, drawn before the server's
+            // own scheme came, and kept.
+            Self::publish_background(&mut inner);
             // On native wgpu the last submission owns its resources until polled.
             let gpu_busy = inner.gpu.device.poll(wgpu::PollType::Poll)
                 .is_ok_and(|status| !status.is_queue_empty());
@@ -9116,13 +9158,7 @@ impl<P: Platform, L: Link> App<P, L> {
             font.vertex_layers = font.quads.extract_layer_vertices(&mut font.vertices);
             declined += font.glyphs.declined();
         }
-        // The cleared ground, for anyone reading the canvas from the page:
-        // the pixels themselves are behind WebGPU.
-        let hex = focused_palette.background.to_rgb_string();
-        if inner.published_bg.as_deref() != Some(hex.as_str()) {
-            inner.platform.publish("bg", &hex);
-            inner.published_bg = Some(hex);
-        }
+        Self::publish_background(inner);
         let bg = focused_palette.background.to_linear().tuple();
         let millis = (inner.platform.wall_ms() % (u32::MAX as f64)) as u32;
         let mut batches: Vec<(&[Vertex], &GpuTexture)> = Vec::new();
