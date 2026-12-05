@@ -717,6 +717,8 @@ pub struct Inner<P: Platform, L: Link> {
     after_take_over: Vec<AfterTakeOver>,
     /// How the last ask for the terminal went, for the card to say.
     claim: Claim,
+    /// A queued claim belongs to this showing of the tab and connection.
+    claim_epoch: u64,
     /// The right panel's tab on show (`agents.rs` `panel_tabs`), and
     /// whether the page has the panel up at all.
     right_panel: String,
@@ -1076,6 +1078,7 @@ impl<P: Platform, L: Link> App<P, L> {
             closing_since: None,
             after_take_over: Vec::new(),
             claim: Claim::Idle,
+            claim_epoch: 0,
             right_panel: "agents".to_string(),
             right_panel_shown: false,
             open_subtasks: Default::default(),
@@ -1244,17 +1247,19 @@ impl<P: Platform, L: Link> App<P, L> {
     fn card(inner: &Inner<P, L>) -> Option<crate::views::Card> {
         use crate::views::Card;
         let lease = inner.link.lease();
-        if !matches!(lease.mode, Some(codec::FrontendAccessMode::Handoff)) || lease.owns_viewport() {
+        if inner.disconnected.is_some()
+            || !matches!(lease.mode, Some(codec::FrontendAccessMode::Handoff))
+            || lease.owns_viewport()
+        {
             return None;
         }
         let host = lease.owner.as_ref().map(|o| o.hostname.trim().to_string()).unwrap_or_default();
-        let taking = tr("web-card-take-over");
         Some(match (inner.claim, lease.owner.is_some()) {
             (Claim::Taking, _) => Card {
                 title: tr("web-card-taking-title"),
                 hint: tr("web-card-taking-hint"),
                 state: "taking",
-                action: taking,
+                action: tr("web-card-taking-title"),
             },
             (Claim::Refused, true) => Card {
                 title: tr("web-card-refused-title"),
@@ -1272,7 +1277,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 },
                 hint: tr("web-card-busy-hint"),
                 state: "busy",
-                action: taking,
+                action: tr("web-card-take-over"),
             },
             (_, false) => Card {
                 title: tr("web-card-free-title"),
@@ -2123,6 +2128,8 @@ impl<P: Platform, L: Link> App<P, L> {
             }
             // An ask on this socket will not be answered; the card must
             // not sit at "taking" with its button disabled.
+            inner.claim_epoch += 1;
+            inner.after_take_over.clear();
             if inner.claim == Claim::Taking {
                 inner.claim = Claim::Idle;
                 Self::notify(&inner);
@@ -4792,31 +4799,18 @@ impl<P: Platform, L: Link> App<P, L> {
             (inner.link.clone(), tab_changed)
         };
         if tab_changed {
-            // The lease is per tab: a follower's report of the tab's own
-            // size, never a claim. Typing or clicking claims, as at attach.
-            let outcome: Result<()> = async {
-                {
-                    // Computed before the lease is held: it reads the lease.
-                    let panes = Self::native_panes(&self.inner.borrow(), &layout);
-                    let mut lease = link.lease_mut();
-                    lease.tab_id = Some(layout.tab_id);
-                    lease.tab_owner = None;
-                    lease.canonical_size = Some(layout.size);
-                    lease.reported_viewport = None;
-                    lease.native = panes;
-                    lease.native_root = Some(layout.size);
-                    lease.fit = false;
-                }
-                link.report_viewport(layout.tab_id).await
-            }
-            .await;
             let mut inner = self.inner.borrow_mut();
-            inner.switching = false;
-            if let Err(err) = outcome {
-                log::warn!("switching to tab {}: {err:#}", layout.tab_id);
-                Self::set_status(&inner, &failed("web-act-switch-tabs", &err));
-                return;
-            }
+            inner.claim_epoch += 1;
+            inner.claim = Claim::Idle;
+            inner.after_take_over.clear();
+            let mut lease = link.lease_mut();
+            lease.tab_id = Some(layout.tab_id);
+            lease.tab_owner = None;
+            lease.canonical_size = Some(layout.size);
+            lease.reported_viewport = None;
+            lease.native.clear();
+            lease.native_root = None;
+            lease.fit = false;
         }
         let tab_id = layout.tab_id;
         let (fresh, changed, first_layout) = {
@@ -4860,6 +4854,17 @@ impl<P: Platform, L: Link> App<P, L> {
         self.mark_focused_program_status_seen();
         self.sync_frame_control();
         self.ask_after(fresh);
+        if tab_changed {
+            // The tab from the listing and the lease used by its button must
+            // agree even while a report is in flight or if the report fails.
+            let outcome = link.report_viewport(tab_id).await;
+            let mut inner = self.inner.borrow_mut();
+            inner.switching = false;
+            if let Err(err) = outcome {
+                log::warn!("reporting the new tab {tab_id}: {err:#}");
+                Self::set_status(&inner, &failed("web-act-report-shape", &err));
+            }
+        }
         if tab_changed || first_layout {
             self.match_desktop_cell();
             self.resize();
@@ -7997,8 +8002,16 @@ impl<P: Platform, L: Link> App<P, L> {
     /// `quiet`: the page's own claim on showing a tab, not a person's
     /// action, so a refusal is logged rather than remarked on.
     fn take_over_with(self: &Rc<Self>, quiet: bool) {
-        let (link, tab_id) = {
+        let (link, tab_id, epoch) = {
             let mut inner = self.inner.borrow_mut();
+            if inner.disconnected.is_some() {
+                inner.after_take_over.clear();
+                return;
+            }
+            if inner.claim == Claim::Taking {
+                return;
+            }
+            inner.claim_epoch += 1;
             if !quiet {
                 // The card says it is on the wire; a toast would sit under
                 // the card.
@@ -8007,11 +8020,22 @@ impl<P: Platform, L: Link> App<P, L> {
             }
             // Taken by an interaction here: at this page's own shape.
             inner.link.lease_mut().fit = true;
-            (inner.link.clone(), inner.tab_id)
+            (inner.link.clone(), inner.tab_id, inner.claim_epoch)
         };
         let app = Rc::clone(self);
+        let generation = link.connection_generation();
         self.spawn(async move {
-            let after = match link.claim(tab_id).await {
+            if app.inner.borrow().claim_epoch != epoch {
+                return;
+            }
+            if quiet && link.lease().needs_claim() && link.lease().owner.is_some() {
+                return;
+            }
+            let outcome = link.claim(tab_id).await;
+            if generation != link.connection_generation() || app.inner.borrow().claim_epoch != epoch {
+                return;
+            }
+            let after = match outcome {
                 Ok(true) => {
                     app.inner.borrow_mut().held_lease = true;
                     // Back to the page's own size, and the grid with it.
@@ -8320,9 +8344,8 @@ impl<P: Platform, L: Link> App<P, L> {
             }
         }
         self.request_frame();
-        // The pane's grid changes with its cell: claimed when this page
-        // drives, and a page that does not takes the terminal first, as
-        // any interaction here does.
+        // Update the holder's geometry. An explicit font change on a
+        // follower takes the terminal first.
         let (link, tab_id, owns) = {
             let inner = self.inner.borrow();
             let owns = inner.link.lease().owns_viewport();
@@ -8331,7 +8354,7 @@ impl<P: Platform, L: Link> App<P, L> {
         if owns {
             let app = Rc::clone(self);
             self.spawn(async move {
-                if let Err(err) = link.claim(tab_id).await {
+                if let Err(err) = link.report_viewport(tab_id).await {
                     log::warn!("resizing the pane for its font: {err:#}");
                 }
                 app.refresh_layout();
@@ -8454,10 +8477,8 @@ impl<P: Platform, L: Link> App<P, L> {
         // The bars are placed from the cell size, which may just have moved.
         Self::notify(&inner);
         if changed {
-            // The holder shapes the tab: a page that has the tab claims
-            // its new grid, as a claim, because that is what changing the
-            // tab's size is. A follower keeps the desktop's size and
-            // letterboxes it.
+            // The holder shapes the tab. A resize can reach the server after
+            // another device has taken over, so only report the new grid.
             let size = TerminalSize {
                 rows,
                 cols,
@@ -8499,11 +8520,19 @@ impl<P: Platform, L: Link> App<P, L> {
                 let tab_id = inner.tab_id;
                 let app = Rc::clone(self);
                 self.spawn(async move {
-                    if let Err(err) = link.claim(tab_id).await {
+                    let result = link.report_viewport(tab_id).await;
+                    if let Err(err) = &result {
                         log::warn!("fitting the tab to this window: {err:#}");
-                        // Nothing will answer it: back to the server's layout.
-                        app.inner.borrow_mut().claimed_layout = None;
-                        app.request_frame();
+                    }
+                    if result.is_err() || !link.lease().owns_viewport() {
+                        let mut inner = app.inner.borrow_mut();
+                        if inner.claimed_layout.as_ref().is_some_and(|preview|
+                            (preview.tab_id, preview.cols, preview.rows) == (tab_id, cols, rows)
+                        ) {
+                            inner.claimed_layout = None;
+                            drop(inner);
+                            app.request_frame();
+                        }
                     }
                 });
             }

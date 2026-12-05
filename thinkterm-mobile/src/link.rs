@@ -338,75 +338,9 @@ impl SshLink {
             }
             lease.fit = true;
         }
-        self.claim_now(tab_id).await
+        self.claim(tab_id).await
     }
 
-    async fn claim_now(&self, tab_id: TabId) -> Result<bool> {
-        let viewport = self
-            .0
-            .lease
-            .borrow()
-            .claim_viewport()
-            .ok_or_else(|| anyhow!("no viewport has been reported yet"))?;
-        let (viewport, state) = match self.claim_with(tab_id, viewport.clone()).await {
-            Ok(state) => (viewport, state),
-            Err(err) if matches!(viewport, codec::ClientViewport::Native { .. }) => {
-                log::warn!("pane-by-pane claim refused, claiming the grid: {err:#}");
-                let grid = codec::ClientViewport::CellGrid {
-                    size: viewport.size(),
-                };
-                let state = self.claim_with(tab_id, grid.clone()).await?;
-                (grid, state)
-            }
-            Err(err) => return Err(err),
-        };
-        let mut lease = self.0.lease.borrow_mut();
-        lease.reported_viewport = Some(viewport);
-        lease.apply_viewport(&state);
-        Ok(lease.owns_viewport())
-    }
-
-    async fn claim_with(
-        &self,
-        tab_id: TabId,
-        viewport: codec::ClientViewport,
-    ) -> Result<codec::ClientViewportState> {
-        thinkterm_session::host::request(
-            self,
-            Pdu::ClaimClientViewport(codec::ClaimClientViewport { tab_id, viewport }),
-            |pdu| match pdu {
-                Pdu::ClientViewportState(state) => Ok(state),
-                other => Err(other),
-            },
-        )
-        .await
-    }
-
-    async fn report_viewport_now(&self, tab_id: TabId) -> Result<()> {
-        let viewport = {
-            let lease = self.0.lease.borrow();
-            match lease.claim_viewport() {
-                Some(v) if lease.reported_viewport.as_ref() != Some(&v) => v,
-                _ => return Ok(()),
-            }
-        };
-        let state = thinkterm_session::host::request(
-            self,
-            Pdu::SetClientViewport(codec::SetClientViewport {
-                tab_id,
-                viewport: viewport.clone(),
-            }),
-            |pdu| match pdu {
-                Pdu::ClientViewportState(state) => Ok(state),
-                other => Err(other),
-            },
-        )
-        .await?;
-        let mut lease = self.0.lease.borrow_mut();
-        lease.reported_viewport = Some(viewport);
-        lease.apply_viewport(&state);
-        Ok(())
-    }
 }
 
 impl PduLink for SshLink {
@@ -504,12 +438,12 @@ impl Link for SshLink {
 
     fn claim(&self, tab_id: TabId) -> LocalFuture<Result<bool>> {
         let link = self.clone();
-        Box::pin(async move { link.claim_now(tab_id).await })
+        Box::pin(async move { thinkterm_web::lease::claim_viewport(&link, tab_id).await })
     }
 
     fn report_viewport(&self, tab_id: TabId) -> LocalFuture<Result<()>> {
         let link = self.clone();
-        Box::pin(async move { link.report_viewport_now(tab_id).await })
+        Box::pin(async move { thinkterm_web::lease::report_viewport(&link, tab_id).await })
     }
 }
 
@@ -518,6 +452,67 @@ mod tests {
     use super::*;
     use futures::executor::LocalPool;
     use futures::task::LocalSpawnExt;
+
+    #[test]
+    fn a_late_resize_reports_even_on_retry_and_an_explicit_tap_claims() {
+        let (link, mut wire) = test_link_open();
+        let client = |id| thinkterm_proto::ClientId {
+            hostname: "example".into(), username: "example".into(), pid: 0,
+            epoch: 1, id, ssh_auth_sock: None,
+        };
+        let access = |id, generation| codec::FrontendAccessState {
+            mode: codec::FrontendAccessMode::Handoff, owner: Some(client(id)), generation,
+        };
+        let size = wezterm_term::TerminalSize::default();
+        let state = |id, generation| Pdu::ClientViewportState(codec::ClientViewportState {
+            tab_id: 7, owner: Some(client(id)), canonical_size: size, view: None,
+            generation, access: access(id, generation),
+        });
+        {
+            let mut lease = link.lease_mut();
+            lease.me = Some(client(1));
+            lease.tab_id = Some(7);
+            lease.reported = Some(size);
+            lease.native_root = Some(size);
+            lease.native = vec![codec::ClientPaneViewport { pane_id: 3, size, frame: size }];
+            lease.apply_access(&access(1, 1));
+        }
+        let mut read = || {
+            let Out::Bytes(bytes) = wire.try_recv().unwrap() else { panic!("expected mux request") };
+            Pdu::decode(bytes.as_slice()).unwrap()
+        };
+        let deliver = |serial, pdu: Pdu| {
+            let mut bytes = vec![];
+            pdu.encode(&mut bytes, serial).unwrap();
+            link.feed(&bytes).unwrap();
+        };
+        futures::executor::block_on(async {
+            let mut resize = link.report_viewport(7);
+            assert!(futures::poll!(&mut resize).is_pending());
+            let first = read();
+            assert!(matches!(first.pdu, Pdu::SetClientViewport(_)));
+            // The other device takes over and changes the split while our
+            // original report is in flight.
+            deliver(0, Pdu::FrontendAccessState(access(2, 2)));
+            deliver(first.serial, Pdu::ErrorResponse(codec::ErrorResponse { reason: "layout changed".into() }));
+            assert!(futures::poll!(&mut resize).is_pending());
+            let retry = read();
+            assert!(matches!(retry.pdu, Pdu::SetClientViewport(codec::SetClientViewport {
+                viewport: codec::ClientViewport::CellGrid { .. }, ..
+            })));
+            deliver(retry.serial, state(2, 2));
+            resize.await.unwrap();
+            assert!(!link.lease().owns_viewport());
+
+            let mut tap = link.claim(7);
+            assert!(futures::poll!(&mut tap).is_pending());
+            let claim = read();
+            assert!(matches!(claim.pdu, Pdu::ClaimClientViewport(_)));
+            deliver(claim.serial, state(1, 3));
+            assert!(tap.await.unwrap());
+            assert!(link.lease().owns_viewport());
+        });
+    }
 
     #[test]
     fn shutdown_releases_a_dial_waiter_that_still_holds_the_link() {

@@ -591,43 +591,7 @@ impl WsLink {
     /// position, say) is retried as the bare grid: the hand-over matters
     /// more than the geometry.
     pub async fn claim(&self, tab_id: TabId) -> Result<bool> {
-        let viewport = self
-            .0
-            .lease
-            .borrow()
-            .claim_viewport()
-            .ok_or_else(|| anyhow!("no viewport has been reported yet"))?;
-        let (viewport, state) = match self.claim_with(tab_id, viewport.clone()).await {
-            Ok(state) => (viewport, state),
-            Err(err) if matches!(viewport, codec::ClientViewport::Native { .. }) => {
-                log::warn!("pane-by-pane claim refused, claiming the grid: {err:#}");
-                let grid = codec::ClientViewport::CellGrid { size: viewport.size() };
-                let state = self.claim_with(tab_id, grid.clone()).await?;
-                (grid, state)
-            }
-            Err(err) => return Err(err),
-        };
-        let mut lease = self.0.lease.borrow_mut();
-        // A claim is also what the server remembers as this page's report.
-        lease.reported_viewport = Some(viewport);
-        lease.apply_viewport(&state);
-        Ok(lease.owns_viewport())
-    }
-
-    async fn claim_with(
-        &self,
-        tab_id: TabId,
-        viewport: codec::ClientViewport,
-    ) -> Result<codec::ClientViewportState> {
-        thinkterm_session::host::request(
-            self,
-            Pdu::ClaimClientViewport(codec::ClaimClientViewport { tab_id, viewport }),
-            |pdu| match pdu {
-                Pdu::ClientViewportState(state) => Ok(state),
-                other => Err(other),
-            },
-        )
-        .await
+        crate::lease::claim_viewport(self, tab_id).await
     }
 
     /// Tell the server the tab's own shape, so that a claim the server
@@ -635,29 +599,7 @@ impl WsLink {
     /// types) reshapes nothing. Sent whenever what the page would claim
     /// differs from what it last reported; inert for a follower.
     pub async fn report_viewport(&self, tab_id: TabId) -> Result<()> {
-        let viewport = {
-            let lease = self.0.lease.borrow();
-            match lease.claim_viewport() {
-                Some(v) if lease.reported_viewport.as_ref() != Some(&v) => v,
-                _ => return Ok(()),
-            }
-        };
-        let state = thinkterm_session::host::request(
-            self,
-            Pdu::SetClientViewport(codec::SetClientViewport {
-                tab_id,
-                viewport: viewport.clone(),
-            }),
-            |pdu| match pdu {
-                Pdu::ClientViewportState(state) => Ok(state),
-                other => Err(other),
-            },
-        )
-        .await?;
-        let mut lease = self.0.lease.borrow_mut();
-        lease.reported_viewport = Some(viewport);
-        lease.apply_viewport(&state);
-        Ok(())
+        crate::lease::report_viewport(self, tab_id).await
     }
 }
 

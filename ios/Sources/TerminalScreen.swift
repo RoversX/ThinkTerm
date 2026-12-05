@@ -1385,7 +1385,7 @@ struct TerminalScreen: View {
                     .allowsHitTesting(false)
             }
             TerminalComposition(overlay: model.inputOverlay)
-            if let card = model.status?.card {
+            if !connectionHeld, !connectionCovers, let card = model.status?.card {
                 takeOverCard(card)
             }
             if showLog {

@@ -1,6 +1,9 @@
-//! Who owns the tab this browser mirrors, as the server has told us. Pure,
-//! so it is tested natively; the WebSocket link keeps one and feeds it.
+//! Viewport reports, explicit claims, and the ownership state shared by
+//! the mobile SSH and browser WebSocket frontends.
 
+use crate::platform::Link;
+use anyhow::{anyhow, Result};
+use codec::Pdu;
 use std::collections::HashMap;
 use thinkterm_proto::{ClientId, TabId};
 use wezterm_term::TerminalSize;
@@ -68,6 +71,81 @@ fn same_client(a: &ClientId, b: &ClientId) -> bool {
     a.pid == b.pid && a.epoch == b.epoch && a.id == b.id
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewportUpdate {
+    Report,
+    Claim,
+}
+
+pub async fn report_viewport(link: &impl Link, tab_id: TabId) -> Result<()> {
+    update_viewport(link, tab_id, ViewportUpdate::Report).await?;
+    Ok(())
+}
+
+pub async fn claim_viewport(link: &impl Link, tab_id: TabId) -> Result<bool> {
+    update_viewport(link, tab_id, ViewportUpdate::Claim).await
+}
+
+async fn update_viewport(link: &impl Link, tab_id: TabId, update: ViewportUpdate) -> Result<bool> {
+    let mut viewport = {
+        let lease = link.lease();
+        if lease.tab_id != Some(tab_id) {
+            return Ok(false);
+        }
+        let Some(viewport) = lease.claim_viewport() else {
+            return match update {
+                ViewportUpdate::Report => Ok(false),
+                ViewportUpdate::Claim => Err(anyhow!("no viewport has been reported yet")),
+            };
+        };
+        if update == ViewportUpdate::Report && lease.reported_viewport.as_ref() == Some(&viewport) {
+            return Ok(lease.owns_viewport());
+        }
+        viewport
+    };
+    let send = |viewport| {
+        let pdu = match update {
+            ViewportUpdate::Report => {
+                Pdu::SetClientViewport(codec::SetClientViewport { tab_id, viewport })
+            }
+            ViewportUpdate::Claim => {
+                Pdu::ClaimClientViewport(codec::ClaimClientViewport { tab_id, viewport })
+            }
+        };
+        thinkterm_session::host::request(link, pdu, |pdu| match pdu {
+            Pdu::ClientViewportState(state) if state.tab_id == tab_id => Ok(state),
+            other => Err(other),
+        })
+    };
+    let generation = link.connection_generation();
+    let state = match send(viewport.clone()).await {
+        Ok(state) => state,
+        Err(err)
+            if matches!(viewport, codec::ClientViewport::Native { .. })
+                && err.downcast_ref::<thinkterm_session::host::LinkError>().is_none()
+                && link.connection_generation() == generation
+                && link.lease().tab_id == Some(tab_id) =>
+        {
+            // A split or zoom changed before the request arrived. Keep a
+            // passive report passive when retrying with the bare grid.
+            log::warn!("pane-by-pane viewport refused, retrying the grid: {err:#}");
+            viewport = codec::ClientViewport::CellGrid { size: viewport.size() };
+            send(viewport.clone()).await?
+        }
+        Err(err) => return Err(err),
+    };
+    if link.connection_generation() != generation {
+        return Ok(false);
+    }
+    let mut lease = link.lease_mut();
+    let still_shown = lease.tab_id == Some(tab_id);
+    if still_shown && lease.viewport_generations.get(&tab_id).is_none_or(|&known| state.generation >= known) {
+        lease.reported_viewport = Some(viewport);
+    }
+    lease.apply_viewport(&state);
+    Ok(still_shown && lease.owns_viewport())
+}
+
 impl Lease {
     pub fn owns_viewport(&self) -> bool {
         let Some(me) = &self.me else {
@@ -103,8 +181,9 @@ impl Lease {
     }
 
     pub fn apply_viewport(&mut self, state: &codec::ClientViewportState) {
-        // Older than what is known of the tab: its access snapshot is as
-        // old, and nothing of it is taken.
+        // Handoff is connection-wide. A reply for a tab we just left can
+        // carry a newer owner even when its geometry is no longer relevant.
+        self.apply_access(&state.access);
         let known = self.viewport_generations.get(&state.tab_id);
         if known.is_some_and(|known| state.generation < *known) {
             return;
@@ -130,7 +209,6 @@ impl Lease {
         if size.is_some() {
             self.canonical_size = size;
         }
-        self.apply_access(&state.access);
         if self.fit && !self.owns_viewport() {
             self.fit = false;
         }
@@ -261,6 +339,36 @@ mod tests {
         assert!(lease.tab_sizes.contains_key(&8), "but its size is remembered");
         lease.apply_viewport(&state(7, Some(id(1))));
         assert!(lease.owns_viewport());
+    }
+
+    #[test]
+    fn late_handoff_updates_global_owner_after_switching_tabs() {
+        let mut lease = Lease {
+            me: Some(id(1)),
+            tab_id: Some(8),
+            mode: Some(codec::FrontendAccessMode::Handoff),
+            owner: Some(id(2)),
+            canonical_size: Some(TerminalSize::default()),
+            access_generation: Some(4),
+            ..Lease::default()
+        };
+        lease.viewport_generations.insert(7, 9);
+        let before = lease.canonical_size;
+        lease.apply_viewport(&codec::ClientViewportState {
+            tab_id: 7,
+            owner: Some(id(1)),
+            canonical_size: TerminalSize { cols: 40, rows: 20, ..TerminalSize::default() },
+            view: None,
+            generation: 8,
+            access: codec::FrontendAccessState {
+                mode: codec::FrontendAccessMode::Handoff,
+                owner: Some(id(1)),
+                generation: 5,
+            },
+        });
+        assert!(lease.owns_viewport());
+        assert_eq!(lease.canonical_size, before);
+        assert_eq!(lease.viewport_generations[&7], 9);
     }
 
     #[test]
