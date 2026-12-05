@@ -1725,6 +1725,7 @@ impl Chat {
                 id: format!("worked-{turn}"),
                 after,
                 seconds: ms / 1000,
+                speed: None,
             })?;
         }
         self.since = None;

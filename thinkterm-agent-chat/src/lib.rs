@@ -216,7 +216,16 @@ pub enum Ev {
     /// (the item `after`), where the client shows it. A line of its own,
     /// not an item: a client that does not know it lets it go, where an
     /// item it did not know would cost it the whole history it came in.
-    Worked { id: String, after: String, seconds: u64 },
+    Worked {
+        id: String,
+        after: String,
+        seconds: u64,
+        /// How fast its model wrote in it, in output tokens a second, from
+        /// its first output to its last: where the agent says so (Soul) or
+        /// its bridge timed it (Pi). None from one that cannot tell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<u32>,
+    },
     /// When things said and done came about (unix seconds), by item id:
     /// said after history, for what it holds. A line of its own, as
     /// [`Ev::Worked`] is.
@@ -472,6 +481,33 @@ pub struct Usage {
     /// What it cost, in US dollars, as the agent reckons it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// Whether `input` counts the cached tokens too (as OpenAI's do), or
+    /// only those read afresh (as Anthropic's, and the bridges that take
+    /// the cached ones out): what the share of input the cache took is
+    /// reckoned against. None from a bridge that does not say, whose share
+    /// is not shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_in_input: Option<bool>,
+}
+
+impl Usage {
+    /// The share of input the cache gave, 0 to 1: none where the bridge
+    /// does not say how it counts input, or no cache was read or written
+    /// (a provider that keeps none).
+    pub fn cache_share(&self) -> Option<f32> {
+        let read = self.cache_read.unwrap_or(0);
+        let written = self.cache_write.unwrap_or(0);
+        if read == 0 && written == 0 {
+            return None;
+        }
+        let input = self.input.unwrap_or(0);
+        let all = if self.cache_in_input? {
+            input.max(read + written)
+        } else {
+            input + read + written
+        };
+        (all > 0).then(|| read as f32 / all as f32)
+    }
 }
 
 /// A command the agent takes, as typed.

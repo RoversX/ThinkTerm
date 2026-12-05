@@ -889,15 +889,25 @@ impl Chat {
             Ev::Title { title } => self.title = title,
             Ev::File { file } => self.files.push(file_view(file)),
             // Put after what it follows; with that not held, let go.
-            Ev::Worked { id, after, seconds } => {
+            Ev::Worked {
+                id,
+                after,
+                seconds,
+                speed,
+            } => {
                 self.items.retain(|item| item.id() != id);
                 if let Some(at) = self.items.iter().rposition(|item| item.id() == after) {
+                    // The seconds, and how fast its model wrote where told.
+                    let text = match speed {
+                        Some(speed) => format!("{seconds} {speed}"),
+                        None => seconds.to_string(),
+                    };
                     self.items.insert(
                         at + 1,
                         Item::Note {
                             id,
                             note: NoteKind::Worked,
-                            text: seconds.to_string(),
+                            text,
                         },
                     );
                 }
@@ -1579,6 +1589,21 @@ impl Chat {
         }
     }
 
+    /// How fast the model wrote in the last turn (`Ev::Worked`), in output
+    /// tokens a second: none where that turn did not say, not an older
+    /// turn's.
+    fn last_speed(&self) -> Option<u32> {
+        let worked = self.items.iter().rev().find_map(|item| match item {
+            Item::Note {
+                note: NoteKind::Worked,
+                text,
+                ..
+            } => Some(text),
+            _ => None,
+        })?;
+        worked.split_whitespace().nth(1)?.parse().ok()
+    }
+
     /// The ring and its sheet, once the agent has said how full it is.
     fn context_view(&self) -> Option<ContextView> {
         let context = self.context.as_ref()?;
@@ -1642,6 +1667,15 @@ impl Chat {
         stat("chat-context-output", some(totals.output));
         stat("chat-context-cache-read", some(totals.cache_read));
         stat("chat-context-cache-write", some(totals.cache_write));
+        stat("chat-context-cache-share", totals.cache_share().map(percent_of));
+        stat(
+            "chat-context-speed",
+            self.last_speed().map(|speed| {
+                let mut args = FluentArgs::new();
+                args.set("speed", speed);
+                tr_args("chat-context-speed-value", &args)
+            }),
+        );
         stat("chat-context-reasoning", some(totals.reasoning));
         stat("chat-context-cost", totals.cost.filter(|c| *c > 0.0).map(dollars));
         let limits = context.limits.iter().map(limit_view).collect();
@@ -2108,13 +2142,23 @@ impl Chat {
                         across(tr_args("chat-note-failed", &args))
                     }
                     NoteKind::Worked => {
+                        // "seconds", or "seconds speed" (`Ev::Worked`).
+                        let mut said = text.split_whitespace();
                         // A turn quicker than this is not worth a line.
-                        let seconds = text.trim().parse::<u64>().ok().filter(|&s| s >= WORKED_SAID)?;
+                        let seconds = said.next()?.parse::<u64>().ok().filter(|&s| s >= WORKED_SAID)?;
+                        let speed = said.next().and_then(|speed| speed.parse::<u32>().ok());
                         let mut args = FluentArgs::new();
                         args.set("time", duration_words(seconds));
+                        let words = match speed {
+                            Some(speed) => {
+                                args.set("speed", speed);
+                                tr_args("chat-note-worked-speed", &args)
+                            }
+                            None => tr_args("chat-note-worked", &args),
+                        };
                         Row::Note {
                             id: id.clone(),
-                            text: tr_args("chat-note-worked", &args),
+                            text: words,
                             aside: true,
                             done: self.done_at(id, seconds),
                         }
@@ -3368,6 +3412,7 @@ mod tests {
                 id: format!("w-{after}"),
                 after: after.into(),
                 seconds,
+                speed: None,
             });
         }
         // Said again, it stays one.
@@ -3375,6 +3420,7 @@ mod tests {
             id: "w-b".into(),
             after: "b".into(),
             seconds: 12,
+            speed: None,
         });
         let rows = chat.view().rows;
         // Each note right after what it follows.
@@ -3390,6 +3436,103 @@ mod tests {
         assert!(said[0].contains("12"), "{said:?}");
         assert!(said[1].contains('1') && said[1].contains('5'), "{said:?}");
         assert!(said[2].contains('1') && said[2].contains('2'), "{said:?}");
+    }
+
+    #[test]
+    fn a_turn_says_how_fast_its_model_wrote_where_told_and_again_once_told() {
+        let mut chat = Chat::new(1, "soul");
+        chat.apply(Ev::History {
+            items: vec![Item::Text {
+                id: "a".into(),
+                text: "done".into(),
+            }],
+            more: false,
+            reset: true,
+        });
+        let note = |chat: &Chat| {
+            chat.view()
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Note { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        chat.apply(Ev::Worked {
+            id: "w".into(),
+            after: "a".into(),
+            seconds: 12,
+            speed: None,
+        });
+        let before = note(&chat);
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].contains("58"), "{before:?}");
+        // The speed comes after the end was said: the same line, with it.
+        chat.apply(Ev::Worked {
+            id: "w".into(),
+            after: "a".into(),
+            seconds: 12,
+            speed: Some(58),
+        });
+        let after = note(&chat);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert!(after[0].contains("12") && after[0].contains("58"), "{after:?}");
+        // The context's details say it too, with how much the cache gave.
+        chat.apply(Ev::Context {
+            context: ContextInfo {
+                used: Some(1_000),
+                window: Some(100_000),
+                parts: Vec::new(),
+                compacts_at: None,
+                totals: crate::Usage {
+                    input: Some(100),
+                    cache_read: Some(300),
+                    cache_in_input: Some(false),
+                    ..Default::default()
+                },
+                limits: Vec::new(),
+            },
+        });
+        let totals: Vec<String> = chat.view().context.unwrap().totals.iter().map(|s| s.value.clone()).collect();
+        assert!(totals.iter().any(|value| value == "75%"), "{totals:?}");
+        assert!(totals.iter().any(|value| value.contains("58")), "{totals:?}");
+        // A later turn that did not say: not the older turn's speed.
+        chat.apply(Ev::Item {
+            item: Item::Text {
+                id: "b".into(),
+                text: "again".into(),
+            },
+            partial: false,
+        });
+        chat.apply(Ev::Worked {
+            id: "w2".into(),
+            after: "b".into(),
+            seconds: 20,
+            speed: None,
+        });
+        let totals: Vec<String> = chat.view().context.unwrap().totals.iter().map(|s| s.value.clone()).collect();
+        assert!(!totals.iter().any(|value| value.contains("58")), "{totals:?}");
+    }
+
+    #[test]
+    fn the_cache_share_is_said_only_where_the_bridge_says_how_it_counts() {
+        let usage = |input: u64, read: u64, written: u64, counted: Option<bool>| crate::Usage {
+            input: Some(input),
+            cache_read: Some(read).filter(|&n| n > 0),
+            cache_write: Some(written).filter(|&n| n > 0),
+            cache_in_input: counted,
+            ..Default::default()
+        };
+        // Input read afresh only (Soul, Pi): the cache on top of it.
+        assert_eq!(usage(100, 300, 100, Some(false)).cache_share(), Some(0.6));
+        // Input counting the cached ones (Codex).
+        assert_eq!(usage(9000, 4500, 0, Some(true)).cache_share(), Some(0.5));
+        // Written but not read yet: none taken from it so far.
+        assert_eq!(usage(100, 0, 400, Some(false)).cache_share(), Some(0.0));
+        // A provider with no cache, and a bridge that does not say.
+        assert_eq!(usage(100, 0, 0, Some(false)).cache_share(), None);
+        assert_eq!(usage(100, 300, 0, None).cache_share(), None);
     }
 
     #[test]
@@ -3424,11 +3567,13 @@ mod tests {
             id: "w1".into(),
             after: "a".into(),
             seconds: 169,
+            speed: None,
         });
         chat.apply(Ev::Worked {
             id: "w2".into(),
             after: "b".into(),
             seconds: 500,
+            speed: None,
         });
         let notes: Vec<(bool, Option<u64>)> = chat
             .view()
@@ -3497,7 +3642,7 @@ mod tests {
             id: "reply".into(), text: text.into(),
         })).unwrap();
         assert_eq!(chat.line_change(&chunk("first")), Some(ViewChange::Snapshot));
-        chat.apply(Ev::Worked { id: "worked".into(), after: "u".into(), seconds: 5 });
+        chat.apply(Ev::Worked { id: "worked".into(), after: "u".into(), seconds: 5, speed: None });
         assert!(chat.view().more);
         assert_eq!(chat.line_change(&chunk("first word")), Some(ViewChange::Snapshot));
         assert!(!chat.view().more);

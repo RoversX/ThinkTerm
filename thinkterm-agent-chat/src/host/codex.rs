@@ -888,6 +888,7 @@ fn turns_to_items(listed: &Value) -> Turns {
                 id,
                 after: last.id().to_string(),
                 seconds,
+                speed: None,
             });
         }
     }
@@ -1190,7 +1191,7 @@ fn handle_message(daemon: &mut Daemon, chat: &mut Chat, out: &Out, message: Valu
                         out.send(&Ev::item(note))?;
                     }
                     if let (Some(after), Some((id, seconds))) = (chat.last_item.clone(), worked_of(&params["turn"])) {
-                        out.send(&Ev::Worked { id, after, seconds })?;
+                        out.send(&Ev::Worked { id, after, seconds, speed: None })?;
                     }
                 }
                 "thread/status/changed" => {
@@ -1844,7 +1845,8 @@ mod tests {
             [Ev::Worked {
                 id: "t1-worked".into(),
                 after: "m1".into(),
-                seconds: 9
+                seconds: 9,
+                speed: None,
             }]
         );
     }

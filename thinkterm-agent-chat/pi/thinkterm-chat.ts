@@ -19,7 +19,7 @@ import * as path from "node:path";
 
 /// Raised with every change: ThinkTerm puts a newer one in place of an
 /// older one when a chat opens.
-const EXTENSION_VERSION = 12;
+const EXTENSION_VERSION = 13;
 /// 2: what is said may carry files and pictures; the model can be changed.
 /// 3: the commands the session takes are listed (`commands`), and how full
 /// its context is said (`context`).
@@ -70,6 +70,11 @@ const RUN = "thinkterm-chat";
 const DESCRIPTION_KEPT = 300;
 /// How often what Pi is writing is sent as it grows, in milliseconds.
 const WRITING_EVERY = 150;
+/// How many replies' speeds are kept (`speeds`), the newest.
+const SPEEDS_KEPT = 2000;
+/// A reply written in less time than this, from its first output to its
+/// end, is not timed: it came in a burst.
+const SPEED_TIMED_MS = 250;
 /// How long after a change the context is reckoned again, in milliseconds.
 const CONTEXT_AFTER = 400;
 /// What a picture is reckoned to take of the context, in tokens.
@@ -117,6 +122,17 @@ export default function (pi: ExtensionAPI) {
   // it worked is said after that.
   let runStarted: number | undefined;
   let lastItem: string | undefined;
+  // How fast the model wrote each reply, by when its request started
+  // (`timestamp`): when its first word, thought or call came, then its
+  // output over the time from there to its end -- the wait before it, the
+  // model reading the context, left out, as Soul reckons it. Kept while Pi
+  // runs: a turn from before then says no speed rather than a guessed one.
+  const firstOut = new Map<number, number>();
+  // The replies whose thinking came as it was written: timed with the rest.
+  // Where none came, the reasoning the provider counts in the output was
+  // written before the first word, untimed, and is left out of it.
+  const thoughtShown = new Set<number>();
+  const speeds = new Map<number, { output: number; ms: number }>();
   // Where each picture of the sessions read is, as a file, by the message
   // part it is in: worked out once (a picture is hashed to name its copy).
   const pictureFiles = new Map<string, string>();
@@ -326,7 +342,9 @@ export default function (pi: ExtensionAPI) {
       const compaction: any = pi.getSettings?.()?.compaction;
       if (window && compaction?.enabled !== false) compactsAt = window - (compaction?.reserveTokens ?? RESERVE_TOKENS);
     } catch {}
-    const totals: any = {};
+    // Pi counts input without what the cache gave (each provider's usage is
+    // made so): the share the cache took is reckoned on top of it.
+    const totals: any = { cache_in_input: false };
     for (const entry of (ctx?.sessionManager?.getBranch?.() ?? []) as any[]) {
       const spent = entry?.type === "message" && entry.message?.role === "assistant" ? entry.message.usage : undefined;
       if (!spent) continue;
@@ -656,6 +674,21 @@ export default function (pi: ExtensionAPI) {
     return reckon().items;
   }
 
+  // Output tokens a second over the replies that started at `starts`, of
+  // those timed (`speeds`): none where none was, or too short to tell.
+  function speedOf(starts: Iterable<number>): number | undefined {
+    let output = 0;
+    let ms = 0;
+    for (const at of starts) {
+      const timed = speeds.get(at);
+      if (!timed) continue;
+      output += timed.output;
+      ms += timed.ms;
+    }
+    const speed = ms > 0 && output > 0 ? Math.round(output / (ms / 1000)) : 0;
+    return speed > 0 ? speed : undefined;
+  }
+
   // The conversation as chat items, and how long each turn worked (each
   // said after its turn's last item, as a line of its own).
   function reckon(): { items: any[]; worked: any[] } {
@@ -672,11 +705,17 @@ export default function (pi: ExtensionAPI) {
     // later, nor a summary made long after).
     // Said after the turn's own last item: not after a command the person
     // ran later, nor a compaction.
-    let turn: { id: string; from: number; to: number; after?: string } | undefined;
+    let turn: { id: string; from: number; to: number; after?: string; replies: number[] } | undefined;
     let midRun = false;
     const ended = () => {
       if (turn?.after && turn.to > turn.from)
-        worked.push({ ev: "worked", id: `w-${turn.id}`, after: turn.after, seconds: Math.round((turn.to - turn.from) / 1000) });
+        worked.push({
+          ev: "worked",
+          id: `w-${turn.id}`,
+          after: turn.after,
+          seconds: Math.round((turn.to - turn.from) / 1000),
+          speed: speedOf(turn.replies),
+        });
     };
     itemTimes.clear();
     for (const entry of entries) {
@@ -691,10 +730,11 @@ export default function (pi: ExtensionAPI) {
       // Said while the agent worked (steering it): the same turn.
       if (role === "user" && !midRun) {
         ended();
-        turn = at === undefined ? undefined : { id: entry.id, from: at, to: at };
+        turn = at === undefined ? undefined : { id: entry.id, from: at, to: at, replies: [] };
       } else if ((role === "assistant" || role === "toolResult") && turn && at !== undefined) {
         turn.to = at;
       }
+      if (role === "assistant" && turn && typeof entry.message?.timestamp === "number") turn.replies.push(entry.message.timestamp);
       if (role === "assistant") midRun = entry.message?.stopReason === "toolUse";
       else if (role === "toolResult") midRun = true;
       const made = fromMessage(entry.message, entry.id, results) as any[];
@@ -731,7 +771,14 @@ export default function (pi: ExtensionAPI) {
     const from = runStarted;
     runStarted = undefined;
     if (from === undefined || !lastItem) return;
-    send({ ev: "worked", id: `w-run-${from}`, after: lastItem, seconds: Math.round((Date.now() - from) / 1000) });
+    const replies = [...speeds.keys()].filter((at) => at >= from);
+    send({
+      ev: "worked",
+      id: `w-run-${from}`,
+      after: lastItem,
+      seconds: Math.round((Date.now() - from) / 1000),
+      speed: speedOf(replies),
+    });
   }
 
   function compacted(id: string): object {
@@ -1187,6 +1234,9 @@ export default function (pi: ExtensionAPI) {
   // end (Pi settles later still, on retries and follow-ups, and says so).
   pi.on("agent_end", async (_event: any, context: any) => {
     ctx = context;
+    // A reply a failed stream never ended is not waited on past its run.
+    firstOut.clear();
+    thoughtShown.clear();
     withdraw();
     // Only where a phone may be told (a Pi in its terminal): a print or
     // json run is over, its context gone, by the time a look would come.
@@ -1227,6 +1277,12 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_update", async (event: any, context: any) => {
     ctx = context;
     const message = event?.message;
+    // Timed whether or not a phone looks on: one may come later.
+    const kind = String(event?.assistantMessageEvent?.type ?? "");
+    if (message?.role === "assistant" && typeof message.timestamp === "number" && kind.endsWith("_delta")) {
+      if (!firstOut.has(message.timestamp)) firstOut.set(message.timestamp, Date.now());
+      if (kind === "thinking_delta") thoughtShown.add(message.timestamp);
+    }
     if (!server || !clients.size || message?.role !== "assistant" || message.timestamp === undefined) return;
     writing = { id: `m${message.timestamp}`, message };
     if (writingTimer) return;
@@ -1250,6 +1306,22 @@ export default function (pi: ExtensionAPI) {
     writing = undefined;
     const message = event?.message;
     contextSoon();
+    if (message?.role === "assistant" && typeof message.timestamp === "number") {
+      const first = firstOut.get(message.timestamp);
+      const shown = thoughtShown.has(message.timestamp);
+      firstOut.delete(message.timestamp);
+      thoughtShown.delete(message.timestamp);
+      const reasoning = shown ? 0 : Number(message.usage?.reasoning ?? 0);
+      const output = Number(message.usage?.output ?? 0) - reasoning;
+      const ms = first === undefined ? 0 : Date.now() - first;
+      // One that came in a burst (a tool call's arguments whole) cannot be
+      // timed: left out rather than counted as written at once.
+      if (output > 0 && ms >= SPEED_TIMED_MS) {
+        speeds.set(message.timestamp, { output, ms });
+        // A long session's: the oldest let go.
+        if (speeds.size > SPEEDS_KEPT) speeds.delete(speeds.keys().next().value as number);
+      }
+    }
     if (!message || message.role === "toolResult") return;
     const id = `m${message.timestamp ?? Date.now()}`;
     for (const item of fromMessage(message, id)) send({ ev: "item", item });

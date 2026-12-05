@@ -95,6 +95,8 @@ impl Rollout {
             cache_write: total["cacheWriteInputTokens"].as_u64().filter(|&n| n > 0),
             reasoning: total["reasoningOutputTokens"].as_u64(),
             cost: None,
+            // Codex counts the cached tokens within input, as OpenAI does.
+            cache_in_input: Some(true),
         };
     }
 
@@ -190,6 +192,7 @@ impl Rollout {
                         cache_write: total["cache_write_input_tokens"].as_u64().filter(|&n| n > 0),
                         reasoning: total["reasoning_output_tokens"].as_u64(),
                         cost: None,
+                        cache_in_input: Some(true),
                     };
                 }
             }

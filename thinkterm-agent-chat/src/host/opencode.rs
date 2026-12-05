@@ -1151,6 +1151,9 @@ fn usage_of(tokens: &Value, cost: Option<f64>) -> Usage {
         cache_write: n(&tokens["cache"]["write"]),
         reasoning: n(&tokens["reasoning"]),
         cost,
+        // Not known for sure how OpenCode counts input against its cache:
+        // no share is said rather than a wrong one.
+        cache_in_input: None,
     }
 }
 
@@ -1677,6 +1680,7 @@ fn messages_to_items(messages: &[Value], older: Option<String>, cwd: Option<&str
                                 id: format!("{id}-worked"),
                                 after,
                                 seconds: end.saturating_sub(start) / 1000,
+                                speed: None,
                             });
                         }
                     }
@@ -2494,6 +2498,7 @@ fn handle_op(api: &Api, chat: &mut Chat, out: &Out, op: Op) -> Result<()> {
                                     id: end.id,
                                     after,
                                     seconds: end.end.saturating_sub(start) / 1000,
+                                    speed: None,
                                 });
                             }
                             chat.open_end = listed.open_end;
@@ -2736,6 +2741,7 @@ fn handle_event(api: &Api, chat: &mut Chat, out: &Out, event: &Value) -> Result<
                     id: format!("{id}-worked"),
                     after,
                     seconds: end.saturating_sub(start) / 1000,
+                    speed: None,
                 };
                 out.send(&worked)?;
                 chat.worked.push(worked);
@@ -3019,7 +3025,8 @@ mod tests {
             [Ev::Worked {
                 id: "msg_i-worked".into(),
                 after: "msg_a:text:0".into(),
-                seconds: 3
+                seconds: 3,
+                speed: None,
             }]
         );
         match &listed.items[0] {

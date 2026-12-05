@@ -200,6 +200,8 @@ fn refresh(
                     run: None,
                     newest_said: None,
                     over: None,
+                    speed: None,
+                    worked: None,
                     ledger: None,
                     title_due: None,
                 };
@@ -326,6 +328,13 @@ struct Chat {
     /// The last run whose end was taken in: its stream and the terminal
     /// both tell of it.
     over: Option<String>,
+    /// How fast the model wrote in a run, as its stream's end said it
+    /// (output tokens a second): the run's id and the speed.
+    speed: Option<(String, u32)>,
+    /// How long the last run that ended worked, as said: its id, what it
+    /// was said after, and the seconds. The speed may come after it, and
+    /// it is said again with it.
+    worked: Option<(String, String, u64)>,
     /// A connection of its own for the usage ledger, which one watching a
     /// terminal may not ask for: opened once, kept.
     ledger: Option<Gateway>,
@@ -575,14 +584,44 @@ impl Chat {
             ..
         }) = self.run.take()
         {
+            let seconds = now().saturating_sub(since);
             out.send(&Ev::Worked {
                 id: format!("{run}-worked"),
-                after,
-                seconds: now().saturating_sub(since),
+                after: after.clone(),
+                seconds,
+                speed: self.speed_of(run),
             })?;
+            self.worked = Some((run.to_owned(), after, seconds));
         }
         self.title_due = Some(Instant::now() + TITLE_AGAIN);
         self.session_changed(gw, out)
+    }
+
+    /// How fast the model wrote in `run`, where its stream's end said so.
+    fn speed_of(&self, run: &str) -> Option<u32> {
+        self.speed
+            .as_ref()
+            .filter(|(of, _)| of == run)
+            .map(|&(_, speed)| speed)
+    }
+
+    /// The stream's end said how fast the model wrote in `run` (Soul's own
+    /// figure: the provider's where it gives one, else timed from the
+    /// first output to the last). Should its end have been said already,
+    /// as the terminal can tell of it first, it is said again with it.
+    fn speed_told(&mut self, out: &Out, run: &str, speed: u32) -> Result<()> {
+        self.speed = Some((run.to_owned(), speed));
+        if let Some((of, after, seconds)) = &self.worked {
+            if of == run {
+                out.send(&Ev::Worked {
+                    id: format!("{run}-worked"),
+                    after: after.clone(),
+                    seconds: *seconds,
+                    speed: Some(speed),
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// How long until something is due: the conversation's name read again.
@@ -695,6 +734,8 @@ impl Chat {
             output: some(sum("output_tokens")),
             cache_read: some(cached),
             reasoning: some(sum("reasoning_tokens")),
+            // Taken out of input just above.
+            cache_in_input: Some(false),
             ..Default::default()
         })
     }
@@ -725,6 +766,13 @@ impl Chat {
             }
         }
         if terminal {
+            let speed = p["usage"]["output_tokens_per_second"]
+                .as_u64()
+                .and_then(|speed| u32::try_from(speed).ok())
+                .filter(|&speed| speed > 0);
+            if let Some(speed) = speed {
+                self.speed_told(out, run, speed)?;
+            }
             self.clear_stream(out)?;
             self.history(gw, out, Page::Refresh)?;
             self.run_over(gw, out, run)?;
