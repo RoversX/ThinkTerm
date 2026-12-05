@@ -688,6 +688,8 @@ struct ThemePicker: View {
 private struct PerformanceSection: View {
     @ObservedObject var history: PerformanceHistory
     @State private var copied = false
+    @State private var confirmingClear = false
+    @State private var clearFailed = false
 
     var body: some View {
         Section {
@@ -714,12 +716,27 @@ private struct PerformanceSection: View {
             } else if history.enabled {
                 Text(tr("perf.wait")).foregroundStyle(.secondary)
             }
+            Button(tr("perf.clear"), role: .destructive) { confirmingClear = true }
+                .confirmationDialog(tr("perf.clear.confirm"), isPresented: $confirmingClear, titleVisibility: .visible) {
+                    Button(tr("delete"), role: .destructive) {
+                        do {
+                            try history.clearHistory()
+                            copied = false
+                        } catch {
+                            clearFailed = true
+                        }
+                    }
+                    Button(tr("cancel"), role: .cancel) {}
+                }
         } header: {
             Text(tr("perf.title"))
         } footer: {
             Text(tr("perf.foot"))
         }
         .onAppear { history.loadHistory() }
+        .alert(tr("perf.clear.failed"), isPresented: $clearFailed) {
+            Button(tr("ok"), role: .cancel) {}
+        }
     }
 }
 

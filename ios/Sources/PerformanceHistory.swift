@@ -261,6 +261,24 @@ import UIKit
         (0...lifetime).contains(now.timeIntervalSince(time))
     }
 
+    func clearHistory() throws {
+        let url = file
+        // Delete after any queued checkpoint so it cannot restore the old samples.
+        try writer.sync {
+            do { try FileManager.default.removeItem(at: url) }
+            catch CocoaError.fileNoSuchFile { }
+        }
+        loaded = true
+        unsaved = 0
+        samples.removeAll()
+        if let timer, let sessions {
+            baseline = Reading()
+            firstInterval = true
+            beginInterval(context(sessions))
+            timer.fireDate = Date(timeIntervalSinceNow: timer.timeInterval)
+        }
+    }
+
     func setEnabled(_ value: Bool) {
         guard value != enabled else { return }
         defaults.set(value, forKey: Self.preference)
