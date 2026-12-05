@@ -225,10 +225,8 @@ pub(crate) fn over(top: LinearRgba, bottom: LinearRgba) -> LinearRgba {
 
 /// Whether a program in the thread reported that it stopped on an error.
 pub(crate) fn thread_has_errored_agent(thread_id: &str) -> bool {
-    workspace_threads::thread_workspace_name(thread_id).is_some_and(|workspace| {
-        crate::agent_status::any_agent_in_workspace(&workspace, |agent| {
-            agent.state == crate::agent_status::AgentState::Error
-        })
+    crate::agent_status::any_agent_in_thread(thread_id, |agent| {
+        agent.state == crate::agent_status::AgentState::Error
     })
 }
 

@@ -2027,10 +2027,7 @@ pub fn thread_workspace_names() -> std::collections::HashMap<WorkspaceThreadId, 
         .iter()
         .flat_map(|project| {
             project.threads.iter().map(move |thread| {
-                let workspace = thread
-                    .materialized_workspace_name
-                    .clone()
-                    .unwrap_or_else(|| workspace_name_for_thread(&project.id, &thread.id));
+                let workspace = thread.workspace_name(&project.id);
                 (thread.id.clone(), workspace)
             })
         })
@@ -2038,9 +2035,7 @@ pub fn thread_workspace_names() -> std::collections::HashMap<WorkspaceThreadId, 
 }
 
 /// The workspace `thread_id`'s terminal shows under right now — its
-/// materialized name, or the one its project derives. The window compares
-/// this against its own workspace to learn whether an action just detached
-/// the very content it is displaying.
+/// materialized name, its planned name, or the one its project derives.
 pub fn thread_workspace_name(thread_id: &str) -> Option<String> {
     let store = THREAD_STORE.lock();
     store.projects.iter().find_map(|project| {
@@ -2048,12 +2043,7 @@ pub fn thread_workspace_name(thread_id: &str) -> Option<String> {
             .threads
             .iter()
             .find(|thread| thread.id == thread_id)
-            .map(|thread| {
-                thread
-                    .materialized_workspace_name
-                    .clone()
-                    .unwrap_or_else(|| workspace_name_for_thread(&project.id, &thread.id))
-            })
+            .map(|thread| thread.workspace_name(&project.id))
     })
 }
 
@@ -2580,7 +2570,7 @@ pub fn origin_space_for_ref_workspace(host_space_id: &str, workspace: &str) -> O
 /// workspace id would otherwise leak into the UI (e.g. the Agents panel).
 pub fn thread_display_name_for_workspace(workspace: &str) -> Option<String> {
     let store = THREAD_STORE.lock();
-    let (project, thread) = project_and_thread_for_workspace(&store, workspace)?;
+    let (project, thread) = project_and_thread_for_workspace(store.projects.iter(), workspace)?;
     Some(project_thread_name(project, thread))
 }
 
@@ -2588,7 +2578,7 @@ pub fn thread_display_name_for_workspace(workspace: &str) -> Option<String> {
 /// names the CLI knows panes by. `None` for workspaces no thread claims.
 pub fn project_and_thread_names_for_workspace(workspace: &str) -> Option<(String, String)> {
     let store = THREAD_STORE.lock();
-    let (project, thread) = project_and_thread_for_workspace(&store, workspace)?;
+    let (project, thread) = project_and_thread_for_workspace(store.projects.iter(), workspace)?;
     Some((project.name.clone(), thread.name.clone()))
 }
 
@@ -2600,63 +2590,111 @@ fn project_thread_name(project: &Project, thread: &WorkspaceThread) -> String {
     }
 }
 
-/// What the Agents panel shows of a workspace's thread, from one walk of
-/// the store: its human name, as `thread_display_name_for_workspace` gives
-/// it, and a key for the machine it runs on that stays put while it does
-/// (empty for this device). `None` for workspaces no thread claims.
-pub fn thread_place_and_machine_for_workspace(workspace: &str) -> Option<(String, String)> {
-    let store = THREAD_STORE.lock();
-    let (project, thread) = project_and_thread_for_workspace(&store, workspace)?;
-    Some((
-        project_thread_name(project, thread),
-        project_machine(project, &store.spaces).key(),
-    ))
+/// The thread behind a mux window. Workspace names such as "default" are
+/// local to the server that supplied the window.
+pub(crate) struct WindowThread {
+    pub id: WorkspaceThreadId,
+    pub place: String,
+    pub machine: String,
+    /// When another connection holds this mirror's Space, its domain.
+    pub mirror_holder: Option<mux::domain::DomainId>,
 }
 
-/// What the machine a workspace's thread runs on is called, as
-/// `origin_machine_for_project` names it; `None` for this device. Reads the
-/// host list, so it is for menus rather than painting.
-pub fn machine_label_for_workspace(workspace: &str) -> Option<String> {
-    thread_machine_label(workspace).flatten()
+pub(crate) fn thread_for_window(window_id: MuxWindowId) -> Option<WindowThread> {
+    let mux = Mux::get();
+    let workspace = mux.get_window(window_id)?.get_workspace().to_owned();
+    let source = window_server_domain(window_id);
+    let lookup = |connection: Option<&str>| {
+        THREAD_STORE.lock().thread_on_connection(&workspace, connection)
+    };
+    if let Some(thread) = lookup(source.as_ref().map(|domain| domain.domain_name())) {
+        return Some(thread);
+    }
+    // Both connections mirror the panes, but only one holds the Space.
+    // Do the handshake checks outside the store lock.
+    let source = source?;
+    let server = source
+        .downcast_ref::<wezterm_client::domain::ClientDomain>()?
+        .remote_server_id()?;
+    let domains = mux.iter_domains();
+    let candidates = domains.iter().filter_map(|domain| {
+        let client = domain.downcast_ref::<wezterm_client::domain::ClientDomain>()?;
+        if domain.domain_id() == source.domain_id() || client.is_local_session_host() {
+            return None;
+        }
+        Some((domain.domain_id(), domain.domain_name(), client.remote_server_id()?))
+    });
+    thread_on_server_alias(&server, candidates, |name| lookup(Some(name)))
 }
 
-/// [`machine_label_for_workspace`], told apart from not knowing: `None`
-/// when no thread backs the workspace, `Some(None)` for this device.
-pub fn thread_machine_label(workspace: &str) -> Option<Option<String>> {
+fn thread_on_server_alias<'a>(
+    server: &str,
+    mut connections: impl Iterator<Item = (mux::domain::DomainId, &'a str, String)>,
+    lookup: impl Fn(&str) -> Option<WindowThread>,
+) -> Option<WindowThread> {
+    connections.find_map(|(id, name, candidate)| {
+        if candidate != server {
+            return None;
+        }
+        let mut thread = lookup(name)?;
+        thread.mirror_holder = Some(id);
+        Some(thread)
+    })
+}
+
+impl WorkspaceThreadStore {
+    fn thread_on_connection(
+        &self,
+        workspace: &str,
+        connection: Option<&str>,
+    ) -> Option<WindowThread> {
+        let projects = self.projects.iter().filter(|project| {
+            self.spaces.iter().any(|space| {
+                space.id == project.space_id && space.client_domain.as_deref() == connection
+            })
+        });
+        let (project, thread) = project_and_thread_for_workspace(projects, workspace)?;
+        Some(WindowThread {
+            id: thread.id.clone(),
+            place: project_thread_name(project, thread),
+            machine: project_machine(project, &self.spaces).key(),
+            mirror_holder: None,
+        })
+    }
+}
+
+/// The machine's menu label for a known thread, or None for this device.
+pub(crate) fn thread_machine_label(thread_id: &str) -> Option<Option<String>> {
     let store = THREAD_STORE.lock();
-    let (project, _) = project_and_thread_for_workspace(&store, workspace)?;
+    let project = store.projects.iter().find(|project| {
+        project.threads.iter().any(|thread| thread.id == thread_id)
+    })?;
     let (label, local) = origin_machine_for_project(project, &store.spaces);
     Some((!local).then_some(label))
 }
 
 fn project_and_thread_for_workspace<'a>(
-    store: &'a WorkspaceThreadStore,
+    mut projects: impl Iterator<Item = &'a Project>,
     workspace: &str,
 ) -> Option<(&'a Project, &'a WorkspaceThread)> {
-    store.projects.iter().find_map(|project| {
+    projects.find_map(|project| {
         project
             .threads
             .iter()
             .find(|thread| {
-                thread.materialized_workspace_name.as_deref() == Some(workspace)
+                thread.materialized_workspace_name.as_deref()
+                    .or(thread.planned_workspace_name.as_deref()) == Some(workspace)
                     || workspace_name_for_thread(&project.id, &thread.id) == workspace
             })
             .map(|thread| (project, thread))
     })
 }
 
-/// The thread backing a workspace, searched across all Spaces. Used by
-/// surfaces that list panes globally (the Agents panel) and need to jump
-/// to the owning thread.
+/// The thread backing a workspace, for notifications that carry only its name.
 pub fn thread_id_for_workspace_any(workspace: &str) -> Option<WorkspaceThreadId> {
     let store = THREAD_STORE.lock();
-    store.projects.iter().find_map(|project| {
-        project.threads.iter().find_map(|thread| {
-            let matches = thread.materialized_workspace_name.as_deref() == Some(workspace)
-                || workspace_name_for_thread(&project.id, &thread.id) == workspace;
-            matches.then(|| thread.id.clone())
-        })
-    })
+    project_and_thread_for_workspace(store.projects.iter(), workspace)
+        .map(|(_, thread)| thread.id.clone())
 }
 
 pub fn workspace_has_thread_binding(workspace: &str) -> bool {
@@ -3162,11 +3200,6 @@ pub fn run_first_in_thread(thread_id: &str, program: CommandBuilder) {
     FIRST_PROGRAMS.lock().insert(thread_id.to_string(), program);
 }
 
-fn take_first_program(workspace_name: &str) -> Option<CommandBuilder> {
-    let (_, thread_id) = parse_thread_workspace_name(workspace_name)?;
-    FIRST_PROGRAMS.lock().remove(&thread_id)
-}
-
 /// The Spaces whose terminals run on this computer, by id and name, in the
 /// sidebar's order.
 pub fn local_spaces() -> Vec<(SpaceId, String)> {
@@ -3338,14 +3371,14 @@ struct DeniedProjectFallbackRepairs {
 }
 
 impl DeniedProjectFallbackRepairs {
-    fn mark(&mut self, workspace: String) {
+    fn mark(&mut self, thread_id: String) {
         self.states
-            .entry(workspace)
+            .entry(thread_id)
             .or_insert(DeniedProjectFallbackState::Pending);
     }
 
-    fn begin(&mut self, workspace: &str) -> bool {
-        let Some(state) = self.states.get_mut(workspace) else {
+    fn begin(&mut self, thread_id: &str) -> bool {
+        let Some(state) = self.states.get_mut(thread_id) else {
             return false;
         };
         if *state != DeniedProjectFallbackState::Pending {
@@ -3355,37 +3388,37 @@ impl DeniedProjectFallbackRepairs {
         true
     }
 
-    fn complete(&mut self, workspace: &str) {
-        if self.states.get(workspace) == Some(&DeniedProjectFallbackState::Repairing) {
-            self.states.remove(workspace);
+    fn complete(&mut self, thread_id: &str) {
+        if self.states.get(thread_id) == Some(&DeniedProjectFallbackState::Repairing) {
+            self.states.remove(thread_id);
         }
     }
 
-    fn retry(&mut self, workspace: &str) {
-        if let Some(state @ DeniedProjectFallbackState::Repairing) = self.states.get_mut(workspace)
+    fn retry(&mut self, thread_id: &str) {
+        if let Some(state @ DeniedProjectFallbackState::Repairing) = self.states.get_mut(thread_id)
         {
             *state = DeniedProjectFallbackState::Pending;
         }
     }
 }
 
-pub(crate) fn mark_denied_project_fallback(workspace: String) {
-    DENIED_PROJECT_FALLBACKS.lock().mark(workspace);
+pub(crate) fn mark_denied_project_fallback(thread_id: String) {
+    DENIED_PROJECT_FALLBACKS.lock().mark(thread_id);
 }
 
-/// Claim the one repair attempt allowed for a fallback workspace.
-pub(crate) fn begin_denied_project_fallback_repair(workspace: &str) -> bool {
-    DENIED_PROJECT_FALLBACKS.lock().begin(workspace)
+/// Claim the one repair attempt allowed for a fallback thread.
+pub(crate) fn begin_denied_project_fallback_repair(thread_id: &str) -> bool {
+    DENIED_PROJECT_FALLBACKS.lock().begin(thread_id)
 }
 
 /// Remove the fallback note only after its Project terminal exists.
-pub(crate) fn complete_denied_project_fallback_repair(workspace: &str) {
-    DENIED_PROJECT_FALLBACKS.lock().complete(workspace);
+pub(crate) fn complete_denied_project_fallback_repair(thread_id: &str) {
+    DENIED_PROJECT_FALLBACKS.lock().complete(thread_id);
 }
 
 /// Make a failed or cancelled repair eligible for the next deliberate open.
-pub(crate) fn retry_denied_project_fallback_repair(workspace: &str) {
-    DENIED_PROJECT_FALLBACKS.lock().retry(workspace);
+pub(crate) fn retry_denied_project_fallback_repair(thread_id: &str) {
+    DENIED_PROJECT_FALLBACKS.lock().retry(thread_id);
 }
 
 pub fn thread_space_id(thread_id: &str) -> Option<SpaceId> {
@@ -4355,31 +4388,34 @@ fn snapshot_window_thread_layout<F>(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ThreadMaterializationOutcome {
-    AlreadyLive,
-    RemoteEnsured,
-    RestoredLayout,
-    SpawnedFresh,
+pub(crate) struct MaterializedThread {
+    pub window_id: MuxWindowId,
+    /// Only windows created here can be rolled back if opening the GUI fails.
+    pub created_here: bool,
 }
 
 pub(crate) async fn materialize_thread(
+    thread_id: &str,
     workspace_name: String,
     layout: Option<WorkspaceThreadLayoutSnapshot>,
     initial_cwd: Option<String>,
     size: TerminalSize,
-    src_window_id: Option<MuxWindowId>,
     term_config: Arc<dyn TerminalConfiguration>,
     default_domain: SpawnTabDomain,
     // Whether an unavailable Project directory should fail this call. App
     // startup passes `true` then retries with `false`: it builds the window
     // *from* this materialization, and no window is worse than the wrong cwd.
     strict_project_cwd: bool,
-) -> Result<ThreadMaterializationOutcome> {
+) -> Result<MaterializedThread> {
     wezterm_mux_server_impl::session_import::wait_for_workspace(&workspace_name).await?;
     let mux = Mux::get();
-    if !mux.iter_windows_in_workspace(&workspace_name).is_empty() {
-        return Ok(ThreadMaterializationOutcome::AlreadyLive);
+    let domain = mux.resolve_spawn_tab_domain(None, &default_domain)?;
+    let server = domain
+        .downcast_ref::<wezterm_client::domain::ClientDomain>()
+        .filter(|client| !client.is_local_session_host());
+    let connection = server.map(|_| domain.domain_name());
+    if let Some(window_id) = window_to_show_on_connection(&workspace_name, connection) {
+        return Ok(MaterializedThread { window_id, created_here: false });
     }
 
     // A remote mux owns both its ThinkTerm tree and terminal topology.  Use
@@ -4390,37 +4426,26 @@ pub(crate) async fn materialize_thread(
     // take control.  EnsureThinkTermThread creates only the missing backing
     // terminal and deliberately does not claim the frontend lease; after the
     // resync below, the opaque terminal surface can perform the real claim.
-    if let Some((_project_id, thread_id)) = parse_thread_workspace_name(&workspace_name) {
-        if let Ok(domain) = mux.resolve_spawn_tab_domain(None, &default_domain) {
-            // Not the local session host: its threads are this machine's,
-            // spawned and laid out from the local store below.
-            if let Some(client_domain) = domain
-                .downcast_ref::<wezterm_client::domain::ClientDomain>()
-                .filter(|client| !client.is_local_session_host())
-            {
-                put_thread_on_server(domain.domain_name(), &thread_id).await;
-                let response = client_domain
-                    .ensure_thinkterm_thread(Some(thread_id), size)
-                    .await
-                    .context("ensure remote ThinkTerm thread")?;
-                if response.workspace != workspace_name {
-                    anyhow::bail!(
-                        "remote selected workspace {}, expected {} for thread {}",
-                        response.workspace,
-                        workspace_name,
-                        response.thread_id
-                    );
-                }
-                if mux.iter_windows_in_workspace(&workspace_name).is_empty() {
-                    anyhow::bail!(
-                        "remote materialized thread {} but resync installed no window in {}",
-                        response.thread_id,
-                        workspace_name
-                    );
-                }
-                return Ok(ThreadMaterializationOutcome::RemoteEnsured);
-            }
+    if let Some(client_domain) = server {
+        put_thread_on_server(domain.domain_name(), thread_id).await;
+        let response = client_domain
+            .ensure_thinkterm_thread(Some(thread_id.to_owned()), size)
+            .await
+            .context("ensure remote ThinkTerm thread")?;
+        if response.thread_id != thread_id || response.workspace != workspace_name {
+            anyhow::bail!(
+                "remote selected thread {} in {}, expected {thread_id} in {workspace_name}",
+                response.thread_id,
+                response.workspace
+            );
         }
+        let window_id = window_to_show_on_connection(&workspace_name, connection)
+            .with_context(|| format!(
+                "remote materialized thread {} but resync installed no window in {}",
+                response.thread_id,
+                workspace_name
+            ))?;
+        return Ok(MaterializedThread { window_id, created_here: false });
     }
 
     // Refuse to open a Thread whose Project directory cannot be read, before
@@ -4443,20 +4468,18 @@ pub(crate) async fn materialize_thread(
     // answer. `is_plain_local()`, not "is a LocalDomain": WSL/exec/serial are
     // `LocalDomain`s whose cwd lives on another filesystem.
     let strict_cwd = if strict_project_cwd && initial_cwd.is_some() {
-        let domain = mux.resolve_spawn_tab_domain(None, &default_domain).ok();
+        let domain = Arc::clone(&domain);
         // On a worker with the probe below, not before it. On Windows
         // `is_plain_local()` resolves the WSL domain list, which shells out to
         // an uncached `wsl.exe -l -v`; on the window-thread executor that
         // freezes the UI for the subprocess on every cold materialization.
         promise::spawn::spawn_into_new_thread(move || {
-            Ok(domain.is_some_and(|domain| {
-                domain
-                    .downcast_ref::<mux::domain::LocalDomain>()
-                    .is_some_and(mux::domain::LocalDomain::is_plain_local)
-                    || domain
-                        .downcast_ref::<wezterm_client::domain::ClientDomain>()
-                        .is_some_and(|client| client.is_local_session_host())
-            }))
+            Ok(domain
+                .downcast_ref::<mux::domain::LocalDomain>()
+                .is_some_and(mux::domain::LocalDomain::is_plain_local)
+                || domain
+                    .downcast_ref::<wezterm_client::domain::ClientDomain>()
+                    .is_some_and(|client| client.is_local_session_host()))
         })
         .await
         .unwrap_or(false)
@@ -4499,11 +4522,27 @@ pub(crate) async fn materialize_thread(
         let tabs = decode_layout_tabs(&workspace_name, &layout)?;
         Some((layout, tabs))
     });
+    // A fresh client window is tagged before resync can adopt it. A saved
+    // layout chooses each pane's domain from the snapshot.
+    let origin = domain
+        .downcast_ref::<wezterm_client::domain::ClientDomain>()
+        .filter(|_| layout.is_none())
+        .map(|_| domain.domain_id());
+    let _layout_guard = layout.as_ref()
+        .map(|_| MaterializeThreadLayoutGuard::new(workspace_name.clone()));
+    let rollback_mux = Arc::clone(&mux);
+    let mut rollback =
+        MaterializeWindowsRollback::new(move |window_id| rollback_mux.kill_window(window_id));
+    // Own the window before the first fallible spawn. Its builder keeps
+    // it alive while empty, and a failure or cancellation rolls back this ID.
+    let window = mux.new_empty_window_for_domain(Some(workspace_name.clone()), None, origin);
+    let window_id = *window;
+    rollback.record(window_id);
     if let Some((layout, tabs)) = layout {
-        let guard = MaterializeThreadLayoutGuard::new(workspace_name.clone());
         materialize_layout(
-            mux,
-            workspace_name.clone(),
+            &mux,
+            window_id,
+            &workspace_name,
             layout,
             tabs,
             initial_cwd,
@@ -4511,48 +4550,8 @@ pub(crate) async fn materialize_thread(
             term_config,
         )
         .await?;
-        drop(guard);
-        rekey_restored_layout(&workspace_name);
-        Ok(ThreadMaterializationOutcome::RestoredLayout)
+        rekey_restored_layout(&mux, thread_id, window_id);
     } else {
-        // A thread whose Space lives on a mux server needs its window tagged
-        // with that domain. `spawn_tab_or_window` makes untagged windows, and
-        // the resync then binds the remote window to this one for good, so a
-        // tag missed here never appears later. Everything that asks "which
-        // server owns this window" reads that tag: font-scale persistence,
-        // re-connect focus, orphan adoption, and the frontend's
-        // local-vs-domain-owned split.
-        //
-        // Only client domains are tagged. Tagging whatever domain the pane
-        // happens to come from would mark ordinary local windows as
-        // domain-owned, which is a far worse misclassification than the one
-        // being fixed.
-        let origin = mux
-            .resolve_spawn_tab_domain(None, &default_domain)
-            .ok()
-            .and_then(|domain| {
-                domain
-                    .downcast_ref::<wezterm_client::domain::ClientDomain>()
-                    .map(|_| domain.domain_id())
-            });
-
-        // The builder carries an Activity, and that Activity is the only thing
-        // stopping a still-empty window from being pruned. Spawning into a
-        // remote domain is a round trip, so the builder has to outlive the
-        // await — dropping it early can prune the window before its first tab
-        // lands. `connect_domain_into_space` holds a `connect_activity` across
-        // its own attach+spawn for exactly this reason.
-        let tagged_window = origin.map(|domain_id| {
-            mux.new_empty_window_for_domain(Some(workspace_name.clone()), None, Some(domain_id))
-        });
-        let window_id = tagged_window.as_ref().map(|builder| **builder);
-        if let (Some(window_id), Some(domain_id)) = (window_id, origin) {
-            log::debug!(
-                "materialize_thread: window {window_id} for {workspace_name} \
-                 tagged with client domain {domain_id}"
-            );
-        }
-
         // Ask for the Project directory rather than merely preferring it:
         // the probe above only speaks for the moment it ran, and this closes
         // the gap to the actual spawn. `Some(new_default_prog())` behaves
@@ -4566,7 +4565,7 @@ pub(crate) async fn materialize_thread(
         });
         // What `thinkterm start` named for this thread, in place of the
         // shell and in the same directory.
-        let first_program = take_first_program(&workspace_name).map(|mut program| {
+        let first_program = FIRST_PROGRAMS.lock().remove(thread_id).map(|mut program| {
             program.set_require_cwd(initial_cwd.is_some() && strict_cwd);
             program
         });
@@ -4580,37 +4579,31 @@ pub(crate) async fn materialize_thread(
         } else {
             command
         };
-        let kept_key = workspace_name.clone();
-
         // Kept until the program has started: a thread whose first spawn
         // failed runs it when it is opened again.
         let named = first_program_named.then(|| command.clone()).flatten();
-        let named_workspace = workspace_name.clone();
         let spawned = mux
             .spawn_tab_or_window(
-                window_id,
+                Some(window_id),
                 default_domain,
                 command,
                 initial_cwd,
                 size,
                 None,
-                workspace_name,
+                workspace_name.clone(),
                 None,
             )
             .await;
-        drop(tagged_window);
         if let (Err(_), Some(program)) = (&spawned, named) {
-            if let Some((_, thread_id)) = parse_thread_workspace_name(&named_workspace) {
-                run_first_in_thread(&thread_id, program);
-            }
+            run_first_in_thread(thread_id, program);
         }
 
         let (_tab, pane, _window_id) = spawned.context("spawn default thread window")?;
         pane.set_config(term_config);
-        mux::kept_output::finish(&kept_key);
-        let _ = src_window_id;
-        Ok(ThreadMaterializationOutcome::SpawnedFresh)
     }
+    rollback.commit();
+    mux::kept_output::finish(&workspace_name);
+    Ok(MaterializedThread { window_id, created_here: true })
 }
 
 pub async fn materialize_thread_spawn(
@@ -4621,7 +4614,8 @@ pub async fn materialize_thread_spawn(
 ) -> Result<()> {
     wezterm_mux_server_impl::session_import::wait_for_workspace(&workspace_name).await?;
     let mux = Mux::get();
-    if !mux.iter_windows_in_workspace(&workspace_name).is_empty() {
+    // Mosh is a local client, also when a remote mux mirrors this workspace name.
+    if !windows_of_workspace_on(&workspace_name, None).is_empty() {
         return Ok(());
     }
 
@@ -4683,6 +4677,7 @@ pub(crate) fn lone_resume_name(workspace: &str) -> Option<String> {
     let thread = store
         .projects
         .iter()
+        .filter(|project| !store.is_client_domain_space(&project.space_id))
         .flat_map(|project| project.threads.iter())
         .find(|thread| {
             thread
@@ -8951,11 +8946,7 @@ impl WorkspaceThreadStore {
             .threads
             .iter()
             .find(|session| session.id == thread_id)?;
-        let workspace_name = session
-            .materialized_workspace_name
-            .clone()
-            .or_else(|| session.planned_workspace_name.clone())
-            .unwrap_or_else(|| workspace_name_for_thread(&project.id, &session.id));
+        let workspace_name = session.workspace_name(&project.id);
         let needs_materialize = !live_workspaces.iter().any(|live| live == &workspace_name);
         let project_path = if is_remote_project(project, &self.spaces) {
             project.path.clone()
@@ -8986,11 +8977,7 @@ impl WorkspaceThreadStore {
             .threads
             .iter()
             .find(|session| session.id == thread_id)?;
-        let workspace_name = session
-            .materialized_workspace_name
-            .clone()
-            .or_else(|| session.planned_workspace_name.clone())
-            .unwrap_or_else(|| workspace_name_for_thread(&project.id, &session.id));
+        let workspace_name = session.workspace_name(&project.id);
         Some(ThreadConnectionState {
             space_id: project.space_id.clone(),
             project_id: project.id.clone(),
@@ -9135,22 +9122,11 @@ impl WorkspaceThreadStore {
         true
     }
 
-    /// The layout of the Thread that restores into `workspace`, under the
-    /// name `keep_pane_output` keeps its panes' output by.
-    fn thread_layout_for_workspace_mut(
-        &mut self,
-        workspace: &str,
-    ) -> Option<&mut WorkspaceThreadLayoutSnapshot> {
+    fn thread_layout_mut(&mut self, thread_id: &str) -> Option<&mut WorkspaceThreadLayoutSnapshot> {
         self.projects
             .iter_mut()
             .flat_map(|project| project.threads.iter_mut())
-            .find(|thread| {
-                thread
-                    .materialized_workspace_name
-                    .as_deref()
-                    .or(thread.planned_workspace_name.as_deref())
-                    == Some(workspace)
-            })
+            .find(|thread| thread.id == thread_id)
             .and_then(|thread| thread.layout.as_mut())
     }
 
@@ -11120,6 +11096,14 @@ impl WorkspaceThreadStore {
 }
 
 impl WorkspaceThread {
+    fn workspace_name(&self, project_id: &str) -> String {
+        self.materialized_workspace_name
+            .as_ref()
+            .or(self.planned_workspace_name.as_ref())
+            .cloned()
+            .unwrap_or_else(|| workspace_name_for_thread(project_id, &self.id))
+    }
+
     fn new(project_id: ProjectId, name: String, workspace: Option<String>) -> Self {
         Self {
             id: new_id("thread"),
@@ -11426,19 +11410,20 @@ pub(crate) fn keep_pane_output() {
     }
     // The workspaces Threads restore into, named as the server names them,
     // and the layout each restores from.
-    let threads: HashMap<String, Option<WorkspaceThreadLayoutSnapshot>> = THREAD_STORE
-        .lock()
-        .projects
-        .iter()
-        .flat_map(|project| &project.threads)
-        .filter_map(|thread| {
-            let workspace = thread
-                .materialized_workspace_name
-                .clone()
-                .or_else(|| thread.planned_workspace_name.clone())?;
-            Some((workspace, thread.layout.clone()))
-        })
-        .collect();
+    let threads: HashMap<String, Option<WorkspaceThreadLayoutSnapshot>> = {
+        let store = THREAD_STORE.lock();
+        store.projects.iter()
+            .filter(|project| !store.is_client_domain_space(&project.space_id))
+            .flat_map(|project| &project.threads)
+            .filter_map(|thread| {
+                let workspace = thread
+                    .materialized_workspace_name
+                    .clone()
+                    .or_else(|| thread.planned_workspace_name.clone())?;
+                Some((workspace, thread.layout.clone()))
+            })
+            .collect()
+    };
     for workspace in mux.iter_workspaces() {
         let Some(layout) = threads.get(&workspace) else {
             continue;
@@ -11448,8 +11433,11 @@ pub(crate) fn keep_pane_output() {
         if is_materializing_thread_layout(&workspace) {
             continue;
         }
-        let panes = panes_under_saved_ids(&mux, &workspace, layout.as_ref());
-        mux::kept_output::save(Owner::App, &workspace, &panes);
+        let windows = windows_of_workspace_on(&workspace, None);
+        if !windows.is_empty() {
+            let panes = panes_under_saved_ids(&mux, &windows, layout.as_ref());
+            mux::kept_output::save(Owner::App, &workspace, &panes);
+        }
     }
     if threads.is_empty() {
         // Nothing known of any Thread, as when the app stopped before it
@@ -11477,7 +11465,7 @@ pub(crate) fn keep_pane_output_again() {
 /// back as one pane takes a lone record whatever its id.
 fn panes_under_saved_ids(
     mux: &Mux,
-    workspace: &str,
+    windows: &[MuxWindowId],
     layout: Option<&WorkspaceThreadLayoutSnapshot>,
 ) -> Vec<(PaneId, Arc<dyn Pane>)> {
     let saved: Option<Vec<PaneNode>> = layout
@@ -11490,16 +11478,14 @@ fn panes_under_saved_ids(
                 .collect()
         });
     let mut pairs = HashMap::new();
-    if let (Some(saved), Some(live)) = (saved, live_tabs(mux, workspace)) {
+    if let (Some(saved), Some(live)) = (saved, windows.first().and_then(|id| live_tabs(mux, *id))) {
         for (saved, live) in saved.iter().zip(&live) {
             pair_panes_by_place(saved, live, &mut pairs);
         }
     }
     if pairs.is_empty() {
-        return mux
-            .iter_windows_in_workspace(workspace)
-            .into_iter()
-            .filter_map(|window_id| {
+        return windows.iter()
+            .filter_map(|&window_id| {
                 let window = mux.get_window(window_id)?;
                 Some(window.iter().flat_map(|tab| tab.iter_all_panes()).collect::<Vec<_>>())
             })
@@ -11513,11 +11499,10 @@ fn panes_under_saved_ids(
         .collect()
 }
 
-/// The tabs of the window `workspace` shows in, as trees.
-fn live_tabs(mux: &Mux, workspace: &str) -> Option<Vec<PaneNode>> {
-    let window_id = mux.iter_windows_in_workspace(workspace).into_iter().next()?;
-    let window = mux.get_window(window_id)?;
-    Some(window.iter().map(|tab| tab.codec_pane_tree()).collect())
+/// The tabs of this window, as trees.
+fn live_tabs(mux: &Mux, window_id: MuxWindowId) -> Option<Vec<PaneNode>> {
+    let tabs: Vec<_> = mux.get_window(window_id)?.iter().cloned().collect();
+    Some(tabs.iter().map(|tab| tab.codec_pane_tree()).collect())
 }
 
 /// Pair each pane of `saved`, a tab of a saved layout, with the one standing
@@ -11552,16 +11537,15 @@ fn pair_panes_by_place(saved: &PaneNode, live: &PaneNode, pairs: &mut HashMap<Pa
     }
 }
 
-/// The layout `workspace` was just restored from, made to name the panes now
+/// The layout the thread was just restored from, made to name the panes now
 /// standing in it -- by their ids here, and in the local session server for
 /// the ones that run there -- with everything else it records left as it
 /// was. An exit keeps each pane's output under those ids; a layout still
 /// naming the panes it was restored from, as a Thread brought back at
 /// startup and not changed since does, would have the next restore ask for
 /// the run before's, and could hand one pane's output to another.
-fn rekey_restored_layout(workspace: &str) {
-    let mux = Mux::get();
-    let Some(live) = live_tabs(&mux, workspace) else {
+fn rekey_restored_layout(mux: &Mux, thread_id: &str, window_id: MuxWindowId) {
+    let Some(live) = live_tabs(mux, window_id) else {
         return;
     };
     let mut ids = vec![];
@@ -11571,7 +11555,7 @@ fn rekey_restored_layout(workspace: &str) {
     // And what each would resume with (`mux::program_resume`).
     let resume: HashMap<PaneId, String> = ids
         .iter()
-        .filter_map(|&id| Some((id, resume_record_name(&mux, id)?)))
+        .filter_map(|&id| Some((id, resume_record_name(mux, id)?)))
         .collect();
     let host_panes: HashMap<PaneId, PaneId> = ids
         .into_iter()
@@ -11586,7 +11570,7 @@ fn rekey_restored_layout(workspace: &str) {
         .collect();
     let changed = THREAD_STORE
         .lock()
-        .thread_layout_for_workspace_mut(workspace)
+        .thread_layout_mut(thread_id)
         .is_some_and(|layout| rekey_layout(layout, &live, &host_panes, &resume));
     if changed {
         schedule_workspace_thread_store_persist();
@@ -11865,24 +11849,20 @@ fn decode_layout_tabs(
 }
 
 async fn materialize_layout(
-    mux: Arc<Mux>,
-    workspace_name: String,
+    mux: &Arc<Mux>,
+    window_id: MuxWindowId,
+    workspace_name: &str,
     layout: WorkspaceThreadLayoutSnapshot,
     tabs: Vec<PaneNode>,
     initial_cwd: Option<String>,
     size: TerminalSize,
     term_config: Arc<dyn TerminalConfiguration>,
 ) -> Result<()> {
-    let rollback_mux = Arc::clone(&mux);
-    let mut rollback =
-        MaterializeWindowsRollback::new(move |window_id| rollback_mux.kill_window(window_id));
     let terminal_specs = layout
         .terminal_specs
         .iter()
         .map(|entry| (entry.pane_id, entry.spec.clone()))
         .collect::<HashMap<_, _>>();
-    let mut window_id = None;
-    let mut spawned_tabs = 0usize;
     // Only a snapshot from before strict spawns reached the server can hold
     // a silent `$HOME` fallback; a newer one saying `$HOME` means `cd ~`.
     let heal_root = if layout.strict_cwd_spawns {
@@ -11917,13 +11897,13 @@ async fn materialize_layout(
             command
         });
         let domain = first_entry
-            .map(|entry| spawn_domain_for_entry(&mux, entry, &terminal_specs, true))
+            .map(|entry| spawn_domain_for_entry(mux, entry, &terminal_specs, true))
             .unwrap_or(SpawnTabDomain::DefaultDomain);
         // What the pane showed when its terminals last stopped, if kept.
         let command = match first_entry {
             Some(entry) => kept_command(
-                &mux,
-                &workspace_name,
+                mux,
+                workspace_name,
                 entry,
                 &terminal_specs,
                 &domain,
@@ -11935,60 +11915,50 @@ async fn materialize_layout(
         let tab_size = node.root_size().unwrap_or(size);
         // A tab that began with a page begins with it again: no shell is
         // started in a page's place.
-        let (_tab, pane, win_id) =
+        let (_tab, pane, _) =
             match first_entry.and_then(|entry| page_for_entry(entry, &terminal_specs)) {
                 Some(page) => {
                     mux.spawn_page_tab(
-                        window_id,
+                        Some(window_id),
                         domain,
                         page,
                         tab_size,
                         None,
-                        workspace_name.clone(),
+                        workspace_name.to_owned(),
                     )
                     .await
                 }
                 None => {
                     mux.spawn_tab_or_window(
-                        window_id,
+                        Some(window_id),
                         domain,
                         command,
                         cwd,
                         tab_size,
                         None,
-                        workspace_name.clone(),
+                        workspace_name.to_owned(),
                         None,
                     )
                     .await
                 }
             }
             .context("spawn thread tab")?;
-        rollback.record(win_id);
         pane.set_config(Arc::clone(&term_config));
-        window_id = Some(win_id);
         restore_node(
-            Arc::clone(&mux),
+            Arc::clone(mux),
             pane.pane_id(),
             node,
             &terminal_specs,
             heal_root,
             Arc::clone(&term_config),
-            &workspace_name,
+            workspace_name,
         )
         .await?;
-        spawned_tabs += 1;
     }
 
-    if let Some(win_id) = window_id {
-        if let Some(mut window) = mux.get_window_mut(win_id) {
-            if spawned_tabs > 0 {
-                window.set_active_without_saving(layout.active_tab.min(spawned_tabs - 1));
-            }
-        }
+    if let Some(mut window) = mux.get_window_mut(window_id) {
+        window.set_active_without_saving(layout.active_tab.min(tabs.len().saturating_sub(1)));
     }
-
-    rollback.commit();
-    mux::kept_output::finish(&workspace_name);
     Ok(())
 }
 
@@ -12925,8 +12895,12 @@ pub(crate) fn window_to_show_in_space_workspace(
     workspace: &str,
 ) -> Option<mux::window::WindowId> {
     let server = client_domain_for_space(space_id);
+    window_to_show_on_connection(workspace, server.as_deref())
+}
+
+fn window_to_show_on_connection(workspace: &str, connection: Option<&str>) -> Option<MuxWindowId> {
     window_to_show_among(workspace, |window_id| {
-        window_server_connection(window_id) == server
+        window_server_connection(window_id).as_deref() == connection
     })
 }
 
@@ -12939,6 +12913,14 @@ pub(crate) fn window_to_show_for_thread(
         Some(space_id) => window_to_show_in_space_workspace(&space_id, workspace),
         None => window_to_show_in_workspace(workspace),
     }
+}
+
+/// A window to return to without starting the thread again. An empty
+/// window awaiting its first tab cannot serve as a surviving terminal.
+pub(crate) fn live_window_for_thread(thread_id: &str) -> Option<MuxWindowId> {
+    let workspace = thread_workspace_name(thread_id)?;
+    let window_id = window_to_show_for_thread(thread_id, &workspace)?;
+    Mux::get().get_active_tab_for_window(window_id).map(|_| window_id)
 }
 
 /// `workspace`'s mux windows on the server `space_id`'s threads run on (see
@@ -15153,6 +15135,41 @@ mod tests {
             store.projects[0].active_thread_id.as_deref(),
             Some(thread_id.as_str())
         );
+    }
+
+    #[test]
+    fn same_named_workspaces_resolve_on_the_windows_own_connection() {
+        let mut store = test_store();
+        let connections = [Some("server-a"), None, Some("server-b")];
+        let mut ids = Vec::new();
+        for connection in connections {
+            let space_id = store.create_space_record_for_domain(
+                "Example".to_string(),
+                connection.map(str::to_owned),
+            );
+            let mut project = default_project_for_space(&space_id);
+            let thread =
+                WorkspaceThread::new(project.id.clone(), "main".into(), Some("default".into()));
+            ids.push(thread.id.clone());
+            project.threads = vec![thread];
+            store.projects.push(project);
+        }
+        for (connection, expected) in connections.iter().zip(&ids) {
+            let thread = store.thread_on_connection("default", *connection).unwrap();
+            assert_eq!(&thread.id, expected);
+        }
+        assert!(store.thread_on_connection("default", Some("server-c")).is_none());
+        // A second connection to server-b sees server-b's thread even
+        // though server-a's identically named workspace is first.
+        let holders = [
+            (14, "server-a", "runtime-a".into()),
+            (19, "server-b", "runtime-b".into()),
+        ];
+        let lookup = |name: &str| store.thread_on_connection("default", Some(name));
+        let thread = thread_on_server_alias("runtime-b", holders.iter().cloned(), lookup).unwrap();
+        assert_eq!(thread.id, ids[2]);
+        assert_eq!(thread.mirror_holder, Some(19));
+        assert!(thread_on_server_alias("runtime-c", holders.iter().cloned(), lookup).is_none());
     }
 
     #[test]
@@ -21423,6 +21440,173 @@ mod kept_output_layout_tests {
         let mut pairs: Vec<_> = pairs.into_iter().collect();
         pairs.sort();
         pairs
+    }
+
+    #[test]
+    fn rekey_only_changes_the_restored_thread_when_workspaces_share_a_name() {
+        let mut store = WorkspaceThreadStore::default();
+        let mut thread_ids = Vec::new();
+        for connection in [Some("server-a"), None] {
+            let space = store
+                .create_space_record_for_domain("Example".into(), connection.map(str::to_owned));
+            let mut project = default_project_for_space(&space);
+            let mut thread =
+                WorkspaceThread::new(project.id.clone(), "main".into(), Some("default".into()));
+            thread.layout = Some(layout(vec![PaneNode::Leaf(entry(1))], &[1]));
+            thread_ids.push(thread.id.clone());
+            project.threads = vec![thread];
+            store.projects.push(project);
+        }
+        let other_layout = store.thread_layout_mut(&thread_ids[0]).unwrap().clone();
+        let restored = store.thread_layout_mut(&thread_ids[1]).unwrap();
+        assert!(rekey_layout(
+            restored,
+            &[PaneNode::Leaf(entry(7))],
+            &HashMap::new(),
+            &HashMap::from([(7, "restored-program".into())]),
+        ));
+        assert_eq!(restored.terminal_specs[0].pane_id, 7);
+        assert_eq!(
+            restored.terminal_specs[0].spec.resume.as_deref(),
+            Some("restored-program")
+        );
+        assert_eq!(
+            *store.thread_layout_mut(&thread_ids[0]).unwrap(),
+            other_layout
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materializing_default_uses_only_the_requested_threads_windows() -> Result<()> {
+        // The mux and the persisted thread store are process-wide. Exercise
+        // their real entry points in a process with a private store.
+        const CHILD: &str = "THINKTERM_TEST_ISOLATED_MATERIALIZATION";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg(std::thread::current().name().context("missing test name")?)
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env_remove("WEZTERM_CONFIG_FILE")
+                .env_remove("WEZTERM_CONFIG_DIR")
+                .env_remove("WEZTERM_UNIX_SOCKET")
+                .env_remove("THINKTERM_UNIX_SOCKET")
+                .env_remove("WEZTERM_PANE")
+                .status()?;
+            ensure!(status.success(), "isolated materialization test failed");
+            return Ok(());
+        }
+
+        use mux::domain::{Domain, LocalDomain};
+        use wezterm_client::domain::{ClientDomain, ClientDomainConfig};
+
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(Some(Arc::new(LocalDomain::new("local")?))));
+        Mux::set_mux(&mux);
+        let remote: Arc<dyn Domain> = Arc::new(ClientDomain::new(ClientDomainConfig::Unix(
+            config::UnixDomain {
+                name: "server-a".into(),
+                socket_path: Some(config::HOME_DIR.join("unused.sock")),
+                no_serve_automatically: true,
+                ..Default::default()
+            },
+        )));
+        mux.add_domain(&remote);
+        let saved_id = 123;
+        let mut saved = layout(vec![PaneNode::Leaf(entry(saved_id))], &[saved_id]);
+        let page = thinkterm_proto::PageSpec {
+            plugin: "example".into(),
+            ..Default::default()
+        };
+        saved.terminal_specs[0].spec.page = Some(page.clone());
+        let mut store = WorkspaceThreadStore::default();
+        let mut ids = Vec::new();
+        for connection in [Some("server-a"), None] {
+            let space = store
+                .create_space_record_for_domain("Example".into(), connection.map(str::to_owned));
+            let mut project = default_project_for_space(&space);
+            let mut thread =
+                WorkspaceThread::new(project.id.clone(), "main".into(), Some("default".into()));
+            thread.layout = Some(saved.clone());
+            ids.push(thread.id.clone());
+            project.threads = vec![thread];
+            store.projects.push(project);
+        }
+        *THREAD_STORE.lock() = store;
+        let size = TerminalSize::default();
+        let open = |thread_id: &str, layout, domain| {
+            smol::block_on(materialize_thread(
+                thread_id,
+                "default".into(),
+                layout,
+                None,
+                size,
+                Arc::new(config::TermConfig::with_config(config::configuration())),
+                domain,
+                false,
+            ))
+        };
+        // Same name and shape, with the older (lower-ID) window on the server.
+        let foreign =
+            mux.new_empty_window_for_domain(Some("default".into()), None, Some(remote.domain_id()));
+        let pane: Arc<dyn Pane> = Arc::new(mux::pagepane::PagePane::new(
+            mux::pane::alloc_pane_id(),
+            remote.domain_id(),
+            size,
+            page,
+        ));
+        let tab = Arc::new(mux::tab::Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab)?;
+        mux.add_tab_to_window(&tab, *foreign)?;
+        let pending =
+            mux.new_empty_window_for_domain(Some("default".into()), None, Some(remote.domain_id()));
+
+        let restored = open(&ids[1], Some(saved.clone()), SpawnTabDomain::DefaultDomain)?;
+        let active = mux
+            .get_active_tab_for_window(restored.window_id)
+            .unwrap()
+            .get_active_pane()
+            .unwrap();
+        assert_ne!(active.pane_id(), pane.pane_id());
+        let restored_spec = &thread_layout(&ids[1]).unwrap().terminal_specs[0];
+        assert_eq!(restored_spec.pane_id, active.pane_id());
+        assert!(restored_spec.spec.resume.is_some());
+        assert_eq!(lone_resume_name("default"), restored_spec.spec.resume);
+        assert_eq!(thread_layout(&ids[0]).unwrap(), saved);
+        mux.kill_window(restored.window_id);
+        assert!(live_window_for_thread(&ids[1]).is_none());
+        assert_eq!(live_window_for_thread(&ids[0]), Some(*foreign));
+
+        // The refused first tab leaves neither a local window nor any
+        // damage to the other connection's pending spawn.
+        let mut refused = saved;
+        refused.terminal_specs[0].spec.page = Some(Default::default());
+        assert!(open(&ids[1], Some(refused), SpawnTabDomain::DefaultDomain).is_err());
+        assert_eq!(
+            mux.iter_windows_in_workspace("default"),
+            vec![*foreign, *pending]
+        );
+        mux.kill_window(*foreign);
+        mux.kill_window(*pending);
+
+        // A cold server-owned "default" goes through the ensure RPC even
+        // while a local "default" exists. This fixture has no attached server.
+        let local = mux.new_empty_window(Some("default".into()), None);
+        let err = open(&ids[0], None, SpawnTabDomain::DomainName("server-a".into()))
+            .err()
+            .context("cold server thread unexpectedly opened")?;
+        assert!(
+            err.to_string().contains("ensure remote ThinkTerm thread"),
+            "{:#}",
+            err
+        );
+        assert_eq!(mux.iter_windows_in_workspace("default"), vec![*local]);
+        Ok(())
     }
 
     #[test]

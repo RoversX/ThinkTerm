@@ -314,10 +314,7 @@ impl TermWindow {
             self.focus_thread_window(&thread_id);
             return;
         }
-        let live_workspaces = Mux::get().iter_workspaces();
-        let plan = workspace_threads::activation_plan_for_thread(&thread_id, &live_workspaces)
-            .filter(|plan| !plan.needs_materialize);
-        let Some(plan) = plan else {
+        let Some(mux_window_id) = workspace_threads::live_window_for_thread(&thread_id) else {
             // Not running. Opening it here knows everything that can take: a
             // server to connect to, a folder to ask for. It moves out once
             // it is on screen.
@@ -335,11 +332,6 @@ impl TermWindow {
                 return_to,
             });
             self.activate_workspace_thread(thread_id, window);
-            return;
-        };
-        let Some(mux_window_id) =
-            workspace_threads::window_to_show_for_thread(&thread_id, &plan.workspace_name)
-        else {
             return;
         };
         // Another window shows it, through a reference: that one has to let
@@ -363,10 +355,8 @@ impl TermWindow {
             return;
         }
         if mux_window_id == self.mux_window_id {
-            let live_workspaces = Mux::get().iter_workspaces();
             let return_to = return_to.filter(|thread_id| {
-                workspace_threads::activation_plan_for_thread(thread_id, &live_workspaces)
-                    .is_some_and(|plan| !plan.needs_materialize)
+                workspace_threads::live_window_for_thread(thread_id).is_some()
             });
             if let Some(return_to) = return_to {
                 self.activate_workspace_thread(return_to, window);
@@ -436,12 +426,10 @@ impl TermWindow {
     /// not has to open here, which only a thread of this Space can, and no
     /// server is woken for a window the person did not just ask for.
     fn can_reopen_thread_window(&self, thread_id: &str) -> bool {
-        let live_workspaces = Mux::get().iter_workspaces();
-        let running = workspace_threads::activation_plan_for_thread(thread_id, &live_workspaces)
-            .is_some_and(|plan| !plan.needs_materialize);
-        if running {
+        if workspace_threads::live_window_for_thread(thread_id).is_some() {
             return true;
         }
+        let live_workspaces = Mux::get().iter_workspaces();
         let here = workspace_threads::thread_space_id(thread_id).as_deref()
             == Some(self.active_space_id.as_str());
         let local = workspace_threads::thread_connection_state(thread_id, &live_workspaces)
@@ -1330,11 +1318,7 @@ impl TermWindow {
         let Some(window) = self.window.clone() else {
             return;
         };
-        let live_workspaces = Mux::get().iter_workspaces();
-        let still_running =
-            workspace_threads::activation_plan_for_thread(thread_id, &live_workspaces)
-                .is_some_and(|plan| !plan.needs_materialize);
-        if still_running {
+        if workspace_threads::live_window_for_thread(thread_id).is_some() {
             // Another page got there first. This one stays, and its button
             // goes to that window.
             let taken = workspace_threads::thread_workspace_name(thread_id)
@@ -1451,8 +1435,7 @@ impl TermWindow {
 
 /// The running thread's terminal, to show on the card.
 fn thread_preview(thread_id: &str) -> Option<(TabId, Arc<TerminalPreviewSnapshot>)> {
-    let workspace = workspace_threads::thread_workspace_name(thread_id)?;
-    let mux_window_id = workspace_threads::window_to_show_for_thread(thread_id, &workspace)?;
+    let mux_window_id = workspace_threads::live_window_for_thread(thread_id)?;
     let tab_id = Mux::get()
         .get_active_tab_for_window(mux_window_id)?
         .tab_id();

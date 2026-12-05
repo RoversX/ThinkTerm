@@ -141,7 +141,10 @@ fn reveal(click: NotificationClick, may_open: bool) {
                     .window
                     .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                         term_window.close_live_overview();
-                        if term_window.reveal_thread(&workspace, &window, token.clone()) {
+                        let Some(thread_id) = crate::workspace_threads::thread_id_for_workspace_any(&workspace) else {
+                            return;
+                        };
+                        if term_window.reveal_thread(thread_id, &workspace, &window, token.clone()) {
                             window.focus_with_activation_token(token.as_deref());
                         }
                     })));

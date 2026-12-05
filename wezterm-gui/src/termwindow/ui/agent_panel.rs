@@ -26,7 +26,8 @@ use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use wezterm_client::domain::FrontendRecoverySlot;
+use wezterm_client::domain::{ClientDomain, FrontendRecoverySlot};
+use wezterm_client::pane::ClientPane;
 use wezterm_font::LoadedFont;
 use window::color::LinearRgba;
 use window::{MouseEvent, MouseEventKind as WMEK, MousePress, RectF, WindowOps};
@@ -1530,7 +1531,9 @@ impl TermWindow {
             if machines.iter().any(|(key, _)| *key == agent.machine) {
                 continue;
             }
-            let label = crate::workspace_threads::machine_label_for_workspace(&agent.workspace)
+            let label = agent.thread_id.as_deref()
+                .and_then(crate::workspace_threads::thread_machine_label)
+                .flatten()
                 .filter(|_| !agent.machine.is_empty())
                 .unwrap_or_else(|| tr("menu-machine-local"));
             machines.push((agent.machine, label));
@@ -1698,29 +1701,36 @@ impl TermWindow {
         let Some((_domain, window_id, tab_id)) = mux.resolve_pane_id(pane_id) else {
             return false;
         };
-        let tab_idx = mux.get_window(window_id).and_then(|window| {
-            (0..window.len()).find(|idx| {
-                window
-                    .get_by_idx(*idx)
-                    .map(|tab| tab.tab_id() == tab_id)
-                    .unwrap_or(false)
-            })
-        });
-        if let Some(idx) = tab_idx {
-            if let Some(mut window) = mux.get_window_mut(window_id) {
-                window.save_and_then_set_active(idx);
-            }
-        }
+        let Some(thread) = crate::workspace_threads::thread_for_window(window_id) else {
+            return false;
+        };
+        // Opening the thread shows its holder's mirror. Select the same
+        // server pane in that mirror, whose local pane and tab IDs differ.
+        let (pane_id, window_id, tab_id) = if let Some(holder) = thread.mirror_holder {
+            let Some(id) = pane_in_server_mirror(&mux, pane_id, holder) else {
+                return false;
+            };
+            let Some((_, window_id, tab_id)) = mux.resolve_pane_id(id) else {
+                return false;
+            };
+            (id, window_id, tab_id)
+        } else {
+            (pane_id, window_id, tab_id)
+        };
+        let workspace = {
+            let Some(mut window) = mux.get_window_mut(window_id) else {
+                return false;
+            };
+            let Some(idx) = window.idx_by_id(tab_id) else {
+                return false;
+            };
+            window.save_and_then_set_active(idx);
+            window.get_workspace().to_string()
+        };
         if let (Some(tab), Some(pane)) = (mux.get_tab(tab_id), mux.get_pane(pane_id)) {
             tab.set_active_pane(&pane);
         }
-        let Some(workspace) = mux
-            .get_window(window_id)
-            .map(|window| window.get_workspace().to_string())
-        else {
-            return false;
-        };
-        self.reveal_thread(&workspace, context, activation_token)
+        self.reveal_thread(thread.id, &workspace, context, activation_token)
     }
 
     /// Activate the thread backing `workspace` -- the same path a
@@ -1730,14 +1740,11 @@ impl TermWindow {
     /// which comes forward itself, with `activation_token` when one came.
     pub(crate) fn reveal_thread(
         &mut self,
+        thread_id: String,
         workspace: &str,
         context: &dyn WindowOps,
         activation_token: Option<String>,
     ) -> bool {
-        let Some(thread_id) = crate::workspace_threads::thread_id_for_workspace_any(workspace)
-        else {
-            return false;
-        };
         // Only a thread of this Space (or one it references) can be
         // activated here; activate_workspace_thread's guard silently
         // drops anything else, which used to make these clicks no-ops.
@@ -1841,6 +1848,18 @@ impl TermWindow {
     }
 }
 
+fn pane_in_server_mirror(mux: &Mux, pane_id: PaneId, holder: mux::domain::DomainId) -> Option<PaneId> {
+    let pane = mux.get_pane(pane_id)?;
+    let source = pane.downcast_ref::<ClientPane>()?;
+    let server = source.created_remote_server_id()?;
+    let domain = mux.get_domain(holder)?;
+    let holder = domain.downcast_ref::<ClientDomain>()?;
+    if holder.remote_server_id().as_deref() != Some(server) {
+        return None;
+    }
+    holder.remote_to_local_pane_id(source.remote_pane_id())
+}
+
 /// The slice of a list row that is actually inside the panel.
 #[derive(Debug, PartialEq)]
 struct AgentRowBand {
@@ -1898,7 +1917,7 @@ fn group_order(
         AgentsGroupBy::Thread => (
             u8::from(agent.place.is_empty()),
             agent.place.to_lowercase(),
-            agent.workspace.clone(),
+            agent.thread_id.as_ref().unwrap_or(&agent.workspace).clone(),
         ),
         AgentsGroupBy::None => (0, String::new(), String::new()),
     }
@@ -2664,6 +2683,7 @@ mod tests {
             session_id: None,
             title: String::new(),
             window_id: None,
+            thread_id: None,
             place: String::new(),
             workspace: String::new(),
             machine: String::new(),
@@ -2715,6 +2735,7 @@ mod tests {
             session_id: None,
             title: String::new(),
             window_id: None,
+            thread_id: None,
             place: place.to_string(),
             workspace: String::new(),
             machine: String::new(),

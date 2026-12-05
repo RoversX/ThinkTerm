@@ -711,7 +711,7 @@ pub(crate) enum ContextMenuApplicationAction {
     /// Agents panel view menu: show or hide agents in this state.
     ToggleAgentsStatusFilter(crate::workspace_threads::WorkspaceThreadWorkStatus),
     /// Agents panel view menu: show or hide the agents on this machine, by
-    /// `workspace_threads::thread_place_and_machine_for_workspace`.
+    /// `workspace_threads::thread_for_window`.
     ToggleAgentsMachineFilter(String),
     SetAgentsGroupBy(crate::native_settings::AgentsGroupBy),
     SetAgentsSortBy(crate::native_settings::AgentsSortBy),
@@ -2328,10 +2328,7 @@ pub(crate) fn thread_card_agents(item_type: &UIItemType) -> Vec<crate::agent_sta
     if !crate::agent_status::enabled() {
         return Vec::new();
     }
-    let Some(workspace) = crate::workspace_threads::thread_workspace_name(thread_id) else {
-        return Vec::new();
-    };
-    crate::agent_status::agents_in_workspace(&workspace, |agent| {
+    crate::agent_status::agents_in_thread(thread_id, |agent| {
         agent.shown_state() != crate::agent_status::ShownState::Unknown
     })
 }
@@ -2345,10 +2342,8 @@ pub(crate) fn thread_has_card(item_type: &UIItemType) -> bool {
     if !crate::agent_status::enabled() {
         return false;
     }
-    crate::workspace_threads::thread_workspace_name(thread_id).is_some_and(|workspace| {
-        crate::agent_status::any_agent_in_workspace(&workspace, |agent| {
-            agent.shown_state() != crate::agent_status::ShownState::Unknown
-        })
+    crate::agent_status::any_agent_in_thread(thread_id, |agent| {
+        agent.shown_state() != crate::agent_status::ShownState::Unknown
     })
 }
 
@@ -7577,13 +7572,7 @@ impl TermWindow {
             if let Some(thread_id) =
                 crate::workspace_threads::recorded_active_thread_for_space(&self.active_space_id)
             {
-                let live_workspaces = Mux::get().iter_workspaces();
-                if crate::workspace_threads::activation_plan_for_thread(
-                    &thread_id,
-                    &live_workspaces,
-                )
-                .is_some_and(|plan| !plan.needs_materialize)
-                {
+                if crate::workspace_threads::live_window_for_thread(&thread_id).is_some() {
                     self.activate_workspace_thread(thread_id, &window);
                     return;
                 }
@@ -7853,18 +7842,10 @@ impl TermWindow {
     /// reference or server folder thread opened in place), otherwise the
     /// Space just left.
     fn place_to_return_to(&self) -> (String, Option<String>) {
-        let shown_thread = self.current_mux_workspace().and_then(|workspace| {
-            crate::workspace_threads::thread_id_for_workspace(&self.active_space_id, &workspace)
-                .or_else(|| {
-                    crate::workspace_threads::origin_space_for_ref_workspace(
-                        &self.active_space_id,
-                        &workspace,
-                    )
-                    .and_then(|_| crate::workspace_threads::thread_id_for_workspace_any(&workspace))
-                })
-        });
-        if shown_thread.is_some() {
-            return (self.active_space_id.clone(), shown_thread);
+        if let Some(thread) = crate::workspace_threads::thread_for_window(self.mux_window_id)
+            .filter(|thread| self.may_open_thread(&thread.id))
+        {
+            return (self.active_space_id.clone(), Some(thread.id));
         }
         let space_id = self
             .previous_space_id
@@ -7887,10 +7868,8 @@ impl TermWindow {
         if return_space_id == self.active_space_id {
             // Only while it is still there: activating it otherwise would
             // build it again, or ask for another server.
-            let live_workspaces = Mux::get().iter_workspaces();
             if let Some(thread_id) = return_thread_id.filter(|thread_id| {
-                crate::workspace_threads::activation_plan_for_thread(thread_id, &live_workspaces)
-                    .is_some_and(|plan| !plan.needs_materialize)
+                crate::workspace_threads::live_window_for_thread(thread_id).is_some()
             }) {
                 self.activate_workspace_thread(thread_id, window);
                 // Handed to another window that shows it: carry on below.

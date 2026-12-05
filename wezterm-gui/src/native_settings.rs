@@ -1851,7 +1851,7 @@ pub(crate) struct NativeAgentsPanelView {
     /// States hidden, as the workspace sidebar's filter keys them.
     pub(crate) hidden_statuses: Vec<String>,
     /// Machines hidden, by the key
-    /// `workspace_threads::thread_place_and_machine_for_workspace` gives.
+    /// `workspace_threads::thread_for_window` gives.
     pub(crate) hidden_machines: Vec<String>,
     pub(crate) group_by: String,
     pub(crate) sort_by: String,

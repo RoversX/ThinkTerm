@@ -989,46 +989,55 @@ impl GuiFrontEnd {
                 .ok_or_else(|| {
                     anyhow!("failed to activate thread {thread_id} for Space {space_id}")
                 })?;
-        let created_mux_window = plan.needs_materialize;
+        if let Some(window_id) =
+            crate::workspace_threads::window_to_show_for_thread(&thread_id, &plan.workspace_name)
+        {
+            return Ok((window_id, false));
+        }
 
-        if plan.needs_materialize {
-            let config = config::configuration();
-            let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi());
-            let size = config.initial_size(dpi as u32, crate::cell_pixel_dims(&config, dpi).ok());
-            let term_config: Arc<dyn wezterm_term::TerminalConfiguration> =
-                Arc::new(config::TermConfig::with_config(config.clone()));
-            let layout = crate::workspace_threads::thread_layout(&plan.thread_id);
-            let remote_spec = crate::ssh_hosts::host_spec(
-                crate::workspace_threads::remote_host_id_for_project_id(&plan.project_id),
-            );
-            let (initial_cwd, default_domain) = if let Some(spec) = remote_spec.as_ref() {
-                let domain_name = crate::ssh_hosts::ensure_ssh_domain_registered(spec)?;
-                (None, SpawnTabDomain::DomainName(domain_name))
-            } else {
-                (
-                    plan.project_path.to_str().map(|path| path.to_string()),
-                    SpawnTabDomain::DefaultDomain,
-                )
-            };
-
-            // Strict first, so a refused Project directory does not quietly
-            // become `$HOME`. If it is refused, park the problem for the window
-            // that is about to be built and materialize leniently anyway: this
-            // call is what *creates* that window, so failing here would open no
-            // window at all -- a worse outcome than the wrong directory, and
-            // one the user could not even see to fix.
-            if let Err(err) = crate::workspace_threads::materialize_thread(
-                plan.workspace_name.clone(),
-                layout.clone(),
-                initial_cwd.clone(),
-                size,
-                None,
-                term_config.clone(),
-                default_domain.clone(),
-                true,
+        let config = config::configuration();
+        let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi());
+        let size = config.initial_size(dpi as u32, crate::cell_pixel_dims(&config, dpi).ok());
+        let term_config: Arc<dyn wezterm_term::TerminalConfiguration> =
+            Arc::new(config::TermConfig::with_config(config.clone()));
+        let layout = crate::workspace_threads::thread_layout(&plan.thread_id);
+        let remote_spec = crate::ssh_hosts::host_spec(
+            crate::workspace_threads::remote_host_id_for_project_id(&plan.project_id),
+        );
+        let server = crate::workspace_threads::thread_space_id(&thread_id)
+            .and_then(|space| crate::workspace_threads::client_domain_for_space(&space));
+        let (initial_cwd, default_domain) = if let Some(name) = server {
+            (None, SpawnTabDomain::DomainName(name))
+        } else if let Some(spec) = remote_spec.as_ref() {
+            let domain_name = crate::ssh_hosts::ensure_ssh_domain_registered(spec)?;
+            (None, SpawnTabDomain::DomainName(domain_name))
+        } else {
+            (
+                plan.project_path.to_str().map(|path| path.to_string()),
+                SpawnTabDomain::DefaultDomain,
             )
-            .await
-            {
+        };
+
+        // Strict first, so a refused Project directory does not quietly
+        // become `$HOME`. If it is refused, park the problem for the window
+        // that is about to be built and materialize leniently anyway: this
+        // call is what *creates* that window, so failing here would open no
+        // window at all -- a worse outcome than the wrong directory, and
+        // one the user could not even see to fix.
+        let materialized = match crate::workspace_threads::materialize_thread(
+            &plan.thread_id,
+            plan.workspace_name.clone(),
+            layout.clone(),
+            initial_cwd.clone(),
+            size,
+            term_config.clone(),
+            default_domain.clone(),
+            true,
+        )
+        .await
+        {
+            Ok(materialized) => materialized,
+            Err(err) => {
                 let Some(failure) =
                     crate::termwindow::ui::folder_problem::ProjectRootUnavailable::from_error_chain(
                         &err,
@@ -1037,18 +1046,6 @@ impl GuiFrontEnd {
                     return Err(err);
                 };
                 log::warn!("Space {space_id} starts in the home directory: {failure}");
-                // The failed strict attempt can leave a tab-less mux window
-                // behind; the lenient retry would then report AlreadyLive and
-                // hand back a window with no tabs at all.
-                let mux = Mux::get();
-                for window_id in mux.iter_windows_in_workspace(&plan.workspace_name) {
-                    if mux
-                        .get_window(window_id)
-                        .is_some_and(|window| window.is_empty())
-                    {
-                        mux.kill_window(window_id);
-                    }
-                }
                 crate::termwindow::project_root_view::queue_project_root_problem(
                     space_id.to_string(),
                     plan.thread_id.clone(),
@@ -1058,12 +1055,12 @@ impl GuiFrontEnd {
                     ),
                     failure,
                 );
-                crate::workspace_threads::materialize_thread(
+                let fallback = crate::workspace_threads::materialize_thread(
+                    &plan.thread_id,
                     plan.workspace_name.clone(),
                     layout,
                     initial_cwd,
                     size,
-                    None,
                     term_config,
                     default_domain,
                     false,
@@ -1072,13 +1069,13 @@ impl GuiFrontEnd {
                 // What just materialized is a shell in `$HOME`, not the Thread
                 // the user asked for. Mark it so the next deliberate open adds
                 // the Project terminal instead of handing this one back.
-                crate::workspace_threads::mark_denied_project_fallback(plan.workspace_name.clone());
+                if fallback.created_here {
+                    crate::workspace_threads::mark_denied_project_fallback(plan.thread_id.clone());
+                }
+                fallback
             }
-        }
-
-        crate::workspace_threads::window_to_show_for_thread(&plan.thread_id, &plan.workspace_name)
-            .map(|window_id| (window_id, created_mux_window))
-            .ok_or_else(|| anyhow!("Space workspace {} has no mux window", plan.workspace_name))
+        };
+        Ok((materialized.window_id, materialized.created_here))
     }
 
     pub fn has_mux_window(&self, mux_window_id: MuxWindowId) -> bool {

@@ -3322,8 +3322,8 @@ impl crate::TermWindow {
                 .get_window(window_id)
                 .map(|window| window.get_workspace().to_string())
                 .unwrap_or_default();
-            let place = crate::workspace_threads::thread_place_and_machine_for_workspace(&workspace)
-                .map(|(place, _)| place)
+            let place = crate::workspace_threads::thread_for_window(window_id)
+                .map(|thread| thread.place)
                 .unwrap_or(workspace);
             let raw_title = pane.get_title();
             let title =
@@ -3456,11 +3456,8 @@ impl crate::TermWindow {
             .any(|positioned| positioned.pane.pane_id() == pane_id);
         let place = || {
             mux.resolve_pane_id(pane_id)
-                .and_then(|(_, window_id, _)| {
-                    let workspace = mux.get_window(window_id)?.get_workspace().to_string();
-                    crate::workspace_threads::thread_place_and_machine_for_workspace(&workspace)
-                })
-                .map(|(place, _)| place)
+                .and_then(|(_, window_id, _)| crate::workspace_threads::thread_for_window(window_id))
+                .map(|thread| thread.place)
                 .unwrap_or_default()
         };
         self.dynamic_status

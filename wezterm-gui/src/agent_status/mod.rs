@@ -73,8 +73,10 @@ pub(crate) struct AgentPaneStatus {
     pub place: String,
     /// The workspace the pane belongs to, as the thread store names it.
     pub workspace: String,
+    /// The owning thread on the window's connection.
+    pub thread_id: Option<String>,
     /// The machine its thread runs on, as
-    /// `workspace_threads::thread_place_and_machine_for_workspace` keys it;
+    /// `workspace_threads::thread_for_window` keys it;
     /// empty for this device. Resolved with `place`, once per snapshot.
     pub machine: String,
     /// The git worktree its directory is in, when that is on this device.
@@ -187,6 +189,8 @@ pub(crate) fn agent_panes() -> std::sync::Arc<Vec<AgentPaneStatus>> {
             }
         }
     }
+    // Resolve only windows containing agents, including misses, once per snapshot.
+    let mut threads_by_window = HashMap::new();
     let panes: Vec<AgentPaneStatus> = mux
         .iter_panes()
         .into_iter()
@@ -199,17 +203,16 @@ pub(crate) fn agent_panes() -> std::sync::Arc<Vec<AgentPaneStatus>> {
                 Some((window_id, workspace)) => (Some(*window_id), workspace.clone()),
                 None => (None, String::new()),
             };
-            let thread = if workspace.is_empty() {
-                None
-            } else {
-                crate::workspace_threads::thread_place_and_machine_for_workspace(&workspace)
-            };
+            let thread = window_id.and_then(|id| {
+                threads_by_window
+                    .entry(id)
+                    .or_insert_with(|| crate::workspace_threads::thread_for_window(id))
+                    .as_ref()
+            });
             // Only this device's own files can say which worktree it is in:
             // for a thread of this device, with no ssh or mosh in front, in
             // a shell that does not report another machine.
-            let here = thread
-                .as_ref()
-                .is_some_and(|(_, machine)| machine.is_empty())
+            let here = thread.is_some_and(|thread| thread.machine.is_empty())
                 && !pane.foreground_program().is_some_and(|program| {
                     mux::foreground_program::is_remote_session_client(&program)
                 })
@@ -223,10 +226,9 @@ pub(crate) fn agent_panes() -> std::sync::Arc<Vec<AgentPaneStatus>> {
             } else {
                 None
             };
-            let (place, machine) = match thread {
-                Some(thread) => thread,
-                None if workspace.is_empty() => (String::new(), String::new()),
-                None => (workspace.clone(), String::new()),
+            let (thread_id, place, machine) = match thread {
+                Some(thread) => (Some(thread.id.clone()), thread.place.clone(), thread.machine.clone()),
+                None => (None, workspace.clone(), String::new()),
             };
             let raw_title = pane.get_title();
             let title =
@@ -244,6 +246,7 @@ pub(crate) fn agent_panes() -> std::sync::Arc<Vec<AgentPaneStatus>> {
                 title,
                 window_id,
                 place,
+                thread_id,
                 workspace,
                 machine,
                 worktree,
@@ -259,31 +262,32 @@ pub(crate) fn agent_panes() -> std::sync::Arc<Vec<AgentPaneStatus>> {
     panes
 }
 
-/// The agents running in one workspace -- one thread's panes -- that
-/// `keep` accepts, in display order. Served from the panel snapshot, and
-/// only those kept are copied.
-pub(crate) fn agents_in_workspace(
-    workspace: &str,
-    keep: impl Fn(&AgentPaneStatus) -> bool,
-) -> Vec<AgentPaneStatus> {
-    let mut agents: Vec<AgentPaneStatus> = agent_panes()
+/// The agents that match a sidebar row, in display order.
+fn matching_agents(keep: impl Fn(&AgentPaneStatus) -> bool) -> Vec<AgentPaneStatus> {
+    let mut agents: Vec<_> = agent_panes()
         .iter()
-        .filter(|agent| agent.workspace == workspace && keep(agent))
+        .filter(|agent| keep(agent))
         .cloned()
         .collect();
     sort_for_display(&mut agents);
     agents
 }
 
-/// Whether some agent in a workspace satisfies `test`, copying nothing:
-/// asked per sidebar row per frame.
-pub(crate) fn any_agent_in_workspace(
-    workspace: &str,
+pub(crate) fn agents_in_thread(
+    thread_id: &str,
+    keep: impl Fn(&AgentPaneStatus) -> bool,
+) -> Vec<AgentPaneStatus> {
+    matching_agents(|agent| agent.thread_id.as_deref() == Some(thread_id) && keep(agent))
+}
+
+/// Asked on pointer moves and while painting; avoid copying the snapshot.
+pub(crate) fn any_agent_in_thread(
+    thread_id: &str,
     test: impl Fn(&AgentPaneStatus) -> bool,
 ) -> bool {
     agent_panes()
         .iter()
-        .any(|agent| agent.workspace == workspace && test(agent))
+        .any(|agent| agent.thread_id.as_deref() == Some(thread_id) && test(agent))
 }
 
 /// Whether a pane holds a finished or failed result its program reported
@@ -380,11 +384,15 @@ pub(crate) fn report_said(
 /// an error before a wait before a finished result. For the bell's list and
 /// the system notification; `None` when no program in it said anything.
 pub(crate) fn thread_reason(thread_id: &str) -> Option<String> {
-    workspace_reason(&crate::workspace_threads::thread_workspace_name(thread_id)?)
+    reason_for_agents(|agent| agent.thread_id.as_deref() == Some(thread_id))
 }
 
 /// [`thread_reason`], for the thread a workspace backs.
 pub(crate) fn workspace_reason(workspace: &str) -> Option<String> {
+    reason_for_agents(|agent| agent.workspace == workspace)
+}
+
+fn reason_for_agents(keep: impl Fn(&AgentPaneStatus) -> bool) -> Option<String> {
     /// Long enough for a command line, short enough for a menu.
     const MAX_CHARS: usize = 80;
     let rank = |agent: &AgentPaneStatus| match agent.shown_state() {
@@ -396,7 +404,7 @@ pub(crate) fn workspace_reason(workspace: &str) -> Option<String> {
     // The most pressing agent that said something: one that did not --
     // waiting by the look of its screen alone -- must not silence another
     // that did.
-    let mut agents = agents_in_workspace(workspace, |agent| rank(agent) < 3);
+    let mut agents = matching_agents(|agent| keep(agent) && rank(agent) < 3);
     agents.sort_by_key(|agent| rank(agent));
     let reason = agents.iter().find_map(reason_line)?;
     Some(if reason.chars().count() > MAX_CHARS {
@@ -830,6 +838,7 @@ mod tests {
             session_id: None,
             title: String::new(),
             window_id: None,
+            thread_id: None,
             place: place.to_string(),
             workspace: String::new(),
             machine: String::new(),

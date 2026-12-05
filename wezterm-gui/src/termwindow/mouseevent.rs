@@ -86,33 +86,33 @@ fn discard_blocked_pointer_release(
 /// Returns an in-flight startup-fallback repair to the pending state if its
 /// detached future is cancelled before it can report an outcome.
 struct DeniedProjectFallbackRepair {
-    workspace: Option<String>,
+    thread_id: Option<String>,
 }
 
 impl DeniedProjectFallbackRepair {
-    fn begin(workspace: String) -> Option<Self> {
-        crate::workspace_threads::begin_denied_project_fallback_repair(&workspace).then_some(Self {
-            workspace: Some(workspace),
+    fn begin(thread_id: String) -> Option<Self> {
+        crate::workspace_threads::begin_denied_project_fallback_repair(&thread_id).then(|| Self {
+            thread_id: Some(thread_id),
         })
     }
 
     fn complete(mut self) {
-        if let Some(workspace) = self.workspace.take() {
-            crate::workspace_threads::complete_denied_project_fallback_repair(&workspace);
+        if let Some(thread_id) = self.thread_id.take() {
+            crate::workspace_threads::complete_denied_project_fallback_repair(&thread_id);
         }
     }
 
     fn retry(mut self) {
-        if let Some(workspace) = self.workspace.take() {
-            crate::workspace_threads::retry_denied_project_fallback_repair(&workspace);
+        if let Some(thread_id) = self.thread_id.take() {
+            crate::workspace_threads::retry_denied_project_fallback_repair(&thread_id);
         }
     }
 }
 
 impl Drop for DeniedProjectFallbackRepair {
     fn drop(&mut self) {
-        if let Some(workspace) = self.workspace.take() {
-            crate::workspace_threads::retry_denied_project_fallback_repair(&workspace);
+        if let Some(thread_id) = self.thread_id.take() {
+            crate::workspace_threads::retry_denied_project_fallback_repair(&thread_id);
         }
     }
 }
@@ -8088,8 +8088,10 @@ impl super::TermWindow {
             return;
         };
 
-        if !plan.needs_materialize {
-            self.adopt_thread_workspace_in_this_window(&thread_id, &plan.workspace_name);
+        // A same-named workspace on another server cannot satisfy this activation.
+        if !plan.needs_materialize
+            && self.adopt_thread_workspace_in_this_window(&thread_id, &plan.workspace_name)
+        {
             self.land_remote_open_on_active_pane();
             // This workspace may be live only because startup fell back to a
             // `$HOME` shell for a refused Project; add the terminal that was
@@ -8320,11 +8322,11 @@ impl super::TermWindow {
         let completion_workspace = workspace_name.clone();
         promise::spawn::spawn(async move {
             let result = crate::workspace_threads::materialize_thread(
+                &problem_thread_id,
                 workspace_name,
                 layout,
                 initial_cwd,
                 size,
-                None,
                 term_config,
                 default_domain,
                 true,
@@ -8378,12 +8380,12 @@ impl super::TermWindow {
         let Some(cwd) = project_path.to_str().map(str::to_string) else {
             return;
         };
-        let mux = Mux::get();
-        let Some(mux_window_id) = mux.iter_windows_in_workspace(&workspace).into_iter().next()
-        else {
+        let Some(repair) = DeniedProjectFallbackRepair::begin(thread_id.clone()) else {
             return;
         };
-        let Some(repair) = DeniedProjectFallbackRepair::begin(workspace.clone()) else {
+        let Some(mux_window_id) =
+            crate::workspace_threads::window_to_show_for_thread(&thread_id, &workspace)
+        else {
             return;
         };
         let display_name = crate::workspace_threads::thread_display_name(&project_id, &thread_id);
@@ -8447,7 +8449,7 @@ impl super::TermWindow {
         thread_id: String,
         space_id: String,
         workspace_name: String,
-        result: anyhow::Result<crate::workspace_threads::ThreadMaterializationOutcome>,
+        result: anyhow::Result<crate::workspace_threads::MaterializedThread>,
         display_name: String,
         orphan_candidate_window_id: Option<MuxWindowId>,
         workspaces_to_kill_after_adopt: Vec<crate::workspace_threads::WorkspaceToEnd>,
@@ -8493,18 +8495,6 @@ impl super::TermWindow {
             // Nothing landed, so there is nothing for the first-open claim
             // to take; leaving it armed would claim the next tab shown.
             self.remote_open_intent = None;
-            // The mux-level backstop refuses *inside* `spawn_tab_or_window`,
-            // which leaves a tab-less window behind; that would make the
-            // workspace look materialized and stop any retry.
-            let mux = Mux::get();
-            for window_id in mux.iter_windows_in_workspace(&workspace) {
-                if mux
-                    .get_window(window_id)
-                    .is_some_and(|window| window.is_empty())
-                {
-                    mux.kill_window(window_id);
-                }
-            }
             if let Some(failure) =
                 crate::termwindow::ui::folder_problem::ProjectRootUnavailable::from_error_chain(
                     &err,
@@ -8761,15 +8751,14 @@ impl super::TermWindow {
         }
 
         let materialize_workspace = workspace_name;
-        let materialize_workspace_for_error = materialize_workspace.clone();
         let materialize_window = self.window.clone();
         promise::spawn::spawn(async move {
             if let Err(err) = crate::workspace_threads::materialize_thread(
+                &plan.thread_id,
                 materialize_workspace,
                 layout,
                 None,
                 size,
-                None,
                 term_config,
                 config::keyassignment::SpawnTabDomain::DomainName(domain_name),
                 true,
@@ -8787,7 +8776,6 @@ impl super::TermWindow {
                         if !is_current {
                             return;
                         }
-                        term_window.kill_remote_connect_workspace(&materialize_workspace_for_error);
                         term_window.fail_remote_connect(view_id, &message);
                     })));
                 }
@@ -8831,9 +8819,8 @@ impl super::TermWindow {
                     .downcast_ref::<RemoteSshDomain>()
                     .map(|ssh| ssh.connection_status())
             });
-        let workspace_has_window = !Mux::get()
-            .iter_windows_in_workspace(&workspace_name)
-            .is_empty();
+        let workspace_has_window =
+            !crate::workspace_threads::windows_of_workspace_on(&workspace_name, None).is_empty();
         let can_reveal = remote_connect_can_reveal(status.as_ref(), workspace_has_window);
 
         match status {
@@ -8937,7 +8924,7 @@ impl super::TermWindow {
 
     fn kill_remote_connect_workspace(&self, workspace_name: &str) {
         let mux = Mux::get();
-        for window_id in mux.iter_windows_in_workspace(workspace_name) {
+        for window_id in crate::workspace_threads::windows_of_workspace_on(workspace_name, None) {
             mux.kill_window(window_id);
         }
     }
