@@ -842,6 +842,12 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
+      # The runner image's package lists can be older than its mirror, which
+      # then no longer holds the versions they name (uuid-dev, for 0.6.7):
+      # read afresh first, as the Linux jobs do.
+      - name: Refresh package lists
+        run: sudo apt-get update
+
       # The bindings generator is built for the runner itself.
       - name: Install system deps
         run: env CI=yes PATH=$PATH ./get-deps
