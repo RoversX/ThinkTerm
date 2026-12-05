@@ -239,6 +239,8 @@ enum SshViewAction {
     RevealPassword,
     /// Make a new SSH key on a security key, for this host.
     CreateSecurityKey,
+    /// Read the SSH keys a security key keeps, for this host.
+    LoadSecurityKeys,
     Save,
     SaveAndConnect,
     Cancel,
@@ -590,6 +592,7 @@ impl NetworkNotice {
 
 #[derive(Default, Clone)]
 struct HostForm {
+    selected_key: crate::security_key_prompt::SelectedKey,
     editing: Option<String>,
     original: Option<SshHostSpec>,
     fields: [TextInputState; FIELD_COUNT],
@@ -615,6 +618,16 @@ struct HostForm {
     /// way the host itself never goes; it is not saved until a network is
     /// picked here.
     route_error: Option<String>,
+}
+
+impl HostForm {
+    fn apply_selected_key(&mut self) -> bool {
+        let Some(path) = self.selected_key.lock().take() else {
+            return false;
+        };
+        self.fields[FIELD_IDENTITY].set_text_end(crate::security_key_prompt::display_path(&path));
+        true
+    }
 }
 
 /// How the host list fades out at its ends: towards each end it goes on
@@ -982,6 +995,7 @@ impl SshHostsView {
         let advanced_open = !options.is_empty();
         self.form_generation += 1;
         self.form = Some(HostForm {
+            selected_key: Default::default(),
             editing: Some(project_id.to_string()),
             original: Some(spec),
             fields,
@@ -1506,19 +1520,21 @@ impl SshHostsView {
                 ContentViewResponse::Redraw
             }
             SshViewAction::CreateSecurityKey => {
-                let host = self
-                    .form
-                    .as_ref()
-                    .map(|form| {
-                        let name = form.fields[FIELD_NAME].text().trim().to_string();
-                        if name.is_empty() {
-                            form.fields[FIELD_HOST].text().trim().to_string()
-                        } else {
-                            name
-                        }
-                    })
-                    .unwrap_or_default();
-                crate::security_key_prompt::create_key(host, self.form_generation as u64);
+                if let Some(form) = &self.form {
+                    crate::security_key_prompt::create_key(
+                        self.form_host_label(),
+                        form.selected_key.clone(),
+                    );
+                }
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::LoadSecurityKeys => {
+                if let Some(form) = &self.form {
+                    crate::security_key_prompt::load_keys(
+                        self.form_host_label(),
+                        form.selected_key.clone(),
+                    );
+                }
                 ContentViewResponse::Redraw
             }
             SshViewAction::FocusField(n) => {
@@ -4810,22 +4826,9 @@ impl SshHostsView {
         cursor_on: bool,
         area: RectF,
     ) -> anyhow::Result<()> {
-        // A key made on a security key for this form: one at OpenSSH's
-        // default name is tried by every host, so only another names it.
-        if let Some(path) = crate::security_key_prompt::take_created(self.form_generation as u64) {
+        // An explicitly chosen identity must also be offered with IdentitiesOnly.
+        if self.form.as_mut().is_some_and(HostForm::apply_selected_key) {
             self.identity_hint = None;
-            let default = dirs_next::home_dir()
-                .map(|home| home.join(".ssh").join("id_ecdsa_sk"))
-                .is_some_and(|default| default == path);
-            if let (false, Some(form)) = (default, self.form.as_mut()) {
-                let shown = match dirs_next::home_dir()
-                    .and_then(|home| path.strip_prefix(home).ok().map(|p| p.to_path_buf()))
-                {
-                    Some(rest) => format!("~/{}", rest.display()),
-                    None => path.display().to_string(),
-                };
-                form.fields[FIELD_IDENTITY].set_text_end(shown);
-            }
         }
         let Some(form) = self.form.as_ref() else {
             return Ok(());
@@ -5318,13 +5321,24 @@ impl SshHostsView {
             y += mode_h + card_gap;
 
             // ---- Authentication
-            // The identity file field, with the button that makes a key on a
-            // security key under it.
+            // The identity file field, with the buttons that make a key on a
+            // security key, and read the keys one keeps, under it: side by
+            // side where they fit, else one under the other.
             let create_h = ctx.px(INPUT_H) * 0.8;
+            let create_label = crate::i18n::tr("ssh-create-security-key");
+            let load_label = crate::i18n::tr("ssh-load-security-keys");
+            let create_w = (ctx.measure_text_width(font, &create_label) + ctx.px(56.0)).min(inner);
+            let load_w = (ctx.measure_text_width(font, &load_label) + ctx.px(56.0)).min(inner);
+            let side_by_side = create_w + gap * 0.5 + load_w <= inner;
+            let key_buttons_h = if side_by_side {
+                create_h
+            } else {
+                create_h * 2.0 + gap * 0.5
+            };
             let auth_h = Self::inspector_card_height(
                 ctx,
                 section_h,
-                &[field_h, field_h + gap * 0.5 + create_h],
+                &[field_h, field_h + gap * 0.5 + key_buttons_h],
             );
             let mut fy = Self::paint_inspector_card(
                 ctx,
@@ -5395,25 +5409,43 @@ impl SshHostsView {
                 fy,
                 inner,
             )?;
-            let create_label = crate::i18n::tr("ssh-create-security-key");
-            let create_w = (ctx.measure_text_width(font, &create_label) + ctx.px(56.0)).min(inner);
-            let create_action = SshViewAction::CreateSecurityKey;
-            let create_state = self.button_state(create_action);
-            draw_button(
-                ctx,
-                &mut body_layers,
-                font,
-                &mut self.widgets,
-                palette,
-                ButtonSpec {
-                    label: &create_label,
-                    action: create_action,
-                    rect: rect(x + pad, fy + field_h + gap * 0.5, create_w, create_h),
-                    state: create_state,
-                    kind: WidgetKind::Button,
-                    variant: ButtonVariant::Glass,
-                },
-            )?;
+            let buttons_y = fy + field_h + gap * 0.5;
+            let (load_x, load_y) = if side_by_side {
+                (x + pad + create_w + gap * 0.5, buttons_y)
+            } else {
+                (x + pad, buttons_y + create_h + gap * 0.5)
+            };
+            for (label, action, at, width) in [
+                (
+                    &create_label,
+                    SshViewAction::CreateSecurityKey,
+                    (x + pad, buttons_y),
+                    create_w,
+                ),
+                (
+                    &load_label,
+                    SshViewAction::LoadSecurityKeys,
+                    (load_x, load_y),
+                    load_w,
+                ),
+            ] {
+                let state = self.button_state(action);
+                draw_button(
+                    ctx,
+                    &mut body_layers,
+                    font,
+                    &mut self.widgets,
+                    palette,
+                    ButtonSpec {
+                        label,
+                        action,
+                        rect: rect(at.0, at.1, width, create_h),
+                        state,
+                        kind: WidgetKind::Button,
+                        variant: ButtonVariant::Glass,
+                    },
+                )?;
+            }
             y += auth_h + card_gap;
 
             // ---- Session
@@ -5989,6 +6021,22 @@ impl SshHostsView {
             (arrows_x - ctx.px(8.0) - text_x).max(0.0),
         )?;
         Ok(y + Self::field_row_height(ctx))
+    }
+
+    /// The host the form is for, as its card names it: its name, else its
+    /// address.
+    fn form_host_label(&self) -> String {
+        self.form
+            .as_ref()
+            .map(|form| {
+                let name = form.fields[FIELD_NAME].text().trim().to_string();
+                if name.is_empty() {
+                    form.fields[FIELD_HOST].text().trim().to_string()
+                } else {
+                    name
+                }
+            })
+            .unwrap_or_default()
     }
 
     /// Which of the three visual states a button is in. "Primary" is no
@@ -8295,6 +8343,28 @@ mod tests {
     };
     use crate::ssh_hosts::{SshHostEntry, SshHostSource, SshHostSpec, SshNetwork};
     use wezterm_term::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn a_selected_security_key_only_updates_its_requesting_form() {
+        let mut owner = HostForm::default();
+        let mut other = HostForm::default();
+        let path = dirs_next::home_dir()
+            .unwrap()
+            .join(".ssh")
+            .join("id_ed25519_sk");
+        *owner.selected_key.lock() = Some(path.clone());
+        owner.options.push((
+            text_input_with("IdentitiesOnly".into()),
+            text_input_with("yes".into()),
+        ));
+        assert!(!other.apply_selected_key());
+        assert!(owner.apply_selected_key());
+        assert_eq!(
+            owner.fields[super::FIELD_IDENTITY].text(),
+            crate::security_key_prompt::display_path(&path)
+        );
+        assert!(!owner.apply_selected_key());
+    }
 
     fn spec(label: &str, host: &str) -> SshHostSpec {
         SshHostSpec {

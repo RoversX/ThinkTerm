@@ -117,6 +117,60 @@ fn a_backup_security_key_signs_in_when_the_first_is_not_plugged_in(sshd: Sshd) {
     assert_eq!(login.key, Some(LoginKey::SecurityKey(backup_path)));
 }
 
+/// Answers the PIN, and nothing else.
+struct Pin(&'static str);
+
+impl thinkterm_security_key::Prompt for Pin {
+    fn status(&mut self, _: thinkterm_security_key::PromptStatus) {}
+    fn pin(&mut self, _: Option<u32>, _: bool) -> Option<String> {
+        Some(self.0.to_string())
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[rstest]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(not(feature = "libssh-rs"), ignore)]
+fn a_key_kept_on_the_security_key_is_loaded_and_signs_in(sshd: Sshd) {
+    if !sshd_available() {
+        return;
+    }
+    // A key kept on itself needs a PIN set; signing with the others does
+    // not, so the tests beside this one go on as before.
+    let soft = soft_key().clone().with_pin("2468");
+    let platform = thinkterm_security_key::platform();
+    let made = platform
+        .enroll(
+            &thinkterm_security_key::EnrollRequest {
+                algorithm: SkAlgorithm::EcdsaP256,
+                application: "ssh:".into(),
+                resident: true,
+                verify_required: false,
+                comment: "kept".into(),
+            },
+            &mut Pin("2468"),
+        )
+        .unwrap();
+    // Another computer, with nothing but the key: what it keeps, read back.
+    let kept = platform.kept_keys(&mut Pin("2468")).unwrap();
+    let loaded = kept
+        .iter()
+        .find(|key| key.public_blob() == made.public_blob())
+        .expect("the key it keeps");
+    assert_eq!(loaded.key_handle, made.key_handle);
+    let path = tmp_key(&sshd, "id_ecdsa_sk_rk");
+    write_private(&path, &loaded.private_file());
+    authorize_only(&sshd, &loaded.public_line());
+
+    let touches = soft.touches();
+    let login = sign_in_with(sk_config(&sshd, &path), "", "security-key-kept");
+    assert_eq!(login.methods, [AuthenticationMethod::PublicKey]);
+    assert_eq!(login.key, Some(LoginKey::SecurityKey(path)));
+    assert!(soft.touches() > touches);
+}
+
 #[rstest]
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[cfg_attr(not(feature = "libssh-rs"), ignore)]

@@ -777,6 +777,47 @@ sk-card-pin-wrong = { $retries ->
 }
 sk-card-pin-wrong-plain = Code PIN incorrect
 sk-card-pin-placeholder = PIN
+sk-card-passphrase-title = Phrase de passe du fichier de clé
+sk-card-passphrase-detail = Ce fichier de clé est protégé par une phrase de passe
+sk-card-passphrase-wrong = Phrase de passe incorrecte
+sk-card-passphrase-placeholder = Phrase de passe
+sk-card-options-title = Nouvelle clé sur une clé de sécurité
+sk-card-options-plain = Un fichier de clé sur cet ordinateur, et un toucher pour se connecter
+sk-card-options-ed25519 = Ed25519 demande une clé de sécurité récente
+sk-card-options-verify = Le code PIN de la clé à chaque connexion, en plus d'un toucher
+sk-card-options-resident = Gardée sur la clé : tout ordinateur peut la charger, après le code PIN
+sk-card-options-resident-verify = Gardée sur la clé, avec son code PIN à chaque connexion
+sk-card-option-ecdsa = ECDSA
+sk-card-option-ed25519 = Ed25519
+sk-card-option-touch = Toucher
+sk-card-option-touch-pin = Toucher + PIN
+sk-card-option-file = Cet ordinateur
+sk-card-option-kept = Sur la clé
+sk-card-continue = Continuer
+sk-card-for = Pour { $host }
+sk-card-create-pin-detail = La clé demande son code PIN pour créer cette clé
+sk-card-load-insert-detail = Celle qui garde vos clés SSH
+sk-card-load-pin-detail = La clé demande son code PIN pour lister les clés qu'elle garde
+sk-card-loaded-title = { $count ->
+    [one] Une clé SSH sur cette clé de sécurité
+   *[other] { $count } clés SSH sur cette clé de sécurité
+}
+sk-card-loaded-one = Utiliser cette clé pour cet hôte ?
+sk-card-loaded-pick = Choisissez une clé pour cet hôte
+sk-card-prev-page = Précédent
+sk-card-next-page = Suivant
+sk-card-load-failed-title = Impossible de lire les clés
+sk-card-recover-title = Récupérer cette clé ?
+sk-card-recover-detail = La copie sera enregistrée sans phrase de passe. Le fichier existant est inutilisable ({ $file }).
+sk-card-recover-copy = Copier en clair
+sk-error-cannot-protect = La clé de sécurité n’a pas confirmé le niveau de protection demandé.
+sk-error-incomplete-rp = Le nom d’application SSH renvoyé est incomplet. Impossible de récupérer la clé.
+sk-error-enrollment-uncertain = La clé de sécurité a peut-être enregistré le nouvel identifiant. Chargez ses clés avant d’en créer un autre.
+sk-error-cannot-list = Cette clé de sécurité ne peut pas lister les clés qu'elle garde
+sk-error-list-needs-admin = Windows ne laisse qu'un administrateur lire les clés gardées sur une clé de sécurité : lancez ssh-keygen -K dans un terminal ouvert en administrateur
+sk-error-none-kept = Cette clé de sécurité ne garde aucune clé SSH
+sk-error-no-file-name = Plus aucun nom de fichier libre dans ~/.ssh
+ssh-load-security-keys = Charger les clés d'une clé de sécurité…
 sk-card-for-host = Connexion à { $host } · { $key }
 sk-card-cancel = Annuler
 sk-card-ok = OK

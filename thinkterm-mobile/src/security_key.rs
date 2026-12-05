@@ -27,6 +27,31 @@ pub enum SecurityKeyPurpose {
     SignIn,
     /// A new SSH key made on it.
     Create,
+    /// The SSH keys it keeps on itself, read.
+    Load,
+}
+
+/// A key a security key keeps on itself, read: its key file, which goes
+/// where a private key would, its public line, and what tells it apart
+/// from the others it keeps -- what it is for (`ssh:`, `ssh:work`) and its
+/// fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct KeptSecurityKey {
+    pub private_pem: String,
+    pub public_line: String,
+    pub application: String,
+    pub fingerprint: String,
+}
+
+/// What a new key on a security key is made as.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct SecurityKeyOptions {
+    /// Ed25519 rather than ECDSA: newer keys only.
+    pub ed25519: bool,
+    /// The PIN at every sign-in, not only a touch.
+    pub verify_required: bool,
+    /// Kept on the security key itself, so another device can load it.
+    pub resident: bool,
 }
 
 /// Why a security key did not sign or make a key, as the person reads it.
@@ -39,7 +64,15 @@ pub enum SecurityKeyFailure {
     PinBlocked,
     PinAuthBlocked,
     Unsupported,
+    /// It cannot protect a key it keeps, or one that needs its PIN.
+    CannotProtect,
+    /// It cannot list the keys it keeps.
+    CannotList,
+    /// It keeps no SSH keys.
+    NoneKept,
     Other { message: String },
+    IncompleteRpId,
+    EnrollmentUncertain,
 }
 
 /// Where a sign-in goes, as the host list has it: the sheet names the
@@ -219,6 +252,11 @@ impl Prompt for SheetPrompt {
             KeyError::PinBlocked => SecurityKeyFailure::PinBlocked,
             KeyError::PinAuthBlocked => SecurityKeyFailure::PinAuthBlocked,
             KeyError::UnsupportedAlgorithm => SecurityKeyFailure::Unsupported,
+            KeyError::CannotProtect => SecurityKeyFailure::CannotProtect,
+            KeyError::CannotList => SecurityKeyFailure::CannotList,
+            KeyError::NoneKept => SecurityKeyFailure::NoneKept,
+            KeyError::IncompleteRpId => SecurityKeyFailure::IncompleteRpId,
+            KeyError::EnrollmentUncertain => SecurityKeyFailure::EnrollmentUncertain,
             other => SecurityKeyFailure::Other {
                 message: other.to_string(),
             },
@@ -291,12 +329,19 @@ pub(crate) fn sign(key: &SkKey, message: &[u8], target: &SecurityKeyTarget, key_
 /// private key would, and its public line. Blocks while the person plugs
 /// the key in and touches it: not for the main thread.
 #[uniffi::export]
-pub fn create_security_key(comment: String) -> Option<crate::SshKeyPair> {
+pub fn create_security_key(
+    comment: String,
+    options: SecurityKeyOptions,
+) -> Option<crate::SshKeyPair> {
     let request = EnrollRequest {
-        algorithm: SkAlgorithm::EcdsaP256,
+        algorithm: if options.ed25519 {
+            SkAlgorithm::Ed25519
+        } else {
+            SkAlgorithm::EcdsaP256
+        },
         application: "ssh:".into(),
-        resident: false,
-        verify_required: false,
+        resident: options.resident,
+        verify_required: options.verify_required,
         comment,
     };
     let key = with_key(SecurityKeyPurpose::Create, None, "", |platform, prompt| {
@@ -309,9 +354,63 @@ pub fn create_security_key(comment: String) -> Option<crate::SshKeyPair> {
     })
 }
 
+/// The SSH keys the security key keeps on itself, as `ssh-keygen -K`
+/// reads them, after its PIN: each a key file, which goes where a private
+/// key would, and its public line. None where it keeps none, or failed --
+/// the sheet says which. Blocks while the person holds the key to the
+/// phone: not for the main thread.
+#[uniffi::export]
+pub fn load_security_keys() -> Vec<KeptSecurityKey> {
+    let keys = with_key(SecurityKeyPurpose::Load, None, "", |platform, prompt| {
+        let keys = platform.kept_keys(prompt)?;
+        if keys.is_empty() {
+            return Err(KeyError::NoneKept);
+        }
+        Ok(keys)
+    });
+    keys.unwrap_or_default()
+        .into_iter()
+        .map(|key| KeptSecurityKey {
+            private_pem: key.private_file(),
+            public_line: key.public_line(),
+            application: key.application.clone(),
+            fingerprint: key.fingerprint(),
+        })
+        .collect()
+}
+
 /// The security key credential in `pem`, if it is a security key's file.
 pub(crate) fn parse(pem: &str) -> Option<SkKey> {
     thinkterm_security_key::parse_private_file(pem).ok()
+}
+
+/// The security key credential in `pem`, opened with `passphrase` if the
+/// file is kept under one: `None` when `pem` is no security key's file,
+/// an error when it is one that will not open.
+pub(crate) fn read(pem: &str, passphrase: Option<&str>) -> Option<anyhow::Result<SkKey>> {
+    use thinkterm_security_key::KeyFileError;
+    let passphrase = passphrase.filter(|p| !p.is_empty());
+    match thinkterm_security_key::parse_private_file_with(pem, passphrase) {
+        Ok(key) => Some(Ok(key)),
+        // Not in the words a security key's failure is told in: the key
+        // is not what to see to.
+        Err(KeyFileError::Encrypted) => Some(Err(anyhow::anyhow!(
+            "the key file is kept under a passphrase: enter it as the host's key passphrase"
+        ))),
+        Err(KeyFileError::WrongPassphrase) => {
+            Some(Err(anyhow::anyhow!("wrong passphrase for the key file")))
+        }
+        // A security key's file this cannot open (sealed with `-Z`, say):
+        // said as it is, not tried as an ordinary key's.
+        Err(err) if public_of(pem).is_some() => Some(Err(anyhow::anyhow!("{err}"))),
+        Err(_) => None,
+    }
+}
+
+/// The public key of the security key file `pem`, read without its
+/// passphrase, should it be kept under one.
+pub(crate) fn public_of(pem: &str) -> Option<SkKey> {
+    thinkterm_security_key::public_of_private_file(pem)
 }
 
 /// Signs a sign-in's data with a security key, for russh.
@@ -382,6 +481,29 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use thinkterm_security_key::soft::SoftKey;
+
+    #[test]
+    fn the_host_editor_and_signer_agree_on_an_imported_key() {
+        let key = SkKey {
+            algorithm: SkAlgorithm::Ed25519,
+            public: vec![0x11; 32],
+            application: "ssh:".into(),
+            flags: 1,
+            key_handle: vec![42; 16],
+            comment: "work".into(),
+        };
+        let pem = key.private_file();
+        assert_eq!(
+            crate::ssh_public_line(pem.clone(), None, "work".into()),
+            Some(key.public_line())
+        );
+        assert_eq!(read(&pem, None).unwrap().unwrap(), key);
+        // One Base64 group of the outer public key's 0x11 bytes.
+        let damaged = pem.replacen("ERER", "EhER", 1);
+        assert_ne!(damaged, pem);
+        assert!(crate::ssh_public_line(damaged.clone(), None, "work".into()).is_none());
+        assert!(read(&damaged, None).unwrap().is_err());
+    }
 
     /// A shell whose person cancels the sheet as soon as it is up.
     struct Cancels(Arc<AtomicUsize>);

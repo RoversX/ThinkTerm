@@ -7,6 +7,7 @@
 use crate::keyfile::SkKey;
 use crate::wire::{Reader, Writer};
 use crate::KeyError;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +24,12 @@ const MAX_MESSAGE: usize = 256 * 1024;
 /// A security key credential and the file it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentKey {
+    /// Only its public key while `locked`.
     pub key: SkKey,
     pub path: PathBuf,
+    /// The file is kept under a passphrase, which the signer asks for: its
+    /// public key is offered meanwhile, read from outside the encryption.
+    pub locked: bool,
 }
 
 /// Signs `data` with an agent key, asking the person whatever that takes.
@@ -160,6 +165,7 @@ fn write_message(stream: &mut UnixStream, message: &[u8]) -> io::Result<()> {
 struct Upstream<'a> {
     path: Option<&'a Path>,
     stream: Option<UnixStream>,
+    offered: Option<HashSet<Vec<u8>>>,
 }
 
 impl Upstream<'_> {
@@ -175,8 +181,31 @@ impl Upstream<'_> {
             .flatten();
         if answer.is_none() {
             self.stream = None;
+            self.offered = None;
         }
         answer
+    }
+
+    fn identities(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let Some(identities) = self
+            .ask(&[REQUEST_IDENTITIES])
+            .and_then(|answer| parse_identities(&answer))
+        else {
+            self.offered = None;
+            return Vec::new();
+        };
+        self.offered = Some(identities.iter().map(|(blob, _)| blob.clone()).collect());
+        identities
+    }
+
+    fn offered(&mut self, blob: &[u8]) -> bool {
+        // A client may sign on a fresh connection without listing first.
+        if self.offered.is_none() {
+            self.identities();
+        }
+        self.offered
+            .as_ref()
+            .is_some_and(|keys| keys.contains(blob))
     }
 }
 
@@ -184,6 +213,7 @@ fn serve(mut client: UnixStream, keys: &[AgentKey], upstream: Option<&Path>, sig
     let mut upstream = Upstream {
         path: upstream,
         stream: None,
+        offered: None,
     };
     while let Ok(Some(message)) = read_message(&mut client) {
         let answer = answer(&message, keys, &mut upstream, signer);
@@ -193,24 +223,33 @@ fn serve(mut client: UnixStream, keys: &[AgentKey], upstream: Option<&Path>, sig
     }
 }
 
+/// libssh can stop after the first signing failure. Prefer confirmed
+/// credentials, retaining configuration order among unknown ones. When
+/// every token is absent, keep the keys so signing can prompt for one.
+fn local_identities(
+    keys: &[AgentKey],
+    mut holds: impl FnMut(&SkKey) -> Option<bool>,
+) -> Vec<&AgentKey> {
+    let mut candidates: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            let held = if key.locked { None } else { holds(&key.key) };
+            (key, held)
+        })
+        .collect();
+    if candidates.iter().any(|(_, held)| *held != Some(false)) {
+        candidates.retain(|(_, held)| *held != Some(false));
+    }
+    candidates.sort_by_key(|(_, held)| *held != Some(true));
+    candidates.into_iter().map(|(key, _)| key).collect()
+}
+
 fn answer(message: &[u8], keys: &[AgentKey], upstream: &mut Upstream, signer: &Signer) -> Vec<u8> {
     match message[0] {
         REQUEST_IDENTITIES => {
-            let mut identities: Vec<(Vec<u8>, Vec<u8>)> = upstream
-                .ask(message)
-                .and_then(|answer| parse_identities(&answer))
-                .unwrap_or_default();
-            // Only those a key plugged in holds, where one holds any:
-            // libssh gives up on the agent at the first key that cannot
-            // sign, so a backup key listed after one not plugged in would
-            // never be asked.
+            let mut identities = upstream.identities();
             let platform = crate::platform();
-            let held: Vec<Option<bool>> = keys.iter().map(|key| platform.holds(&key.key)).collect();
-            let any_held = held.contains(&Some(true));
-            for (key, held) in keys.iter().zip(held) {
-                if any_held && held == Some(false) {
-                    continue;
-                }
+            for key in local_identities(keys, |key| platform.holds(key)) {
                 let blob = key.key.public_blob();
                 if !identities.iter().any(|(have, _)| *have == blob) {
                     let comment = key.path.display().to_string();
@@ -229,7 +268,21 @@ fn answer(message: &[u8], keys: &[AgentKey], upstream: &mut Upstream, signer: &S
             let (Ok(blob), Ok(data)) = (reader.string(), reader.string()) else {
                 return vec![FAILURE];
             };
-            match keys.iter().find(|key| key.key.public_blob() == blob) {
+            // An open file's credential before a locked copy of it; and a
+            // locked one the person's own agent holds -- opened there
+            // already -- is its to sign with, no passphrase asked.
+            let ours = keys
+                .iter()
+                .filter(|key| key.key.public_blob() == blob)
+                .min_by_key(|key| key.locked);
+            if ours.is_none_or(|key| key.locked) && upstream.offered(blob) {
+                if let Some(answer) = upstream.ask(message) {
+                    if answer.first() == Some(&SIGN_RESPONSE) {
+                        return answer;
+                    }
+                }
+            }
+            match ours {
                 Some(key) => match signer(key, data) {
                     Ok(signature) => Writer::new().u8(SIGN_RESPONSE).string(signature).finish(),
                     Err(err) => {
@@ -237,7 +290,7 @@ fn answer(message: &[u8], keys: &[AgentKey], upstream: &mut Upstream, signer: &S
                         vec![FAILURE]
                     }
                 },
-                None => upstream.ask(message).unwrap_or_else(|| vec![FAILURE]),
+                None => vec![FAILURE],
             }
         }
         _ => upstream.ask(message).unwrap_or_else(|| vec![FAILURE]),
@@ -279,6 +332,7 @@ mod tests {
                 comment: String::new(),
             },
             path: PathBuf::from(format!("/keys/{tag}")),
+            locked: false,
         }
     }
 
@@ -286,6 +340,141 @@ mod tests {
         let mut stream = UnixStream::connect(socket).unwrap();
         write_message(&mut stream, message).unwrap();
         read_message(&mut stream).unwrap().unwrap()
+    }
+
+    /// The person's own agent, holding `held` alone, and how many signing
+    /// requests it received (including any it could not answer).
+    fn upstream_holding(held: Vec<u8>) -> (tempfile::TempDir, PathBuf, Arc<Mutex<u32>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent");
+        let listener = UnixListener::bind(&path).unwrap();
+        let signed = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&signed);
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let mut client = client.unwrap();
+                while let Ok(Some(message)) = read_message(&mut client) {
+                    let answer = match message[0] {
+                        REQUEST_IDENTITIES => Writer::new()
+                            .u8(IDENTITIES_ANSWER)
+                            .u32(1)
+                            .string(&held)
+                            .string("theirs")
+                            .finish(),
+                        SIGN_REQUEST => {
+                            *counted.lock().unwrap() += 1;
+                            if Reader::new(&message[1..]).string().ok() == Some(&held[..]) {
+                                Writer::new().u8(SIGN_RESPONSE).string("their sig").finish()
+                            } else {
+                                vec![FAILURE]
+                            }
+                        }
+                        _ => vec![FAILURE],
+                    };
+                    write_message(&mut client, &answer).unwrap();
+                }
+            }
+        });
+        (dir, path, signed)
+    }
+
+    fn sign_request(blob: &[u8]) -> Vec<u8> {
+        Writer::new()
+            .u8(SIGN_REQUEST)
+            .string(blob)
+            .string("data")
+            .u32(0)
+            .finish()
+    }
+
+    #[test]
+    fn a_locked_file_the_persons_agent_holds_is_its_to_sign_with() {
+        let mut locked = sk(7);
+        locked.locked = true;
+        let other_locked = AgentKey {
+            path: PathBuf::from("/keys/8"),
+            ..{
+                let mut key = sk(8);
+                key.locked = true;
+                key
+            }
+        };
+        let (_dir, upstream, upstream_signed) = upstream_holding(locked.key.public_blob());
+        let signed = Arc::new(Mutex::new(vec![]));
+        let record = Arc::clone(&signed);
+        let agent = SessionAgent::start(
+            vec![locked.clone(), other_locked.clone()],
+            Some(upstream),
+            Arc::new(move |key: &AgentKey, _: &[u8]| {
+                record.lock().unwrap().push(key.path.clone());
+                Ok(b"our sig".to_vec())
+            }),
+        )
+        .unwrap();
+        // Opened in the person's agent already: no passphrase asked here.
+        let answer = ask(agent.socket(), &sign_request(&locked.key.public_blob()));
+        assert_eq!(
+            answer,
+            Writer::new().u8(SIGN_RESPONSE).string("their sig").finish()
+        );
+        assert_eq!(*upstream_signed.lock().unwrap(), 1);
+        assert!(signed.lock().unwrap().is_empty());
+        // One it does not hold is opened here.
+        let answer = ask(
+            agent.socket(),
+            &sign_request(&other_locked.key.public_blob()),
+        );
+        assert_eq!(
+            answer,
+            Writer::new().u8(SIGN_RESPONSE).string("our sig").finish()
+        );
+        assert_eq!(*signed.lock().unwrap(), [PathBuf::from("/keys/8")]);
+        assert_eq!(*upstream_signed.lock().unwrap(), 1);
+        assert_eq!(ask(agent.socket(), &sign_request(b"unknown")), [FAILURE]);
+        assert_eq!(*upstream_signed.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn an_open_file_signs_before_a_locked_copy_of_it() {
+        let mut locked = sk(3);
+        locked.locked = true;
+        locked.path = PathBuf::from("/keys/locked");
+        let open = sk(3);
+        let signed = Arc::new(Mutex::new(vec![]));
+        let record = Arc::clone(&signed);
+        let agent = SessionAgent::start(
+            vec![locked, open],
+            None,
+            Arc::new(move |key: &AgentKey, _: &[u8]| {
+                record.lock().unwrap().push((key.path.clone(), key.locked));
+                Ok(b"our sig".to_vec())
+            }),
+        )
+        .unwrap();
+        ask(agent.socket(), &sign_request(&sk(3).key.public_blob()));
+        assert_eq!(*signed.lock().unwrap(), [(PathBuf::from("/keys/3"), false)]);
+    }
+
+    #[test]
+    fn configuration_order_breaks_ties_when_presence_is_unknown() {
+        let keys = [
+            AgentKey {
+                locked: true,
+                ..sk(1)
+            },
+            sk(2),
+            sk(3),
+        ];
+        assert_eq!(
+            local_identities(&keys, |_| None),
+            [&keys[0], &keys[1], &keys[2]]
+        );
+        let offered = local_identities(&keys, |key| Some(key == &keys[2].key));
+        assert_eq!(offered, [&keys[2], &keys[0]]);
+        assert_eq!(
+            local_identities(&keys[1..], |_| Some(false)),
+            [&keys[1], &keys[2]]
+        );
     }
 
     #[test]

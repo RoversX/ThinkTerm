@@ -777,6 +777,47 @@ sk-card-pin-wrong = { $retries ->
 }
 sk-card-pin-wrong-plain = Falsche PIN
 sk-card-pin-placeholder = PIN
+sk-card-passphrase-title = Passphrase der Schlüsseldatei
+sk-card-passphrase-detail = Diese Schlüsseldatei ist mit einer Passphrase geschützt
+sk-card-passphrase-wrong = Falsche Passphrase
+sk-card-passphrase-placeholder = Passphrase
+sk-card-options-title = Neuer Schlüssel auf einem Sicherheitsschlüssel
+sk-card-options-plain = Eine Schlüsseldatei auf diesem Computer, zum Anmelden eine Berührung
+sk-card-options-ed25519 = Ed25519 braucht einen neueren Sicherheitsschlüssel
+sk-card-options-verify = Bei jeder Anmeldung die PIN des Schlüssels und eine Berührung
+sk-card-options-resident = Auf dem Schlüssel: jeder Computer kann ihn nach der PIN laden
+sk-card-options-resident-verify = Auf dem Schlüssel, und bei jeder Anmeldung seine PIN
+sk-card-option-ecdsa = ECDSA
+sk-card-option-ed25519 = Ed25519
+sk-card-option-touch = Berührung
+sk-card-option-touch-pin = Berührung + PIN
+sk-card-option-file = Dieser Computer
+sk-card-option-kept = Auf dem Schlüssel
+sk-card-continue = Weiter
+sk-card-for = Für { $host }
+sk-card-create-pin-detail = Der Schlüssel braucht seine PIN, um diesen Schlüssel zu erstellen
+sk-card-load-insert-detail = Den, der deine SSH-Schlüssel enthält
+sk-card-load-pin-detail = Der Schlüssel braucht seine PIN, um seine Schlüssel aufzulisten
+sk-card-loaded-title = { $count ->
+    [one] Ein SSH-Schlüssel auf diesem Sicherheitsschlüssel
+   *[other] { $count } SSH-Schlüssel auf diesem Sicherheitsschlüssel
+}
+sk-card-loaded-one = Diesen Schlüssel für den Host verwenden?
+sk-card-loaded-pick = Wähle einen Schlüssel für diesen Host
+sk-card-prev-page = Zurück
+sk-card-next-page = Weiter
+sk-card-load-failed-title = Die Schlüssel ließen sich nicht lesen
+sk-card-recover-title = Schlüssel wiederherstellen?
+sk-card-recover-detail = Die Kopie wird ohne Passphrase gespeichert. Die vorhandene Schlüsseldatei ist nicht nutzbar ({ $file }).
+sk-card-recover-copy = Kopie im Klartext
+sk-error-cannot-protect = Der Sicherheitsschlüssel hat den geforderten Schutz nicht bestätigt.
+sk-error-incomplete-rp = Der zurückgegebene SSH-Anwendungsname ist unvollständig. Der Schlüssel kann nicht wiederhergestellt werden.
+sk-error-enrollment-uncertain = Der Sicherheitsschlüssel hat den neuen Zugang möglicherweise gespeichert. Lade zuerst die gespeicherten Schlüssel, bevor du einen weiteren erstellst.
+sk-error-cannot-list = Dieser Sicherheitsschlüssel kann seine gespeicherten Schlüssel nicht auflisten
+sk-error-list-needs-admin = Windows lässt nur Administratoren die auf einem Sicherheitsschlüssel gespeicherten Schlüssel lesen: führe ssh-keygen -K in einem als Administrator geöffneten Terminal aus
+sk-error-none-kept = Auf diesem Sicherheitsschlüssel sind keine SSH-Schlüssel gespeichert
+sk-error-no-file-name = Kein freier Dateiname mehr in ~/.ssh
+ssh-load-security-keys = Schlüssel von einem Sicherheitsschlüssel laden…
 sk-card-for-host = Anmeldung bei { $host } · { $key }
 sk-card-cancel = Abbrechen
 sk-card-ok = OK

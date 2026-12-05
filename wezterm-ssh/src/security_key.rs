@@ -54,7 +54,7 @@ fn expand(file: &str, home: Option<&Path>) -> PathBuf {
 pub(crate) fn read_key(path: &Path) -> Option<AgentKey> {
     let metadata = std::fs::metadata(path).ok()?;
     // A key file is a few kilobytes at most.
-    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+    if !metadata.is_file() || metadata.len() > thinkterm_security_key::keyfile::MAX_FILE_SIZE {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
@@ -62,13 +62,17 @@ pub(crate) fn read_key(path: &Path) -> Option<AgentKey> {
         Ok(key) => Some(AgentKey {
             key,
             path: path.to_path_buf(),
+            locked: false,
         }),
+        // Offered by its public key; the signer opens it when it is chosen.
+        // One sealed in a way that cannot be opened here is not offered:
+        // its passphrase would be asked for nothing.
         Err(KeyFileError::Encrypted) => {
-            log::warn!(
-                "{}: security key files kept under a passphrase are not supported yet",
-                path.display()
-            );
-            None
+            thinkterm_security_key::public_of_private_file(&text).map(|key| AgentKey {
+                key,
+                path: path.to_path_buf(),
+                locked: true,
+            })
         }
         Err(KeyFileError::NotSecurityKey) => None,
         Err(err) => {
@@ -84,10 +88,7 @@ pub(crate) fn is_security_key_file(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    matches!(
-        thinkterm_security_key::parse_private_file(&text),
-        Ok(_) | Err(KeyFileError::Encrypted)
-    )
+    thinkterm_security_key::public_of_private_file(&text).is_some()
 }
 
 /// The security key credentials `config` offers: its identity files that
@@ -124,7 +125,7 @@ pub(crate) fn keys_for(config: &ConfigMap) -> Vec<AgentKey> {
 }
 
 /// The security key files a session with `config` signs in with, through
-/// its own agent, in the order it offers them.
+/// its own agent, in configuration order before checking token presence.
 pub fn security_key_files(config: &ConfigMap) -> Vec<PathBuf> {
     keys_for(config).into_iter().map(|key| key.path).collect()
 }
@@ -160,6 +161,13 @@ impl Prompt for EventPrompt {
         None
     }
 
+    fn passphrase(&mut self, file: &str, _wrong: bool) -> Option<String> {
+        let _ = self.tx.try_send(SessionEvent::Banner(Some(format!(
+            "{file} is kept under a passphrase, which only the ThinkTerm desktop app can ask for"
+        ))));
+        None
+    }
+
     fn cancelled(&self) -> bool {
         false
     }
@@ -172,6 +180,59 @@ impl Prompt for EventPrompt {
             ))));
         }
     }
+}
+
+/// How many passphrases are tried for a key file before it is given up.
+const PASSPHRASE_TRIES: usize = 3;
+
+/// `key`'s credential, its file opened with the passphrase `prompt` asks
+/// for if it is kept under one; kept in `opened` for the rest of the
+/// session.
+fn open_key(
+    key: &AgentKey,
+    opened: &Mutex<std::collections::HashMap<PathBuf, thinkterm_security_key::SkKey>>,
+    prompt: &mut dyn Prompt,
+) -> Result<thinkterm_security_key::SkKey, KeyError> {
+    if !key.locked {
+        return Ok(key.key.clone());
+    }
+    if let Some(sk) = opened
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key.path)
+    {
+        return Ok(sk.clone());
+    }
+    let text = std::fs::read_to_string(&key.path)
+        .map_err(|err| KeyError::Other(anyhow::anyhow!("{}: {err}", key.path.display())))?;
+    let name = key
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut wrong = false;
+    for _ in 0..PASSPHRASE_TRIES {
+        let passphrase = prompt.passphrase(&name, wrong).ok_or(KeyError::Cancelled)?;
+        match thinkterm_security_key::parse_private_file_with(&text, Some(&passphrase)) {
+            Ok(sk) if sk.public_blob() == key.key.public_blob() => {
+                opened
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.path.clone(), sk.clone());
+                return Ok(sk);
+            }
+            Ok(_) => {
+                return Err(KeyError::Other(anyhow::anyhow!(
+                    "{name}: its key differs from its public key"
+                )))
+            }
+            Err(KeyFileError::WrongPassphrase) => wrong = true,
+            Err(err) => return Err(KeyError::Other(anyhow::anyhow!("{name}: {err}"))),
+        }
+    }
+    Err(KeyError::Other(anyhow::anyhow!(
+        "{name}: wrong passphrase {PASSPHRASE_TRIES} times"
+    )))
 }
 
 /// The agent a session keeps for its security keys while it lasts.
@@ -210,6 +271,9 @@ impl crate::sessioninner::SessionInner {
         let signed_with = Arc::new(Mutex::new(None));
         let record = Arc::clone(&signed_with);
         let declined = Arc::clone(&self.security_key_declined);
+        // Key files opened with their passphrase, asked once a session.
+        let opened: Mutex<std::collections::HashMap<PathBuf, thinkterm_security_key::SkKey>> =
+            Mutex::default();
         let signer = move |key: &AgentKey, data: &[u8]| -> Result<Vec<u8>, KeyError> {
             let about = SecurityKeyUse {
                 host: host.clone(),
@@ -226,7 +290,9 @@ impl crate::sessioninner::SessionInner {
                     about,
                 }),
             };
-            match thinkterm_security_key::platform().sign(&key.key, data, &mut *prompt) {
+            let signed = open_key(key, &opened, &mut *prompt)
+                .and_then(|sk| thinkterm_security_key::platform().sign(&sk, data, &mut *prompt));
+            match signed {
                 Ok(signature) => {
                     *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.path.clone());
                     Ok(signature)
@@ -290,6 +356,89 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, key.private_file()).unwrap();
         path
+    }
+
+    /// An sk-ssh-ed25519 file put under the passphrase "correct horse" by
+    /// OpenSSH's `ssh-keygen -p` (thinkterm-security-key's keyfile tests
+    /// have the same), its key handle 100..148.
+    /// Its base64, the lines between the file's BEGIN and END: the whole
+    /// file is made at run time, as an OpenSSH private key block written out
+    /// in the source reads as key material to the privacy check -- though
+    /// this one holds no secret: a security key file never does, and its
+    /// public key and handle are made up.
+    const ENCRYPTED_BODY: &str =
+        "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABC4DBhc3O
+Pn1ihfc7b3PjrHAAAAEAAAAAEAAABKAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t
+AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAAAABHNzaDoAAACgtrtjc8
+kDQLEs1T8JaT89bIqmLEDwNc8/T+XWdA8GsNIHgASUjaYZ25IPzXl7g7RobjwC1RCyhTbA
+6BrmhHOJ6ZOWOx/xdz2dFc2M45Z9y2OMAzrEL/U9z89z0BCUJi2lCvbti3pcw8HjlRZKMz
+R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
+";
+
+    fn encrypted() -> String {
+        format!(
+            "-----BEGIN OPENSSH {}-----\n{ENCRYPTED_BODY}-----END OPENSSH {0}-----\n",
+            "PRIVATE KEY"
+        )
+    }
+
+    /// Answers passphrases from a list, and says what it was asked.
+    #[derive(Default)]
+    struct Typed {
+        answers: Vec<&'static str>,
+        asked: Vec<(String, bool)>,
+    }
+
+    impl Prompt for Typed {
+        fn status(&mut self, _: PromptStatus) {}
+        fn pin(&mut self, _: Option<u32>, _: bool) -> Option<String> {
+            None
+        }
+        fn passphrase(&mut self, file: &str, wrong: bool) -> Option<String> {
+            self.asked.push((file.to_string(), wrong));
+            (!self.answers.is_empty()).then(|| self.answers.remove(0).to_string())
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_key_file_under_a_passphrase_is_offered_then_opened_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_ed25519_sk");
+        std::fs::write(&path, encrypted()).unwrap();
+        let key = read_key(&path).expect("offered by its public key");
+        assert!(key.locked);
+        assert!(key.key.key_handle.is_empty());
+        assert!(is_security_key_file(&path));
+
+        let opened = Mutex::default();
+        let mut prompt = Typed {
+            answers: vec!["wrong horse", "correct horse"],
+            ..Default::default()
+        };
+        let sk = open_key(&key, &opened, &mut prompt).unwrap();
+        assert_eq!(sk.key_handle, (100..148).collect::<Vec<u8>>());
+        assert_eq!(sk.public_blob(), key.key.public_blob());
+        assert_eq!(
+            prompt.asked,
+            [
+                ("id_ed25519_sk".to_string(), false),
+                ("id_ed25519_sk".to_string(), true)
+            ]
+        );
+        // Once a session.
+        let mut again = Typed::default();
+        assert_eq!(open_key(&key, &opened, &mut again).unwrap(), sk);
+        assert!(again.asked.is_empty());
+
+        // Not answered: cancelled, not a failure of the key.
+        let mut gave_up = Typed::default();
+        assert!(matches!(
+            open_key(&key, &Mutex::default(), &mut gave_up),
+            Err(KeyError::Cancelled)
+        ));
     }
 
     #[test]

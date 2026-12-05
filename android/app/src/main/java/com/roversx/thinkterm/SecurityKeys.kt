@@ -390,6 +390,11 @@ private fun failureText(failure: SecurityKeyFailure): String = when (failure) {
     is SecurityKeyFailure.PinBlocked -> tr("sk.error.pin_blocked")
     is SecurityKeyFailure.PinAuthBlocked -> tr("sk.error.pin_auth_blocked")
     is SecurityKeyFailure.Unsupported -> tr("sk.error.unsupported")
+    is SecurityKeyFailure.CannotProtect -> tr("sk.error.cannot_protect")
+    is SecurityKeyFailure.CannotList -> tr("sk.error.cannot_list")
+    is SecurityKeyFailure.NoneKept -> tr("sk.error.none_kept")
+    is SecurityKeyFailure.IncompleteRpId -> tr("sk.error.incomplete_rp")
+    is SecurityKeyFailure.EnrollmentUncertain -> tr("sk.error.enrollment_uncertain")
     is SecurityKeyFailure.Other -> failure.message
 }
 
@@ -429,6 +434,7 @@ fun SecurityKeySheet() {
                 is SecurityKeyStage.Pin -> tr("sk.pin.title") to when {
                     stage.retries != null && stage.wrong -> tr("sk.pin.wrong", stage.retries.toString())
                     stage.retries != null -> tr("sk.pin.retries", stage.retries.toString())
+                    request.purpose == SecurityKeyPurpose.LOAD -> tr("sk.load.pin")
                     else -> tr("sk.pin.detail")
                 }
                 is SecurityKeyStage.Failed -> tr("sk.failed.title") to failureText(stage.failure)
@@ -439,6 +445,7 @@ fun SecurityKeySheet() {
             Text(detail, color = if (warn) colors.destructive else colors.primary, fontSize = 15.sp, textAlign = TextAlign.Center)
             val about = when {
                 request.purpose == SecurityKeyPurpose.CREATE -> tr("sk.create.for")
+                request.purpose == SecurityKeyPurpose.LOAD -> tr("sk.load.for")
                 request.host.isNotEmpty() -> tr("sk.for.host", request.host)
                 else -> ""
             }

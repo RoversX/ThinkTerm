@@ -459,12 +459,21 @@ pub fn generate_ssh_key(comment: String) -> Option<SshKeyPair> {
 /// is wrong).
 #[uniffi::export]
 pub fn ssh_public_line(pem: String, passphrase: Option<String>, comment: String) -> Option<String> {
-    // A security key's file: its line as the key made it, under `comment`.
-    if let Some(mut key) = security_key::parse(&pem) {
+    use thinkterm_security_key::KeyFileError;
+    // Read and check both halves whenever the file can be opened. A
+    // locked identity can still show its public key without a passphrase.
+    let passphrase = passphrase.as_deref().filter(|p| !p.is_empty());
+    let sk = match thinkterm_security_key::parse_private_file_with(&pem, passphrase) {
+        Ok(key) => Some(key),
+        Err(KeyFileError::Encrypted) => security_key::public_of(&pem),
+        Err(KeyFileError::NotSecurityKey) => None,
+        Err(_) => return None,
+    };
+    if let Some(mut key) = sk {
         key.comment = comment;
         return Some(key.public_line());
     }
-    let key = russh::keys::decode_secret_key(&pem, passphrase.as_deref().filter(|p| !p.is_empty())).ok()?;
+    let key = russh::keys::decode_secret_key(&pem, passphrase).ok()?;
     let mut public = key.public_key().clone();
     public.set_comment(comment.as_str());
     public.to_openssh().ok()

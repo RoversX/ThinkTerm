@@ -112,6 +112,12 @@ impl Platform for WebAuthnPlatform {
         crate::signature::ssh_signature(key, &assertion).map_err(KeyError::Other)
     }
 
+    /// Windows lets only an administrator talk to a security key itself,
+    /// and its WebAuthn API lists no key a security key keeps.
+    fn kept_keys(&self, _prompt: &mut dyn Prompt) -> Result<Vec<SkKey>, KeyError> {
+        Err(KeyError::ListNeedsAdministrator)
+    }
+
     fn enroll(&self, request: &EnrollRequest, prompt: &mut dyn Prompt) -> Result<SkKey, KeyError> {
         let _keys = crate::take_keys(prompt)?;
         let rp_id = wide(&request.application);
@@ -165,6 +171,33 @@ impl Platform for WebAuthnPlatform {
             WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED
         };
         options.dwAttestationConveyancePreference = WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE;
+        // As OpenSSH does, and as `CtapPlatform::enroll`: a key kept on
+        // the security key is listed only for a request that names it or
+        // brings the PIN, one that needs the PIN is used only with it, and
+        // a security key that cannot hold to that makes neither.
+        let level = if request.verify_required {
+            Some(WEBAUTHN_USER_VERIFICATION_REQUIRED)
+        } else if request.resident {
+            Some(WEBAUTHN_USER_VERIFICATION_OPTIONAL_WITH_CREDENTIAL_ID_LIST)
+        } else {
+            None
+        };
+        let mut protect = WEBAUTHN_CRED_PROTECT_EXTENSION_IN {
+            dwCredProtect: level.unwrap_or_default(),
+            bRequireCredProtect: BOOL::from(true),
+        };
+        let mut extension = WEBAUTHN_EXTENSION {
+            pwszExtensionIdentifier: WEBAUTHN_EXTENSIONS_IDENTIFIER_CRED_PROTECT,
+            cbExtension: std::mem::size_of::<WEBAUTHN_CRED_PROTECT_EXTENSION_IN>() as u32,
+            pvExtension: &mut protect as *mut WEBAUTHN_CRED_PROTECT_EXTENSION_IN
+                as *mut core::ffi::c_void,
+        };
+        if level.is_some() {
+            options.Extensions = WEBAUTHN_EXTENSIONS {
+                cExtensions: 1,
+                pExtensions: &mut extension,
+            };
+        }
         // SAFETY: every pointer handed over points at data alive until the
         // call returns; the attestation returned is Windows' own, read and
         // then freed once with WebAuthNFreeCredentialAttestation.
@@ -178,7 +211,16 @@ impl Platform for WebAuthnPlatform {
                 &client_data,
                 Some(&options),
             )
-            .map_err(|err| error(err.code()))?;
+            .map_err(|err| match error(err.code()) {
+                // Every FIDO2 key makes ECDSA keys: what it could not do,
+                // asked to keep or need the PIN for one, is protect it.
+                KeyError::UnsupportedAlgorithm
+                    if level.is_some() && request.algorithm == crate::SkAlgorithm::EcdsaP256 =>
+                {
+                    KeyError::CannotProtect
+                }
+                other => other,
+            })?;
             let data = if (*raw).pbAuthenticatorData.is_null() {
                 vec![]
             } else {

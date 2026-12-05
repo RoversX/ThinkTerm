@@ -784,13 +784,26 @@ async fn sign_in(
         user: user.to_string(),
     };
     let auth = async {
+        // A security key's file, opened once, and off this thread: under a
+        // passphrase that is bcrypt's work, seconds of it at many rounds.
+        let mut security_key = match auth {
+            Auth::KeyPem { pem, passphrase } => {
+                let (pem, passphrase) = (pem.clone(), passphrase.clone());
+                tokio::task::spawn_blocking(move || {
+                    crate::security_key::read(&pem, passphrase.as_deref())
+                })
+                .await
+                .context("opening the key file")?
+            }
+            _ => None,
+        };
         anyhow::Ok(match auth {
             Auth::KeyPath(path) if read_security_key(path).is_some() => {
                 let key = read_security_key(path).expect("just read");
                 security_key_auth(session, user, key, target()).await?
             }
-            Auth::KeyPem { pem, .. } if crate::security_key::parse(pem).is_some() => {
-                let key = crate::security_key::parse(pem).expect("just parsed");
+            Auth::KeyPem { .. } if security_key.is_some() => {
+                let key = security_key.take().expect("just read")?;
                 security_key_auth(session, user, key, target()).await?
             }
             Auth::KeyPath(path) => {
@@ -2069,6 +2082,7 @@ mod security_key_tests {
     struct HeldToThePhone {
         card: Mutex<SoftCard>,
         asked: Arc<Mutex<Vec<String>>>,
+        lose_enrollment_reply: bool,
     }
 
     impl SecurityKeyHost for HeldToThePhone {
@@ -2086,7 +2100,7 @@ mod security_key_tests {
             self.asked.lock().unwrap().push("touch".into());
         }
         fn ask_pin(&self, _retries: Option<u32>, _wrong: bool) -> Option<String> {
-            None
+            self.lose_enrollment_reply.then(|| "4321".to_owned())
         }
         fn show_failure(&self, failure: SecurityKeyFailure) {
             self.asked.lock().unwrap().push(format!("failed {failure:?}"));
@@ -2101,7 +2115,14 @@ mod security_key_tests {
             "Soft Key".into()
         }
         fn nfc_transceive(&self, apdu: Vec<u8>) -> Option<Vec<u8>> {
-            self.card.lock().unwrap().transceive(&apdu).ok()
+            let reply = self.card.lock().unwrap().transceive(&apdu).ok()?;
+            if self.lose_enrollment_reply
+                && apdu.starts_with(&[0x80, 0x10])
+                && apdu.get(5) == Some(&thinkterm_security_key::ctap::MAKE_CREDENTIAL)
+            {
+                return None;
+            }
+            Some(reply)
         }
         fn usb_write(&self, _report: Vec<u8>) -> bool {
             false
@@ -2115,6 +2136,25 @@ mod security_key_tests {
         ["/usr/sbin/sshd", "/usr/bin/sshd"]
             .into_iter()
             .find(|path| std::path::Path::new(path).exists())
+    }
+
+    #[test]
+    fn a_lost_resident_enrollment_reply_is_recovered_without_reenrolling() {
+        use crate::security_key::{create_security_key, load_security_keys, SecurityKeyOptions};
+        let _turn = crate::security_key::TEST_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        let soft = SoftKey::new("NFC key").with_pin("4321");
+        crate::security_key::set_security_key_host(Box::new(HeldToThePhone {
+            card: Mutex::new(SoftCard::new(soft.clone())),
+            asked: Default::default(),
+            lose_enrollment_reply: true,
+        }));
+        let options = SecurityKeyOptions {
+            resident: true,
+            ..Default::default()
+        };
+        assert!(create_security_key(String::new(), options).is_none());
+        assert_eq!(soft.touches(), 1);
+        assert_eq!(load_security_keys().len(), 1);
     }
 
     #[tokio::test]
@@ -2182,6 +2222,7 @@ mod security_key_tests {
         crate::security_key::set_security_key_host(Box::new(HeldToThePhone {
             card: Mutex::new(SoftCard::new(soft.clone())),
             asked: Arc::clone(&asked),
+            lose_enrollment_reply: false,
         }));
         let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
             .unwrap()

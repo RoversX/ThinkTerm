@@ -19,6 +19,9 @@ hmac = "0.12"
 log.workspace = true
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "std"] }
 aes = "0.9"
+# Opening a key file kept under a passphrase, as ssh-keygen seals it.
+bcrypt-pbkdf = "0.11"
+ctr = "0.10"
 sha2.workspace = true
 thiserror.workspace = true
 wezterm-uds.workspace = true
@@ -41,3 +44,8 @@ core-foundation-sys = "0.8"
 ed25519-dalek = "3"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 tempfile.workspace = true
+
+# The software key for an independent CTAP2 client (tools/).
+[[example]]
+name = "soft_bridge"
+required-features = ["soft"]

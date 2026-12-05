@@ -20,6 +20,12 @@ struct Credential {
     id: Vec<u8>,
     rp_id: String,
     secret: Secret,
+    /// Kept on the key, listed by credential management, with its user.
+    resident: Option<(Vec<u8>, String)>,
+    /// Its credProtect level: 1 when made without.
+    cred_protect: u8,
+    /// Its public key as COSE has it, for listing.
+    cose: Value,
 }
 
 struct State {
@@ -30,6 +36,10 @@ struct State {
     retries: u32,
     agreement: Option<p256::SecretKey>,
     token: Option<Vec<u8>>,
+    /// What credential management's "next" subcommands hand out.
+    listing: Vec<Value>,
+    /// Has no credential management or credProtect, as older keys.
+    old: bool,
     touches: u32,
     /// Answer every touch request as if nobody touched the key.
     untouched: bool,
@@ -52,6 +62,8 @@ impl SoftKey {
                 retries: 8,
                 agreement: None,
                 token: None,
+                listing: vec![],
+                old: false,
                 touches: 0,
                 untouched: false,
             })),
@@ -61,6 +73,12 @@ impl SoftKey {
     /// Set a PIN, as `ykman fido access change-pin` would.
     pub fn with_pin(self, pin: &str) -> Self {
         self.state.lock().unwrap().pin = Some(pin.to_string());
+        self
+    }
+
+    /// Make it an older key: no credential management, no credProtect.
+    pub fn old(self) -> Self {
+        self.state.lock().unwrap().old = true;
         self
     }
 
@@ -82,7 +100,10 @@ impl SoftKey {
         self.state.lock().unwrap().credentials.push(Credential {
             id: id.clone(),
             rp_id: "ssh:".into(),
+            cose: cose_of(algorithm, &public),
             secret,
+            resident: None,
+            cred_protect: 1,
         });
         SkKey {
             algorithm,
@@ -187,9 +208,21 @@ fn new_secret(algorithm: SkAlgorithm) -> (Secret, Vec<u8>) {
     }
 }
 
+fn cose_of(algorithm: SkAlgorithm, public: &[u8]) -> Value {
+    match algorithm {
+        SkAlgorithm::EcdsaP256 => ctap::cose_p256(&public[1..33], &public[33..65], -7),
+        SkAlgorithm::Ed25519 => Value::Map(vec![
+            (int(1), int(1)),
+            (int(3), int(-8)),
+            (int(-1), int(6)),
+            (int(-2), Value::Bytes(public.to_vec())),
+        ]),
+    }
+}
+
 fn answer(value: Value) -> Vec<u8> {
     let mut bytes = vec![0u8];
-    ciborium::into_writer(&value, &mut bytes).expect("a Value always encodes");
+    ciborium::into_writer(&ctap::canonical(value), &mut bytes).expect("a Value always encodes");
     bytes
 }
 
@@ -226,6 +259,14 @@ impl CtapDevice for SoftKey {
                     int(1),
                     Value::Array(vec![text("FIDO_2_0"), text("FIDO_2_1")]),
                 ),
+                (
+                    int(2),
+                    Value::Array(if state.old {
+                        vec![]
+                    } else {
+                        vec![text("credProtect")]
+                    }),
+                ),
                 (int(3), Value::Bytes(vec![0; 16])),
                 (
                     int(4),
@@ -234,6 +275,7 @@ impl CtapDevice for SoftKey {
                         (text("up"), Value::Bool(true)),
                         (text("clientPin"), Value::Bool(state.pin.is_some())),
                         (text("pinUvAuthToken"), Value::Bool(true)),
+                        (text("credMgmt"), Value::Bool(!state.old)),
                     ]),
                 ),
                 (int(6), Value::Array(vec![int(2), int(1)])),
@@ -254,6 +296,7 @@ impl CtapDevice for SoftKey {
             ctap::CLIENT_PIN => state.client_pin(&params),
             ctap::GET_ASSERTION => state.get_assertion(&params, on_keepalive),
             ctap::MAKE_CREDENTIAL => state.make_credential(&params, on_keepalive),
+            ctap::CREDENTIAL_MANAGEMENT if !state.old => state.credential_management(&params),
             _ => vec![0x01],
         })
     }
@@ -307,6 +350,10 @@ impl State {
             Some(false) => return vec![0x33],
             None => false,
         };
+        // One kept for the PIN alone is not there without it.
+        if self.credentials[index].cred_protect >= ctap::cred_protect::UV_REQUIRED && !verified {
+            return vec![0x2E];
+        }
         let user_presence = !matches!(
             get(params, 5).and_then(|options| get_text(options, "up")),
             Some(Value::Bool(false))
@@ -397,35 +444,154 @@ impl State {
         if let Err(code) = self.touch(on_keepalive) {
             return vec![code];
         }
+        let cred_protect = as_int(get(params, 6).and_then(|ext| get_text(ext, "credProtect")))
+            .and_then(|n| u8::try_from(n).ok());
+        if cred_protect.is_some() && self.old {
+            return vec![0x2C];
+        }
+        let user = get(params, 3);
+        let user_id = as_bytes(user.and_then(|u| get_text(u, "id")))
+            .unwrap_or_default()
+            .to_vec();
+        let user_name = match user.and_then(|u| get_text(u, "name")) {
+            Some(Value::Text(name)) => name.clone(),
+            _ => String::new(),
+        };
         let (secret, public) = new_secret(algorithm);
         let id = crate::keyfile::random_bytes::<48>().to_vec();
-        let cose = match algorithm {
-            SkAlgorithm::EcdsaP256 => ctap::cose_p256(&public[1..33], &public[33..65], -7),
-            SkAlgorithm::Ed25519 => Value::Map(vec![
-                (int(1), int(1)),
-                (int(3), int(-8)),
-                (int(-1), int(6)),
-                (int(-2), Value::Bytes(public.clone())),
-            ]),
-        };
+        let cose = cose_of(algorithm, &public);
+        // A credential kept for the same party and user takes its place.
+        if resident {
+            self.credentials.retain(|c| {
+                !(c.rp_id == *rp_id && c.resident.as_ref().is_some_and(|(id, _)| *id == user_id))
+            });
+        }
         self.counter += 1;
         let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
-        auth_data.push(0x41 | if verified { 0x04 } else { 0 });
+        auth_data.push(
+            0x41 | if verified { 0x04 } else { 0 } | if cred_protect.is_some() { 0x80 } else { 0 },
+        );
         auth_data.extend(self.counter.to_be_bytes());
         auth_data.extend([0u8; 16]);
         auth_data.extend((id.len() as u16).to_be_bytes());
         auth_data.extend(&id);
         ciborium::into_writer(&cose, &mut auth_data).expect("a Value always encodes");
+        if let Some(level) = cred_protect {
+            let extensions = Value::Map(vec![(text("credProtect"), int(level.into()))]);
+            ciborium::into_writer(&extensions, &mut auth_data).expect("a Value always encodes");
+        }
         self.credentials.push(Credential {
             id,
             rp_id: rp_id.clone(),
             secret,
+            resident: resident.then_some((user_id, user_name)),
+            cred_protect: cred_protect.unwrap_or(1),
+            cose,
         });
         answer(Value::Map(vec![
             (int(1), text("none")),
             (int(2), Value::Bytes(auth_data)),
             (int(3), Value::Map(vec![])),
         ]))
+    }
+
+    fn credential_management(&mut self, params: &Value) -> Vec<u8> {
+        let subcommand = as_int(get(params, 1)).unwrap_or(0) as u8;
+        let sub_params = get(params, 2);
+        let proven = || -> bool {
+            let (Some(param), Some(token)) = (as_bytes(get(params, 4)), self.token.as_ref()) else {
+                return false;
+            };
+            let protocol = as_int(get(params, 3)).unwrap_or(1) as u8;
+            authenticate(
+                protocol,
+                token,
+                &ctap::credential_management_message(subcommand, sub_params),
+            ) == param
+        };
+        match subcommand {
+            ctap::cred_mgmt::ENUMERATE_RPS_BEGIN => {
+                if !proven() {
+                    return vec![0x33];
+                }
+                let mut parties: Vec<String> = vec![];
+                for c in self.credentials.iter().filter(|c| c.resident.is_some()) {
+                    if !parties.contains(&c.rp_id) {
+                        parties.push(c.rp_id.clone());
+                    }
+                }
+                if parties.is_empty() {
+                    return vec![0x2E];
+                }
+                let total = parties.len() as i64;
+                let mut listed: Vec<Value> = parties
+                    .iter()
+                    .map(|rp| {
+                        Value::Map(vec![
+                            (int(3), Value::Map(vec![(text("id"), text(rp))])),
+                            (int(4), Value::Bytes(Sha256::digest(rp.as_bytes()).to_vec())),
+                        ])
+                    })
+                    .collect();
+                let mut first = listed.remove(0);
+                if let Value::Map(entries) = &mut first {
+                    entries.push((int(5), int(total)));
+                }
+                self.listing = listed;
+                answer(first)
+            }
+            ctap::cred_mgmt::ENUMERATE_CREDENTIALS_BEGIN => {
+                if !proven() {
+                    return vec![0x33];
+                }
+                let Some(hash) = sub_params.and_then(|p| as_bytes(get(p, 1))) else {
+                    return vec![0x14];
+                };
+                let mut listed: Vec<Value> = self
+                    .credentials
+                    .iter()
+                    .filter(|c| Sha256::digest(c.rp_id.as_bytes())[..] == *hash)
+                    .filter_map(|c| {
+                        let (user_id, user_name) = c.resident.as_ref()?;
+                        Some(Value::Map(vec![
+                            (
+                                int(6),
+                                Value::Map(vec![
+                                    (text("id"), Value::Bytes(user_id.clone())),
+                                    (text("name"), text(user_name)),
+                                ]),
+                            ),
+                            (
+                                int(7),
+                                Value::Map(vec![
+                                    (text("id"), Value::Bytes(c.id.clone())),
+                                    (text("type"), text("public-key")),
+                                ]),
+                            ),
+                            (int(8), c.cose.clone()),
+                            (int(10), int(c.cred_protect.into())),
+                        ]))
+                    })
+                    .collect();
+                if listed.is_empty() {
+                    return vec![0x2E];
+                }
+                let total = listed.len() as i64;
+                let mut first = listed.remove(0);
+                if let Value::Map(entries) = &mut first {
+                    entries.push((int(9), int(total)));
+                }
+                self.listing = listed;
+                answer(first)
+            }
+            ctap::cred_mgmt::ENUMERATE_RPS_NEXT | ctap::cred_mgmt::ENUMERATE_CREDENTIALS_NEXT => {
+                if self.listing.is_empty() {
+                    return vec![0x30];
+                }
+                answer(self.listing.remove(0))
+            }
+            _ => vec![0x01],
+        }
     }
 
     fn client_pin(&mut self, params: &Value) -> Vec<u8> {
@@ -490,6 +656,7 @@ mod tests {
         pins: Vec<String>,
         asked: Vec<(Option<u32>, bool)>,
         statuses: Vec<PromptStatus>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Prompt for Answers {
@@ -505,7 +672,7 @@ mod tests {
             }
         }
         fn cancelled(&self) -> bool {
-            false
+            self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -727,6 +894,250 @@ mod tests {
         let no_pin = SoftKey::new("No PIN");
         let result = platform(vec![no_pin]).enroll(&request, &mut Answers::default());
         assert!(matches!(result, Err(KeyError::PinNotSet)));
+    }
+
+    fn request(algorithm: SkAlgorithm, resident: bool, verify_required: bool) -> EnrollRequest {
+        EnrollRequest {
+            algorithm,
+            application: "ssh:".into(),
+            resident,
+            verify_required,
+            comment: String::new(),
+        }
+    }
+
+    fn pins(pins: &[&str]) -> Answers {
+        Answers {
+            pins: pins.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn keys_kept_on_the_key_are_read_back_after_its_pin() {
+        use crate::keyfile::{FLAG_RESIDENT, FLAG_USER_VERIFICATION};
+        let soft = SoftKey::new("Soft").with_pin("4321");
+        let on = platform(vec![soft.clone()]);
+        let kept = on
+            .enroll(
+                &request(SkAlgorithm::EcdsaP256, true, false),
+                &mut pins(&["4321"]),
+            )
+            .unwrap();
+        let kept_for_pin = on
+            .enroll(
+                &request(SkAlgorithm::Ed25519, true, true),
+                &mut pins(&["4321"]),
+            )
+            .unwrap();
+        // Not kept: not listed.
+        on.enroll(
+            &request(SkAlgorithm::EcdsaP256, false, false),
+            &mut Answers::default(),
+        )
+        .unwrap();
+
+        let mut prompt = pins(&["4321"]);
+        let read = on.kept_keys(&mut prompt).unwrap();
+        assert_eq!(prompt.asked.len(), 1, "the PIN, once");
+        assert_eq!(read.len(), 2);
+        let first = read.iter().find(|k| k.public == kept.public).unwrap();
+        assert_eq!(first.key_handle, kept.key_handle);
+        assert_eq!(first.public_blob(), kept.public_blob());
+        assert_eq!(first.flags, FLAG_USER_PRESENCE | FLAG_RESIDENT);
+        let second = read
+            .iter()
+            .find(|k| k.public == kept_for_pin.public)
+            .unwrap();
+        assert_eq!(second.algorithm, SkAlgorithm::Ed25519);
+        assert_eq!(
+            second.flags,
+            FLAG_USER_PRESENCE | FLAG_RESIDENT | FLAG_USER_VERIFICATION
+        );
+
+        // What was read signs, as the keys made do.
+        let blob = on
+            .sign(first, b"read back", &mut Answers::default())
+            .unwrap();
+        verify(first, b"read back", &blob);
+        let blob = on.sign(second, b"read back", &mut pins(&["4321"])).unwrap();
+        verify(second, b"read back", &blob);
+    }
+
+    #[test]
+    fn keys_kept_for_ssh_in_any_case_are_read_and_others_not() {
+        let soft = SoftKey::new("Soft").with_pin("4321");
+        let on = platform(vec![soft.clone()]);
+        let mut upper = request(SkAlgorithm::EcdsaP256, true, false);
+        upper.application = "SSH:work".into();
+        let made = on.enroll(&upper, &mut pins(&["4321"])).unwrap();
+        let mut web = request(SkAlgorithm::EcdsaP256, true, false);
+        web.application = "example.com".into();
+        on.enroll(&web, &mut pins(&["4321"])).unwrap();
+        let read = on.kept_keys(&mut pins(&["4321"])).unwrap();
+        assert_eq!(read.len(), 1, "only SSH's");
+        assert_eq!(read[0].application, "SSH:work");
+        assert_eq!(read[0].public_blob(), made.public_blob());
+    }
+
+    #[test]
+    fn recovery_rejects_a_shortened_rp_id_or_cancellation_during_enumeration() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Listing {
+            soft: SoftKey,
+            cancel: Option<Arc<AtomicBool>>,
+        }
+        impl CtapDevice for Listing {
+            fn name(&self) -> String {
+                self.soft.name()
+            }
+            fn call(
+                &mut self,
+                request: &[u8],
+                keepalive: &mut dyn FnMut(u8) -> bool,
+            ) -> Result<Vec<u8>, KeyError> {
+                let reply = self.soft.call(request, keepalive)?;
+                if request[0] == ctap::CREDENTIAL_MANAGEMENT {
+                    let params: Value = ciborium::from_reader(&request[1..]).unwrap();
+                    assert_eq!(
+                        as_int(get(&params, 1)),
+                        Some(ctap::cred_mgmt::ENUMERATE_RPS_BEGIN.into())
+                    );
+                    if let Some(cancel) = &self.cancel {
+                        cancel.store(true, Ordering::SeqCst);
+                    } else {
+                        let mut rp = ctap::decode(&reply).unwrap().unwrap();
+                        let Value::Map(ref mut entries) = rp else {
+                            unreachable!()
+                        };
+                        for (tag, value) in entries {
+                            if *tag == int(3) {
+                                *value = Value::Map(vec![(text("id"), text("ssh:"))]);
+                            }
+                        }
+                        return Ok(answer(rp));
+                    }
+                }
+                Ok(reply)
+            }
+        }
+        let soft = SoftKey::new("Soft").with_pin("4321");
+        let mut req = request(SkAlgorithm::Ed25519, true, false);
+        req.application = "ssh:full-app-name".into();
+        platform(vec![soft.clone()])
+            .enroll(&req, &mut pins(&["4321"]))
+            .unwrap();
+        for cancel in [false, true] {
+            let mut prompt = pins(&["4321"]);
+            let flag = cancel.then(|| prompt.cancelled.clone());
+            let soft = soft.clone();
+            let platform = CtapPlatform::new(move || {
+                Ok(vec![Box::new(Listing {
+                    soft: soft.clone(),
+                    cancel: flag.clone(),
+                })])
+            });
+            let error = platform.kept_keys(&mut prompt).unwrap_err();
+            assert!(matches!(
+                (cancel, error),
+                (true, KeyError::Cancelled) | (false, KeyError::IncompleteRpId)
+            ));
+        }
+    }
+
+    #[test]
+    fn reading_kept_keys_needs_the_pin_and_finds_none_on_a_bare_key() {
+        let soft = SoftKey::new("Soft").with_pin("4321");
+        let on = platform(vec![soft.clone()]);
+        on.enroll(
+            &request(SkAlgorithm::EcdsaP256, true, false),
+            &mut pins(&["4321"]),
+        )
+        .unwrap();
+        assert!(matches!(
+            on.kept_keys(&mut Answers::default()),
+            Err(KeyError::Cancelled)
+        ));
+        let bare = SoftKey::new("Bare").with_pin("1111");
+        assert!(platform(vec![bare])
+            .kept_keys(&mut pins(&["1111"]))
+            .unwrap()
+            .is_empty());
+        let no_pin = SoftKey::new("No PIN");
+        assert!(matches!(
+            platform(vec![no_pin]).kept_keys(&mut Answers::default()),
+            Err(KeyError::PinNotSet)
+        ));
+    }
+
+    #[test]
+    fn an_older_key_makes_no_unprotected_key_to_keep_or_to_need_the_pin() {
+        let old = SoftKey::new("Old").with_pin("4321").old();
+        let on = platform(vec![old]);
+        for (resident, verify) in [(true, false), (false, true), (true, true)] {
+            assert!(matches!(
+                on.enroll(
+                    &request(SkAlgorithm::EcdsaP256, resident, verify),
+                    &mut pins(&["4321"])
+                ),
+                Err(KeyError::CannotProtect)
+            ));
+        }
+        // A plain key it makes; what it keeps it cannot list.
+        assert!(on
+            .enroll(
+                &request(SkAlgorithm::EcdsaP256, false, false),
+                &mut Answers::default()
+            )
+            .is_ok());
+        assert!(matches!(
+            on.kept_keys(&mut pins(&["4321"])),
+            Err(KeyError::CannotList)
+        ));
+    }
+
+    #[test]
+    fn a_key_made_to_need_the_pin_signs_only_with_it() {
+        let soft = SoftKey::new("Soft").with_pin("4321");
+        let on = platform(vec![soft.clone()]);
+        let key = on
+            .enroll(
+                &request(SkAlgorithm::EcdsaP256, false, true),
+                &mut pins(&["4321"]),
+            )
+            .unwrap();
+        assert!(key.needs_verification());
+        // Without the PIN the key does not even say it has it.
+        assert_eq!(on.holds(&key), None);
+        assert!(matches!(
+            on.sign(&key, b"x", &mut Answers::default()),
+            Err(KeyError::Cancelled)
+        ));
+        let blob = on.sign(&key, b"x", &mut pins(&["4321"])).unwrap();
+        verify(&key, b"x", &blob);
+    }
+
+    #[test]
+    fn indistinguishable_tokens_do_not_prompt_for_a_pin() {
+        let holder = SoftKey::new("Holder").with_pin("4321");
+        let key = platform(vec![holder.clone()])
+            .enroll(
+                &request(SkAlgorithm::Ed25519, true, true),
+                &mut pins(&["4321"]),
+            )
+            .unwrap();
+        let other = SoftKey::new("Other").with_pin("1234");
+        for devices in [
+            vec![other.clone(), holder.clone()],
+            vec![holder.clone(), other.clone()],
+        ] {
+            let mut prompt = Answers::default();
+            assert!(matches!(
+                platform(devices).sign(&key, b"data", &mut prompt),
+                Err(KeyError::SeveralKeys)
+            ));
+            assert!(prompt.asked.is_empty());
+        }
     }
 
     #[test]

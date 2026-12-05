@@ -139,6 +139,44 @@ struct Logger {
     is_tty: bool,
 }
 
+// Native keyboard and IME diagnostics can contain keycodes or composed
+// text even before the GUI receives the event. Guards may overlap across
+// prompts. Filter before formatting so all three log destinations agree.
+static SECRET_INPUTS: AtomicUsize = AtomicUsize::new(0);
+
+#[must_use]
+pub struct SecretInputGuard(());
+
+pub fn guard_secret_input() -> SecretInputGuard {
+    SECRET_INPUTS.fetch_add(1, Ordering::SeqCst);
+    SecretInputGuard(())
+}
+
+impl Drop for SecretInputGuard {
+    fn drop(&mut self) {
+        SECRET_INPUTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn secret_input_active() -> bool {
+    SECRET_INPUTS.load(Ordering::SeqCst) != 0
+}
+
+fn private_window_event(target: &str) -> bool {
+    if !secret_input_active() {
+        return false;
+    }
+    // Keyboard mapping, IME callbacks, clipboard transfers and window
+    // dispatch can all log the same input at different stages.
+    target == "window"
+        || target.strip_prefix("window::os::").is_some_and(|module| {
+            matches!(
+                module.rsplit("::").next(),
+                Some("keyboard" | "window" | "connection" | "inputhandler" | "data_device")
+            )
+        })
+}
+
 impl Drop for Logger {
     fn drop(&mut self) {
         self.flush();
@@ -147,7 +185,7 @@ impl Drop for Logger {
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        self.filter.enabled(metadata)
+        !private_window_event(metadata.target()) && self.filter.enabled(metadata)
     }
 
     fn flush(&self) {
@@ -158,7 +196,7 @@ impl log::Log for Logger {
     }
 
     fn log(&self, record: &Record) {
-        if self.filter.matches(record) {
+        if !private_window_event(record.target()) && self.filter.matches(record) {
             RINGS.lock().unwrap().log(record);
             let ts = Local::now().format("%H:%M:%S%.3f").to_string();
             let level = record.level().as_str();
@@ -317,5 +355,55 @@ pub fn setup_logger() {
     let (max_level, logger) = setup_pretty();
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(max_level);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_input_guards_block_native_key_diagnostics_before_formatting() {
+        struct PrivateEvent;
+        impl std::fmt::Display for PrivateEvent {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("a private native key event reached log formatting");
+            }
+        }
+        let logger = Logger {
+            file_name: PathBuf::new(),
+            file: Mutex::new(None),
+            filter: FilterBuilder::new()
+                .filter_level(LevelFilter::Trace)
+                .build(),
+            padding: AtomicUsize::new(0),
+            is_tty: false,
+        };
+        let first = guard_secret_input();
+        let second = guard_secret_input();
+        drop(first);
+        for target in [
+            "window",
+            "window::os::x11::keyboard",
+            "window::os::macos::window",
+            "window::os::windows::window",
+        ] {
+            logger.log(
+                &Record::builder()
+                    .target(target)
+                    .level(Level::Trace)
+                    .args(format_args!("{}", PrivateEvent))
+                    .build(),
+            );
+        }
+        assert!(!private_window_event("wezterm_ssh"));
+        assert!(!private_window_event("window::os::windows::wgl"));
+        drop(second);
+        assert!(logger.enabled(
+            &log::Metadata::builder()
+                .target("window")
+                .level(Level::Trace)
+                .build()
+        ));
     }
 }

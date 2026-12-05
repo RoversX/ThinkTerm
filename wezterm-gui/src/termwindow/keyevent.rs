@@ -951,6 +951,20 @@ impl super::TermWindow {
             (false, Modifiers::NONE)
         };
 
+        let modifier_and_leds = (key.modifiers, key.leds);
+        if self.current_modifier_and_leds != modifier_and_leds {
+            self.current_modifier_and_leds = modifier_and_leds;
+            self.schedule_next_status_update();
+            // Everywhere else the window has an event for modifiers alone,
+            // and a key's state can run behind it.
+            if cfg!(windows) {
+                self.note_thread_number_modifiers(key.modifiers);
+            }
+        }
+
+        if self.security_key_card_up().is_some() {
+            return;
+        }
         if self.config.debug_key_events {
             log::info!(
                 "key_event {:?} {}",
@@ -965,17 +979,6 @@ impl super::TermWindow {
             );
         }
 
-        let modifier_and_leds = (key.modifiers, key.leds);
-        if self.current_modifier_and_leds != modifier_and_leds {
-            self.current_modifier_and_leds = modifier_and_leds;
-            self.schedule_next_status_update();
-            // Everywhere else the window has an event for modifiers alone,
-            // and a key's state can run behind it.
-            if cfg!(windows) {
-                self.note_thread_number_modifiers(key.modifiers);
-            }
-        }
-
         // While the command palette is open no physical-key binding may fire
         // behind it. Placed after the modifier/LED bookkeeping so status-line
         // state stays current; not marking the event handled lets the cooked
@@ -983,7 +986,6 @@ impl super::TermWindow {
         if self.command_palette.is_some()
             || self.recording_overlay.owns_keyboard()
             || self.share_panel_open()
-            || self.security_key_card_up().is_some()
         {
             return;
         }

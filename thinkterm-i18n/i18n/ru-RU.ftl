@@ -762,6 +762,48 @@ sk-card-pin-wrong = { $retries ->
 }
 sk-card-pin-wrong-plain = Неверный PIN
 sk-card-pin-placeholder = PIN
+sk-card-passphrase-title = Парольная фраза файла ключа
+sk-card-passphrase-detail = Этот файл ключа защищён парольной фразой
+sk-card-passphrase-wrong = Неверная парольная фраза
+sk-card-passphrase-placeholder = Парольная фраза
+sk-card-options-title = Новый ключ на ключе безопасности
+sk-card-options-plain = Файл ключа на этом компьютере, для входа — касание
+sk-card-options-ed25519 = Для Ed25519 нужен более новый ключ безопасности
+sk-card-options-verify = PIN ключа при каждом входе, и касание
+sk-card-options-resident = Хранится на ключе: любой компьютер загрузит его после PIN
+sk-card-options-resident-verify = Хранится на ключе, и PIN при каждом входе
+sk-card-option-ecdsa = ECDSA
+sk-card-option-ed25519 = Ed25519
+sk-card-option-touch = Касание
+sk-card-option-touch-pin = Касание + PIN
+sk-card-option-file = Этот компьютер
+sk-card-option-kept = На ключе
+sk-card-continue = Продолжить
+sk-card-for = Для { $host }
+sk-card-create-pin-detail = Чтобы создать этот ключ, нужен PIN ключа
+sk-card-load-insert-detail = Тот, на котором хранятся ваши SSH-ключи
+sk-card-load-pin-detail = Чтобы перечислить хранимые ключи, нужен PIN ключа
+sk-card-loaded-title = { $count ->
+    [one] { $count } SSH-ключ на этом ключе безопасности
+    [few] { $count } SSH-ключа на этом ключе безопасности
+   *[other] { $count } SSH-ключей на этом ключе безопасности
+}
+sk-card-loaded-one = Использовать этот ключ для хоста?
+sk-card-loaded-pick = Выберите ключ для этого хоста
+sk-card-prev-page = Назад
+sk-card-next-page = Далее
+sk-card-load-failed-title = Не удалось прочитать ключи
+sk-card-recover-title = Восстановить ключ?
+sk-card-recover-detail = Копия будет сохранена без парольной фразы. Существующий файл ключа недоступен ({ $file }).
+sk-card-recover-copy = Сохранить копию
+sk-error-cannot-protect = Ключ безопасности не подтвердил требуемый уровень защиты.
+sk-error-incomplete-rp = Ключ безопасности вернул неполное имя приложения SSH. Восстановить ключ не удалось.
+sk-error-enrollment-uncertain = Возможно, новые учётные данные уже сохранены. Загрузите ключи с устройства перед повторным созданием.
+sk-error-cannot-list = Этот ключ безопасности не может перечислить хранимые ключи
+sk-error-list-needs-admin = В Windows читать ключи, хранимые на ключе безопасности, может только администратор: запустите ssh-keygen -K в терминале, открытом от имени администратора
+sk-error-none-kept = На этом ключе безопасности нет SSH-ключей
+sk-error-no-file-name = В ~/.ssh не осталось свободных имён файлов
+ssh-load-security-keys = Загрузить ключи с ключа безопасности…
 sk-card-for-host = Вход на { $host } · { $key }
 sk-card-cancel = Отмена
 sk-card-ok = OK

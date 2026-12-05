@@ -20,7 +20,10 @@ pub mod soft;
 mod windows;
 mod wire;
 
-pub use keyfile::{parse_private_file, KeyFileError, SkAlgorithm, SkKey};
+pub use keyfile::{
+    can_open, parse_private_file, parse_private_file_with, public_of_private_file, KeyFileError,
+    SkAlgorithm, SkKey,
+};
 
 use ctap::{CtapError, Info, PinAuth, Status};
 use sha2::{Digest, Sha256};
@@ -42,6 +45,12 @@ pub trait Prompt: Send {
     /// The key's PIN: `retries` left where the key says, `wrong` after a
     /// PIN it turned down. `None` when the person cancels.
     fn pin(&mut self, retries: Option<u32>, wrong: bool) -> Option<String>;
+    /// The passphrase the key file `file` is kept under, `wrong` after one
+    /// that did not open it. `None` when the person cancels, or where it
+    /// cannot be asked.
+    fn passphrase(&mut self, _file: &str, _wrong: bool) -> Option<String> {
+        None
+    }
     /// Whether the person gave up waiting.
     fn cancelled(&self) -> bool;
     /// The key could not sign or make a key, for `error`: say so where it
@@ -68,6 +77,11 @@ impl Prompt for Deduped<'_> {
         // What follows a PIN is shown afresh.
         self.last = None;
         self.prompt.pin(retries, wrong)
+    }
+
+    fn passphrase(&mut self, file: &str, wrong: bool) -> Option<String> {
+        self.last = None;
+        self.prompt.passphrase(file, wrong)
     }
 
     fn cancelled(&self) -> bool {
@@ -106,6 +120,23 @@ pub enum KeyError {
     PinAuthBlocked,
     #[error("the security key cannot make this kind of key")]
     UnsupportedAlgorithm,
+    /// A key to keep on it, or to need the PIN, would be unprotected: the
+    /// key lacks `credProtect`, and OpenSSH refuses such keys too.
+    #[error("the security key cannot protect a key it keeps or that needs the PIN")]
+    CannotProtect,
+    /// It cannot list the keys it keeps (no credential management).
+    #[error("the security key cannot list the keys kept on it")]
+    CannotList,
+    /// The security key keeps no SSH keys on itself.
+    #[error("the security key keeps no SSH keys")]
+    NoneKept,
+    #[error("the security key returned an incomplete relying-party ID for an SSH credential")]
+    IncompleteRpId,
+    #[error("the security key may already have saved the credential; load the keys kept on it before trying to create another")]
+    EnrollmentUncertain,
+    /// Only an administrator may read the keys a security key keeps here.
+    #[error("only an administrator can read the keys kept on a security key on Windows")]
+    ListNeedsAdministrator,
     #[error("{0}")]
     Ctap(Status),
     #[error("the security key: {0}")]
@@ -158,6 +189,18 @@ pub struct EnrollRequest {
     pub comment: String,
 }
 
+impl EnrollRequest {
+    fn minimum_protection(&self) -> Option<u8> {
+        if self.verify_required {
+            Some(ctap::cred_protect::UV_REQUIRED)
+        } else if self.resident {
+            Some(ctap::cred_protect::WITH_ID)
+        } else {
+            None
+        }
+    }
+}
+
 /// How this system reaches security keys.
 pub trait Platform: Send + Sync {
     /// The SSH signature of `message` by `key`'s security key.
@@ -174,6 +217,11 @@ pub trait Platform: Send + Sync {
     /// is in, or another request has them.
     fn holds(&self, _key: &SkKey) -> Option<bool> {
         None
+    }
+    /// The SSH keys the plugged-in security key keeps on itself (made to
+    /// be kept, `resident`), as `ssh-keygen -K` reads them: after its PIN.
+    fn kept_keys(&self, _prompt: &mut dyn Prompt) -> Result<Vec<SkKey>, KeyError> {
+        Err(KeyError::CannotList)
     }
 }
 
@@ -268,9 +316,9 @@ impl CtapPlatform {
             .call(&request, &mut |_| true)
             .map(|answer| ctap::decode(&answer))
         {
-            // Signed without a touch, or held but needing the PIN even to
-            // say so: either way, this one has it.
-            Ok(Ok(_)) | Ok(Err(CtapError::Status(Status::PinRequired))) => Some(true),
+            // A PIN requirement can be a device-wide policy. Only a real
+            // assertion for this allow-list confirms ownership.
+            Ok(Ok(Some(answer))) if ctap::Assertion::parse(&answer).is_ok() => Some(true),
             // A credential that wants the PIN for everything hides from a
             // question asked without it.
             Ok(Err(CtapError::Status(Status::NoCredentials))) => {
@@ -289,14 +337,20 @@ impl CtapPlatform {
     ) -> Result<Box<dyn CtapDevice>, KeyError> {
         let devices = self.wait_for_devices(prompt)?;
         let mut unsure = None;
+        let mut several = false;
         for mut device in devices {
             match Self::probe(device.as_mut(), key) {
                 Some(true) => return Ok(device),
                 Some(false) => {}
-                None => unsure = unsure.or(Some(device)),
+                None if unsure.is_none() => unsure = Some(device),
+                None => several = true,
             }
         }
-        unsure.ok_or(KeyError::WrongKey)
+        if several {
+            Err(KeyError::SeveralKeys)
+        } else {
+            unsure.ok_or(KeyError::WrongKey)
+        }
     }
 
     fn call(
@@ -304,6 +358,9 @@ impl CtapPlatform {
         request: &[u8],
         prompt: &mut dyn Prompt,
     ) -> Result<Option<ciborium::Value>, KeyError> {
+        if prompt.cancelled() {
+            return Err(KeyError::Cancelled);
+        }
         let name = device.name();
         let answer = device.call(request, &mut |status| {
             if status == hid::KEEPALIVE_UP_NEEDED {
@@ -331,6 +388,22 @@ impl CtapPlatform {
         client_data_hash: &[u8; 32],
         prompt: &mut dyn Prompt,
     ) -> Result<PinAuth, KeyError> {
+        let (token, protocol) = Self::pin_token(device, info, Some(rp_id), permission, prompt)?;
+        Ok(PinAuth {
+            param: pin::authenticate(protocol, &token, client_data_hash),
+            protocol,
+        })
+    }
+
+    /// Ask for the PIN and trade it for a token that proves requests come
+    /// from whoever knows it, and its PIN protocol.
+    fn pin_token(
+        device: &mut dyn CtapDevice,
+        info: &Info,
+        rp_id: Option<&str>,
+        permission: u8,
+        prompt: &mut dyn Prompt,
+    ) -> Result<(Vec<u8>, u8), KeyError> {
         if !info.has_pin() {
             return Err(KeyError::PinNotSet);
         }
@@ -400,10 +473,7 @@ impl CtapPlatform {
                     let sealed = ctap::as_bytes(ctap::get(&answer, 2))
                         .ok_or_else(|| KeyError::Device("no PIN token".into()))?;
                     let token = session.decrypt(sealed).map_err(KeyError::Other)?;
-                    return Ok(PinAuth {
-                        param: pin::authenticate(protocol, &token, client_data_hash),
-                        protocol,
-                    });
+                    return Ok((token, protocol));
                 }
                 Ok(None) => return Err(KeyError::Device("no PIN token".into())),
                 Err(KeyError::Ctap(Status::PinInvalid)) => wrong = true,
@@ -502,6 +572,106 @@ impl Platform for CtapPlatform {
         (!unsure).then_some(false)
     }
 
+    fn kept_keys(&self, prompt: &mut dyn Prompt) -> Result<Vec<SkKey>, KeyError> {
+        let prompt = &mut Deduped { prompt, last: None };
+        let _keys = take_keys(prompt)?;
+        let mut devices = self.wait_for_devices(prompt)?;
+        if devices.len() > 1 {
+            return Err(KeyError::SeveralKeys);
+        }
+        let mut device = devices.pop().expect("one device");
+        let device = device.as_mut();
+        let info = Self::info(device)?;
+        let command = info.credential_management().ok_or(KeyError::CannotList)?;
+        let (token, protocol) = Self::pin_token(
+            device,
+            &info,
+            None,
+            ctap::permission::CREDENTIAL_MANAGEMENT,
+            prompt,
+        )?;
+        let proof = |subcommand: u8, params: Option<&ciborium::Value>| PinAuth {
+            param: pin::authenticate(
+                protocol,
+                &token,
+                &ctap::credential_management_message(subcommand, params),
+            ),
+            protocol,
+        };
+        let mut ask = |subcommand: u8,
+                       params: Option<ciborium::Value>,
+                       pin: Option<PinAuth>|
+         -> Result<Option<ciborium::Value>, KeyError> {
+            let request = ctap::credential_management(subcommand, params, pin.as_ref());
+            let answer = Self::call(device, &ctap::encode(command, Some(request)), prompt);
+            if prompt.cancelled() {
+                return Err(KeyError::Cancelled);
+            }
+            answer
+        };
+        // The relying parties it keeps credentials for: SSH's are `ssh:`
+        // and `ssh:` followed by a name.
+        let first = match ask(
+            ctap::cred_mgmt::ENUMERATE_RPS_BEGIN,
+            None,
+            Some(proof(ctap::cred_mgmt::ENUMERATE_RPS_BEGIN, None)),
+        ) {
+            Ok(Some(answer)) => answer,
+            Ok(None) | Err(KeyError::WrongKey) => return Ok(vec![]),
+            Err(err) => return Err(err),
+        };
+        let total = ctap::as_int(ctap::get(&first, 5)).unwrap_or(1).max(1);
+        let mut parties = vec![first];
+        for _ in 1..total {
+            match ask(ctap::cred_mgmt::ENUMERATE_RPS_NEXT, None, None)? {
+                Some(answer) => parties.push(answer),
+                None => break,
+            }
+        }
+        let mut keys = vec![];
+        for party in &parties {
+            let Some(ciborium::Value::Text(rp_id)) =
+                ctap::get(party, 3).and_then(|rp| ctap::get_text(rp, "id"))
+            else {
+                continue;
+            };
+            // As `ssh-keygen -K` takes them: `ssh:` in any case.
+            if !rp_id
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case("ssh:"))
+            {
+                continue;
+            }
+            let rp_id_hash = ctap::as_bytes(ctap::get(party, 4))
+                .filter(|hash| *hash == &Sha256::digest(rp_id.as_bytes())[..])
+                .ok_or(KeyError::IncompleteRpId)?;
+            let params = ctap::rp_id_hash_params(rp_id_hash);
+            let first = ask(
+                ctap::cred_mgmt::ENUMERATE_CREDENTIALS_BEGIN,
+                Some(params.clone()),
+                Some(proof(
+                    ctap::cred_mgmt::ENUMERATE_CREDENTIALS_BEGIN,
+                    Some(&params),
+                )),
+            )?
+            .ok_or_else(|| KeyError::Device("no credentials listed".into()))?;
+            let total = ctap::as_int(ctap::get(&first, 9)).unwrap_or(1).max(1);
+            let mut kept = vec![first];
+            for _ in 1..total {
+                match ask(ctap::cred_mgmt::ENUMERATE_CREDENTIALS_NEXT, None, None)? {
+                    Some(answer) => kept.push(answer),
+                    None => break,
+                }
+            }
+            for credential in kept {
+                if let Some(key) = kept_key(rp_id, &ctap::KeptCredential::parse(&credential)?) {
+                    keys.push(key);
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     fn enroll(&self, request: &EnrollRequest, prompt: &mut dyn Prompt) -> Result<SkKey, KeyError> {
         let prompt = &mut Deduped { prompt, last: None };
         let _keys = take_keys(prompt)?;
@@ -525,6 +695,14 @@ impl Platform for CtapPlatform {
         } else {
             vec![0u8; 32]
         };
+        // As OpenSSH does: a key kept on the security key is listed only
+        // for a request that names it or brings the PIN, and one that needs
+        // the PIN is used only with it -- on a key that cannot hold to
+        // that, neither is made.
+        let cred_protect = request.minimum_protection();
+        if cred_protect.is_some() && !info.protects_credentials() {
+            return Err(KeyError::CannotProtect);
+        }
         let mut pin_auth = None;
         if request.verify_required || request.resident {
             pin_auth = Some(Self::pin_auth(
@@ -547,15 +725,20 @@ impl Platform for CtapPlatform {
                     "openssh",
                     algorithm,
                     request.resident,
+                    cred_protect,
                     pin_auth.as_ref(),
                 )),
             );
-            match Self::call(device, &make, prompt) {
-                Ok(Some(answer)) => {
-                    let credential = ctap::NewCredential::parse(&answer)?;
-                    return new_key(request, credential);
+            let result = Self::call(device, &make, prompt).and_then(|answer| {
+                let answer = answer.ok_or_else(|| KeyError::Device("no new credential".into()))?;
+                new_key(request, ctap::NewCredential::parse(&answer)?)
+            });
+            match result {
+                // The token may have committed the resident credential before
+                // the link failed. A transport retry must not enroll it again.
+                Err(KeyError::Device(_)) if request.resident => {
+                    return Err(KeyError::EnrollmentUncertain)
                 }
-                Ok(None) => return Err(KeyError::Device("no new credential".into())),
                 Err(KeyError::Ctap(Status::PinRequired)) if pin_auth.is_none() => {
                     pin_auth = Some(Self::pin_auth(
                         device,
@@ -566,14 +749,52 @@ impl Platform for CtapPlatform {
                         prompt,
                     )?);
                 }
-                Err(err) => return Err(err),
+                result => return result,
             }
         }
     }
 }
 
+/// The key file for a credential a key keeps for `rp_id`, as `ssh-keygen
+/// -K` writes it: it needs a touch, and the PIN where it is kept so; `None`
+/// for one of a kind SSH has no key type for.
+fn kept_key(rp_id: &str, credential: &ctap::KeptCredential) -> Option<SkKey> {
+    let (algorithm, public) = match ctap::as_int(ctap::get(&credential.public_key, 3))? {
+        -7 => {
+            let (x, y) = ctap::cose_p256_coordinates(&credential.public_key)?;
+            let mut point = vec![4u8];
+            point.extend(x);
+            point.extend(y);
+            (SkAlgorithm::EcdsaP256, point)
+        }
+        -8 => (
+            SkAlgorithm::Ed25519,
+            ctap::cose_ed25519(&credential.public_key)?,
+        ),
+        _ => return None,
+    };
+    let mut flags = keyfile::FLAG_USER_PRESENCE | keyfile::FLAG_RESIDENT;
+    if credential.cred_protect >= ctap::cred_protect::UV_REQUIRED {
+        flags |= keyfile::FLAG_USER_VERIFICATION;
+    }
+    Some(SkKey {
+        algorithm,
+        public,
+        application: rp_id.to_string(),
+        flags,
+        key_handle: credential.credential_id.clone(),
+        comment: String::new(),
+    })
+}
+
 /// The key file for a credential just made as `request` asked.
 fn new_key(request: &EnrollRequest, credential: ctap::NewCredential) -> Result<SkKey, KeyError> {
+    if request
+        .minimum_protection()
+        .is_some_and(|minimum| credential.cred_protect.unwrap_or(1) < minimum)
+    {
+        return Err(KeyError::CannotProtect);
+    }
     let public = match request.algorithm {
         SkAlgorithm::EcdsaP256 => {
             let (x, y) = ctap::cose_p256_coordinates(&credential.public_key)
@@ -588,7 +809,7 @@ fn new_key(request: &EnrollRequest, credential: ctap::NewCredential) -> Result<S
         }
     };
     let mut flags = keyfile::FLAG_USER_PRESENCE;
-    if request.verify_required {
+    if credential.cred_protect == Some(ctap::cred_protect::UV_REQUIRED) {
         flags |= keyfile::FLAG_USER_VERIFICATION;
     }
     if request.resident {

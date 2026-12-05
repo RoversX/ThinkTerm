@@ -777,6 +777,47 @@ sk-card-pin-wrong = { $retries ->
 }
 sk-card-pin-wrong-plain = Wrong PIN
 sk-card-pin-placeholder = PIN
+sk-card-passphrase-title = Key file passphrase
+sk-card-passphrase-detail = This key file is locked with a passphrase
+sk-card-passphrase-wrong = Wrong passphrase
+sk-card-passphrase-placeholder = Passphrase
+sk-card-options-title = New key on a security key
+sk-card-options-plain = A key file on this computer, and a touch to sign in
+sk-card-options-ed25519 = Ed25519 needs a newer security key
+sk-card-options-verify = The key's PIN at every sign-in, as well as a touch
+sk-card-options-resident = Kept on the key: any computer can load it, after the PIN
+sk-card-options-resident-verify = Kept on the key, and its PIN at every sign-in
+sk-card-option-ecdsa = ECDSA
+sk-card-option-ed25519 = Ed25519
+sk-card-option-touch = Touch
+sk-card-option-touch-pin = Touch + PIN
+sk-card-option-file = This computer
+sk-card-option-kept = On the key
+sk-card-continue = Continue
+sk-card-for = For { $host }
+sk-card-create-pin-detail = The key needs its PIN to make this key
+sk-card-load-insert-detail = The one that keeps your SSH keys
+sk-card-load-pin-detail = The key needs its PIN to list the keys it keeps
+sk-card-loaded-title = { $count ->
+    [one] One SSH key on this security key
+   *[other] { $count } SSH keys on this security key
+}
+sk-card-loaded-one = Use this key for this host?
+sk-card-loaded-pick = Choose a key for this host
+sk-card-prev-page = Previous
+sk-card-next-page = Next
+sk-card-load-failed-title = Couldn't read the keys
+sk-card-recover-title = Recover this key?
+sk-card-recover-detail = A separate copy will have no passphrase. The existing identity could not be used ({ $file }).
+sk-card-recover-copy = Save plain copy
+sk-error-cannot-protect = The security key did not confirm the required credential protection.
+sk-error-incomplete-rp = The security key returned an incomplete SSH application name. The key could not be recovered.
+sk-error-enrollment-uncertain = The token may have saved the new credential. Load its keys before trying to create another.
+sk-error-cannot-list = This security key can't list the keys kept on it
+sk-error-list-needs-admin = Windows lets only an administrator read the keys kept on a security key: run ssh-keygen -K in a terminal opened as administrator
+sk-error-none-kept = This security key keeps no SSH keys
+sk-error-no-file-name = No free file name left in ~/.ssh
+ssh-load-security-keys = Load keys from a security key…
 sk-card-for-host = Signing in to { $host } · { $key }
 sk-card-cancel = Cancel
 sk-card-ok = OK

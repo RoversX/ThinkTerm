@@ -9,6 +9,11 @@ pub const MAKE_CREDENTIAL: u8 = 0x01;
 pub const GET_ASSERTION: u8 = 0x02;
 pub const GET_INFO: u8 = 0x04;
 pub const CLIENT_PIN: u8 = 0x06;
+/// authenticatorCredentialManagement, CTAP 2.1.
+pub const CREDENTIAL_MANAGEMENT: u8 = 0x0A;
+/// The same, as keys made before CTAP 2.1 (a YubiKey 5 before firmware
+/// 5.7) offer it.
+pub const CREDENTIAL_MANAGEMENT_PREVIEW: u8 = 0x41;
 
 /// What a security key said it could not do, by its CTAP status code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -62,9 +67,34 @@ impl Status {
 pub fn encode(command: u8, params: Option<Value>) -> Vec<u8> {
     let mut bytes = vec![command];
     if let Some(params) = params {
-        ciborium::into_writer(&params, &mut bytes).expect("a Value always encodes");
+        ciborium::into_writer(&canonical(params), &mut bytes).expect("a Value always encodes");
     }
     bytes
+}
+
+/// `value` in CTAP2's canonical CBOR: every map's keys in the order their
+/// encodings sort, shorter before longer, then byte by byte (RFC 7049
+/// section 3.9). An authenticator may refuse any other order as invalid
+/// CBOR, and a client refuses an answer in one.
+pub fn canonical(value: Value) -> Value {
+    match value {
+        Value::Map(entries) => {
+            let mut entries: Vec<(Vec<u8>, Value, Value)> = entries
+                .into_iter()
+                .map(|(key, value)| {
+                    let key = canonical(key);
+                    let mut encoded = vec![];
+                    ciborium::into_writer(&key, &mut encoded).expect("a Value always encodes");
+                    (encoded, key, canonical(value))
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+            Value::Map(entries.into_iter().map(|(_, k, v)| (k, v)).collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonical).collect()),
+        Value::Tag(tag, inner) => Value::Tag(tag, Box::new(canonical(*inner))),
+        other => other,
+    }
 }
 
 /// The key's answer: a status byte, then a CBOR map unless there is none.
@@ -155,11 +185,23 @@ pub struct Info {
     pub pin_protocols: Vec<u8>,
     /// The COSE algorithms it signs with, where it says.
     pub algorithms: Vec<i64>,
+    /// The extensions it takes: `credProtect`, `hmac-secret`...
+    pub extensions: Vec<String>,
 }
 
 impl Info {
     pub fn parse(value: &Value) -> Self {
         let versions = match get(value, 1) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        };
+        let extensions = match get(value, 2) {
             Some(Value::Array(items)) => items
                 .iter()
                 .filter_map(|v| match v {
@@ -198,7 +240,25 @@ impl Info {
             options,
             pin_protocols,
             algorithms,
+            extensions,
         }
+    }
+
+    /// The command its credential management answers to: none where it
+    /// has none, and the credentials kept on it cannot be read.
+    pub fn credential_management(&self) -> Option<u8> {
+        if self.option("credMgmt") == Some(true) {
+            Some(CREDENTIAL_MANAGEMENT)
+        } else if self.option("credentialMgmtPreview") == Some(true) {
+            Some(CREDENTIAL_MANAGEMENT_PREVIEW)
+        } else {
+            None
+        }
+    }
+
+    /// Whether it can protect a credential it keeps (`credProtect`).
+    pub fn protects_credentials(&self) -> bool {
+        self.extensions.iter().any(|e| e == "credProtect")
     }
 
     pub fn option(&self, name: &str) -> Option<bool> {
@@ -285,7 +345,17 @@ impl Assertion {
     }
 }
 
+/// credProtect's levels: what a credential the key keeps needs before the
+/// key will use it, or even say it has it.
+pub mod cred_protect {
+    /// Only a request that names it by its id, or one with the PIN.
+    pub const WITH_ID: u8 = 2;
+    /// Only a request with the PIN, whatever else.
+    pub const UV_REQUIRED: u8 = 3;
+}
+
 /// authenticatorMakeCredential, for a new SSH key.
+#[allow(clippy::too_many_arguments)]
 pub fn make_credential(
     rp_id: &str,
     client_data_hash: &[u8; 32],
@@ -293,6 +363,7 @@ pub fn make_credential(
     user_name: &str,
     algorithm: i64,
     resident: bool,
+    cred_protect: Option<u8>,
     pin: Option<&PinAuth>,
 ) -> Value {
     let mut params = vec![
@@ -313,6 +384,12 @@ pub fn make_credential(
             ])]),
         ),
     ];
+    if let Some(level) = cred_protect {
+        params.push((
+            int(6),
+            Value::Map(vec![(text("credProtect"), int(level.into()))]),
+        ));
+    }
     if resident {
         params.push((int(7), Value::Map(vec![(text("rk"), Value::Bool(true))])));
     }
@@ -323,6 +400,84 @@ pub fn make_credential(
     Value::Map(params)
 }
 
+/// authenticatorCredentialManagement's subcommands.
+pub mod cred_mgmt {
+    pub const ENUMERATE_RPS_BEGIN: u8 = 0x02;
+    pub const ENUMERATE_RPS_NEXT: u8 = 0x03;
+    pub const ENUMERATE_CREDENTIALS_BEGIN: u8 = 0x04;
+    pub const ENUMERATE_CREDENTIALS_NEXT: u8 = 0x05;
+}
+
+/// What a credential management request's PIN proof is made over: the
+/// subcommand, then its parameters as CBOR.
+pub fn credential_management_message(subcommand: u8, params: Option<&Value>) -> Vec<u8> {
+    let mut message = vec![subcommand];
+    if let Some(params) = params {
+        ciborium::into_writer(params, &mut message).expect("a Value always encodes");
+    }
+    message
+}
+
+/// authenticatorCredentialManagement: `subcommand` with its `params`; the
+/// PIN's proof for those that need one (the "next" ones do not).
+pub fn credential_management(
+    subcommand: u8,
+    params: Option<Value>,
+    pin: Option<&PinAuth>,
+) -> Value {
+    let mut map = vec![(int(1), int(subcommand.into()))];
+    if let Some(params) = params {
+        map.push((int(2), params));
+    }
+    if let Some(pin) = pin {
+        map.push((int(3), int(pin.protocol.into())));
+        map.push((int(4), Value::Bytes(pin.param.clone())));
+    }
+    Value::Map(map)
+}
+
+/// The parameters naming one relying party, by its id's hash.
+pub fn rp_id_hash_params(rp_id_hash: &[u8]) -> Value {
+    Value::Map(vec![(int(1), Value::Bytes(rp_id_hash.to_vec()))])
+}
+
+/// A credential a key keeps, as credential management lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeptCredential {
+    pub credential_id: Vec<u8>,
+    /// Its public key, as COSE gives it.
+    pub public_key: Value,
+    pub user_id: Vec<u8>,
+    pub user_name: String,
+    /// Its credProtect level; 1, none, where the key does not say.
+    pub cred_protect: u8,
+}
+
+impl KeptCredential {
+    pub fn parse(value: &Value) -> Result<Self, CtapError> {
+        let malformed = |what: &str| CtapError::Malformed(what.into());
+        let user = get(value, 6).ok_or_else(|| malformed("no user"))?;
+        let credential_id = as_bytes(get(value, 7).and_then(|d| get_text(d, "id")))
+            .ok_or_else(|| malformed("no credential id"))?
+            .to_vec();
+        let public_key = get(value, 8)
+            .ok_or_else(|| malformed("no public key"))?
+            .clone();
+        Ok(Self {
+            credential_id,
+            public_key,
+            user_id: as_bytes(get_text(user, "id")).unwrap_or_default().to_vec(),
+            user_name: match get_text(user, "name") {
+                Some(Value::Text(name)) => name.clone(),
+                _ => String::new(),
+            },
+            cred_protect: as_int(get(value, 10))
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or(1),
+        })
+    }
+}
+
 /// A new credential, as authenticatorMakeCredential answers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewCredential {
@@ -330,6 +485,8 @@ pub struct NewCredential {
     /// Its public key, as COSE gives it.
     pub public_key: Value,
     pub flags: u8,
+    /// Protection reported by the authenticator in its extension output.
+    pub cred_protect: Option<u8>,
 }
 
 impl NewCredential {
@@ -360,10 +517,25 @@ impl NewCredential {
         let mut rest = &auth_data[id_end..];
         let public_key: Value = ciborium::from_reader(&mut rest)
             .map_err(|err| CtapError::Malformed(format!("{err}")))?;
+        let mut cred_protect = None;
+        if flags & 0x80 != 0 {
+            let extensions: Value = ciborium::from_reader(&mut rest)
+                .map_err(|err| CtapError::Malformed(format!("authenticator extensions: {err}")))?;
+            if !matches!(extensions, Value::Map(_)) {
+                return Err(malformed("invalid authenticator extensions"));
+            }
+            if let Some(value) = get_text(&extensions, "credProtect") {
+                match as_int(Some(value)) {
+                    Some(level @ 1..=3) => cred_protect = Some(level as u8),
+                    _ => return Err(malformed("invalid credProtect level")),
+                }
+            }
+        }
         Ok(Self {
             credential_id,
             public_key,
             flags,
+            cred_protect,
         })
     }
 }
@@ -380,14 +552,17 @@ pub mod pin_command {
 pub mod permission {
     pub const MAKE_CREDENTIAL: u8 = 0x01;
     pub const GET_ASSERTION: u8 = 0x02;
+    pub const CREDENTIAL_MANAGEMENT: u8 = 0x04;
 }
 
+/// authenticatorClientPIN. `permissions` are a CTAP 2.1 token's, with the
+/// relying party they hold for, where they are for one.
 pub fn client_pin(
     protocol: u8,
     subcommand: u8,
     key_agreement: Option<Value>,
     pin_hash_enc: Option<Vec<u8>>,
-    permissions: Option<(u8, &str)>,
+    permissions: Option<(u8, Option<&str>)>,
 ) -> Value {
     let mut params = vec![
         (int(1), int(protocol.into())),
@@ -401,7 +576,9 @@ pub fn client_pin(
     }
     if let Some((permissions, rp_id)) = permissions {
         params.push((int(9), int(permissions.into())));
-        params.push((int(10), text(rp_id)));
+        if let Some(rp_id) = rp_id {
+            params.push((int(10), text(rp_id)));
+        }
     }
     Value::Map(params)
 }
@@ -439,6 +616,41 @@ pub fn cose_ed25519(key: &Value) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_go_in_canonical_cbor() {
+        // Keys by their encoding: shorter first, then byte by byte, at
+        // every depth -- the order an authenticator may insist on.
+        let value = Value::Map(vec![
+            (
+                int(4),
+                Value::Map(vec![
+                    (text("pinUvAuthToken"), Value::Bool(true)),
+                    (text("up"), Value::Bool(true)),
+                    (text("clientPin"), Value::Bool(true)),
+                    (text("rk"), Value::Bool(true)),
+                ]),
+            ),
+            (int(-1), int(1)),
+            (int(1), int(2)),
+        ]);
+        let request = encode(GET_INFO, Some(value));
+        let decoded: Value = ciborium::from_reader(&request[1..]).unwrap();
+        let Value::Map(top) = decoded else { panic!() };
+        let keys: Vec<_> = top.iter().map(|(k, _)| as_int(Some(k)).unwrap()).collect();
+        assert_eq!(keys, [1, 4, -1]);
+        let Value::Map(options) = &top[1].1 else {
+            panic!()
+        };
+        let names: Vec<_> = options
+            .iter()
+            .map(|(k, _)| match k {
+                Value::Text(t) => t.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(names, ["rk", "up", "clientPin", "pinUvAuthToken"]);
+    }
 
     #[test]
     fn a_get_assertion_request_is_canonical_cbor() {
@@ -534,9 +746,57 @@ mod tests {
         ]);
         let credential = NewCredential::parse(&answer).unwrap();
         assert_eq!(credential.credential_id, [7, 8, 9]);
+        assert_eq!(credential.cred_protect, None);
         assert_eq!(
             cose_p256_coordinates(&credential.public_key),
             Some((vec![1; 32], vec![2; 32]))
         );
+    }
+
+    #[test]
+    fn enrollment_uses_the_reported_protection_and_enforces_the_requested_minimum() {
+        use crate::{new_key, EnrollRequest, KeyError, SkAlgorithm};
+        let mut request = EnrollRequest {
+            algorithm: SkAlgorithm::EcdsaP256,
+            application: "ssh:".into(),
+            resident: true,
+            verify_required: false,
+            comment: String::new(),
+        };
+        let mut data = vec![0; 55];
+        data[32] = 0x41;
+        data[54] = 1;
+        data.push(42);
+        ciborium::into_writer(&cose_p256(&[1; 32], &[2; 32], -7), &mut data).unwrap();
+        let parse = |level| {
+            let mut data = data.clone();
+            if let Some(level) = level {
+                data[32] |= 0x80;
+                ciborium::into_writer(
+                    &Value::Map(vec![(text("credProtect"), int(level))]),
+                    &mut data,
+                )
+                .unwrap();
+            }
+            NewCredential::from_auth_data(&data)
+        };
+        for level in [None, Some(1)] {
+            assert!(matches!(
+                new_key(&request, parse(level).unwrap()),
+                Err(KeyError::CannotProtect)
+            ));
+        }
+        assert!(!new_key(&request, parse(Some(2)).unwrap())
+            .unwrap()
+            .needs_verification());
+        assert!(new_key(&request, parse(Some(3)).unwrap())
+            .unwrap()
+            .needs_verification());
+        assert!(parse(Some(4)).is_err());
+        request.verify_required = true;
+        assert!(matches!(
+            new_key(&request, parse(Some(2)).unwrap()),
+            Err(KeyError::CannotProtect)
+        ));
     }
 }

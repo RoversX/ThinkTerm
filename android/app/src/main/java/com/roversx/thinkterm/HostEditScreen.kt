@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -85,7 +86,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.roversx.thinkterm.core.SecurityKeyOptions
+import com.roversx.thinkterm.core.KeptSecurityKey
 import com.roversx.thinkterm.core.createSecurityKey
+import com.roversx.thinkterm.core.loadSecurityKeys
 import com.roversx.thinkterm.core.generateSshKey
 import com.roversx.thinkterm.core.sshPublicLine
 import kotlinx.coroutines.Dispatchers
@@ -137,6 +141,10 @@ fun HostEditScreen(
     var keptSecret by remember { mutableStateOf("") }
     var keptPassphrase by remember { mutableStateOf("") }
     var confirmDelete by remember { mutableStateOf(false) }
+    // What kind of key to make on a security key, while that is asked.
+    var skOptions by remember { mutableStateOf<SecurityKeyOptions?>(null) }
+    // The keys a security key keeps, read, while one is to be picked.
+    var skLoaded by remember { mutableStateOf<List<KeptSecurityKey>>(emptyList()) }
 
     val keyComment = "${draft.user}@thinkterm-android"
 
@@ -340,22 +348,29 @@ fun HostEditScreen(
                         copied = false
                     }
                 }
-                // A key whose secret stays on a security key: made there
-                // while the sheet asks for it, so off the main thread.
+                // A key whose secret stays on a security key: what kind is
+                // asked first; then it is made while the sheet asks for the
+                // key, so off the main thread.
                 ActionRow("shield", tr("key.create.sk")) {
+                    skOptions = SecurityKeyOptions(ed25519 = false, verifyRequired = false, resident = false)
+                }
+                // The keys a security key keeps on itself, read after its PIN.
+                ActionRow("key-round", tr("key.load.sk")) {
                     scope.launch {
-                        val pair = withContext(Dispatchers.IO) {
+                        val pairs = withContext(Dispatchers.IO) {
                             try {
-                                createSecurityKey(keyComment)
+                                loadSecurityKeys()
                             } catch (e: Throwable) {
-                                Log.w("thinkterm", "security key failed: $e")
-                                null
+                                Log.w("thinkterm", "reading the security key failed: $e")
+                                emptyList()
                             }
                         }
-                        if (pair != null) {
-                            secret = pair.privatePem
-                            draft = draft.copy(publicKey = pair.publicLine)
+                        if (pairs.size == 1) {
+                            secret = pairs[0].privatePem
+                            draft = draft.copy(publicKey = pairs[0].publicLine)
                             copied = false
+                        } else {
+                            skLoaded = pairs
                         }
                     }
                 }
@@ -425,6 +440,69 @@ fun HostEditScreen(
                 GroupRow(onClick = { confirmDelete = true }) { RowTitle(tr("host.delete"), color = colors.destructive) }
             }
         }
+    }
+
+    skOptions?.let { options ->
+        SecurityKeyOptionsDialog(
+            options,
+            onChange = { skOptions = it },
+            onDismiss = { skOptions = null },
+        ) {
+            skOptions = null
+            scope.launch {
+                val pair = withContext(Dispatchers.IO) {
+                    try {
+                        createSecurityKey(keyComment, options)
+                    } catch (e: Throwable) {
+                        Log.w("thinkterm", "security key failed: $e")
+                        null
+                    }
+                }
+                if (pair != null) {
+                    secret = pair.privatePem
+                    draft = draft.copy(publicKey = pair.publicLine)
+                    copied = false
+                }
+            }
+        }
+    }
+    if (skLoaded.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { skLoaded = emptyList() },
+            title = { Text(tr("sk.load.pick")) },
+            text = {
+                Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
+                    // Told apart by what each is for and its fingerprint:
+                    // the start of every public line of a kind is the same.
+                    skLoaded.forEach { kept ->
+                        TextButton(onClick = {
+                            secret = kept.privatePem
+                            draft = draft.copy(publicKey = kept.publicLine)
+                            copied = false
+                            skLoaded = emptyList()
+                        }) {
+                            Column(Modifier.fillMaxWidth()) {
+                                Text(
+                                    kept.application + "  ·  " + kept.publicLine.substringBefore(" ").removeSuffix("@openssh.com"),
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    kept.fingerprint,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { skLoaded = emptyList() }) { Text(tr("sk.cancel")) } },
+        )
     }
 
     if (confirmDelete && page != null) {
@@ -706,4 +784,50 @@ private fun HostHero(host: Host, line: String, page: HostPageActions) {
             }
         }
     }
+}
+
+/// What kind of key to make on a security key: ECDSA or Ed25519, a touch or
+/// the PIN too at each sign-in, a file here or kept on the key -- with a
+/// line on what the choice means.
+@Composable
+private fun SecurityKeyOptionsDialog(
+    options: SecurityKeyOptions,
+    onChange: (SecurityKeyOptions) -> Unit,
+    onDismiss: () -> Unit,
+    onContinue: () -> Unit,
+) {
+    val colors = groupedColors()
+    val hint = when {
+        options.resident && options.verifyRequired -> tr("sk.options.resident_verify")
+        options.resident -> tr("sk.options.resident")
+        options.verifyRequired -> tr("sk.options.verify")
+        options.ed25519 -> tr("sk.options.ed25519")
+        else -> tr("sk.options.plain")
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("sk.options.title")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                IosSegments(
+                    listOf(tr("sk.option.ecdsa"), tr("sk.option.ed25519")),
+                    if (options.ed25519) 1 else 0,
+                    Modifier.fillMaxWidth(),
+                ) { onChange(options.copy(ed25519 = it == 1)) }
+                IosSegments(
+                    listOf(tr("sk.option.touch"), tr("sk.option.touch_pin")),
+                    if (options.verifyRequired) 1 else 0,
+                    Modifier.fillMaxWidth(),
+                ) { onChange(options.copy(verifyRequired = it == 1)) }
+                IosSegments(
+                    listOf(tr("sk.option.file"), tr("sk.option.kept")),
+                    if (options.resident) 1 else 0,
+                    Modifier.fillMaxWidth(),
+                ) { onChange(options.copy(resident = it == 1)) }
+                Text(hint, color = colors.secondary, fontSize = 13.sp)
+            }
+        },
+        confirmButton = { TextButton(onClick = onContinue) { Text(tr("sk.continue")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("sk.cancel")) } },
+    )
 }

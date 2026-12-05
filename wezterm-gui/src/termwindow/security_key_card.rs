@@ -7,7 +7,7 @@
 //! window that last had the focus.
 
 use super::{TermWindow, LAST_FOCUSED_WINDOW};
-use crate::security_key_prompt::{self, Purpose, Shown, Stage};
+use crate::security_key_prompt::{self, KeyOptions, Purpose, Shown, Stage};
 use crate::termwindow::ui::icons::SvgIcon;
 use crate::ui::{
     draw_button, draw_text_input, rect, ButtonSpec, ButtonVariant, ControlState, DrawContext,
@@ -44,6 +44,8 @@ const BUTTON_GAP: f32 = 16.0;
 const SECTION_GAP: f32 = 34.0;
 /// A pulse, out from the disc and fading, every this long.
 const PULSE: Duration = Duration::from_millis(1600);
+/// The most loaded keys shown per page.
+const MOST_LISTED: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CardAction {
@@ -52,6 +54,16 @@ pub(crate) enum CardAction {
     Pin,
     /// Copy the new key's public line.
     CopyPublic,
+    /// The kind of key to make: Ed25519, or ECDSA.
+    SetEd25519(bool),
+    /// The PIN at every sign-in, or a touch alone.
+    SetVerify(bool),
+    /// Kept on the security key, or only in a file here.
+    SetResident(bool),
+    /// The loaded key at this place is the host's.
+    Choose(usize),
+    Page(usize),
+    RecoverCopy,
 }
 
 /// The card's own state in this window.
@@ -59,6 +71,8 @@ pub(crate) enum CardAction {
 pub(crate) struct SecurityKeyCard {
     widgets: UiContext<CardAction>,
     interaction: InteractionState<CardAction>,
+    painted: Option<(u64, Instant)>,
+    page: usize,
 }
 
 fn tr_with(id: &str, args: &[(&str, String)]) -> String {
@@ -79,14 +93,23 @@ fn tr_count(id: &str, name: &str, count: u32) -> String {
 /// is for.
 fn words(shown: &Shown) -> (String, String, String) {
     let create = shown.purpose == Purpose::Create;
-    let title = |sign: &str, make: &str| crate::i18n::tr(if create { make } else { sign });
+    let load = shown.purpose == Purpose::Load;
+    let title = |sign: &str, make: &str, read: &str| {
+        crate::i18n::tr(match shown.purpose {
+            Purpose::SignIn => sign,
+            Purpose::Create => make,
+            Purpose::Load => read,
+        })
+    };
     let (title, detail) = match &shown.stage {
         Stage::InsertKey => (
             crate::i18n::tr("sk-card-insert-title"),
-            if create {
-                crate::i18n::tr("sk-card-create-insert-detail")
-            } else {
-                tr_with("sk-card-insert-detail", &[("key", shown.about.key.clone())])
+            match shown.purpose {
+                Purpose::Create => crate::i18n::tr("sk-card-create-insert-detail"),
+                Purpose::Load => crate::i18n::tr("sk-card-load-insert-detail"),
+                Purpose::SignIn => {
+                    tr_with("sk-card-insert-detail", &[("key", shown.about.key.clone())])
+                }
             },
         ),
         Stage::TouchKey(device) => (
@@ -106,7 +129,35 @@ fn words(shown: &Shown) -> (String, String, String) {
                 (Some(n), true) => tr_count("sk-card-pin-wrong", "retries", *n),
                 (Some(n), false) => tr_count("sk-card-pin-retries", "retries", *n),
                 (None, true) => crate::i18n::tr("sk-card-pin-wrong-plain"),
-                (None, false) => crate::i18n::tr("sk-card-pin-detail"),
+                (None, false) => title(
+                    "sk-card-pin-detail",
+                    "sk-card-create-pin-detail",
+                    "sk-card-load-pin-detail",
+                ),
+            },
+        ),
+        Stage::Options => (
+            crate::i18n::tr("sk-card-options-title"),
+            options_hint(shown.options),
+        ),
+        Stage::Loaded { files } => (
+            tr_count("sk-card-loaded-title", "count", files.len() as u32),
+            if files.len() == 1 {
+                crate::i18n::tr("sk-card-loaded-one")
+            } else {
+                crate::i18n::tr("sk-card-loaded-pick")
+            },
+        ),
+        Stage::Recover { file } => (
+            crate::i18n::tr("sk-card-recover-title"),
+            tr_with("sk-card-recover-detail", &[("file", file.clone())]),
+        ),
+        Stage::Passphrase { wrong } => (
+            crate::i18n::tr("sk-card-passphrase-title"),
+            if *wrong {
+                crate::i18n::tr("sk-card-passphrase-wrong")
+            } else {
+                crate::i18n::tr("sk-card-passphrase-detail")
             },
         ),
         Stage::Created { file, .. } => (
@@ -114,10 +165,28 @@ fn words(shown: &Shown) -> (String, String, String) {
             tr_with("sk-card-created-detail", &[("file", file.clone())]),
         ),
         Stage::Failed(reason) => (
-            title("sk-card-failed-title", "sk-card-create-failed-title"),
+            title(
+                "sk-card-failed-title",
+                "sk-card-create-failed-title",
+                "sk-card-load-failed-title",
+            ),
             reason.clone(),
         ),
     };
+    // While no key file is named yet -- choosing what to make, or reading
+    // what the key keeps -- only the host it is for.
+    let for_host = || {
+        if shown.about.host.is_empty() {
+            String::new()
+        } else {
+            tr_with("sk-card-for", &[("host", shown.about.host.clone())])
+        }
+    };
+    if (load && !matches!(shown.stage, Stage::Passphrase { .. }))
+        || (create && shown.about.key.is_empty())
+    {
+        return (title, detail, for_host());
+    }
     let about = match (create, shown.about.host.is_empty()) {
         (false, _) => tr_with(
             "sk-card-for-host",
@@ -136,6 +205,89 @@ fn words(shown: &Shown) -> (String, String, String) {
         ),
     };
     (title, detail, about)
+}
+
+/// The line under the options' title: what the key chosen so far is.
+fn options_hint(options: KeyOptions) -> String {
+    crate::i18n::tr(match (options.resident, options.verify) {
+        (true, true) => "sk-card-options-resident-verify",
+        (true, false) => "sk-card-options-resident",
+        (false, true) => "sk-card-options-verify",
+        (false, false) if options.ed25519 => "sk-card-options-ed25519",
+        (false, false) => "sk-card-options-plain",
+    })
+}
+
+fn detail_lines(stage: &Stage, detail: String, measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    if matches!(stage, Stage::Failed(_) | Stage::Recover { .. }) {
+        crate::termwindow::ui::right_sidebar::wrap_snippet_text_for_width(
+            &detail, 8, false, measure,
+        )
+    } else {
+        vec![detail]
+    }
+}
+
+/// The rows of choices the card shows above its buttons: the options'
+/// three pairs, or a loaded key a row. Each choice: its action, its label,
+/// and whether it is the one chosen.
+fn choice_rows(
+    shown: &Shown,
+    page: usize,
+    page_size: usize,
+) -> Vec<Vec<(CardAction, String, bool)>> {
+    let tr = crate::i18n::tr;
+    match &shown.stage {
+        Stage::Options => {
+            let options = shown.options;
+            vec![
+                vec![
+                    (
+                        CardAction::SetEd25519(false),
+                        tr("sk-card-option-ecdsa"),
+                        !options.ed25519,
+                    ),
+                    (
+                        CardAction::SetEd25519(true),
+                        tr("sk-card-option-ed25519"),
+                        options.ed25519,
+                    ),
+                ],
+                vec![
+                    (
+                        CardAction::SetVerify(false),
+                        tr("sk-card-option-touch"),
+                        !options.verify,
+                    ),
+                    (
+                        CardAction::SetVerify(true),
+                        tr("sk-card-option-touch-pin"),
+                        options.verify,
+                    ),
+                ],
+                vec![
+                    (
+                        CardAction::SetResident(false),
+                        tr("sk-card-option-file"),
+                        !options.resident,
+                    ),
+                    (
+                        CardAction::SetResident(true),
+                        tr("sk-card-option-kept"),
+                        options.resident,
+                    ),
+                ],
+            ]
+        }
+        Stage::Loaded { files } => files
+            .iter()
+            .enumerate()
+            .skip(page * page_size)
+            .take(page_size)
+            .map(|(index, file)| vec![(CardAction::Choose(index), file.clone(), false)])
+            .collect(),
+        _ => vec![],
+    }
 }
 
 impl TermWindow {
@@ -172,6 +324,7 @@ impl TermWindow {
     pub(crate) fn paint_security_key_card(&mut self) -> anyhow::Result<()> {
         let Some(shown) = self.security_key_card_up() else {
             self.security_key_card.widgets.clear();
+            self.security_key_card.painted = None;
             return Ok(());
         };
         // Out of the window while it paints: the card's glass asks the
@@ -205,6 +358,11 @@ impl TermWindow {
         let mut tokens = UiTokens::for_dpi(self.dimensions.dpi);
 
         card_state.widgets.clear();
+        if card_state.painted != Some((shown.id, shown.since)) {
+            card_state.interaction = InteractionState::default();
+            card_state.page = 0;
+        }
+        card_state.painted = Some((shown.id, shown.since));
         let gl_state = self
             .render_state
             .as_ref()
@@ -249,21 +407,24 @@ impl TermWindow {
             .min(window_w - ctx.px(48.0))
             .max(ctx.px(360.0));
         let inner = card_w - pad * 2.0;
+        let details = detail_lines(&shown.stage, detail_text, |text| {
+            ctx.measure_text_width(&body, text) / inner.max(1.0)
+        });
         let line_h = body_metrics.cell_size.height as f32;
         let title_h = title_metrics.cell_size.height as f32;
-        let pin = matches!(shown.stage, Stage::Pin { .. });
+        let pin = shown.stage.takes_text();
         // The public line in a box of its own, and the hint under it.
         let public_h = if public_line.is_some() {
             ctx.px(FIELD_HEIGHT) + ctx.px(LINE_GAP) + line_h + ctx.px(BUTTON_GAP)
         } else {
             0.0
         };
-        let card_h = ctx.px(TOP_PAD)
+        let base_height = ctx.px(TOP_PAD)
             + ctx.px(DISC)
             + ctx.px(GAP_AFTER_DISC)
             + title_h
             + ctx.px(LINE_GAP)
-            + line_h
+            + line_h * details.len() as f32
             + ctx.px(LINE_GAP) * 0.6
             + line_h
             + ctx.px(SECTION_GAP)
@@ -275,6 +436,17 @@ impl TermWindow {
             + public_h
             + ctx.px(BUTTON_HEIGHT)
             + pad;
+        let row_height = ctx.px(BUTTON_HEIGHT) + ctx.px(BUTTON_GAP);
+        let page_size =
+            (((window_h - ctx.px(48.0) - base_height) / row_height) as usize).clamp(1, MOST_LISTED);
+        let pages = match &shown.stage {
+            Stage::Loaded { files } => files.len().div_ceil(page_size).max(1),
+            _ => 1,
+        };
+        card_state.page = card_state.page.min(pages - 1);
+        let rows = choice_rows(shown, card_state.page, page_size);
+        let rows_h = rows.len() as f32 * row_height;
+        let card_h = base_height + rows_h;
         let card_x = ((window_w - card_w) / 2.0).round();
         // A little above the middle, where the eye lands.
         let card_y = ((window_h - card_h) * 0.42).round().max(ctx.px(24.0));
@@ -359,13 +531,21 @@ impl TermWindow {
         )?;
         y += title_h + ctx.px(LINE_GAP);
         let detail_color = match shown.stage {
-            Stage::Pin { wrong: true, .. } | Stage::Failed(_) => palette.danger,
+            Stage::Pin { wrong: true, .. }
+            | Stage::Passphrase { wrong: true }
+            | Stage::Failed(_) => palette.danger,
             _ => palette.text,
         };
-        centred(&ctx, &mut layers, &body, y, &detail_text, detail_color)?;
-        y += line_h + ctx.px(LINE_GAP) * 0.6;
+        for detail in &details {
+            centred(&ctx, &mut layers, &body, y, detail, detail_color)?;
+            y += line_h;
+        }
+        y += ctx.px(LINE_GAP) * 0.6;
         centred(&ctx, &mut layers, &body, y, &for_text, palette.muted_text)?;
         y += line_h + ctx.px(SECTION_GAP);
+        // The choices, drawn with the buttons below.
+        let rows_y = y;
+        y += rows_h;
 
         if let Some(line) = &public_line {
             let field = rect(card_x + pad, y, inner, ctx.px(FIELD_HEIGHT));
@@ -413,7 +593,13 @@ impl TermWindow {
                 ctx.px(30.0),
                 cursor_on,
                 TextInputSpec {
-                    placeholder: &crate::i18n::tr("sk-card-pin-placeholder"),
+                    placeholder: &crate::i18n::tr(
+                        if matches!(shown.stage, Stage::Passphrase { .. }) {
+                            "sk-card-passphrase-placeholder"
+                        } else {
+                            "sk-card-pin-placeholder"
+                        },
+                    ),
                     text: &masked,
                     rect: rect(card_x + pad, y, inner, ctx.px(FIELD_HEIGHT)),
                     focused: true,
@@ -440,9 +626,42 @@ impl TermWindow {
         };
         let height = ctx.px(BUTTON_HEIGHT);
         let gap = ctx.px(BUTTON_GAP);
+        // The choices: side by side in a row, the chosen one in the accent.
+        for (n, row) in rows.iter().enumerate() {
+            let count = row.len() as f32;
+            let width = (inner - gap * (count - 1.0)) / count;
+            let row_y = rows_y + n as f32 * (height + gap);
+            for (i, (action, label, chosen)) in row.iter().enumerate() {
+                let label = ctx.text_with_ellipsis(&body, label, width - ctx.px(48.0));
+                draw_button(
+                    &ctx,
+                    &mut layers,
+                    &body,
+                    &mut card_state.widgets,
+                    palette,
+                    ButtonSpec {
+                        label: &label,
+                        action: *action,
+                        rect: rect(
+                            card_x + pad + i as f32 * (width + gap),
+                            row_y,
+                            width,
+                            height,
+                        ),
+                        state: button_state(*action),
+                        kind: WidgetKind::Button,
+                        variant: if *chosen {
+                            ButtonVariant::GlassPrimary
+                        } else {
+                            ButtonVariant::Glass
+                        },
+                    },
+                )?;
+            }
+        }
         // The card's buttons, left to right, the last the main one.
         let buttons: Vec<(CardAction, String, ButtonVariant, bool)> = match &shown.stage {
-            Stage::Pin { .. } => vec![
+            Stage::Pin { .. } | Stage::Passphrase { .. } => vec![
                 (
                     CardAction::Cancel,
                     crate::i18n::tr("sk-card-cancel"),
@@ -454,6 +673,54 @@ impl TermWindow {
                     crate::i18n::tr("sk-card-ok"),
                     ButtonVariant::GlassPrimary,
                     !shown.pin.is_empty(),
+                ),
+            ],
+            Stage::Options => vec![
+                (
+                    CardAction::Cancel,
+                    crate::i18n::tr("sk-card-cancel"),
+                    ButtonVariant::Glass,
+                    true,
+                ),
+                (
+                    CardAction::Submit,
+                    crate::i18n::tr("sk-card-continue"),
+                    ButtonVariant::GlassPrimary,
+                    true,
+                ),
+            ],
+            Stage::Recover { .. } => vec![
+                (
+                    CardAction::Cancel,
+                    crate::i18n::tr("sk-card-cancel"),
+                    ButtonVariant::Glass,
+                    true,
+                ),
+                (
+                    CardAction::RecoverCopy,
+                    crate::i18n::tr("sk-card-recover-copy"),
+                    ButtonVariant::GlassPrimary,
+                    true,
+                ),
+            ],
+            Stage::Loaded { .. } if pages > 1 => vec![
+                (
+                    CardAction::Cancel,
+                    crate::i18n::tr("sk-card-cancel"),
+                    ButtonVariant::Glass,
+                    true,
+                ),
+                (
+                    CardAction::Page(card_state.page.saturating_sub(1)),
+                    crate::i18n::tr("sk-card-prev-page"),
+                    ButtonVariant::Glass,
+                    card_state.page > 0,
+                ),
+                (
+                    CardAction::Page((card_state.page + 1).min(pages - 1)),
+                    crate::i18n::tr("sk-card-next-page"),
+                    ButtonVariant::Glass,
+                    card_state.page + 1 < pages,
                 ),
             ],
             Stage::Created { .. } => vec![
@@ -530,15 +797,35 @@ impl TermWindow {
         if !key.key_is_down {
             return true;
         }
-        let pin = matches!(shown.stage, Stage::Pin { .. });
-        let plain = (key.modifiers - Modifiers::SHIFT)
-            .remove_positional_mods()
-            .is_empty();
+        let pin = shown.stage.takes_text();
+        let mods = (key.modifiers - Modifiers::SHIFT).remove_positional_mods();
+        // A character AltGr made (Ctrl+Alt on Windows) is typed as well.
+        let plain = mods.is_empty() || mods == Modifiers::CTRL | Modifiers::ALT;
+        // A passphrase is as often pasted, from a password manager, as typed.
+        let paste = matches!(key.key, KeyCode::Char('v') | KeyCode::Char('V'))
+            && (mods == Modifiers::CTRL || mods == Modifiers::SUPER);
+        if pin && paste {
+            if let Some(window) = self.window.as_ref().cloned() {
+                let future = window.get_clipboard(::window::Clipboard::Clipboard);
+                let id = shown.id;
+                let since = shown.since;
+                promise::spawn::spawn(async move {
+                    if let Ok(text) = future.await {
+                        security_key_prompt::append_text(id, since, &text);
+                    }
+                })
+                .detach();
+            }
+            return true;
+        }
         let done = matches!(shown.stage, Stage::Created { .. } | Stage::Failed(_));
         match &key.key {
             KeyCode::Char('\u{1b}') => security_key_prompt::cancel(shown.id),
             KeyCode::Char('\r') | KeyCode::Char('\n') if done => {
                 security_key_prompt::cancel(shown.id)
+            }
+            KeyCode::Char('\r') | KeyCode::Char('\n') if shown.stage == Stage::Options => {
+                security_key_prompt::choose(shown.id, 0)
             }
             KeyCode::Char('\r') | KeyCode::Char('\n') if pin => {
                 if !shown.pin.is_empty() {
@@ -551,23 +838,10 @@ impl TermWindow {
                 });
             }
             KeyCode::Char(c) if pin && plain && !c.is_control() => {
-                let c = *c;
-                security_key_prompt::edit_pin(shown.id, |text| {
-                    // A FIDO PIN is at most 63 bytes.
-                    if text.len() + c.len_utf8() <= 63 {
-                        text.push(c);
-                    }
-                });
+                security_key_prompt::append_text(shown.id, shown.since, &c.to_string());
             }
             KeyCode::Composed(text) if pin => {
-                let typed = text.clone();
-                security_key_prompt::edit_pin(shown.id, |pin| {
-                    for c in typed.chars().filter(|c| !c.is_control()) {
-                        if pin.len() + c.len_utf8() <= 63 {
-                            pin.push(c);
-                        }
-                    }
-                });
+                security_key_prompt::append_text(shown.id, shown.since, text);
             }
             _ => {}
         }
@@ -588,6 +862,11 @@ impl TermWindow {
         let x = event.coords.x as f32;
         let y = event.coords.y as f32;
         let card = &mut self.security_key_card;
+        if card.painted != Some((shown.id, shown.since)) {
+            // A click on the old card cannot answer a new recovery prompt.
+            context.invalidate();
+            return true;
+        }
         let hit = card.widgets.hit_test(x, y).map(|target| target.action);
         match event.kind {
             MouseEventKind::Move => {
@@ -611,6 +890,34 @@ impl TermWindow {
                 if pressed.is_some() && pressed == hit {
                     match hit {
                         Some(CardAction::Cancel) => security_key_prompt::cancel(shown.id),
+                        Some(CardAction::Submit) if shown.stage == Stage::Options => {
+                            security_key_prompt::choose(shown.id, 0)
+                        }
+                        Some(CardAction::SetEd25519(on)) => {
+                            security_key_prompt::set_options(shown.id, |o| o.ed25519 = on)
+                        }
+                        Some(CardAction::SetVerify(on)) => {
+                            security_key_prompt::set_options(shown.id, |o| o.verify = on)
+                        }
+                        Some(CardAction::SetResident(on)) => {
+                            security_key_prompt::set_options(shown.id, |o| o.resident = on)
+                        }
+                        Some(CardAction::Choose(index))
+                            if matches!(shown.stage, Stage::Loaded { .. }) =>
+                        {
+                            security_key_prompt::choose(shown.id, index)
+                        }
+                        Some(CardAction::RecoverCopy)
+                            if matches!(shown.stage, Stage::Recover { .. }) =>
+                        {
+                            security_key_prompt::choose(shown.id, 0)
+                        }
+                        Some(CardAction::Page(page))
+                            if matches!(shown.stage, Stage::Loaded { .. }) =>
+                        {
+                            card.page = page;
+                            card.widgets.clear();
+                        }
                         Some(CardAction::Submit) if !shown.pin.is_empty() => {
                             security_key_prompt::submit_pin(shown.id)
                         }
@@ -649,6 +956,7 @@ mod tests {
             stage,
             since: Instant::now(),
             pin: String::new(),
+            options: KeyOptions::default(),
         }
     }
 
@@ -665,5 +973,35 @@ mod tests {
             wrong: true,
         }));
         assert!(detail.contains('3'));
+    }
+
+    #[test]
+    fn the_windows_recovery_command_fits_in_a_wrapped_failure() {
+        crate::i18n::install();
+        let message =
+            security_key_prompt::error_text(&wezterm_ssh::SecurityKeyError::ListNeedsAdministrator)
+                .unwrap();
+        let card = shown(Stage::Failed(message));
+        let (_, detail, _) = words(&card);
+        let lines = detail_lines(&card.stage, detail, |text| {
+            text.chars().count() as f32 / 28.0
+        });
+        assert!(lines.len() > 1);
+        assert!(lines.join(" ").contains("ssh-keygen -K"));
+    }
+
+    #[test]
+    fn every_page_selects_the_original_credential_index() {
+        let card = shown(Stage::Loaded {
+            files: (0..14).map(|n| n.to_string()).collect(),
+        });
+        for page_size in 1..=MOST_LISTED {
+            let actions: Vec<_> = (0..14usize.div_ceil(page_size))
+                .flat_map(|page| choice_rows(&card, page, page_size))
+                .flatten()
+                .map(|(action, _, _)| action)
+                .collect();
+            assert_eq!(actions, (0..14).map(CardAction::Choose).collect::<Vec<_>>());
+        }
     }
 }

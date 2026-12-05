@@ -6270,7 +6270,16 @@ impl TermWindow {
         event: WindowEvent,
         window: &Window,
     ) -> anyhow::Result<bool> {
-        log::debug!("{event:?}");
+        if !env_bootstrap::ringlog::secret_input_active()
+            || !matches!(
+                event,
+                WindowEvent::RawKeyEvent(_)
+                    | WindowEvent::KeyEvent(_)
+                    | WindowEvent::AdviseModifiersLedStatus(..)
+            )
+        {
+            log::debug!("{event:?}");
+        }
         // Anything the user does to the window: what
         // `maybe_warm_overview_fonts` waits to see a pause in. Some input
         // arrives only in another shape -- an input method composing as
@@ -6489,6 +6498,10 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::AdviseDeadKeyStatus(status) => {
+                if self.security_key_card_up().is_some() {
+                    self.dead_key_status = DeadKeyStatus::None;
+                    return Ok(true);
+                }
                 if self.config.debug_key_events {
                     log::info!("DeadKeyStatus now: {:?}", status);
                 } else {
@@ -6507,6 +6520,14 @@ impl TermWindow {
                 source_range,
                 text,
             } => {
+                if let Some(card) = self.security_key_card_up() {
+                    // The native editor snapshot can predate the card.
+                    // Its replacement range belongs to the background editor.
+                    if card.stage.takes_text() {
+                        crate::security_key_prompt::append_text(card.id, card.since, &text);
+                    }
+                    return Ok(true);
+                }
                 if self.right_sidebar_markdown_preview_focused() {
                     self.with_note_surface(
                         crate::termwindow::ui::right_sidebar::NoteSurface::FilePreview,
