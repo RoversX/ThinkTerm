@@ -711,8 +711,52 @@ impl TextStyle {
         // Add symbols that many people end up using via patched fonts
         font.push(FontAttributes::new_fallback("Symbols Nerd Font Mono"));
 
+        // The front end's own, for what none of the above has, ahead of the
+        // system's fallback (see `set_default_fallback_families`); in the
+        // main font's weight, stretch and style, as a listed fallback is
+        // (`insert_fallback_families`): bold text's Chinese is bold too.
+        let primary = font.first().cloned().unwrap_or_default();
+        for family in default_fallback_families().iter() {
+            if !font.iter().any(|f| f.family.eq_ignore_ascii_case(family)) {
+                font.push(FontAttributes {
+                    weight: primary.weight,
+                    stretch: primary.stretch,
+                    style: primary.style,
+                    ..FontAttributes::new_fallback(family)
+                });
+            }
+        }
+
         font
     }
+}
+
+/// Families every style falls back to after the bundled ones, ahead of the
+/// system's own fallback: the front end's choice, for characters no
+/// configured font has (on Linux, the CJK fonts of the system's language,
+/// where the system's fallback would take whichever installed face covers
+/// the most characters). Missing ones are passed over, as any fallback is.
+static DEFAULT_FALLBACK_FAMILIES: std::sync::RwLock<Vec<String>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Whether that changed them, from some to others: fonts loaded before do
+/// not follow by themselves.
+pub fn set_default_fallback_families(families: Vec<String>) -> bool {
+    let mut current = DEFAULT_FALLBACK_FAMILIES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *current == families {
+        return false;
+    }
+    let had = !current.is_empty();
+    *current = families;
+    had
+}
+
+fn default_fallback_families() -> std::sync::RwLockReadGuard<'static, Vec<String>> {
+    DEFAULT_FALLBACK_FAMILIES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Defines a rule that can be used to select a `TextStyle` given

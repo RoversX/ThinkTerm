@@ -188,6 +188,33 @@ fn candidates(
     }
 }
 
+/// The CJK fonts every font falls back to before the system's own fallback
+/// (`config::set_default_fallback_families`), on Linux: that fallback takes
+/// whichever installed face covers the most characters -- where Noto Serif
+/// CJK is installed, a serif one, and in another language's forms. Those
+/// of the first of `locales` that is a CJK language (else Simplified
+/// Chinese, as the sets come), the terminal's: fixed-width faces first,
+/// whose Han characters are the same as the proportional ones' the
+/// interface would take. None elsewhere: macOS and Windows answer by the
+/// system's language.
+pub(crate) fn default_fallbacks<S: AsRef<str>>(locales: &[S]) -> Vec<String> {
+    default_fallbacks_on(SYSTEM, locales)
+}
+
+fn default_fallbacks_on<S: AsRef<str>>(system: System, locales: &[S]) -> Vec<String> {
+    if system != System::Unix {
+        return Vec::new();
+    }
+    let language = locales
+        .iter()
+        .find_map(|locale| CjkLanguage::of_locale(locale.as_ref()))
+        .unwrap_or(DEFAULT_ORDER[0]);
+    candidates(system, FontTarget::Terminal, language)
+        .iter()
+        .map(|family| family.to_string())
+        .collect()
+}
+
 /// One recommended set: the fallback fonts it puts in a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FontPreset {
@@ -313,6 +340,21 @@ mod tests {
 
     fn languages(presets: &[FontPreset]) -> Vec<CjkLanguage> {
         presets.iter().map(|preset| preset.language).collect()
+    }
+
+    #[test]
+    fn fonts_fall_back_to_the_system_language_cjk_set_on_linux_alone() {
+        let simplified = default_fallbacks_on(System::Unix, &["en-US", "zh-CN"]);
+        assert_eq!(simplified[0], "Noto Sans Mono CJK SC");
+        assert!(simplified.iter().all(|family| !family.contains("Serif")));
+        assert_eq!(
+            default_fallbacks_on(System::Unix, &["ja-JP"])[0],
+            "Noto Sans Mono CJK JP"
+        );
+        // No CJK language named: the first set, as the sets come.
+        assert_eq!(default_fallbacks_on(System::Unix, &["de-DE"]), simplified);
+        assert!(default_fallbacks_on(System::Mac, &["zh-CN"]).is_empty());
+        assert!(default_fallbacks_on(System::Windows, &["zh-CN"]).is_empty());
     }
 
     #[test]

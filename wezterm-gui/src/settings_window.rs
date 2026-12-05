@@ -1,5 +1,5 @@
 mod font_picker;
-mod font_presets;
+pub(crate) mod font_presets;
 use font_picker::{FontCatalog, FontPicker, FontSlot, FontTarget, SampleFaces};
 use font_presets::CjkLanguage;
 use crate::tab_icons::RgbExt as _;

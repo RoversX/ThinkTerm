@@ -41,9 +41,29 @@ pub(crate) fn install() {
     thinkterm_i18n::set_initial_resolver(initial_locale);
 }
 
+/// The CJK fonts every font falls back to, for the system's languages and
+/// then `locale`, the interface's (`font_presets::default_fallbacks`).
+/// Changed from others, the configuration is read again, which loads the
+/// open windows' fonts afresh: they take the new ones too.
+fn set_default_fallbacks(locale: &str) {
+    let locales: Vec<String> = system_locales()
+        .into_iter()
+        .chain(std::iter::once(locale.to_string()))
+        .collect();
+    let families = crate::settings_window::font_presets::default_fallbacks(&locales);
+    if config::set_default_fallback_families(families) {
+        config::reload();
+    }
+}
+
+/// The language `preference` comes to, made the interface's. Fonts loaded
+/// from then on fall back to its CJK fonts (`set_default_fallbacks`): the
+/// front end applies the settings, and so this, before any window loads
+/// its fonts.
 pub(crate) fn activate_preference(preference: &str) -> &'static str {
     let before = current_locale();
     let locale = thinkterm_i18n::activate_preference(preference, &system_locales());
+    set_default_fallbacks(locale);
     if locale != before {
         // Windows repaint in the new language; the menu bar is built once
         // and has to be told.
