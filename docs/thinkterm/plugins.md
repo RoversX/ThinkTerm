@@ -997,14 +997,6 @@ installed the same way:
   keyboard in the panel, up and down pick the symbol before or after.
   Yahoo's chart API is not an official one, and may refuse or change.
 
-`plugins/soul` is a Python one, which needs no building: copy (or link) the
-directory into the plugins directory as `soul`. It is a chat with the Soul
-agent on the machine, as one of Soul's channels: a channel adapter that
-connects to Soul's gateway by itself, with the channel's token, and runs
-always, so what Soul sends while no panel is open -- a scheduled job's
-report -- waits in it, with Soul's approval buttons. Its `main.py` says how
-to give it a channel in Soul.
-
 ## Lifecycle
 
 Each plugin has a state. Clients show it, and the plugin list in Settings ›
