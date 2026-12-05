@@ -1917,7 +1917,7 @@ private struct ChatComposer: View, Equatable {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
                 // Came back with no word whether it arrived: may be there.
-                if let maybe = maybeSent, text.contains(maybe) {
+                if files.contains(where: \.maybeSent) || maybeSent.map({ text.contains($0) }) == true {
                     Label(tr("chat.maybe_sent"), systemImage: "exclamationmark.circle")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -2003,6 +2003,7 @@ private struct ChatComposer: View, Equatable {
     /// field be gone meanwhile (a field there now takes it from the field).
     private func putBack(_ original: String, maybeSent maybe: Bool) {
         if model.chatUnsent[draftKey] == original { model.chatUnsent.removeValue(forKey: draftKey) }
+        guard !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if maybe {
             model.chatMaybeSent[draftKey] = original
             maybeSent = original

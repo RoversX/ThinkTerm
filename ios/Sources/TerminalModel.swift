@@ -1362,6 +1362,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         var total: UInt64 = 0
         var path: String?
         var error: String?
+        var maybeSent = false
     }
 
     /// What goes with what is said next.
@@ -1406,6 +1407,21 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             chatFiles.removeAll { $0.path != nil }
         }
         for file in chatFiles { chatDetach(file) }
+    }
+
+    /// A receipt can go missing after the person has switched chats.
+    private func markFilesMaybeSent(_ ids: Set<UInt64>, draftKey: String?) {
+        guard !ids.isEmpty else { return }
+        func mark(_ files: inout [ChatFile]) {
+            for index in files.indices where ids.contains(files[index].id) {
+                files[index].maybeSent = true
+            }
+        }
+        mark(&chatFiles)
+        if let key = draftKey, var parked = draftFiles[key] {
+            mark(&parked)
+            draftFiles[key] = parked
+        }
     }
     private var draftsOf: UUID?
 
@@ -1555,9 +1571,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let ready = chatFiles.filter { $0.path != nil }
         let attachments = ready.map { ChatAttachment(name: $0.name, image: $0.image, path: $0.path ?? "") }
         let key = fileDraftKey(chatFeed.chat)
-        submitChat(text, binding: binding, attachments: attachments, refused: refused) { [weak self] in
+        let sent = Set(ready.map(\.id))
+        submitChat(text, binding: binding, attachments: attachments, refused: { [weak self] maybe in
+            if maybe { self?.markFilesMaybeSent(sent, draftKey: key) }
+            refused(maybe)
+        }) { [weak self] in
             guard let self else { return }
-            let sent = Set(ready.map(\.id))
             for file in ready {
                 if file.image, let path = file.path { self.chatPictures[path] = file.file }
                 else { try? FileManager.default.removeItem(at: file.file.deletingLastPathComponent()) }
