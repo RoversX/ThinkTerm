@@ -4,8 +4,8 @@
 The prototype's tables (research/mobile-ui/i18n.js) are the source for the
 keys it already had; EXTRA below carries the keys only the Swift app needs,
 in the same five languages. research/ is not in the repository, so the
-merged JSON is what ships: with the JS absent the script keeps the strings
-already in strings.json and only adds what EXTRA brings.
+merged JSON is what ships. Keep its app-only keys when refreshing the
+prototype translations, then apply EXTRA.
 
     python3 ios/tools/gen-strings.py
 """
@@ -30,6 +30,7 @@ EXTRA = {
     "f.others.foot": ["Tried after the hostname, and the first to answer is used: a LAN address, a public one with its port (203.0.113.7:2222), a tailnet name. Separate them with commas. The host key is checked the same way at each.", "在主机名之后尝试，谁先连通就用谁：内网地址、带端口的外网地址（203.0.113.7:2222）、tailnet 名字。用逗号分隔。每个地址都按同一个主机密钥核对。", "ホスト名の後に試し、最初に応答したものを使います：LAN のアドレス、ポート付きの公開アドレス（203.0.113.7:2222）、tailnet の名前。カンマで区切ります。ホスト鍵はどのアドレスでも同じように確認します。", "Essayées après le nom d’hôte ; la première qui répond est utilisée : une adresse du réseau local, une adresse publique avec son port (203.0.113.7:2222), un nom du tailnet. Séparez-les par des virgules. La clé de l’hôte est vérifiée de la même façon pour chacune.", "Werden nach dem Hostnamen versucht, die erste Antwort wird genommen: eine LAN-Adresse, eine öffentliche mit Port (203.0.113.7:2222), ein Tailnet-Name. Durch Kommas getrennt. Der Hostschlüssel wird bei jeder gleich geprüft."],
     "reached.at": ["at %@", "连到 %@", "%@ に接続", "à %@", "unter %@"],
     "hostkey.approve.shownat": ["This key came from %@, one of the host’s other addresses, not its hostname. Approve it only if that address is this host.", "这个密钥来自其他地址 %@，不是主机名。只有确认这个地址就是这台主机时才批准。", "この鍵はホスト名ではなく、その他のアドレスの %@ から届きました。そのアドレスがこのホストである場合にだけ承認してください。", "Cette clé vient de %@, l’une des autres adresses de l’hôte, et non de son nom d’hôte. Ne l’acceptez que si cette adresse est bien cet hôte.", "Dieser Schlüssel kam von %@, einer der weiteren Adressen des Hosts, nicht vom Hostnamen. Bestätigen Sie ihn nur, wenn diese Adresse dieser Host ist."],
+    "chat.maybe_sent": ["This may have been sent already. Send it again only if it didn't arrive.", "这条可能已经发出去了，确认对方没收到再发。", "すでに送信された可能性があります。届いていない場合だけ送り直してください。", "Ce message est peut-être déjà parti. Renvoyez-le seulement s'il n'est pas arrivé.", "Das wurde vielleicht schon gesendet. Erneut senden nur, wenn es nicht ankam."],
     # The chat's file and picture viewer
     "chat.file.loading": ["Opening…", "正在打开…", "開いています…", "Ouverture…", "Wird geöffnet…"],
     "chat.file.failed": ["Couldn't open this file", "打不开这个文件", "このファイルを開けません", "Impossible d’ouvrir ce fichier", "Datei kann nicht geöffnet werden"],
@@ -645,14 +646,18 @@ def prototype_tables():
 
 
 def main():
-    tables = prototype_tables()
-    if tables is None:
-        if not os.path.exists(OUT):
-            sys.exit("no research/mobile-ui/i18n.js and no strings.json to extend")
-        tables = json.load(open(OUT, encoding="utf-8"))
+    prototype = prototype_tables()
+    if os.path.exists(OUT):
+        with open(OUT, encoding="utf-8") as f:
+            tables = json.load(f)
+    elif prototype is None:
+        sys.exit("no research/mobile-ui/i18n.js and no strings.json to extend")
+    else:
+        tables = {}
+    if prototype is None:
         print("research/ absent: extending the shipped strings.json")
     for lang in LANGS:
-        tables.setdefault(lang, {})
+        tables.setdefault(lang, {}).update((prototype or {}).get(lang, {}))
     for key, values in EXTRA.items():
         for lang, value in zip(LANGS, values):
             tables[lang][key] = value
@@ -671,4 +676,5 @@ def main():
         print("missing: %s" % missing[:10])
 
 
-main()
+if __name__ == "__main__":
+    main()
