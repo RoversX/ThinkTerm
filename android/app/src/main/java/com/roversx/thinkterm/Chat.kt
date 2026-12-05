@@ -3063,8 +3063,20 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         mutableStateOf(TextFieldValue(kept, TextRange(kept.length)))
     }
     val text = field.text
+    // What went unanswered and is still in the field: said over it, so as
+    // not to be sent twice unawares.
+    var maybeSent by remember(draftKey) { mutableStateOf(model.chatMaybeSent[draftKey]) }
     LaunchedEffect(draftKey, text) {
         if (text.isEmpty()) model.chatDrafts.remove(draftKey) else model.chatDrafts[draftKey] = text
+        // Put right or taken away: no longer the words that went.
+        if (maybeSent?.let { text.contains(it) } == false) {
+            maybeSent = null
+            model.chatMaybeSent.remove(draftKey)
+        }
+    }
+    val unanswered = { original: String ->
+        model.chatMaybeSent[draftKey] = original
+        maybeSent = original
     }
     // What the core did not send (a command only the terminal takes) comes
     // back, to be put right or sent again as words.
@@ -3098,7 +3110,10 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         val original = field.text
         model.chatDrafts[draftKey] = original
-        model.chatSend(said.trim(), chat?.binding) { emptied(original) }
+        // Sent again knowingly.
+        maybeSent = null
+        model.chatMaybeSent.remove(draftKey)
+        model.chatSend(said.trim(), chat?.binding, unanswered = { unanswered(original) }) { emptied(original) }
     }
     // Whether `said` can go now, read when asked: a key comes between
     // compositions, when what was read above may be a frame old.
@@ -3114,7 +3129,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
             // One that runs as it is goes now, as typed.
             val original = field.text
             model.chatDrafts[draftKey] = original
-            model.chatCommand(command.name, chat?.binding) { emptied(original) }
+            model.chatCommand(command.name, chat?.binding, unanswered = { unanswered(original) }) { emptied(original) }
         } else {
             val next = text.substring(0, from) + command.name + " "
             field = TextFieldValue(next, TextRange(next.length))
@@ -3150,6 +3165,15 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         ) {
             Appearing(target.pane, files.takeIf { it.isNotEmpty() }) { picked ->
                 Box(Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp)) { PickedFiles(picked, model, dark) }
+            }
+            // Came back with no word whether it arrived: may be there.
+            if (maybeSent?.let { text.contains(it) } == true) {
+                Text(
+                    tr("chat.maybe_sent"),
+                    fontSize = 12.sp,
+                    color = secondary,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
+                )
             }
             // As large as the chat's text is set to be.
             val scale = chatTextScale(model.settings.chatText)

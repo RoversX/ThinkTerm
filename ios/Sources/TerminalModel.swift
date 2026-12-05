@@ -512,6 +512,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
         if draftsOf != host.id {
             chatDrafts = [:]
+            chatUnsent = [:]
+            chatMaybeSent = [:]
             for files in draftFiles.values { for file in files { chatDetach(file) } }
             draftFiles.removeAll()
             draftsOf = host.id
@@ -972,11 +974,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         case "chat_submission":
             guard let receipt = ViewJSON.decode(ChatSubmissionReceipt.self, value) else { return }
             DispatchQueue.main.async {
-                guard self.pendingChatSubmission?.id == receipt.request else { return }
-                let completion = self.pendingChatSubmission?.accepted
+                guard let pending = self.pendingChatSubmission, pending.id == receipt.request else { return }
                 self.pendingChatSubmission = nil
                 self.chatFeed.submitting = false
-                if receipt.accepted { completion?() }
+                if receipt.accepted { pending.accepted() } else { pending.refused(receipt.maybe_sent ?? false) }
             }
         case "chat_snapshot":
             let snapshot = ViewJSON.decode(ChatPublication<ChatState>.self, value)
@@ -1367,9 +1368,21 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// the chat is. A pane's number is its host's: another host's drafts
     /// are let go.
     var chatDrafts: [String: String] = [:]
+    /// What was said in each chat and is not taken yet, by the same key:
+    /// out of the field and the draft (a field drawn again meanwhile must
+    /// not offer it to be sent twice), until it is taken or comes back.
+    var chatUnsent: [String: String] = [:]
+    /// What came back to each chat's field as perhaps sent already, by the
+    /// same key: said over the field while it holds it.
+    var chatMaybeSent: [String: String] = [:]
     private var draftFiles: [String: [ChatFile]] = [:]
-    private struct ChatSubmissionReceipt: Decodable { let request: String; let accepted: Bool }
-    private var pendingChatSubmission: (id: String, accepted: () -> Void)?
+    private struct ChatSubmissionReceipt: Decodable {
+        let request: String
+        let accepted: Bool
+        /// Gone towards the host, which did not answer: it may have got it.
+        let maybe_sent: Bool?
+    }
+    private var pendingChatSubmission: (id: String, accepted: () -> Void, refused: (Bool) -> Void)?
 
     private func fileDraftKey(_ chat: ChatState?) -> String? {
         guard let chat, let key = chat.session_key else { return nil }
@@ -1524,11 +1537,15 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     /// Say `text`, with the files picked that have reached the host.
-    func chatSend(_ text: String, binding: String?, accepted: @escaping () -> Void) {
+    /// `refused`: what was said is not taken, and nothing else says so: the
+    /// field it came from takes it back -- as one that may have been sent
+    /// all the same (true), where it went towards the host and the chat or
+    /// the connection went before any answer.
+    func chatSend(_ text: String, binding: String?, accepted: @escaping () -> Void, refused: @escaping (Bool) -> Void = { _ in }) {
         let ready = chatFiles.filter { $0.path != nil }
         let attachments = ready.map { ChatAttachment(name: $0.name, image: $0.image, path: $0.path ?? "") }
         let key = fileDraftKey(chatFeed.chat)
-        submitChat(text, binding: binding, attachments: attachments) { [weak self] in
+        submitChat(text, binding: binding, attachments: attachments, refused: refused) { [weak self] in
             guard let self else { return }
             let sent = Set(ready.map(\.id))
             for file in ready {
@@ -1541,20 +1558,21 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func chatCommand(_ text: String, binding: String?, accepted: @escaping () -> Void = {}) {
-        submitChat(text, binding: binding, attachments: [], accepted: accepted)
+    func chatCommand(_ text: String, binding: String?, accepted: @escaping () -> Void = {}, refused: @escaping (Bool) -> Void = { _ in }) {
+        submitChat(text, binding: binding, attachments: [], refused: refused, accepted: accepted)
     }
 
-    private func submitChat(_ text: String, binding: String?, attachments: [ChatAttachment], accepted: @escaping () -> Void) {
-        guard binding == chatFeed.chat?.binding else { return }
+    private func submitChat(_ text: String, binding: String?, attachments: [ChatAttachment], refused: @escaping (Bool) -> Void, accepted: @escaping () -> Void) {
+        guard binding == chatFeed.chat?.binding else { return refused(false) }
         if let binding, chatFeed.chat?.session_key != nil {
-            guard pendingChatSubmission == nil else { return }
+            guard pendingChatSubmission == nil else { return refused(false) }
             let id = UUID().uuidString
-            pendingChatSubmission = (id, accepted)
+            pendingChatSubmission = (id, accepted, refused)
             chatFeed.submitting = true
             if !core.chatSubmit(request: id, binding: binding, text: text, attachments: attachments) {
                 pendingChatSubmission = nil
                 chatFeed.submitting = false
+                refused(false)
             }
         } else {
             core.chatSendBound(text: text, attachments: attachments, binding: binding)

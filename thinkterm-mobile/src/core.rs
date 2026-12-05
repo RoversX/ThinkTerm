@@ -890,9 +890,23 @@ impl State {
         self.notify.on_published("chat_submission".into(), result.to_string());
     }
 
+    /// The host's answer to the submission waiting on it: taken or refused.
     fn end_submission(&mut self, accepted: bool) {
         if let Some(request) = self.pending_submission.take() {
             self.publish_submission(&request, accepted);
+        }
+    }
+
+    /// The submission waiting on the host ends with no answer from it (the
+    /// chat closed or opened anew, its channel or the connection went, it
+    /// was bound anew): it went towards the host, and may have got there.
+    /// Not taken as far as the phone knows, so its words come back -- as
+    /// ones that may have been sent (`maybe_sent`), not to be sent twice
+    /// unawares.
+    fn end_submission_unanswered(&mut self) {
+        if let Some(request) = self.pending_submission.take() {
+            let result = serde_json::json!({"request": request, "accepted": false, "maybe_sent": true});
+            self.notify.on_published("chat_submission".into(), result.to_string());
         }
     }
 
@@ -929,7 +943,7 @@ impl State {
     }
 
     fn chat_cmd(&mut self, cmd: ChatCmd) {
-        if matches!(cmd, ChatCmd::Open { .. } | ChatCmd::Close) { self.end_submission(false); }
+        if matches!(cmd, ChatCmd::Open { .. } | ChatCmd::Close) { self.end_submission_unanswered(); }
         match cmd {
             ChatCmd::Open { pane, agent, subscription } => {
                 self.views_dirty.set(true);
@@ -1132,7 +1146,7 @@ impl State {
     /// reconnecting meanwhile -- unless its bridge said what is wrong,
     /// which a new channel would only say again, or it was tried enough.
     fn chat_ended(&mut self, missing: bool, reason: &str) {
-        self.end_submission(false);
+        self.end_submission_unanswered();
         let Some(chat) = self.chat.as_mut() else {
             return;
         };
@@ -1173,7 +1187,7 @@ impl State {
     /// failed for good, or was tried enough): a chat said as reconnecting
     /// says it was cut off, and a tap tries again.
     fn chat_off(&mut self, reason: &str) {
-        self.end_submission(false);
+        self.end_submission_unanswered();
         self.chat_redial_at = None;
         self.forget_kept_channels();
         if let Some(chat) = self.chat.as_mut() {
@@ -2520,7 +2534,7 @@ impl State {
                         let rebound = matches!(&event, thinkterm_agent_chat::Ev::Binding { id, .. }
                             if chat.model.binding() != Some(id.as_str()));
                         let change = chat.model.event_change(event);
-                        if rebound { self.end_submission(false); }
+                        if rebound { self.end_submission_unanswered(); }
                         // What was said while it connected goes once it is.
                         self.chat_send_held();
                         // Lines close together are shown together.
@@ -3443,7 +3457,11 @@ mod tests {
         assert!(receipts().is_empty());
         receipt(&mut state, "B");
         assert_eq!(receipts(), [serde_json::json!({"request":"B","accepted":true})]);
+        // One gone towards the host with no answer when the chat closes:
+        // it may have got there, and comes back said so.
+        send(&mut state, "B");
         state.chat_cmd(ChatCmd::Close);
+        assert_eq!(receipts(), [serde_json::json!({"request":"B","accepted":false,"maybe_sent":true})]);
         assert!(state.chats_kept.is_empty());
         state.chat_cmd(open());
         assert!(state.chat.as_ref().unwrap().model.binding().is_none());

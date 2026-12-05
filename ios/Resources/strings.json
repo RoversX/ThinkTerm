@@ -452,7 +452,8 @@
     "sk.error.incomplete_rp": "Der zurückgegebene SSH-Anwendungsname ist unvollständig. Der Schlüssel kann nicht wiederhergestellt werden.",
     "sk.error.enrollment_uncertain": "Der Sicherheitsschlüssel hat den neuen Zugang möglicherweise gespeichert. Lade zuerst die gespeicherten Schlüssel, bevor du einen weiteren erstellst.",
     "sk.error.cannot_list": "Dieser Sicherheitsschlüssel kann seine gespeicherten Schlüssel nicht auflisten",
-    "sk.error.none_kept": "Auf diesem Sicherheitsschlüssel sind keine SSH-Schlüssel gespeichert"
+    "sk.error.none_kept": "Auf diesem Sicherheitsschlüssel sind keine SSH-Schlüssel gespeichert",
+    "chat.maybe_sent": "Das wurde vielleicht schon gesendet. Erneut senden nur, wenn es nicht ankam."
   },
   "en-US": {
     "about.build": "Build",
@@ -907,7 +908,8 @@
     "sk.error.incomplete_rp": "The security key returned an incomplete SSH application name. The key could not be recovered.",
     "sk.error.enrollment_uncertain": "The token may have saved the new credential. Load its keys before trying to create another.",
     "sk.error.cannot_list": "This security key can’t list the keys kept on it",
-    "sk.error.none_kept": "This security key keeps no SSH keys"
+    "sk.error.none_kept": "This security key keeps no SSH keys",
+    "chat.maybe_sent": "This may have been sent already. Send it again only if it didn't arrive."
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -1362,7 +1364,8 @@
     "sk.error.incomplete_rp": "Le nom d’application SSH renvoyé est incomplet. Impossible de récupérer la clé.",
     "sk.error.enrollment_uncertain": "La clé de sécurité a peut-être enregistré le nouvel identifiant. Chargez ses clés avant d’en créer un autre.",
     "sk.error.cannot_list": "Cette clé de sécurité ne peut pas lister les clés qu’elle garde",
-    "sk.error.none_kept": "Cette clé de sécurité ne garde aucune clé SSH"
+    "sk.error.none_kept": "Cette clé de sécurité ne garde aucune clé SSH",
+    "chat.maybe_sent": "Ce message est peut-être déjà parti. Renvoyez-le seulement s'il n'est pas arrivé."
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -1817,7 +1820,8 @@
     "sk.error.incomplete_rp": "SSH アプリケーション名が不完全なため、鍵を復元できません。",
     "sk.error.enrollment_uncertain": "新しい認証情報が保存された可能性があります。再作成する前にキーから鍵を読み込んでください。",
     "sk.error.cannot_list": "このセキュリティキーは保存した鍵を一覧できません",
-    "sk.error.none_kept": "このセキュリティキーには SSH 鍵が保存されていません"
+    "sk.error.none_kept": "このセキュリティキーには SSH 鍵が保存されていません",
+    "chat.maybe_sent": "すでに送信された可能性があります。届いていない場合だけ送り直してください。"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -2272,6 +2276,7 @@
     "sk.error.incomplete_rp": "安全钥匙返回的 SSH 应用名称不完整，无法恢复该密钥。",
     "sk.error.enrollment_uncertain": "安全钥匙可能已经保存了新凭据。请先加载钥匙中的密钥，再决定是否重新创建。",
     "sk.error.cannot_list": "这把安全钥匙不能列出它存的密钥",
-    "sk.error.none_kept": "这把安全钥匙里没有存 SSH 密钥"
+    "sk.error.none_kept": "这把安全钥匙里没有存 SSH 密钥",
+    "chat.maybe_sent": "这条可能已经发出去了，确认对方没收到再发。"
   }
 }

@@ -1431,7 +1431,10 @@ struct ChatPage: View {
                     sessionKey: chat?.session_key,
                     placeholder: chat?.placeholder ?? "",
                     canSend: chat?.can_send == true && !feed.submitting,
-                    canStop: chat?.can_stop == true,
+                    // Not while what was said is on its way: the field
+                    // empties at once, and send would turn into stop under
+                    // a second tap.
+                    canStop: chat?.can_stop == true && !feed.submitting,
                     canAttach: chat?.can_attach == true,
                     menu: chat?.model,
                     commands: chat?.commands ?? [],
@@ -1832,6 +1835,10 @@ private struct ChatComposer: View, Equatable {
     let onSent: () -> Void
 
     @State private var text = ""
+    /// What came back as perhaps sent already (`TerminalModel.chatMaybeSent`):
+    /// said over the field while it is still there, so as not to be sent
+    /// twice unawares.
+    @State private var maybeSent: String?
     @State private var pickingPhotos = false
     /// The models' sheet is up.
     @State private var pickingModel = false
@@ -1850,7 +1857,10 @@ private struct ChatComposer: View, Equatable {
 
     var body: some View {
         field
-            .onAppear { if text.isEmpty { text = model.chatDrafts[draftKey] ?? "" } }
+            .onAppear {
+                if text.isEmpty { text = model.chatDrafts[draftKey] ?? "" }
+                maybeSent = model.chatMaybeSent[draftKey]
+            }
             .onAppear { KeyboardReturn.watch() }
             .onChange(of: text) { was, now in
                 // Return on a keyboard sends, as on the desktop; Shift+Return
@@ -1861,6 +1871,8 @@ private struct ChatComposer: View, Equatable {
                     sendOnReturn(was: was, now: now, tries: 4)
                 }
                 model.chatDrafts[draftKey] = now.isEmpty ? nil : now
+                // Put right or taken away: no longer the words that came back.
+                if let maybe = maybeSent, !now.contains(maybe) { forgetMaybeSent() }
             }
             .onChange(of: notice?.seq) { _, _ in
                 if let kept = notice?.kept, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = kept }
@@ -1915,6 +1927,16 @@ private struct ChatComposer: View, Equatable {
                         .padding(.top, 10)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
+                // Came back with no word whether it arrived: may be there.
+                if let maybe = maybeSent, text.contains(maybe) {
+                    Label(tr("chat.maybe_sent"), systemImage: "exclamationmark.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+                        .transition(.opacity)
+                }
                 TextField(placeholder, text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(.system(size: 16 * scale))
@@ -1959,21 +1981,55 @@ private struct ChatComposer: View, Equatable {
         return canSend && !waiting && (!blank || ready)
     }
 
+    /// The field empties as the tap is made, not once the agent has taken
+    /// what was said: a field emptied a moment later, while it is typed
+    /// in, is not drawn again until the keyboard goes, and the words stood
+    /// there as if not sent. What does not go comes back (`putBack`).
     private func send(_ said: String) {
         let original = text
-        model.chatDrafts[draftKey] = original
+        model.chatUnsent[draftKey] = original
+        // Sent again knowingly.
+        forgetMaybeSent()
+        text = ""
         model.chatSend(said.trimmingCharacters(in: .whitespacesAndNewlines), binding: binding) {
-            clearSentDraft(original)
+            sentDraft(original)
+        } refused: { maybe in
+            putBack(original, maybeSent: maybe)
         }
     }
 
-    private func clearSentDraft(_ original: String) {
-        if text == original {
-            text = ""
-            if model.chatDrafts[draftKey] == original { model.chatDrafts.removeValue(forKey: draftKey) }
-        }
+    private func forgetMaybeSent() {
+        maybeSent = nil
+        model.chatMaybeSent.removeValue(forKey: draftKey)
+    }
+
+    private func sentDraft(_ original: String) {
+        if model.chatUnsent[draftKey] == original { model.chatUnsent.removeValue(forKey: draftKey) }
         onSent()
         sent += 1
+    }
+
+    /// What was said and did not go: in the field again, above whatever
+    /// has been typed there since, and in the chat's draft should the
+    /// field be gone meanwhile (a field there now takes it from the field).
+    private func putBack(_ original: String, maybeSent maybe: Bool) {
+        if model.chatUnsent[draftKey] == original { model.chatUnsent.removeValue(forKey: draftKey) }
+        if maybe {
+            model.chatMaybeSent[draftKey] = original
+            maybeSent = original
+        }
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if typed.isEmpty {
+            text = original
+        } else if text != original {
+            text = original + "\n" + text
+        }
+        let kept = model.chatDrafts[draftKey] ?? ""
+        if kept.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            model.chatDrafts[draftKey] = original
+        } else if kept != original {
+            model.chatDrafts[draftKey] = original + "\n" + kept
+        }
     }
 
     /// `now` is `was` with one line break put in where the caret was, or
@@ -2015,9 +2071,17 @@ private struct ChatComposer: View, Equatable {
     /// followed by more is put in the field for it.
     private func pick(_ command: ChatCommand, from: String.Index) {
         if command.args == nil && from == text.startIndex {
+            // Not while something said is on its way: it would be refused
+            // at once, and the field put back over the one on its way.
+            guard canSend else { return }
             let original = text
-            model.chatDrafts[draftKey] = original
-            model.chatCommand(command.name, binding: binding) { clearSentDraft(original) }
+            model.chatUnsent[draftKey] = original
+            text = ""
+            model.chatCommand(command.name, binding: binding) {
+                sentDraft(original)
+            } refused: { maybe in
+                putBack(original, maybeSent: maybe)
+            }
         } else {
             text = String(text[..<from]) + command.name + " "
             typing = true

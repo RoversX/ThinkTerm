@@ -539,6 +539,7 @@ class TerminalModel(
         val h = host
         if (draftsOf != h.id) {
             chatDrafts.clear()
+            chatMaybeSent.clear()
             for (files in draftFiles.values) for (file in files) chatDetach(file)
             draftFiles.clear()
             draftsOf = h.id
@@ -1055,8 +1056,14 @@ class TerminalModel(
     /// the chat is. A pane's number is its host's: another host's drafts
     /// are let go.
     val chatDrafts = HashMap<String, String>()
+    /// What was said in each chat and went unanswered, by the same key:
+    /// perhaps sent already, as said over the field while it holds it.
+    val chatMaybeSent = HashMap<String, String>()
     private val draftFiles = HashMap<String, List<ChatFile>>()
-    private var pendingChatSubmission: Pair<String, () -> Unit>? = null
+    // The submission waiting on the host: its request, what follows its
+    // being taken, and what follows its ending unanswered (it went towards
+    // the host and may have got there).
+    private var pendingChatSubmission: Triple<String, () -> Unit, () -> Unit>? = null
     var chatSubmitting by mutableStateOf(false)
         private set
 
@@ -1227,11 +1234,13 @@ class TerminalModel(
     }
 
     /// Say `text`, with the files picked that have reached the host.
-    fun chatSend(text: String, binding: String?, accepted: () -> Unit) {
+    /// `unanswered`: it went towards the host, and the chat or the
+    /// connection went before any answer: it may have got there.
+    fun chatSend(text: String, binding: String?, unanswered: () -> Unit = {}, accepted: () -> Unit) {
         val ready = chatFiles.filter { it.path != null }
         val attachments = ready.map { ChatAttachment(it.name, it.image, requireNotNull(it.path)) }
         val key = fileDraftKey(chat)
-        submitChat(text, binding, attachments) {
+        submitChat(text, binding, attachments, unanswered) {
             for (file in ready) {
                 val copy = chatCopies.remove(file.id) ?: continue
                 if (file.image) chatPictures[requireNotNull(file.path)] = copy else copy.parentFile?.deleteRecursively()
@@ -1243,15 +1252,15 @@ class TerminalModel(
         }
     }
 
-    fun chatCommand(text: String, binding: String? = chat?.binding, accepted: () -> Unit = {}) =
-        submitChat(text, binding, emptyList(), accepted)
+    fun chatCommand(text: String, binding: String? = chat?.binding, unanswered: () -> Unit = {}, accepted: () -> Unit = {}) =
+        submitChat(text, binding, emptyList(), unanswered, accepted)
 
-    private fun submitChat(text: String, binding: String?, attachments: List<ChatAttachment>, accepted: () -> Unit) {
+    private fun submitChat(text: String, binding: String?, attachments: List<ChatAttachment>, unanswered: () -> Unit, accepted: () -> Unit) {
         if (binding != chat?.binding) return
         if (binding != null && chat?.sessionKey != null) {
             if (pendingChatSubmission != null) return
             val request = java.util.UUID.randomUUID().toString()
-            pendingChatSubmission = request to accepted
+            pendingChatSubmission = Triple(request, accepted, unanswered)
             chatSubmitting = true
             if (!core.chatSubmit(request, binding, text, attachments)) {
                 pendingChatSubmission = null
@@ -1699,6 +1708,7 @@ class TerminalModel(
                             pendingChatSubmission = null
                             chatSubmitting = false
                             if (receipt.getBoolean("accepted")) pending.second()
+                            else if (receipt.optBoolean("maybe_sent")) pending.third()
                         }
                     }
                 }
