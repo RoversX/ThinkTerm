@@ -121,6 +121,7 @@ version = "0.6"
 [target.'cfg(target_vendor = "apple")'.dependencies.tokio]
 version = "1"
 features = [
+    "time",
     "rt-multi-thread",
     "macros",
     "net",
@@ -138,6 +139,10 @@ default-features = false
 [target.'cfg(target_vendor = "apple")'.dependencies.zerocopy]
 version = "0.8"
 features = ["derive"]
+
+[target.'cfg(target_vendor = "apple")'.dev-dependencies.tokio]
+version = "1"
+features = ["test-util"]
 
 [target."cfg(windows)".dependencies.windows]
 version = "0.62"

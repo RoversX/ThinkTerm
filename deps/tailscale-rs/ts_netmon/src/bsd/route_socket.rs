@@ -47,10 +47,7 @@ impl RouteSocket {
     /// The contents are not interpreted or guaranteed to be valid, the messages are simply deframed
     /// according to the initial length word.
     pub fn raw_msg_stream(&self) -> MsgStream<&Self> {
-        MsgStream {
-            rtsock: self,
-            buf: bytes::BytesMut::new(),
-        }
+        MsgStream::new(self)
     }
 
     /// Send a message over the route socket.
@@ -75,6 +72,7 @@ pub struct MsgStream<RS> {
     /// allocations where possible; it's likely that we'll end up with a bigger chunk of memory than
     /// we need and will be able to skip allocating in some cases.
     buf: bytes::BytesMut,
+    ended: bool,
 }
 
 impl<RS> MsgStream<RS> {
@@ -83,6 +81,7 @@ impl<RS> MsgStream<RS> {
         Self {
             rtsock: rs,
             buf: bytes::BytesMut::new(),
+            ended: false,
         }
     }
 }
@@ -100,6 +99,9 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut slf = self.as_mut();
+        if slf.ended {
+            return Poll::Ready(None);
+        }
 
         loop {
             while !slf.buf.is_empty() {
@@ -113,8 +115,7 @@ where
                         Some(full_msg_len)
                     }
 
-                    // Fine to bail here, the error condition here is that the message didn't start
-                    // with a valid length u16, i.e. the rest of the input wasn't long enough.
+                    // A missing or invalid length makes the rest of this batch unusable.
                     Err(nom::Err::Failure(e) | nom::Err::Error(e)) => {
                         tracing::error!(error = ?e, "malformed PF_ROUTE message");
                         None
@@ -141,10 +142,16 @@ where
             }
 
             loop {
-                let Self { rtsock, buf } = &mut *slf;
+                let Self { rtsock, buf, ended } = &mut *slf;
                 let rtsock: &RouteSocket = (*rtsock).borrow();
 
-                let mut rdy = core::task::ready!(rtsock.fd.poll_read_ready(cx))?;
+                let mut rdy = match core::task::ready!(rtsock.fd.poll_read_ready(cx)) {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        *ended = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                };
                 buf.resize(Self::BUF_SIZE, 0);
 
                 let n = match rdy.try_io(|sock| {
@@ -155,7 +162,21 @@ where
                         buf.clear();
                         continue;
                     }
-                    Ok(n) => n?,
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        buf.clear();
+                        continue;
+                    }
+                    Ok(Err(error)) => {
+                        buf.clear();
+                        *ended = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    Ok(Ok(0)) => {
+                        buf.clear();
+                        *ended = true;
+                        return Poll::Ready(None);
+                    }
+                    Ok(Ok(n)) => n,
                 };
 
                 buf.truncate(n);
@@ -178,6 +199,66 @@ mod test {
     #[tokio::test]
     async fn open() {
         RouteSocket::new().unwrap();
+    }
+
+    #[test]
+    fn record_length_includes_its_own_length_word() {
+        for length in [0u16, 1] {
+            let header = length.to_ne_bytes();
+            assert!(
+                net_table::msg_chunk()
+                    .parse_complete(header.as_slice())
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drains_buffered_records_before_finishing_on_close() -> std::io::Result<()> {
+        use std::{io::Write, net::Shutdown, os::unix::net::UnixStream};
+
+        let (mut writer, reader) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let socket = RouteSocket {
+            fd: AsyncFd::new(Socket::from(reader))?,
+        };
+        let mut messages = socket.raw_msg_stream();
+        let mut records = BytesMut::new();
+        records.put_u16_ne(2);
+        records.put_u16_ne(3);
+        records.put_u8(1);
+        writer.write_all(&records)?;
+        writer.shutdown(Shutdown::Write)?;
+
+        assert_eq!(messages.next().await.unwrap()?, &records[..2]);
+        assert_eq!(messages.next().await.unwrap()?, &records[2..]);
+        assert!(messages.next().await.is_none());
+        assert!(messages.next().await.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_io_runtime_shutdown_once() -> std::io::Result<()> {
+        use futures_util::FutureExt;
+        use std::os::unix::net::UnixStream;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let (_writer, reader) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let socket = {
+            let _context = runtime.enter();
+            RouteSocket {
+                fd: AsyncFd::new(Socket::from(reader))?,
+            }
+        };
+        drop(runtime);
+
+        let mut messages = socket.raw_msg_stream();
+        assert!(matches!(messages.next().now_or_never(), Some(Some(Err(_)))));
+        assert!(matches!(messages.next().now_or_never(), Some(None)));
+        Ok(())
     }
 
     fn mock_socket() -> Result<(tokio::net::UnixDatagram, RouteSocket), Box<dyn std::error::Error>>

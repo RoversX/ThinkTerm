@@ -111,7 +111,8 @@ pub fn msg_chunk<I>() -> impl Parser<I, Output = I, Error = nom::error::Error<I>
 where
     I: nom::Input<Item = u8>,
 {
-    nom::multi::length_data(peek(nom::number::u16(Endianness::Native)))
+    let length = nom::combinator::verify(nom::number::u16(Endianness::Native), |n: &u16| *n >= 2);
+    nom::multi::length_data(peek(length))
 }
 
 /// `PF_ROUTE` message header.

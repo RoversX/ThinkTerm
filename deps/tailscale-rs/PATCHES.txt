@@ -63,6 +63,12 @@ older tokio (ts_netmon)
     Only Apple systems compile this code, so a Linux build does not show it; see Upgrading.
     Drop when: the workspace's tokio is 1.53.3 or newer.
 
+route monitor recovery (ts_netmon)
+    The BSD route reader finishes on EOF or a terminal read error, and only accepts a
+    record length that includes its header. After a reader ends, the monitor reopens it
+    with backoff and refreshes both routes and interfaces before reporting new changes.
+    Drop when: upstream handles reader termination and resubscription on Apple platforms.
+
 peer list (tailscale, ts_runtime)
     Device::peers lists every peer in the tailnet; upstream only looks one up by name or
     address. The peer tracker also answers at once when a netmap shows the tailnet has no

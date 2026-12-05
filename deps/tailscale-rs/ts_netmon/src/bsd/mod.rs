@@ -72,28 +72,7 @@ impl Netmon for PfRouteMon {
     }
 
     fn event_stream(&self) -> std::io::Result<BoxStream<std::io::Result<Event>>> {
-        let sock = Arc::new(RouteSocket::new()?);
-        let stream = MsgStream::new(sock);
-
-        let socket_updates = stream.try_filter_map(process_raw_socket_msg).fold_debounce(
-            Duration::from_millis(50),
-            |acc: &mut Option<std::io::Result<(bool, bool)>>, x| {
-                let Ok((iface, rt)) = acc.get_or_insert(Ok((false, false))) else {
-                    return;
-                };
-
-                match x {
-                    Ok(UpdateKind::Interface) => *iface = true,
-                    Ok(UpdateKind::Route) => *rt = true,
-                    Err(e) => *acc = Some(Err(e)),
-                }
-            },
-        );
-
-        // Force an update to both interfaces and routes to start, then chain updates from the
-        // PF_ROUTE socket.
-        let stream = futures_util::stream::once(async move { Ok((true, true)) })
-            .chain(socket_updates)
+        let stream = watch_updates(socket_updates()?, socket_updates)
             .and_then(|(iface, rt)| {
                 tracing::trace!(iface, rt, "update triggered");
 
@@ -118,6 +97,60 @@ impl Netmon for PfRouteMon {
 
         Ok(Box::pin(stream))
     }
+}
+
+type Updates = BoxStream<std::io::Result<(bool, bool)>>;
+
+fn socket_updates() -> std::io::Result<Updates> {
+    let sock = Arc::new(RouteSocket::new()?);
+    let stream = MsgStream::new(sock);
+
+    let updates = stream.try_filter_map(process_raw_socket_msg).fold_debounce(
+        Duration::from_millis(50),
+        |acc: &mut Option<std::io::Result<(bool, bool)>>, x| {
+            let Ok((iface, rt)) = acc.get_or_insert(Ok((false, false))) else {
+                return;
+            };
+
+            match x {
+                Ok(UpdateKind::Interface) => *iface = true,
+                Ok(UpdateKind::Route) => *rt = true,
+                Err(e) => *acc = Some(Err(e)),
+            }
+        },
+    );
+    Ok(Box::pin(updates))
+}
+
+/// Re-read both tables when a socket opens, as notifications may have been lost.
+fn watch_updates<F>(
+    initial: Updates,
+    open: F,
+) -> impl futures_util::Stream<Item = std::io::Result<(bool, bool)>>
+where
+    F: FnMut() -> std::io::Result<Updates> + Send,
+{
+    const FIRST: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(30);
+    let updates = futures_util::stream::unfold(
+        (Some(initial), open, FIRST),
+        async |(mut stream, mut open, retry)| {
+            if let Some(reader) = stream.as_mut()
+                && let Some(event) = reader.next().await
+            {
+                let retry = if event.is_ok() { FIRST } else { retry };
+                return Some((event, (stream, open, retry)));
+            }
+            drop(stream);
+            tokio::time::sleep(retry).await;
+            let (event, stream) = match open() {
+                Ok(fresh) => (Ok((true, true)), Some(fresh)),
+                Err(error) => (Err(error), None),
+            };
+            Some((event, (stream, open, (retry * 2).min(MAX))))
+        },
+    );
+    futures_util::stream::once(async { Ok((true, true)) }).chain(updates)
 }
 
 /// Decode a message from the socket, rejecting irrelevant updates and reporting what
@@ -364,5 +397,55 @@ fn is_unicast_link_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{FutureExt, stream};
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn reopens_with_backoff_and_refreshes_both_tables() {
+        let mut attempts = 0;
+        let updates = watch_updates(Box::pin(stream::empty()), || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            Ok(Box::pin(stream::iter([Ok((false, true))])))
+        });
+        tokio::pin!(updates);
+
+        assert_eq!(updates.next().await.unwrap().unwrap(), (true, true));
+        let start = Instant::now();
+        assert_eq!(
+            updates.next().await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        let retry = Instant::now();
+        assert_eq!(updates.next().await.unwrap().unwrap(), (true, true));
+        assert!(retry.elapsed() >= Duration::from_secs(2));
+        assert_eq!(updates.next().await.unwrap().unwrap(), (false, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_monitor_cancels_pending_reopen() {
+        let reopened = AtomicBool::new(false);
+        let mut updates = Box::pin(watch_updates(Box::pin(stream::empty()), || {
+            reopened.store(true, Ordering::Relaxed);
+            Err(io::ErrorKind::NotConnected.into())
+        }));
+        assert!(updates.next().await.unwrap().is_ok());
+        assert!(updates.next().now_or_never().is_none());
+        drop(updates);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(!reopened.load(Ordering::Relaxed));
     }
 }
