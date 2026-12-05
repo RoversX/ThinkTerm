@@ -724,9 +724,10 @@ struct ChatPage: View {
     @Environment(\.accessibilityReduceMotion) private var still
     /// How many lines of each reply on its way are on show.
     @StateObject private var reveal = ChatReveal()
-    /// Swiped left: the rows move aside for when each came about, and back
-    /// once let go (or the touch is taken for something else).
-    @GestureState(resetTransaction: Transaction(animation: .snappy(duration: 0.28))) private var swipe = TimeSwipe()
+    /// Swiped left: how far the rows are moved aside for when each came
+    /// about; back to 0 once let go (or the touch is taken for something
+    /// else).
+    @State private var swipeX: CGFloat = 0
     @State private var codeScroll = CodeScroll()
 
     var body: some View {
@@ -902,19 +903,19 @@ struct ChatPage: View {
                     // The full width: its time sits at the right edge
                     // however short the row.
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .offset(x: swipe.x)
+                    .offset(x: swipeX)
                     .overlay(alignment: .topTrailing) {
                         // When it came about, out of sight to its right until
                         // the rows are swiped aside.
-                        if swipe.x < 0, let at = chat?.times?[row.id] {
+                        if swipeX < 0, let at = chat?.times?[row.id] {
                             Text(chatTimeWords(at))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: timeGutter - 8, alignment: .trailing)
                                 .padding(.top, 2)
-                                .offset(x: swipe.x + timeGutter)
-                                .opacity(Double(min(1, -swipe.x / timeGutter)))
+                                .offset(x: swipeX + timeGutter)
+                                .opacity(Double(min(1, -swipeX / timeGutter)))
                                 .allowsHitTesting(false)
                         }
                     }
@@ -968,25 +969,13 @@ struct ChatPage: View {
             scrollPhase(phase, geometry: context.geometry)
         }
         // A swipe to the left over the rows moves them aside for their
-        // times; not one that scrolls something in them sideways (a code
-        // block, a table, pictures), nor one from the left edge, which
-        // goes back. Which it is, is settled once, as it sets off: a
-        // scroll that wanders sideways, or a touch that sets off to the
-        // right, leaves the rows where they are.
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 20, coordinateSpace: .global)
-                .updating($swipe) { drag, state, _ in
-                    let w = drag.translation.width, h = drag.translation.height
-                    if state.forTimes == nil {
-                        state.forTimes = drag.startLocation.x >= 28 && !codeScroll.active
-                            && w < 0 && -w >= abs(h) * timeSwipeSlant
-                        state.from = w
-                    }
-                    guard state.forTimes == true, !codeScroll.active else { return }
-                    let dx = min(0, w - state.from)
-                    // Past the times, it gives less and less.
-                    state.x = dx < -timeGutter ? -timeGutter + (dx + timeGutter) / 3 : dx
-                }
+        // times (see `TimeSwipePan`).
+        .gesture(
+            TimeSwipePan(codeScroll: codeScroll) { x in
+                swipeX = x
+            } ended: {
+                withAnimation(.snappy(duration: 0.28)) { swipeX = 0 }
+            }
         )
         .environment(\.codeScroll, codeScroll)
         .scrollDismissesKeyboard(.interactively)
@@ -2502,14 +2491,89 @@ private let timeGutter: CGFloat = 64
 /// up or down, as it sets off: anything steeper is a scroll.
 private let timeSwipeSlant: CGFloat = 2
 
-/// A touch over the chat's rows, while it lasts.
-struct TimeSwipe {
-    /// How far the rows are moved aside, for their times.
-    var x: CGFloat = 0
-    /// Settled as it sets off: whether it is a swipe for the times.
-    var forTimes: Bool?
-    /// How far it had gone sideways then; the rows move from there.
-    var from: CGFloat = 0
+/// The swipe to the left over the chat's rows that moves them aside for
+/// their times, as UIKit's own pan. It begins only for a touch that sets
+/// off leftwards and flat (`timeSwipeSlant`), clear of the left edge (which
+/// goes back) and of something in the rows being scrolled sideways (a code
+/// block, a table, pictures); anything else it fails at once and leaves
+/// alone. A SwiftUI drag on the scroll view took part in every touch, and
+/// on iOS 26 dragging a selection's handle scrolled the chat with it.
+private struct TimeSwipePan: UIGestureRecognizerRepresentable {
+    let codeScroll: CodeScroll
+    /// How far the rows go aside now.
+    let moved: (CGFloat) -> Void
+    /// Let go, or taken for something else.
+    let ended: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(codeScroll: codeScroll)
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.delegate = context.coordinator
+        // The rows' own taps and the scroll go on as ever.
+        pan.cancelsTouchesInView = false
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        let sideways = pan.translation(in: nil).x
+        switch pan.state {
+        case .began:
+            // The rows move from where it set off.
+            context.coordinator.from = sideways
+        case .changed:
+            guard !codeScroll.active else { return }
+            let dx = min(0, sideways - context.coordinator.from)
+            // Past the times, it gives less and less.
+            moved(dx < -timeGutter ? -timeGutter + (dx + timeGutter) / 3 : dx)
+        case .ended, .cancelled, .failed:
+            ended()
+        default:
+            break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        let codeScroll: CodeScroll
+        var from: CGFloat = 0
+
+        init(codeScroll: CodeScroll) {
+            self.codeScroll = codeScroll
+        }
+
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            let moved = pan.translation(in: nil)
+            let startX = pan.location(in: nil).x - moved.x
+            return startX >= 28 && !codeScroll.active
+                && moved.x < 0 && -moved.x >= abs(moved.y) * timeSwipeSlant
+        }
+
+        // The scroll goes on under it: it only ever moves the rows aside.
+        func gestureRecognizer(
+            _ recognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        // What the touch is for first: a sideways scroll in the rows (a code
+        // block, a table, pictures), which says so (`codeScroll`) only once
+        // it has moved, and text selection's own drags. Only where those
+        // fail does the swipe begin.
+        func gestureRecognizer(
+            _ recognizer: UIGestureRecognizer,
+            shouldRequireFailureOf other: UIGestureRecognizer
+        ) -> Bool {
+            if let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer {
+                return scroll.contentSize.width > scroll.bounds.width + 1
+            }
+            let kind = String(describing: type(of: other))
+            return kind.contains("TextRange") || kind.contains("TextSelection") || kind.contains("Loupe")
+        }
+    }
 }
 
 /// When something came about, as the app's language words it: the time,
