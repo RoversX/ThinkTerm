@@ -479,31 +479,48 @@ extension EnvironmentValues {
     }
 }
 
-/// Whether something in the rows -- a code block, a table, a tool's output,
-/// a row of pictures -- is being scrolled sideways: the swipe for the times
-/// leaves the rows where they are meanwhile.
-final class CodeScroll: @unchecked Sendable {
-    var active = false
-}
+/// Text selection and horizontal scrolling inside a row take priority
+/// over revealing the times for the transcript.
+final class ChatGestureState: NSObject, @unchecked Sendable {
+    var scrollingSideways = false
+    @MainActor private weak var selectedItem: UITextView?
+    let selectionBegan = PassthroughSubject<Void, Never>()
 
-private struct CodeScrollKey: EnvironmentKey {
-    static let defaultValue = CodeScroll()
-}
+    @MainActor var selecting: Bool {
+        guard let item = selectedItem else { return false }
+        return item.window != nil && item.isFirstResponder && item.selectedRange.length > 0
+    }
 
-extension EnvironmentValues {
-    var codeScroll: CodeScroll {
-        get { self[CodeScrollKey.self] }
-        set { self[CodeScrollKey.self] = newValue }
+    @MainActor func selectionChanged(in item: UITextView) {
+        if item.selectedRange.length > 0 {
+            if selectedItem !== item {
+                selectedItem = item
+                selectionBegan.send()
+            }
+        } else if selectedItem === item {
+            selectedItem = nil
+        }
     }
 }
 
-/// A sideways scroll in the rows says so while it moves (see `CodeScroll`):
+private struct ChatGestureStateKey: EnvironmentKey {
+    static let defaultValue = ChatGestureState()
+}
+
+extension EnvironmentValues {
+    var chatGestures: ChatGestureState {
+        get { self[ChatGestureStateKey.self] }
+        set { self[ChatGestureStateKey.self] = newValue }
+    }
+}
+
+/// A sideways scroll in the rows says so while it moves (see `ChatGestureState`):
 /// one finger scrolling it does not swipe the rows aside for their times too.
 private struct SaysSidewaysScroll: ViewModifier {
-    @Environment(\.codeScroll) private var codeScroll
+    @Environment(\.chatGestures) private var chatGestures
 
     func body(content: Content) -> some View {
-        content.onScrollPhaseChange { _, phase in codeScroll.active = phase != .idle }
+        content.onScrollPhaseChange { _, phase in chatGestures.scrollingSideways = phase != .idle }
     }
 }
 
@@ -728,7 +745,7 @@ struct ChatPage: View {
     /// about; back to 0 once let go (or the touch is taken for something
     /// else).
     @State private var swipeX: CGFloat = 0
-    @State private var codeScroll = CodeScroll()
+    @State private var chatGestures = ChatGestureState()
 
     var body: some View {
         let chat = feed.chat
@@ -971,13 +988,14 @@ struct ChatPage: View {
         // A swipe to the left over the rows moves them aside for their
         // times (see `TimeSwipePan`).
         .gesture(
-            TimeSwipePan(codeScroll: codeScroll) { x in
+            TimeSwipePan(chatGestures: chatGestures) { x in
                 swipeX = x
             } ended: {
                 withAnimation(.snappy(duration: 0.28)) { swipeX = 0 }
             }
         )
-        .environment(\.codeScroll, codeScroll)
+        .environment(\.chatGestures, chatGestures)
+        .onReceive(chatGestures.selectionBegan) { readHere() }
         .scrollDismissesKeyboard(.interactively)
         // What scrolls under the bars blurs and fades into them, softly:
         // a hard edge drew a line across and a band of frost over the
@@ -1086,7 +1104,7 @@ struct ChatPage: View {
             drag = nil
             readingDisclosure = false
             let gap = geometry.contentSize.height - geometry.visibleRect.maxY
-            if Self.isAtEnd(geometry) || (motion.towardEnd && gap <= 120) { followLatest() }
+            if !chatGestures.selecting && (Self.isAtEnd(geometry) || (motion.towardEnd && gap <= 120)) { followLatest() }
         default:
             break
         }
@@ -2500,14 +2518,14 @@ private let timeSwipeSlant: CGFloat = 2
 /// alone. A SwiftUI drag on the scroll view took part in every touch, and
 /// on iOS 26 dragging a selection's handle scrolled the chat with it.
 private struct TimeSwipePan: UIGestureRecognizerRepresentable {
-    let codeScroll: CodeScroll
+    let chatGestures: ChatGestureState
     /// How far the rows go aside now.
     let moved: (CGFloat) -> Void
     /// Let go, or taken for something else.
     let ended: () -> Void
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
-        Coordinator(codeScroll: codeScroll)
+        Coordinator(chatGestures: chatGestures)
     }
 
     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
@@ -2525,7 +2543,7 @@ private struct TimeSwipePan: UIGestureRecognizerRepresentable {
             // The rows move from where it set off.
             context.coordinator.from = sideways
         case .changed:
-            guard !codeScroll.active else { return }
+            guard !chatGestures.scrollingSideways else { return }
             let dx = min(0, sideways - context.coordinator.from)
             // Past the times, it gives less and less.
             moved(dx < -timeGutter ? -timeGutter + (dx + timeGutter) / 3 : dx)
@@ -2537,18 +2555,18 @@ private struct TimeSwipePan: UIGestureRecognizerRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        let codeScroll: CodeScroll
+        let chatGestures: ChatGestureState
         var from: CGFloat = 0
 
-        init(codeScroll: CodeScroll) {
-            self.codeScroll = codeScroll
+        init(chatGestures: ChatGestureState) {
+            self.chatGestures = chatGestures
         }
 
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
             let moved = pan.translation(in: nil)
             let startX = pan.location(in: nil).x - moved.x
-            return startX >= 28 && !codeScroll.active
+            return startX >= 28 && !chatGestures.scrollingSideways && !chatGestures.selecting
                 && moved.x < 0 && -moved.x >= abs(moved.y) * timeSwipeSlant
         }
 
@@ -2561,7 +2579,7 @@ private struct TimeSwipePan: UIGestureRecognizerRepresentable {
         }
 
         // What the touch is for first: a sideways scroll in the rows (a code
-        // block, a table, pictures), which says so (`codeScroll`) only once
+        // block, a table, pictures), which says so (`chatGestures`) only once
         // it has moved, and text selection's own drags. Only where those
         // fail does the swipe begin.
         func gestureRecognizer(
@@ -4257,6 +4275,80 @@ private struct TableLayout: Layout {
     }
 }
 
+/// Keep the marker and all inline runs in one selectable text layout.
+private struct SelectableListItem: UIViewRepresentable, Equatable {
+    let mark: String
+    let spans: [MdSpan]
+    let size: CGFloat
+    let secondary: Bool
+
+    let gestures: ChatGestureState
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var item: SelectableListItem?
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            item?.gestures.selectionChanged(in: textView)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.delegate = context.coordinator
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        guard context.coordinator.item != self else { return }
+        context.coordinator.item = self
+        let base = UIFont.systemFont(ofSize: size)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 4
+        paragraph.headIndent = max(16, ceil((mark as NSString).size(withAttributes: [.font: base]).width)) + 6
+        paragraph.tabStops = [NSTextTab(textAlignment: .natural, location: paragraph.headIndent)]
+        let result = NSMutableAttributedString(string: mark + "\t", attributes: [
+            .font: base, .foregroundColor: UIColor.secondaryLabel.withAlphaComponent(0.8),
+        ])
+        for span in spans {
+            let weight: UIFont.Weight = span.bold == true ? .semibold : .regular
+            var font = span.code == true ? UIFont.monospacedSystemFont(ofSize: size - 2, weight: weight)
+                                        : UIFont.systemFont(ofSize: size, weight: weight)
+            if span.italic == true, let italic = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+                font = UIFont(descriptor: italic, size: font.pointSize)
+            }
+            var attributes: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: secondary ? UIColor.secondaryLabel : UIColor.label,
+            ]
+            if span.code == true { attributes[.backgroundColor] = UIColor.label.withAlphaComponent(0.08) }
+            if span.strike == true { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+            if let link = span.link, let url = URL(string: link) { attributes[.link] = url }
+            result.append(NSAttributedString(string: span.text, attributes: attributes))
+        }
+        result.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: result.length))
+        // Appending streamed words or changing the font must keep a selection
+        // over the same characters. A replacement elsewhere can invalidate it.
+        let range = view.selectedRange
+        let previous = view.attributedText
+        view.attributedText = result
+        if let previous, range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= min(previous.length, result.length),
+           (previous.string as NSString).substring(with: range) == (result.string as NSString).substring(with: range) {
+            view.selectedRange = range
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        return CGSize(width: width, height: ceil(uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height))
+    }
+}
+
 /// Markdown's blocks as text views. In a reply coming in a line at a time
 /// (`LineMarks`), each says where its lines are.
 struct MarkdownBlocks: View, Equatable {
@@ -4264,7 +4356,7 @@ struct MarkdownBlocks: View, Equatable {
     /// Code blocks carry a copy button (what the agent said, not a fold's).
     var copies = true
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.codeScroll) private var codeScroll
+    @Environment(\.chatGestures) private var chatGestures
     @Environment(\.chatTextScale) private var scale
     @Environment(\.lineMarks) private var marks
 
@@ -4297,14 +4389,10 @@ struct MarkdownBlocks: View, Equatable {
                 .lineMark(at, font: .systemFont(ofSize: size, weight: .semibold), spacing: 3)
                 .padding(.top, !first && level <= 2 ? 6 : 0)
         case let .item(depth, mark, spans):
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(mark).font(.system(size: 16 * scale)).foregroundStyle(.secondary.opacity(0.8)).frame(minWidth: 16, alignment: .leading)
-                Text(Self.attributed(spans, size: 16 * scale))
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineMark(at, font: .systemFont(ofSize: 16 * scale), spacing: 4)
-            }
-            .padding(.leading, CGFloat(depth) * 18)
+            SelectableListItem(mark: mark, spans: spans, size: 16 * scale, secondary: !copies, gestures: chatGestures)
+                .textSelection(.disabled) // The text view owns its selection and edit menu.
+                .lineMark(at, font: .systemFont(ofSize: 16 * scale), spacing: 4)
+                .padding(.leading, CGFloat(depth) * 18)
         case let .quote(spans):
             HStack(spacing: 12) {
                 Capsule().fill(Color.secondary.opacity(0.3)).frame(width: 3)
@@ -4343,7 +4431,7 @@ struct MarkdownBlocks: View, Equatable {
                         .padding(.top, named || copies ? 0 : 10)
                         .padding(.bottom, 10)
                 }
-                .onScrollPhaseChange { _, phase in codeScroll.active = phase != .idle }
+                .onScrollPhaseChange { _, phase in chatGestures.scrollingSideways = phase != .idle }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
