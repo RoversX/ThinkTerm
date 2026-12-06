@@ -230,7 +230,7 @@ struct TerminalScreen: View {
                         if far && drag.velocity.width > -200 && pullsDrawer(drag) { showSidebar() }
                         edgeDrag.start = nil
                     },
-                including: wide || drawerOpen ? .subviews : .all
+                including: wide || drawerOpen || model.chatWith != nil ? .subviews : .all
             )
             .simultaneousGesture(
                 // The same from the right edge, for the right sidebar.
@@ -247,7 +247,7 @@ struct TerminalScreen: View {
                         if far && drag.velocity.width < 200 && pullsRight(drag, right: geo.frame(in: .global).maxX) { openRight() }
                         rightDrag.start = nil
                     },
-                including: drawerOpen || showRight || overviewOpen ? .subviews : .all
+                including: drawerOpen || showRight || overviewOpen || model.chatWith != nil ? .subviews : .all
             )
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24).onEnded { drag in
