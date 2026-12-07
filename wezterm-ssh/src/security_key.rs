@@ -104,9 +104,7 @@ pub(crate) fn keys_for(config: &ConfigMap) -> Vec<AgentKey> {
         .iter()
         .map(|file| expand(file, home.as_deref()))
         .collect();
-    let identities_only = config
-        .get("identitiesonly")
-        .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+    let identities_only = crate::config::option_is_yes(config, "identitiesonly");
     if let (Some(home), false) = (&home, identities_only) {
         for name in DEFAULT_FILES {
             paths.push(home.join(".ssh").join(name));

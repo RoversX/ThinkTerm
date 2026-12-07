@@ -422,6 +422,11 @@ impl Sshd {
 }
 
 impl Sshd {
+    /// The socket of the agent [`Sshd::client_config`] gives a client.
+    pub fn agent_sock(&self) -> &Path {
+        &self.agent_sock
+    }
+
     /// What a client connecting to this server goes with, given what
     /// `config` says for the host: its own identity, an agent with no keys,
     /// and a known hosts file of its own, so that nothing of the person's

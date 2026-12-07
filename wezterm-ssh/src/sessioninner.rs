@@ -303,11 +303,11 @@ impl SessionInner {
             .context("notifying user that session is authenticated")?;
         self.report_login();
 
-        if let Some("yes") = self.config.get("forwardagent").map(|s| s.as_str()) {
-            if self.forwarded_agent().is_some() {
+        if self.forwards_agent() {
+            if self.agent_to_forward().is_some() {
                 sess.enable_accept_agent_forward(true);
             } else {
-                log::error!("ForwardAgent is set to yes, but IdentityAgent is not set");
+                log::error!("ForwardAgent is set, but there is no agent to forward");
             }
         }
         sess.set_blocking(false);
@@ -344,10 +344,7 @@ impl SessionInner {
             // only if its file is listed: those are, after every other,
             // since libssh, trying them as files after the agent, gives up
             // at the first it cannot sign with.
-            let identities_only = self
-                .config
-                .get("identitiesonly")
-                .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+            let identities_only = crate::config::option_is_yes(&self.config, "identitiesonly");
             let mut security_keys = vec![];
             for file in crate::config::split_file_list(files) {
                 if self.file_for_libssh(&file) {
@@ -593,9 +590,11 @@ impl SessionInner {
 
                 #[cfg(unix)]
                 {
-                    let sock = match self.config.get("proxyusefdpass").map(|s| s.as_str()) {
-                        Some("yes") => handed_over(&a)?,
-                        _ => into_socket(a),
+                    let fdpass = crate::config::option_is_yes(&self.config, "proxyusefdpass");
+                    let sock = if fdpass {
+                        handed_over(&a)?
+                    } else {
+                        into_socket(a)
                     };
                     return Ok((sock, Some(TransportGuard::ProxyCommand(child)), None));
                 }
@@ -1499,8 +1498,8 @@ impl SessionInner {
         let mut made_progress = false;
         fn process_one(sess: &mut SessionInner, channel: ChannelWrap) -> anyhow::Result<()> {
             let identity_agent = sess
-                .forwarded_agent()
-                .ok_or_else(|| anyhow!("no identity agent in config"))?;
+                .agent_to_forward()
+                .ok_or_else(|| anyhow!("no agent to forward"))?;
             let mut fd = {
                 use wezterm_uds::UnixStream;
                 #[cfg(unix)]
@@ -1568,11 +1567,9 @@ impl SessionInner {
     pub fn exec(&mut self, sess: &mut SessionWrap, exec: Exec) -> anyhow::Result<ExecResult> {
         let mut channel = sess.open_session()?;
 
-        if let Some("yes") = self.config.get("forwardagent").map(|s| s.as_str()) {
-            if self.forwarded_agent().is_some() {
-                if let Err(err) = channel.request_auth_agent_forwarding() {
-                    log::error!("Failed to request agent forwarding: {:#}", err);
-                }
+        if self.agent_to_forward().is_some() {
+            if let Err(err) = channel.request_auth_agent_forwarding() {
+                log::error!("Failed to request agent forwarding: {:#}", err);
             }
         }
 
@@ -1756,13 +1753,41 @@ impl SessionInner {
     }
 
     pub fn identity_agent(&self) -> Option<String> {
-        self.config
-            .get("identityagent")
-            .map(|s| s.to_owned())
-            .or_else(|| std::env::var("SSH_AUTH_SOCK").ok())
+        match self.config.get("identityagent") {
+            // ThinkTerm: `IdentityAgent none` is no agent at all, as ssh takes it.
+            Some(agent) if agent.eq_ignore_ascii_case("none") => None,
+            Some(agent) => Some(agent.to_owned()),
+            None => std::env::var("SSH_AUTH_SOCK").ok(),
+        }
     }
 
-    /// The agent `ForwardAgent` hands the host: the person's own, never the
+    /// ThinkTerm: whether `ForwardAgent` asks for an agent to be forwarded:
+    /// yes, or the agent itself (see [`Self::agent_to_forward`]).
+    pub(crate) fn forwards_agent(&self) -> bool {
+        self.config
+            .get("forwardagent")
+            .is_some_and(|value| !value.is_empty() && !crate::config::is_no(value))
+    }
+
+    /// ThinkTerm: the agent the host is handed, as ssh reads `ForwardAgent`:
+    /// for yes, the person's own ([`Self::forwarded_agent`]); for a path,
+    /// that socket; for `$NAME`, the socket that environment variable
+    /// names, and none if it is not set. None when nothing is forwarded.
+    pub(crate) fn agent_to_forward(&self) -> Option<String> {
+        if !self.forwards_agent() {
+            return None;
+        }
+        let value = self.config.get("forwardagent")?;
+        if crate::config::is_yes(value) {
+            return self.forwarded_agent();
+        }
+        match value.strip_prefix('$') {
+            Some(name) => std::env::var(name).ok().filter(|path| !path.is_empty()),
+            None => Some(value.clone()),
+        }
+    }
+
+    /// The agent `ForwardAgent yes` hands the host: the person's own, never the
     /// session's for its security keys. A key's card says it signs to sign
     /// in here, so the host must not be able to have it sign for anything
     /// else.

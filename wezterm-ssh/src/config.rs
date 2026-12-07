@@ -61,6 +61,59 @@ pub fn join_file_list(files: &[String]) -> String {
         .join(" ")
 }
 
+/// ThinkTerm: the options whose value is a command ssh runs. ssh takes the rest of their line
+/// whole, `#` and all; other values end where a comment starts (`without_comment`).
+const WHOLE_LINE: &[&str] = &[
+    "knownhostscommand",
+    "localcommand",
+    "proxycommand",
+    "remotecommand",
+];
+
+/// ThinkTerm: `value` without the comment after it. As ssh reads a line since OpenSSH 8.7, a
+/// `#` that starts a word outside quotes starts a comment.
+fn without_comment(value: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut word_start = true;
+    for (at, c) in value.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            }
+        } else if c == ' ' || c == '\t' {
+            word_start = true;
+            continue;
+        } else if c == '#' && word_start {
+            return value[..at].trim_end();
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        }
+        word_start = false;
+    }
+    value
+}
+
+/// ThinkTerm: whether a yes/no option's value says yes, as ssh reads one: `yes` or `true`, in
+/// any case.
+pub(crate) fn is_yes(value: &str) -> bool {
+    value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true")
+}
+
+/// ThinkTerm: whether a yes/no option's value says no: `no` or `false`, in any case.
+pub(crate) fn is_no(value: &str) -> bool {
+    value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("false")
+}
+
+/// ThinkTerm: whether the yes/no option `key` is on in `config`.
+pub(crate) fn option_is_yes(config: &ConfigMap, key: &str) -> bool {
+    config.get(key).is_some_and(|value| is_yes(value))
+}
+
 /// A Pattern in a `Host` list
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Pattern {
@@ -300,7 +353,20 @@ impl ParsedConfigFile {
             if let Some(sep) = line.find(|c: char| c == '=' || c.is_whitespace()) {
                 let (k, v) = line.split_at(sep);
                 let k = k.trim().to_lowercase();
-                let v = v[1..].trim();
+                // ThinkTerm: past the separator by its length, which a space other than ASCII
+                // (pasted from a web page, say) has more than one byte of.
+                let mut rest = v.chars();
+                let separator = rest.next();
+                let mut v = rest.as_str().trim();
+                // ThinkTerm: `Key = value` -- white space, then the one `=` ssh allows.
+                if separator != Some('=') {
+                    if let Some(after) = v.strip_prefix('=') {
+                        v = after.trim_start();
+                    }
+                }
+                if !WHOLE_LINE.contains(&k.as_str()) {
+                    v = without_comment(v);
+                }
 
                 // ThinkTerm: a list of files keeps the quotes of a path with a space in it, so
                 // that it stays one file (`split_file_list`); other quotes go, as before.
@@ -743,8 +809,8 @@ impl Config {
     /// expansion.
     fn should_expand_environment(&self, key: &str) -> bool {
         match key {
-            "certificatefile" | "controlpath" | "identityagent" | "identityfile"
-            | "userknownhostsfile" | "localforward" | "remoteforward" => true,
+            "certificatefile" | "controlpath" | "forwardagent" | "identityagent"
+            | "identityfile" | "userknownhostsfile" | "localforward" | "remoteforward" => true,
             _ => false,
         }
     }
@@ -752,8 +818,9 @@ impl Config {
     /// Returns a set of tokens that should be expanded for a given option name
     fn should_expand_tokens(&self, key: &str) -> Option<&[&str]> {
         match key {
-            "certificatefile" | "controlpath" | "identityagent" | "identityfile"
-            | "localforward" | "remotecommand" | "remoteforward" | "userknownhostsfile" => {
+            "certificatefile" | "controlpath" | "forwardagent" | "identityagent"
+            | "identityfile" | "localforward" | "remotecommand" | "remoteforward"
+            | "userknownhostsfile" => {
                 Some(&["%C", "%d", "%h", "%i", "%L", "%l", "%n", "%p", "%r", "%u"])
             }
             "hostname" => Some(&["%h"]),
@@ -1843,5 +1910,108 @@ Config {
 }
 "#
         );
+    }
+
+    fn me(config: &mut Config) {
+        let mut fake_env = ConfigMap::new();
+        fake_env.insert("HOME".to_string(), "/home/me".to_string());
+        fake_env.insert("USER".to_string(), "me".to_string());
+        fake_env.insert("AGENTS".to_string(), "/run/agents".to_string());
+        config.assign_environment(fake_env);
+    }
+
+    // ThinkTerm: as OpenSSH reads a line (checked against 10.2's `ssh -G`): `Key = value`, and a
+    // comment after a value, except after a command ssh runs.
+    #[test]
+    fn lines_are_read_as_ssh_reads_them() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+        Host foo # the build box
+            Port = 2222
+            User =bob
+            HostName= foo.example.com
+            ForwardAgent yes # work laptop
+            IdentitiesOnly yes	#tab before it
+            SetEnv GREETING="hi #there"
+            LogLevel=quiet#not-a-comment
+            ProxyCommand nc %h %p # ssh runs this whole
+            "#,
+        );
+        me(&mut config);
+
+        let opts = config.for_host("foo");
+        assert_eq!(opts["port"], "2222");
+        assert_eq!(opts["user"], "bob");
+        assert_eq!(opts["hostname"], "foo.example.com");
+        assert_eq!(opts["forwardagent"], "yes");
+        assert_eq!(opts["identitiesonly"], "yes");
+        assert_eq!(opts["setenv"], r#"GREETING="hi #there""#);
+        assert_eq!(opts["loglevel"], "quiet#not-a-comment");
+        assert_eq!(
+            opts["proxycommand"],
+            "nc foo.example.com 2222 # ssh runs this whole"
+        );
+
+        // The comment's words are not more hosts.
+        assert_eq!(config.for_host("box").get("port"), Some(&"22".to_string()));
+    }
+
+    // ThinkTerm: a space other than ASCII between an option and its value (pasted from a web
+    // page, say) used to cut a character in two, and panic.
+    #[test]
+    fn a_wide_space_after_an_option_is_read_as_a_space() {
+        let mut config = Config::new();
+        config.add_config_string("Host\u{a0}foo\n    Port\u{3000}2222\n");
+        me(&mut config);
+        assert_eq!(config.for_host("foo")["port"], "2222");
+    }
+
+    // ThinkTerm: `ForwardAgent` may name the agent to forward, as `IdentityAgent` does, with `~`,
+    // tokens and `${NAME}` expanded alike.
+    #[test]
+    fn the_agent_forward_agent_names_is_expanded() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+        Host home
+            ForwardAgent ~/.1password/agent.sock
+        Host run
+            ForwardAgent ${AGENTS}/%h.sock
+        Host plain
+            ForwardAgent Yes
+            "#,
+        );
+        me(&mut config);
+        assert_eq!(
+            config.for_host("home")["forwardagent"],
+            "/home/me/.1password/agent.sock"
+        );
+        assert_eq!(
+            config.for_host("run")["forwardagent"],
+            "/run/agents/run.sock"
+        );
+        assert_eq!(config.for_host("plain")["forwardagent"], "Yes");
+    }
+
+    // ThinkTerm: yes/no options as ssh reads them: yes or true, no or false, in any case.
+    #[test]
+    fn yes_and_no_are_read_in_any_case() {
+        for yes in ["yes", "Yes", "YES", "true", "True"] {
+            assert!(is_yes(yes) && !is_no(yes), "{}", yes);
+        }
+        for no in ["no", "No", "NO", "false", "False"] {
+            assert!(is_no(no) && !is_yes(no), "{}", no);
+        }
+        for neither in ["", "y", "1", "ask", "/run/agent.sock", "$SSH_AUTH_SOCK"] {
+            assert!(!is_yes(neither) && !is_no(neither), "{}", neither);
+        }
+        let config = ConfigMap::from([
+            ("forwardagent".to_string(), "True".to_string()),
+            ("identitiesonly".to_string(), "no".to_string()),
+        ]);
+        assert!(option_is_yes(&config, "forwardagent"));
+        assert!(!option_is_yes(&config, "identitiesonly"));
+        assert!(!option_is_yes(&config, "proxyusefdpass"));
     }
 }

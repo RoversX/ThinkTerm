@@ -1089,7 +1089,11 @@ impl Config {
     /// asks for it
     pub fn ssh_domains(&self) -> Vec<SshDomain> {
         if let Some(domains) = &self.ssh_domains {
-            domains.clone()
+            domains
+                .iter()
+                .cloned()
+                .map(SshDomain::with_option_names_in_lower_case)
+                .collect()
         } else {
             SshDomain::default_domains()
         }

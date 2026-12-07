@@ -203,9 +203,59 @@ mod debug_tests {
         assert!(!shown.contains("secret"), "{}", shown);
         assert!(shown.contains("<redacted>"), "{}", shown);
     }
+
+    #[test]
+    fn ssh_option_names_are_read_in_lower_case() {
+        let dom = SshDomain {
+            ssh_option: HashMap::from([
+                ("ForwardAgent".to_string(), "yes".to_string()),
+                ("proxyjump".to_string(), "me@gateway".to_string()),
+            ]),
+            jump_hosts: vec![SshJumpHost {
+                ssh_option: HashMap::from([("ProxyCommand".to_string(), "nc %h %p".to_string())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let config = crate::Config {
+            ssh_domains: Some(vec![dom]),
+            ..crate::Config::default()
+        };
+        let dom = config.ssh_domains().remove(0);
+        assert_eq!(
+            dom.ssh_option,
+            HashMap::from([
+                ("forwardagent".to_string(), "yes".to_string()),
+                ("proxyjump".to_string(), "me@gateway".to_string()),
+            ])
+        );
+        assert_eq!(
+            dom.jump_hosts[0].ssh_option,
+            HashMap::from([("proxycommand".to_string(), "nc %h %p".to_string())])
+        );
+    }
+}
+
+/// ThinkTerm: `options` with their names in lower case.
+fn in_lower_case(options: HashMap<String, String>) -> HashMap<String, String> {
+    options
+        .into_iter()
+        .map(|(name, value)| (name.to_lowercase(), value))
+        .collect()
 }
 
 impl SshDomain {
+    /// ThinkTerm: with its ssh options, and its jump hosts', named in lower
+    /// case: so they are looked up, as the ssh config files' are, and lua
+    /// may write them as ssh_config does (`ForwardAgent`).
+    pub fn with_option_names_in_lower_case(mut self) -> Self {
+        self.ssh_option = in_lower_case(std::mem::take(&mut self.ssh_option));
+        for jump in &mut self.jump_hosts {
+            jump.ssh_option = in_lower_case(std::mem::take(&mut jump.ssh_option));
+        }
+        self
+    }
+
     pub fn default_domains() -> Vec<Self> {
         let mut config = wezterm_ssh::Config::new();
         config.add_default_config_files();

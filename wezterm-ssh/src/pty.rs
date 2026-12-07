@@ -283,11 +283,9 @@ impl crate::sessioninner::SessionInner {
 
         let mut channel = sess.open_session()?;
 
-        if let Some("yes") = self.config.get("forwardagent").map(|s| s.as_str()) {
-            if self.forwarded_agent().is_some() {
-                if let Err(err) = channel.request_auth_agent_forwarding() {
-                    log::error!("Failed to request agent forwarding: {:#}", err);
-                }
+        if self.agent_to_forward().is_some() {
+            if let Err(err) = channel.request_auth_agent_forwarding() {
+                log::error!("Failed to request agent forwarding: {:#}", err);
             }
         }
 

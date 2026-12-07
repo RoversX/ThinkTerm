@@ -365,10 +365,7 @@ impl crate::sessioninner::SessionInner {
             Some(sk) => agent_keys(sk.upstream.as_deref().and_then(|p| p.to_str())),
             None => agent_keys(self.identity_agent().as_deref()),
         };
-        let identities_only = self
-            .config
-            .get("identitiesonly")
-            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        let identities_only = crate::config::option_is_yes(&self.config, "identitiesonly");
         identify_key(&candidates, prompted, agent.as_deref(), identities_only)
     }
 

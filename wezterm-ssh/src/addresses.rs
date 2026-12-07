@@ -136,10 +136,11 @@ impl Dialer {
         Ok(Self {
             network: Network::from_config(config)?,
             revision: crate::through::wireguard_revision(config),
-            family: match config.get("addressfamily").map(String::as_str) {
-                Some("inet") => AddressFamily::Inet,
-                Some("inet6") => AddressFamily::Inet6,
-                None | Some("any") | Some(_) => AddressFamily::Any,
+            // In any case, as ssh reads it.
+            family: match config.get("addressfamily").map(|v| v.to_ascii_lowercase()) {
+                Some(v) if v == "inet" => AddressFamily::Inet,
+                Some(v) if v == "inet6" => AddressFamily::Inet6,
+                _ => AddressFamily::Any,
             },
             bind: config.get("bindaddress").cloned(),
             timeout: config
@@ -335,6 +336,28 @@ mod tests {
         );
         assert_eq!(parse_address("myhost:port", 22), None);
         assert_eq!(parse_address("  ", 22), None);
+    }
+
+    #[test]
+    fn the_address_family_is_read_in_any_case() {
+        let v4: std::net::SocketAddr = "203.0.113.7:22".parse().unwrap();
+        let v6: std::net::SocketAddr = "[2001:db8::1]:22".parse().unwrap();
+        for (written, allowed) in [
+            ("inet", (true, false)),
+            ("INET", (true, false)),
+            ("Inet6", (false, true)),
+            ("any", (true, true)),
+            ("bogus", (true, true)),
+        ] {
+            let config = ConfigMap::from([("addressfamily".to_string(), written.to_string())]);
+            let dialer = Dialer::from_config(&config).unwrap();
+            assert_eq!(
+                (dialer.family_allows(&v4), dialer.family_allows(&v6)),
+                allowed,
+                "{}",
+                written
+            );
+        }
     }
 
     #[test]
