@@ -1055,11 +1055,25 @@ where
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ] {
         match connect(SocketAddr::new(here, port)).await {
-            Ok(local) => return Ok(local),
+            Ok(local) => {
+                send_at_once(&local);
+                return Ok(local);
+            }
             Err(err) => refused = Some(err),
         }
     }
     Err(refused.unwrap_or_else(|| std::io::ErrorKind::ConnectionRefused.into()))
+}
+
+/// Has `local`, a connection over this machine's loopback that carries one
+/// through the tailnet, send each small write at once, as the tailnet's own
+/// connections do (TCP_NODELAY): what it carries is mostly keystrokes and
+/// the screen updates that answer them, and one held until what went
+/// before is acknowledged can wait out a delayed acknowledgement.
+fn send_at_once(local: &tokio::net::TcpStream) {
+    if let Err(err) = local.set_nodelay(true) {
+        log::warn!("tailnet: turning off Nagle's algorithm on a local connection: {err}");
+    }
 }
 
 /// `hand_to_this_machine` once `here` is connected, or not.
@@ -1083,6 +1097,7 @@ async fn hand_over(
 /// TCP permits a client to finish sending before the response arrives.
 async fn forward_stream(remote: TcpStream, local: tokio::net::TcpStream) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    send_at_once(&local);
     let (mut read, mut write) = local.into_split();
     let outbound = async {
         let mut buf = [0; 8192];
@@ -1937,6 +1952,18 @@ mod tests {
         let mut rest = vec![];
         tailnet.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_handed_here_sends_small_writes_at_once() {
+        let local = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = local.local_addr().unwrap().port();
+        let here = connect_here(port, |addr| tokio::net::TcpStream::connect(addr))
+            .await
+            .unwrap();
+        assert!(here.nodelay().unwrap());
     }
 
     /// Shared state with nothing running, and how often it said it changed.

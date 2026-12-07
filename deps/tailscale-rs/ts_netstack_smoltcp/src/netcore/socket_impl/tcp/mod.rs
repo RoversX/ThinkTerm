@@ -30,6 +30,14 @@ fn notice_lost_peers(socket: &mut tcp::Socket) {
     socket.set_keep_alive(Some(KEEP_ALIVE));
 }
 
+/// ThinkTerm (no delay): has `socket` send a small write at once, as the system's TCP does with
+/// TCP_NODELAY, instead of holding it until what it sent before is acknowledged (Nagle's
+/// algorithm). What the tailnet carries is mostly keystrokes and the screen updates that answer
+/// them: held, one waits a round trip, or out the peer's delayed acknowledgement.
+fn send_at_once(socket: &mut tcp::Socket) {
+    socket.set_nagle_enabled(false);
+}
+
 /// ThinkTerm (local ports): the dynamic port range, where a connect goes on looking when the
 /// local port it asked for is held.
 const DYNAMIC_PORTS: core::ops::RangeInclusive<u16> = 49152..=65535;
@@ -663,6 +671,32 @@ mod tests {
             None,
         );
         assert_eq!(liveness(&netstack), [(Some(PEER_TIMEOUT), Some(KEEP_ALIVE))]);
+    }
+
+    // ThinkTerm (no delay): every TCP socket the stack makes sends small writes at once -- a
+    // connect's, a listener's, and the listener put in its place once a connection came in.
+    #[test]
+    fn every_connection_sends_small_writes_at_once() {
+        use smoltcp::phy::{Loopback, Medium};
+
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let local = addr("192.0.2.1:22");
+        let listener = listen_on(&mut stack, local);
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut now = Instant::ZERO;
+        let _answer = connect_from(&mut stack, &mut dev, now, local, 40000);
+        finish_handshakes(&mut stack, &mut dev, &mut now);
+        assert_eq!(accept_all(&mut stack, listener), [40000]);
+        let nagle: Vec<bool> = stack
+            .socket_set
+            .iter()
+            .filter_map(|(_, socket)| match socket {
+                Socket::Tcp(socket) => Some(socket.nagle_enabled()),
+                _ => None,
+            })
+            .collect();
+        // The connect's, the accepted one, and the listener in its place.
+        assert_eq!(nagle, [false; 3]);
     }
 
     // ThinkTerm (local ports): two connections to the same endpoint never share a local port
