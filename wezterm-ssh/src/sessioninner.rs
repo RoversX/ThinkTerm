@@ -638,20 +638,12 @@ impl SessionInner {
                 }
 
                 #[cfg(unix)]
-                unsafe {
-                    use passfd::FdPassingExt;
-                    use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
-
-                    let dest = match self.config.get("proxyusefdpass").map(|s| s.as_str()) {
-                        Some("yes") => a.as_raw_fd().recv_fd()?,
-                        _ => a.into_raw_fd(),
+                {
+                    let sock = match self.config.get("proxyusefdpass").map(|s| s.as_str()) {
+                        Some("yes") => handed_over(&a)?,
+                        _ => into_socket(a),
                     };
-
-                    return Ok((
-                        Socket::from_raw_fd(dest),
-                        Some(TransportGuard::ProxyCommand(child)),
-                        None,
-                    ));
+                    return Ok((sock, Some(TransportGuard::ProxyCommand(child)), None));
                 }
                 #[cfg(windows)]
                 unsafe {
@@ -1979,6 +1971,27 @@ fn into_socket(fd: FileDescriptor) -> Socket {
     }
 }
 
+/// The connection a ProxyCommand with ProxyUseFdpass hands over on `from`,
+/// this side's end of the socket pair: the proxy's own one to the host.
+#[cfg(unix)]
+fn handed_over(from: &impl std::os::unix::io::AsRawFd) -> anyhow::Result<Socket> {
+    use passfd::FdPassingExt;
+    use std::os::unix::io::FromRawFd;
+
+    let fd = from
+        .as_raw_fd()
+        .recv_fd()
+        .context("receiving the ProxyCommand's connection")?;
+    // SAFETY: `fd` was just received: it is open, and nothing else owns it.
+    let sock = unsafe { Socket::from_raw_fd(fd) };
+    // Small writes go out at once, as `Dialer::dial_with` has them do. One
+    // that is not TCP has no delay to turn off.
+    if let Err(err) = sock.set_nodelay(true) {
+        log::debug!("not turning off Nagle's algorithm on the ProxyCommand's connection: {err}");
+    }
+    Ok(sock)
+}
+
 /// A little helper to ensure the Child process is killed on Drop.
 pub(crate) struct KillOnDropChild(std::process::Child);
 
@@ -1997,6 +2010,20 @@ impl Drop for KillOnDropChild {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_a_proxy_hands_over_sends_small_writes_at_once() {
+        use passfd::FdPassingExt;
+        use std::os::unix::io::AsRawFd;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxied = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (ours, proxy) = std::os::unix::net::UnixStream::pair().unwrap();
+        proxy.as_raw_fd().send_fd(proxied.as_raw_fd()).unwrap();
+        let sock = handed_over(&ours).unwrap();
+        assert!(sock.nodelay().unwrap());
+    }
 
     struct CountingReader {
         calls: usize,

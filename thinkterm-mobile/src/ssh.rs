@@ -1204,7 +1204,15 @@ type Stream = Box<dyn Io>;
 /// A TCP connection to `host:port` over the system's network.
 async fn tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
     match tokio::time::timeout(STEP, tokio::net::TcpStream::connect((host, port))).await {
-        Ok(Ok(stream)) => Ok(stream),
+        Ok(Ok(stream)) => {
+            // Keystrokes, and the screen updates that answer them, are
+            // small writes: each goes out at once instead of waiting for the
+            // one before it to be acknowledged (Nagle's algorithm).
+            if let Err(err) = stream.set_nodelay(true) {
+                log::warn!("turning off Nagle's algorithm for {host}:{port}: {err}");
+            }
+            Ok(stream)
+        }
         Ok(Err(err)) => Err(err.into()),
         Err(_) => Err(anyhow!("connecting timed out")),
     }
@@ -2613,6 +2621,19 @@ mod security_key_tests {
         let asked = asked.lock().unwrap();
         assert_eq!(asked.first(), Some(&begun));
         assert_eq!(asked.last().map(String::as_str), Some("end"));
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_sends_small_writes_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = tcp("127.0.0.1", port).await.unwrap();
+        assert!(stream.nodelay().unwrap());
     }
 }
 

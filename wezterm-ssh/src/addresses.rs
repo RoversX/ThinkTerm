@@ -227,6 +227,12 @@ impl Dialer {
                 .connect(&addr.into())
                 .with_context(|| format!("Connecting to {host}:{port} ({addr:?})"))?,
         }
+        // Keystrokes, and the screen updates that answer them, are small
+        // writes: each goes out at once instead of waiting for the one
+        // before it to be acknowledged (Nagle's algorithm).
+        if let Err(err) = sock.set_nodelay(true) {
+            log::warn!("turning off Nagle's algorithm for {host}:{port}: {err:#}");
+        }
         Ok(sock)
     }
 }
@@ -400,6 +406,30 @@ mod tests {
         })
         .unwrap_err();
         assert!(format!("{err:#}").contains("none of the host's addresses answered"));
+    }
+
+    #[test]
+    fn a_system_connection_sends_small_writes_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // With a connect timeout and without one: two ways of connecting.
+        let timed = ConfigMap::from([("connecttimeout".into(), "5".into())]);
+        for config in [ConfigMap::new(), timed] {
+            let sock = Dialer::from_config(&config)
+                .unwrap()
+                .dial_with("127.0.0.1", port, false, &|| false, |_| Ok(()))
+                .unwrap();
+            assert!(sock.nodelay().unwrap());
+        }
+        // A race between a host's addresses dials each the same way.
+        let candidates = vec![("127.0.0.1".to_string(), port)];
+        let (sock, _) = race(
+            &candidates,
+            Dialer::from_config(&ConfigMap::new()).unwrap(),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(sock.nodelay().unwrap());
     }
 
     #[test]
