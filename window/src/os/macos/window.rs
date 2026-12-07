@@ -792,10 +792,10 @@ pub(crate) struct WindowInner {
     window: StrongPtr,
     config: ConfigHandle,
     titlebar_sidebar_button_visible: bool,
-    /// What the view sits in while the window is see-through -- Liquid
-    /// Glass or the frosted material -- in place of it as the window's
-    /// content view, and the backdrop it was made for: see
-    /// `update_backdrop`.
+    /// The content view shared by the material and the terminal. Once
+    /// installed it keeps the terminal's Metal layer attached across changes.
+    backdrop_host: Option<StrongPtr>,
+    /// The native material behind the terminal, when one is selected.
     backdrop: Option<(StrongPtr, Backdrop)>,
     /// What the window hangs on itself to be a card.
     floating: Option<FloatingViews>,
@@ -819,7 +819,7 @@ struct FloatingViews {
 impl FloatingViews {
     /// Fit the shadow and the picture's mask to `size`, in points. On a layer
     /// as the card grows, so nothing may animate this.
-    unsafe fn fit(&self, size: NSSize, scale: CGFloat) {
+    unsafe fn fit(&self, size: NSSize, scale: CGFloat, picture_layer: id) {
         let () = msg_send![class!(CATransaction), begin];
         let () = msg_send![class!(CATransaction), setDisableActions: YES];
 
@@ -844,6 +844,9 @@ impl FloatingViews {
         CGPathRelease(outline);
 
         if let Some(mask) = self.picture_mask.as_ref() {
+            // The thumbnail mask stays full-size. Clip the visible picture
+            // to the same outline as the shadow while the card resizes.
+            let () = msg_send![picture_layer, setCornerRadius: radius];
             let full = NSSize::new(
                 CGFloat::from(self.card.full_width) / scale,
                 CGFloat::from(self.card.full_height) / scale,
@@ -1187,6 +1190,7 @@ impl Window {
                 view,
                 config: config.clone(),
                 titlebar_sidebar_button_visible: false,
+                backdrop_host: None,
                 backdrop: None,
                 floating: None,
             }));
@@ -2068,11 +2072,8 @@ impl WindowInner {
         }
     }
 
-    /// Put the view in Liquid Glass or the frosted material while the
-    /// window is see-through and the configuration asks for one, and take
-    /// it out again otherwise. That is the window's content view then, with
-    /// ours in it: what we draw see-through shows it behind. A different
-    /// backdrop is made afresh.
+    /// Keep the material beneath the render view so the window has a stable
+    /// content view and AppKit can maintain its own window shadow.
     fn update_backdrop(&mut self) {
         let wanted = Backdrop::of(self.config.macos_window_glass)
             .filter(|_| self.config.window_background_opacity < 1.0);
@@ -2080,19 +2081,31 @@ impl WindowInner {
             return;
         }
         unsafe {
-            if let Some((holder, made)) = self.backdrop.take() {
-                match made {
-                    Backdrop::Glass { .. } => {
-                        let () = msg_send![*holder, setContentView: nil];
-                    }
-                    Backdrop::Frosted => {
-                        let () = msg_send![*self.view, removeFromSuperview];
-                    }
-                }
-                self.window.setContentView_(*self.view);
+            if let Some((effect, _)) = self.backdrop.take() {
+                let () = msg_send![*effect, removeFromSuperview];
             }
             if let Some(backdrop) = wanted {
-                let frame = NSView::frame(*self.view);
+                let resize = NSViewHeightSizable | NSViewWidthSizable;
+                let host = match self.backdrop_host.as_ref() {
+                    Some(host) => host,
+                    None => {
+                        let frame = NSView::frame(*self.view);
+                        let host: id = msg_send![class!(NSView), alloc];
+                        let host = StrongPtr::new(msg_send![host, initWithFrame: frame]);
+                        host.setAutoresizingMask_(resize);
+                        if self.floating.is_some() {
+                            let parent = NSView::superview(*self.view);
+                            let () = msg_send![parent, replaceSubview: *self.view with: *host];
+                        } else {
+                            self.window.setContentView_(*host);
+                        }
+                        host.setWantsLayer(YES);
+                        let () = msg_send![*self.view, setFrame: NSView::bounds(*host)];
+                        host.addSubview_(*self.view);
+                        self.backdrop_host.insert(host)
+                    }
+                };
+                let frame = NSView::bounds(**host);
                 let holder = match backdrop {
                     Backdrop::Glass { style } => {
                         let glass: id = msg_send![class!(NSGlassEffectView), alloc];
@@ -2102,8 +2115,6 @@ impl WindowInner {
                             *glass,
                             setCornerRadius: window_corner_radius(*self.window)
                         ];
-                        self.window.setContentView_(*glass);
-                        let () = msg_send![*glass, setContentView: *self.view];
                         glass
                     }
                     Backdrop::Frosted => {
@@ -2114,23 +2125,25 @@ impl WindowInner {
                         let () = msg_send![*material, setBlendingMode: 0isize];
                         let () = msg_send![*material, setState: 1isize];
                         let () = msg_send![*material, setMaterial: 21isize];
-                        self.window.setContentView_(*material);
-                        let bounds: NSRect = msg_send![*material, bounds];
-                        let () = msg_send![*self.view, setFrame: bounds];
-                        let () = msg_send![
-                            *self.view,
-                            setAutoresizingMask: NSViewHeightSizable | NSViewWidthSizable
-                        ];
-                        let () = msg_send![*material, addSubview: *self.view];
                         material
                     }
                 };
+                holder.setAutoresizingMask_(resize);
+                let below = appkit::NSWindowOrderingMode::NSWindowBelow.bits();
                 let () = msg_send![
-                    *holder,
-                    setAutoresizingMask: NSViewHeightSizable | NSViewWidthSizable
+                    **host, addSubview: *holder positioned: below relativeTo: *self.view
                 ];
                 self.backdrop = Some((holder, backdrop));
             }
+            let background = if wanted.is_some() && self.floating.is_none() {
+                // Keep a nearly clear backing under the material for the
+                // window server to use when it snapshots the native shadow.
+                msg_send![class!(NSColor), colorWithWhite: 0.0 as CGFloat alpha: 0.001 as CGFloat]
+            } else {
+                cocoa::appkit::NSColor::clearColor(nil)
+            };
+            self.window.setBackgroundColor_(background);
+            self.window.invalidateShadow();
             log::info!("window backdrop: {wanted:?}");
             let () = msg_send![*self.window, makeFirstResponder: *self.view];
         }
@@ -2233,10 +2246,8 @@ impl WindowInner {
             let () = msg_send![root_layer, addSublayer: *shadow];
 
             self.window.setContentView_(*root);
-            let content = match self.backdrop.as_ref() {
-                Some((holder, _)) => **holder,
-                None => *self.view,
-            };
+            self.window.setBackgroundColor_(cocoa::appkit::NSColor::clearColor(nil));
+            let content = self.backdrop_host.as_ref().map_or(*self.view, |host| **host);
             let () = msg_send![content, setFrame: body];
             let () = msg_send![
                 content,
@@ -2296,7 +2307,7 @@ impl WindowInner {
                 top_down: top_down == YES,
                 card,
             };
-            views.fit(size, scale);
+            views.fit(size, scale, picture_layer);
             self.floating = Some(views);
         }
     }
@@ -2316,7 +2327,8 @@ impl WindowInner {
                 *self.window,
                 NSSize::new(size.width + margin * 2.0, size.height + margin * 2.0),
             );
-            views.fit(size, scale);
+            let picture_layer: id = msg_send![*self.view, layer];
+            views.fit(size, scale, picture_layer);
         }
     }
 
