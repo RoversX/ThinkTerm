@@ -8,7 +8,7 @@ use std::os::windows::prelude::*;
 use std::ptr;
 use std::sync::Once;
 use std::time::Duration;
-use winapi::shared::ws2def::{AF_INET, INADDR_LOOPBACK, SOCKADDR_IN};
+use winapi::shared::ws2def::{AF_INET, INADDR_LOOPBACK, IPPROTO_TCP, SOCKADDR_IN, TCP_NODELAY};
 use winapi::um::fileapi::*;
 use winapi::um::handleapi::*;
 use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
@@ -19,8 +19,8 @@ use winapi::um::winbase::{FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE};
 use winapi::um::winnt::HANDLE;
 use winapi::um::winsock2::{
     accept, bind, closesocket, connect, getsockname, getsockopt, htonl, ioctlsocket, listen, recv,
-    send, WSAGetLastError, WSAPoll, WSASocketW, WSAStartup, INVALID_SOCKET, SOCKET, SOCK_STREAM,
-    SOL_SOCKET, SO_ERROR, WSADATA, WSAENOTSOCK, WSA_FLAG_NO_HANDLE_INHERIT,
+    send, setsockopt, WSAGetLastError, WSAPoll, WSASocketW, WSAStartup, INVALID_SOCKET, SOCKET,
+    SOCK_STREAM, SOL_SOCKET, SO_ERROR, WSADATA, WSAENOTSOCK, WSA_FLAG_NO_HANDLE_INHERIT,
 };
 pub use winapi::um::winsock2::{POLLERR, POLLHUP, POLLIN, POLLOUT, WSAPOLLFD as pollfd};
 
@@ -548,7 +548,32 @@ pub fn socketpair_impl() -> Result<(FileDescriptor, FileDescriptor)> {
         },
     };
 
+    // What is written to one end goes to the other at once. A small write
+    // was held until the one before it was acknowledged (Nagle's
+    // algorithm), and an end that only reads may delay that acknowledgement
+    // by up to 200 ms. The pairs carry keystrokes and the screen updates
+    // that answer them: the SSH sessions' channels and connections.
+    send_at_once(&server);
+    send_at_once(&client);
+
     Ok((server, client))
+}
+
+/// Turns off Nagle's algorithm on `socket`, one end of a socket pair. A
+/// pair that keeps it still works, only slower: a failure is left at that.
+fn send_at_once(socket: &FileDescriptor) {
+    let on: i32 = 1;
+    // SAFETY: `socket` is an open socket for the call, and `on`, whose size
+    // is given, outlives it.
+    unsafe {
+        setsockopt(
+            socket.as_raw_handle() as _,
+            IPPROTO_TCP as _,
+            TCP_NODELAY,
+            &on as *const i32 as *const i8,
+            std::mem::size_of_val(&on) as _,
+        );
+    }
 }
 
 #[doc(hidden)]
@@ -580,5 +605,31 @@ mod test {
         let mut buf = [0u8; 5];
         assert_eq!(b.read(&mut buf).unwrap(), 5);
         assert_eq!(&buf, b"hello");
+    }
+
+    #[test]
+    fn socketpair_sends_small_writes_at_once() {
+        use std::os::windows::io::AsRawHandle;
+        use winapi::shared::ws2def::{IPPROTO_TCP, TCP_NODELAY};
+        use winapi::um::winsock2::getsockopt;
+
+        let (a, b) = super::socketpair_impl().unwrap();
+        for end in [&a, &b] {
+            let mut on: i32 = 0;
+            let mut size = std::mem::size_of_val(&on) as i32;
+            // SAFETY: `end` is an open socket for the call; `on` and `size`,
+            // which is `on`'s, outlive it.
+            let got = unsafe {
+                getsockopt(
+                    end.as_raw_handle() as _,
+                    IPPROTO_TCP as _,
+                    TCP_NODELAY,
+                    &mut on as *mut i32 as *mut i8,
+                    &mut size,
+                )
+            };
+            assert_eq!(got, 0);
+            assert_ne!(on, 0);
+        }
     }
 }
