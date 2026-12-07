@@ -199,8 +199,49 @@ async fn dial_by_ipusage(
         IpUsage::FixedAddr(ip) => {
             let ip = ip.into();
 
-            TcpStream::connect((ip, port)).await.map(Some)
+            TcpStream::connect((ip, port))
+                .await
+                .map(send_at_once) // ThinkTerm (no delay)
+                .map(Some)
         }
-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+        IpUsage::UseDns => TcpStream::connect((hostname, port))
+            .await
+            .map(send_at_once) // ThinkTerm (no delay)
+            .map(Some),
+    }
+}
+
+/// ThinkTerm (no delay): `stream`, sending each small write at once (TCP_NODELAY) instead of
+/// holding it until what it sent before is acknowledged (Nagle's algorithm). A peer reached
+/// through DERP has all its packets carried here, keystrokes and the screen updates that answer
+/// them among them: held, one waits a round trip to the server, or out its delayed
+/// acknowledgement.
+fn send_at_once(stream: TcpStream) -> TcpStream {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::warn!(%error, "derp tcp nodelay");
+    }
+    stream
+}
+
+// ThinkTerm (no delay): the tests are ours.
+#[cfg(test)]
+mod tests {
+    use core::net::Ipv4Addr;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_derp_connection_sends_small_writes_at_once() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for ip in [IpUsage::FixedAddr(Ipv4Addr::LOCALHOST), IpUsage::UseDns] {
+            let stream = dial_by_ipusage(ip, "127.0.0.1".into(), port)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stream.nodelay().unwrap());
+        }
     }
 }

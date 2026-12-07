@@ -281,6 +281,18 @@ local ports (ts_netstack_smoltcp, tailscale)
     desktop's and the phone's) and the WireGuard tunnels' dials (thinkterm-wireguard).
     Drop when: upstream picks a local port no socket with the same endpoints holds.
 
+no delay (ts_netstack_smoltcp, ts_derp)
+    Nagle's algorithm is off on every TCP socket the netstack makes -- a connect's, a
+    listener's, and the listener put in its place once a connection came in -- and on the TCP
+    connection to a DERP server (TCP_NODELAY): a small write goes out at once instead of being
+    held until what went before it is acknowledged. smoltcp and tokio leave it on. What goes
+    through is mostly keystrokes and the screen updates that answer them; held, one waited a
+    round trip, or out the peer's delayed acknowledgement, and longer when a packet was lost.
+    Used by: every connection the tailnet's node makes or takes in (SSH to a machine of the
+    tailnet, the desktop's and the phone's; the ports it serves), the WireGuard tunnels'
+    dials (thinkterm-wireguard), and every peer reached through DERP.
+    Drop when: upstream turns Nagle's algorithm off on these sockets, or lets the caller.
+
 handshake replay (ts_tunnel)
     Handshake::respond takes an initiation only if its timestamp is newer than that of the
     last one taken from the peer, and only if it comes more than HANDSHAKE_INITIATION_RATE
@@ -352,6 +364,8 @@ build. The changes in behaviour have tests:
                     accept given up after its reply was queued)
     local ports     netcore::socket_impl::tcp::tests (a port held open, one in TIME-WAIT,
                     going round the range, another endpoint keeping the port)
+    no delay        netcore::socket_impl::tcp::tests (a connect's, a listener's and its
+                    replacement's sockets); dial::tests in ts_derp (both ways of dialing)
     handshake replay
                     handshake::tests (an older initiation, one too soon after the last);
                     endpoint::tests (a replayed initiation, one replayed after a restart)
