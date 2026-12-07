@@ -17,6 +17,16 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -216,82 +226,99 @@ private fun Root(store: HostStore, debuggable: Boolean) {
     var open by remember { mutableStateOf<Host?>(null) }
     // A terminal the sidebar brought from another host's comes with it out.
     var openPanel by remember { mutableStateOf(false) }
+    // The host whose own page is up on the hosts' screen: kept here, so the
+    // way back from its terminal comes back to it, as iOS's stack does.
+    var hostPage by remember { mutableStateOf<String?>(null) }
     // A notification's agent is on a host: its terminal opens, wherever the
-    // app was. A host since removed leaves the link with nowhere to go.
+    // app was, over Threads (back goes there, as iOS's). A host since
+    // removed leaves the link with nowhere to go.
     val link = AgentLinks.pending
     LaunchedEffect(link) {
         val wanted = link ?: return@LaunchedEffect
-        val host = store.hosts.firstOrNull { it.id == wanted.hostId }
+        // As the lists have them: a debug build's probe too.
+        val host = listedHosts(context, store).firstOrNull { it.id == wanted.hostId }
         if (host == null) {
             AgentLinks.pending = null
         } else if (open?.id != host.id) {
             open = host
             openPanel = false
+            page = Page.THREADS
+            hostPage = null
         }
     }
-    // The host whose own page is up on the hosts' screen: kept here, so the
-    // way back from its terminal comes back to it, as iOS's stack does.
-    var hostPage by remember { mutableStateOf<String?>(null) }
     val route = open?.let { Route.OnTerminal(it, openPanel) } ?: Route.OnPage(page)
 
-    // A page pushed slides in over the one it leaves, as iOS's stack does.
-    AnimatedContent(
-        targetState = route,
-        transitionSpec = {
-            // One host's terminal for another's (the sidebar went there):
-            // a cross-fade, not a page pushed.
-            if (targetState is Route.OnTerminal && initialState is Route.OnTerminal) {
-                androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(240)) togetherWith
-                    androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(200))
-            } else {
-                pushTransition(targetState.depth > initialState.depth)
-            }
-        },
-        contentKey = { it.key },
-        label = "pages",
-    ) { shown ->
-        when (shown) {
-            // Another host's, from the sidebar: the terminal is swapped
-            // for it in place; back from it is back to Threads.
-            is Route.OnTerminal -> TerminalScreen(
-                shown.host,
-                store,
-                panelOut = shown.panel,
-                onHost = { to, panel ->
-                    open = to
-                    openPanel = panel
-                    page = Page.THREADS
-                    hostPage = null
-                },
-            ) { open = null; openPanel = false }
-            is Route.OnPage -> {
-                SystemBars(dark = isSystemInDarkTheme())
-                when (shown.page) {
-                    Page.THREADS -> ThreadsHome(
-                        store = store,
-                        onOpen = { open = it; openPanel = false },
-                        onHosts = { page = Page.HOSTS },
-                        onSettings = { page = Page.SETTINGS },
-                    )
-                    Page.HOSTS -> {
-                        BackHandler { page = Page.THREADS; hostPage = null }
-                        HostsScreen(
-                            store,
-                            showProbe = false,
-                            onBack = { page = Page.THREADS; hostPage = null },
-                            hostPage = hostPage,
-                            onHostPage = { hostPage = it },
-                        ) { open = it; openPanel = false }
-                    }
-                    Page.SETTINGS -> {
-                        BackHandler { page = Page.THREADS }
-                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                            SettingsScreen(model = null, showLog = null, onDone = { page = Page.THREADS })
+    // Every page, recorded for the glass of an agent's banner over them.
+    val bannerGlass = rememberLayerBackdrop()
+    Box(Modifier.fillMaxSize()) {
+        // A page pushed slides in over the one it leaves, as iOS's stack does.
+        AnimatedContent(
+            targetState = route,
+            transitionSpec = {
+                // One host's terminal for another's (the sidebar went there):
+                // a cross-fade, not a page pushed.
+                if (targetState is Route.OnTerminal && initialState is Route.OnTerminal) {
+                    androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(240)) togetherWith
+                        androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(200))
+                } else {
+                    pushTransition(targetState.depth > initialState.depth)
+                }
+            },
+            contentKey = { it.key },
+            label = "pages",
+            modifier = Modifier.fillMaxSize().layerBackdrop(bannerGlass),
+        ) { shown ->
+            when (shown) {
+                // Another host's, from the sidebar: the terminal is swapped
+                // for it in place; back from it is back to Threads.
+                is Route.OnTerminal -> TerminalScreen(
+                    shown.host,
+                    store,
+                    panelOut = shown.panel,
+                    onHost = { to, panel ->
+                        open = to
+                        openPanel = panel
+                        page = Page.THREADS
+                        hostPage = null
+                    },
+                ) { open = null; openPanel = false }
+                is Route.OnPage -> {
+                    SystemBars(dark = isSystemInDarkTheme())
+                    when (shown.page) {
+                        Page.THREADS -> ThreadsHome(
+                            store = store,
+                            onOpen = { open = it; openPanel = false },
+                            onHosts = { page = Page.HOSTS },
+                            onSettings = { page = Page.SETTINGS },
+                        )
+                        Page.HOSTS -> {
+                            BackHandler { page = Page.THREADS; hostPage = null }
+                            HostsScreen(
+                                store,
+                                showProbe = false,
+                                onBack = { page = Page.THREADS; hostPage = null },
+                                hostPage = hostPage,
+                                onHostPage = { hostPage = it },
+                            ) { open = it; openPanel = false }
+                        }
+                        Page.SETTINGS -> {
+                            BackHandler { page = Page.THREADS }
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                SettingsScreen(model = null, showLog = null, onDone = { page = Page.THREADS })
+                            }
                         }
                     }
                 }
             }
         }
+        // An agent that finished or waits, over whatever is on show.
+        AgentBannerHost(
+            bannerGlass,
+            Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                .padding(top = 4.dp),
+        )
     }
 }
 

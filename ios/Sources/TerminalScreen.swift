@@ -718,6 +718,18 @@ struct TerminalScreen: View {
                 renaming = (editing.kind, editing.id ?? "")
             }
         }
+        .onChange(of: model.agentShows) { _, _ in
+            // A banner's agent shown: whatever covers the terminal goes --
+            // the sidebars and the map, as a tap on one of their rows puts
+            // them away, the sheets over it, and the overview.
+            showTree = false
+            showRight = false
+            showPanes = false
+            showSettings = false
+            menu = nil
+            editingHost = nil
+            if overviewOpen { closeOverview() }
+        }
         .onChange(of: model.nameAsks) { _, _ in
             // "+" asks at once, even while the core still asks from before.
             renameText = ""

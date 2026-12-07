@@ -92,6 +92,113 @@ const CHAT_STEADY: Duration = Duration::from_secs(30);
 /// shows what it held at once, until its bridge has sent it anew.
 const CHAT_KEPT_FOR: Duration = Duration::from_secs(30 * 60);
 const CHATS_KEPT: usize = 4;
+
+/// An agent that stops working is told as finished once it has stayed
+/// stopped this long: a moment's pause between two steps is no end. The
+/// desktop's thread status holds Running as long
+/// (`WORK_RUNNING_FALL_DEBOUNCE`).
+const AGENT_STOP_SETTLE: Duration = Duration::from_millis(800);
+/// Work this short is no news when it ends: an answer at once, a command
+/// run. The desktop's "done" sound keeps the same floor.
+const AGENT_RUN_NEWS: Duration = Duration::from_secs(5);
+
+/// An Agents row's state (`AgentRow::state`) that ends a run of work: it
+/// went idle, finished with a result, or failed.
+fn agent_ended(state: &str) -> bool {
+    matches!(state, "idle" | "done" | "error")
+}
+
+/// Each agent's run of work, as last looked at: whose ended, and when its
+/// end is news (`State::report_agents`).
+#[derive(Default)]
+struct AgentRuns {
+    /// The panes whose agent works, and since when.
+    working: std::collections::HashMap<u32, Instant>,
+    /// The panes whose agent stopped mid-run to wait on the person, and
+    /// since when that run went: it goes on once the agent works again.
+    paused: std::collections::HashMap<u32, Instant>,
+    /// The panes whose agent stopped working: when it stopped, and since
+    /// when it had worked.
+    stopped: std::collections::HashMap<u32, (Instant, Instant)>,
+}
+
+impl AgentRuns {
+    /// The agents as they are now: each pane's `AgentRow::state`.
+    fn note(&mut self, rows: &[(u32, &str)], now: Instant) {
+        let states: std::collections::HashMap<u32, &str> = rows.iter().copied().collect();
+        let mut working = std::collections::HashMap::new();
+        for (&pane, &state) in &states {
+            if state != "working" {
+                continue;
+            }
+            // Back at work after a pause too short to be an end, or after
+            // waiting on the person: the same run.
+            let since = self
+                .working
+                .get(&pane)
+                .copied()
+                .or_else(|| self.paused.remove(&pane))
+                .or_else(|| self.stopped.remove(&pane).map(|(_, since)| since))
+                .unwrap_or(now);
+            working.insert(pane, since);
+        }
+        // Idle, done or failed now: stopped. One that waits on the person
+        // is told as waiting, its run kept; one gone, as nothing.
+        for (pane, since) in std::mem::take(&mut self.working) {
+            match states.get(&pane) {
+                Some(&"working") => {}
+                Some(&"blocked") => {
+                    self.paused.insert(pane, since);
+                }
+                Some(state) if agent_ended(state) => {
+                    self.stopped.insert(pane, (now, since));
+                }
+                _ => {}
+            }
+        }
+        self.paused.retain(|pane, _| states.get(pane) == Some(&"blocked"));
+        self.stopped.retain(|pane, _| states.get(pane).is_some_and(|state| agent_ended(state)));
+        self.working = working;
+    }
+
+    /// The agents that stopped and stayed stopped (`AGENT_STOP_SETTLE`),
+    /// after work long enough for its end to be news (`AGENT_RUN_NEWS`):
+    /// their panes, each once.
+    fn finished(&mut self, now: Instant) -> Vec<u32> {
+        let mut due = Vec::new();
+        self.stopped.retain(|pane, (stopped, since)| {
+            if now.saturating_duration_since(*stopped) < AGENT_STOP_SETTLE {
+                return true;
+            }
+            if stopped.saturating_duration_since(*since) >= AGENT_RUN_NEWS {
+                due.push(*pane);
+            }
+            false
+        });
+        due
+    }
+
+    /// When the next stopped agent has stayed stopped long enough.
+    fn next_due(&self) -> Option<Instant> {
+        self.stopped.values().map(|(stopped, _)| *stopped + AGENT_STOP_SETTLE).min()
+    }
+
+    /// The agents can no longer be watched (the connection went): the
+    /// runs under way are let go, so that one found stopped once they can
+    /// be again is not taken as one that just ended. Those seen stop are
+    /// still told.
+    fn lost_sight(&mut self) {
+        self.working.clear();
+        self.paused.clear();
+    }
+
+    fn clear(&mut self) {
+        self.working.clear();
+        self.paused.clear();
+        self.stopped.clear();
+    }
+}
+
 /// A chat left keeps its channel open this long, so many at most: opened
 /// again in that time, it is there at once, with no bridge to start anew.
 /// Then the channel closes, and the host's bridge with it.
@@ -518,8 +625,14 @@ struct State {
     chat_owed: Option<ViewChange>,
     chat_made: Instant,
     /// The panes whose agent waits on the person, as last told the shell
-    /// (`report_agents`).
-    agents_waiting: std::collections::HashSet<u32>,
+    /// (`report_agents`), with what it was told the agent waits for.
+    agents_waiting: std::collections::HashMap<u32, String>,
+    /// Those told as waiting before the shell let the connection go: told
+    /// again on the next, as told already ("again"), while they wait for
+    /// the same.
+    agents_waited: std::collections::HashMap<u32, String>,
+    /// The agents' runs of work, for "agent_finished".
+    agent_runs: AgentRuns,
     /// The server those panes are of (`App::server_id`): another's, or one
     /// started anew, has panes of the same numbers that are other agents.
     agents_server: Option<String>,
@@ -667,6 +780,8 @@ impl State {
             redial_wait: REDIAL_FIRST,
             redial_tries: 0,
             agents_waiting: Default::default(),
+            agent_runs: AgentRuns::default(),
+            agents_waited: std::collections::HashMap::new(),
             agents_server: None,
             agents_dirty: Rc::new(Cell::new(false)),
             screen_wanted: false,
@@ -711,6 +826,13 @@ impl State {
         }
         if let Some(at) = self.chat_redial_at {
             wait = wait.min(at.saturating_duration_since(now));
+        }
+        // Only while the agents can be looked at (`report_agents`): until
+        // then a run that ended waits with them.
+        if self.app.as_ref().is_some_and(|app| app.agents_known()) {
+            if let Some(due) = self.agent_runs.next_due() {
+                wait = wait.min(due.saturating_duration_since(now));
+            }
         }
         let owed = self.views_dirty.get() || (self.screen_dirty && self.screen_wanted);
         if owed && (self.platform.shown() || (self.views_listed && self.views_dirty.get())) {
@@ -811,6 +933,11 @@ impl State {
         let down = self.app.as_ref().is_some_and(|app| !app.connected());
         if down != self.link_down {
             self.link_down = down;
+            // What the agents do meanwhile is not seen: one found stopped
+            // after is no news of a run whose end nobody saw.
+            if down {
+                self.agent_runs.lost_sight();
+            }
             // The reattach handshake retrieves the current layout itself.
             self.layout_polled = Instant::now();
             let said = if down { "down" } else { "up" };
@@ -821,10 +948,11 @@ impl State {
         }
     }
 
-    /// An agent that has begun to wait on the person, and one that no
-    /// longer does: told the shell on screen or off (`Notify::on_published`,
-    /// "agent_waiting" and "agent_resumed"), for a notification while the
-    /// app is away (Android's).
+    /// An agent that has begun to wait on the person, one that no longer
+    /// does, and one that finished its work: told the shell on screen or
+    /// off (`Notify::on_published`, "agent_waiting", "agent_resumed" and
+    /// "agent_finished"), for a notification while the app is away
+    /// (Android's) and a banner in it while it is not.
     fn report_agents(&mut self) {
         let Some(app) = self.app.clone() else {
             return;
@@ -835,9 +963,13 @@ impl State {
         if !app.agents_known() {
             return;
         }
-        if !self.agents_dirty.replace(false) {
-            return;
+        if self.agents_dirty.replace(false) {
+            self.note_agents(&app);
         }
+        self.report_finished(&app);
+    }
+
+    fn note_agents(&mut self, app: &MobileApp) {
         if let Some(server) = app.server_id() {
             if self.agents_server.as_ref() != Some(&server) {
                 self.forget_agents();
@@ -845,44 +977,97 @@ impl State {
             }
         }
         let view = app.agents_view();
-        let mut waiting = std::collections::HashSet::new();
+        let states: Vec<(u32, &str)> = view.rows.iter().map(|row| (row.pane as u32, row.state)).collect();
+        self.agent_runs.note(&states, Instant::now());
+        let mut waiting = std::collections::HashMap::new();
         for row in &view.rows {
+            let pane = row.pane as u32;
             if row.state != "blocked" {
                 continue;
             }
-            let pane = row.pane as u32;
-            waiting.insert(pane);
-            if self.agents_waiting.contains(&pane) {
+            if let Some(told) = self.agents_waiting.remove(&pane) {
+                waiting.insert(pane, told);
                 continue;
             }
-            let said: Vec<&str> = [row.kind.as_deref(), row.said.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect();
-            let detail = if said.is_empty() { row.title.clone() } else { said.join(" · ") };
-            let told = serde_json::json!({
-                "pane": pane,
-                "agent": row.agent_id,
-                "name": row.name,
-                "place": row.place,
-                "detail": detail,
-                "chat": row.chat,
-            });
+            let mut told = self.agent_told(app, row);
+            let detail = told["detail"].as_str().unwrap_or_default().to_string();
+            // Told before the connection was let go, waiting for the same:
+            // a notification again, but no news for a banner.
+            if self.agents_waited.get(&pane) == Some(&detail) {
+                told["again"] = true.into();
+            }
             self.notify.on_published("agent_waiting".into(), told.to_string());
+            waiting.insert(pane, detail);
         }
-        for pane in self.agents_waiting.difference(&waiting) {
+        for pane in std::mem::replace(&mut self.agents_waiting, waiting).into_keys() {
             self.notify.on_published("agent_resumed".into(), pane.to_string());
         }
-        self.agents_waiting = waiting;
+        self.agents_waited.clear();
+    }
+
+    /// The agents that stopped working and stayed stopped: told as
+    /// finished, when they had worked long enough for that to be news.
+    fn report_finished(&mut self, app: &MobileApp) {
+        let due = self.agent_runs.finished(Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        let view = app.agents_view();
+        for pane in due {
+            let Some(row) = view.rows.iter().find(|row| row.pane as u32 == pane && agent_ended(row.state)) else {
+                continue;
+            };
+            let mut told = self.agent_told(app, row);
+            told["state"] = row.state.into();
+            self.notify.on_published("agent_finished".into(), told.to_string());
+        }
+    }
+
+    /// What the shell is told of the agent in `row`: who and where it is,
+    /// what it said, and whether the person is looking at it already (its
+    /// pane in front on this screen, or its chat).
+    fn agent_told(&self, app: &MobileApp, row: &thinkterm_web::agents::AgentRow) -> serde_json::Value {
+        let pane = row.pane as u32;
+        let said: Vec<&str> = [row.kind.as_deref(), row.said.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let detail = if said.is_empty() { row.title.clone() } else { said.join(" · ") };
+        let seen = self.agent_seen(app, pane);
+        serde_json::json!({
+            "pane": pane,
+            "agent": row.agent_id,
+            "name": row.name,
+            "place": row.place,
+            "thread": row.thread,
+            "detail": detail,
+            "chat": row.chat,
+            // The card its tab shows (its maker's logo, or its own card),
+            // which the phone draws as the Agents panel's row does.
+            "card": row.pane_card,
+            "seen": seen,
+        })
+    }
+
+    /// Whether the person is looking at the agent in `pane` already: its
+    /// pane in front on this screen, or its chat.
+    fn agent_seen(&self, app: &MobileApp, pane: u32) -> bool {
+        self.platform.shown()
+            && match &self.chat {
+                Some(chat) => chat.pane == pane,
+                None => !self.terminal_covered && app.focused_pane() as u32 == pane,
+            }
     }
 
     /// Every agent told as waiting is told as no longer: its notification
-    /// goes.
+    /// goes. What the others were doing is of the server left.
     fn forget_agents(&mut self) {
-        for pane in std::mem::take(&mut self.agents_waiting) {
+        for pane in std::mem::take(&mut self.agents_waiting).into_keys() {
             self.notify.on_published("agent_resumed".into(), pane.to_string());
         }
+        self.agents_waited.clear();
+        self.agent_runs.clear();
     }
 
     fn publish_submission(&self, request: &str, accepted: bool) {
@@ -1586,8 +1771,13 @@ impl State {
                 self.disconnect();
                 self.set_status("disconnected");
                 // Asked for (not a redial, which `connect` makes): no word
-                // will come of the agents now, so none is left waiting.
+                // will come of the agents now, so none is left waiting. The
+                // next connection tells them again, as told already -- those
+                // of a let-go before it too, if it never got to tell them.
+                let mut waited = std::mem::take(&mut self.agents_waited);
+                waited.extend(self.agents_waiting.iter().map(|(pane, told)| (*pane, told.clone())));
                 self.forget_agents();
+                self.agents_waited = waited;
             }
             Cmd::Net { serial, dial, net } => self.on_net(serial, dial, net),
             Cmd::Dialed { serial, outcome } => self.on_dialed(serial, outcome),
@@ -2300,6 +2490,7 @@ impl State {
         if let Some(link) = self.link.take() {
             link.shutdown();
         }
+        self.agent_runs.lost_sight();
         if let Some(app) = self.app.take() {
             self.observed_runs = app.take_observed_runs();
             // A tab it zoomed for want of room is the next App's to put
@@ -4214,5 +4405,124 @@ mod tests {
         // Its own close still ends it.
         state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("refused".into()) });
         assert!(matches!(answer.try_recv(), Ok(Some(Err(_)))));
+    }
+
+    /// Seconds after `t0`.
+    fn at(t0: Instant, secs: f64) -> Instant {
+        t0 + Duration::from_secs_f64(secs)
+    }
+
+    #[test]
+    fn an_agent_that_worked_and_stayed_stopped_is_finished_once() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working")], t0);
+        runs.note(&[(1, "done")], at(t0, 10.0));
+        assert_eq!(runs.next_due(), Some(at(t0, 10.0) + AGENT_STOP_SETTLE));
+        assert!(runs.finished(at(t0, 10.5)).is_empty(), "not settled yet");
+        assert_eq!(runs.finished(at(t0, 11.0)), vec![1]);
+        assert!(runs.finished(at(t0, 20.0)).is_empty(), "told once");
+        assert_eq!(runs.next_due(), None);
+    }
+
+    #[test]
+    fn a_short_pause_is_the_same_run_and_its_start_counts() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working")], t0);
+        runs.note(&[(1, "idle")], at(t0, 3.0));
+        runs.note(&[(1, "working")], at(t0, 3.3));
+        assert!(runs.finished(at(t0, 4.0)).is_empty(), "back at work: no end");
+        // Three seconds, then three more: one run of six, which is news.
+        runs.note(&[(1, "idle")], at(t0, 6.0));
+        assert_eq!(runs.finished(at(t0, 7.0)), vec![1]);
+    }
+
+    #[test]
+    fn short_work_waiting_and_going_away_are_no_finish() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working"), (2, "working"), (3, "working"), (4, "working")], t0);
+        // 1 answered at once; 2 asks the person; 3's pane closed; 4 failed.
+        runs.note(&[(1, "idle"), (2, "blocked")], at(t0, 2.0));
+        assert!(runs.finished(at(t0, 5.0)).is_empty());
+        runs.note(&[(1, "working"), (2, "blocked"), (4, "working")], at(t0, 6.0));
+        runs.note(&[(1, "working"), (2, "blocked"), (4, "error")], at(t0, 20.0));
+        assert_eq!(runs.finished(at(t0, 21.0)), vec![4], "a failure ends a run too");
+    }
+
+    #[test]
+    fn a_stopped_agent_gone_before_it_settled_is_not_told() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working")], t0);
+        runs.note(&[(1, "idle")], at(t0, 10.0));
+        runs.note(&[], at(t0, 10.2));
+        assert!(runs.finished(at(t0, 11.0)).is_empty());
+        runs.note(&[(1, "working")], at(t0, 12.0));
+        runs.clear();
+        runs.note(&[(1, "idle")], at(t0, 30.0));
+        assert!(runs.finished(at(t0, 31.0)).is_empty(), "another server's pane 1");
+    }
+
+    #[test]
+    fn a_run_that_waited_on_the_person_keeps_its_start() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        // Twenty seconds of work, a question, three seconds more: one run.
+        runs.note(&[(1, "working"), (2, "working")], t0);
+        runs.note(&[(1, "blocked"), (2, "blocked")], at(t0, 20.0));
+        runs.note(&[(1, "working"), (2, "idle")], at(t0, 60.0));
+        runs.note(&[(1, "idle"), (2, "idle")], at(t0, 63.0));
+        assert_eq!(runs.finished(at(t0, 64.0)), vec![1], "a wait that ends in rest is no finish");
+        runs.note(&[(1, "working")], at(t0, 70.0));
+        runs.note(&[(1, "blocked")], at(t0, 71.0));
+        runs.note(&[], at(t0, 72.0));
+        runs.note(&[(1, "working")], at(t0, 73.0));
+        runs.note(&[(1, "idle")], at(t0, 75.0));
+        assert!(runs.finished(at(t0, 76.0)).is_empty(), "its pane gone meanwhile: a new run");
+    }
+
+    #[test]
+    fn a_run_whose_end_nobody_saw_is_no_finish() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working"), (2, "working")], t0);
+        runs.note(&[(1, "idle"), (2, "working")], at(t0, 10.0));
+        // The connection goes; when it is back, 2 is found at rest.
+        runs.lost_sight();
+        runs.note(&[(1, "idle"), (2, "idle")], at(t0, 130.0));
+        assert_eq!(runs.finished(at(t0, 131.0)), vec![1], "1 was seen to stop: told");
+        runs.note(&[(2, "working")], at(t0, 140.0));
+        runs.note(&[(2, "idle")], at(t0, 146.0));
+        assert_eq!(runs.finished(at(t0, 147.0)), vec![2], "a run seen whole after it is");
+    }
+
+    #[test]
+    fn a_run_due_while_the_agents_cannot_be_looked_at_wakes_nothing() {
+        let mut state = state();
+        let now = Instant::now();
+        let before = state.wait(now);
+        let t0 = now.checked_sub(Duration::from_secs(30)).unwrap();
+        state.agent_runs.note(&[(1, "working")], t0);
+        state.agent_runs.note(&[(1, "idle")], at(t0, 10.0));
+        assert!(state.agent_runs.next_due().is_some_and(|due| due < now));
+        assert_eq!(state.wait(now), before, "no App: the loop does not spin on it");
+    }
+
+    #[test]
+    fn agents_waiting_when_the_connection_is_let_go_are_told_again_as_such() {
+        let mut state = state();
+        state.agents_waiting.insert(3, "Permission · Bash".into());
+        state.handle(Cmd::Disconnect);
+        assert!(state.agents_waiting.is_empty());
+        let told = |panes: &[u32]| panes.iter().map(|&p| (p, "Permission · Bash".to_string())).collect();
+        assert_eq!(state.agents_waited, told(&[3]));
+        // Let go again before the next connection told them: still told.
+        state.agents_waiting.insert(4, "Permission · Bash".into());
+        state.handle(Cmd::Disconnect);
+        assert_eq!(state.agents_waited, told(&[3, 4]));
+        state.forget_agents();
+        assert!(state.agents_waited.is_empty(), "another server's are no such");
     }
 }

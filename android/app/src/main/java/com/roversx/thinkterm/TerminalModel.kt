@@ -14,6 +14,7 @@ import android.os.VibratorManager
 import android.util.Log
 import android.view.Choreographer
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -273,6 +274,9 @@ class TerminalModel(
     private var onScreen = false
     private var inFront = true
     private fun updateShown() = core.setShown(onScreen && inFront)
+
+    /// This host's terminal is the screen up.
+    val isOnScreen: Boolean get() = onScreen
 
     /// A list shows this host's threads while its terminal is off screen
     /// (`setViewsListed`): the views are read for it, a few times a second
@@ -1009,12 +1013,18 @@ class TerminalModel(
     /// its pane.
     fun showAgent(link: AgentLink) {
         if (link.chat) {
-            openChat(link.pane, link.agent, link.place)
+            openChat(link.pane, link.agent, link.place, link.thread)
         } else {
             closeChat()
             chromeClick("pane", pane = link.pane)
         }
+        agentShows++
     }
+
+    /// Counts the agents a notification's or a banner's tap went to: the
+    /// screen puts its sidebars away, as a tap on one of their rows does.
+    var agentShows by mutableIntStateOf(0)
+        private set
 
     /// The chat ends, and the terminal under it shows.
     fun closeChat() {
@@ -1763,8 +1773,15 @@ class TerminalModel(
                         }
                     }
                 }
-                "agent_waiting" -> main.post { AgentAlerts.waiting(context, host, value) }
-                "agent_resumed" -> main.post { AgentAlerts.resumed(context, host, value) }
+                "agent_waiting" -> main.post {
+                    AgentAlerts.waiting(context, host, value)
+                    AgentBanners.post(this@TerminalModel, value, waiting = true)
+                }
+                "agent_finished" -> main.post { AgentBanners.post(this@TerminalModel, value, waiting = false) }
+                "agent_resumed" -> main.post {
+                    AgentAlerts.resumed(context, host, value)
+                    AgentBanners.resumed(host, value)
+                }
             }
         }
 

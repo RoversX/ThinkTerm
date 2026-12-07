@@ -53,14 +53,7 @@ struct ThreadsHome: View {
         }
         // A terminal the hosts' pages opened goes to another host's from
         // its sidebar too: from Threads, as one opened here would be.
-        .environment(\.openTerminal) { id, panel in
-            var swap = Transaction()
-            swap.disablesAnimations = true
-            withTransaction(swap) {
-                path = NavigationPath()
-                path.append(Route.terminal(id, panel: panel))
-            }
-        }
+        .environment(\.openTerminal) { id, panel in showTerminal(id, panel: panel) }
         .sheet(isPresented: $adding) {
             HostEditView(host: Host()) { host, secret, passphrase in
                 Keychain.save(secret, account: host.id.uuidString)
@@ -70,6 +63,12 @@ struct ThreadsHome: View {
             .environmentObject(store)
         }
         .onAppear {
+            // An agent's banner goes to its host's terminal from wherever
+            // the app is, as the hosts' pages go to one.
+            AgentBanners.shared.openTerminal = { id in
+                adding = false
+                showTerminal(id, panel: false)
+            }
             // A saved host for the probe, with its key in the Keychain,
             // opened over the list: the same path a real host takes, back
             // included.
@@ -83,6 +82,17 @@ struct ThreadsHome: View {
     /// The session of the host with `id`, made when there is none.
     private func model(_ id: UUID) -> TerminalModel {
         sessions.model(for: store.hosts.first { $0.id == id }, store: store)
+    }
+
+    /// The terminal of the host with `id` alone over the list, wherever the
+    /// app was (the hosts' pages, the settings, another terminal).
+    private func showTerminal(_ id: UUID, panel: Bool) {
+        var swap = Transaction()
+        swap.disablesAnimations = true
+        withTransaction(swap) {
+            path = NavigationPath()
+            path.append(Route.terminal(id, panel: panel))
+        }
     }
 
     /// Another host's terminal in place of the one on show, from its

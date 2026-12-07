@@ -13,8 +13,16 @@ import androidx.compose.runtime.setValue
 import org.json.JSONObject
 
 /// Where a notification's tap goes: the agent it was about, in its host's
-/// terminal, its chat open over it when it has one.
-data class AgentLink(val hostId: String, val pane: Int, val agent: String, val place: String, val chat: Boolean)
+/// terminal, its chat open over it when it has one. The thread holding it,
+/// when known (a banner's), for the chat to switch between its agents.
+data class AgentLink(
+    val hostId: String,
+    val pane: Int,
+    val agent: String,
+    val place: String,
+    val chat: Boolean,
+    val thread: String? = null,
+)
 
 /// A tap on an agent's notification, waiting for its host's terminal: the
 /// app goes to that host (`Root`), and once its terminal is attached the

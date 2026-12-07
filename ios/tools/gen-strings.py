@@ -631,6 +631,9 @@ EXTRA = {
     # The connection page after a sign-in with a security key ended without it
     "hint.sk.cancelled": ["Signing in with the security key was cancelled.", "已取消用安全钥匙登录。", "セキュリティキーでのサインインをキャンセルしました。", "La connexion avec la clé de sécurité a été annulée.", "Die Anmeldung mit dem Sicherheitsschlüssel wurde abgebrochen."],
     "hint.sk.failed": ["Could not sign in with the security key. Hold it to the back of the phone or plug it in, then retry.", "没能用安全钥匙登录。把钥匙贴到手机背面或插上，再重试。", "セキュリティキーでサインインできませんでした。キーをスマートフォンの背面にかざすか差し込んでから、再試行してください。", "Impossible de se connecter avec la clé de sécurité. Approchez-la du dos du téléphone ou branchez-la, puis réessayez.", "Anmeldung mit dem Sicherheitsschlüssel fehlgeschlagen. Halte ihn an die Rückseite des Telefons oder stecke ihn ein und versuche es erneut."],
+    # The banner in the app when an agent finishes or stops on an error (`AgentBanners`)
+    "agent.banner.finished": ["%@ finished", "%@ 完成了", "%@ が完了しました", "%@ a terminé", "%@ ist fertig"],
+    "agent.banner.failed": ["%@ stopped with an error", "%@ 出错停下了", "%@ がエラーで停止しました", "%@ s’est arrêté sur une erreur", "%@ wurde mit einem Fehler beendet"],
 }
 
 

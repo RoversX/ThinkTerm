@@ -74,6 +74,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published var confirming: String?
     /// Counts the sidebar's "+": the screen asks for the folder.
     @Published private(set) var nameAsks = 0
+    /// Counts the agents a banner's tap went to (`AgentBanners`): the
+    /// screen puts its sidebars away, as a tap on one of their rows does.
+    @Published private(set) var agentShows = 0
     @Published var tree: TreeView?
     @Published var navs: [NavView] = []
     /// The panes of the tab on show, for the switcher under the terminal.
@@ -354,6 +357,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     /// The sidebar's "+": the screen asks for the folder.
     func askName() { nameAsks += 1 }
+
+    /// A banner's tap went to one of this host's agents.
+    func agentShown() { agentShows += 1 }
 
     /// The screen went away but the connection stays: the frame loop
     /// rests until the screen is back. The surface goes with the view.
@@ -1036,6 +1042,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async {
                 if self.reachedVia != via { self.reachedVia = via }
             }
+        case "agent_finished", "agent_waiting":
+            // A banner in the app while it is in front (`AgentBanners`).
+            guard let told = ViewJSON.decode(AgentTold.self, value) else { return }
+            let kind: AgentNotice.Kind = key == "agent_waiting" ? .waiting : told.state == "error" ? .failed : .finished
+            DispatchQueue.main.async { AgentBanners.shared.post(told, kind: kind, from: self) }
+        case "agent_resumed":
+            guard let pane = Int(value) else { return }
+            DispatchQueue.main.async { AgentBanners.shared.resumed(pane: pane, from: self) }
         default:
             return
         }

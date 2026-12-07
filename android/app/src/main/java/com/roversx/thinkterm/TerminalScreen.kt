@@ -272,6 +272,19 @@ fun TerminalScreen(
         }
     }
 
+    // A banner's agent shown: whatever covers the terminal goes -- the
+    // sidebars and the map, as a tap on one of their rows puts them away,
+    // and the overview.
+    var agentShows by remember { mutableIntStateOf(model.agentShows) }
+    LaunchedEffect(model.agentShows) {
+        if (model.agentShows == agentShows) return@LaunchedEffect
+        agentShows = model.agentShows
+        showTree = false
+        showRight = false
+        showPanes = false
+        closeOverview()
+    }
+
     fun openOverview() {
         if (overviewShown) return
         model.refreshViews()
