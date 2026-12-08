@@ -2305,6 +2305,16 @@ impl State {
     }
 
     fn view(&self, name: &str) -> String {
+        if name == "tasks" {
+            return self.chat.as_ref().map_or_else(|| "null".into(), |chat| json(&chat.model.tasks_view()));
+        }
+        if let Some(rest) = name.strip_prefix("task_agent:") {
+            let page = rest
+                .split_once(':')
+                .and_then(|(index, run)| Some((index.parse::<usize>().ok()?, run)))
+                .and_then(|(index, run)| self.chat.as_ref()?.model.task_agent_page(run, index));
+            return page.map_or_else(|| "null".into(), |page| json(&page));
+        }
         let Some(app) = &self.app else {
             return "null".into();
         };
@@ -2729,6 +2739,20 @@ impl State {
                         let rebound = matches!(&event, thinkterm_agent_chat::Ev::Binding { id, .. }
                             if chat.model.binding() != Some(id.as_str()));
                         let change = chat.model.event_change(event);
+                        if change == ViewChange::Tasks {
+                            // Only the background tasks changed: their line,
+                            // not the whole chat again (a run of many agents
+                            // changes every second).
+                            let line = serde_json::json!({
+                                "subscription": chat.subscription,
+                                "pane": chat.pane,
+                                "binding": chat.model.binding(),
+                                "revision": chat.model.tasks_revision(),
+                                "tasks": chat.model.tasks_line(),
+                            });
+                            self.notify.on_published("chat_tasks".into(), line.to_string());
+                            return;
+                        }
                         if rebound { self.end_submission_unanswered(); }
                         // What was said while it connected goes once it is.
                         self.chat_send_held();

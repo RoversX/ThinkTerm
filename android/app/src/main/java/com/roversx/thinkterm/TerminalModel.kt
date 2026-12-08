@@ -965,6 +965,19 @@ class TerminalModel(
         private set
     var chat by mutableStateOf<ChatView?>(null)
         private set
+    /// The background tasks' line as last published alone ("chat_tasks"),
+    /// between the chat's snapshots.
+    private var pushedTasks by mutableStateOf<ChatTasksPublished?>(null)
+    /// The background tasks' line: the snapshot's, or the one published
+    /// since when it is newer.
+    val chatTasks: ChatTasksLine?
+        get() {
+            val shown = chat?.tasks
+            val pushed = pushedTasks ?: return shown
+            if (pushed.subscription != chatSubscription || pushed.binding != chat?.binding ||
+                pushed.revision < (shown?.revision ?: 0)) return shown
+            return pushed.tasks
+        }
 
 
     private var chatSubscription = 0L
@@ -1288,6 +1301,10 @@ class TerminalModel(
     fun chatInterrupt(binding: String?) = core.chatInterruptBound(binding)
     /// Send again what was said as the user row `id` and did not go.
     fun chatResend(id: String) = core.chatResendBound(id, chat?.binding)
+    /// The chat's background tasks, as their sheet shows them now.
+    fun tasksPage(): TasksPage? = ChatTasks.page(core.view("tasks"))
+    /// One agent of run `run`, as its own page shows it; null when it is gone.
+    fun taskAgentPage(run: String, index: Int): TaskAgentDetail? = ChatTasks.agentPage(core.view("task_agent:$index:$run"))
     fun chatOlder() = core.chatOlder()
     /// The chat's problem's action. Try again with the connection down
     /// dials it again, as the terminal's own Retry does: the chat says it
@@ -1753,6 +1770,12 @@ class TerminalModel(
                         }
                         chat = parsed
                         chatRevision = snapshot.revision
+                    }
+                }
+                "chat_tasks" -> {
+                    val pushed = ChatTasks.published(value)
+                    if (pushed != null) main.post {
+                        if (pushed.subscription == chatSubscription && chatWith?.pane == pushed.pane) pushedTasks = pushed
                     }
                 }
                 "chat_reply" -> {

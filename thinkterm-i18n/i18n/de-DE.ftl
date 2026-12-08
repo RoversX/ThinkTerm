@@ -2339,3 +2339,44 @@ chat-reloaded = { $agent } hat Erweiterungen, Skills und Prompts neu geladen.
 chat-edit-failed = { $file } konnte nicht bearbeitet werden
 chat-edit-failed-files = { $count } Dateien konnten nicht bearbeitet werden
 chat-open-terminal = Terminal öffnen
+tasks-title = Hintergrundaufgaben
+tasks-line-running = { $count ->
+        [one] 1 Hintergrundaufgabe läuft
+       *[other] { $count } Hintergrundaufgaben laufen
+    }
+tasks-line-finished = { $count ->
+        [one] 1 Hintergrundaufgabe beendet
+       *[other] { $count } Hintergrundaufgaben beendet
+    }
+tasks-line-paused = { $count ->
+        [one] 1 Hintergrundaufgabe pausiert
+       *[other] { $count } Hintergrundaufgaben pausiert
+    }
+tasks-running = Aktiv
+tasks-finished = Beendet { $count }
+tasks-empty = Im Hintergrund läuft nichts.
+tasks-kind-workflow = Workflow
+tasks-agents = { $count ->
+        [one] 1 Agent
+       *[other] { $count } Agenten
+    }
+tasks-tokens = { $tokens } Tokens
+tasks-phases = Phasen
+tasks-agent = Agent
+tasks-tokens-heading = Tokens
+tasks-time = Zeit
+tasks-agents-heading = Agenten
+tasks-other-agents = Weitere Agenten
+tasks-state-waiting = Wartet
+tasks-state-running = Läuft
+tasks-state-paused = Pausiert
+tasks-state-completed = Fertig
+tasks-state-failed = Fehlgeschlagen
+tasks-state-skipped = Übersprungen
+tasks-state-stopped = Gestoppt
+tasks-model = Modell
+tasks-try = Versuch
+tasks-tool-calls = Tool-Aufrufe
+tasks-cached = Ergebnis aus einem früheren Lauf
+tasks-result = Ergebnis
+tasks-error = Fehler

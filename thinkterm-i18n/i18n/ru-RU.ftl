@@ -2231,3 +2231,52 @@ chat-reloaded = { $agent } перезагрузил расширения, нав
 chat-edit-failed = Не удалось изменить { $file }
 chat-edit-failed-files = Не удалось изменить файлов: { $count }
 chat-open-terminal = Открыть терминал
+tasks-title = Фоновые задачи
+tasks-line-running = { $count ->
+    [one] { $count } фоновая задача выполняется
+    [few] { $count } фоновые задачи выполняются
+    [many] { $count } фоновых задач выполняются
+   *[other] { $count } фоновых задач выполняются
+}
+tasks-line-finished = { $count ->
+    [one] { $count } фоновая задача завершена
+    [few] { $count } фоновые задачи завершены
+    [many] { $count } фоновых задач завершены
+   *[other] { $count } фоновых задач завершены
+}
+tasks-line-paused = { $count ->
+    [one] { $count } фоновая задача приостановлена
+    [few] { $count } фоновые задачи приостановлены
+    [many] { $count } фоновых задач приостановлены
+   *[other] { $count } фоновых задач приостановлены
+}
+tasks-running = Активные
+tasks-finished = Завершены: { $count }
+tasks-empty = В фоне ничего не выполняется.
+tasks-kind-workflow = Рабочий процесс
+tasks-agents = { $count ->
+    [one] { $count } агент
+    [few] { $count } агента
+    [many] { $count } агентов
+   *[other] { $count } агентов
+}
+tasks-tokens = { $tokens } токенов
+tasks-phases = Этапы
+tasks-agent = Агент
+tasks-tokens-heading = Токены
+tasks-time = Время
+tasks-agents-heading = Агенты
+tasks-other-agents = Другие агенты
+tasks-state-waiting = Ожидает
+tasks-state-running = Выполняется
+tasks-state-paused = Приостановлен
+tasks-state-completed = Готово
+tasks-state-failed = Ошибка
+tasks-state-skipped = Пропущен
+tasks-state-stopped = Остановлен
+tasks-model = Модель
+tasks-try = Попытка
+tasks-tool-calls = Вызовы инструментов
+tasks-cached = Результат прошлого запуска
+tasks-result = Результат
+tasks-error = Ошибка

@@ -81,6 +81,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -246,6 +247,8 @@ data class ChatView(
     val times: Map<String, Long> = emptyMap(),
     /// The replies still being written, by row id.
     val writing: Set<String> = emptySet(),
+    /// The line that opens the background tasks; null while there are none.
+    val tasks: ChatTasksLine? = null,
 )
 
 data class ChatOutdated(val text: String, val action: ChatAction)
@@ -486,6 +489,7 @@ object ChatViews {
             since = o.optLongOrNull("since"),
             busy = o.optStringOrNull("busy"),
             busyWords = o.optJSONArray("busy_words").strings(),
+            tasks = ChatTasks.line(o.optJSONObject("tasks")),
             guessed = o.optStringOrNull("guessed"),
             rows = o.optJSONArray("rows").objects().mapNotNull(::row),
             more = o.optBoolean("more"),
@@ -795,6 +799,9 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     val scope = rememberCoroutineScope()
     // The context's sheet, risen from the bottom.
     var showContext by remember(target.pane) { mutableStateOf(false) }
+    // The background tasks' sheet: kept here, not in the line that opens
+    // it, which the list lets go of as new rows push it on.
+    var showTasks by remember(target.pane) { mutableStateOf(false) }
 
     // A reply on its way shows as it is written, a whole line at a time,
     // each fading in as the reply grows to hold it; or, set to blocks, only
@@ -814,8 +821,14 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         ?.subtasksSummary.orEmpty()
     val plainLoading = chat == null || (chat.state == "connecting" && rows.isEmpty() &&
         !chat.more && chat.guessed == null && chat.busy == null && subtasks.isEmpty())
-    // Past the last row: the busy line, and the sub-tasks' line.
-    val after = (if (chat?.busy != null) 1 else 0) + (if (chat != null && subtasks.isNotEmpty()) 1 else 0)
+    // Whether there is a background tasks' line, the list's last item: read
+    // on its own, as what it says changes every second while a run works,
+    // and the page is not drawn again for that.
+    val hasTasks by remember(model) { derivedStateOf { model.chatTasks != null } }
+    // Past the last row: the busy line, the sub-tasks' line, and the
+    // background tasks' line.
+    val after = (if (chat?.busy != null) 1 else 0) + (if (chat != null && subtasks.isNotEmpty()) 1 else 0) +
+        (if (chat != null && hasTasks) 1 else 0)
     var opened by remember(target.pane) { mutableStateOf(false) }
     // Just said something: what comes of it is shown, wherever the person was.
     var follow by remember(target.pane) { mutableStateOf(false) }
@@ -835,7 +848,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     }
     // Also when what is under the list grows (a question, the keyboard):
     // the end stays above it.
-    LaunchedEffect(rows.size, last, chat?.busy, chat?.loadingOlder, footPx, subtasks.isNotEmpty()) {
+    LaunchedEffect(rows.size, last, chat?.busy, chat?.loadingOlder, footPx, subtasks.isNotEmpty(), hasTasks) {
         if (rows.isEmpty()) return@LaunchedEffect
         // The list's items as composed below: what goes before the rows,
         // the rows, and the line after them.
@@ -1065,6 +1078,14 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             if (chat != null && subtasks.isNotEmpty()) {
                 item(key = "tt:subtasks") { SubtasksLine(model, chat.pane, subtasks, dark, secondary) }
             }
+            if (chat != null && hasTasks) {
+                item(key = "tt:tasks") {
+                    // Its words and spinner alone: the revision beside them
+                    // changes every second while a run works.
+                    val line by remember { derivedStateOf { model.chatTasks?.let { it.label to it.running } } }
+                    line?.let { (label, running) -> TasksLine(label, running, secondary) { showTasks = true } }
+                }
+            }
         }
         }
 
@@ -1221,6 +1242,9 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                 showContext = false
                 model.chatCommand("/compact")
             }
+        }
+        if (showTasks && chat != null) {
+            TasksSheet(model, dark, secondary) { showTasks = false }
         }
         model.chatFileOpen?.let { path -> FileSheet(path, model, dark) { model.chatFileOpen = null } }
 

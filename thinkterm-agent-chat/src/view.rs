@@ -6,7 +6,7 @@
 use crate::markdown::{blocks, Block};
 use crate::{
     diff, AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, Done, Ev, FileEdit, FileShown, Item, LoadWait, Look,
-    LookKind, ModelChoice, Need, NoteKind, PartKind, Status,
+    LookKind, ModelChoice, Need, NoteKind, PartKind, Status, TaskAgent, TaskRun,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,9 @@ const TURN_COMING_MOST: u64 = 30;
 pub enum ViewChange {
     Snapshot,
     LastReply,
+    /// Only the work beside the conversation changed ([`Chat::tasks_line`],
+    /// [`Chat::tasks_view`]): the rest of the view is as it was.
+    Tasks,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,6 +140,11 @@ pub struct Chat {
     /// When the agent took what was said here (unix seconds), its turn not
     /// begun yet: shown as on its way meanwhile, for a while at most.
     taken_at: Option<u64>,
+    /// The work the agent runs beside the conversation, as its bridge last
+    /// told it ([`Ev::Tasks`]), oldest first.
+    tasks: Vec<TaskRun>,
+    /// Counts the changes to `tasks`.
+    tasks_revision: u64,
 }
 
 /// What became of something said while the agent worked.
@@ -248,6 +256,10 @@ pub struct ChatView {
     /// The rows of what the agent is still writing, by id: shown as they
     /// grow, or held back until whole, as the app is set to.
     pub writing: Vec<String>,
+    /// The line that opens the work the agent runs beside the
+    /// conversation; none while there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<TasksLine>,
 }
 
 #[derive(Debug, Serialize)]
@@ -609,6 +621,118 @@ pub struct NoticeView {
     pub kept: Option<String>,
 }
 
+/// The line at the chat's end that opens the work the agent runs beside
+/// the conversation ([`TasksView`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TasksLine {
+    /// "2 background tasks running", or paused, or finished.
+    pub label: String,
+    /// How many work now -- not paused, not ended: the line's spinner.
+    pub running: usize,
+    /// Changes with any of them: a sheet on show reads them again.
+    pub revision: u64,
+}
+
+/// The work the agent runs beside the conversation, as a sheet shows it:
+/// the runs going on, then those that ended, each with its phases and the
+/// agents in each. A client keeps which groups and phases the person opened
+/// or shut; `open` is how each is as the sheet opens.
+#[derive(Debug, Serialize)]
+pub struct TasksView {
+    pub title: String,
+    /// Something works now: the times it says change by the second, and
+    /// the sheet reads it again as often. Not for a run that is paused.
+    pub live: bool,
+    pub groups: Vec<TaskGroupView>,
+    /// Said while there is nothing.
+    pub empty: String,
+    pub phases_heading: String,
+    pub agent_heading: String,
+    pub tokens_heading: String,
+    pub time_heading: String,
+    /// Over what a run or an agent came to, and over why it failed.
+    pub result_heading: String,
+    pub error_heading: String,
+    pub revision: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskGroupView {
+    /// `running` or `finished`.
+    pub id: &'static str,
+    /// "Running", "Finished 32".
+    pub label: String,
+    pub open: bool,
+    pub runs: Vec<TaskRunView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskRunView {
+    pub id: String,
+    pub name: String,
+    /// As the agent says it ([`TaskRun::status`]): its dot's colour.
+    pub state: String,
+    pub state_label: String,
+    /// What it is: "Workflow".
+    pub kind: String,
+    /// How long it ran, or has so far: "1h 14m".
+    pub elapsed: String,
+    /// "30 agents".
+    pub agents: String,
+    /// "2.3M tokens"; none before any were counted.
+    pub tokens: Option<String>,
+    pub description: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub phases: Vec<TaskPhaseView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskPhaseView {
+    /// What a client keeps it open or shut by.
+    pub id: String,
+    pub title: String,
+    pub detail: Option<String>,
+    /// Its agents that ended, of all of them: "7/21".
+    pub count: String,
+    pub open: bool,
+    /// Each of its agents' status, in order: the row of squares.
+    pub cells: Vec<String>,
+    pub agents: Vec<TaskAgentView>,
+}
+
+/// One agent of a run. In the sheet's list, only what its row shows: a
+/// list of a hundred agents read every second does not carry each one's
+/// result along. Its own page ([`Chat::task_agent_page`]) has the rest.
+#[derive(Debug, Serialize)]
+pub struct TaskAgentView {
+    pub index: usize,
+    pub label: String,
+    /// As the agent says it ([`TaskAgent::status`]): its square's colour.
+    pub state: String,
+    pub state_label: String,
+    /// "192k"; empty before any were counted.
+    pub tokens: String,
+    /// How long it ran, or has so far: "18m 43s"; empty while it waits.
+    pub time: String,
+    /// What else is known of it: its model, its try, its tool calls.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<StatView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One agent of a run on its own page: all of [`TaskAgentView`].
+#[derive(Debug, Serialize)]
+pub struct TaskAgentPage {
+    pub agent: TaskAgentView,
+    /// It works now: its time changes by the second, and the page reads it
+    /// again as often.
+    pub live: bool,
+}
+
 impl Chat {
     pub fn into_pending_sends(mut self) -> Option<PendingSends> {
         if self.outgoing.is_empty() {
@@ -659,6 +783,10 @@ impl Chat {
     }
 
     pub fn event_change(&mut self, ev: Ev) -> ViewChange {
+        if let Ev::Tasks { .. } = ev {
+            self.apply(ev);
+            return ViewChange::Tasks;
+        }
         // Replacing an existing reply during a turn leaves earlier rows and
         // their copy buttons intact. Its first timestamp needs a snapshot.
         let change = match (&ev, self.items.last()) {
@@ -701,6 +829,24 @@ impl Chat {
                 self.times.retain(|id, _| !removed.contains(id));
             }
             Ev::Submission { .. } => {}
+            Ev::Tasks { runs, reset } => {
+                if reset {
+                    self.tasks.clear();
+                }
+                for mut run in runs {
+                    match self.tasks.iter_mut().find(|known| known.run_id == run.run_id) {
+                        Some(known) => known.merge(run),
+                        // What changed of a run not had here is all there
+                        // is of it: shown as far as it goes.
+                        None => {
+                            run.partial = false;
+                            self.tasks.push(run);
+                        }
+                    }
+                }
+                crate::retain_recent_tasks(&mut self.tasks);
+                self.tasks_revision += 1;
+            }
             Ev::Unconfirmed => self.notify(tr("chat-submission-unconfirmed")),
             Ev::Binding { id, session_key } => {
                 if self.binding.as_ref() != Some(&id) {
@@ -1312,6 +1458,7 @@ impl Chat {
             agent,
             times,
             writing,
+            tasks: self.tasks_line(),
         }
     }
 
@@ -2260,6 +2407,222 @@ impl Chat {
             body: self.open.contains(id).then(body),
         }
     }
+}
+
+impl Chat {
+    /// Counts the changes to the work beside the conversation: what
+    /// [`TasksLine::revision`] says, there or not.
+    pub fn tasks_revision(&self) -> u64 {
+        self.tasks_revision
+    }
+
+    /// The line that opens the work beside the conversation: none while
+    /// the agent told of none.
+    pub fn tasks_line(&self) -> Option<TasksLine> {
+        if self.tasks.is_empty() {
+            return None;
+        }
+        let running = self.tasks.iter().filter(|run| run.is_running()).count();
+        let paused = self.tasks.iter().filter(|run| !run.is_final()).count() - running;
+        let mut args = FluentArgs::new();
+        let key = if running > 0 {
+            args.set("count", running as i64);
+            "tasks-line-running"
+        } else if paused > 0 {
+            args.set("count", paused as i64);
+            "tasks-line-paused"
+        } else {
+            args.set("count", self.tasks.len() as i64);
+            "tasks-line-finished"
+        };
+        Some(TasksLine {
+            label: tr_args(key, &args),
+            running,
+            revision: self.tasks_revision,
+        })
+    }
+
+    /// The work beside the conversation, as its sheet shows it now.
+    pub fn tasks_view(&self) -> TasksView {
+        self.tasks_view_at(now_ms())
+    }
+
+    /// The agent of `index` in run `run_id`, as its own page shows it: none
+    /// when there is no such agent (any more).
+    pub fn task_agent_page(&self, run_id: &str, index: usize) -> Option<TaskAgentPage> {
+        self.task_agent_page_at(run_id, index, now_ms())
+    }
+
+    fn task_agent_page_at(&self, run_id: &str, index: usize, now: i64) -> Option<TaskAgentPage> {
+        let run = self.tasks.iter().find(|run| run.run_id == run_id)?;
+        let agent = run.agents.iter().find(|agent| agent.index == index)?;
+        Some(TaskAgentPage {
+            agent: task_agent_view(agent, run.is_final(), now, true),
+            live: run.is_running() && agent.status == "running",
+        })
+    }
+
+    fn tasks_view_at(&self, now: i64) -> TasksView {
+        let (mut running, mut finished): (Vec<&TaskRun>, Vec<&TaskRun>) =
+            self.tasks.iter().partition(|run| !run.is_final());
+        running.sort_by_key(|run| std::cmp::Reverse(run.started_at_ms));
+        finished.sort_by_key(|run| std::cmp::Reverse(run.finished_at_ms.unwrap_or(run.started_at_ms)));
+        let mut groups = Vec::new();
+        if !running.is_empty() {
+            groups.push(TaskGroupView {
+                id: "running",
+                label: tr("tasks-running"),
+                open: true,
+                runs: running.iter().map(|run| task_run_view(run, now)).collect(),
+            });
+        }
+        if !finished.is_empty() {
+            let mut args = FluentArgs::new();
+            args.set("count", finished.len() as i64);
+            groups.push(TaskGroupView {
+                id: "finished",
+                label: tr_args("tasks-finished", &args),
+                open: running.is_empty(),
+                runs: finished.iter().map(|run| task_run_view(run, now)).collect(),
+            });
+        }
+        TasksView {
+            title: tr("tasks-title"),
+            live: running.iter().any(|run| run.is_running()),
+            groups,
+            empty: tr("tasks-empty"),
+            phases_heading: tr("tasks-phases"),
+            agent_heading: tr("tasks-agent"),
+            tokens_heading: tr("tasks-tokens-heading"),
+            time_heading: tr("tasks-time"),
+            result_heading: tr("tasks-result"),
+            error_heading: tr("tasks-error"),
+            revision: self.tasks_revision,
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// A run or an agent's status, as said; one this does not know, as the
+/// agent said it.
+fn task_state_label(status: &str) -> String {
+    match status {
+        "waiting" | "running" | "paused" | "completed" | "failed" | "skipped" | "stopped" => {
+            tr(&format!("tasks-state-{status}"))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// From `start` to `end` (unix milliseconds), as said: "18m 43s".
+fn task_time(start: Option<i64>, end: Option<i64>) -> String {
+    match (start, end) {
+        (Some(start), Some(end)) if start > 0 => duration_words(((end - start).max(0) / 1000) as u64),
+        _ => String::new(),
+    }
+}
+
+fn task_run_view(run: &TaskRun, now: i64) -> TaskRunView {
+    let ended = run.is_final();
+    let tokens: u64 = run.agents.iter().filter_map(|agent| agent.tokens).sum();
+    let mut args = FluentArgs::new();
+    args.set("count", run.agents.len() as i64);
+    let agents = tr_args("tasks-agents", &args);
+    let tokens = (tokens > 0).then(|| {
+        let mut args = FluentArgs::new();
+        args.set("tokens", token_count(tokens));
+        tr_args("tasks-tokens", &args)
+    });
+    // The phases in the run's order, then any agent filed under none.
+    let mut phases: Vec<(String, String, Option<String>, Vec<&TaskAgent>)> = run
+        .phases
+        .iter()
+        .enumerate()
+        .map(|(at, phase)| (at.to_string(), phase.title.clone(), phase.detail.clone(), Vec::new()))
+        .collect();
+    let mut unfiled = Vec::new();
+    for agent in &run.agents {
+        match phases.iter_mut().find(|(_, title, _, _)| agent.phase.as_deref() == Some(title.as_str())) {
+            Some((_, _, _, agents)) => agents.push(agent),
+            None => unfiled.push(agent),
+        }
+    }
+    if !unfiled.is_empty() {
+        let title = if phases.is_empty() { tr("tasks-agents-heading") } else { tr("tasks-other-agents") };
+        phases.push(("other".into(), title, None, unfiled));
+    }
+    let end = run.finished_at_ms.or((!ended).then_some(now));
+    TaskRunView {
+        id: run.run_id.clone(),
+        name: run.name.clone(),
+        state: run.status.clone(),
+        state_label: task_state_label(&run.status),
+        kind: tr("tasks-kind-workflow"),
+        elapsed: task_time(Some(run.started_at_ms), end),
+        agents,
+        tokens,
+        description: run.description.clone(),
+        result: run.result_preview.clone().filter(|text| !text.trim().is_empty()),
+        error: run.error.clone().filter(|text| !text.trim().is_empty()),
+        phases: phases
+            .into_iter()
+            .map(|(id, title, detail, agents)| TaskPhaseView {
+                id,
+                title,
+                detail,
+                count: format!(
+                    "{}/{}",
+                    agents.iter().filter(|agent| !agent.is_active()).count(),
+                    agents.len()
+                ),
+                open: !agents.is_empty(),
+                cells: agents.iter().map(|agent| agent.status.clone()).collect(),
+                agents: agents.iter().map(|agent| task_agent_view(agent, ended, now, false)).collect(),
+            })
+            .collect(),
+    }
+}
+
+/// `agent` as a row of the sheet's list, or `whole`, as its own page shows
+/// it.
+fn task_agent_view(agent: &TaskAgent, run_ended: bool, now: i64, whole: bool) -> TaskAgentView {
+    let end = agent.finished_at_ms.or((agent.status == "running" && !run_ended).then_some(now));
+    let mut view = TaskAgentView {
+        index: agent.index,
+        label: agent.label.clone(),
+        state: agent.status.clone(),
+        state_label: task_state_label(&agent.status),
+        tokens: agent.tokens.filter(|n| *n > 0).map(token_count).unwrap_or_default(),
+        time: task_time(agent.started_at_ms, end),
+        facts: Vec::new(),
+        result: None,
+        error: None,
+    };
+    if !whole {
+        return view;
+    }
+    let mut facts = Vec::new();
+    if let Some(model) = &agent.model {
+        facts.push(StatView { label: tr("tasks-model"), value: model.clone() });
+    }
+    if agent.attempt > 1 {
+        facts.push(StatView { label: tr("tasks-try"), value: agent.attempt.to_string() });
+    }
+    if agent.tool_calls > 0 {
+        facts.push(StatView { label: tr("tasks-tool-calls"), value: agent.tool_calls.to_string() });
+    }
+    if agent.cached {
+        facts.push(StatView { label: tr("tasks-cached"), value: String::new() });
+    }
+    view.facts = facts;
+    view.result = agent.result_preview.clone().filter(|text| !text.trim().is_empty());
+    view.error = agent.error.clone().filter(|text| !text.trim().is_empty());
+    view
 }
 
 /// How hard a model thinks, in the app's words: the agents' own (`low`,
@@ -4675,5 +5038,164 @@ mod tests {
         });
         let model = chat.view().model.unwrap();
         assert_eq!(model.models[0].description, "Frontier model for coding");
+    }
+
+    fn task_agent(index: usize, phase: &str, status: &str, tokens: u64, started: i64, finished: Option<i64>) -> TaskAgent {
+        TaskAgent {
+            index,
+            label: format!("review:{index}"),
+            phase: Some(phase.into()),
+            status: status.into(),
+            tokens: Some(tokens),
+            started_at_ms: Some(started),
+            finished_at_ms: finished,
+            ..TaskAgent::default()
+        }
+    }
+
+    fn task_run(id: &str, status: &str, started: i64, agents: Vec<TaskAgent>) -> TaskRun {
+        TaskRun {
+            run_id: id.into(),
+            name: format!("{id}-review"),
+            description: "Review every change".into(),
+            status: status.into(),
+            phases: vec![
+                crate::TaskPhase { title: "Review".into(), detail: None },
+                crate::TaskPhase { title: "Verify".into(), detail: None },
+                crate::TaskPhase { title: "Confirm".into(), detail: None },
+            ],
+            agents,
+            started_at_ms: started,
+            finished_at_ms: (status == "completed").then_some(started + 75 * 60_000),
+            ..TaskRun::default()
+        }
+    }
+
+    #[test]
+    fn workflow_runs_group_by_whether_they_ended_and_their_agents_by_phase() {
+        let mut chat = Chat::new(1, "soul");
+        assert!(chat.tasks_line().is_none());
+        let start = 1_764_000_000_000;
+        let mut live = task_run("wf_live", "running", start, vec![
+            task_agent(0, "Review", "completed", 192_000, start, Some(start + 1_123_000)),
+            task_agent(1, "Review", "completed", 114_000, start, Some(start + 593_000)),
+            task_agent(2, "Verify", "running", 71_000, start + 600_000, None),
+            task_agent(3, "Verify", "waiting", 0, 0, None),
+        ]);
+        live.agents[0].result_preview = Some("Found 3 issues".into());
+        let done = task_run("wf_done", "completed", start - 10_000_000, vec![
+            task_agent(0, "Review", "completed", 2_100_000, start - 10_000_000, Some(start - 9_000_000)),
+        ]);
+        assert_eq!(chat.event_change(Ev::Tasks { runs: vec![done, live.clone()], reset: true }), ViewChange::Tasks);
+        let line = chat.tasks_line().unwrap();
+        assert_eq!(line.running, 1);
+        assert!(line.label.contains('1'), "{}", line.label);
+        assert_eq!(chat.view().tasks, Some(line.clone()));
+
+        let view = chat.tasks_view_at(start + 780_000);
+        assert!(view.live);
+        assert_eq!(view.groups.iter().map(|g| g.id).collect::<Vec<_>>(), ["running", "finished"]);
+        assert!(view.groups[0].open && !view.groups[1].open, "the ended ones fold while one runs");
+        let run = &view.groups[0].runs[0];
+        assert_eq!(run.id, "wf_live");
+        assert_eq!(run.elapsed, duration_words(780));
+        assert_eq!(run.tokens.as_deref().map(|t| t.contains("377k")), Some(true));
+        assert_eq!(run.phases.len(), 3);
+        let (review, verify, confirm) = (&run.phases[0], &run.phases[1], &run.phases[2]);
+        assert_eq!((review.count.as_str(), verify.count.as_str(), confirm.count.as_str()), ("2/2", "0/2", "0/0"));
+        assert_eq!(verify.cells, ["running", "waiting"]);
+        assert!(review.open && !confirm.open);
+        assert_eq!(review.agents[0].tokens, "192k");
+        assert_eq!(review.agents[0].time, duration_words(1123));
+        // A running agent's time goes on; a waiting one has none yet.
+        assert_eq!(verify.agents[0].time, duration_words(180));
+        assert_eq!(verify.agents[1].time, "");
+        assert_eq!(verify.agents[1].tokens, "");
+        // A row carries only what it shows; the agent's own page the rest.
+        assert!(review.agents[0].result.is_none());
+        let listed = serde_json::to_string(&view).unwrap();
+        assert!(!listed.contains("Found 3 issues") && !listed.contains("stop_agent"), "{listed}");
+        let page = |run: &str, index| chat.task_agent_page_at(run, index, start + 780_000);
+        let working = page("wf_live", 2).unwrap();
+        assert!(working.live);
+        assert_eq!(working.agent.time, duration_words(180));
+        let finished = page("wf_live", 0).unwrap();
+        assert!(!finished.live);
+        assert_eq!(finished.agent.result.as_deref(), Some("Found 3 issues"));
+        assert!(page("wf_live", 9).is_none() && page("wf_gone", 0).is_none());
+        let ended = &view.groups[1].runs[0];
+        assert_eq!(ended.elapsed, duration_words(75 * 60));
+
+        // A change replaces its run; the end of the last one running opens
+        // what ended.
+        let revision = line.revision;
+        let mut over = live;
+        over.status = "completed".into();
+        over.finished_at_ms = Some(start + 900_000);
+        for agent in &mut over.agents {
+            agent.status = "completed".into();
+        }
+        chat.event_change(Ev::Tasks { runs: vec![over], reset: false });
+        let line = chat.tasks_line().unwrap();
+        assert!(line.revision > revision);
+        assert_eq!(line.running, 0);
+        let view = chat.tasks_view_at(start + 2_000_000);
+        assert!(!view.live);
+        assert_eq!(view.groups.len(), 1);
+        assert!(view.groups[0].open);
+        assert_eq!(view.groups[0].runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["wf_live", "wf_done"]);
+        assert_eq!(view.groups[0].runs[0].elapsed, duration_words(900));
+
+        // Agents filed under no phase still show; a reset to none clears all.
+        let mut loose = task_run("wf_loose", "paused", start, vec![task_agent(0, "Elsewhere", "running", 5, start, None)]);
+        loose.phases.clear();
+        chat.event_change(Ev::Tasks { runs: vec![loose], reset: false });
+        let view = chat.tasks_view_at(start + 1_000);
+        let loose = &view.groups[0].runs[0];
+        assert_eq!(loose.phases.len(), 1);
+        assert_eq!(loose.phases[0].agents.len(), 1);
+        // Paused, the line says so, with no spinner, and the sheet rests.
+        let line = chat.tasks_line().unwrap();
+        let mut args = FluentArgs::new();
+        args.set("count", 1);
+        assert_eq!((line.running, line.label), (0, tr_args("tasks-line-paused", &args)));
+        assert!(!view.live);
+        chat.event_change(Ev::Tasks { runs: vec![], reset: true });
+        assert!(chat.tasks_line().is_none());
+        assert!(chat.tasks_view_at(start).groups.is_empty());
+    }
+
+    #[test]
+    fn a_change_is_merged_and_the_runs_kept_stay_within_the_cap() {
+        let mut chat = Chat::new(1, "soul");
+        let start = 1_764_000_000_000;
+        let live = task_run("wf_live", "running", start - 1, vec![
+            task_agent(0, "Review", "running", 1, start, None),
+            task_agent(1, "Review", "running", 1, start, None),
+        ]);
+        let mut runs: Vec<TaskRun> = (0..crate::TASKS_KEPT + 5)
+            .map(|at| task_run(&format!("wf_{at}"), "completed", start + at as i64, Vec::new()))
+            .collect();
+        runs.push(live.clone());
+        chat.event_change(Ev::Tasks { runs, reset: true });
+        // The oldest that ended went; the live one, older still, stayed.
+        let view = chat.tasks_view_at(start + 1_000);
+        assert_eq!(view.groups[0].runs[0].id, "wf_live");
+        let kept: Vec<&str> = view.groups[1].runs.iter().map(|run| run.id.as_str()).collect();
+        assert_eq!(kept.len(), crate::TASKS_KEPT - 1);
+        assert!(!kept.contains(&"wf_5") && kept.contains(&"wf_6"), "{kept:?}");
+
+        // Only what changed comes: one agent's count.
+        let mut moved = live.clone();
+        moved.agents[1].tokens = Some(64_000);
+        let update = moved.changes_since(&live).unwrap();
+        assert_eq!(update.agents.len(), 1);
+        chat.event_change(Ev::Tasks { runs: vec![update], reset: false });
+        let view = chat.tasks_view_at(start + 1_000);
+        let run = &view.groups[0].runs[0];
+        assert_eq!(run.description, live.description, "kept, as it did not change");
+        assert_eq!(run.phases.len(), 3);
+        let agents = &run.phases[0].agents;
+        assert_eq!((agents[0].tokens.as_str(), agents[1].tokens.as_str()), ("1", "64k"));
     }
 }

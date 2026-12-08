@@ -885,8 +885,11 @@ impl Core {
     }
 
     /// One of the App's views as JSON: "tabs", "threads", "tree",
-    /// "sidebar", "navs", "status", "layout", "strings", or
-    /// "subtasks:<pane>" (every sub-task of the program in that pane),
+    /// "sidebar", "navs", "status", "layout", "strings",
+    /// "subtasks:<pane>" (every sub-task of the program in that pane), or
+    /// "tasks" (the background tasks of the chat on show, as its sheet
+    /// shows them; "null" without a chat), "task_agent:<index>:<run>" (one
+    /// agent of a run, as its own page shows it; "null" without it),
     /// made while the caller waits; "null" while there is no App. `views`
     /// does not wait.
     pub fn view(&self, name: String) -> String {

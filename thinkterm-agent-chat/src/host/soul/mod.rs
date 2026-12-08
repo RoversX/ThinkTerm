@@ -3,14 +3,14 @@ use super::{files, head, now, read_line, Out, Target};
 use crate::soul_gateway::{mux_name, Endpoint, Gateway, Input, PaneState};
 use crate::{
     AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, ContextInfo, ContextPart, Ev, Item,
-    ModelChoice, NoteKind, Op, PartKind, Question, QuestionOption, Status, Usage,
+    ModelChoice, NoteKind, Op, PartKind, Question, QuestionOption, Status, TaskRun, Usage,
 };
 use anyhow::{bail, ensure, Context, Result};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::BufRead,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -85,6 +85,7 @@ fn bridge(
                             let result = match frame["event"].as_str() {
                                 Some("chat") => c.stream_event(&mut gw, out, p),
                                 Some("session.message") => c.history(&mut gw, out, Page::Refresh),
+                                Some("workflow.event") => c.task_changed(out, &p["run"]),
                                 _ => Ok(()),
                             };
                             if let Err(err) = result {
@@ -202,7 +203,8 @@ fn refresh(
                     over: None,
                     speed: None,
                     worked: None,
-                    ledger: None,
+                    side: None,
+                    tasks: Tasks::default(),
                     title_due: None,
                 };
                 out.send(&Ev::Binding {
@@ -239,6 +241,7 @@ fn refresh(
                 let menu = next.action(gw, json!({"kind":"models"}))?;
                 next.action_result(menu, out)?;
                 next.context(gw, out, &info)?;
+                next.tasks_listed(out)?;
                 *chat = Some(next);
             }
         }
@@ -335,9 +338,11 @@ struct Chat {
     /// was said after, and the seconds. The speed may come after it, and
     /// it is said again with it.
     worked: Option<(String, String, u64)>,
-    /// A connection of its own for the usage ledger, which one watching a
-    /// terminal may not ask for: opened once, kept.
-    ledger: Option<Gateway>,
+    /// A connection of its own for what one watching a terminal may not
+    /// ask for (the usage ledger, the workflow runs): opened once, kept.
+    side: Option<Gateway>,
+    /// The workflow runs as sent, and the changes held back meanwhile.
+    tasks: Tasks,
     /// When to read the conversation's name again: Soul writes it a while
     /// after the first answer, with a model call of its own.
     title_due: Option<Instant>,
@@ -361,6 +366,139 @@ const JOINED_RUN_AT_MOST: Duration = Duration::from_secs(30 * 60);
 /// How long the phone waits after a turn to read the conversation's name
 /// again.
 const TITLE_AGAIN: Duration = Duration::from_secs(10);
+
+/// How often a workflow run's changes are sent at most: a run of many
+/// agents changes many times a second as their tokens are counted.
+const TASKS_EVERY: Duration = Duration::from_secs(1);
+/// The longest description, result or error of a run, or of one of its
+/// agents, sent: what a phone's sheet has room for.
+const TASK_TEXT: usize = 2000;
+const TASK_NAME: usize = 200;
+
+/// Most snapshots fit in one write. Split oversized batches on run
+/// boundaries first, and an individual large run into mergeable updates.
+fn send_tasks(out: &Out, runs: Vec<TaskRun>, reset: bool, budget: usize) -> Result<()> {
+    let event = Ev::Tasks { runs, reset };
+    let line = serde_json::to_string(&event)?;
+    if line.len() <= budget {
+        return Ok(out.raw(&line)?);
+    }
+    drop(line);
+    let Ev::Tasks { mut runs, .. } = event else { unreachable!() };
+    let tail = if runs.len() > 1 {
+        runs.split_off(runs.len() / 2)
+    } else {
+        let run = runs.first_mut().context("empty task event exceeds line budget")?;
+        // All scalar fields accompany each continuation. Move the lists
+        // out before cloning so the header costs the same for any run.
+        let mut agents = std::mem::take(&mut run.agents);
+        let mut phases = std::mem::take(&mut run.phases);
+        let mut next = run.clone();
+        next.partial = true;
+        next.description.clear();
+        if agents.len() > 1 {
+            next.agents = agents.split_off(agents.len() / 2);
+        } else if phases.len() > 1 {
+            next.phases = phases.split_off(phases.len() / 2);
+            next.append_phases = true;
+        } else {
+            bail!("one workflow entry exceeds the chat line budget");
+        }
+        run.agents = agents;
+        run.phases = phases;
+        vec![next]
+    };
+    send_tasks(out, runs, reset, budget)?;
+    send_tasks(out, tail, false, budget)
+}
+
+/// The workflow runs as sent: when each was last, and its changes since
+/// that wait their turn ([`TASKS_EVERY`]).
+#[derive(Default)]
+struct Tasks {
+    sent: HashMap<String, Instant>,
+    held: HashMap<String, TaskRun>,
+    /// Each live run as the client has it, which the next change of it is
+    /// told against ([`TaskRun::changes_since`]). One that ended is let
+    /// go: it changes no more.
+    shown: HashMap<String, TaskRun>,
+}
+
+impl Tasks {
+    /// What to send of `run` now: the whole of it the first time, then
+    /// what changed since; none when nothing did.
+    fn told(&mut self, run: TaskRun) -> Option<TaskRun> {
+        let update = match self.shown.get(&run.run_id) {
+            Some(before) => run.changes_since(before)?,
+            None => run.clone(),
+        };
+        if run.is_final() {
+            self.shown.remove(&run.run_id);
+        } else {
+            self.shown.insert(run.run_id.clone(), run);
+        }
+        Some(update)
+    }
+
+    /// When the next change held back is due.
+    fn next_due(&self) -> Option<Instant> {
+        self.held
+            .keys()
+            .filter_map(|id| self.sent.get(id))
+            .map(|at| *at + TASKS_EVERY)
+            .min()
+    }
+}
+
+/// A run as Soul's gateway tells it (`WorkflowRunSnapshot`), as a phone is
+/// sent it: without what it does not show (the agents' prompts, the run's
+/// log and script), its words cut to what a sheet has room for.
+fn task_of(run: &Value) -> Option<TaskRun> {
+    let mut run = match TaskRun::deserialize(run) {
+        Ok(run) => run,
+        Err(err) => {
+            log::debug!("agent chat: a Soul workflow run not read: {err}");
+            return None;
+        }
+    };
+    let cut = |text: &mut String, max: usize| {
+        if text.len() > max {
+            let mut end = max;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push('…');
+        }
+    };
+    cut(&mut run.name, TASK_NAME);
+    cut(&mut run.description, TASK_TEXT);
+    for text in [&mut run.result_preview, &mut run.error]
+        .into_iter()
+        .flatten()
+    {
+        cut(text, TASK_TEXT);
+    }
+    for phase in &mut run.phases {
+        cut(&mut phase.title, TASK_NAME);
+        if let Some(detail) = &mut phase.detail {
+            cut(detail, TASK_NAME);
+        }
+    }
+    for agent in &mut run.agents {
+        cut(&mut agent.label, TASK_NAME);
+        for text in [&mut agent.phase, &mut agent.model].into_iter().flatten() {
+            cut(text, TASK_NAME);
+        }
+        for text in [&mut agent.result_preview, &mut agent.error]
+            .into_iter()
+            .flatten()
+        {
+            cut(text, TASK_TEXT);
+        }
+    }
+    Some(run)
+}
 
 /// When a record was kept, in unix seconds: Soul keeps most in seconds and
 /// some in milliseconds. None for one without a believable time.
@@ -624,17 +762,103 @@ impl Chat {
         Ok(())
     }
 
-    /// How long until something is due: the conversation's name read again.
+    /// How long until something is due: the conversation's name read
+    /// again, a workflow run's change held back sent.
     fn until_due(&self) -> Duration {
-        self.title_due.map_or(Duration::from_secs(30), |at| {
-            at.saturating_duration_since(Instant::now())
-        })
+        [self.title_due, self.tasks.next_due()]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(Duration::from_secs(30), |at| {
+                at.saturating_duration_since(Instant::now())
+            })
     }
 
     fn due(&mut self, gw: &mut Gateway, out: &Out) -> Result<()> {
         if self.title_due.is_some_and(|at| at <= Instant::now()) {
             self.title_due = None;
             self.session_changed(gw, out)?;
+        }
+        if self.tasks.next_due().is_some_and(|at| at <= Instant::now()) {
+            let now = Instant::now();
+            let sent = &self.tasks.sent;
+            let due: Vec<String> = self
+                .tasks
+                .held
+                .keys()
+                .filter(|id| sent.get(*id).is_none_or(|at| *at + TASKS_EVERY <= now))
+                .cloned()
+                .collect();
+            let mut runs = Vec::new();
+            for id in due {
+                let update = self.tasks.held.remove(&id).and_then(|run| self.tasks.told(run));
+                if let Some(update) = update {
+                    self.tasks.sent.insert(id, now);
+                    runs.push(update);
+                }
+            }
+            if !runs.is_empty() {
+                send_tasks(out, runs, false, crate::CHAT_LINE_BYTES)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The session's live runs and recent history when the chat opens.
+    /// When Soul does not tell them, the chat is told of none: a client
+    /// opening it again keeps the runs it showed before, and one of them
+    /// may have ended unseen meanwhile, to be shown running for good.
+    fn tasks_listed(&mut self, out: &Out) -> Result<()> {
+        let key = self.pane.session_key.clone();
+        let listed = match self.side("workflows.list", json!({"session_key": key})) {
+            Ok(listed) => listed,
+            Err(err) => {
+                log::debug!("agent chat: Soul workflow runs not read: {err:#}");
+                self.tasks = Tasks::default();
+                return send_tasks(out, Vec::new(), true, crate::CHAT_LINE_BYTES);
+            }
+        };
+        let mut runs: Vec<TaskRun> = listed
+            .as_array()
+            .map(|runs| runs.iter().filter_map(task_of).collect())
+            .unwrap_or_default();
+        crate::retain_recent_tasks(&mut runs);
+        let now = Instant::now();
+        let mut tasks = Tasks::default();
+        for run in &runs {
+            tasks.sent.insert(run.run_id.clone(), now);
+            if !run.is_final() {
+                tasks.shown.insert(run.run_id.clone(), run.clone());
+            }
+        }
+        send_tasks(out, runs, true, crate::CHAT_LINE_BYTES)?;
+        self.tasks = tasks;
+        Ok(())
+    }
+
+    /// A workflow run changed (`workflow.event`): sent now, unless one of
+    /// its changes went out less than [`TASKS_EVERY`] ago -- then held,
+    /// the latest only, until its turn. Its end goes at once. What is sent
+    /// is what changed ([`Tasks::told`]), and nothing when nothing did.
+    fn task_changed(&mut self, out: &Out, run: &Value) -> Result<()> {
+        let Some(run) = task_of(run) else {
+            return Ok(());
+        };
+        let id = run.run_id.clone();
+        let now = Instant::now();
+        let turn = self
+            .tasks
+            .sent
+            .get(&id)
+            .is_none_or(|at| *at + TASKS_EVERY <= now);
+        if turn || run.is_final() {
+            self.tasks.held.remove(&id);
+            if let Some(update) = self.tasks.told(run) {
+                self.tasks.sent.insert(id, now);
+                send_tasks(out, vec![update], false, crate::CHAT_LINE_BYTES)?;
+            }
+        } else {
+            self.tasks.held.insert(id, run);
         }
         Ok(())
     }
@@ -702,27 +926,32 @@ impl Chat {
         Ok(())
     }
 
-    /// The session's tokens so far, from Soul's usage ledger. The ledger
-    /// holds what the gateway has seen since it started. Soul counts cached
-    /// input within input; the phone shows the two apart.
-    fn totals(&mut self) -> Result<Usage> {
-        if self.ledger.is_none() {
-            self.ledger = Some(Gateway::connect(&self.endpoint)?);
+    /// `method` asked on the connection of the bridge's own, for what one
+    /// watching a terminal may not ask: dialled the first time, and again
+    /// after one that failed.
+    fn side(&mut self, method: &str, params: Value) -> Result<Value> {
+        if self.side.is_none() {
+            self.side = Some(Gateway::connect(&self.endpoint)?);
         }
-        let gw = self.ledger.as_mut().expect("ledger connection");
-        let ledger = match gw.call(
-            "usage.ledger",
-            json!({"session_key": self.pane.session_key}),
-        ) {
-            Ok(ledger) => ledger,
+        let gw = self.side.as_mut().expect("side connection");
+        let answer = match gw.call(method, params) {
+            Ok(answer) => answer,
             Err(err) => {
-                // Dialled again the next time.
-                self.ledger = None;
+                self.side = None;
                 return Err(err);
             }
         };
         // Nothing else is asked of this connection: let what it was told go.
         while let Ok(Some(_)) = gw.next(Duration::ZERO) {}
+        Ok(answer)
+    }
+
+    /// The session's tokens so far, from Soul's usage ledger. The ledger
+    /// holds what the gateway has seen since it started. Soul counts cached
+    /// input within input; the phone shows the two apart.
+    fn totals(&mut self) -> Result<Usage> {
+        let key = self.pane.session_key.clone();
+        let ledger = self.side("usage.ledger", json!({"session_key": key}))?;
         let entries = ledger["entries"]
             .as_array()
             .context("invalid Soul usage ledger")?;
@@ -917,6 +1146,9 @@ impl Chat {
                 self.session_changed(gw, out)?;
             }
             Op::Send { .. } => unreachable!("handled at submission"),
+            // Only the terminal connection validates the pane binding. The gateway
+            // supports workflow mutations only on its unrestricted connection.
+            Op::Task { .. } => bail!(crate::WORKFLOW_CONTROLS_UNAVAILABLE),
             Op::Open { path } => {
                 let location = self.action(gw, json!({"kind":"working_directory"}))?;
                 let cwd = PathBuf::from(
@@ -1322,5 +1554,143 @@ mod tests {
             .unwrap(),
             ["Build, then test", "Ship"]
         );
+    }
+
+    #[test]
+    fn a_large_history_stays_within_the_ssh_line_limit() {
+        use std::io::{BufReader, Seek};
+        let mut file = tempfile::tempfile().unwrap();
+        let out = Out::new(Box::new(file.try_clone().unwrap()));
+        let agents: Vec<_> = (0..100).map(|index| crate::TaskAgent {
+            index, result_preview: Some("x".repeat(1800)), ..Default::default()
+        }).collect();
+        let runs = (0..crate::TASKS_KEPT).map(|id| TaskRun {
+            run_id: id.to_string(), status: "completed".into(), agents: agents.clone(), ..Default::default()
+        }).collect();
+        send_tasks(&out, runs, true, crate::CHAT_LINE_BYTES).unwrap();
+        assert!(file.metadata().unwrap().len() > crate::CHAT_LINE_BYTES as u64);
+        file.rewind().unwrap();
+        let mut restored = 0;
+        for (i, line) in BufReader::new(file).lines().enumerate() {
+            let line = line.unwrap();
+            assert!(line.len() <= crate::CHAT_LINE_BYTES);
+            let Ev::Tasks { runs, reset } = serde_json::from_str(&line).unwrap() else { panic!() };
+            assert_eq!(reset, i == 0);
+            for run in runs {
+                assert_eq!(run.run_id, restored.to_string());
+                assert_eq!(run.agents, agents);
+                restored += 1;
+            }
+        }
+        assert_eq!(restored, crate::TASKS_KEPT);
+    }
+
+    #[test]
+    fn split_task_snapshot_and_updates_reassemble_across_reconnects() {
+        use std::io::{Read, Seek};
+        let mut file = tempfile::tempfile().unwrap();
+        let out = Out::new(Box::new(file.try_clone().unwrap()));
+        let mut run = TaskRun {
+            run_id: "large".into(),
+            status: "paused".into(),
+            agents: (0..17).map(|index| crate::TaskAgent {
+                index, label: "\"界".repeat(45), ..Default::default()
+            }).collect(),
+            phases: (0..24).map(|i| crate::TaskPhase {
+                title: i.to_string(), detail: Some("\\中文".repeat(8))
+            }).collect(),
+            ..Default::default()
+        };
+        let old = TaskRun { run_id: "history".into(), status: "completed".into(), ..Default::default() };
+        let budget = 800;
+        send_tasks(&out, vec![old.clone(), run.clone()], true, budget).unwrap();
+        let before = run.clone();
+        for agent in &mut run.agents { agent.status = "completed".into(); }
+        send_tasks(&out, vec![run.changes_since(&before).unwrap()], false, budget).unwrap();
+        file.rewind().unwrap();
+        let mut buffer = String::new();
+        file.read_to_string(&mut buffer).unwrap();
+        let events: Vec<_> = buffer.lines().map(|line| {
+            assert!(line.len() <= budget);
+            let Ev::Tasks { runs, reset } = serde_json::from_str(line).unwrap() else { panic!() };
+            (runs, reset)
+        }).collect();
+        assert!(events.len() > 3);
+        assert!(events[0].1 && events.iter().skip(1).all(|(_, reset)| !reset));
+        let mut shown = HashMap::new();
+        // A new initial reset must also recover from an interrupted batch.
+        for (runs, reset) in events.iter().take(2).chain(&events) {
+            if *reset { shown.clear(); }
+            for r in runs {
+                shown.entry(r.run_id.clone()).and_modify(|v: &mut TaskRun| v.merge(r.clone())).or_insert_with(|| r.clone());
+            }
+        }
+        assert_eq!(shown["large"], run);
+        assert_eq!(shown["history"], old);
+    }
+
+    #[test]
+    fn a_workflow_run_goes_to_the_phone_without_its_prompts_and_cut_to_size() {
+        let long = "é".repeat(TASK_TEXT);
+        let run = json!({
+            "run_id": "wf_1", "session_key": "s", "name": "thinkterm-web-review",
+            "description": "Multi-dimension review", "status": "running",
+            "phases": [{"title": "Review"}, {"title": "Verify", "detail": "each finding"}],
+            "agents": [{
+                "index": 0, "label": "review:reconnect", "phase": "Review", "status": "completed",
+                "prompt": "a very long prompt", "model": "m", "work_id": "w", "attempt": 1,
+                "tokens": 192000, "tool_calls": 12, "started_at_ms": 1, "finished_at_ms": 2,
+                "result_preview": long,
+            }],
+            "logs": ["a", "b"], "started_at_ms": 1, "script_path": "/tmp/s.js", "output_tokens": 5,
+        });
+        let task = task_of(&run).unwrap();
+        assert_eq!(
+            (task.run_id.as_str(), task.status.as_str()),
+            ("wf_1", "running")
+        );
+        assert_eq!(task.phases[1].detail.as_deref(), Some("each finding"));
+        let agent = &task.agents[0];
+        assert_eq!(
+            (agent.tokens, agent.tool_calls, agent.phase.as_deref()),
+            (Some(192_000), 12, Some("Review"))
+        );
+        let preview = agent.result_preview.as_deref().unwrap();
+        assert!(preview.len() <= TASK_TEXT + '…'.len_utf8() && preview.ends_with('…'));
+        let sent = serde_json::to_string(&Ev::Tasks {
+            runs: vec![task],
+            reset: false,
+        })
+        .unwrap();
+        for gone in ["prompt", "logs", "script_path", "work_id", "session_key"] {
+            assert!(!sent.contains(gone), "{gone} went along: {sent}");
+        }
+        assert!(task_of(&json!({"run_id": "wf_2"})).is_none(), "not a run");
+    }
+
+    #[test]
+    fn a_run_is_told_whole_once_then_as_its_changes_and_let_go_as_it_ends() {
+        let run = |status: &str, tokens: u64| TaskRun {
+            run_id: "wf".into(),
+            status: status.into(),
+            agents: vec![crate::TaskAgent {
+                index: 0,
+                status: "running".into(),
+                tokens: Some(tokens),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut tasks = Tasks::default();
+        assert!(!tasks.told(run("running", 1)).unwrap().partial);
+        assert!(tasks.told(run("running", 1)).is_none(), "nothing changed");
+        let next = tasks.told(run("running", 2)).unwrap();
+        assert!(next.partial && next.agents.len() == 1);
+        let end = tasks.told(run("completed", 2)).unwrap();
+        assert!(end.partial && end.agents.is_empty() && end.status == "completed");
+        assert!(tasks.shown.is_empty(), "an ended run is let go");
+        // Told again after that, it goes whole.
+        assert!(!tasks.told(run("completed", 2)).unwrap().partial);
+        assert!(tasks.shown.is_empty());
     }
 }

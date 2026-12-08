@@ -2342,3 +2342,44 @@ chat-reloaded = { $agent } a rechargé ses extensions, compétences et prompts.
 chat-edit-failed = Impossible de modifier { $file }
 chat-edit-failed-files = Impossible de modifier { $count } fichiers
 chat-open-terminal = Ouvrir le terminal
+tasks-title = Tâches en arrière-plan
+tasks-line-running = { $count ->
+        [one] 1 tâche en arrière-plan en cours
+       *[other] { $count } tâches en arrière-plan en cours
+    }
+tasks-line-finished = { $count ->
+        [one] 1 tâche en arrière-plan terminée
+       *[other] { $count } tâches en arrière-plan terminées
+    }
+tasks-line-paused = { $count ->
+        [one] 1 tâche en arrière-plan en pause
+       *[other] { $count } tâches en arrière-plan en pause
+    }
+tasks-running = En cours
+tasks-finished = Terminées { $count }
+tasks-empty = Rien ne tourne en arrière-plan.
+tasks-kind-workflow = Workflow
+tasks-agents = { $count ->
+        [one] 1 agent
+       *[other] { $count } agents
+    }
+tasks-tokens = { $tokens } jetons
+tasks-phases = Phases
+tasks-agent = Agent
+tasks-tokens-heading = Jetons
+tasks-time = Durée
+tasks-agents-heading = Agents
+tasks-other-agents = Autres agents
+tasks-state-waiting = En attente
+tasks-state-running = En cours
+tasks-state-paused = En pause
+tasks-state-completed = Terminé
+tasks-state-failed = Échec
+tasks-state-skipped = Ignoré
+tasks-state-stopped = Arrêté
+tasks-model = Modèle
+tasks-try = Essai
+tasks-tool-calls = Appels d'outils
+tasks-cached = Résultat d'une exécution précédente
+tasks-result = Résultat
+tasks-error = Erreur

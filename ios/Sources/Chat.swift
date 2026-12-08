@@ -47,6 +47,8 @@ struct ChatState: Decodable {
     var times: [String: Int64]?
     /// The replies still being written, by row id.
     var writing: [String]?
+    /// The line that opens the background tasks; nil while there are none.
+    var tasks: ChatTasksLine?
 }
 
 /// The subscription changes on every open, including a return to the same pane.
@@ -734,6 +736,8 @@ struct ChatPage: View {
     @State private var subtasks = ""
     /// Every sub-task, risen from the bottom; shut when they run out.
     @State private var showSubtasks = false
+    /// Every background task, risen from the bottom.
+    @State private var showTasks = false
     /// The chat's text size is one of its settings.
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var scheme
@@ -785,6 +789,12 @@ struct ChatPage: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+        }
+        .sheet(isPresented: $showTasks) {
+            TasksSheet(model: model, revision: feed.tasksRevision)
+                .performancePage(.subtasks)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .onReceive(model.$agents) { agents in noteSubtasks(agents, pane: feed.chat?.pane) }
         .onChange(of: chat?.pane) { _, pane in noteSubtasks(model.agents, pane: pane) }
@@ -934,6 +944,9 @@ struct ChatPage: View {
                 }
                 if !subtasks.isEmpty {
                     SubtasksLine(summary: subtasks) { showSubtasks = true }
+                }
+                if let tasks = feed.tasksShown {
+                    TasksLineView(line: tasks) { showTasks = true }
                 }
                 Color.clear.frame(height: 1)
             }

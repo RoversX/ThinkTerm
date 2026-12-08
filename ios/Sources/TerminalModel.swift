@@ -1023,6 +1023,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 self.chatFeed.snapshot = snapshot
                 PerformanceHistory.shared.chatApplied(previous: previous, next: snapshot.value, reply: false)
             }
+        case "chat_tasks":
+            guard let pushed = ViewJSON.decode(ChatTasksPublished.self, value) else { return }
+            DispatchQueue.main.async {
+                guard pushed.subscription == self.chatSubscription, self.chatWith?.pane == pushed.pane else { return }
+                self.chatFeed.pushedTasks = pushed
+            }
         case "chat_reply":
             let update = ViewJSON.decode(ChatPublication<ChatReplyUpdate>.self, value)
             DispatchQueue.main.async {
@@ -1274,7 +1280,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// only when the chat changes.
     final class ChatFeed: ObservableObject {
         @Published fileprivate(set) var with: ChatTarget?
-        @Published fileprivate(set) var snapshot: ChatPublication<ChatState>?
+        @Published fileprivate(set) var snapshot: ChatPublication<ChatState>? {
+            didSet { noteTasks() }
+        }
         var chat: ChatState? { snapshot?.value }
         @Published fileprivate(set) var submitting = false
         @Published fileprivate(set) var files: [ChatFile] = []
@@ -1289,6 +1297,40 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         @Published fileprivate(set) var shownLate: Set<String> = []
         /// The file in the sheet over the chat.
         @Published var fileOpen: ChatFileOpen?
+        /// The background tasks' line as last published alone
+        /// ("chat_tasks"), between the chat's snapshots. Not watched as it
+        /// is: while a run works it changes every second.
+        fileprivate(set) var pushedTasks: ChatTasksPublished? {
+            didSet { noteTasks() }
+        }
+        /// The background tasks' line: the snapshot's, or the one published
+        /// since when it is newer.
+        var tasks: ChatTasksLine? {
+            let shown = chat?.tasks
+            guard let pushed = pushedTasks, pushed.subscription == snapshot?.subscription,
+                  pushed.binding == chat?.binding, pushed.revision >= (shown?.revision ?? 0) else { return shown }
+            return pushed.tasks
+        }
+        /// What the line says: published only when that changes, so the
+        /// chat page is not drawn again for each change of the tasks.
+        @Published private(set) var tasksShown: TasksLineShown?
+        /// The tasks' revision, for their sheet alone to watch.
+        let tasksRevision = TasksRevision()
+
+        private func noteTasks() {
+            let line = tasks
+            let shown = line.map { TasksLineShown(label: $0.label, running: $0.running) }
+            if shown != tasksShown { tasksShown = shown }
+            let revision = line?.revision ?? 0
+            if revision != tasksRevision.value { tasksRevision.value = revision }
+        }
+    }
+
+    /// The background tasks' revision (`ChatTasksLine.revision`), apart
+    /// from the chat: their sheet is read again as it changes, and nothing
+    /// else is drawn again for it.
+    final class TasksRevision: ObservableObject {
+        @Published fileprivate(set) var value: UInt64 = 0
     }
 
     /// The file the sheet over the chat shows, by its path.
@@ -1630,6 +1672,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Send again what was said as the user row `id` and did not go.
     func chatResend(_ id: String) { core.chatResendBound(id: id, binding: chatFeed.chat?.binding) }
     func chatOlder() { core.chatOlder() }
+    /// The chat's background tasks, as their sheet shows them now.
+    func tasksPage() -> TasksPage? { ViewJSON.decode(TasksPage.self, core.view(name: "tasks")) }
+    /// One agent of run `run`, as its own page shows it; nil when it is gone.
+    func taskAgentPage(run: String, index: Int) -> TaskAgentDetail? {
+        ViewJSON.decode(TaskAgentDetail.self, core.view(name: "task_agent:\(index):\(run)"))
+    }
     /// The chat's problem's action. Try again with the connection down
     /// dials it again, as the terminal's own Retry does: the chat says it
     /// is reconnecting meanwhile and opens again once it is up. Its channel
