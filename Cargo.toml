@@ -315,7 +315,7 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = ["
 objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
-openssl = "0.10.57"
+openssl = "0.10.82"
 ordered-float = {version="4.1", default-features=false}
 parking_lot = "0.12"
 passfd = "0.1.6"
@@ -473,6 +473,10 @@ varbincode = {path="deps/varbincode", version="0.1.0"}
 # 0.11.4: hybrid post-quantum key exchange for the desktop's SSH, and the
 # security fixes since. libssh is unmodified; see deps/libssh-rs-sys/PATCHES.txt.
 libssh-rs-sys = {path="deps/libssh-rs-sys", version="0.2.8"}
+# Vendored to build OpenSSL 3.5.10, the newest of the 3.5 long-term support
+# line, where openssl-src stopped at 3.5.5: the OpenSSL Windows, macOS and the
+# old-glibc server carry. OpenSSL is unmodified; see deps/openssl-src/PATCHES.txt.
+openssl-src = {path="deps/openssl-src", version="300.5.10"}
 # Vendored to list every peer in the tailnet (Device::peers), which upstream
 # only offers as lookups by name or address, so that a forward to an actor
 # that is gone is an error rather than a panic, so that a DERP region's
