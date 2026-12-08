@@ -127,13 +127,12 @@ impl BuiltinGlyph {
     }
 
     /// How big the mark is drawn against the others: a narrow one reads as
-    /// small at their size. Soul's carries its own ring and figure: at the
-    /// usual size the figure is lost, and much bigger its ring covers the
-    /// light circle around it.
+    /// small at their size. Soul's square spans 84% of the card, its flame
+    /// placed in it as drawn on the card, a little above the centre.
     pub fn scale(self) -> f32 {
         match self {
             Self::Homebrew => 68.0 / 56.0,
-            Self::Soul => 72.0 / 56.0,
+            Self::Soul => 84.0 / 56.0,
             _ => 1.0,
         }
     }
@@ -417,10 +416,10 @@ pub const BUILTIN_CARDS: &[BuiltinCard] = &[
         id: "soul",
         name: "Soul",
         glyph: BuiltinGlyph::Soul,
-        // The light circle other cards use, the mark in Soul's orange: the
-        // middle of its orange-to-red backdrop.
-        circle: PAPER,
-        glyph_color: Rgb(0xFF, 0x47, 0x0E),
+        // A white flame on Soul's orange, the middle of its orange-to-red
+        // backdrop.
+        circle: Rgb(0xFF, 0x47, 0x0E),
+        glyph_color: WHITE,
         agents: &["soul"],
         programs: &["soul"],
     },

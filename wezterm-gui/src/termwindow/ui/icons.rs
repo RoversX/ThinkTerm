@@ -175,8 +175,6 @@ pub enum SvgIcon {
     AgentKimi,
     AgentOpenCode,
     AgentPi,
-    // Soul's mark, the tab icon card's glyph without its circle.
-    AgentSoul,
     // VS Code's mark, from the Material Icon Theme's file icons. Its own
     // blue is ignored like any glyph's colour: it takes the caller's tint.
     VsCode,
@@ -502,7 +500,6 @@ impl SvgIcon {
                 include_bytes!("../../../../third_party/lobe-icons/opencode.svg")
             }
             Self::AgentPi => include_bytes!("../../../../third_party/lobe-icons/pi.svg"),
-            Self::AgentSoul => include_bytes!("../../../../thinkterm-tab-icons/glyphs/soul.svg"),
             Self::Cmux => include_bytes!("../../../../assets/ui/cmux.svg"),
             Self::VsCode => {
                 include_bytes!("../../../../third_party/material-icon-theme/icons/vscode.svg")
@@ -646,6 +643,8 @@ pub enum BrandIcon {
     AgentClaude,
     AgentCopilot,
     AgentKimi,
+    // Soul's flame, the tab icon card's glyph cropped to itself, in its orange.
+    AgentSoul,
     Alpine,
     Android,
     Anthropic,
@@ -694,6 +693,9 @@ impl BrandIcon {
             }
             Self::AgentKimi => {
                 include_bytes!("../../../../third_party/lobe-icons/kimi-color.svg")
+            }
+            Self::AgentSoul => {
+                include_bytes!("../../../../thinkterm-tab-icons/glyphs/soul-mark.svg")
             }
             Self::Alpine => {
                 include_bytes!("../../../../third_party/simple-icons/icons/alpinelinux.svg")
@@ -745,7 +747,12 @@ impl BrandIcon {
     fn has_embedded_color(self) -> bool {
         matches!(
             self,
-            Self::AgentClaude | Self::AgentCopilot | Self::AgentKimi | Self::Herdr | Self::WezTerm
+            Self::AgentClaude
+                | Self::AgentCopilot
+                | Self::AgentKimi
+                | Self::AgentSoul
+                | Self::Herdr
+                | Self::WezTerm
         )
     }
 
@@ -757,6 +764,7 @@ impl BrandIcon {
             Self::AgentClaude => (0xD9, 0x77, 0x57),
             Self::AgentCopilot => (0x24, 0x96, 0xED),
             Self::AgentKimi => (0x17, 0x83, 0xFF),
+            Self::AgentSoul => (0xFF, 0x47, 0x0E),
             Self::Alpine => (0x0D, 0x59, 0x7F),
             Self::Android => (0x3D, 0xDC, 0x84),
             Self::Anthropic => (0x19, 0x19, 0x19),
@@ -1319,7 +1327,6 @@ mod tests {
             SvgIcon::AgentKimi,
             SvgIcon::AgentOpenCode,
             SvgIcon::AgentPi,
-            SvgIcon::AgentSoul,
             SvgIcon::VsCode,
             SvgIcon::Cmux,
         ] {
@@ -1341,12 +1348,13 @@ mod tests {
     #[test]
     fn brand_icons_rasterize() {
         for icon in [
-            // These three take the embedded-color path, where a stray
+            // These four take the embedded-color path, where a stray
             // fill injection would be a hard usvg parse error rather than
             // a cosmetic bug — see BrandIcon::has_embedded_color.
             BrandIcon::AgentClaude,
             BrandIcon::AgentCopilot,
             BrandIcon::AgentKimi,
+            BrandIcon::AgentSoul,
             BrandIcon::Alpine,
             BrandIcon::Android,
             BrandIcon::Anthropic,

@@ -483,12 +483,13 @@ pub(crate) enum AgentIcon {
 /// `agent_id` is not a closed set — a native contract or a user manifest
 /// can name any agent — so callers must have a fallback glyph rather than
 /// assuming a mark exists. OMP has no logo; a fork of Pi, it borrows Pi's.
-/// Soul's is its own, the glyph its tab icon card wears.
+/// Soul's is its own: the flame its tab icon card wears, cropped to itself
+/// and in Soul's orange, which reads on both themes.
 ///
 /// Colored marks are only used where they read on both themes. Kimi's
 /// colored mark is a white glyph with a blue dot: fine on dark chrome,
 /// all but invisible on light, so it drops to its monochrome form there.
-/// Cursor, Devin, Grok, OpenCode, Pi, Soul and OpenAI (Codex) are drawn in
+/// Cursor, Devin, Grok, OpenCode, Pi and OpenAI (Codex) are drawn in
 /// their monochrome form: their logos are monochrome by design, or (Devin)
 /// read best that way beside the others.
 pub(crate) fn brand_icon(agent_id: &str, appearance: Appearance) -> Option<AgentIcon> {
@@ -508,7 +509,7 @@ pub(crate) fn brand_icon(agent_id: &str, appearance: Appearance) -> Option<Agent
         "grok" => AgentIcon::Mono(SvgIcon::AgentGrok),
         "opencode" => AgentIcon::Mono(SvgIcon::AgentOpenCode),
         "pi" | "omp" => AgentIcon::Mono(SvgIcon::AgentPi),
-        "soul" => AgentIcon::Mono(SvgIcon::AgentSoul),
+        "soul" => AgentIcon::Color(BrandIcon::AgentSoul),
         _ => return None,
     })
 }
@@ -951,9 +952,9 @@ mod tests {
             brand_icon("kimi", Appearance::Light),
             Some(AgentIcon::Mono(_))
         ));
-        // Claude and Copilot read on both, so they stay in color.
+        // Claude, Copilot and Soul read on both, so they stay in color.
         for appearance in [Appearance::Dark, Appearance::Light] {
-            for id in ["claude", "copilot"] {
+            for id in ["claude", "copilot", "soul"] {
                 assert!(
                     matches!(brand_icon(id, appearance), Some(AgentIcon::Color(_))),
                     "{id} should stay colored in {appearance:?}"
