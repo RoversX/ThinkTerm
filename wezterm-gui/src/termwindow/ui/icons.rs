@@ -138,6 +138,8 @@ pub enum SvgIcon {
     LaptopOff,
     ServerOff,
     KeyRound,
+    /// A new random password.
+    Dices,
     LogOut,
     Monitor,
     Mic,
@@ -467,6 +469,7 @@ impl SvgIcon {
                 include_bytes!("../../../../third_party/lucide/icons/server-off.svg")
             }
             Self::KeyRound => include_bytes!("../../../../third_party/lucide/icons/key-round.svg"),
+            Self::Dices => include_bytes!("../../../../third_party/lucide/icons/dices.svg"),
             Self::LogOut => include_bytes!("../../../../third_party/lucide/icons/log-out.svg"),
             Self::Monitor => include_bytes!("../../../../third_party/lucide/icons/monitor.svg"),
             Self::Mic => include_bytes!("../../../../third_party/lucide/icons/mic.svg"),

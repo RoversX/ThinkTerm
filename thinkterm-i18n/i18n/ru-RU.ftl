@@ -808,6 +808,7 @@ ssh-load-security-keys = Загрузить ключи с ключа безоп�
 sk-card-for-host = Вход на { $host } · { $key }
 sk-card-cancel = Отмена
 sk-card-ok = OK
+ssh-create-key-file = Новый файл ключа
 ssh-create-security-key = Новый ключ на ключе безопасности…
 sk-card-create-insert-detail = Тот, на котором создать новый SSH-ключ
 sk-card-create-touch-detail = Коснитесь { $device }, чтобы создать новый SSH-ключ

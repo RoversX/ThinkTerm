@@ -25,10 +25,10 @@ use crate::termwindow::TermWindow;
 use crate::ui::{
     apply_wheel, card_grid, card_is_warm, card_rect, char_index_for_x, contains, draw_button,
     draw_button_on_layer, draw_icon_button, draw_scrollbar, draw_text_input,
-    draw_text_input_on_layer, draw_toggle, rect, row_visible, shared_grid_columns, ButtonSpec,
-    ButtonVariant, CardGrid, ControlState, DrawContext, EditModifiers, InputCaret,
-    InteractionState, RowAlign, ScrollState, TextInputSpec, TextInputState, UiContext, UiPalette,
-    UiTokens, WidgetKind,
+    draw_text_input_on_layer, draw_toggle, grid_columns, justified_row_width, rect, row_visible,
+    shared_grid_columns, ButtonSpec, ButtonVariant, CardGrid, ControlState, DrawContext,
+    EditModifiers, InputCaret, InteractionState, RowAlign, ScrollState, TextInputSpec,
+    TextInputState, UiContext, UiPalette, UiTokens, WidgetKind,
 };
 use crate::utilsprites::RenderMetrics;
 use crate::workspace_threads;
@@ -95,6 +95,74 @@ fn ssh_options_from_rows(
         .collect()
 }
 
+/// The widest a host card may be. Once some group has a card for every
+/// column the width holds, the cards fill the row: a column is only added
+/// once each card can be `minimum` wide, so a cap below twice that would
+/// leave a strip at the right of every full row at most widths -- the page
+/// looking cut short. Only when no group can fill a row are the cards held
+/// to `cap`, and what is left over stays empty.
+fn card_width_cap(counts: &[usize], content_w: f32, minimum: f32, gap: f32, cap: f32) -> f32 {
+    let fits = grid_columns(content_w, minimum, gap, MAX_CARD_COLUMNS);
+    let fullest = counts.iter().copied().max().unwrap_or(0);
+    if fullest >= fits {
+        content_w
+    } else {
+        cap
+    }
+}
+
+/// Where buttons `widths` wide go in rows `inner` wide, `spacing` apart
+/// both ways, each `height` tall: their offsets, in order, and the height
+/// of them all. One wider than a row still gets a row of its own.
+fn flow_row(widths: &[f32], inner: f32, spacing: f32, height: f32) -> (Vec<(f32, f32)>, f32) {
+    let mut spots = Vec::with_capacity(widths.len());
+    let (mut x, mut y) = (0.0_f32, 0.0_f32);
+    for &width in widths {
+        if x > 0.0 && x + width > inner {
+            x = 0.0;
+            y += height + spacing;
+        }
+        spots.push((x, y));
+        x += width + spacing;
+    }
+    let total = if widths.is_empty() { 0.0 } else { y + height };
+    (spots, total)
+}
+
+/// A new password for a server being set up: four groups of five letters
+/// and digits, joined by dashes, with at least one capital, one small
+/// letter and one digit, as consoles that ask for a password want. Look-
+/// alikes (0 and O, 1, l and I) are left out, for one read off a screen.
+/// None only when the system has no randomness to give.
+fn generate_password() -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    // The largest multiple of the alphabet's size a byte holds: bytes from
+    // it up are skipped, so each letter is as likely as any other.
+    let limit = (256 / ALPHABET.len() * ALPHABET.len()) as u8;
+    loop {
+        let mut chars = Vec::with_capacity(20);
+        while chars.len() < 20 {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).ok()?;
+            chars.extend(
+                bytes
+                    .iter()
+                    .filter(|b| **b < limit)
+                    .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)
+                    .take(20 - chars.len()),
+            );
+        }
+        let has = |test: fn(&char) -> bool| chars.iter().any(test);
+        if has(char::is_ascii_uppercase)
+            && has(char::is_ascii_lowercase)
+            && has(char::is_ascii_digit)
+        {
+            let groups: Vec<String> = chars.chunks(5).map(|g| g.iter().collect()).collect();
+            return Some(groups.join("-"));
+        }
+    }
+}
+
 fn text_input_with(text: String) -> TextInputState {
     let mut input = TextInputState::new();
     input.set_text_end(text);
@@ -143,9 +211,9 @@ const INSPECTOR_MIN_W: f32 = 480.0;
 const INSPECTOR_MAX_W: f32 = 1200.0;
 const INSPECTOR_GAP: f32 = 20.0;
 const CARD_MIN_W: f32 = 420.0;
-/// How wide a card may grow before the grid adds another column. Generous
-/// on purpose: cap it too low and a full row ends up narrower than the page,
-/// which is how a grid ends up with a margin it never asked for.
+/// How wide a card may grow while no group has enough cards to fill a row
+/// (see `card_width_cap`): two hosts on a wide window stay cards, rather
+/// than bars across the page.
 const CARD_MAX_W: f32 = 560.0;
 const CARD_GAP: f32 = 18.0;
 const CARD_RADIUS: f32 = 36.0;
@@ -240,6 +308,12 @@ enum SshViewAction {
     /// The Files panel connects to the host by itself.
     ToggleFilesAutoConnect,
     RevealPassword,
+    /// Fill the password field with a new random password, shown: for a
+    /// server being set up, whose console asks for one. The person copies
+    /// it from the field when they want it elsewhere.
+    GeneratePassword,
+    /// Make a new key file on this computer, for this host.
+    CreateKeyFile,
     /// Make a new SSH key on a security key, for this host.
     CreateSecurityKey,
     /// Read the SSH keys a security key keeps, for this host.
@@ -621,9 +695,20 @@ struct HostForm {
     /// way the host itself never goes; it is not saved until a network is
     /// picked here.
     route_error: Option<String>,
+    /// The password the generator put in the field: while the field holds
+    /// it (or nothing), the generator may replace it. A password typed or
+    /// saved is not one a click beside the eye should take away.
+    generated_password: Option<String>,
 }
 
 impl HostForm {
+    /// Whether the password generator is offered: over an empty field, or
+    /// one that holds what it made.
+    fn may_generate_password(&self) -> bool {
+        let text = self.fields[FIELD_PASSWORD].text();
+        text.is_empty() || self.generated_password.as_deref() == Some(text)
+    }
+
     fn apply_selected_key(&mut self) -> bool {
         let Some(path) = self.selected_key.lock().take() else {
             return false;
@@ -1027,6 +1112,7 @@ impl SshHostsView {
             jump_host,
             error: None,
             route_error: None,
+            generated_password: None,
         });
         self.focus = Focus::Field(FIELD_HOST);
         self.reset_form_scroll();
@@ -1532,6 +1618,33 @@ impl SshHostsView {
             }
             SshViewAction::RevealPassword => {
                 self.password_visible = !self.password_visible;
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::GeneratePassword => {
+                let Some(form) = self
+                    .form
+                    .as_mut()
+                    .filter(|form| form.may_generate_password())
+                else {
+                    return ContentViewResponse::Redraw;
+                };
+                let Some(password) = generate_password() else {
+                    return ContentViewResponse::Redraw;
+                };
+                // Shown, so it can be read, and copied by hand for the
+                // server's console.
+                form.fields[FIELD_PASSWORD] = text_input_with(password.clone());
+                form.generated_password = Some(password);
+                self.password_visible = true;
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::CreateKeyFile => {
+                if let Some(form) = &self.form {
+                    crate::security_key_prompt::create_file_key(
+                        self.form_host_label(),
+                        form.selected_key.clone(),
+                    );
+                }
                 ContentViewResponse::Redraw
             }
             SshViewAction::CreateSecurityKey => {
@@ -3263,12 +3376,24 @@ impl SshHostsView {
         let gap = ctx.px(CARD_GAP);
         let card_h = Self::card_height(ctx);
         let header_h = ctx.px(GROUP_HEADER_H);
-        let max_w = ctx.px(CARD_MAX_W);
+        let max_w = card_width_cap(
+            &counts,
+            content_w,
+            ctx.px(CARD_MIN_W),
+            gap,
+            ctx.px(CARD_MAX_W),
+        );
 
         let own_grid = card_grid(own.len(), content_w, columns, max_w, gap, card_h);
         let tailnet_grid = card_grid(machines, content_w, columns, max_w, gap, card_h);
         let wireguard_grid = card_grid(tunnel_cards, content_w, columns, max_w, gap, card_h);
         let system_grid = card_grid(system.len(), content_w, columns, max_w, gap, card_h);
+        // Where the cards' right edge falls. The groups share one column
+        // count and card width, so one grid says it for all of them. A
+        // caption over cards ends here, or the Tailscale state and gear --
+        // the WireGuard import too -- sit out in the slack beside a column
+        // of width-capped cards.
+        let cards_w = justified_row_width(own_grid, content_w, gap);
 
         let title_gap = ctx.px(GROUP_TITLE_GAP);
         let caption_h = if grouped { header_h + title_gap } else { 0.0 };
@@ -3380,7 +3505,7 @@ impl SshHostsView {
                     None,
                     content_x,
                     y,
-                    content_w,
+                    cards_w,
                     0.0,
                     viewport,
                 )?;
@@ -3418,6 +3543,12 @@ impl SshHostsView {
                 }
             };
             let status_w = self.tailnet_status_width(ctx, font, tailnet);
+            // Over a notice, which spans the page, the caption does too.
+            let header_w = if tailnet_notice.is_some() {
+                content_w
+            } else {
+                cards_w
+            };
             self.paint_group_header(
                 section_ctx,
                 layers,
@@ -3427,12 +3558,12 @@ impl SshHostsView {
                 Some((SshViewAction::ToggleTailnetGroup, !self.tailnet.collapsed)),
                 content_x,
                 y,
-                content_w,
+                header_w,
                 status_w,
                 viewport,
             )?;
             self.paint_tailnet_status(
-                ctx, layers, font, palette, tailnet, content_x, y, content_w, viewport,
+                ctx, layers, font, palette, tailnet, content_x, y, header_w, viewport,
             )?;
             y += header_h + title_gap;
             if !self.tailnet.collapsed {
@@ -3487,6 +3618,14 @@ impl SshHostsView {
             let glyph = ctx.px(22.0);
             let import_w =
                 glyph + ctx.px(6.0) + ctx.measure_text_width(font, &import) + ctx.px(20.0);
+            // Over a notice, which spans the page, the caption does too.
+            let header_w = if !self.wireguard.collapsed
+                && (wireguard_notice.is_some() || wireguard_invite.is_some())
+            {
+                content_w
+            } else {
+                cards_w
+            };
             self.paint_group_header(
                 section_ctx,
                 layers,
@@ -3499,14 +3638,14 @@ impl SshHostsView {
                 )),
                 content_x,
                 y,
-                content_w,
+                header_w,
                 import_w + ctx.px(10.0),
                 viewport,
             )?;
             if row_visible(y, header_h, viewport) {
                 let widgets_start = self.widgets.len();
                 let action = SshViewAction::ImportWireguard;
-                let hit = rect(content_x + content_w - import_w, y, import_w, header_h);
+                let hit = rect(content_x + header_w - import_w, y, import_w, header_h);
                 self.widgets.push(hit, WidgetKind::Button, action);
                 let hovered = self.button_state(action) != ControlState::Normal;
                 if hovered {
@@ -3618,7 +3757,7 @@ impl SshHostsView {
                 )),
                 content_x,
                 y,
-                content_w,
+                cards_w,
                 0.0,
                 viewport,
             )?;
@@ -4855,6 +4994,7 @@ impl SshHostsView {
         let fields = form.fields.clone();
         let options = form.options.clone();
         let password_visible = self.password_visible;
+        let may_generate = form.may_generate_password();
 
         self.form_area = area;
 
@@ -5332,20 +5472,24 @@ impl SshHostsView {
             y += mode_h + card_gap;
 
             // ---- Authentication
-            // The identity file field, with the buttons that make a key on a
-            // security key, and read the keys one keeps, under it: side by
-            // side where they fit, else one under the other.
+            // The identity file field, with the buttons that make a key file
+            // here, make a key on a security key, and read the keys one
+            // keeps, under it: in a row while they fit, else on the next.
             let create_h = ctx.px(INPUT_H) * 0.8;
-            let create_label = crate::i18n::tr("ssh-create-security-key");
-            let load_label = crate::i18n::tr("ssh-load-security-keys");
-            let create_w = (ctx.measure_text_width(font, &create_label) + ctx.px(56.0)).min(inner);
-            let load_w = (ctx.measure_text_width(font, &load_label) + ctx.px(56.0)).min(inner);
-            let side_by_side = create_w + gap * 0.5 + load_w <= inner;
-            let key_buttons_h = if side_by_side {
-                create_h
-            } else {
-                create_h * 2.0 + gap * 0.5
-            };
+            let key_buttons: Vec<(String, SshViewAction)> = [
+                ("ssh-create-key-file", SshViewAction::CreateKeyFile),
+                ("ssh-create-security-key", SshViewAction::CreateSecurityKey),
+                ("ssh-load-security-keys", SshViewAction::LoadSecurityKeys),
+            ]
+            .iter()
+            .map(|(id, action)| (crate::i18n::tr(id), *action))
+            .collect();
+            let key_button_widths: Vec<f32> = key_buttons
+                .iter()
+                .map(|(label, _)| (ctx.measure_text_width(font, label) + ctx.px(56.0)).min(inner))
+                .collect();
+            let (key_button_spots, key_buttons_h) =
+                flow_row(&key_button_widths, inner, gap * 0.5, create_h);
             // How the host was last signed in to, under them: labelled as
             // the fields are, though nothing here can be typed into.
             let last_login = editing
@@ -5369,8 +5513,11 @@ impl SshHostsView {
             )?;
             let raw_password = fields[FIELD_PASSWORD].text().to_string();
             let masked = "•".repeat(raw_password.chars().count());
+            // After the field, the generator while it may be used, then
+            // the eye at the end.
             let eye = ctx.px(INPUT_H);
-            let password_w = (inner - eye - ctx.px(8.0)).max(0.0);
+            let buttons = if may_generate { 2.0 } else { 1.0 };
+            let password_w = (inner - (eye + ctx.px(8.0)) * buttons).max(0.0);
             self.paint_field(
                 ctx,
                 &mut body_layers,
@@ -5389,13 +5536,27 @@ impl SshHostsView {
                 fy,
                 password_w,
             )?;
+            if may_generate {
+                draw_icon_button(
+                    ctx,
+                    &mut body_layers,
+                    &mut self.widgets,
+                    &self.interaction,
+                    palette,
+                    x + pad + password_w + ctx.px(8.0),
+                    fy + line_h + ctx.px(LABEL_GAP),
+                    eye,
+                    SvgIcon::Dices,
+                    SshViewAction::GeneratePassword,
+                )?;
+            }
             draw_icon_button(
                 ctx,
                 &mut body_layers,
                 &mut self.widgets,
                 &self.interaction,
                 palette,
-                x + pad + password_w + ctx.px(8.0),
+                x + pad + inner - eye,
                 fy + line_h + ctx.px(LABEL_GAP),
                 eye,
                 if password_visible {
@@ -5427,25 +5588,13 @@ impl SshHostsView {
                 inner,
             )?;
             let buttons_y = fy + field_h + gap * 0.5;
-            let (load_x, load_y) = if side_by_side {
-                (x + pad + create_w + gap * 0.5, buttons_y)
-            } else {
-                (x + pad, buttons_y + create_h + gap * 0.5)
-            };
-            for (label, action, at, width) in [
-                (
-                    &create_label,
-                    SshViewAction::CreateSecurityKey,
-                    (x + pad, buttons_y),
-                    create_w,
-                ),
-                (
-                    &load_label,
-                    SshViewAction::LoadSecurityKeys,
-                    (load_x, load_y),
-                    load_w,
-                ),
-            ] {
+            for (((label, action), width), (dx, dy)) in key_buttons
+                .iter()
+                .zip(&key_button_widths)
+                .zip(&key_button_spots)
+            {
+                let (label, action, width) = (label, *action, *width);
+                let at = (x + pad + dx, buttons_y + dy);
                 let state = self.button_state(action);
                 draw_button(
                     ctx,
@@ -8387,6 +8536,94 @@ mod tests {
     };
     use crate::ssh_hosts::{SshHostEntry, SshHostSource, SshHostSpec, SshNetwork};
     use wezterm_term::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn the_password_generator_never_takes_a_password_it_did_not_make() {
+        let mut form = HostForm::default();
+        assert!(form.may_generate_password(), "an empty field");
+        form.fields[super::FIELD_PASSWORD] = text_input_with("typed".into());
+        assert!(!form.may_generate_password(), "typed or saved");
+        form.generated_password = Some("made".into());
+        assert!(!form.may_generate_password(), "still the typed one");
+        form.fields[super::FIELD_PASSWORD] = text_input_with("made".into());
+        assert!(form.may_generate_password(), "its own");
+    }
+
+    #[test]
+    fn a_generated_password_is_four_groups_with_every_kind_of_character() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let password = super::generate_password().unwrap();
+            let groups: Vec<&str> = password.split('-').collect();
+            assert_eq!(groups.len(), 4, "{}", password);
+            assert!(groups.iter().all(|g| g.len() == 5), "{}", password);
+            let chars: Vec<char> = groups.concat().chars().collect();
+            assert!(chars.iter().any(char::is_ascii_uppercase), "{}", password);
+            assert!(chars.iter().any(char::is_ascii_lowercase), "{}", password);
+            assert!(chars.iter().any(char::is_ascii_digit), "{}", password);
+            assert!(
+                chars
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() && !"0O1lI".contains(*c)),
+                "{}",
+                password
+            );
+            seen.insert(password);
+        }
+        assert_eq!(seen.len(), 200, "no password twice");
+    }
+
+    #[test]
+    fn full_rows_of_host_cards_reach_the_right_edge() {
+        use crate::ui::{card_grid, card_rect, shared_grid_columns, RowAlign};
+        let (min, gap, cap) = (420.0, 18.0, 560.0);
+        // Where every column has a card, the cards take the whole width:
+        // one column of machines on a narrow page, three of hosts on a
+        // wider one.
+        for (counts, width) in [([3, 5, 0, 0], 800.0), ([9, 0, 0, 0], 1500.0)] {
+            let columns = shared_grid_columns(&counts, width, 5, min, min + 60.0, gap);
+            let max_w = super::card_width_cap(&counts, width, min, gap, cap);
+            let fullest = counts.iter().copied().max().unwrap();
+            let grid = card_grid(fullest, width, columns, max_w, gap, 100.0);
+            let last = card_rect(
+                columns - 1,
+                fullest,
+                grid,
+                0.0,
+                width,
+                0.0,
+                gap,
+                RowAlign::Justify,
+            );
+            assert!(
+                (last.max_x() - width).abs() < 0.01,
+                "{:?} at {}",
+                counts,
+                width
+            );
+        }
+        // Two hosts where four columns fit stay cards, not bars.
+        assert_eq!(
+            super::card_width_cap(&[2, 0, 0, 0], 2000.0, min, gap, cap),
+            cap
+        );
+    }
+
+    #[test]
+    fn buttons_flow_onto_the_next_row_only_when_they_must() {
+        // All three fit.
+        let (spots, h) = super::flow_row(&[100.0, 120.0, 80.0], 320.0, 10.0, 30.0);
+        assert_eq!(spots, vec![(0.0, 0.0), (110.0, 0.0), (240.0, 0.0)]);
+        assert_eq!(h, 30.0);
+        // The third goes under; one too wide for any row stands alone.
+        let (spots, h) = super::flow_row(&[100.0, 120.0, 80.0], 300.0, 10.0, 30.0);
+        assert_eq!(spots, vec![(0.0, 0.0), (110.0, 0.0), (0.0, 40.0)]);
+        assert_eq!(h, 70.0);
+        let (spots, h) = super::flow_row(&[400.0, 50.0], 300.0, 10.0, 30.0);
+        assert_eq!(spots, vec![(0.0, 0.0), (0.0, 40.0)]);
+        assert_eq!(h, 70.0);
+        assert_eq!(super::flow_row(&[], 300.0, 10.0, 30.0).1, 0.0);
+    }
 
     #[test]
     fn a_selected_security_key_only_updates_its_requesting_form() {

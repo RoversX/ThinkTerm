@@ -801,6 +801,7 @@ ssh-load-security-keys = 从安全钥匙读取密钥…
 sk-card-for-host = 登录 { $host } · { $key }
 sk-card-cancel = 取消
 sk-card-ok = 确定
+ssh-create-key-file = 生成新密钥
 ssh-create-security-key = 用安全钥匙生成密钥…
 sk-card-create-insert-detail = 插上要生成新密钥的那把钥匙
 sk-card-create-touch-detail = 摸一下 { $device }，生成新的 SSH 密钥

@@ -822,6 +822,7 @@ ssh-load-security-keys = Charger les clés d'une clé de sécurité…
 sk-card-for-host = Connexion à { $host } · { $key }
 sk-card-cancel = Annuler
 sk-card-ok = OK
+ssh-create-key-file = Nouveau fichier de clé
 ssh-create-security-key = Nouvelle clé sur une clé de sécurité…
 sk-card-create-insert-detail = Celle sur laquelle créer la nouvelle clé SSH
 sk-card-create-touch-detail = Touchez { $device } pour créer une nouvelle clé SSH

@@ -801,6 +801,7 @@ ssh-load-security-keys = セキュリティキーから鍵を読み込む…
 sk-card-for-host = { $host } にログイン · { $key }
 sk-card-cancel = キャンセル
 sk-card-ok = OK
+ssh-create-key-file = 新しい鍵ファイルを作成
 ssh-create-security-key = セキュリティキーで鍵を作成…
 sk-card-create-insert-detail = 新しい SSH 鍵を作るキーを挿してください
 sk-card-create-touch-detail = { $device } に触れて新しい SSH 鍵を作成

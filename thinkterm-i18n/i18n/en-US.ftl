@@ -822,6 +822,7 @@ ssh-load-security-keys = Load keys from a security key…
 sk-card-for-host = Signing in to { $host } · { $key }
 sk-card-cancel = Cancel
 sk-card-ok = OK
+ssh-create-key-file = New key file
 ssh-create-security-key = New key on a security key…
 sk-card-create-insert-detail = The one to make the new SSH key on
 sk-card-create-touch-detail = Touch { $device } to make a new SSH key

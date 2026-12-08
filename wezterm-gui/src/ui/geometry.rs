@@ -194,19 +194,7 @@ pub(crate) fn card_rect(
             (content_x + (content_width - row_width).max(0.0) / 2.0, gap)
         }
         RowAlign::Justify if row_count == grid.columns && grid.columns > 1 => {
-            let used = grid.columns as f32 * grid.card_width;
-            let spread = (content_width - used) / (grid.columns - 1) as f32;
-            // Absorb a modest remainder only. When the cards are capped well
-            // below the page -- three of them on a wide window -- sharing out
-            // what is left would put half a card's width between neighbours,
-            // which reads as a broken layout rather than a filled row. Past
-            // double the base gap, leave the slack on the right instead.
-            let spread = if spread <= gap * 2.0 {
-                spread.max(gap)
-            } else {
-                gap
-            };
-            (content_x, spread)
+            (content_x, justified_gap(grid, content_width, gap))
         }
         RowAlign::Justify => (content_x, gap),
     };
@@ -218,6 +206,38 @@ pub(crate) fn card_rect(
         grid.card_width,
         grid.card_height,
     )
+}
+
+/// The gap between neighbours in a full [`RowAlign::Justify`] row.
+fn justified_gap(grid: CardGrid, content_width: f32, gap: f32) -> f32 {
+    if grid.columns < 2 {
+        return gap;
+    }
+    let used = grid.columns as f32 * grid.card_width;
+    let spread = (content_width - used) / (grid.columns - 1) as f32;
+    // Absorb a modest remainder only. When the cards are capped well below
+    // the page -- three of them on a wide window -- sharing out what is left
+    // would put half a card's width between neighbours, which reads as a
+    // broken layout rather than a filled row. Past double the base gap, leave
+    // the slack on the right instead.
+    if spread <= gap * 2.0 {
+        spread.max(gap)
+    } else {
+        gap
+    }
+}
+
+/// How far a full [`RowAlign::Justify`] row reaches from the left margin:
+/// the whole content width, unless the card width cap left more slack than
+/// the gaps take, which then stays on the right. A caption over the cards
+/// ends here, so what sits at its right end lines up with the cards' right
+/// edge instead of floating out in that slack.
+pub(crate) fn justified_row_width(grid: CardGrid, content_width: f32, gap: f32) -> f32 {
+    if grid.columns == 0 {
+        return content_width;
+    }
+    let gaps = grid.columns.saturating_sub(1) as f32 * justified_gap(grid, content_width, gap);
+    (grid.columns as f32 * grid.card_width + gaps).min(content_width)
 }
 
 /// Any part of the band `[y, y + height)` inside the viewport.
@@ -348,6 +368,38 @@ mod tests {
             let justified = card_rect(index, 4, grid, 0.0, 800.0, 0.0, 20.0, RowAlign::Justify);
             let start = card_rect(index, 4, grid, 0.0, 800.0, 0.0, 20.0, RowAlign::Start);
             assert_eq!(justified, start);
+        }
+    }
+
+    /// A caption over justified cards ends where a full row of them ends.
+    #[test]
+    fn a_justified_row_reaches_as_far_as_its_cards() {
+        // One column, the card capped below the page: the card's own width.
+        let grid = card_grid(3, 760.0, 1, 560.0, 18.0, 104.0);
+        assert_eq!(justified_row_width(grid, 760.0, 18.0), 560.0);
+        // Slack the gap can take: the whole page.
+        let grid = card_grid(3, 800.0, 2, 380.0, 20.0, 80.0);
+        assert_eq!(justified_row_width(grid, 800.0, 20.0), 800.0);
+        // Too much slack to share out: the cards and base gaps.
+        let grid = card_grid(3, 2900.0, 3, 560.0, 18.0, 104.0);
+        assert_eq!(
+            justified_row_width(grid, 2900.0, 18.0),
+            560.0 * 3.0 + 18.0 * 2.0
+        );
+        // The last card of a full row ends exactly there.
+        for (count, columns, width) in [(3, 1, 760.0), (2, 2, 800.0), (3, 3, 2900.0)] {
+            let grid = card_grid(count, width, columns, 560.0, 18.0, 104.0);
+            let last = card_rect(
+                grid.columns - 1,
+                count,
+                grid,
+                0.0,
+                width,
+                0.0,
+                18.0,
+                RowAlign::Justify,
+            );
+            assert_eq!(last.max_x(), justified_row_width(grid, width, 18.0));
         }
     }
 
