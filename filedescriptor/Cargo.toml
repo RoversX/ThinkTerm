@@ -21,6 +21,9 @@ winapi = { workspace=true, features = [
     "fileapi",
     "namedpipeapi",
     "processthreadsapi",
+    "sddl",
+    "securitybaseapi",
+    "winbase",
     "winsock2",
     "processenv"
 ]}
