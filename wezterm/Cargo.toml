@@ -48,6 +48,8 @@ procinfo.workspace = true
 promise.workspace  =true
 serde.workspace = true
 serde_json.workspace = true
+# Telling a skill an earlier ThinkTerm installed from one someone changed.
+sha2.workspace = true
 shell-words.workspace = true
 smol.workspace = true
 tabout.workspace = true
@@ -71,6 +73,9 @@ wezterm-term.workspace = true
 
 [target."cfg(unix)".dependencies]
 termios.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [target."cfg(windows)".dependencies.winapi]
 features = [
