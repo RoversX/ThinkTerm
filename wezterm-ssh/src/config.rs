@@ -5,6 +5,20 @@ use std::path::{Path, PathBuf};
 
 pub type ConfigMap = BTreeMap<String, String>;
 
+/// ThinkTerm: this machine's ProgramData folder on Windows: %ProgramData%,
+/// else %SystemDrive%\ProgramData. None where neither is set, as on unix.
+pub(crate) fn program_data() -> Option<PathBuf> {
+    std::env::var_os("ProgramData")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("SystemDrive")
+                .ok()
+                .filter(|drive| !drive.is_empty())
+                .map(|drive| PathBuf::from(format!("{}\\ProgramData", drive)))
+        })
+}
+
 /// ThinkTerm: the options whose value is a list of files, apart by white space.
 const FILE_LISTS: &[&str] = &[
     "certificatefile",
@@ -556,8 +570,6 @@ impl Config {
         }
     }
 
-    /// Convenience method for adding the ~/.ssh/config and system-wide
-    /// `/etc/ssh/config` files to the list of configs
     /// This context for another host than the one its options were set for:
     /// the same files and environment, none of the overrides (see
     /// [`Config::set_option`]), which, as on ssh's command line, were for
@@ -568,13 +580,23 @@ impl Config {
         config
     }
 
+    /// Add `~/.ssh/config` and the system-wide file to the list of configs:
+    /// `/etc/ssh/ssh_config`, or on Windows `ssh\ssh_config` in this
+    /// machine's ProgramData ([`program_data`]).
     pub fn add_default_config_files(&mut self) {
         if let Some(home) = dirs_next::home_dir() {
             self.add_config_file(home.join(".ssh").join("config"));
         }
-        self.add_config_file("/etc/ssh/ssh_config");
-        if let Ok(sysdrive) = std::env::var("SystemDrive") {
-            self.add_config_file(format!("{}/ProgramData/ssh/ssh_config", sysdrive));
+        if cfg!(windows) {
+            // Not "/etc/ssh/ssh_config": on Windows that is \etc\ssh on the
+            // current drive, a folder any local user may create, and the
+            // file can name a ProxyCommand (libssh's CVE-2025-14821 is the
+            // same mistake).
+            if let Some(dir) = program_data() {
+                self.add_config_file(dir.join("ssh").join("ssh_config"));
+            }
+        } else {
+            self.add_config_file("/etc/ssh/ssh_config");
         }
     }
 
