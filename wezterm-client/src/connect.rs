@@ -1311,7 +1311,11 @@ mod tests {
             output.update(clock.now().unwrap(), &status).unwrap();
             let mut ends = ends();
             let deadline = Deadline::request().unwrap();
-            let text = "example".repeat(20_000);
+            // More than the sockets between host and router hold (about
+            // 200 KB each on Linux), within MAX_READ_BYTES: a smaller reply
+            // is all forwarded before the grant is revoked, leaving nothing
+            // to cancel.
+            let text = "example".repeat(140_000);
             smol::block_on(async {
                 let router = &mut ends.router;
                 let (forwarded, _) = smol::future::zip(

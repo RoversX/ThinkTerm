@@ -1,12 +1,19 @@
 use super::*;
 
+/// An absolute folder on this system: on Windows one needs a drive.
+const FOLDER: &str = if cfg!(windows) {
+    r"C:\Users\user\example"
+} else {
+    "/home/user/example"
+};
+
 fn plan() -> ImportPlan {
     ImportPlan {
         mode: ImportMode::Layout,
         active: Selection::default(),
         projects: vec![Project {
             name: "example".into(),
-            directory: "/home/user/example".into(),
+            directory: FOLDER.into(),
             threads: vec![Thread {
                 name: "development".into(),
                 active_tab: 0,
@@ -24,7 +31,7 @@ fn plan() -> ImportPlan {
                             (
                                 id,
                                 Pane {
-                                    cwd: "/home/user/example".into(),
+                                    cwd: FOLDER.into(),
                                     title: None,
                                 },
                             )

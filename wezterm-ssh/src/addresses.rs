@@ -389,7 +389,10 @@ mod tests {
         .unwrap();
         assert_eq!(index, 1);
         // The refusal starts the next one at once, without the stagger.
-        assert!(started.elapsed() < STAGGER, "took {:?}", started.elapsed());
+        // Windows reports a refused connection only after trying it again,
+        // so there the stagger starts the next one, and no later.
+        let bound = if cfg!(windows) { STAGGER * 2 } else { STAGGER };
+        assert!(started.elapsed() < bound, "took {:?}", started.elapsed());
 
         let all_refused = vec![("127.0.0.1".to_string(), refused_port)];
         let err = race(&all_refused, Dialer::from_config(&config).unwrap(), || {
