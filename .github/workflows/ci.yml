@@ -44,6 +44,14 @@ jobs:
       - name: Check submodules
         run: bash ci/check-submodules.sh
 
+      # OpenSSL and libssh are built from copies in deps/: a newer patch
+      # release of either is a security fix not taken, and nothing else says
+      # so. A warning, not a failure.
+      - name: Check vendored libraries
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ci/check-vendored-versions.py
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 

@@ -103,6 +103,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # OpenSSL and libssh ship built from copies in deps/: a release made
+      # while a newer patch release of either is out shows a warning here.
+      - name: Check vendored libraries
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ci/check-vendored-versions.py
+
       # The version reaches the script through env rather than a ${{ }} splice:
       # it is free text from the Run workflow form, and spliced inline a value
       # containing quotes or $(...) would run as shell in a job holding
