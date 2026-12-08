@@ -224,6 +224,8 @@ private fun Root(store: HostStore, debuggable: Boolean) {
     }
     var page by remember { mutableStateOf(Page.THREADS) }
     var open by remember { mutableStateOf<Host?>(null) }
+    // A connected computer's Server Status, over Threads.
+    var server by remember { mutableStateOf<Host?>(null) }
     // A terminal the sidebar brought from another host's comes with it out.
     var openPanel by remember { mutableStateOf(false) }
     // The host whose own page is up on the hosts' screen: kept here, so the
@@ -246,7 +248,7 @@ private fun Root(store: HostStore, debuggable: Boolean) {
             hostPage = null
         }
     }
-    val route = open?.let { Route.OnTerminal(it, openPanel) } ?: Route.OnPage(page)
+    val route = open?.let { Route.OnTerminal(it, openPanel) } ?: server?.let { Route.OnServer(it) } ?: Route.OnPage(page)
 
     // Every page, recorded for the glass of an agent's banner over them.
     val bannerGlass = rememberLayerBackdrop()
@@ -282,6 +284,11 @@ private fun Root(store: HostStore, debuggable: Boolean) {
                         hostPage = null
                     },
                 ) { open = null; openPanel = false }
+                is Route.OnServer -> {
+                    BackHandler { server = null }
+                    SystemBars(dark = isSystemInDarkTheme())
+                    ServerStatusScreen(shown.host) { server = null }
+                }
                 is Route.OnPage -> {
                     SystemBars(dark = isSystemInDarkTheme())
                     when (shown.page) {
@@ -290,6 +297,7 @@ private fun Root(store: HostStore, debuggable: Boolean) {
                             onOpen = { open = it; openPanel = false },
                             onHosts = { page = Page.HOSTS },
                             onSettings = { page = Page.SETTINGS },
+                            onServerStatus = { server = it },
                         )
                         Page.HOSTS -> {
                             BackHandler { page = Page.THREADS; hostPage = null }
@@ -332,6 +340,11 @@ private sealed class Route {
     data class OnPage(val page: Page) : Route() {
         override val depth get() = if (page == Page.THREADS) 0 else 1
         override val key get() = page.name
+    }
+
+    data class OnServer(val host: Host) : Route() {
+        override val depth get() = 1
+        override val key get() = "server:" + host.id
     }
 
     data class OnTerminal(val host: Host, val panel: Boolean = false) : Route() {

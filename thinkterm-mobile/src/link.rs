@@ -236,6 +236,26 @@ impl SshLink {
         }
     }
 
+    /// Run the server status script `command` on a channel beside the
+    /// protocol's, as `generation`: its lines come back as
+    /// `Net::MonitorLines`, a failure as `Net::MonitorEnded`; a run that
+    /// ends by itself is started again until closed. False when there is
+    /// no connection to open it on.
+    pub fn monitor_open(&self, generation: u64, kind: crate::monitor::SampleKind, command: String) -> bool {
+        let out = self.0.out.borrow();
+        match out.as_ref().filter(|_| self.0.open.get()) {
+            Some(out) => out.send(Out::MonitorOpen { generation, kind, command }).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Close server status channel `generation`, if it is open.
+    pub fn monitor_close(&self, generation: u64) {
+        if let Some(out) = self.0.out.borrow().as_ref() {
+            let _ = out.send(Out::MonitorClose(generation));
+        }
+    }
+
     /// See whether the open connection still carries anything; one that
     /// does not closes as it would have on its own, only now.
     pub fn probe(&self) {

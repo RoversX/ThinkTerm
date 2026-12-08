@@ -14,6 +14,8 @@ import kotlin.reflect.KProperty
 /// (ios/Sources/AppSettings.swift), so the two stay one design.
 class AppSettings private constructor(private val prefs: SharedPreferences) {
     companion object {
+        const val DEFAULT_MONITOR_INTERVAL = 5
+        val MONITOR_INTERVALS = listOf(DEFAULT_MONITOR_INTERVAL, 7)
         @Volatile private var instance: AppSettings? = null
 
         fun get(context: Context): AppSettings = instance ?: synchronized(this) {
@@ -129,6 +131,18 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     /// Hold the connection when the app goes to the background; off,
     /// drop it at once and redial on return.
     var keepSessionInBackground by pref("conn.background", true) { Sessions.connectionsChanged() }
+    /// A connected computer's menu offers its Server Status page.
+    var serverStatus by pref("monitor.enabled", true)
+    /// The Server Status page's seconds between samples (5 or 7), and
+    /// how its process list is sorted ("cpu" or "memory").
+    var monitorInterval by pref("monitor.interval", DEFAULT_MONITOR_INTERVAL)
+    init {
+        if (monitorInterval !in MONITOR_INTERVALS) monitorInterval = DEFAULT_MONITOR_INTERVAL
+    }
+    var monitorSort by pref("monitor.sort", "cpu")
+    /// The Server Status cards folded to their heads, by name, comma
+    /// between ("cpu,processes"); the process table's, at first.
+    var monitorFolded by pref("monitor.folded", "processes")
     /// The notification that keeps connections up (`ConnectionService`) was
     /// asked leave to show once already.
     var notificationsAsked by pref("conn.notificationsasked", false)

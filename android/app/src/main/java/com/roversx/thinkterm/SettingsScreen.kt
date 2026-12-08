@@ -440,16 +440,21 @@ private fun SettingsSection(
                 SwitchRow(tr("g.twofinger"), settings.twoFingerHidesKeyboard) { settings.twoFingerHidesKeyboard = it }
                 SwitchRow(tr("g.longpress"), settings.longPressSelects) { settings.longPressSelects = it }
             }
-            "connection" -> Group {
-                SwitchRow(tr("c.autoreconnect"), settings.autoReconnect) { settings.autoReconnect = it }
-                val keepAlive = settings.keepAliveSeconds
-                StepperRow(
-                    tr("c.keepalive"),
-                    if (keepAlive == 0) tr("off") else "$keepAlive s",
-                    onMinus = { settings.keepAliveSeconds = (settings.keepAliveSeconds - 15).coerceIn(0, 300) },
-                    onPlus = { settings.keepAliveSeconds = (settings.keepAliveSeconds + 15).coerceIn(0, 300) },
-                )
-                SwitchRow(tr("c.background"), settings.keepSessionInBackground) { settings.keepSessionInBackground = it }
+            "connection" -> {
+                Group {
+                    SwitchRow(tr("c.autoreconnect"), settings.autoReconnect) { settings.autoReconnect = it }
+                    val keepAlive = settings.keepAliveSeconds
+                    StepperRow(
+                        tr("c.keepalive"),
+                        if (keepAlive == 0) tr("off") else "$keepAlive s",
+                        onMinus = { settings.keepAliveSeconds = (settings.keepAliveSeconds - 15).coerceIn(0, 300) },
+                        onPlus = { settings.keepAliveSeconds = (settings.keepAliveSeconds + 15).coerceIn(0, 300) },
+                    )
+                    SwitchRow(tr("c.background"), settings.keepSessionInBackground) { settings.keepSessionInBackground = it }
+                }
+                Group(footer = tr("monitor.setting.foot")) {
+                    SwitchRow(tr("monitor.setting"), settings.serverStatus) { settings.serverStatus = it }
+                }
             }
             "diagnostics" -> if (showLog != null) {
                 Group(footer = tr("showlog.foot")) {

@@ -198,6 +198,8 @@ fun SpaceList(
     done: () -> Unit = {},
     /// The terminal on screen's own session: it reads its views already.
     inFront: TerminalModel? = null,
+    /// Threads home: a connected computer's Server Status, from its menu.
+    onServerStatus: ((Host) -> Unit)? = null,
     drawerOpen: Boolean = false,
     /// A sidebar: a Space of another host was picked (or swiped to): that
     /// host's terminal, with its sidebar out.
@@ -566,6 +568,7 @@ fun SpaceList(
                 pick(to, space)
             },
             onOpen = ::toTerminal,
+            onServerStatus = onServerStatus,
         ) { picking = false }
     }
     chatAsk?.let { again ->
@@ -657,9 +660,12 @@ private fun HomeViewSheet(
     onPick: (Host, String?) -> Unit,
     /// A host's terminal, for its key to be trusted there.
     onOpen: (Host) -> Unit,
+    /// A connected computer's Server Status page.
+    onServerStatus: ((Host) -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val ink = MaterialTheme.colorScheme.onSurface
+    val serverStatus = AppSettings.get(LocalContext.current).serverStatus
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val card = if (dark) Color(0xFF2C2C2E) else Color.White
     val scope = rememberCoroutineScope()
@@ -710,6 +716,16 @@ private fun HomeViewSheet(
                             }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 val up = session.isConnected && !(session.reconnecting && !session.autoReconnect)
+                                if (up && serverStatus && onServerStatus != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(tr("monitor.title")) },
+                                        leadingIcon = { DesktopIcon("cpu", size = 18.dp, tint = secondary) },
+                                        onClick = {
+                                            menu = false
+                                            then { onServerStatus(entry) }
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text(tr(if (up) "disconnect" else "reconnect")) },
                                     leadingIcon = { DesktopIcon(if (up) "power" else "rotate-ccw", size = 18.dp, tint = secondary) },

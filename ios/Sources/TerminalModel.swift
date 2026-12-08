@@ -1043,6 +1043,13 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 self.chatFeed.snapshot = next
                 PerformanceHistory.shared.chatApplied(previous: previous, next: next.value, reply: true)
             }
+        case "monitor":
+            // Decoded here, off the main thread; the page alone watches it.
+            guard let snapshot = ViewJSON.decode(MonitorSnapshot.self, value) else { return }
+            DispatchQueue.main.async { self.serverMonitor.take(snapshot) }
+        case "monitor_processes":
+            guard let list = ViewJSON.decode(MonitorProcesses.self, value) else { return }
+            DispatchQueue.main.async { self.serverProcesses.take(list) }
         case "via":
             let via = value.isEmpty ? nil : value
             DispatchQueue.main.async {
@@ -1232,6 +1239,32 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     func contextMenu(_ kind: String, id: String) -> [MenuItem] {
         ViewJSON.decode([MenuItem].self, core.contextMenu(kind: kind, id: id)) ?? []
+    }
+
+    /// The Server Status page's numbers and its process list, apart from
+    /// the model's own and from each other: each sample redraws the page
+    /// or the list and nothing else.
+    let serverMonitor = ServerMonitorFeed()
+    let serverProcesses = ServerProcessFeed()
+
+    /// The Server Status page is on show: the host's numbers every
+    /// `interval` seconds until `monitorStop`.
+    func monitorStart(interval: Int) {
+        serverMonitor.resume()
+        core.monitorStart(interval: UInt32(clamping: interval))
+    }
+
+    /// The page is gone, or the app left the screen.
+    func monitorStop() {
+        core.monitorStop()
+        serverMonitor.stop()
+        serverProcesses.stop()
+    }
+
+    /// The process list is on show, searched for `query`; or it is not.
+    func monitorProcesses(_ on: Bool, query: String) {
+        if on { serverProcesses.resume() } else { serverProcesses.stop() }
+        core.monitorProcesses(on: on, query: query)
     }
 
     /// Run a menu row. Copy and paste are the shell's to do.

@@ -327,6 +327,11 @@ struct SettingsPageView: View {
                 }
                 Toggle(tr("c.background"), isOn: $settings.keepSessionInBackground)
             }
+            Section {
+                Toggle(tr("monitor.setting"), isOn: $settings.serverStatus)
+            } footer: {
+                Text(tr("monitor.setting.foot"))
+            }
         case .diagnostics:
             PerformanceSection(history: .shared)
             if let showLog {

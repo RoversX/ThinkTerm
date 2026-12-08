@@ -322,7 +322,8 @@ struct SpaceList: View {
                     sessions.existing(id)?.menuAction("new-space")
                     settings.homeView = ""
                     pick(entries.first { $0.id == id }, nil, shown: shown, order: order, at: at)
-                }
+                },
+                session: { sessions.existing($0) }
             )
         }
     }
@@ -1808,9 +1809,20 @@ private struct HomeViewSheet: View {
     let open: (UUID) -> Void
     let delete: (UUID, String) -> Void
     let newSpace: (UUID) -> Void
+    /// A host's session, for its Server Status page.
+    let session: (UUID) -> TerminalModel?
     @Environment(\.dismiss) private var dismiss
     /// A Space to be deleted, asked about first: its threads' tabs close.
     @State private var deleting: Deleting?
+    /// The computer whose Server Status is pushed, the sheet grown to the
+    /// screen's height for it.
+    @State private var serverStatus: ServerRoute?
+    @State private var detent: PresentationDetent = .medium
+
+    private struct ServerRoute: Hashable, Identifiable {
+        let id: UUID
+        let name: String
+    }
 
     private struct Deleting: Identifiable {
         let host: UUID
@@ -1893,6 +1905,14 @@ private struct HomeViewSheet: View {
                             // it says: the one flag for both.
                             if host.session {
                                 Menu {
+                                    if host.up && AppSettings.shared.serverStatus {
+                                        Button {
+                                            detent = .large
+                                            serverStatus = ServerRoute(id: host.id, name: host.name)
+                                        } label: {
+                                            Label(tr("monitor.title"), systemImage: "gauge.with.dots.needle.33percent")
+                                        }
+                                    }
                                     Button(tr(host.up ? "disconnect" : "reconnect")) { toggleConnection(host.id) }
                                 } label: {
                                     Image(systemName: "ellipsis")
@@ -1905,6 +1925,11 @@ private struct HomeViewSheet: View {
                 }
             }
             .navigationTitle(tr("home.view.pick"))
+            .navigationDestination(item: $serverStatus) { route in
+                if let model = session(route.id) {
+                    ServerStatusPage(feed: model.serverMonitor, model: model, hostName: route.name)
+                }
+            }
             .performancePage(.spacePicker)
             .navigationBarTitleDisplayMode(.inline)
             .alert(item: $deleting) { asked in
@@ -1916,7 +1941,7 @@ private struct HomeViewSheet: View {
                 )
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)
     }
 

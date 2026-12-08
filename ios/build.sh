@@ -142,7 +142,8 @@ printf '{"images":[{"filename":"project-add.svg","idiom":"universal"}],"info":{"
 # The makers' marks a tailnet's machines wear that the system's symbols do
 # not have (third_party/simple-icons, as the desktop's icons.rs has them):
 # one filled shape each, tinted the same. Apple's is the system's own.
-for name in android linux ubuntu debian raspberrypi fedora archlinux alpinelinux redhat centos nixos proxmox; do
+for name in android linux ubuntu debian raspberrypi fedora archlinux alpinelinux redhat centos nixos proxmox \
+  rockylinux almalinux linuxmint opensuse manjaro kalilinux popos gentoo; do
   set="$icons/brand-$name.imageset"
   mkdir -p "$set"
   cp "third_party/simple-icons/icons/$name.svg" "$set/$name.svg"

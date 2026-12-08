@@ -19,6 +19,7 @@ mod addresses;
 mod core;
 mod icons;
 mod link;
+mod monitor;
 pub mod painter;
 #[cfg(any(target_os = "ios", test))]
 mod performance;
@@ -825,6 +826,28 @@ impl Core {
     /// earned.
     pub fn check_connection(&self) {
         let _ = self.tx.send(core::Cmd::CheckConnection);
+    }
+
+    /// The server status page is on show: the host says what it is doing
+    /// every `interval` seconds (5 or 7), published as "monitor"
+    /// (`monitor::Snapshot`), until `monitor_stop`. Read-only commands on
+    /// a channel beside the terminal's; nothing is installed on the host.
+    /// Asked again with another interval, the charts are kept.
+    pub fn monitor_start(&self, interval: u32) {
+        let _ = self.tx.send(core::Cmd::MonitorStart(interval));
+    }
+
+    /// The server status page is gone (or the app left the screen): its
+    /// channels close and nothing of what they said is kept.
+    pub fn monitor_stop(&self) {
+        let _ = self.tx.send(core::Cmd::MonitorStop);
+    }
+
+    /// The page's process list is on show (`on`), its busiest programs
+    /// whose names hold `query` (none: all), published as
+    /// "monitor_processes" (`monitor::Processes`); or it is not.
+    pub fn monitor_processes(&self, on: bool, query: String) {
+        let _ = self.tx.send(core::Cmd::MonitorProcesses { on, query });
     }
 
     /// The host's key, pinned as `connect`'s `known_host`, was forgotten:

@@ -13,6 +13,7 @@
 //! A remembered key that changes is always rejected.
 
 use crate::{addresses, icons};
+use crate::monitor::{SampleKind, MAX_PROCESS_ROWS};
 use anyhow::{anyhow, Context, Result};
 use russh::client::{self, Handler};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -97,6 +98,12 @@ pub enum Out {
     ChatLine { generation: u64, line: String },
     /// Close the channel of opening `generation`.
     ChatClose(u64),
+    /// Run `command` on a channel of its own for the server status page,
+    /// as `generation`, and again each time it ends by itself
+    /// (`monitor`).
+    MonitorOpen { generation: u64, kind: SampleKind, command: String },
+    /// Close the server status channel `generation`.
+    MonitorClose(u64),
     Close,
 }
 
@@ -143,6 +150,14 @@ pub enum Net {
         missing: bool,
         reason: String,
     },
+    /// A server status channel opened (again), the host answering in
+    /// `latency_ms`.
+    MonitorOpened { generation: u64, latency_ms: u32 },
+    /// Whole lines a server status channel printed.
+    MonitorLines { generation: u64, lines: Vec<String> },
+    /// A server status channel ended other than by itself, or never
+    /// opened.
+    MonitorEnded { generation: u64, reason: String },
     Closed(String),
 }
 
@@ -185,7 +200,7 @@ const PROBE: &str = "for b in thinkterm wezterm; do \
     [ -x \"$p\" ] && { printf %s\\\\n \"$p\"; exit 0; }; done; exit 127";
 
 /// A word for the remote shell, whatever is in it.
-fn shell_quote(word: &str) -> String {
+pub(crate) fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
@@ -212,7 +227,7 @@ struct Chat {
 }
 
 /// Longest line taken from the bridge; a longer one is dropped whole.
-const CHAT_LINE: usize = 8 << 20;
+const CHAT_LINE: usize = thinkterm_agent_chat::CHAT_LINE_BYTES;
 /// Of the bridge's stderr this much of the end is kept: enough for clap's
 /// "unrecognized subcommand" over the usage and help lines it prints after.
 const CHAT_ERR_KEPT: usize = 4 << 10;
@@ -406,6 +421,318 @@ async fn run_chat(
     }
     for chat in chats {
         chat.close().await;
+    }
+}
+
+/// What the network thread is asked of the server status page's channels
+/// (`Out::Monitor*`).
+enum MonitorAsk {
+    Open { generation: u64, kind: SampleKind, command: String },
+    Close(u64),
+}
+
+/// Bound the frame before allocating parsed rows or queueing data to the
+/// core. Only complete samples (or the script's unsupported reply) cross.
+struct MonitorFrame {
+    kind: SampleKind,
+    partial: Vec<u8>,
+    lines: Vec<String>,
+    bytes: usize,
+    rows: Option<usize>,
+    last_sample: Option<tokio::time::Instant>,
+}
+
+impl MonitorFrame {
+    fn new(kind: SampleKind) -> Self {
+        Self { kind, partial: Vec::new(), lines: Vec::new(), bytes: 0, rows: None, last_sample: None }
+    }
+
+    fn deadline(&self, started: tokio::time::Instant) -> tokio::time::Instant {
+        self.last_sample.unwrap_or(started) + MONITOR_STALL
+    }
+
+    fn push(&mut self, data: &[u8], mut deliver: impl FnMut(Vec<String>)) -> Result<(), String> {
+        for piece in data.split_inclusive(|b| *b == b'\n') {
+            self.bytes += piece.len();
+            if self.bytes > MONITOR_SAMPLE_BYTES
+                || self.lines.len() >= MONITOR_SAMPLE_LINES
+                || self.partial.len() + piece.len() > MONITOR_LINE
+            {
+                return Err("the host's monitor sample is too large".into());
+            }
+            self.partial.extend_from_slice(piece);
+            if piece.last() != Some(&b'\n') {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&self.partial).trim_end().to_string();
+            self.partial.clear();
+            let start = match self.kind {
+                SampleKind::Stats => line == "@t",
+                SampleKind::Processes => line.starts_with("@p "),
+            };
+            let complete = (line == "@e" && self.rows.is_some()) || line.starts_with("@unsupported ");
+            if start {
+                self.rows = Some(0);
+            } else if !complete && self.kind == SampleKind::Processes {
+                if let Some(rows) = &mut self.rows {
+                    *rows += 1;
+                    if *rows > MAX_PROCESS_ROWS {
+                        return Err("the host returned too many monitor process rows".into());
+                    }
+                }
+            }
+            self.lines.push(line);
+            if complete {
+                self.last_sample = Some(tokio::time::Instant::now());
+                deliver(std::mem::take(&mut self.lines));
+                self.rows = None;
+                self.bytes = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod monitor_frame_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_requires_a_complete_sample_of_the_requested_kind() {
+        let mut frame = MonitorFrame::new(SampleKind::Stats);
+        let mut samples = Vec::new();
+        let opened = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for part in [b"banner\n@linux\n".as_slice(), b"@p 0 0\n@e\n", b"@t\n@f /proc/up", b"time\n100 0\n"] {
+            frame.push(part, |s| samples.push(s)).unwrap();
+            assert!(samples.is_empty());
+            assert_eq!(frame.deadline(opened), opened + MONITOR_STALL);
+        }
+        frame.push(b"@e\n@t\n@e\n", |s| samples.push(s)).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(samples[0].iter().any(|s| s == "@f /proc/uptime"));
+        assert_eq!(samples[1], ["@t", "@e"]);
+        let next = frame.deadline(opened);
+        assert_eq!(next, tokio::time::Instant::now() + MONITOR_STALL);
+        tokio::time::advance(MONITOR_STALL).await;
+        frame.push(b"@t\n", |_| panic!("incomplete")).unwrap();
+        assert!(frame.deadline(opened) <= tokio::time::Instant::now());
+    }
+
+    #[test]
+    fn the_process_budget_includes_exactly_the_two_top_lists() {
+        let row = "123 1.0 8 user example\n";
+        let mut frame = MonitorFrame::new(SampleKind::Processes);
+        let sample = format!("@p 200 200\n{}", row.repeat(MAX_PROCESS_ROWS));
+        frame.push(sample.as_bytes(), |_| panic!("incomplete")).unwrap();
+        frame.push(b"@e\n", |s| assert_eq!(s.len(), MAX_PROCESS_ROWS + 2)).unwrap();
+        frame.push(sample.as_bytes(), |_| panic!("incomplete")).unwrap();
+        assert!(frame.push(row.as_bytes(), |_| panic!("oversized")).is_err());
+    }
+
+    #[test]
+    fn a_stats_sample_has_a_byte_limit_across_short_lines() {
+        let mut frame = MonitorFrame::new(SampleKind::Stats);
+        frame.push(b"@t\n", |_| panic!("incomplete")).unwrap();
+        let line = format!("{}\n", "x".repeat(1023));
+        for _ in 0..(MONITOR_SAMPLE_BYTES / line.len() - 1) {
+            frame.push(line.as_bytes(), |_| panic!("incomplete")).unwrap();
+        }
+        assert!(frame.push(line.as_bytes(), |_| panic!("oversized")).is_err());
+    }
+}
+
+/// A server status channel: a read-only script that prints what the host
+/// is doing a line at a time, and ends by itself after a while
+/// (`monitor`).
+struct Watched {
+    generation: u64,
+    command: String,
+    reader: russh::ChannelReadHalf,
+    writer: russh::ChannelWriteHalf<client::Msg>,
+    frame: MonitorFrame,
+    err: String,
+    exit: Option<u32>,
+    started: tokio::time::Instant,
+}
+
+/// Allows for the slowest refresh (7 s) and slow host tools.
+const MONITOR_STALL: Duration = Duration::from_secs(30);
+/// A run that ended by itself sooner than this is not started again: one
+/// that keeps ending at once would start for ever.
+const MONITOR_RUN_MIN: Duration = Duration::from_secs(20);
+/// A sample with an overlong line is rejected before reaching the core.
+const MONITOR_LINE: usize = 64 << 10;
+// Leave room for per-core counters and mount lists on large hosts.
+const MONITOR_SAMPLE_BYTES: usize = 4 << 20;
+const MONITOR_SAMPLE_LINES: usize = 32_768;
+/// How much of its stderr's end is kept, for the reason it failed.
+const MONITOR_ERR_KEPT: usize = 2 << 10;
+
+impl Watched {
+    /// Opens its channel and starts it; also how long the host took to
+    /// grant the channel, a round trip.
+    async fn open(
+        session: &client::Handle<HostKeyCheck>,
+        generation: u64,
+        kind: SampleKind,
+        command: String,
+    ) -> Result<(Self, u32)> {
+        let asked = std::time::Instant::now();
+        let channel = bounded("opening the server status channel", session.channel_open_session()).await?;
+        let latency = asked.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        bounded("starting the server status", channel.exec(true, command.clone())).await?;
+        let (reader, writer) = channel.split();
+        let watched = Self {
+            generation,
+            command,
+            reader,
+            writer,
+            frame: MonitorFrame::new(kind),
+            err: String::new(),
+            exit: None,
+            started: tokio::time::Instant::now(),
+        };
+        Ok((watched, latency))
+    }
+
+    async fn close(self) {
+        let _ = self.writer.eof().await;
+        let _ = self.writer.close().await;
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.frame.deadline(self.started)
+    }
+
+    /// Takes in what the channel said, its whole lines on to the core; at
+    /// its end, whether it ended by itself, and why not.
+    fn take(&mut self, msg: Option<ChannelMsg>, deliver: &dyn Fn(Net)) -> Option<Result<(), String>> {
+        match msg {
+            Some(ChannelMsg::Data { data }) => {
+                let result = self.frame.push(&data, |lines| {
+                    deliver(Net::MonitorLines { generation: self.generation, lines });
+                });
+                result.err().map(Err)
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                self.err.push_str(&String::from_utf8_lossy(&data));
+                if self.err.len() > MONITOR_ERR_KEPT {
+                    let mut cut = self.err.len() - MONITOR_ERR_KEPT;
+                    while !self.err.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    self.err.drain(..cut);
+                }
+                None
+            }
+            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                self.exit = Some(exit_status);
+                None
+            }
+            Some(ChannelMsg::Close) | None => Some(match self.exit {
+                Some(0) if self.frame.last_sample.is_some() => Ok(()),
+                exit => {
+                    let said = self.err.lines().map(str::trim).filter(|l| !l.is_empty()).last();
+                    Err(match (exit, said) {
+                        (_, Some(said)) => said.to_string(),
+                        (Some(code), None) => format!("the host's script ended with status {code}"),
+                        (None, None) => "the host ended the server status".to_string(),
+                    })
+                }
+            }),
+            Some(_) => None,
+        }
+    }
+}
+
+/// The next message of any server status channel, and which one it is;
+/// never while none is open.
+async fn monitor_wait(watched: &mut [Watched]) -> (usize, Option<ChannelMsg>) {
+    if watched.is_empty() {
+        return std::future::pending().await;
+    }
+    let waits = watched.iter_mut().map(|w| Box::pin(w.reader.wait()));
+    let (msg, at, _) = futures::future::select_all(waits).await;
+    (at, msg)
+}
+
+/// The server status page's channels, run beside the protocol's and
+/// polled with it, as the chats' are: every one is read to its end, a
+/// channel nobody reads stalling the session's every channel. A run that
+/// ends by itself, as each does after about a minute, starts again at
+/// once while it is wanted; one that fails is said, and left.
+async fn run_monitor(
+    session: &client::Handle<HostKeyCheck>,
+    mut asks: UnboundedReceiver<MonitorAsk>,
+    deliver: &dyn Fn(Net),
+) {
+    let mut watched: Vec<Watched> = Vec::new();
+    let open = |generation: u64, kind: SampleKind, command: String| async move {
+        match Watched::open(session, generation, kind, command).await {
+            Ok((opened, latency_ms)) => {
+                deliver(Net::MonitorOpened { generation, latency_ms });
+                Some(opened)
+            }
+            Err(err) => {
+                deliver(Net::MonitorEnded { generation, reason: format!("{err:#}") });
+                None
+            }
+        }
+    };
+    loop {
+        let silent = watched.iter().map(Watched::deadline).min();
+        tokio::select! {
+            ask = asks.recv() => match ask {
+                None => break,
+                Some(MonitorAsk::Open { generation, kind, command }) => {
+                    if let Some(at) = watched.iter().position(|w| w.generation == generation) {
+                        watched.remove(at).close().await;
+                    }
+                    if let Some(opened) = open(generation, kind, command).await {
+                        watched.push(opened);
+                    }
+                }
+                Some(MonitorAsk::Close(generation)) => {
+                    if let Some(at) = watched.iter().position(|w| w.generation == generation) {
+                        watched.remove(at).close().await;
+                    }
+                }
+            },
+            (at, msg) = monitor_wait(&mut watched) => {
+                if let Some(ended) = watched[at].take(msg, deliver) {
+                    let done = watched.remove(at);
+                    match ended {
+                        Ok(()) if done.started.elapsed() >= MONITOR_RUN_MIN => {
+                            if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
+                                watched.push(opened);
+                            }
+                        }
+                        Ok(()) => deliver(Net::MonitorEnded {
+                            generation: done.generation,
+                            reason: "the host's script ended at once".into(),
+                        }),
+                        Err(reason) => {
+                            let generation = done.generation;
+                            done.close().await;
+                            deliver(Net::MonitorEnded { generation, reason });
+                        }
+                    }
+                }
+            }
+            () = tokio::time::sleep_until(silent.unwrap_or_else(tokio::time::Instant::now)), if silent.is_some() => {
+                let now = tokio::time::Instant::now();
+                while let Some(at) = watched.iter().position(|w| w.deadline() <= now) {
+                    let quiet = watched.remove(at);
+                    let generation = quiet.generation;
+                    quiet.close().await;
+                    deliver(Net::MonitorEnded { generation, reason: "the host did not finish a monitor sample in time".into() });
+                }
+            }
+        }
+    }
+    for w in watched {
+        w.close().await;
     }
 }
 
@@ -1191,7 +1518,9 @@ async fn run(
                 | Out::Probe
                 | Out::ChatOpen { .. }
                 | Out::ChatLine { .. }
-                | Out::ChatClose(_)) => {
+                | Out::ChatClose(_)
+                | Out::MonitorOpen { .. }
+                | Out::MonitorClose(_)) => {
                     let _ = upload_tx.send(beside);
                 }
                 Out::Close => break,
@@ -1228,6 +1557,11 @@ async fn run(
     let chats = run_chat(&session, cli.clone(), params.remote_command.clone(), chat_rx, deliver);
     tokio::pin!(chats);
     let mut chats_done = false;
+    // The server status page's channels, likewise.
+    let (monitor_tx, monitor_rx) = unbounded_channel::<MonitorAsk>();
+    let monitors = run_monitor(&session, monitor_rx, deliver);
+    tokio::pin!(monitors);
+    let mut monitors_done = false;
     let start = |id: u64, name: String, path: String, cancels: &mut std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>| {
         let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
         cancels.insert(id, cancel_tx);
@@ -1309,9 +1643,16 @@ async fn run(
                 Out::ChatClose(generation) => {
                     let _ = chat_tx.send(ChatAsk::Close(generation));
                 }
+                Out::MonitorOpen { generation, kind, command } => {
+                    let _ = monitor_tx.send(MonitorAsk::Open { generation, kind, command });
+                }
+                Out::MonitorClose(generation) => {
+                    let _ = monitor_tx.send(MonitorAsk::Close(generation));
+                }
                 _ => {}
             },
             () = &mut chats, if !chats_done => chats_done = true,
+            () = &mut monitors, if !monitors_done => monitors_done = true,
             Some(alive) = futures::StreamExt::next(&mut probes), if !probes.is_empty() => {
                 if !alive {
                     // Gone without a word, as a connection is that a

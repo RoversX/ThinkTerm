@@ -941,6 +941,29 @@ class TerminalModel(
 
     fun contextMenu(kind: String, id: String): List<MenuItem> = Views.menu(core.contextMenu(kind, id))
 
+    /// The Server Status page's numbers, apart from the model's own state:
+    /// each sample redraws that page and nothing else.
+    val serverMonitor = ServerMonitorFeed()
+
+    /// The Server Status page is on show: the host's numbers every
+    /// `interval` seconds until `monitorStop`.
+    fun monitorStart(interval: Int) {
+        serverMonitor.resume()
+        core.monitorStart(interval.coerceIn(1, 60).toUInt())
+    }
+
+    /// The page is gone, or the app left the screen.
+    fun monitorStop() {
+        core.monitorStop()
+        serverMonitor.stop()
+    }
+
+    /// The process list is on show, searched for `query`; or it is not.
+    fun monitorProcesses(on: Boolean, query: String) {
+        if (on) serverMonitor.resumeProcesses() else serverMonitor.stopProcesses()
+        core.monitorProcesses(on, query)
+    }
+
     /// Run a menu row. Copy and paste are the shell's to do.
     fun menuAction(id: String) {
         val outcome = Views.menuOutcome(core.menuAction(id)) ?: return
@@ -1714,6 +1737,9 @@ class TerminalModel(
                 "link" -> main.post { linkIs(down = value == "down") }
                 "chat_closed" -> main.post { if (chatSubscription == value.toLongOrNull()) closeChat() }
                 "via" -> main.post { reachedVia = value.ifEmpty { null } }
+                // Read here, off the screen's thread; the page alone watches it.
+                "monitor" -> MonitorViews.snapshot(value)?.let { main.post { serverMonitor.take(it) } }
+                "monitor_processes" -> MonitorViews.processes(value)?.let { main.post { serverMonitor.take(it) } }
                 "chat_picture" -> {
                     // Each small picture once, decoded here, off the screen's thread.
                     val picture = runCatching {

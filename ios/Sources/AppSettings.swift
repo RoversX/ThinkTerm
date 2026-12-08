@@ -195,6 +195,10 @@ final class AppSettings: ObservableObject {
     @Published var keepSessionInBackground: Bool {
         didSet { defaults.set(keepSessionInBackground, forKey: "conn.background") }
     }
+    /// A connected computer's menu offers its Server Status page.
+    @Published var serverStatus: Bool {
+        didSet { defaults.set(serverStatus, forKey: "monitor.enabled") }
+    }
 
     // MARK: diagnostics
 
@@ -245,6 +249,7 @@ final class AppSettings: ObservableObject {
         autoReconnect = d.object(forKey: "conn.autoreconnect") as? Bool ?? true
         keepAliveSeconds = d.object(forKey: "conn.keepalive") as? Int ?? 30
         keepSessionInBackground = d.object(forKey: "conn.background") as? Bool ?? true
+        serverStatus = d.object(forKey: "monitor.enabled") as? Bool ?? true
         devMode = d.object(forKey: "dev.mode") as? Bool ?? false
         onboarded = d.object(forKey: "onboarded") as? Bool ?? false
     }

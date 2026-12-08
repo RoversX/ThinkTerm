@@ -278,6 +278,12 @@ pub enum Cmd {
     UploadUnpasted(u64),
     /// `Core::check_connection`.
     CheckConnection,
+    /// `Core::monitor_start`.
+    MonitorStart(u32),
+    /// `Core::monitor_stop`.
+    MonitorStop,
+    /// `Core::monitor_processes`.
+    MonitorProcesses { on: bool, query: String },
     /// `Core::forget_host_key`.
     ForgetHostKey,
     /// `Core::forget_jump_host_key`.
@@ -658,6 +664,8 @@ struct State {
     /// The shell just asked for the rows: the next made go out as new.
     screen_fresh: bool,
     views_made: Instant,
+    /// The server status page's channels (`monitor`).
+    monitor: crate::monitor::Monitor,
 }
 
 /// The core is a Rust thread, so UIKit does not drain autoreleased Metal
@@ -794,6 +802,7 @@ impl State {
             screen_dirty: false,
             screen_fresh: false,
             views_made: Instant::now(),
+            monitor: Default::default(),
         }
     }
 
@@ -1895,6 +1904,18 @@ impl State {
                     jump.known_host = None;
                 }
             }
+            Cmd::MonitorStart(interval) => {
+                let link = self.link.clone();
+                self.monitor.start(interval, link.as_ref(), &*self.notify);
+            }
+            Cmd::MonitorStop => {
+                let link = self.link.clone();
+                self.monitor.stop(link.as_ref());
+            }
+            Cmd::MonitorProcesses { on, query } => {
+                let link = self.link.clone();
+                self.monitor.processes(on, &query, link.as_ref(), &*self.notify);
+            }
             Cmd::CheckConnection => {
                 // A dial that failed is made again now, its waits forgiven:
                 // the phone came back to the app, or to a network.
@@ -2500,6 +2521,7 @@ impl State {
         if let Some(link) = self.link.take() {
             link.shutdown();
         }
+        self.monitor.disconnected(&*self.notify);
         self.agent_runs.lost_sight();
         if let Some(app) = self.app.take() {
             self.observed_runs = app.take_observed_runs();
@@ -2714,6 +2736,10 @@ impl State {
             Net::Connected { .. } | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
             // A chat's channel of a dial before is no chat of this one's.
             Net::ChatLine { .. } | Net::ChatEnded { .. } if earlier => {}
+            Net::MonitorOpened { .. } | Net::MonitorLines { .. } | Net::MonitorEnded { .. } if earlier => {}
+            Net::MonitorOpened { generation, latency_ms } => self.monitor.opened(generation, latency_ms),
+            Net::MonitorLines { generation, lines } => self.monitor.lines(generation, lines, &*self.notify),
+            Net::MonitorEnded { generation, reason } => self.monitor.ended(generation, reason, &*self.notify),
             Net::Closed(reason) if earlier => {
                 self.end_unfinished_uploads(&reason);
                 self.notify.on_log(format!("an earlier dial ended: {reason}"));
@@ -2721,6 +2747,8 @@ impl State {
             Net::Connected { via } => {
                 self.set_via(via);
                 link.opened();
+                // The server status page's channels went with the last.
+                self.monitor.connected(&link, &*self.notify);
                 // A scheme still untold for want of a link goes now.
                 if let Some(app) = self.app.clone() {
                     self.tell_palette(&app);
@@ -2815,6 +2843,7 @@ impl State {
             Net::Uploaded { id, result } => self.upload_ended(id, result),
             Net::Closed(reason) => {
                 self.set_via(None);
+                self.monitor.disconnected(&*self.notify);
                 // What was on its way went with the connection, and the
                 // channels of the chats left with it.
                 self.end_unfinished_uploads(&reason);
