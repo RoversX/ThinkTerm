@@ -1,0 +1,191 @@
+libssh-rs-sys, vendored for ThinkTerm
+=====================================
+
+Base: crates.io libssh-rs-sys 0.2.8 (https://github.com/wez/libssh-rs, MIT).
+The .crate's sha256, 568b2319d54c0d9094ba4bd1701eae2aedfa3739e18019f0d5c7dc4dc20dc033,
+matches the crates.io index. Left out of it: Cargo.toml.orig, Cargo.lock,
+.cargo_vcs_info.json and examples/link.rs. Cargo.toml is the original manifest
+(Cargo.toml.orig) with a comment saying why the crate is here.
+
+Why: the crate builds libssh 0.11.4. libssh 0.12 offers hybrid post-quantum key
+exchange (mlkem768x25519-sha256, then sntrup761x25519-sha512, ahead of
+curve25519), and releases after 0.11.4 fix security bugs in it, CVE-2026-59843
+among them. Upstream wezterm still builds 0.11.4.
+
+
+vendored/
+---------
+libssh 0.12.2, the newest release, unmodified:
+
+  https://www.libssh.org/files/0.12/libssh-0.12.2.tar.xz
+  sha256 49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f
+
+Its signature (libssh-0.12.2.tar.xz.asc) was checked against the libssh
+release key, fingerprint 88A2 28D8 9B07 C2C7 7D0C 7809 03D5 DF8C FDD3 E8E7,
+which is also the key Fedora's libssh package pins (libssh.keyring).
+
+tests/ and doc/ are left out; every other file, examples/ included, is
+byte-identical to the tarball. Neither is built here. They are left out
+because ci/check-privacy.py rejects them:
+  - tests/ holds libssh's test private keys (tests/keys/ and others) and
+    fixture hostnames, home directories and SSH endpoints;
+  - doc/ has one home directory, in doc/README.gitlab.freebsd.md.
+Check with (one file name has a space in it):
+
+  mkdir t && tar -xJf libssh-0.12.2.tar.xz -C t
+  (cd t/libssh-0.12.2 && find . -type f ! -path './tests/*' ! -path './doc/*' \
+      -print0 | sort -z | xargs -0 sha256sum) > a
+  (cd vendored && find . -type f -print0 | sort -z | xargs -0 sha256sum) | diff - a
+
+Do not change files under vendored/: libssh is LGPL-2.1, and keeping it
+unmodified keeps it the upstream release.
+
+
+build.rs
+--------
+Six changes:
+
+1. The sources libssh 0.12 adds for an OpenSSL build, as its
+   src/CMakeLists.txt lists them:
+     - always: hybrid_mlkem.c, mlkem.c, sntrup761.c, pki_context.c
+     - the OpenSSL backend: curve25519_crypto.c, external/sntrup761.c
+     - ML-KEM itself, when neither HAVE_OPENSSL_MLKEM nor HAVE_MLKEM1024 is
+       defined: mlkem_native.c and external/libcrux_mlkem768_sha3.c (libssh's
+       bundled libcrux code, the same ML-KEM-768 OpenSSH uses)
+   Those two are left undefined on purpose. Linux links the system's OpenSSL,
+   often 3.0 or older, which has no ML-KEM, so every platform uses the same
+   bundled code. The cost is mlkem1024nistp384-sha384, which needs OpenSSL's
+   ML-KEM-1024 and is not offered.
+   Not added: GSSAPI (gssapi.c, kex-gss.c), FIDO2 (sk_common.c, pki_sk.c,
+   sk_usbhid.c), and the gcrypt and mbedTLS backends. HAVE_SNTRUP761 follows
+   from HAVE_ECC, which was already defined.
+
+2. The version written into libssh_version.h comes from
+   vendored/CMakeLists.txt's project() line, which must give MAJOR.MINOR.PATCH
+   in digits; anything else stops the build with a message saying so. It was
+   hard-coded to 0.8.90. That number was what ssh_version() answered and what
+   the client's banner told every server ("SSH-2.0-libssh_0.8.90"); now it is
+   the real one.
+
+3. "cargo:rerun-if-changed=vendored". The script and cc print only
+   rerun-if-env-changed lines, and once a build script prints any rerun-if
+   line, Cargo stops watching the package's files. From crates.io that never
+   mattered, since a registry crate's sources never change. Here they do: a
+   newer libssh in vendored/ with build.rs left as it was would have linked
+   the old objects.
+
+4. HAVE_GCC_VOLATILE_MEMORY_PROTECTION, for GCC and Clang, as upstream's
+   ConfigureChecks.cmake finds it there. Since 0.12, libssh wipes secrets
+   with ssh_burn, an inline memset. Unless one of HAVE_MEMSET_EXPLICIT,
+   HAVE_EXPLICIT_BZERO, HAVE_MEMSET_S or HAVE_SECURE_ZERO_MEMORY is defined
+   (here only the last, on Windows), the compiler drops that memset before a
+   free or a return. Without this macro an optimised build left session keys,
+   passwords and private keys in freed memory: burn_free() compiled to a bare
+   jump to free(). With it, the memset is followed by an empty asm statement
+   with a "memory" clobber, which keeps it. 0.11 wiped through a function of
+   its own, out of line, where this did not arise.
+
+5. On Windows, GLOBAL_CLIENT_CONFIG and GLOBAL_BIND_CONFIG are under
+   C:/ProgramData/ssh, as upstream's DefineOptions.cmake derives them from
+   GLOBAL_CONF_DIR. They were "/etc/ssh/..." on every target, which on
+   Windows names \etc\ssh on the current drive, a folder any local user can
+   create (CVE-2025-14821). That bypassed upstream's fix whatever libssh
+   version was vendored.
+   Even so, C:/ProgramData is fixed when libssh is built, as upstream's is.
+   On a machine whose system drive is another, that is a folder any local
+   user may create. So on Windows, wezterm-ssh (sessioninner.rs) does two
+   things:
+     - it has libssh read only the person's own config. wezterm-ssh's own
+       config.rs reads the global one from this machine's ProgramData, and a
+       relative Include in the global file would resolve under \etc\ssh,
+       which build.rs cannot change;
+     - after the config is read, it sets libssh's global known hosts file:
+       the GlobalKnownHostsFile config.rs found, else the one in this
+       machine's ProgramData. It is set after, because libssh 0.12 skips a
+       config line for any option the application has already set.
+   ProgramData is %ProgramData%, else %SystemDrive%\ProgramData
+   (config.rs program_data).
+
+6. Without the `vendored` feature, a system libssh found by pkg-config is
+   used only if it is 0.12.0 or newer, since src/lib.rs is 0.12's. It was
+   0.9.7 or newer.
+
+
+src/lib.rs
+----------
+Regenerated against the 0.12.2 headers with update-ffi.sh and bindgen-cli
+0.69.4, the version that made the crate's own file. The libclang came from
+PyPI's `libclang` package. It ships no builtin headers, so GCC's were given:
+
+  BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/9/include \
+  LIBCLANG_PATH=<site-packages>/clang/native ./update-ffi.sh
+
+The same setup run on the 0.11.4 headers reproduces the crate's shipped
+src/lib.rs, except that va_list is reached through __gnuc_va_list (GCC's
+stdarg.h); the type is the same.
+
+What 0.12.2 changed in the bindings that touches layout or values:
+  - ssh_options_e gains SSH_OPTIONS_PKI_CONTEXT .. SSH_OPTIONS_NEXT_IDENTITY
+    (49..53) at its end; the existing values are unchanged.
+  - ssh_server_callbacks_struct and sftp_session_struct gain fields at their
+    ends.
+  - ssh_callbacks_struct's connect_status_function is now the named type
+    ssh_connect_status_callback, with the same signature.
+  - SSH2_MSG_ECMQV_INIT and SSH2_MSG_ECMQV_REPLY are gone, renamed
+    SSH2_MSG_KEX_HYBRID_INIT and SSH2_MSG_KEX_HYBRID_REPLY (30 and 31). The
+    new SSH2_MSG_KEXGSS_INIT and SSH2_MSG_KEXGSS_CONTINUE share those values.
+Everything else is additions: 23 functions, 16 constants, 11 types,
+8 structs and 3 enums.
+
+Declared but not built: 14 functions have bindings, but their C files are not
+compiled, so calling one fails at link time.
+  - ssh_bind_* (10 functions): bind.c. The crate never built it.
+  - ssh_gssapi_get_creds and ssh_gssapi_set_creds: GSSAPI is off.
+  - ssh_sk_get_default_callbacks and ssh_sk_resident_keys_load (new in 0.12):
+    FIDO2 is off.
+To list them, compare `pub fn` names in src/lib.rs with
+`nm --defined-only -g liblibssh.a`.
+
+FIDO2 being off matters beyond those two functions. libssh 0.12 reads
+security key (sk-*) key files, which 0.11 could not, but cannot sign with
+them. ssh_userauth_publickey_auto then ends the whole key step with
+SSH_AUTH_ERROR ("Out of memory"), where 0.11 skipped the file. Two changes in
+wezterm-ssh follow from this:
+  - auth.rs takes an error from the key step, while the connection is still
+    up, as the key step denied, so the password and keyboard-interactive
+    steps still follow. A dropped connection stays an error.
+  - sessioninner.rs tells a security key's file by its content. It gives
+    libssh such a file only with IdentitiesOnly, where libssh needs it listed
+    to take that key from an agent. Before the connection, each
+    SSH_OPTIONS_ADD_IDENTITY goes in front of the ones before it, so the files
+    are given in reverse, the security keys' first. libssh then tries them in
+    the order the config gives, security keys last.
+    (Before this, plain key files were tried in the reverse of their order.)
+The e2e tests a_password_still_signs_in_when_the_security_key_cannot,
+a_key_file_listed_after_a_security_key_still_signs_in and
+key_files_are_tried_in_the_order_given cover these. Each fails without its
+change.
+Not covered: libssh's own reading of the ssh config adds its IdentityFile
+lines again, after these, and then its default keys (id_ed25519, id_ecdsa,
+id_rsa). A security key's file among those lines ends the step before the
+defaults are tried. OpenSSH, which tries no default key once an IdentityFile
+is named, would not try them either.
+
+
+Updating to a newer libssh
+--------------------------
+ci/check-vendored-versions.py warns when a newer release of the series is out.
+1. Download the release and its .asc from libssh.org, and check the signature
+   against the key above.
+2. Replace vendored/ with the tarball's tree, minus tests/ and doc/, and run
+   ci/check-privacy.py on it before committing.
+3. Diff the new src/CMakeLists.txt's source lists against build.rs, for an
+   OpenSSL build with WITH_SERVER, WITH_SFTP and WITH_GEX on.
+4. Diff config.h.cmake, ConfigureChecks.cmake, CompilerChecks.cmake and
+   DefineOptions.cmake against the previous release. For every HAVE_* or
+   WITH_* that build.rs leaves undefined, read what the code does without it.
+   The source lists do not show such changes, and change 4 above came from
+   one.
+5. Regenerate src/lib.rs as above, and read the diff for layout changes.
+   Then list what is declared but not built (above).
+6. Update the version and the checksums in this file.

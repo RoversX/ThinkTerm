@@ -253,16 +253,40 @@ impl crate::sessioninner::SessionInner {
         // Set once the server has turned down what it was told in answer
         // to its own prompts.
         let mut answer_refused = false;
+        // Why the key step ended in an error it went on from, for the
+        // message should nothing else get in.
+        let mut key_step_error: Option<String> = None;
         loop {
             let auth_methods = sess.userauth_list(None)?;
             let mut status_by_method = HashMap::new();
 
             if auth_methods.contains(AuthMethods::PUBLIC_KEY) {
+                // This round's, not an earlier one's (after a Partial).
+                key_step_error = None;
                 let result = sess.userauth_public_key_auto(None, None);
                 if cancelled.load(Ordering::Relaxed) {
                     anyhow::bail!("user cancelled authentication");
                 }
-                let status = result?;
+                let status = match result {
+                    // After the agent, libssh tries the key files it has:
+                    // ours, the ones its own reading of the ssh config
+                    // found, and its defaults. libssh 0.12 reads a security
+                    // key's file, but built here without FIDO2 cannot sign
+                    // with it, and ends the whole key step with an error
+                    // ("Out of memory") where 0.11 skipped the file. With the
+                    // connection still up, the key step has failed and the
+                    // other ways in are still to be tried, as before. A
+                    // connection gone, by the server or the network, is the
+                    // error it is.
+                    Err(err) if sess.is_connected() => {
+                        log::warn!(
+                            "the key step ended in an error, going on to the other ways in: {err:#}"
+                        );
+                        key_step_error = Some(format!("{err:#}"));
+                        AuthStatus::Denied
+                    }
+                    result => result?,
+                };
                 progress.observe_libssh(AuthenticationMethod::PublicKey, status);
                 if matches!(status, AuthStatus::Success | AuthStatus::Partial) {
                     // The session's own agent says when a security key
@@ -378,10 +402,13 @@ impl crate::sessioninner::SessionInner {
                 }
             }
 
-            let unhandled = format!(
+            let mut unhandled = format!(
                 "unhandled auth case; methods={:?}, status={:?}",
                 auth_methods, status_by_method
             );
+            if let Some(err) = &key_step_error {
+                unhandled.push_str(&format!("; the key step ended in an error: {err}"));
+            }
             if answer_refused {
                 return Err(AnswerRefused(unhandled).into());
             }

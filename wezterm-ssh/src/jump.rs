@@ -293,7 +293,7 @@ impl Config {
             if chain.len() + way.len() > MAX_JUMP_HOSTS {
                 bail!("ProxyJump goes through more than {MAX_JUMP_HOSTS} hosts");
             }
-            let mut hop = self.hop_config(spec);
+            let mut hop = self.hop_config(spec, crate::config::ssh_backend(host));
             inherit(host, &mut hop);
             if index == 0 {
                 let id = identity(&hop);
@@ -319,7 +319,7 @@ impl Config {
     /// The configuration of the host `spec` names, with its user and port
     /// in place before the options that name them (`%p` in a ProxyCommand)
     /// are expanded, as they would be on ssh's command line.
-    fn hop_config(&self, spec: &JumpSpec) -> ConfigMap {
+    fn hop_config(&self, spec: &JumpSpec, backend: &str) -> ConfigMap {
         // What was set for the host the way leads to is not for its hops.
         let mut config = self.for_another_host();
         if let Some(user) = &spec.user {
@@ -328,7 +328,7 @@ impl Config {
         if let Some(port) = spec.port {
             config.set_option("port", port.to_string());
         }
-        config.for_host(&spec.host)
+        config.for_host_with_default_backend(&spec.host, backend)
     }
 }
 
@@ -458,6 +458,7 @@ Host repeat-a
         assert_eq!(hops[0]["proxycommand"], "nc hop1.example 22");
         // ... and goes as the host it leads to.
         assert_eq!(hops[0]["wezterm_ssh_backend"], "ssh2");
+        assert!(crate::config::split_file_list(&hops[0]["identityfile"])[0].ends_with("/id_dsa"));
 
         assert_eq!(hops[1]["hostname"], "hop2");
         assert_eq!(hops[1]["user"], "me");

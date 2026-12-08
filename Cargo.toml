@@ -284,7 +284,7 @@ lfucache = { path = "lfucache" }
 libc = "0.2"
 libflate = "2"
 libloading = "0.8"
-libssh-rs = "0.3.6"
+libssh-rs = "0.3.8"
 line_drawing = "0.8"
 log = "0.4"
 logging = { path = "lua-api-crates/logging" }
@@ -469,6 +469,10 @@ zvariant = "4.0"
 cairo-sys-rs = {path="deps/cairo", version="0.18.0"}
 # Vendored to bound allocations by the bytes present, not by declared lengths.
 varbincode = {path="deps/varbincode", version="0.1.0"}
+# Vendored to build libssh 0.12.2, the newest release, instead of the crate's
+# 0.11.4: hybrid post-quantum key exchange for the desktop's SSH, and the
+# security fixes since. libssh is unmodified; see deps/libssh-rs-sys/PATCHES.txt.
+libssh-rs-sys = {path="deps/libssh-rs-sys", version="0.2.8"}
 # Vendored to list every peer in the tailnet (Device::peers), which upstream
 # only offers as lookups by name or address, so that a forward to an actor
 # that is gone is an error rather than a panic, so that a DERP region's

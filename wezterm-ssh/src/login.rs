@@ -148,7 +148,7 @@ pub(crate) fn identify_key(
 /// there now; after the agent's keys, where there is an agent.
 pub fn key_files_tried(config: &ConfigMap) -> Vec<PathBuf> {
     let home = dirs_next::home_dir();
-    let paths = if config.get("wezterm_ssh_backend").map(String::as_str) == Some("ssh2") {
+    let paths = if crate::config::ssh_backend(config) == "ssh2" {
         // ssh2 tries the files given, in their order, and no others.
         config
             .get("identityfile")
@@ -176,8 +176,9 @@ fn expand_home(file: &str, home: Option<&Path>) -> PathBuf {
 }
 
 /// The key files the automatic key step may try, in the order it tries
-/// them: libssh puts each `identityfile` given to it ahead of those before
-/// it, then its own defaults; files that are not there are skipped.
+/// them: each `identityfile` in the order the config gives (sessioninner.rs
+/// hands them to libssh so), then libssh's own defaults; files that are not
+/// there are skipped.
 pub(crate) fn candidate_paths(config: &ConfigMap, home: Option<&Path>) -> Vec<PathBuf> {
     let expand = |file: &str| expand_home(file, home);
     let mut paths: Vec<PathBuf> = config
@@ -185,7 +186,6 @@ pub(crate) fn candidate_paths(config: &ConfigMap, home: Option<&Path>) -> Vec<Pa
         .map(|files| crate::config::split_file_list(files))
         .unwrap_or_default()
         .iter()
-        .rev()
         .map(|file| expand(file))
         .collect();
     if let Some(home) = home {
@@ -509,7 +509,7 @@ mod tests {
             .iter()
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect();
-        assert_eq!(names, ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]);
+        assert_eq!(names, ["id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"]);
 
         let mut config = ConfigMap::new();
         config.insert("identityfile".into(), "~/keys/work".into());

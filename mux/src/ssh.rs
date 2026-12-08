@@ -749,8 +749,14 @@ fn host_ssh_config(
     if let Some(port) = port {
         resolver.set_option("port", port.to_string());
     }
+    resolver.set_option(
+        "wezterm_ssh_backend",
+        ssh_option
+            .get("wezterm_ssh_backend")
+            .map(String::as_str)
+            .unwrap_or(backend),
+    );
     let mut config = resolver.for_host(remote_host_name);
-    config.insert("wezterm_ssh_backend".to_string(), backend.to_string());
     for (k, v) in ssh_option {
         config.insert(k.to_string(), v.to_string());
     }

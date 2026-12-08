@@ -119,16 +119,7 @@ impl SessionInner {
 
     fn run_impl(&mut self) -> anyhow::Result<()> {
         self.shutdown.check()?;
-        let backend = self
-            .config
-            .get("wezterm_ssh_backend")
-            .map(|s| s.as_str())
-            .unwrap_or(
-                #[cfg(feature = "libssh-rs")]
-                "libssh",
-                #[cfg(not(feature = "libssh-rs"))]
-                "ssh2",
-            );
+        let backend = crate::config::ssh_backend(&self.config);
         match backend {
             #[cfg(feature = "ssh2")]
             "ssh2" => self.run_impl_ssh2(),
@@ -334,29 +325,84 @@ impl SessionInner {
         sess.set_option(libssh_rs::SshOption::Hostname(hostname.to_string()))?;
         sess.set_option(libssh_rs::SshOption::User(Some(user.to_string())))?;
         sess.set_option(libssh_rs::SshOption::Port(port))?;
-        sess.options_parse_config(None)?; // FIXME: overridden config path?
+        // libssh reads the ssh config itself as well, for what wezterm-ssh
+        // does not pass on; tests turn that off to keep the machine's own
+        // config out. On Windows it reads only the person's own file: its
+        // global one is a path fixed when libssh was built (C:/ProgramData/ssh),
+        // which on a machine whose system drive is another names a folder any
+        // local user may create, and a relative Include in it would resolve
+        // under \etc\ssh on the current drive. wezterm-ssh's own config
+        // (config.rs) reads the global file from this machine's ProgramData.
+        let libssh_reads_config = !self
+            .config
+            .get(crate::config::LIBSSH_READS_CONFIG)
+            .is_some_and(|v| v.eq_ignore_ascii_case("no"));
+        if libssh_reads_config {
+            let own_config_only = cfg!(windows).then_some("%d/.ssh/config");
+            sess.options_parse_config(own_config_only)?;
+        } else {
+            // Else libssh reads them itself when it connects.
+            sess.set_option(libssh_rs::SshOption::ProcessConfig(false))?;
+        }
+        #[cfg(windows)]
+        {
+            // The global known hosts file, for the same reason: the one
+            // wezterm-ssh's own config reading found, the person's or the
+            // global file's, else this machine's ProgramData. Set after the
+            // config, as libssh 0.12 skips a config line for an option the
+            // application has already set.
+            let known = self
+                .config
+                .get("globalknownhostsfile")
+                .and_then(|files| crate::config::split_file_list(files).into_iter().next())
+                .or_else(|| {
+                    crate::config::program_data().map(|dir| {
+                        dir.join("ssh")
+                            .join("ssh_known_hosts")
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                })
+                // Where there is no telling, none: not libssh's built-in
+                // C:/ProgramData.
+                .unwrap_or_else(|| "NUL".to_string());
+            sess.set_option(libssh_rs::SshOption::GlobalKnownHosts(Some(known)))?;
+        }
         if let Some(agent) = self.config.get("identityagent") {
             sess.set_option(libssh_rs::SshOption::IdentityAgent(Some(agent.clone())))?;
         }
         if let Some(files) = self.config.get("identityfile") {
-            // A security key's file is signed with through the agent. With
-            // IdentitiesOnly, though, libssh takes a key the agent offers
-            // only if its file is listed: those are, after every other,
-            // since libssh, trying them as files after the agent, gives up
-            // at the first it cannot sign with.
+            // libssh tries the key files after the agent. A security key's
+            // file it cannot sign with: 0.12 reads one, but built without
+            // FIDO2 ends the key step there (auth.rs). Such a file is given
+            // only with IdentitiesOnly, where libssh takes a key an agent
+            // offers -- the session's own, or the person's -- only if its
+            // file is listed; and it goes after the others. Each AddIdentity
+            // before the connection goes in front of the ones before it: the
+            // files are given in reverse, the security keys' first, so that
+            // libssh tries them in the order the config gives, those last.
+            // (libssh's own reading of the config adds its IdentityFile lines
+            // again, after these, and then its default keys; a security key's
+            // file among those lines ends the step before the defaults, as
+            // OpenSSH, which tries no default key once one is named, would
+            // not try them either.)
             let identities_only = self
                 .config
                 .get("identitiesonly")
                 .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
-            let mut security_keys = vec![];
-            for file in crate::config::split_file_list(files) {
-                if self.file_for_libssh(&file) {
-                    sess.set_option(libssh_rs::SshOption::AddIdentity(file))?;
-                } else if identities_only {
-                    security_keys.push(file);
-                }
-            }
-            for file in security_keys {
+            let (security_keys, files): (Vec<_>, Vec<_>) = crate::config::split_file_list(files)
+                .into_iter()
+                .partition(|file| crate::security_key::is_security_key_identity(file));
+            let security_keys = if identities_only {
+                security_keys
+            } else {
+                vec![]
+            };
+            for file in security_keys
+                .into_iter()
+                .rev()
+                .chain(files.into_iter().rev())
+            {
                 sess.set_option(libssh_rs::SshOption::AddIdentity(file))?;
             }
         }

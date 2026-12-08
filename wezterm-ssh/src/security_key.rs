@@ -83,12 +83,25 @@ pub(crate) fn read_key(path: &Path) -> Option<AgentKey> {
 }
 
 /// Whether the key file at `path` is a security key's, which only this
-/// module's agent can sign with.
+/// module's agent can sign with. A key file is a few kilobytes at most: a
+/// larger file, or what is not a file, is not read.
 pub(crate) fn is_security_key_file(path: &Path) -> bool {
+    let fits = std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() <= thinkterm_security_key::keyfile::MAX_FILE_SIZE
+    });
+    if !fits {
+        return false;
+    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
     thinkterm_security_key::public_of_private_file(&text).is_some()
+}
+
+/// [`is_security_key_file`] for a key file as an IdentityFile names it
+/// (`~/` and all).
+pub(crate) fn is_security_key_identity(file: &str) -> bool {
+    is_security_key_file(&expand(file, dirs_next::home_dir().as_deref()))
 }
 
 /// The security key credentials `config` offers: its identity files that
@@ -239,8 +252,6 @@ fn open_key(
 pub(crate) struct SecurityKeyAgent {
     /// Listening as long as this is kept.
     _agent: SessionAgent,
-    /// The key files it serves, which libssh is not given as files.
-    pub paths: Vec<PathBuf>,
     /// The key file that signed the sign-in, once one has.
     pub signed_with: Arc<Mutex<Option<PathBuf>>>,
     /// The person's own agent, which the session's passes through.
@@ -310,30 +321,18 @@ impl crate::sessioninner::SessionInner {
                 }
             }
         };
-        let paths = keys.iter().map(|key| key.path.clone()).collect();
         match SessionAgent::start(keys, upstream, Arc::new(signer)) {
             Ok(agent) => {
                 let socket = agent.socket().to_string_lossy().into_owned();
                 self.config.insert("identityagent".to_string(), socket);
                 self.security_key_agent = Some(SecurityKeyAgent {
                     _agent: agent,
-                    paths,
                     signed_with,
                     upstream: kept_upstream,
                 });
             }
             Err(err) => log::error!("starting the security key agent: {err:#}"),
         }
-    }
-
-    /// Whether libssh should be given the key file at `file` itself: not
-    /// a security key's this session's agent serves.
-    pub(crate) fn file_for_libssh(&self, file: &str) -> bool {
-        let Some(agent) = &self.security_key_agent else {
-            return true;
-        };
-        let path = expand(file, dirs_next::home_dir().as_deref());
-        !agent.paths.contains(&path)
     }
 }
 

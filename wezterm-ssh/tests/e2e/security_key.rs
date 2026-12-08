@@ -26,9 +26,12 @@ fn soft_key() -> &'static SoftKey {
 
 /// A key file only its owner may read, as ssh-keygen insists.
 fn write_private(path: &std::path::Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 /// What reaches `sshd` with the key file at `path`: the fixture's own key
@@ -249,4 +252,244 @@ fn a_security_key_turned_down_says_so(sshd: Sshd) {
     // So the mux takes the failed sign-in as declined, and a reconnect
     // loop parks instead of asking again.
     assert!(declined);
+}
+
+/// A host that takes any public key as offered, a signature only by
+/// `signed_by`, or a password: a real sshd cannot be given a password a test
+/// knows. It notes each key offered, in order, in `offered`.
+struct KeyOrPassword {
+    signed_by: Option<russh::keys::PublicKey>,
+    offered: Arc<std::sync::Mutex<Vec<russh::keys::PublicKey>>>,
+}
+
+impl russh::server::Handler for KeyOrPassword {
+    type Error = russh::Error;
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _: &str,
+        key: &russh::keys::PublicKey,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        self.offered.lock().unwrap().push(key.clone());
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        key: &russh::keys::PublicKey,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        // Reached only with a signature, which a security key not plugged in
+        // never makes.
+        Ok(match &self.signed_by {
+            Some(signed_by) if signed_by.key_data() == key.key_data() => {
+                russh::server::Auth::Accept
+            }
+            _ => russh::server::Auth::reject(),
+        })
+    }
+
+    async fn auth_password(
+        &mut self,
+        _: &str,
+        password: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(if password == "example-password" {
+            russh::server::Auth::Accept
+        } else {
+            russh::server::Auth::reject()
+        })
+    }
+}
+
+/// Serve one connection as `host` on a loopback port, returned.
+fn serve_key_or_password(host: KeyOrPassword) -> u16 {
+    let (port_tx, port_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            port_tx.send(listener.local_addr().unwrap().port()).unwrap();
+            // Synthetic, public test material.
+            let host_key = russh::keys::PrivateKey::from(
+                russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[1; 32]),
+            );
+            let config = Arc::new(russh::server::Config {
+                keys: vec![host_key],
+                methods: [russh::MethodKind::PublicKey, russh::MethodKind::Password]
+                    .as_slice()
+                    .into(),
+                auth_rejection_time: std::time::Duration::ZERO,
+                auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+                inactivity_timeout: Some(std::time::Duration::from_secs(10)),
+                ..Default::default()
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(session) = russh::server::run_stream(config, stream, host).await {
+                let _ = session.await;
+            }
+        });
+    });
+    port_rx.recv().unwrap()
+}
+
+/// Sign in to a [`KeyOrPassword`] host with IdentitiesOnly and the key
+/// files `files`, answering a password prompt with the host's password.
+/// Returns the sign-in and the keys the host was offered, in order. The
+/// machine's own ssh setup is kept out: libssh reads no config file, and the
+/// session's agent is pointed at one that is not there.
+fn sign_in_to_key_or_password_host(
+    dir: &std::path::Path,
+    files: &[&std::path::Path],
+    signed_by: Option<russh::keys::PublicKey>,
+    tag: &str,
+) -> (wezterm_ssh::Login, Vec<russh::keys::PublicKey>) {
+    let offered = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = serve_key_or_password(KeyOrPassword {
+        signed_by,
+        offered: Arc::clone(&offered),
+    });
+    let mut resolver = wezterm_ssh::Config::new();
+    resolver.assign_environment(wezterm_ssh::ConfigMap::from([(
+        "HOME".into(),
+        dir.to_str().unwrap().to_string(),
+    )]));
+    if !files.is_empty() {
+        let files: Vec<_> = files
+            .iter()
+            .map(|file| file.to_str().unwrap().to_string())
+            .collect();
+        resolver.set_option("identityfile", wezterm_ssh::join_file_list(&files));
+    }
+    let mut config = resolver.for_host("localhost");
+    for (key, value) in [
+        ("hostname", "127.0.0.1".to_string()),
+        ("port", port.to_string()),
+        ("user", "example".to_string()),
+        // So libssh, too, is given the security key's file, after the
+        // session's agent has failed to sign with it.
+        ("identitiesonly", "yes".to_string()),
+        (
+            "identityagent",
+            dir.join("no-agent").to_str().unwrap().to_string(),
+        ),
+        (
+            "userknownhostsfile",
+            dir.join("known_hosts").to_str().unwrap().to_string(),
+        ),
+        (wezterm_ssh::LIBSSH_READS_CONFIG, "no".to_string()),
+    ] {
+        config.insert(key.to_string(), value);
+    }
+    let login = sign_in_with(config, "example-password", tag);
+    let offered = offered.lock().unwrap().clone();
+    (login, offered)
+}
+
+/// A key file only its owner may read, with a plain (not a security key's)
+/// Ed25519 key made from `seed`. Synthetic, public test material.
+fn plain_key(path: &std::path::Path, seed: u8) -> russh::keys::PrivateKey {
+    let key = russh::keys::PrivateKey::from(
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]),
+    );
+    write_private(
+        path,
+        &key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap(),
+    );
+    key
+}
+
+#[test]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(not(feature = "libssh-rs"), ignore)]
+fn a_password_still_signs_in_when_the_security_key_cannot() {
+    soft_key();
+    // The host takes this key, but the key plugged in is another.
+    let elsewhere = SoftKey::new("Elsewhere").credential(SkAlgorithm::EcdsaP256, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("id_ecdsa_sk");
+    write_private(&path, &elsewhere.private_file());
+
+    // libssh 0.12 reads a security key's file, which 0.11 could not, and
+    // then cannot sign with it (built without FIDO2): its answer is an
+    // error, where 0.11 went on to the next way in.
+    let (login, _) =
+        sign_in_to_key_or_password_host(dir.path(), &[&path], None, "security-key-then-password");
+    assert_eq!(login.methods, [AuthenticationMethod::Password]);
+    assert_eq!(login.key, None);
+}
+
+#[test]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(not(feature = "libssh-rs"), ignore)]
+fn a_key_file_listed_after_a_security_key_still_signs_in() {
+    soft_key();
+    let elsewhere = SoftKey::new("Elsewhere").credential(SkAlgorithm::EcdsaP256, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let security_key = dir.path().join("id_ecdsa_sk");
+    write_private(&security_key, &elsewhere.private_file());
+    let plain_path = dir.path().join("id_ed25519");
+    let plain = plain_key(&plain_path, 2);
+
+    // A security key's file ends libssh's key step (as above): it has to
+    // come after the plain key, whatever the order they are listed in.
+    let (login, _) = sign_in_to_key_or_password_host(
+        dir.path(),
+        &[&security_key, &plain_path],
+        Some(plain.public_key().clone()),
+        "security-key-then-key-file",
+    );
+    assert_eq!(login.methods, [AuthenticationMethod::PublicKey]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "libssh-rs"), ignore)]
+fn a_stale_dsa_public_file_does_not_block_the_default_ed25519_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = dir.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    // Only the unsupported type is needed. The default key list must skip this file.
+    std::fs::write(ssh.join("id_dsa.pub"), "ssh-dss AAAAB3NzaC1kc3M=\n").unwrap();
+    let key = plain_key(&ssh.join("id_ed25519"), 5);
+    let (login, _) = sign_in_to_key_or_password_host(
+        dir.path(),
+        &[],
+        Some(key.public_key().clone()),
+        "default-key-with-old-dsa",
+    );
+    assert_eq!(login.methods, [AuthenticationMethod::PublicKey]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "libssh-rs"), ignore)]
+fn key_files_are_tried_in_the_order_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let first_path = dir.path().join("id_first");
+    let first = plain_key(&first_path, 3);
+    let second_path = dir.path().join("id_second");
+    let second = plain_key(&second_path, 4);
+
+    // The host takes the second one's signature only: the first is offered,
+    // signed with and turned down before it, as ssh would.
+    let (login, offered) = sign_in_to_key_or_password_host(
+        dir.path(),
+        &[&first_path, &second_path],
+        Some(second.public_key().clone()),
+        "key-files-in-order",
+    );
+    assert_eq!(login.methods, [AuthenticationMethod::PublicKey]);
+    let offered: Vec<_> = offered.iter().map(|key| key.key_data().clone()).collect();
+    assert_eq!(
+        offered,
+        [
+            first.public_key().key_data().clone(),
+            second.public_key().key_data().clone()
+        ]
+    );
 }

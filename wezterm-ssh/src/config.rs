@@ -5,6 +5,24 @@ use std::path::{Path, PathBuf};
 
 pub type ConfigMap = BTreeMap<String, String>;
 
+const DEFAULT_BACKEND: &str = if cfg!(feature = "libssh-rs") {
+    "libssh"
+} else {
+    "ssh2"
+};
+
+pub(crate) fn ssh_backend(config: &ConfigMap) -> &str {
+    config
+        .get("wezterm_ssh_backend")
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_BACKEND)
+}
+
+/// ThinkTerm: set to "no", a session's libssh does not read the ssh config
+/// files itself (wezterm-ssh's own reading of them still stands). For tests,
+/// which would otherwise see the machine's own config.
+pub const LIBSSH_READS_CONFIG: &str = "wezterm_ssh_libssh_reads_config";
+
 /// ThinkTerm: this machine's ProgramData folder on Windows: %ProgramData%,
 /// else %SystemDrive%\ProgramData. None where neither is set, as on unix.
 pub(crate) fn program_data() -> Option<PathBuf> {
@@ -625,7 +643,15 @@ impl Config {
     /// the config parsed a second time in order for value expansion
     /// to have the same results as `ssh`.
     pub fn for_host<H: AsRef<str>>(&self, host: H) -> ConfigMap {
-        let host = host.as_ref();
+        self.for_host_with_default_backend(host.as_ref(), DEFAULT_BACKEND)
+    }
+
+    /// A jump host may inherit its backend from the destination.
+    pub(crate) fn for_host_with_default_backend(
+        &self,
+        host: &str,
+        default_backend: &str,
+    ) -> ConfigMap {
         let local_user = self.resolve_local_user();
         // The user signed in as, where it was given ahead of the files, as
         // `ssh -l` gives it: `Match user` is about that one.
@@ -727,15 +753,18 @@ impl Config {
 
         if !result.contains_key("identityfile") {
             if let Some(home) = self.resolve_home() {
-                result.insert(
-                    "identityfile".to_string(),
-                    join_file_list(&[
-                        format!("{home}/.ssh/id_dsa"),
-                        format!("{home}/.ssh/id_ecdsa"),
-                        format!("{home}/.ssh/id_ed25519"),
-                        format!("{home}/.ssh/id_rsa"),
-                    ]),
-                );
+                let backend = result
+                    .get("wezterm_ssh_backend")
+                    .map_or(default_backend, String::as_str);
+                let mut files = Vec::new();
+                // libssh ends public-key authentication if it encounters a DSA key.
+                if backend == "ssh2" {
+                    files.push(format!("{home}/.ssh/id_dsa"));
+                }
+                for name in ["id_ecdsa", "id_ed25519", "id_rsa"] {
+                    files.push(format!("{home}/.ssh/{name}"));
+                }
+                result.insert("identityfile".to_string(), join_file_list(&files));
             }
         }
 
@@ -958,7 +987,7 @@ mod test {
         fake_env.insert("USER".to_string(), "me".to_string());
         config.assign_environment(fake_env);
 
-        let opts = config.for_host("foo");
+        let opts = config.for_host_with_default_backend("foo", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1015,7 +1044,7 @@ mod test {
         fake_env.insert("USER".to_string(), "ada".to_string());
         config.assign_environment(fake_env);
 
-        let defaults = config.for_host("other");
+        let defaults = config.for_host_with_default_backend("other", "libssh");
         assert_eq!(
             split_file_list(&defaults["userknownhostsfile"]),
             [
@@ -1023,7 +1052,7 @@ mod test {
                 "/home/Ada Lovelace/.ssh/known_hosts2"
             ]
         );
-        assert_eq!(split_file_list(&defaults["identityfile"]).len(), 4);
+        assert_eq!(split_file_list(&defaults["identityfile"]).len(), 3);
         assert!(split_file_list(&defaults["identityfile"])
             .iter()
             .all(|file| file.starts_with("/home/Ada Lovelace/.ssh/id_")));
@@ -1109,6 +1138,33 @@ mod test {
     }
 
     #[test]
+    fn libssh_omits_dsa_only_from_its_default_identities() {
+        let mut config = Config::new();
+        config.assign_environment(ConfigMap::from([("HOME".into(), "/home/me".into())]));
+        config.add_config_string(
+            "Host listed\n IdentityFile ~/.ssh/id_dsa\n IdentityFile ~/.ssh/id_work",
+        );
+        config.set_option("wezterm_ssh_backend", "libssh");
+        assert_eq!(
+            split_file_list(&config.for_host("defaults")["identityfile"]),
+            [
+                "/home/me/.ssh/id_ecdsa",
+                "/home/me/.ssh/id_ed25519",
+                "/home/me/.ssh/id_rsa"
+            ]
+        );
+        assert_eq!(
+            split_file_list(&config.for_host("listed")["identityfile"]),
+            ["/home/me/.ssh/id_dsa", "/home/me/.ssh/id_work"]
+        );
+        config.set_option("wezterm_ssh_backend", "ssh2");
+        assert_eq!(
+            split_file_list(&config.for_host("defaults")["identityfile"])[0],
+            "/home/me/.ssh/id_dsa"
+        );
+    }
+
+    #[test]
     fn file_lists_split_at_white_space_outside_quotes() {
         assert_eq!(
             split_file_list(r#" a  "b c"   d"e f"g "" "#),
@@ -1134,7 +1190,7 @@ mod test {
         fake_env.insert("USER".to_string(), "me".to_string());
         config.assign_environment(fake_env);
 
-        let opts = config.for_host("foo");
+        let opts = config.for_host_with_default_backend("foo", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1215,7 +1271,7 @@ Config {
             "#,
         );
 
-        let opts = config.for_host("target-host");
+        let opts = config.for_host_with_default_backend("target-host", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1324,7 +1380,7 @@ Config {
             "#,
         );
 
-        let opts = config.for_host("foo0");
+        let opts = config.for_host_with_default_backend("foo0", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1338,7 +1394,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("foo1");
+        let opts = config.for_host_with_default_backend("foo1", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1352,7 +1408,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("foo2");
+        let opts = config.for_host_with_default_backend("foo2", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1384,7 +1440,7 @@ Config {
             "#,
         );
 
-        let opts = config.for_host("foo");
+        let opts = config.for_host_with_default_backend("foo", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1648,7 +1704,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("random");
+        let opts = config.for_host_with_default_backend("random", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1679,7 +1735,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("a.b");
+        let opts = config.for_host_with_default_backend("a.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1694,7 +1750,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("b.b");
+        let opts = config.for_host_with_default_backend("b.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1716,7 +1772,7 @@ Config {
         fake_env.insert("USER".to_string(), "fred".to_string());
         config.assign_environment(fake_env);
 
-        let opts = config.for_host("b.b");
+        let opts = config.for_host_with_default_backend("b.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1856,7 +1912,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("random");
+        let opts = config.for_host_with_default_backend("random", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1887,7 +1943,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("a.b");
+        let opts = config.for_host_with_default_backend("a.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1902,7 +1958,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("b.b");
+        let opts = config.for_host_with_default_backend("b.b", "ssh2");
         snapshot!(
             opts,
             r#"

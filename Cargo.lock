@@ -4828,9 +4828,9 @@ dependencies = [
 
 [[package]]
 name = "libssh-rs"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3066e110d6bb95a5addbd9c2ee595efdaeecaddd4793f3803dfee2968a74c685"
+checksum = "8ac2343ec427a05c0286e26b0b697310689890458189a8f500a6b8739bb004e4"
 dependencies = [
  "bitflags 1.3.2",
  "libc",
@@ -4841,9 +4841,7 @@ dependencies = [
 
 [[package]]
 name = "libssh-rs-sys"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01d528ea9ac190fa364ff12193da82222dfc645e7ab28666ae91493bd288a1a0"
+version = "0.2.8"
 dependencies = [
  "cc",
  "libz-sys",
