@@ -11,6 +11,12 @@ Run `thinkterm cli --help` for all commands and `thinkterm cli <command> --help`
 details. If `thinkterm` is not on PATH, it is in the folder named by the
 WEZTERM_EXECUTABLE_DIR environment variable (thinkterm.exe on Windows).
 
+When the user names a machine, thread or project as ThinkTerm's sidebar shows it,
+start with `thinkterm cli --no-auto-start list --json` and find the pane by its
+`machine`, `thread` and `project` there -- before looking for SSH aliases or other
+tools, and without reading terminals' text to find where it is. A pane on this
+machine has a null `machine`; the user may still call this machine by its name.
+
 Panes on the servers the user's ThinkTerm window is connected to are listed by
 `thinkterm cli list` as `MACHINE/ID` (in JSON too, as a string, not a number), and
 named the same way, or as `MACHINE/LABEL`, with `--pane` -- never `--pane-id` -- in
