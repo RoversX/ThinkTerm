@@ -115,12 +115,16 @@ impl Pattern {
         }
     }
 
-    fn new(text: &str, negated: bool) -> Self {
-        let (pattern, is_literal) = wildcard_to_pattern(text);
+    fn new(token: &str, hostname: bool) -> Self {
+        let text = token.strip_prefix('!').unwrap_or(token);
+        let (mut pattern, is_literal) = wildcard_to_pattern(text);
+        if hostname {
+            pattern.make_ascii_lowercase();
+        }
         Self {
             pattern,
             is_literal,
-            negated,
+            negated: text != token,
             original: text.to_string(),
         }
     }
@@ -147,7 +151,8 @@ impl Pattern {
 #[derive(Clone, Eq, PartialEq, Debug)]
 enum Criteria {
     Host(Vec<Pattern>),
-    Exec(String),
+    Unsupported,
+    Not(Box<Criteria>),
     OriginalHost(Vec<Pattern>),
     User(Vec<Pattern>),
     LocalUser(Vec<Pattern>),
@@ -170,42 +175,28 @@ struct MatchGroup {
     options: ConfigMap,
 }
 
+impl Criteria {
+    fn matches(&self, hostname: &str, user: &str, local_user: &str) -> bool {
+        match self {
+            Self::Host(patterns) | Self::OriginalHost(patterns) => {
+                Pattern::match_group(&hostname.to_ascii_lowercase(), patterns)
+            }
+            Self::User(patterns) => Pattern::match_group(user, patterns),
+            Self::LocalUser(patterns) => Pattern::match_group(local_user, patterns),
+            Self::All => true,
+            Self::Not(inner) => !inner.matches(hostname, user, local_user),
+            Self::Unsupported => false,
+        }
+    }
+}
+
 impl MatchGroup {
     fn is_match(&self, hostname: &str, user: &str, local_user: &str, context: Context) -> bool {
-        if self.context != context {
-            return false;
-        }
-        for c in &self.criteria {
-            match c {
-                Criteria::Host(patterns) => {
-                    if !Pattern::match_group(hostname, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::Exec(_) => {
-                    log::warn!("Match Exec is not implemented");
-                }
-                Criteria::OriginalHost(patterns) => {
-                    if !Pattern::match_group(hostname, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::User(patterns) => {
-                    if !Pattern::match_group(user, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::LocalUser(patterns) => {
-                    if !Pattern::match_group(local_user, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::All => {
-                    // Always matches
-                }
-            }
-        }
-        true
+        self.context == context
+            && self
+                .criteria
+                .iter()
+                .all(|c| c.matches(hostname, user, local_user))
     }
 }
 
@@ -314,7 +305,8 @@ impl ParsedConfigFile {
             if let Some(sep) = line.find(|c: char| c == '=' || c.is_whitespace()) {
                 let (k, v) = line.split_at(sep);
                 let k = k.trim().to_lowercase();
-                let v = v[1..].trim();
+                let v = v.trim_start();
+                let v = v.strip_prefix('=').unwrap_or(v).trim_start();
 
                 // ThinkTerm: a list of files keeps the quotes of a path with a space in it, so
                 // that it stays one file (`split_file_list`); other quotes go, as before.
@@ -322,35 +314,18 @@ impl ParsedConfigFile {
                 let v = if FILE_LISTS.contains(&k.as_str()) {
                     file_list = join_file_list(&split_file_list(v));
                     file_list.as_str()
-                } else if v.starts_with('"') && v.ends_with('"') {
-                    &v[1..v.len() - 1]
+                } else if !matches!(k.as_str(), "host" | "match") {
+                    v.strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(v)
                 } else {
                     v
                 };
 
-                fn parse_pattern_list(v: &str) -> Vec<Pattern> {
-                    let mut patterns = vec![];
-                    for p in v.split(',') {
-                        let p = p.trim();
-                        if p.starts_with('!') {
-                            patterns.push(Pattern::new(&p[1..], true));
-                        } else {
-                            patterns.push(Pattern::new(p, false));
-                        }
-                    }
-                    patterns
-                }
-                fn parse_whitespace_pattern_list(v: &str) -> Vec<Pattern> {
-                    let mut patterns = vec![];
-                    for p in v.split_ascii_whitespace() {
-                        let p = p.trim();
-                        if p.starts_with('!') {
-                            patterns.push(Pattern::new(&p[1..], true));
-                        } else {
-                            patterns.push(Pattern::new(p, false));
-                        }
-                    }
-                    patterns
+                fn parse_pattern_list(v: &str, hostname: bool) -> Vec<Pattern> {
+                    v.split(',')
+                        .map(|p| Pattern::new(p.trim(), hostname))
+                        .collect()
                 }
 
                 if k == "include" {
@@ -359,7 +334,11 @@ impl ParsedConfigFile {
                 }
 
                 if k == "host" {
-                    let patterns = parse_whitespace_pattern_list(v);
+                    let patterns = split_file_list(v)
+                        .into_iter()
+                        .take_while(|p| !p.starts_with('#'))
+                        .map(|p| Pattern::new(&p, true))
+                        .collect();
                     groups.push(MatchGroup {
                         criteria: vec![Criteria::Host(patterns)],
                         options: ConfigMap::new(),
@@ -372,46 +351,53 @@ impl ParsedConfigFile {
                     let mut criteria = vec![];
                     let mut context = Context::FirstPass;
 
-                    let mut tokens = v.split_ascii_whitespace();
+                    let words = split_file_list(v);
+                    let mut tokens = words.iter().map(String::as_str);
 
                     while let Some(cname) = tokens.next() {
-                        match cname.to_lowercase().as_str() {
-                            "all" => {
-                                criteria.push(Criteria::All);
-                            }
-                            "canonical" => {
-                                context = Context::Canonical;
-                            }
-                            "final" => {
-                                context = Context::Final;
-                            }
-                            "exec" => {
-                                criteria.push(Criteria::Exec(
-                                    tokens.next().unwrap_or("false").to_string(),
-                                ));
-                            }
-                            "host" => {
-                                criteria.push(Criteria::Host(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            "originalhost" => {
-                                criteria.push(Criteria::OriginalHost(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            "user" => {
-                                criteria.push(Criteria::User(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            "localuser" => {
-                                criteria.push(Criteria::LocalUser(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            _ => break,
+                        if cname.starts_with('#') {
+                            break;
                         }
+                        let name = cname.strip_prefix('!').unwrap_or(cname);
+                        let negated = name != cname;
+                        let criterion = match name.to_ascii_lowercase().as_str() {
+                            "all" => Criteria::All,
+                            "canonical" if !negated => {
+                                context = Context::Canonical;
+                                continue;
+                            }
+                            "final" if !negated => {
+                                context = Context::Final;
+                                continue;
+                            }
+                            "host" => Criteria::Host(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                true,
+                            )),
+                            "originalhost" => Criteria::OriginalHost(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                true,
+                            )),
+                            "user" => Criteria::User(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                false,
+                            )),
+                            "localuser" => Criteria::LocalUser(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                false,
+                            )),
+                            // An unevaluated condition cannot select a trust file.
+                            // This parser does not execute Match exec commands.
+                            _ => {
+                                criteria.push(Criteria::Unsupported);
+                                break;
+                            }
+                        };
+                        criteria.push(if negated {
+                            Criteria::Not(Box::new(criterion))
+                        } else {
+                            criterion
+                        });
                     }
 
                     groups.push(MatchGroup {
@@ -477,7 +463,8 @@ impl ParsedConfigFile {
             if group.context != Context::FirstPass {
                 needs_reparse = true;
             }
-            if group.is_match(hostname, user, local_user, context) {
+            let remote_user = target.get("user").map(String::as_str).unwrap_or(user);
+            if group.is_match(hostname, remote_user, local_user, context) {
                 for (k, v) in &group.options {
                     insert_obtained(target, k, v);
                 }
@@ -1053,6 +1040,72 @@ mod test {
             split_file_list(&listed["identityfile"]),
             ["/keys/a key", "/home/Ada Lovelace/.ssh/id_work"]
         );
+    }
+
+    #[test]
+    fn global_known_hosts_accepts_openssh_option_separators() {
+        for separator in [" ", "=", "= ", " =", " = ", "\t=\t"] {
+            let mut config = Config::new();
+            config.add_config_string(&format!(
+                "GlobalKnownHostsFile{separator}\"C:/Corp SSH/hosts=prod\" C:/Corp/backup"
+            ));
+            let host = config.for_host("example");
+            assert_eq!(
+                split_file_list(&host["globalknownhostsfile"]),
+                ["C:/Corp SSH/hosts=prod", "C:/Corp/backup"],
+                "separator {:?}",
+                separator
+            );
+        }
+    }
+
+    #[test]
+    fn trust_files_follow_match_conditions() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+            Host work
+                User alice
+            Match !user alice
+                GlobalKnownHostsFile = C:/Corp/other
+            Match !exec "ignored command"
+                GlobalKnownHostsFile = C:/Corp/exec
+            Match user alice unknown-condition argument
+                GlobalKnownHostsFile = C:/Corp/unknown
+            Match all
+                GlobalKnownHostsFile = C:/Corp/hosts
+        "#,
+        );
+        assert_eq!(
+            config.for_host("work")["globalknownhostsfile"],
+            "C:/Corp/hosts"
+        );
+        config.set_option("user", "bob");
+        assert_eq!(
+            config.for_host("work")["globalknownhostsfile"],
+            "C:/Corp/other"
+        );
+    }
+
+    #[test]
+    fn quoted_hosts_select_pins_without_folding_usernames() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+            Host "BUILD" "staging"
+                User Alice
+            Match host "BUILD,STAGING" user alice
+                GlobalKnownHostsFile = C:/Corp/lowercase-user
+            Match host "BUILD,STAGING" user Alice
+                GlobalKnownHostsFile = C:/Corp/hosts
+        "#,
+        );
+        for host in ["build", "STAGING"] {
+            assert_eq!(
+                config.for_host(host)["globalknownhostsfile"],
+                "C:/Corp/hosts"
+            );
+        }
     }
 
     #[test]
