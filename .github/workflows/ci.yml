@@ -30,7 +30,10 @@ env:
 jobs:
   linux:
     name: linux x86_64
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: its Ubuntu 26.04 image lists amd64v3 builds of
+    # packages (mesa, uuid-dev) its mirrors do not hold yet, so get-deps
+    # failed on their 404s, as the release's Android job did for 0.6.7.
+    runs-on: ubuntu-24.04
     # Backstop: a hung job would otherwise burn the default 6h, which on a
     # private repo is 360 billed minutes.
     timeout-minutes: 90
@@ -58,9 +61,19 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-linux-x86_64
+          # The image is in the key: build scripts compiled on another
+          # Ubuntu could need a newer glibc than this one has.
+          key: ci-linux-x86_64-ubuntu24.04
           cache-on-failure: true
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      # The runner image's package lists can be older than its mirror, which
+      # then no longer holds the versions they name: read them afresh first.
+      # A download that drops is tried again, up to five times.
+      - name: Refresh package lists
+        run: |
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          sudo apt-get update
 
       - name: Install dependencies
         run: env CI=yes PATH=$PATH ./get-deps
