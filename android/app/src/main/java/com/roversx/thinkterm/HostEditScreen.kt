@@ -31,8 +31,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
@@ -47,7 +45,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -657,14 +654,14 @@ private fun JumpHostGroup(store: HostStore, draft: Host, pick: (String?) -> Unit
                     DesktopIcon("chevrons-up-down", size = 16.dp, tint = colors.tertiary)
                 }
             }
-            androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                androidx.compose.material3.DropdownMenuItem(
+            AppMenu(expanded = open, onDismissRequest = { open = false }) {
+                AppMenuItem(
                     text = { Text(tr("f.jump.none")) },
                     onClick = { open = false; pick(null) },
-                    trailingIcon = if (draft.jumpHost == null) ({ Icon(Icons.Filled.Check, null) }) else null,
+                    selected = draft.jumpHost == null,
                 )
                 for (host in candidates) {
-                    androidx.compose.material3.DropdownMenuItem(
+                    AppMenuItem(
                         text = {
                             Column {
                                 Text(host.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -672,7 +669,7 @@ private fun JumpHostGroup(store: HostStore, draft: Host, pick: (String?) -> Unit
                             }
                         },
                         onClick = { open = false; pick(host.id) },
-                        trailingIcon = if (draft.jumpHost == host.id) ({ Icon(Icons.Filled.Check, null) }) else null,
+                        selected = draft.jumpHost == host.id,
                     )
                 }
             }

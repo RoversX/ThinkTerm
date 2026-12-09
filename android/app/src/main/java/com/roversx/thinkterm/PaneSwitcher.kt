@@ -26,8 +26,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -227,9 +225,10 @@ private fun MapCell(model: TerminalModel, box: PaneBox, onDone: () -> Unit) {
                 Text("+${box.members.size - 1}", color = chrome.ink.copy(alpha = 0.6f), fontSize = 11.sp)
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            AppMenuItem(
                 text = { Text(tr("pane.close")) },
+                leadingIcon = { MenuIcon("x") },
                 onClick = { menu = false; model.chromeClick("close-pane", pane = box.pane); onDone() },
             )
         }

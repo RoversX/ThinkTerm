@@ -69,11 +69,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -1142,13 +1140,13 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                         )
                         if (others.size > 1) DesktopIcon("chevrons-up-down", size = 14.dp, tint = secondary)
                     }
-                    DropdownMenu(expanded = picking, onDismissRequest = { picking = false }) {
+                    AppMenu(expanded = picking, onDismissRequest = { picking = false }) {
                         for (row in others) {
                             val shown = row.pane == target.pane && row.agentId == target.agent
-                            DropdownMenuItem(
+                            AppMenuItem(
                                 text = {
                                     Column {
-                                        Text(row.name, fontWeight = if (shown) FontWeight.SemiBold else FontWeight.Normal)
+                                        Text(row.name)
                                         Text(
                                             listOf(row.stateLabel, row.title).filter { it.isNotEmpty() }.joinToString(" · "),
                                             fontSize = 12.sp,
@@ -1161,11 +1159,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                                 leadingIcon = {
                                     Box(Modifier.size(8.dp).clip(CircleShape).background(stateDot(row.state)))
                                 },
-                                trailingIcon = if (shown) {
-                                    { DesktopIcon("check", size = 16.dp, tint = chrome.ink) }
-                                } else {
-                                    null
-                                },
+                                selected = shown,
                                 onClick = {
                                     picking = false
                                     if (!shown) model.openChat(row)
@@ -3518,7 +3512,7 @@ private fun AttachMenu(model: TerminalModel, dark: Boolean) {
         ) {
             DesktopIcon("plus", size = 19.dp, tint = ink)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
             // A phone with nothing to pick with says so rather than closing.
             fun pick(what: String, launch: () -> Unit) {
                 menu = false
@@ -3528,14 +3522,14 @@ private fun AttachMenu(model: TerminalModel, dark: Boolean) {
                     model.note(tr("upload.unread", what))
                 }
             }
-            DropdownMenuItem(text = { Text(tr("attach.photo")) }, onClick = {
+            AppMenuItem(text = { Text(tr("attach.photo")) }, leadingIcon = { MenuIcon("image") }, onClick = {
                 pick(tr("attach.photo")) { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
             })
-            DropdownMenuItem(text = { Text(tr("attach.file")) }, onClick = {
+            AppMenuItem(text = { Text(tr("attach.file")) }, leadingIcon = { MenuIcon("file-text") }, onClick = {
                 pick(tr("attach.file")) { files.launch(arrayOf("*/*")) }
             })
             if (clipboardHasPicture(context)) {
-                DropdownMenuItem(text = { Text(tr("attach.paste")) }, onClick = {
+                AppMenuItem(text = { Text(tr("attach.paste")) }, leadingIcon = { MenuIcon("clipboard-paste") }, onClick = {
                     menu = false
                     val clip = clipboardPicture(context)
                     if (clip != null) {

@@ -23,8 +23,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileUpload
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -78,13 +76,13 @@ fun AttachButton(model: TerminalModel, glass: Backdrop?, width: Dp, height: Dp, 
         ) {
             DesktopIcon("paperclip", size = 19.dp, tint = chrome.ink)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(tr("attach.photo")) }, onClick = {
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            AppMenuItem(text = { Text(tr("attach.photo")) }, leadingIcon = { MenuIcon("image") }, onClick = {
                 menu = false
                 model.picking = true
                 photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             })
-            DropdownMenuItem(text = { Text(tr("attach.file")) }, onClick = {
+            AppMenuItem(text = { Text(tr("attach.file")) }, leadingIcon = { MenuIcon("file-text") }, onClick = {
                 menu = false
                 model.picking = true
                 files.launch(arrayOf("*/*"))
@@ -92,7 +90,7 @@ fun AttachButton(model: TerminalModel, glass: Backdrop?, width: Dp, height: Dp, 
             // Asked whether, not what: reading it is the user's to allow,
             // and the system says so when an app reads it.
             if (clipboardHasPicture(context)) {
-                DropdownMenuItem(text = { Text(tr("attach.paste")) }, onClick = {
+                AppMenuItem(text = { Text(tr("attach.paste")) }, leadingIcon = { MenuIcon("clipboard-paste") }, onClick = {
                     menu = false
                     val clip = clipboardPicture(context)
                     if (clip != null) {

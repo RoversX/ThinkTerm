@@ -15,6 +15,20 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.remember
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.unit.Density
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.drawPlainBackdrop
@@ -22,6 +36,121 @@ import com.kyant.backdrop.effects.effect
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
+
+/// One kind of glass: the wash laid over what shows through it, on a dark
+/// page and on a light one; how far what shows is blurred; how far in from
+/// the rim it bends and by how much; the plain fill where there is nothing
+/// to show through; and, for a glass that is a window of its own (a menu),
+/// how high that window stands, for the shadow under it.
+class GlassLook(
+    val darkWash: Color,
+    val lightWash: Color,
+    val blur: Dp,
+    val refractionHeight: Dp,
+    val refractionAmount: Dp,
+    val darkFill: Color,
+    val lightFill: Color,
+    val elevation: Dp = 0.dp,
+) {
+    fun wash(dark: Boolean) = if (dark) darkWash else lightWash
+    fun fill(dark: Boolean) = if (dark) darkFill else lightFill
+}
+
+/// Every glass in the app, by what it is, in one place: a look changed
+/// here changes every piece of its kind.
+object GlassLooks {
+    /// Buttons, bars, tabs, banners: enough wash that what passes under
+    /// never reads through a label.
+    val chrome = GlassLook(
+        darkWash = Color.Black.copy(alpha = 0.38f),
+        lightWash = Color.White.copy(alpha = 0.6f),
+        blur = 8.dp,
+        refractionHeight = 12.dp,
+        refractionAmount = 24.dp,
+        darkFill = Color(0xF02C2C2E),
+        lightFill = Color(0xF0E5E5EA),
+    )
+
+    /// Menus: clear enough that what is under them shows through, blurred
+    /// so its lines no longer cross the rows' words.
+    val menu = GlassLook(
+        darkWash = Color(0xFF1C1C1E).copy(alpha = 0.1f),
+        lightWash = Color.White.copy(alpha = 0.12f),
+        blur = 10.dp,
+        refractionHeight = 16.dp,
+        refractionAmount = 32.dp,
+        darkFill = Color(0xF2262628),
+        lightFill = Color(0xF5F9F9F9),
+        // Enough shadow that a clear menu stands off a page as light as its
+        // glass; more would show through the glass and grey it.
+        elevation = 12.dp,
+    )
+
+    /// Onboarding's buttons over the sky: clear, so the stars bend at their
+    /// rims. The sky is dark in either mode.
+    val sky = GlassLook(
+        darkWash = Color.White.copy(alpha = 0.07f),
+        lightWash = Color.White.copy(alpha = 0.07f),
+        blur = 2.dp,
+        refractionHeight = 16.dp,
+        refractionAmount = 32.dp,
+        darkFill = Color.White.copy(alpha = 0.12f),
+        lightFill = Color.White.copy(alpha = 0.12f),
+    )
+
+    /// The sky's lead button, a little brighter than the rest.
+    val skyLead = GlassLook(
+        darkWash = Color.White.copy(alpha = 0.16f),
+        lightWash = Color.White.copy(alpha = 0.16f),
+        blur = 2.dp,
+        refractionHeight = 16.dp,
+        refractionAmount = 32.dp,
+        darkFill = Color.White.copy(alpha = 0.2f),
+        lightFill = Color.White.copy(alpha = 0.2f),
+    )
+
+    /// The soft edge under a bar (`progressiveBlur`): how far what passes
+    /// is blurred there, and how much of the ground covers it at the
+    /// screen's edge.
+    val edgeBlur = 8.dp
+    const val EDGE_COVER = 0.8f
+}
+
+/// `look`'s glass in `shape`, over `backdrop`, washed in `wash` (the look's
+/// own by default); its plain fill with nothing to show through. `moving`
+/// reads what moves the glass (a layer over it, scaled or shifted as it
+/// animates, or the window under it drawing), so that what shows through
+/// is drawn again as it moves -- `MenuGlass` keeps that still under a
+/// moving menu. `ground` goes under what shows through, for wherever the
+/// backdrop recorded nothing: a menu over more than its recording.
+fun Modifier.glassOf(
+    look: GlassLook,
+    backdrop: Backdrop?,
+    dark: Boolean,
+    shape: CornerBasedShape,
+    wash: Color = look.wash(dark),
+    fill: Color = look.fill(dark),
+    moving: (() -> Unit)? = null,
+    ground: Color? = null,
+): Modifier {
+    if (backdrop == null) return clip(shape).background(fill)
+    return drawBackdrop(
+        backdrop = backdrop,
+        shape = { shape },
+        effects = {
+            vibrancy()
+            blur(look.blur.toPx())
+            lens(look.refractionHeight.toPx(), look.refractionAmount.toPx())
+        },
+        onDrawBackdrop = { draw ->
+            moving?.invoke()
+            // Well past the glass's edges, as its lens reads beyond them.
+            if (ground != null) drawRect(ground, Offset(-size.width, -size.height), size * 3f)
+            draw()
+        },
+        onDrawSurface = { drawRect(wash) },
+    ).clip(shape)
+}
 
 /// Liquid glass, from the Backdrop library: what the terminal draws shows
 /// through every glass surface over it, blurred a little and bent at the
@@ -33,34 +162,78 @@ val LocalGlass = staticCompositionLocalOf<Backdrop?> { null }
 /// list's ground, a layer of its own behind the list. Null for a plain fill.
 val LocalRowGlass = staticCompositionLocalOf<Backdrop?> { null }
 
+/// What an `AppMenu` is glass over: the nearest recording of what lies
+/// under it -- every page (`MainActivity`), or a sheet's own content, as a
+/// sheet is a window over the page and a menu on it would else show the
+/// page through the sheet. Null for a plain fill.
+val LocalMenuGlass = staticCompositionLocalOf<MenuGlass?> { null }
+
+/// A recording of what a menu may lie over, that knows where on the
+/// screen it is. A menu is a window of its own, and the backdrop's own
+/// reckoning, within one window, would put what shows through it in the
+/// wrong place (the page's top corner); this one goes by the screen.
+class MenuGlass(val layer: LayerBackdrop) : Backdrop {
+    /// Where the recorded content lies (`menuGlassSource`).
+    internal var coordinates: LayoutCoordinates? = null
+
+    override val isCoordinatesDependent: Boolean get() = true
+
+    override fun DrawScope.drawBackdrop(
+        density: Density,
+        coordinates: LayoutCoordinates?,
+        layerBlock: (GraphicsLayerScope.() -> Unit)?,
+    ) {
+        val glass = coordinates?.takeIf { it.isAttached } ?: return
+        val recorded = this@MenuGlass.coordinates?.takeIf { it.isAttached } ?: return
+        // A menu grows as it opens and gives under a finger, so its glass is
+        // drawn scaled and shifted on the screen; what shows through it is
+        // drawn at the page's own size and place, so the page under it stays
+        // still. (`layerBlock`, a glass the library itself draws scaled, is
+        // not undone here: no menu glass is drawn so, `glassOf` passes none.)
+        val origin = glass.localToScreen(Offset.Zero)
+        val far = glass.localToScreen(Offset(glass.size.width.toFloat(), glass.size.height.toFloat()))
+        val scaleX = if (glass.size.width > 0) (far.x - origin.x) / glass.size.width else 1f
+        val scaleY = if (glass.size.height > 0) (far.y - origin.y) / glass.size.height else 1f
+        if (scaleX <= 0f || scaleY <= 0f) return
+        val offset = origin - recorded.positionOnScreen()
+        scale(1f / scaleX, 1f / scaleY, pivot = Offset.Zero) {
+            translate(-offset.x, -offset.y) { drawLayer(layer.graphicsLayer) }
+        }
+    }
+}
+
+@Composable
+fun rememberMenuGlass(): MenuGlass {
+    val layer = rememberLayerBackdrop()
+    return remember(layer) { MenuGlass(layer) }
+}
+
+/// Records what this draws for the menus over it, and where it lies.
+fun Modifier.menuGlassSource(glass: MenuGlass): Modifier =
+    onGloballyPositioned { glass.coordinates = it }.layerBackdrop(glass.layer)
+
+/// A menu's glass, as iOS's menus are (`GlassLooks.menu`), as it moves
+/// (`glassOf`'s `moving`). Where it lies over more than its backdrop
+/// recorded (a sheet's menu over the sheet's edge), it is its plain fill
+/// there, not clear.
+fun Modifier.menuGlass(backdrop: Backdrop?, dark: Boolean, shape: CornerBasedShape, moving: (() -> Unit)? = null): Modifier =
+    glassOf(GlassLooks.menu, backdrop, dark, shape, moving = moving, ground = GlassLooks.menu.fill(dark))
+
 /// A glass surface in `shape`. Its wash follows the lightness of what it
 /// sits on, so its ink stays readable over a busy terminal; `tint` washes
 /// it in a colour instead, for the one button that leads. With nothing to
 /// sample it is a plain fill.
 fun Modifier.glass(backdrop: Backdrop?, dark: Boolean, shape: CornerBasedShape, tint: Color? = null): Modifier {
-    // Enough wash and blur that what passes under it never reads through
-    // the button's own label.
     // A tint already see-through is a lit piece's (a tab on show), laid
     // over the usual wash; an opaque one leads (New Thread).
-    val base = if (dark) Color.Black.copy(alpha = 0.38f) else Color.White.copy(alpha = 0.6f)
+    val look = GlassLooks.chrome
+    val base = look.wash(dark)
     val wash = when {
         tint == null -> base
         tint.alpha < 1f -> tint.compositeOver(base)
         else -> tint.copy(alpha = 0.92f)
     }
-    if (backdrop == null) {
-        return clip(shape).background(tint ?: if (dark) Color(0xF02C2C2E) else Color(0xF0E5E5EA))
-    }
-    return drawBackdrop(
-        backdrop = backdrop,
-        shape = { shape },
-        effects = {
-            vibrancy()
-            blur(8.dp.toPx())
-            lens(12.dp.toPx(), 24.dp.toPx())
-        },
-        onDrawSurface = { drawRect(wash) },
-    ).clip(shape)
+    return glassOf(look, backdrop, dark, shape, wash = wash, fill = tint ?: look.fill(dark))
 }
 
 /// iOS's soft scroll edge: what passes under a bar blurs, and fades into
@@ -70,11 +243,11 @@ fun Modifier.glass(backdrop: Backdrop?, dark: Boolean, shape: CornerBasedShape, 
 /// `solid`, from the screen's edge, stays as the edge is: for a bar whose
 /// words reach far into it (two lines), which nothing may read through.
 /// `cover`: how much of the ground is over what passes, at the edge.
-fun Modifier.progressiveBlur(backdrop: Backdrop, ground: Color, top: Boolean, solid: Dp = 0.dp, cover: Float = 0.8f): Modifier = drawPlainBackdrop(
+fun Modifier.progressiveBlur(backdrop: Backdrop, ground: Color, top: Boolean, solid: Dp = 0.dp, cover: Float = GlassLooks.EDGE_COVER): Modifier = drawPlainBackdrop(
     backdrop = backdrop,
     shape = { RectangleShape },
     effects = {
-        blur(8.dp.toPx())
+        blur(GlassLooks.edgeBlur.toPx())
         val shader = obtainRuntimeShader(if (top) "SoftEdgeTop" else "SoftEdgeBottom", softEdge(top)).apply {
             setFloatUniform("size", size.width, size.height)
             setFloatUniform("solid", solid.toPx().coerceAtMost(size.height - 1f).coerceAtLeast(0f))

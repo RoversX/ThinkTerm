@@ -90,7 +90,7 @@ for name in app-window archive bot check hand laptop-minimal monitor-smartphone 
   message-circle arrow-up lightbulb file-text terminal pencil wrench image square-slash sparkles arrow-down eye \
   scroll-text share-2 rotate-cw message-circle-question-mark ellipsis trash-2 square-split-horizontal \
   activity memory-stick network thermometer sliders-vertical circle-arrow-up circle-arrow-down cable chevron-down timer \
-  hard-drive-upload hard-drive-download; do
+  hard-drive-upload hard-drive-download square-split-vertical pin pin-off mail maximize-2 archive-restore; do
   [ -f "third_party/lucide/icons/$name.svg" ] && cp "third_party/lucide/icons/$name.svg" android/app/src/main/assets/lucide/
 done
 # The desktop's own "new project", which is not one of Lucide's.

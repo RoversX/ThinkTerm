@@ -49,11 +49,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import android.view.HapticFeedbackConstants
-import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.lens
-import com.kyant.backdrop.effects.vibrancy
-import com.kyant.backdrop.highlight.Highlight
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -220,20 +215,8 @@ private fun felt(haptic: Int, onClick: () -> Unit): () -> Unit {
 
 /// Glass over the sky: clear, so the stars behind bend at its edges, lit
 /// along its rim; the lead button a little brighter than the rest.
-private fun Modifier.skyGlass(sky: com.kyant.backdrop.Backdrop?, lead: Boolean): Modifier {
-    if (sky == null) return clip(CircleShape).background(Color.White.copy(alpha = if (lead) .2f else .12f))
-    return drawBackdrop(
-        backdrop = sky,
-        shape = { CircleShape },
-        effects = {
-            vibrancy()
-            blur(2.dp.toPx())
-            lens(16.dp.toPx(), 32.dp.toPx())
-        },
-        highlight = { Highlight.Default },
-        onDrawSurface = { drawRect(Color.White.copy(alpha = if (lead) .16f else .07f)) },
-    ).clip(CircleShape)
-}
+private fun Modifier.skyGlass(sky: com.kyant.backdrop.Backdrop?, lead: Boolean): Modifier =
+    glassOf(if (lead) GlassLooks.skyLead else GlassLooks.sky, sky, dark = true, CircleShape)
 
 /// The lead button: glass a little brighter than the rest, over the sky.
 @Composable

@@ -61,8 +61,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.PowerOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -866,9 +864,9 @@ private fun SplitCircle(model: TerminalModel, glass: com.kyant.backdrop.Backdrop
         ) {
             DesktopIcon("square-split-horizontal", size = 20.dp, tint = ink)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(tr("split.right")) }, onClick = { model.chromeClick("split-right"); menu = false })
-            DropdownMenuItem(text = { Text(tr("split.below")) }, onClick = { model.chromeClick("split-below"); menu = false })
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            AppMenuItem(text = { Text(tr("split.right")) }, leadingIcon = { MenuIcon("square-split-horizontal") }, onClick = { model.chromeClick("split-right"); menu = false })
+            AppMenuItem(text = { Text(tr("split.below")) }, leadingIcon = { MenuIcon("square-split-vertical") }, onClick = { model.chromeClick("split-below"); menu = false })
         }
     }
 }
@@ -969,10 +967,10 @@ private fun NewTabCircle(model: TerminalModel, glass: com.kyant.backdrop.Backdro
         ) {
             DesktopIcon("plus", size = 20.dp, tint = ink)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(tr("newtab")) }, onClick = { model.chromeClick("new-tab"); menu = false })
-            DropdownMenuItem(text = { Text(tr("split.right")) }, onClick = { model.chromeClick("split-right"); menu = false })
-            DropdownMenuItem(text = { Text(tr("split.below")) }, onClick = { model.chromeClick("split-below"); menu = false })
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            AppMenuItem(text = { Text(tr("newtab")) }, leadingIcon = { MenuIcon("square-terminal") }, onClick = { model.chromeClick("new-tab"); menu = false })
+            AppMenuItem(text = { Text(tr("split.right")) }, leadingIcon = { MenuIcon("square-split-horizontal") }, onClick = { model.chromeClick("split-right"); menu = false })
+            AppMenuItem(text = { Text(tr("split.below")) }, leadingIcon = { MenuIcon("square-split-vertical") }, onClick = { model.chromeClick("split-below"); menu = false })
         }
     }
 }
@@ -989,20 +987,21 @@ private fun CloseX(onClick: () -> Unit) {
 /// and the host's editor.
 @Composable
 fun ConnectionMenu(model: TerminalModel, expanded: Boolean, onDismiss: () -> Unit, onEditHost: () -> Unit) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    AppMenu(expanded = expanded, onDismissRequest = onDismiss) {
         val connected = model.isConnected
         Text(
             model.host.display,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
         )
-        DropdownMenuItem(
+        AppMenuItem(
             text = { Text(if (connected) tr("disconnect") else tr("reconnect")) },
+            leadingIcon = { MenuIcon(if (connected) "power" else "rotate-ccw") },
             onClick = { if (connected) model.disconnect() else model.connect(); onDismiss() },
         )
         if (model.host.id != Host.PROBE_ID) {
-            DropdownMenuItem(text = { Text(tr("edithost")) }, onClick = { onDismiss(); onEditHost() })
+            AppMenuItem(text = { Text(tr("edithost")) }, leadingIcon = { MenuIcon("pencil") }, onClick = { onDismiss(); onEditHost() })
         }
     }
 }

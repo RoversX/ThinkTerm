@@ -25,11 +25,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
-import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -252,6 +252,8 @@ private fun Root(store: HostStore, debuggable: Boolean) {
 
     // Every page, recorded for the glass of an agent's banner over them.
     val bannerGlass = rememberLayerBackdrop()
+    // The same, for the menus on them.
+    val menuGlass = remember(bannerGlass) { MenuGlass(bannerGlass) }
     Box(Modifier.fillMaxSize()) {
         // A page pushed slides in over the one it leaves, as iOS's stack does.
         AnimatedContent(
@@ -268,51 +270,54 @@ private fun Root(store: HostStore, debuggable: Boolean) {
             },
             contentKey = { it.key },
             label = "pages",
-            modifier = Modifier.fillMaxSize().layerBackdrop(bannerGlass),
+            modifier = Modifier.fillMaxSize().menuGlassSource(menuGlass),
         ) { shown ->
-            when (shown) {
-                // Another host's, from the sidebar: the terminal is swapped
-                // for it in place; back from it is back to Threads.
-                is Route.OnTerminal -> TerminalScreen(
-                    shown.host,
-                    store,
-                    panelOut = shown.panel,
-                    onHost = { to, panel ->
-                        open = to
-                        openPanel = panel
-                        page = Page.THREADS
-                        hostPage = null
-                    },
-                ) { open = null; openPanel = false }
-                is Route.OnServer -> {
-                    BackHandler { server = null }
-                    SystemBars(dark = isSystemInDarkTheme())
-                    ServerStatusScreen(shown.host) { server = null }
-                }
-                is Route.OnPage -> {
-                    SystemBars(dark = isSystemInDarkTheme())
-                    when (shown.page) {
-                        Page.THREADS -> ThreadsHome(
-                            store = store,
-                            onOpen = { open = it; openPanel = false },
-                            onHosts = { page = Page.HOSTS },
-                            onSettings = { page = Page.SETTINGS },
-                            onServerStatus = { server = it },
-                        )
-                        Page.HOSTS -> {
-                            BackHandler { page = Page.THREADS; hostPage = null }
-                            HostsScreen(
-                                store,
-                                showProbe = false,
-                                onBack = { page = Page.THREADS; hostPage = null },
-                                hostPage = hostPage,
-                                onHostPage = { hostPage = it },
-                            ) { open = it; openPanel = false }
-                        }
-                        Page.SETTINGS -> {
-                            BackHandler { page = Page.THREADS }
-                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                                SettingsScreen(model = null, showLog = null, onDone = { page = Page.THREADS })
+            // What a menu on any page is glass over.
+            CompositionLocalProvider(LocalMenuGlass provides menuGlass) {
+                when (shown) {
+                    // Another host's, from the sidebar: the terminal is swapped
+                    // for it in place; back from it is back to Threads.
+                    is Route.OnTerminal -> TerminalScreen(
+                        shown.host,
+                        store,
+                        panelOut = shown.panel,
+                        onHost = { to, panel ->
+                            open = to
+                            openPanel = panel
+                            page = Page.THREADS
+                            hostPage = null
+                        },
+                    ) { open = null; openPanel = false }
+                    is Route.OnServer -> {
+                        BackHandler { server = null }
+                        SystemBars(dark = isSystemInDarkTheme())
+                        ServerStatusScreen(shown.host) { server = null }
+                    }
+                    is Route.OnPage -> {
+                        SystemBars(dark = isSystemInDarkTheme())
+                        when (shown.page) {
+                            Page.THREADS -> ThreadsHome(
+                                store = store,
+                                onOpen = { open = it; openPanel = false },
+                                onHosts = { page = Page.HOSTS },
+                                onSettings = { page = Page.SETTINGS },
+                                onServerStatus = { server = it },
+                            )
+                            Page.HOSTS -> {
+                                BackHandler { page = Page.THREADS; hostPage = null }
+                                HostsScreen(
+                                    store,
+                                    showProbe = false,
+                                    onBack = { page = Page.THREADS; hostPage = null },
+                                    hostPage = hostPage,
+                                    onHostPage = { hostPage = it },
+                                ) { open = it; openPanel = false }
+                            }
+                            Page.SETTINGS -> {
+                                BackHandler { page = Page.THREADS }
+                                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                    SettingsScreen(model = null, showLog = null, onDone = { page = Page.THREADS })
+                                }
                             }
                         }
                     }

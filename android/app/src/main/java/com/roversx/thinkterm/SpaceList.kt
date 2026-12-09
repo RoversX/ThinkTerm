@@ -58,14 +58,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -674,121 +668,133 @@ private fun HomeViewSheet(
     val then = { act: () -> Unit -> scope.launch { state.hide() }.invokeOnCompletion { onDismiss(); act() } }
     // A Space to be deleted, asked about first: its threads' tabs close.
     var deleting by remember { mutableStateOf<Pair<TerminalModel, TreeSpace>?>(null) }
+    // The sheet's own content, for the glass of the menus on it: the page
+    // under the sheet is no part of what they cover.
+    val sheetGlass = rememberMenuGlass()
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = state,
         containerColor = if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     ) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 28.dp)) {
-            Text(
-                tr("home.view.pick"),
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = ink,
-                modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp).semantics { heading() },
-            )
-            if (byRepo) {
-                ViewCard(card) {
-                    ViewRow("git-branch", tr("home.view.repos"), tr("home.view.repos.all"), reposShown, ink, secondary) { then(onRepos) }
-                }
-            }
-            for (entry in entries) key(entry.id) {
-                val session = Sessions.existing(entry.id)
-                val ready = session?.listReady() == true
-                var menu by remember { mutableStateOf(false) }
-                // The computer: its dot and name, how its connection stands,
-                // and that connection's own actions.
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp, top = 18.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(hostDot(session)))
-                    Spacer(Modifier.width(8.dp))
-                    Text(entry.display, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    if (session != null) {
-                        Box {
-                            Box(
-                                Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { menu = true },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                DesktopIcon("ellipsis", size = 18.dp, tint = secondary)
-                            }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                val up = session.isConnected && !(session.reconnecting && !session.autoReconnect)
-                                if (up && serverStatus && onServerStatus != null) {
-                                    DropdownMenuItem(
-                                        text = { Text(tr("monitor.title")) },
-                                        leadingIcon = { DesktopIcon("cpu", size = 18.dp, tint = secondary) },
-                                        onClick = {
-                                            menu = false
-                                            then { onServerStatus(entry) }
-                                        },
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text(tr(if (up) "disconnect" else "reconnect")) },
-                                    leadingIcon = { DesktopIcon(if (up) "power" else "rotate-ccw", size = 18.dp, tint = secondary) },
-                                    onClick = {
-                                        menu = false
-                                        if (up) session.disconnect() else session.connect()
-                                    },
-                                )
-                            }
-                        }
+        CompositionLocalProvider(LocalMenuGlass provides sheetGlass) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .menuGlassSource(sheetGlass)
+                    .background(if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7))
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 28.dp),
+            ) {
+                Text(
+                    tr("home.view.pick"),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ink,
+                    modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp).semantics { heading() },
+                )
+                if (byRepo) {
+                    ViewCard(card) {
+                        ViewRow("git-branch", tr("home.view.repos"), tr("home.view.repos.all"), reposShown, ink, secondary) { then(onRepos) }
                     }
                 }
-                ViewCard(card) {
-                    val spaces = session?.takeIf { ready }?.tree?.spaces
-                    if (session?.pendingHostKey != null) {
-                        // Its key waits to be trusted, on its terminal's screen.
-                        ViewRow("key-round", tr("hostkey.approve.title"), null, false, ink, secondary) { then { onOpen(entry) } }
-                    } else if (spaces == null) {
-                        val word = when {
-                            session?.onItsWay() == true -> tr("connecting")
-                            session?.connection?.startsWith("failed") == true -> tr("reconnect")
-                            else -> tr("connect")
-                        }
-                        ViewRow("link-2", word, null, false, ink, secondary) { then { onPick(entry, null) } }
-                    } else {
-                        for (space in spaces) key(space.id) {
-                            var actions by remember { mutableStateOf(false) }
+                for (entry in entries) key(entry.id) {
+                    val session = Sessions.existing(entry.id)
+                    val ready = session?.listReady() == true
+                    var menu by remember { mutableStateOf(false) }
+                    // The computer: its dot and name, how its connection stands,
+                    // and that connection's own actions.
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp, top = 18.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(hostDot(session)))
+                        Spacer(Modifier.width(8.dp))
+                        Text(entry.display, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        if (session != null) {
                             Box {
-                                ViewRow(
-                                    "layers",
-                                    space.name,
-                                    null,
-                                    !reposShown && entry.id == shown?.id && space.current,
-                                    ink,
-                                    secondary,
-                                    onLongClick = { actions = true },
-                                ) { then { onPick(entry, space.id) } }
-                                DropdownMenu(expanded = actions, onDismissRequest = { actions = false }) {
-                                    DropdownMenuItem(
-                                        text = { Text(tr("rename")) },
-                                        leadingIcon = { DesktopIcon("pencil", size = 18.dp, tint = secondary) },
-                                        onClick = {
-                                            actions = false
-                                            session.menuAction("rename-space:" + space.id)
-                                        },
-                                    )
-                                    if (spaces.size > 1) {
-                                        DropdownMenuItem(
-                                            text = { Text(tr("delete"), color = Color(0xFFFF453A)) },
-                                            leadingIcon = { DesktopIcon("trash-2", size = 18.dp, tint = Color(0xFFFF453A)) },
+                                Box(
+                                    Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { menu = true },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    DesktopIcon("ellipsis", size = 18.dp, tint = secondary)
+                                }
+                                AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                    val up = session.isConnected && !(session.reconnecting && !session.autoReconnect)
+                                    if (up && serverStatus && onServerStatus != null) {
+                                        AppMenuItem(
+                                            text = { Text(tr("monitor.title")) },
+                                            leadingIcon = { MenuIcon("cpu") },
                                             onClick = {
-                                                actions = false
-                                                deleting = session to space
+                                                menu = false
+                                                then { onServerStatus(entry) }
                                             },
                                         )
                                     }
+                                    AppMenuItem(
+                                        text = { Text(tr(if (up) "disconnect" else "reconnect")) },
+                                        leadingIcon = { MenuIcon(if (up) "power" else "rotate-ccw") },
+                                        onClick = {
+                                            menu = false
+                                            if (up) session.disconnect() else session.connect()
+                                        },
+                                    )
                                 }
                             }
                         }
-                        ViewRow("plus", tr("space.new"), null, false, ink, secondary) {
-                            then {
-                                session.menuAction("new-space")
-                                onPick(entry, null)
+                    }
+                    ViewCard(card) {
+                        val spaces = session?.takeIf { ready }?.tree?.spaces
+                        if (session?.pendingHostKey != null) {
+                            // Its key waits to be trusted, on its terminal's screen.
+                            ViewRow("key-round", tr("hostkey.approve.title"), null, false, ink, secondary) { then { onOpen(entry) } }
+                        } else if (spaces == null) {
+                            val word = when {
+                                session?.onItsWay() == true -> tr("connecting")
+                                session?.connection?.startsWith("failed") == true -> tr("reconnect")
+                                else -> tr("connect")
+                            }
+                            ViewRow("link-2", word, null, false, ink, secondary) { then { onPick(entry, null) } }
+                        } else {
+                            for (space in spaces) key(space.id) {
+                                var actions by remember { mutableStateOf(false) }
+                                Box {
+                                    ViewRow(
+                                        "layers",
+                                        space.name,
+                                        null,
+                                        !reposShown && entry.id == shown?.id && space.current,
+                                        ink,
+                                        secondary,
+                                        onLongClick = { actions = true },
+                                    ) { then { onPick(entry, space.id) } }
+                                    AppMenu(expanded = actions, onDismissRequest = { actions = false }) {
+                                        AppMenuItem(
+                                            text = { Text(tr("rename")) },
+                                            leadingIcon = { MenuIcon("pencil") },
+                                            onClick = {
+                                                actions = false
+                                                session.menuAction("rename-space:" + space.id)
+                                            },
+                                        )
+                                        if (spaces.size > 1) {
+                                            AppMenuItem(
+                                                text = { Text(tr("delete"), color = Color(0xFFFF453A)) },
+                                                leadingIcon = { MenuIcon("trash-2", tint = Color(0xFFFF453A)) },
+                                                onClick = {
+                                                    actions = false
+                                                    deleting = session to space
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            ViewRow("plus", tr("space.new"), null, false, ink, secondary) {
+                                then {
+                                    session.menuAction("new-space")
+                                    onPick(entry, null)
+                                }
                             }
                         }
                     }
@@ -1010,54 +1016,54 @@ private fun SpaceMenu(
         if (!expanded || model?.listReady() != true) emptyList()
         else model.contextMenu("space", "").filter { !it.id.startsWith("space:") && it.kind != "separator" }
     }
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    AppMenu(expanded = expanded, onDismissRequest = onDismiss) {
         for ((n, entry) in entries.withIndex()) {
             val session = Sessions.existing(entry.id)
-            if (n > 0) HorizontalDivider()
-            Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (n > 0) AppMenuDivider()
+            Row(Modifier.padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(hostDot(session)))
                 Spacer(Modifier.width(7.dp))
                 Text(entry.display, style = MaterialTheme.typography.labelMedium, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             val spaces = session?.takeIf { it.listReady() }?.tree?.spaces
             if (spaces == null) {
-                DropdownMenuItem(
+                AppMenuItem(
                     text = { Text(tr(if (session?.onItsWay() == true) "connecting" else "connect"), color = secondary) },
-                    leadingIcon = { DesktopIcon("link-2", size = 18.dp, tint = secondary) },
+                    leadingIcon = { MenuIcon("link-2", tint = secondary) },
                     onClick = { onDismiss(); onPick(entry, null) },
                 )
             } else {
                 for (space in spaces) {
                     val shown = entry.id == host.id && space.current
-                    DropdownMenuItem(
-                        text = { Text(space.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = if (shown) FontWeight.SemiBold else FontWeight.Normal) },
-                        leadingIcon = { DesktopIcon("layers", size = 18.dp, tint = secondary) },
-                        trailingIcon = if (shown) ({ Icon(Icons.Filled.Check, contentDescription = null) }) else null,
+                    AppMenuItem(
+                        text = { Text(space.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = { MenuIcon("layers") },
+                        selected = shown,
                         onClick = { onDismiss(); onPick(entry, space.id) },
                     )
                 }
             }
         }
         if (model != null) {
-            HorizontalDivider()
+            AppMenuDivider()
             for (item in own) {
-                DropdownMenuItem(
+                AppMenuItem(
                     text = { Text(item.label) },
-                    leadingIcon = if (item.icon != null) ({ DesktopIcon(item.icon, size = 18.dp, tint = secondary) }) else null,
+                    leadingIcon = if (item.icon != null) ({ MenuIcon(item.icon) }) else null,
                     enabled = item.enabled,
                     onClick = { onDismiss(); model.menuAction(item.id) },
                 )
             }
             val up = model.isConnected && !(model.reconnecting && !model.autoReconnect)
-            DropdownMenuItem(
+            AppMenuItem(
                 text = { Text(if (up) tr("disconnect") else tr("reconnect")) },
-                leadingIcon = { DesktopIcon(if (up) "power" else "rotate-ccw", size = 18.dp, tint = secondary) },
+                leadingIcon = { MenuIcon(if (up) "power" else "rotate-ccw") },
                 onClick = { onDismiss(); if (up) model.disconnect() else model.connect() },
             )
             if (onEditHost != null && host.id != Host.PROBE_ID) {
-                DropdownMenuItem(
+                AppMenuItem(
                     text = { Text(tr("edithost")) },
-                    leadingIcon = { DesktopIcon("pencil", size = 18.dp, tint = secondary) },
+                    leadingIcon = { MenuIcon("pencil") },
                     onClick = { onDismiss(); onEditHost() },
                 )
             }
@@ -1614,9 +1620,10 @@ private fun RepoTitle(name: String, under: String?, copies: List<RepoCopy>, onOp
             ) {
                 DesktopIcon("circle-plus", size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                for (copy in copies) DropdownMenuItem(
+            AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                for (copy in copies) AppMenuItem(
                     text = { Text(listOfNotNull(copy.host.display, copy.branch).joinToString(" · ")) },
+                    leadingIcon = { MenuIcon("git-branch") },
                     onClick = {
                         menu = false
                         start(copy)
