@@ -7009,9 +7009,15 @@ impl SettingsWindow {
         y + (cell_height + self.ui_px(8.0)).max(self.ui_px(34.0))
     }
 
+    /// The air between two cards, or above a card's heading. Its bounds are
+    /// design pixels like every other measure here: as raw pixels they were
+    /// right only where a design pixel is one (a Retina Mac, a 2x screen),
+    /// and twice the air the page was drawn with on a 1x screen.
     fn settings_section_card_gap(&self) -> f32 {
         let cell_height = self.metrics.cell_size.height as f32;
-        (cell_height * 1.45).clamp(52.0, 72.0).ceil()
+        (cell_height * 1.45)
+            .clamp(self.ui_px(52.0), self.ui_px(72.0))
+            .ceil()
     }
 
     fn settings_card_height(&self, row_count: usize) -> f32 {
@@ -9948,7 +9954,7 @@ impl SettingsWindow {
             palette.muted_text,
             width,
         )?;
-        Ok(heading_y + self.settings_section_card_gap().min(54.0))
+        Ok(heading_y + self.settings_section_card_gap().min(self.ui_px(54.0)))
     }
 
     /// The square heading a one-line row whose label sits in the middle of
@@ -18379,7 +18385,7 @@ impl SettingsWindow {
             max_width,
         )?;
 
-        let card_y = title_y + self.settings_section_card_gap().min(54.0);
+        let card_y = title_y + self.settings_section_card_gap().min(self.ui_px(54.0));
         let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
             let mut rows = RowCursor::new(top, this);
             let (tx, tw) = this.paint_row_tile(
