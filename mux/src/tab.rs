@@ -6,10 +6,13 @@ use config::configuration;
 use config::keyassignment::PaneDirection;
 use parking_lot::Mutex;
 use rangeset::intersects_range;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
 use std::sync::{Arc, Weak};
 use wezterm_term::TerminalSize;
+
+mod collapse;
+pub use collapse::{CollapsedPaneLayout, CollapsedPanes};
 
 pub type PaneStackId = usize;
 pub type Tree = bintree::Tree<PaneStack, SplitDirectionAndSize>;
@@ -290,14 +293,6 @@ pub struct PositionedPane {
     pub pane: Arc<dyn Pane>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CollapsedPaneLayout {
-    pub pane_stack_id: PaneStackId,
-    pub split_direction: SplitDirection,
-    pub active_is_second: bool,
-    pub active_cells_before: usize,
-}
-
 impl std::fmt::Debug for PositionedPane {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::result::Result<(), std::fmt::Error> {
         fmt.debug_struct("PositionedPane")
@@ -489,6 +484,69 @@ where
             }
         }
     }
+}
+
+fn collect_wire_stack_ids(node: &PaneNode, out: &mut HashSet<PaneStackId>) {
+    match node {
+        PaneNode::Split { left, right, .. } => {
+            collect_wire_stack_ids(left, out);
+            collect_wire_stack_ids(right, out);
+        }
+        PaneNode::Stack(entry) => out.extend(entry.pane_stack_id),
+        PaneNode::Leaf(_) | PaneNode::Empty => {}
+    }
+}
+
+/// A single-pane stack comes off the wire as a `PaneNode::Leaf`, which
+/// carries no stack id, so each rebuild gave it a new one: every
+/// server-side split or close dropped the GUI state keyed by stack id
+/// (collapsed panes, the level-2 bar's scroll) for every pane in the tab.
+/// A rebuilt stack the wire did not name keeps the id its panes had, unless
+/// another stack already has that id.
+fn keep_prior_stack_ids(old: &Tree, new: &mut Tree, wire_ids: &HashSet<PaneStackId>) {
+    fn prior(tree: &Tree, out: &mut HashMap<PaneId, PaneStackId>) {
+        match tree {
+            Tree::Leaf(stack) => {
+                for pane in &stack.panes {
+                    out.insert(pane.pane_id(), stack.id);
+                }
+            }
+            Tree::Node { left, right, .. } => {
+                prior(left, out);
+                prior(right, out);
+            }
+            Tree::Empty => {}
+        }
+    }
+    fn rename(
+        tree: &mut Tree,
+        prior_ids: &HashMap<PaneId, PaneStackId>,
+        wire_ids: &HashSet<PaneStackId>,
+        taken: &mut HashSet<PaneStackId>,
+    ) {
+        match tree {
+            Tree::Leaf(stack) if !wire_ids.contains(&stack.id) => {
+                let kept = stack
+                    .panes
+                    .iter()
+                    .find_map(|pane| prior_ids.get(&pane.pane_id()).copied());
+                if let Some(id) = kept {
+                    if taken.insert(id) {
+                        stack.id = id;
+                    }
+                }
+            }
+            Tree::Leaf(_) | Tree::Empty => {}
+            Tree::Node { left, right, .. } => {
+                rename(left, prior_ids, wire_ids, taken);
+                rename(right, prior_ids, wire_ids, taken);
+            }
+        }
+    }
+    let mut prior_ids = HashMap::new();
+    prior(old, &mut prior_ids);
+    let mut taken = wire_ids.clone();
+    rename(new, &prior_ids, wire_ids, &mut taken);
 }
 
 /// Computes the minimum (x, y) size based on the panes in this portion
@@ -1258,22 +1316,69 @@ impl Tab {
         self.inner.lock().resize_split_by(split_index, delta)
     }
 
+    /// Collapses the pane at `pane_index` to a strip `min_cells` across its
+    /// split and records it in `collapsed`.
     pub fn collapse_pane_by_index(
         &self,
+        collapsed: &mut CollapsedPanes,
         pane_index: usize,
         min_cells: usize,
     ) -> Option<CollapsedPaneLayout> {
         self.inner
             .lock()
-            .collapse_pane_by_index(pane_index, min_cells)
+            .collapse_pane_at(collapsed, pane_index, min_cells)
     }
 
-    pub fn restore_collapsed_pane(&self, layout: CollapsedPaneLayout) -> bool {
-        self.inner.lock().restore_collapsed_pane(layout)
+    /// Expands a collapsed stack of this tab to a usable share of its row
+    /// and forgets its record. False when the stack is not in this tab, has
+    /// no record, or the tab is zoomed.
+    pub fn expand_collapsed_pane(
+        &self,
+        collapsed: &mut CollapsedPanes,
+        pane_stack_id: PaneStackId,
+        min_cells: usize,
+    ) -> bool {
+        self.inner
+            .lock()
+            .expand_collapsed_pane(collapsed, pane_stack_id, min_cells)
     }
 
-    pub fn reapply_collapsed_pane(&self, layout: CollapsedPaneLayout, min_cells: usize) -> bool {
-        self.inner.lock().reapply_collapsed_pane(layout, min_cells)
+    /// Brings this tab's collapsed panes in line with its tree: forgets
+    /// records that no longer fit it, expands the active pane, collapses
+    /// inactive panes squeezed below a usable width, and lays the tab out
+    /// with every strip at `min_cells`. True when anything was resized.
+    pub fn apply_collapsed_panes(&self, collapsed: &mut CollapsedPanes, min_cells: usize) -> bool {
+        self.inner
+            .lock()
+            .apply_collapsed_panes(collapsed, min_cells)
+    }
+
+    /// Whether the focus moved since `apply_collapsed_panes` last ran in a
+    /// way it would act on: the active pane is a strip, or the pane the
+    /// focus left is squeezed and not one yet.
+    pub fn collapsed_panes_follow_focus(
+        &self,
+        collapsed: &CollapsedPanes,
+        min_cells: usize,
+    ) -> bool {
+        self.inner
+            .lock()
+            .collapsed_panes_follow_focus(collapsed, min_cells)
+    }
+
+    /// `resize_split_by` for a divider the user drags in a tab with
+    /// collapsed panes: a pull past the squeeze threshold opens the strip at
+    /// the divider; anything less snaps back on the next layout.
+    pub fn resize_split_by_with_collapsed(
+        &self,
+        collapsed: &mut CollapsedPanes,
+        split_index: usize,
+        delta: isize,
+        min_cells: usize,
+    ) {
+        self.inner
+            .lock()
+            .resize_split_with_collapsed(collapsed, split_index, delta, min_cells)
     }
 
     /// Adjusts the size of the active pane in the specified direction
@@ -1524,8 +1629,13 @@ impl TabInner {
 
         log::debug!("sync_with_pane_tree with size {:?}", size);
 
+        let mut wire_stack_ids = HashSet::new();
+        collect_wire_stack_ids(&root, &mut wire_stack_ids);
         let mut t =
             build_from_pane_tree(root.into_tree(), &mut active, &mut zoomed, &mut make_pane);
+        if let Some(old) = self.pane.as_ref() {
+            keep_prior_stack_ids(old, &mut t, &wire_stack_ids);
+        }
         // When the split topology is unchanged, keep the local cell
         // geometry (and self.size): the local window is the geometry
         // authority for client tabs, and the wire sizes are pane
@@ -1587,6 +1697,13 @@ impl TabInner {
             );
         }
 
+        // A pane the old tree did not have is one the server just made, and
+        // a split there sends no PaneFocused: the new pane has the focus, as
+        // it has there. (While single panes changed stack ids on every
+        // rebuild, no prior stack matched and the wire's choice won anyway.)
+        let wire_active_is_new = active
+            .as_ref()
+            .is_some_and(|pane| !self.contains_pane(pane.pane_id()));
         let mut cursor = t.cursor();
         let mut wire_active_index = None;
         let mut prior_active_index = None;
@@ -1617,7 +1734,12 @@ impl TabInner {
                 }
             }
         }
-        self.active = prior_active_index.or(wire_active_index).unwrap_or(0);
+        self.active = if wire_active_is_new {
+            wire_active_index.or(prior_active_index)
+        } else {
+            prior_active_index.or(wire_active_index)
+        }
+        .unwrap_or(0);
         self.recency.tag(self.active);
         self.pane.replace(cursor.tree());
         self.zoomed = zoomed;
@@ -2582,245 +2704,6 @@ impl TabInner {
                         .rows
                         .saturating_mul(cell_dimensions.pixel_height);
                 }
-            }
-        }
-    }
-
-    fn split_branch_cells(node: &SplitDirectionAndSize, active_is_second: bool) -> usize {
-        match (node.direction, active_is_second) {
-            (SplitDirection::Horizontal, false) => node.first.cols,
-            (SplitDirection::Horizontal, true) => node.second.cols,
-            (SplitDirection::Vertical, false) => node.first.rows,
-            (SplitDirection::Vertical, true) => node.second.rows,
-        }
-    }
-
-    fn set_split_branch_cells(
-        node: &mut SplitDirectionAndSize,
-        active_is_second: bool,
-        active_cells: usize,
-        cell_dimensions: TerminalSize,
-    ) {
-        let total = match node.direction {
-            SplitDirection::Horizontal => node.width(),
-            SplitDirection::Vertical => node.height(),
-        };
-        if total < 3 {
-            return;
-        }
-
-        let active_cells = active_cells.max(1).min(total.saturating_sub(2));
-        let other_cells = total.saturating_sub(active_cells.saturating_add(1)).max(1);
-
-        match (node.direction, active_is_second) {
-            (SplitDirection::Horizontal, false) => {
-                node.first.cols = active_cells;
-                node.second.cols = other_cells;
-                node.first.pixel_width = active_cells.saturating_mul(cell_dimensions.pixel_width);
-                node.second.pixel_width = other_cells.saturating_mul(cell_dimensions.pixel_width);
-            }
-            (SplitDirection::Horizontal, true) => {
-                node.first.cols = other_cells;
-                node.second.cols = active_cells;
-                node.first.pixel_width = other_cells.saturating_mul(cell_dimensions.pixel_width);
-                node.second.pixel_width = active_cells.saturating_mul(cell_dimensions.pixel_width);
-            }
-            (SplitDirection::Vertical, false) => {
-                node.first.rows = active_cells;
-                node.second.rows = other_cells;
-                node.first.pixel_height = active_cells.saturating_mul(cell_dimensions.pixel_height);
-                node.second.pixel_height = other_cells.saturating_mul(cell_dimensions.pixel_height);
-            }
-            (SplitDirection::Vertical, true) => {
-                node.first.rows = other_cells;
-                node.second.rows = active_cells;
-                node.first.pixel_height = other_cells.saturating_mul(cell_dimensions.pixel_height);
-                node.second.pixel_height =
-                    active_cells.saturating_mul(cell_dimensions.pixel_height);
-            }
-        }
-    }
-
-    fn collapse_pane_by_index(
-        &mut self,
-        pane_index: usize,
-        min_cells: usize,
-    ) -> Option<CollapsedPaneLayout> {
-        if self.zoomed.is_some() {
-            return None;
-        }
-
-        let mut cursor = self.pane.take()?.cursor();
-        let mut index = 0;
-        loop {
-            if cursor.is_leaf() {
-                if index == pane_index {
-                    break;
-                }
-                index += 1;
-            }
-            match cursor.preorder_next() {
-                Ok(c) => cursor = c,
-                Err(c) => {
-                    self.pane.replace(c.tree());
-                    return None;
-                }
-            }
-        }
-
-        let pane_stack_id = match cursor.leaf_mut().map(|stack| stack.id()) {
-            Some(pane_stack_id) => pane_stack_id,
-            None => {
-                self.pane.replace(cursor.tree());
-                return None;
-            }
-        };
-        let (branch, parent_node) = match cursor.path_to_root().next() {
-            Some((branch, Some(parent_node))) => (branch, *parent_node),
-            _ => {
-                self.pane.replace(cursor.tree());
-                return None;
-            }
-        };
-        let active_is_second = branch == PathBranch::IsRight;
-        let active_cells_before = Self::split_branch_cells(&parent_node, active_is_second);
-
-        match cursor.go_up() {
-            Ok(mut parent_cursor) => {
-                let cell_dimensions = self.cell_dimensions();
-                if let Ok(Some(node)) = parent_cursor.node_mut() {
-                    let layout = CollapsedPaneLayout {
-                        pane_stack_id,
-                        split_direction: node.direction,
-                        active_is_second,
-                        active_cells_before,
-                    };
-                    Self::set_split_branch_cells(
-                        node,
-                        active_is_second,
-                        min_cells,
-                        cell_dimensions,
-                    );
-                    self.cascade_size_from_cursor(parent_cursor);
-                    Some(layout)
-                } else {
-                    self.pane.replace(parent_cursor.tree());
-                    None
-                }
-            }
-            Err(c) => {
-                self.pane.replace(c.tree());
-                None
-            }
-        }
-    }
-
-    fn restore_collapsed_pane(&mut self, layout: CollapsedPaneLayout) -> bool {
-        if self.zoomed.is_some() {
-            return false;
-        }
-
-        let mut cursor = match self.pane.take() {
-            Some(tree) => tree.cursor(),
-            None => return false,
-        };
-        loop {
-            if cursor.is_leaf() {
-                let contains_pane = cursor
-                    .leaf_mut()
-                    .is_some_and(|stack| stack.id() == layout.pane_stack_id);
-                if contains_pane {
-                    break;
-                }
-            }
-            match cursor.preorder_next() {
-                Ok(c) => cursor = c,
-                Err(c) => {
-                    self.pane.replace(c.tree());
-                    return false;
-                }
-            }
-        }
-
-        match cursor.go_up() {
-            Ok(mut parent_cursor) => {
-                let cell_dimensions = self.cell_dimensions();
-                if let Ok(Some(node)) = parent_cursor.node_mut() {
-                    if node.direction != layout.split_direction {
-                        self.pane.replace(parent_cursor.tree());
-                        return false;
-                    }
-                    Self::set_split_branch_cells(
-                        node,
-                        layout.active_is_second,
-                        layout.active_cells_before,
-                        cell_dimensions,
-                    );
-                    self.cascade_size_from_cursor(parent_cursor);
-                    true
-                } else {
-                    self.pane.replace(parent_cursor.tree());
-                    false
-                }
-            }
-            Err(c) => {
-                self.pane.replace(c.tree());
-                false
-            }
-        }
-    }
-
-    fn reapply_collapsed_pane(&mut self, layout: CollapsedPaneLayout, min_cells: usize) -> bool {
-        if self.zoomed.is_some() {
-            return false;
-        }
-
-        let mut cursor = match self.pane.take() {
-            Some(tree) => tree.cursor(),
-            None => return false,
-        };
-        loop {
-            if cursor.is_leaf() {
-                let contains_pane = cursor
-                    .leaf_mut()
-                    .is_some_and(|stack| stack.id() == layout.pane_stack_id);
-                if contains_pane {
-                    break;
-                }
-            }
-            match cursor.preorder_next() {
-                Ok(c) => cursor = c,
-                Err(c) => {
-                    self.pane.replace(c.tree());
-                    return false;
-                }
-            }
-        }
-
-        match cursor.go_up() {
-            Ok(mut parent_cursor) => {
-                let cell_dimensions = self.cell_dimensions();
-                if let Ok(Some(node)) = parent_cursor.node_mut() {
-                    if node.direction != layout.split_direction {
-                        self.pane.replace(parent_cursor.tree());
-                        return false;
-                    }
-                    Self::set_split_branch_cells(
-                        node,
-                        layout.active_is_second,
-                        min_cells,
-                        cell_dimensions,
-                    );
-                    self.cascade_size_from_cursor(parent_cursor);
-                    true
-                } else {
-                    self.pane.replace(parent_cursor.tree());
-                    false
-                }
-            }
-            Err(c) => {
-                self.pane.replace(c.tree());
-                false
             }
         }
     }
@@ -4109,7 +3992,7 @@ mod test {
     use wezterm_term::color::ColorPalette;
     use wezterm_term::{KeyCode, KeyModifiers, Line, MouseEvent, StableRowIndex};
 
-    struct FakePane {
+    pub(super) struct FakePane {
         id: PaneId,
         size: Mutex<TerminalSize>,
         remote_mirror: bool,
@@ -4123,7 +4006,7 @@ mod test {
     }
 
     impl FakePane {
-        fn new(id: PaneId, size: TerminalSize) -> Arc<dyn Pane> {
+        pub(super) fn new(id: PaneId, size: TerminalSize) -> Arc<dyn Pane> {
             Arc::new(Self {
                 id,
                 size: Mutex::new(size),
@@ -4550,7 +4433,7 @@ mod test {
         }
     }
 
-    struct MuxTestGuard {
+    pub(super) struct MuxTestGuard {
         _serial: parking_lot::MutexGuard<'static, ()>,
     }
 
@@ -4563,7 +4446,7 @@ mod test {
         }
     }
 
-    fn install_mux() -> MuxTestGuard {
+    pub(super) fn install_mux() -> MuxTestGuard {
         // Window-level APIs (kill_window et al) schedule follow-up work; give
         // the promise layer a scheduler so they don't panic. The executor is
         // never pumped — these tests assert on the synchronous effects only.
@@ -6568,6 +6451,108 @@ mod test {
         assert!(!tabs[0].is_active);
         assert_eq!(tabs[1].pane_id, 201);
         assert!(tabs[1].is_active);
+    }
+
+    /// Single-pane stacks come off the wire without an id; a server-side
+    /// split must not give the surviving panes new stack ids, or a window's
+    /// collapsed panes (keyed by stack id) all come back as raw terminals.
+    #[test]
+    fn sync_with_pane_tree_keeps_stack_ids_of_single_panes() {
+        let size = test_size();
+        let tab = Tab::new(&size);
+        let split = |left: PaneNode, right: PaneNode| PaneNode::Split {
+            left: Box::new(left),
+            right: Box::new(right),
+            node: SplitDirectionAndSize {
+                direction: SplitDirection::Horizontal,
+                first: size,
+                second: size,
+            },
+        };
+        let stack_ids = |tab: &Tab| -> Vec<(PaneId, PaneStackId)> {
+            tab.iter_panes_ignoring_zoom()
+                .iter()
+                .map(|pos| (pos.pane.pane_id(), pos.pane_stack_id))
+                .collect()
+        };
+        tab.sync_with_pane_tree(
+            size,
+            split(
+                PaneNode::Leaf(pane_entry(300, size, true)),
+                PaneNode::Leaf(pane_entry(301, size, false)),
+            ),
+            |entry| FakePane::new(entry.pane_id, entry.size),
+        );
+        let before = stack_ids(&tab);
+
+        // The server split 301; 300 and 301 are the same panes as before.
+        tab.sync_with_pane_tree(
+            size,
+            split(
+                PaneNode::Leaf(pane_entry(300, size, true)),
+                split(
+                    PaneNode::Leaf(pane_entry(301, size, false)),
+                    PaneNode::Leaf(pane_entry(302, size, false)),
+                ),
+            ),
+            |entry| FakePane::new(entry.pane_id, entry.size),
+        );
+        let after = stack_ids(&tab);
+        assert_eq!(&after[..2], &before[..]);
+        assert!(!before.iter().any(|(_, id)| *id == after[2].1));
+    }
+
+    /// A split made on the server reaches a mirror only as a resync that
+    /// names the new pane active; no PaneFocused follows it.
+    #[test]
+    fn sync_with_pane_tree_follows_the_focus_to_a_new_pane() {
+        let size = test_size();
+        let tab = Tab::new(&size);
+        let split = |left: PaneNode, right: PaneNode| PaneNode::Split {
+            left: Box::new(left),
+            right: Box::new(right),
+            node: SplitDirectionAndSize {
+                direction: SplitDirection::Horizontal,
+                first: size,
+                second: size,
+            },
+        };
+        let active_pane = |tab: &Tab| tab.get_active_pane().map(|pane| pane.pane_id());
+        tab.sync_with_pane_tree(
+            size,
+            split(
+                PaneNode::Leaf(pane_entry(300, size, true)),
+                PaneNode::Leaf(pane_entry(301, size, false)),
+            ),
+            |entry| FakePane::new(entry.pane_id, entry.size),
+        );
+        assert_eq!(active_pane(&tab), Some(300));
+
+        // A stale snapshot naming a pane this tab already has does not move
+        // the local focus.
+        tab.sync_with_pane_tree(
+            size,
+            split(
+                PaneNode::Leaf(pane_entry(300, size, false)),
+                PaneNode::Leaf(pane_entry(301, size, true)),
+            ),
+            |entry| FakePane::new(entry.pane_id, entry.size),
+        );
+        assert_eq!(active_pane(&tab), Some(300));
+
+        // The server split 300 and focused the new pane.
+        tab.sync_with_pane_tree(
+            size,
+            split(
+                split(
+                    PaneNode::Leaf(pane_entry(300, size, false)),
+                    PaneNode::Leaf(pane_entry(302, size, true)),
+                ),
+                PaneNode::Leaf(pane_entry(301, size, false)),
+            ),
+            |entry| FakePane::new(entry.pane_id, entry.size),
+        );
+        assert_eq!(active_pane(&tab), Some(302));
     }
 
     #[test]

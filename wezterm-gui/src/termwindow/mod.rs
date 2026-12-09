@@ -50,8 +50,8 @@ use mux::pane::{
 };
 use mux::renderable::RenderableDimensions;
 use mux::tab::{
-    CollapsedPaneLayout, PaneStackId, PositionedPane, PositionedSplit, SplitDirection,
-    SplitRequest, SplitSize as MuxSplitSize, Tab, TabId,
+    CollapsedPanes, PaneStackId, PositionedPane, PositionedSplit, SplitDirection, SplitRequest,
+    SplitSize as MuxSplitSize, Tab, TabId,
 };
 use mux::window::WindowId as MuxWindowId;
 use mux::{Mux, MuxNotification};
@@ -3405,7 +3405,7 @@ pub struct TermWindow {
     tab_bar_revealed: Option<(usize, usize)>,
     pane_nav_tab_scroll_offsets: HashMap<PaneId, f32>,
     pane_nav_tab_scroll_targets: HashMap<PaneId, f32>,
-    collapsed_pane_layouts: HashMap<PaneStackId, CollapsedPaneLayout>,
+    collapsed_pane_layouts: CollapsedPanes,
     tab_wheel_surface_lock: Option<(TabWheelSurface, Instant)>,
     tab_wheel_direction_lock: Option<(TabWheelSurface, i16, Instant)>,
     inline_tab_rename: Option<InlineTabRename>,
@@ -7189,6 +7189,7 @@ impl TermWindow {
                 }
                 MuxNotification::PaneFocused(pane_id) => {
                     // Also handled by clientpane
+                    self.collapsed_panes_follow_focus(pane_id);
                     self.refresh_thread_work_for_pane(pane_id);
                     self.update_title_post_status();
                 }
@@ -7206,6 +7207,7 @@ impl TermWindow {
                     // this window only as that resync: the tree now carries
                     // the peer's split, but no gesture of ours follows it.
                     self.offer_viewport_for_mirror_tab(tab_id);
+                    self.reapply_collapsed_panes_for_local_tab(tab_id);
                 }
                 MuxNotification::TabTitleChanged { .. } => {
                     self.update_title_post_status();
@@ -7241,8 +7243,13 @@ impl TermWindow {
                     // stays the pane-chrome rows taller than what this GUI
                     // draws (a TUI there paints past the bottom, or
                     // flickers) until a Space switch publishes again.
+                    self.prune_collapsed_pane_layouts();
                     if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
                         self.offer_viewport_for_mirror_tab(tab.tab_id());
+                        // In a local tab the same silent hand-over can give a
+                        // strip the freed space: it would stay marked
+                        // collapsed, an empty strip many columns wide.
+                        self.reapply_collapsed_panes_for_local_tab(tab.tab_id());
                     }
                 }
                 MuxNotification::WorkspaceRenamed { .. }
@@ -11551,11 +11558,11 @@ impl TermWindow {
         }
         let mut result = Ok(());
         // Restoring needs the tab unzoomed, so it cannot come first.
-        if let Some(layout) = self.collapsed_pane_layouts.remove(&stack_id) {
-            if tab.restore_collapsed_pane(layout) {
+        if self.collapsed_pane_layouts.contains_key(&stack_id) {
+            let min_cells = self.collapsed_pane_min_cells();
+            if tab.expand_collapsed_pane(&mut self.collapsed_pane_layouts, stack_id, min_cells) {
                 layout_changed = true;
             } else {
-                self.collapsed_pane_layouts.insert(stack_id, layout);
                 result = Err(anyhow!("cannot restore collapsed pane stack"));
             }
         }
@@ -12821,7 +12828,6 @@ impl TermWindow {
             }
             SplitHorizontal(spawn) => {
                 log::trace!("SplitHorizontal {:?}", spawn);
-                self.restore_collapsed_panes_for_active_tab();
                 self.spawn_command(
                     spawn,
                     SpawnWhere::SplitPane(SplitRequest {
@@ -12834,7 +12840,6 @@ impl TermWindow {
             }
             SplitVertical(spawn) => {
                 log::trace!("SplitVertical {:?}", spawn);
-                self.restore_collapsed_panes_for_active_tab();
                 self.spawn_command(
                     spawn,
                     SpawnWhere::SplitPane(SplitRequest {
@@ -13577,7 +13582,6 @@ impl TermWindow {
                     return Ok(PerformAssignmentResult::Handled);
                 }
                 log::trace!("SplitPane {:?}", split);
-                self.restore_collapsed_panes_for_active_tab();
                 self.spawn_command(
                     &split.command,
                     SpawnWhere::SplitPane(SplitRequest {
@@ -13701,92 +13705,111 @@ impl TermWindow {
         Ok(PerformAssignmentResult::Handled)
     }
 
-    fn restore_collapsed_panes_for_active_tab(&mut self) {
-        if self.collapsed_pane_layouts.is_empty() {
-            return;
-        }
+    /// Reapply collapse state only to the tab whose geometry is being
+    /// converged. Background tabs retain the server's canonical split tree
+    /// until they are activated or explicitly claimed.
+    ///
+    /// Besides holding this window's strips at their width, this adopts
+    /// orphans: `collapsed_pane_layouts` keys on stack ids that are allocated
+    /// per process and lives only in this window's memory, so a pane that
+    /// *arrives* squeezed -- session restore, window adoption, a server-side
+    /// split -- has no record here, and would be painted as a terminal a few
+    /// columns wide ("a strip of vertically wrapped prompt text"). The mux
+    /// collapses such panes when they are not the active one, expands the
+    /// active one, and resizes the tree only when something moved, so this
+    /// is cheap to call on every geometry pass. True when it resized panes.
+    pub(crate) fn reapply_collapsed_panes_for_tab(&mut self, tab_id: TabId) -> bool {
+        let Some(tab) = Mux::get().get_tab(tab_id) else {
+            return false;
+        };
+        let min_cells = self.collapsed_pane_min_cells();
+        tab.apply_collapsed_panes(&mut self.collapsed_pane_layouts, min_cells)
+    }
 
+    /// The local counterpart of `offer_viewport_for_mirror_tab`: a split made
+    /// with `cli split-pane` in a local tab reaches this window only as
+    /// TabResized, and a closed pane only as PaneRemoved, so without this the
+    /// collapse state would lag the tree until the window next resized.
+    /// Mirrors converge through their own resync.
+    fn reapply_collapsed_panes_for_local_tab(&mut self, tab_id: TabId) {
         let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
-            self.collapsed_pane_layouts.clear();
             return;
         };
+        if tab.tab_id() != tab_id || self.content_view_foreground() {
+            return;
+        }
+        let is_local = tab.get_active_pane().is_some_and(|pane| {
+            pane.downcast_ref::<wezterm_client::pane::ClientPane>()
+                .is_none()
+        });
+        // A phone or TUI attached to this process may hold the tab's
+        // layout; then its frames are the tree, and this window only draws
+        // them.
+        if !is_local || !self.tab_owns_frontend_viewport(&tab) {
+            return;
+        }
+        // Changes send TabResized again; the second pass finds nothing to do.
+        if self.reapply_collapsed_panes_for_tab(tab_id) {
+            self.force_sync_active_mux_tab_pane_sizes();
+            self.invalidate_window();
+        }
+    }
 
-        let layouts: Vec<_> = self
-            .collapsed_pane_layouts
-            .drain()
-            .map(|(_, layout)| layout)
-            .collect();
-        for layout in layouts {
-            if !tab.restore_collapsed_pane(layout) {
-                self.collapsed_pane_layouts
-                    .insert(layout.pane_stack_id, layout);
+    /// Brings the collapse state along when the focus moves some other way
+    /// than a strip's own buttons (a key, a click, `cli activate-pane`, a
+    /// server-side activation): a strip that gets the focus opens, so typing
+    /// never goes to a pane that cannot be seen, and a squeezed pane the
+    /// focus leaves becomes a strip. A pane split off a narrow one starts
+    /// out squeezed and focused; without this it stayed a terminal a few
+    /// cells wide until the window next resized.
+    fn collapsed_panes_follow_focus(&mut self, pane_id: PaneId) {
+        let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
+            return;
+        };
+        if !tab
+            .get_active_pane()
+            .is_some_and(|pane| pane.pane_id() == pane_id)
+        {
+            return;
+        }
+        let min_cells = self.collapsed_pane_min_cells();
+        if !tab.collapsed_panes_follow_focus(&self.collapsed_pane_layouts, min_cells) {
+            return;
+        }
+        if self.tab_owns_frontend_viewport(&tab) {
+            // Goes through the geometry gates, which reapply the collapse
+            // state where this window may change the tree.
+            self.sync_active_tab_geometry_now();
+        } else if let Some(stack_id) = tab.pane_stack_id(pane_id) {
+            // Another frontend holds the layout, so this window cannot
+            // widen the pane; it stops drawing it as a strip, and shows
+            // the pane at whatever size that frontend gave it.
+            if self.collapsed_pane_layouts.remove(&stack_id).is_some() {
+                self.invalidate_window();
             }
         }
     }
 
-    /// Reapply collapse state only to the tab whose geometry is being
-    /// converged. Background tabs retain the server's canonical split tree
-    /// until they are activated or explicitly claimed.
-    pub(crate) fn reapply_collapsed_panes_for_tab(&mut self, tab_id: TabId) {
-        let Some(tab) = Mux::get().get_tab(tab_id) else {
-            return;
-        };
-        let min_cells = self.collapsed_pane_min_cells();
-
-        // Adopt orphans first. `collapsed_pane_layouts` keys on stack ids
-        // that are allocated per process and lives only in this window's
-        // memory, so a pane that *arrives* at collapsed width -- session
-        // restore, window adoption, workspace reconcile -- has no record
-        // here. Without one it is painted as an ordinary terminal squeezed
-        // to a few columns: the "strip of vertically wrapped prompt text on
-        // the right edge" bug. A pane this narrow is not something anyone
-        // can read or use, so claiming it as collapsed is strictly better
-        // than drawing it raw.
-        //
-        // The threshold is deliberately looser than `min_cells` (2-3): the
-        // orphan was squeezed by proportional resizes, not by the collapse
-        // code, so it drifts -- observed at 6 cells. Ten columns is still
-        // far below anything a terminal is usable at, and legitimate narrow
-        // threads (~20 cells) stay untouched.
-        let threshold = (min_cells * 3).max(10);
-        let orphans: Vec<usize> = tab
-            .iter_panes_ignoring_zoom()
-            .into_iter()
-            .filter(|pos| {
-                // No direction test: side-by-side panes report their split as
-                // Horizontal and collapse into a vertical strip. Whether a
-                // given pane can collapse at all is `collapse_pane_by_index`'s
-                // call -- it returns None when it cannot.
-                !pos.is_active
-                    && pos.width <= threshold
-                    && !self.collapsed_pane_layouts.contains_key(&pos.pane_stack_id)
-            })
-            .map(|pos| pos.index)
-            .collect();
-        for index in orphans {
-            if let Some(layout) = tab.collapse_pane_by_index(index, min_cells) {
-                log::info!(
-                    "adopted orphan collapsed pane stack {:?} (index {index})",
-                    layout.pane_stack_id
-                );
-                self.collapsed_pane_layouts
-                    .insert(layout.pane_stack_id, layout);
-            }
-        }
-
+    /// Forgets the collapse records of stacks no longer in any tab of this
+    /// window (closed panes, tabs closed or moved away).
+    fn prune_collapsed_pane_layouts(&mut self) {
         if self.collapsed_pane_layouts.is_empty() {
             return;
         }
-        let layouts: Vec<_> = self.collapsed_pane_layouts.values().copied().collect();
-        for layout in layouts {
-            let contains_stack = tab
-                .iter_panes_ignoring_zoom()
-                .into_iter()
-                .any(|pane| pane.pane_stack_id == layout.pane_stack_id);
-            if contains_stack {
-                tab.reapply_collapsed_pane(layout, min_cells);
-            }
-        }
+        let mux = Mux::get();
+        let Some(tabs) = mux
+            .get_window(self.mux_window_id)
+            .map(|window| window.iter().cloned().collect::<Vec<_>>())
+        else {
+            return;
+        };
+        let live: HashSet<_> = tabs
+            .iter()
+            .flat_map(|tab| tab.iter_panes_ignoring_zoom())
+            .map(|pos| pos.pane_stack_id)
+            .collect();
+        self.collapsed_pane_layouts
+            .retain(|stack_id, _| live.contains(stack_id));
     }
 
     fn do_open_link_at_mouse_cursor(&self, pane: &Arc<dyn Pane>) {
