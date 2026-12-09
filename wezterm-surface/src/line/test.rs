@@ -615,6 +615,36 @@ fn hyperlinks() {
     );
 }
 
+/// The link scan goes by the cells. Splitting the line's text into graphemes
+/// again, where the splitter groups a cell's text otherwise, started the link
+/// a cell late and, at the end of a line, indexed past its last cell.
+#[test]
+fn hyperlinks_follow_the_cells_not_a_second_split() {
+    let rules = vec![Rule::new(r"https://\S+", "$0").unwrap()];
+    let linked = |line: &Line| -> String {
+        line.visible_cells()
+            .filter(|cell| cell.attrs().hyperlink().is_some())
+            .map(|cell| cell.str().to_string())
+            .collect()
+    };
+
+    // A cell holding what is two graphemes to any splitter, before the link
+    // and last on the line.
+    let mut line: Line = "  https://x.y  ".into();
+    let two = Cell::new_grapheme("ab", CellAttributes::default(), None);
+    line.set_cell(0, two.clone(), SEQ_ZERO);
+    line.set_cell(14, two, SEQ_ZERO);
+    line.scan_and_create_hyperlinks(&rules);
+    assert_eq!(linked(&line), "https://x.y".to_string());
+
+    // The line that brought it up: it ends on a white king, a zero width
+    // joiner and a white queen, one cell here and two graphemes to Unicode
+    // 18's rules.
+    let mut line: Line = "https://x.y \u{2654}\u{200d}\u{2655}".into();
+    line.scan_and_create_hyperlinks(&rules);
+    assert_eq!(linked(&line), "https://x.y".to_string());
+}
+
 #[test]
 fn double_click_range_bounds() {
     let line: Line = "hello".into();

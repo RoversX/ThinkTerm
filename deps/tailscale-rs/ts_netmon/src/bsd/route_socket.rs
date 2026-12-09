@@ -36,9 +36,8 @@ impl RouteSocket {
             );
         }
 
-        // ThinkTerm (older tokio): was `unsafe { AsyncFd::register(sock) }?`, here and below;
-        // tokio has `register` from 1.53.3 on, and the workspace's is older.
-        let fd = AsyncFd::new(sock)?;
+        // SAFETY: `sock` is valid here and will remain valid while `fd` exists.
+        let fd = unsafe { AsyncFd::register(sock) }?;
         Ok(Self { fd })
     }
 
@@ -220,7 +219,9 @@ mod test {
         let (mut writer, reader) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
         let socket = RouteSocket {
-            fd: AsyncFd::new(Socket::from(reader))?,
+            // SAFETY: the socket owns the stream's descriptor and `fd` owns the socket, so the
+            // descriptor stays open while `fd` exists.
+            fd: unsafe { AsyncFd::register(Socket::from(reader)) }?,
         };
         let mut messages = socket.raw_msg_stream();
         let mut records = BytesMut::new();
@@ -250,7 +251,8 @@ mod test {
         let socket = {
             let _context = runtime.enter();
             RouteSocket {
-                fd: AsyncFd::new(Socket::from(reader))?,
+                // SAFETY: as in drains_buffered_records_before_finishing_on_close.
+                fd: unsafe { AsyncFd::register(Socket::from(reader)) }?,
             }
         };
         drop(runtime);
@@ -276,7 +278,7 @@ mod test {
         Ok((
             sock_tx,
             RouteSocket {
-                fd: AsyncFd::new(sock)?,
+                fd: unsafe { AsyncFd::register(sock) }?,
             },
         ))
     }

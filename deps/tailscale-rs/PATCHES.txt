@@ -41,7 +41,8 @@ Upstream files this copy does not carry (README.md, examples, tests, benches, Ca
 Cargo.toml.orig, .cargo_vcs_info.json, and the rest of the repository the tailscale crate
 ships) show up as "Only in", and so do the LICENSE and PATENTS that ts_runtime, ts_control,
 ts_netstack_smoltcp, ts_derp, ts_netmon, ts_tunnel and ts_dataplane got from the tailscale
-crate, as they ship without them. All of that is expected.
+crate, as they ship without them. All of that is expected. One "Only in" is the other way
+round: ts_netmon's src/bsd/net_table/route_sys.rs is a file of ours (ios libc).
 
 The changes
 -----------
@@ -56,12 +57,26 @@ ios (ts_netmon)
     Used by: the phone app, which holds a node of its own (thinkterm-mobile's tailnet.rs).
     Drop when: upstream's monitor builds for iOS.
 
-older tokio (ts_netmon)
-    The route socket is registered with tokio's AsyncFd::new, as 0.6.1 did. 0.7.1 calls
-    AsyncFd::register, which tokio has from 1.53.3 on, while its Cargo.toml asks for any
-    tokio 1; the workspace's tokio (Cargo.lock) is older, and macOS and iOS did not build.
-    Only Apple systems compile this code, so a Linux build does not show it; see Upgrading.
-    Drop when: the workspace's tokio is 1.53.3 or newer.
+ios libc (ts_netmon)
+    libc 0.2.190 took the route socket's RTA_, RTF_ and RTM_ constants and the rt_msghdr,
+    rt_msghdr2 and rt_metrics structs out of iOS, tvOS, watchOS and visionOS
+    (rust-lang/libc#5158), as their SDKs do not ship <net/route.h>. The kernel is the same
+    XNU and sends the same messages. src/bsd/net_table/route_sys.rs, a file of ours,
+    re-exports libc's on macOS and carries libc 0.2.189's definitions for the others (the
+    same constant values, and struct fields, types and order), with libc's MIT license
+    notice, as the copied code needs. Its gates name those four systems, as libc's own do,
+    and not macOS, so that the ios group's rewrite and merge-upstream.sh leave them alone.
+    flags.rs, message_type.rs and route_hdr.rs use route_sys:: where upstream has libc::,
+    and route_hdr.rs names libc's three structs in plain text where upstream links to them:
+    the crate denies broken doc links, and iOS's libc has no such items.
+    Redoing it on a new version, from the crate's root: copy route_sys.rs and its `mod` line
+    in src/bsd/net_table/mod.rs, add the marked `use crate::bsd::net_table::route_sys;` to
+    the three files, then:
+        cd src/bsd/net_table
+        perl -pi -e 's/\blibc::(RT[AFM]_[A-Z0-9_]+)/route_sys::$1/g' flags.rs message_type.rs
+        perl -pi -e 's/(assert_eq_size!\(\w+, )libc::/${1}route_sys::/' route_hdr.rs
+        perl -pi -e 's/\[`(rt_\w+)`\]\[libc::\1\] in libc/`$1` in libc/' route_hdr.rs
+    Drop when: upstream's monitor builds for iOS with libc 0.2.190 or newer.
 
 route monitor recovery (ts_netmon)
     The BSD route reader finishes on EOF or a terminal read error, and only accepts a

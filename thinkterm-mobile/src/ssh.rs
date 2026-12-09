@@ -2415,6 +2415,20 @@ mod upload_tests {
     }
 }
 
+/// A test's sshd, ended along with the test. `Child` has no `Drop` that ends
+/// the process, so a test that panicked after starting one would leave it
+/// running, listening on its port.
+#[cfg(test)]
+struct TestSshd(std::process::Child);
+
+#[cfg(test)]
+impl Drop for TestSshd {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Sign-in with a security key, end to end: the phone's signer, the key
 /// held to the phone (a key in software, behind NFC's framing, as the
 /// shell would pass its APDUs), and a real sshd checking the signature.
@@ -2549,16 +2563,18 @@ mod security_key_tests {
             ),
         )
         .unwrap();
-        let mut server = Command::new(sshd)
-            .arg("-D")
-            .arg("-e")
-            .arg("-p")
-            .arg(port.to_string())
-            .arg("-f")
-            .arg(path("sshd_config"))
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let server = TestSshd(
+            Command::new(sshd)
+                .arg("-D")
+                .arg("-e")
+                .arg("-p")
+                .arg(port.to_string())
+                .arg("-f")
+                .arg(path("sshd_config"))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         for _ in 0..50 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 break;
@@ -2600,8 +2616,7 @@ mod security_key_tests {
             run(params, receiver, &|event| events.borrow_mut().push(event)),
         )
         .await;
-        let _ = server.kill();
-        let _ = server.wait();
+        drop(server);
         let events = events.into_inner();
         let output: Vec<u8> = events
             .iter()
@@ -2637,3 +2652,129 @@ mod tcp_tests {
     }
 }
 
+/// Sign-in against an sshd that offers no key exchange but the post-quantum
+/// mlkem768x25519-sha256, OpenSSH's default from 10.0: russh has to agree on
+/// it with ml-kem, or there is no session. Needs an sshd from OpenSSH 9.9 or
+/// newer that runs as this user, named by THINKTERM_TEST_PQ_SSHD; without one
+/// the test passes untried. Worth a run whenever russh or ml-kem moves.
+#[cfg(test)]
+mod post_quantum_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[tokio::test]
+    async fn the_post_quantum_key_exchange_signs_in() {
+        let Some(sshd) = std::env::var_os("THINKTERM_TEST_PQ_SSHD") else {
+            eprintln!("untried: THINKTERM_TEST_PQ_SSHD names no sshd");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for key in ["host_key", "client_key"] {
+            let made = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(path(key))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let listed = Command::new("ssh-keygen")
+            .args(["-l", "-E", "sha256", "-f"])
+            .arg(path("host_key.pub"))
+            .output()
+            .unwrap();
+        let fingerprint = String::from_utf8(listed.stdout)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string();
+        std::fs::copy(path("client_key.pub"), path("authorized_keys")).unwrap();
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        std::fs::write(
+            path("sshd_config"),
+            format!(
+                "ListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\n\
+                 KexAlgorithms mlkem768x25519-sha256\nAuthenticationMethods publickey\n\
+                 StrictModes no\nPrintMotd no\nLogLevel DEBUG1\n",
+                path("host_key").display(),
+                path("authorized_keys").display(),
+                path("sshd.pid").display(),
+            ),
+        )
+        .unwrap();
+        let server = TestSshd(
+            Command::new(sshd)
+                .arg("-D")
+                .arg("-e")
+                .arg("-p")
+                .arg(port.to_string())
+                .arg("-f")
+                .arg(path("sshd_config"))
+                .stderr(std::fs::File::create(path("sshd.log")).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let params = SshParams {
+            request_id: "post-quantum".into(),
+            host: "127.0.0.1".into(),
+            port,
+            other_addresses: Vec::new(),
+            user,
+            auth: Auth::KeyPem {
+                pem: std::fs::read_to_string(path("client_key")).unwrap(),
+                passphrase: None,
+            },
+            known_host: Some(fingerprint),
+            remote_command: "echo signed-in-after-ml-kem".into(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let (_sender, receiver) = unbounded_channel();
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            run(params, receiver, &|event| events.borrow_mut().push(event)),
+        )
+        .await;
+        drop(server);
+        let log = std::fs::read_to_string(path("sshd.log")).unwrap_or_default();
+        let events = events.into_inner();
+        let output: Vec<u8> = events
+            .iter()
+            .filter_map(|event| match event {
+                Net::Data(data) => Some(data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Net::Connected { .. })),
+            "not signed in: {result:?}\n{log}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output).contains("signed-in-after-ml-kem"),
+            "{result:?}"
+        );
+        assert!(
+            log.contains("kex: algorithm: mlkem768x25519-sha256"),
+            "{log}"
+        );
+    }
+}

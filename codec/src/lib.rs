@@ -3480,9 +3480,6 @@ mod test {
         assert!(format!("{err:#}").contains("inflating past"), "{:#}", err);
     }
 
-    /// The wasm client's receive path: a native server compresses with the
-    /// zstd C library, the wasm side decodes with pure-Rust ruzstd. Proven
-    /// here on native, where both libraries are available.
     #[test]
     fn a_pdu_declaring_an_absurd_length_is_refused_before_allocation() {
         // A frame whose header claims a 2^40 byte payload, then nothing.
@@ -3500,6 +3497,9 @@ mod test {
         assert!(format!("{:#}", err).contains("exceeds"), "{:#}", err);
     }
 
+    /// The wasm client's receive path: a native server compresses with the
+    /// zstd C library, the wasm side decodes with pure-Rust ruzstd. Proven
+    /// here on native, where both libraries are available.
     #[test]
     fn ruzstd_decodes_zstd_output() {
         let payload: Vec<u8> = (0u32..500).flat_map(|v| v.to_le_bytes()).collect();
@@ -3511,6 +3511,76 @@ mod test {
         let mut decode = varbincode::Deserializer::new(&mut decompress);
         let back: Vec<u8> = serde::Deserialize::deserialize(&mut decode).unwrap();
         assert_eq!(back, payload);
+    }
+
+    /// A zstd frame of one compressed block whose `sequences` sequences are
+    /// each a literal 'A' and a 65539 byte match at offset 1: three bytes
+    /// per sequence that inflate to 65540.
+    fn inflating_frame(sequences: usize) -> Vec<u8> {
+        assert!(sequences > 0 && sequences < 4096);
+        let mut block = Vec::new();
+        // Literals section: raw, its 12 bit size in a 2 byte header.
+        block.push(((sequences & 0xf) << 4) as u8 | 0b0100);
+        block.push((sequences >> 4) as u8);
+        block.extend(std::iter::repeat(b'A').take(sequences));
+        // Sequences section: the count, then one code each for the literal
+        // lengths, offsets and match lengths (RLE mode): 1 (one literal), 0
+        // (repeat offset 1, which starts at 1) and 52 (65539 plus 16 bits).
+        if sequences < 128 {
+            block.push(sequences as u8);
+        } else {
+            block.push(0x80 | (sequences >> 8) as u8);
+            block.push(sequences as u8);
+        }
+        block.extend([0b01_01_01_00, 1, 0, 52]);
+        // Each sequence reads its 16 bits, all zero, back from the end mark.
+        block.extend(std::iter::repeat(0u8).take(2 * sequences));
+        block.push(1);
+
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd];
+        // No content size, no checksum, a 1 MiB window.
+        frame.extend([0x00, 10 << 3]);
+        // The last block, compressed, and its size.
+        let header = 1 | (2 << 1) | ((block.len() as u32) << 3);
+        frame.extend(&header.to_le_bytes()[..3]);
+        frame.extend(block);
+        frame
+    }
+
+    /// One block inflates to 128 KiB at most (RFC 8878, Block_Maximum_Size).
+    /// ruzstd before 0.9.1 did not hold a compressed block to that, so one
+    /// small block from a hostile server made the wasm client allocate
+    /// gigabytes, all before the limits on what is read from the decoder
+    /// (`inflate_within`, `deserialize`) saw a byte (RUSTSEC-2026-0344).
+    #[test]
+    fn ruzstd_refuses_a_block_inflating_past_its_limit() {
+        use std::io::Read as _;
+
+        // The frame is sound: within the limit, both decoders agree on it.
+        let within = inflating_frame(1);
+        let mut inflated = Vec::new();
+        ruzstd::decoding::StreamingDecoder::new(within.as_slice())
+            .expect("ruzstd frame")
+            .read_to_end(&mut inflated)
+            .expect("one sequence inflates within the limit");
+        assert_eq!(inflated, vec![b'A'; 65540]);
+        assert_eq!(
+            zstd::stream::decode_all(within.as_slice()).unwrap(),
+            inflated
+        );
+
+        // 209 bytes that would inflate to 4 MiB in one block.
+        let bomb = inflating_frame(64);
+        let mut inflated = Vec::new();
+        ruzstd::decoding::StreamingDecoder::new(bomb.as_slice())
+            .expect("ruzstd frame")
+            .read_to_end(&mut inflated)
+            .expect_err("a block past 128 KiB is refused");
+        assert!(
+            inflated.len() <= 128 * 1024,
+            "{} bytes came out of the block first",
+            inflated.len()
+        );
     }
 
     #[test]

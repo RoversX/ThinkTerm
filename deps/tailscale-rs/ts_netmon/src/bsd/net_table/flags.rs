@@ -4,6 +4,9 @@ use core::{
 };
 
 use crate::bsd::net_table::CUint;
+// ThinkTerm (ios libc): the route socket's RTA_/RTF_/RTM_ values and structs come from route_sys,
+// which is libc on macOS; libc no longer has them for iOS.
+use crate::bsd::net_table::route_sys;
 
 /// Helper type which packs (addrs, flags) in that order and provides accessors for the
 /// [`Flags`] and [`Addrs`] bitflags.
@@ -123,21 +126,21 @@ bitflags::bitflags! {
         // upon elsewhere to be correct.
 
         /// Route destination is present.
-        const DESTINATION = libc::RTA_DST as _;
+        const DESTINATION = route_sys::RTA_DST as _;
         /// Route gateway is present.
-        const GATEWAY = libc::RTA_GATEWAY as _;
+        const GATEWAY = route_sys::RTA_GATEWAY as _;
         /// Netmask is present.
-        const NETMASK = libc::RTA_NETMASK as _;
+        const NETMASK = route_sys::RTA_NETMASK as _;
         /// Netmask for child (clone) routes of this route.
-        const GENMASK = libc::RTA_GENMASK as _;
+        const GENMASK = route_sys::RTA_GENMASK as _;
         /// The interface name is present.
-        const INTERFACE_NAME = libc::RTA_IFP as _;
+        const INTERFACE_NAME = route_sys::RTA_IFP as _;
         /// THe interface address is present.
-        const INTERFACE_ADDR = libc::RTA_IFA as _;
+        const INTERFACE_ADDR = route_sys::RTA_IFA as _;
         /// If this route was authorized by a downstream gateway, its address is present.
-        const REDIRECT_AUTHORIZER = libc::RTA_AUTHOR as _;
+        const REDIRECT_AUTHORIZER = route_sys::RTA_AUTHOR as _;
         /// The broadcast address is present.
-        const BROADCAST_ADDR = libc::RTA_BRD as _;
+        const BROADCAST_ADDR = route_sys::RTA_BRD as _;
     }
 }
 
@@ -154,79 +157,79 @@ bitflags::bitflags! {
     )]
     pub struct Flags: c_uint {
         /// The route is active.
-        const UP = libc::RTF_UP as _;
+        const UP = route_sys::RTF_UP as _;
         /// The route is inactive, typically because the underlying interface has been deleted or
         /// gone inactive and this route is going to be deleted.
-        const DEAD = libc::RTF_DEAD as _;
+        const DEAD = route_sys::RTF_DEAD as _;
         /// Route is pending deletion but has active references.
-        const CONDEMNED = libc::RTF_CONDEMNED as _;
+        const CONDEMNED = route_sys::RTF_CONDEMNED as _;
 
         /// This route will keep the corresponding network interface alive if it would otherwise be
         /// deleted.
-        const IFREF = libc::RTF_IFREF as _;
+        const IFREF = route_sys::RTF_IFREF as _;
         /// Prevent this route from keeping the corresponding interface alive (don't increment its
         /// refcount).
-        const NO_IFREF = libc::RTF_NOIFREF as _;
+        const NO_IFREF = route_sys::RTF_NOIFREF as _;
 
         /// Whether this route has a gateway/next-hop or is on-link.
-        const GATEWAY = libc::RTF_GATEWAY as _;
+        const GATEWAY = route_sys::RTF_GATEWAY as _;
         /// The destination of this route is for a single host.
-        const HOST = libc::RTF_HOST as _;
+        const HOST = route_sys::RTF_HOST as _;
         /// The destination is an address on this host.
-        const LOCAL = libc::RTF_LOCAL as _;
+        const LOCAL = route_sys::RTF_LOCAL as _;
         /// The destination is a broadcast address.
-        const BROADCAST = libc::RTF_BROADCAST as _;
+        const BROADCAST = route_sys::RTF_BROADCAST as _;
         /// The destination is a multicast address.
-        const MULTICAST = libc::RTF_MULTICAST as _;
+        const MULTICAST = route_sys::RTF_MULTICAST as _;
         /// The destination is a next-hop router.
-        const ROUTER = libc::RTF_ROUTER as _;
+        const ROUTER = route_sys::RTF_ROUTER as _;
         /// Route leads to the public internet.
-        const GLOBAL = libc::RTF_GLOBAL as _;
+        const GLOBAL = route_sys::RTF_GLOBAL as _;
 
         /// The destination is unreachable; ICMP unreachables are returned.
-        const REJECT = libc::RTF_REJECT as _;
+        const REJECT = route_sys::RTF_REJECT as _;
         /// Packets matching this route are silently dropped.
-        const BLACKHOLE = libc::RTF_BLACKHOLE as _;
+        const BLACKHOLE = route_sys::RTF_BLACKHOLE as _;
 
         /// The route was configured administratively.
-        const STATIC = libc::RTF_STATIC as _;
+        const STATIC = route_sys::RTF_STATIC as _;
         /// Route is administratively pinned and can't be modified by a routing protocol.
-        const PINNED = libc::RTF_PINNED as _;
+        const PINNED = route_sys::RTF_PINNED as _;
         /// The route was created dynamically.
-        const DYNAMIC = libc::RTF_DYNAMIC as _;
+        const DYNAMIC = route_sys::RTF_DYNAMIC as _;
         /// This route was modified dynamically.
-        const MODIFIED = libc::RTF_MODIFIED as _;
+        const MODIFIED = route_sys::RTF_MODIFIED as _;
 
         /// The AF_ROUTE transaction this message is associated with is complete.
-        const DONE = libc::RTF_DONE as _;
+        const DONE = route_sys::RTF_DONE as _;
 
         /// This route has generic link-layer cloning behavior, typically just generating dynamic
         /// layer 2 routes from the ARP cache.
-        const CLONING = libc::RTF_CLONING as _;
+        const CLONING = route_sys::RTF_CLONING as _;
         /// Protocol-specific cloning behavior, i.e. like [`Flags::CLONING`] except that the L3
         /// network stack is ultimately responsible for creating the entry.
-        const PRCLONING = libc::RTF_PRCLONING as _;
+        const PRCLONING = route_sys::RTF_PRCLONING as _;
         /// This route was cloned from a parent.
-        const WAS_CLONED = libc::RTF_WASCLONED as _;
+        const WAS_CLONED = route_sys::RTF_WASCLONED as _;
         /// Child clone routes are proactively purged by the kernel if this route (the parent) is
         /// deleted.
-        const DELCLONE = libc::RTF_DELCLONE as _;
+        const DELCLONE = route_sys::RTF_DELCLONE as _;
         /// This is a layer 2 route, i.e. an ARP table or ND entry.
-        const LLINFO = libc::RTF_LLINFO as _;
+        const LLINFO = route_sys::RTF_LLINFO as _;
         /// This is a proxy ARP route for the destination.
-        const PROXY_ARP = libc::RTF_PROXY as _;
+        const PROXY_ARP = route_sys::RTF_PROXY as _;
 
         /// This route is resolved externally through a userspace routing daemon.
-        const XRESOLVE = libc::RTF_XRESOLVE as _;
+        const XRESOLVE = route_sys::RTF_XRESOLVE as _;
 
         /// This is an interface-scoped route.
-        const IFSCOPE = libc::RTF_IFSCOPE as _;
+        const IFSCOPE = route_sys::RTF_IFSCOPE as _;
 
         /// Flag for protocol-specific use with implementation-defined meaning.
-        const PROTO1 = libc::RTF_PROTO1 as _;
+        const PROTO1 = route_sys::RTF_PROTO1 as _;
         /// Flag for protocol-specific use with implementation-defined meaning.
-        const PROTO2 = libc::RTF_PROTO2 as _;
+        const PROTO2 = route_sys::RTF_PROTO2 as _;
         /// Flag for protocol-specific use with implementation-defined meaning.
-        const PROTO3 = libc::RTF_PROTO3 as _;
+        const PROTO3 = route_sys::RTF_PROTO3 as _;
     }
 }

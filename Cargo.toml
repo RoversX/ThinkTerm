@@ -334,7 +334,7 @@ proc-macro2 = "1.0"
 procinfo = { path = "procinfo" }
 procinfo-funcs = { path = "lua-api-crates/procinfo-funcs" }
 promise = { path = "promise" }
-ratatui = { version = "=0.30.0", default-features = false, features = ["std", "underline-color"] }
+ratatui = { version = "=0.30.2", default-features = false, features = ["std", "underline-color"] }
 quote = "1.0.2"
 rangeset = { path = "rangeset" }
 ratelim= { path = "ratelim" }
@@ -353,7 +353,9 @@ merman = { version = "0.7.0", default-features = false, features = ["render"] }
 merman-render = { version = "0.7.0", default-features = false }
 ttf-parser = "0.25"
 rstest = "0.21"
-ruzstd = "0.8"
+# 0.9.1 at least: older versions let one crafted block inflate to gigabytes at
+# once, past any limit on what is read from the decoder (RUSTSEC-2026-0344).
+ruzstd = "0.9.1"
 rusqlite = "0.32"
 serde = {version="1.0", default-features=false, features = ["derive"]}
 serde-funcs = { path = "lua-api-crates/serde-funcs" }
@@ -386,7 +388,9 @@ strsim = "0.11"
 syn = "1.0"
 tabout = { path = "tabout" }
 tar = "0.4"
-tempfile = "3.20"
+# 3.27 at least: wezterm-gui's remote files saving calls TempPath::try_from_path,
+# which tempfile has from 3.27.0 on.
+tempfile = "3.27"
 terminfo = "0.9"
 sys-locale = "0.3"
 termios = "0.3"
@@ -396,13 +400,21 @@ textwrap = "0.16"
 thiserror = "1.0"
 time-funcs = { path = "lua-api-crates/time-funcs" }
 tiny-skia = "0.11"
-tokio = "1.43"
+# tokio's long-term support line: fixes are backported to 1.53.x until
+# September 2027 (tokio's README, "Bug patching policy"); move to the next
+# such line before then. 1.53.3 at least: the vendored ts_netmon registers its
+# route socket with AsyncFd::register, which tokio has from 1.53.3 on.
+tokio = "~1.53.3"
 toml = "0.8"
 ucd-trie = {version="0.1", default-features=false}
 uds_windows = "1.1"
 umask = { path = "umask" }
 unicode-normalization = "0.1.24"
-unicode-segmentation = "1.12"
+# Held on the Unicode version of finl_unicode above (16), which groups what a
+# terminal cell holds: code that splits a line's text again with this crate
+# has to see the same graphemes as the cells. 1.13 and later follow Unicode 18
+# and split some of them differently. Move both together.
+unicode-segmentation = "~1.12"
 unicode-width = "0.2"
 unic-langid = "0.9"
 url = "2"
@@ -500,9 +512,7 @@ ts_control = {path="deps/tailscale-rs/ts_control", version="0.7.1"}
 # noticed rather than waited on for good.
 ts_derp = {path="deps/tailscale-rs/ts_derp", version="0.7.1"}
 # Vendored so that the library builds for iOS: upstream watches the network on
-# macOS, Linux and Windows only, and iOS has what the macOS monitor uses; and
-# for macOS and iOS both, with the workspace's tokio, older than the 1.53.3
-# upstream's monitor needs there ("older tokio" in PATCHES.txt).
+# macOS, Linux and Windows only, and iOS has what the macOS monitor uses.
 ts_netmon = {path="deps/tailscale-rs/ts_netmon", version="0.7.1"}
 # Vendored so that a handshake initiation is acted on once, as WireGuard's other
 # implementations do ("handshake replay" in PATCHES.txt). The WireGuard tunnels

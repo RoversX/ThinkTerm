@@ -630,16 +630,13 @@ impl Line {
         // text with zero-width cells.
         self.bits |= LineBits::SCANNED_IMPLICIT_HYPERLINKS;
         self.bits &= !LineBits::HAS_IMPLICIT_HYPERLINKS;
-        let line = self.as_str();
-
-        let matches = Rule::match_hyperlinks(&line, rules);
+        let matches = Rule::match_hyperlinks(&self.as_str(), rules);
         if matches.is_empty() {
             return;
         }
 
-        let line = line.into_owned();
         let cells = self.coerce_vec_storage();
-        if cells.scan_and_create_hyperlinks(&line, matches) {
+        if cells.scan_and_create_hyperlinks(matches) {
             self.bits |= LineBits::HAS_IMPLICIT_HYPERLINKS;
         }
     }

@@ -1778,8 +1778,15 @@ pub(crate) async fn finish_download(
     partial: &Path,
     local: &Path,
 ) -> Result<u64, TransferFailure> {
-    let written = match outcome {
-        Ok(written) => written,
+    // TempPath refuses a relative path only when the working directory can't
+    // be read. That is a failed save like any other, with the same cleanup.
+    let finished = outcome.and_then(|written| {
+        tempfile::TempPath::try_from_path(partial)
+            .map(|staged| (written, staged))
+            .map_err(|err| format!("Unable to save {}: {err}", local.display()))
+    });
+    let (written, staged) = match finished {
+        Ok(finished) => finished,
         Err(message) => {
             let mut failure = TransferFailure::new(message);
             if let Err(cleanup) = smol::fs::remove_file(partial).await {
@@ -1797,7 +1804,7 @@ pub(crate) async fn finish_download(
     // symlinks (so a dangling link looks vacant) as well as racing with a
     // creator. TempPath's no-clobber persistence performs the move with
     // destination-exists protection and treats a dangling link as occupied.
-    match tempfile::TempPath::from_path(partial).persist_noclobber(local) {
+    match staged.persist_noclobber(local) {
         Ok(()) => Ok(written),
         Err(err) => {
             let message = if local_path_is_occupied(local) {
