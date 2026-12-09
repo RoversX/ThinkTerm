@@ -103,8 +103,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # OpenSSL and libssh ship built from copies in deps/: a release made
-      # while a newer patch release of either is out shows a warning here.
+      # OpenSSL, libssh and tailscale-rs ship built from copies in deps/: a
+      # release made while a newer release of one is out shows a warning here.
       - name: Check vendored libraries
         env:
           GITHUB_TOKEN: ${{ github.token }}

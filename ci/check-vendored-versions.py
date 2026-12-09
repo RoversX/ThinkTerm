@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Warn when a C library vendored under deps/ is behind its series' newest release.
+"""Warn when a library vendored under deps/ is behind its upstream's newest release.
 
-ThinkTerm builds OpenSSL (deps/openssl-src) and libssh (deps/libssh-rs-sys) from
-source it carries itself. Upstream fixes security bugs in patch releases, and
-nothing else tells us one is out: openssl-src once stopped publishing the 3.5
-line, and the OpenSSL it built went on being 3.5.4 while 70 published CVEs
-affected it.
+ThinkTerm builds OpenSSL (deps/openssl-src), libssh (deps/libssh-rs-sys) and the
+tailscale-rs crates (deps/tailscale-rs) from source it carries itself. Upstream
+fixes security bugs in new releases, and nothing else tells us one is out:
+openssl-src once stopped publishing the 3.5 line, and the OpenSSL it built went
+on being 3.5.4 while 70 published CVEs affected it.
 
-Each is compared with the newest MAJOR.MINOR.* tag of its upstream repository
-on GitHub (pre-releases have a suffix and do not count). Prints a GitHub
-Actions ::warning:: for each one behind and exits 0, or 1 with --strict. A
-version this script cannot read counts as behind. A check that cannot reach
-GitHub says so and never fails.
+OpenSSL and libssh are compared with the newest MAJOR.MINOR.* tag of their
+upstream repository on GitHub: the series they are kept on. tailscale-rs is
+compared with the newest release of the `tailscale` crate in the crates.io
+index, as its copies come from there. Pre-releases do not count. Prints a
+GitHub Actions ::warning:: for each one behind and exits 0, or 1 with --strict.
+A version this script cannot read counts as behind. A check that cannot reach
+GitHub or crates.io says so and never fails.
 
 Usage: python3 ci/check-vendored-versions.py [--strict]
 The GITHUB_TOKEN environment variable, when set, is sent to the GitHub API.
@@ -58,11 +60,12 @@ def libssh_version():
     return tuple(int(part) for part in match.groups())
 
 
-# name, where it lives, how to read its version, upstream repository, tag prefix
-LIBRARIES = [
-    ("OpenSSL", "deps/openssl-src", openssl_version, "openssl/openssl", "openssl-"),
-    ("libssh", "deps/libssh-rs-sys", libssh_version, "libssh/libssh-mirror", "libssh-"),
-]
+def tailscale_version():
+    """The version of the vendored `tailscale` crate, which the other copied
+    crates share (PATCHES.txt)."""
+    text = (ROOT / "deps/tailscale-rs/tailscale/Cargo.toml").read_text()
+    match = re.search(r'^version = "(\d+)\.(\d+)\.(\d+)"', text, re.M)
+    return tuple(int(part) for part in match.groups())
 
 
 def tag_names(repository, prefix):
@@ -84,10 +87,59 @@ def newest_in_series(names, prefix, major, minor):
     return (major, minor, max(patches)) if patches else None
 
 
+def github_series(repository, prefix):
+    """Where it looks, and a function giving the newest release of `current`'s
+    MAJOR.MINOR series among the tags of `repository` and how to say what was
+    compared with."""
+
+    def newest(current):
+        series = f"{current[0]}.{current[1]}"
+        names = tag_names(repository, f"{prefix}{series}.")
+        found = newest_in_series(names, prefix, current[0], current[1])
+        if found is None:
+            raise LookupError(f"no {series}.x release tag")
+        return found, f"the newest {series}.x release"
+
+    return f"{repository} on GitHub", newest
+
+
+def crates_index(crate):
+    """Where it looks, and a function giving the newest release of `crate` in the
+    crates.io sparse index, not yanked and not a pre-release, and how to say what
+    was compared with."""
+
+    def newest(_current):
+        request = urllib.request.Request(
+            f"https://index.crates.io/{crate[:2]}/{crate[2:4]}/{crate}",
+            headers={"User-Agent": "thinkterm-ci"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            entries = [json.loads(line) for line in response.read().decode().splitlines() if line]
+        versions = [
+            tuple(int(part) for part in entry["vers"].split("."))
+            for entry in entries
+            if not entry.get("yanked") and re.fullmatch(r"\d+\.\d+\.\d+", entry["vers"])
+        ]
+        if not versions:
+            raise LookupError(f"no release of the {crate} crate")
+        return max(versions), f"the newest release of the {crate} crate"
+
+    return "the crates.io index", newest
+
+
+# name, where it lives, how to read its version, where upstream's newest is
+# looked for and how
+LIBRARIES = [
+    ("OpenSSL", "deps/openssl-src", openssl_version, github_series("openssl/openssl", "openssl-")),
+    ("libssh", "deps/libssh-rs-sys", libssh_version, github_series("libssh/libssh-mirror", "libssh-")),
+    ("tailscale-rs", "deps/tailscale-rs", tailscale_version, crates_index("tailscale")),
+]
+
+
 def main():
     strict = "--strict" in sys.argv[1:]
     behind = 0
-    for name, path, read_version, repository, prefix in LIBRARIES:
+    for name, path, read_version, (source, find_newest) in LIBRARIES:
         try:
             current = read_version()
         except Exception as err:  # a layout this script does not know: say so
@@ -95,30 +147,25 @@ def main():
             behind += 1
             continue
         shown = ".".join(map(str, current))
-        series = f"{current[0]}.{current[1]}"
         try:
-            names = tag_names(repository, f"{prefix}{series}.")
-        except Exception as err:  # the network, rate limits: say so, do not fail
-            print(annotation(f"::warning::could not check {name} ({path}) against {repository}: {err}"))
-            continue
-        newest = newest_in_series(names, prefix, current[0], current[1])
-        if newest is None:
+            newest, compared = find_newest(current)
+        except Exception as err:  # the network, rate limits, no release: say so, do not fail
             print(
                 annotation(
-                    f"::warning::{repository} has no {series}.x release tag; "
-                    f"{name} {shown} in {path} was not checked"
+                    f"::warning::could not check {name} {shown} in {path} against {source}: {err}"
                 )
             )
-        elif newest > current:
+            continue
+        if newest > current:
             behind += 1
             print(
                 annotation(
                     f"::warning::{name} in {path} is {shown}; {'.'.join(map(str, newest))} is out. "
-                    f"Patch releases carry security fixes: update it as {path}/PATCHES.txt says."
+                    f"New releases carry security fixes: update it as {path}/PATCHES.txt says."
                 )
             )
         else:
-            print(f"{name} {shown} in {path} is the newest {series}.x release.")
+            print(f"{name} {shown} in {path} is {compared}.")
     return 1 if strict and behind else 0
 
 
