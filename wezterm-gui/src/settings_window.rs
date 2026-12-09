@@ -2464,8 +2464,7 @@ enum SettingsAction {
     OpenLatestRelease,
     OpenReleasesIndex,
     OpenSourceRepository,
-    OpenThirdPartyNotices,
-    OpenPrivacyPolicy,
+    ReportProblem,
     OpenDataFolder,
     ExportBackup,
     ImportBackup,
@@ -3817,6 +3816,44 @@ fn parse_vmmap_size(token: &str) -> Option<u64> {
         .parse::<f64>()
         .ok()
         .map(|value| (value * multiplier).round() as u64)
+}
+
+/// The repository's bug form, `version` in its "ThinkTerm version" field
+/// (the form's `version` id, `.github/ISSUE_TEMPLATE/bug.yml`).
+fn problem_report_url_for(version: &str) -> String {
+    let mut url = url::Url::parse(&format!("{}/issues/new", crate::update::REPO_URL))
+        .expect("the repository URL is a URL");
+    url.query_pairs_mut()
+        .append_pair("template", "bug.yml")
+        .append_pair("version", version);
+    url.to_string()
+}
+
+#[cfg(test)]
+mod problem_report_tests {
+    use super::problem_report_url_for;
+
+    #[test]
+    fn the_report_opens_the_bug_form_with_the_version_filled_in() {
+        let url = url::Url::parse(&problem_report_url_for(
+            "ThinkTerm 1.2.3\nBuild: 1.2.3\nTarget: x86_64-unknown-linux-gnu\nOS: linux",
+        ))
+        .unwrap();
+        assert!(url.as_str().starts_with(crate::update::REPO_URL));
+        assert_eq!(url.path().rsplit('/').next(), Some("new"));
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("template".to_string(), "bug.yml".to_string()),
+                (
+                    "version".to_string(),
+                    "ThinkTerm 1.2.3\nBuild: 1.2.3\nTarget: x86_64-unknown-linux-gnu\nOS: linux"
+                        .to_string()
+                ),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8609,19 +8646,9 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 wezterm_open_url::open_url(crate::update::REPO_URL);
             }
-            SettingsAction::OpenThirdPartyNotices => {
+            SettingsAction::ReportProblem => {
                 self.ui.open_dropdown = None;
-                wezterm_open_url::open_url(&format!(
-                    "{}/blob/main/NOTICE",
-                    crate::update::REPO_URL
-                ));
-            }
-            SettingsAction::OpenPrivacyPolicy => {
-                self.ui.open_dropdown = None;
-                wezterm_open_url::open_url(&format!(
-                    "{}/blob/main/PRIVACY.md",
-                    crate::update::REPO_URL
-                ));
+                wezterm_open_url::open_url(&self.problem_report_url());
             }
             SettingsAction::OpenDataFolder => {
                 self.ui.open_dropdown = None;
@@ -19275,33 +19302,20 @@ impl SettingsWindow {
             self.paint_compact_row(layers, tx, row_y, tw, label, value, index > 0)?;
         }
 
-        // Everything outbound sits in one wrapping row along the bottom
-        // rather than as a button per row, which is five cards' worth of
-        // chrome for five links.
+        // What leads out, in one row along the bottom. Release notes are the
+        // Updates page's.
         let buttons = [
             (
                 crate::i18n::tr("settings-about-source"),
                 SettingsAction::OpenSourceRepository,
             ),
             (
-                crate::i18n::tr("settings-about-release-notes"),
-                SettingsAction::OpenReleasesIndex,
-            ),
-            (
-                crate::i18n::tr("settings-about-config-file"),
-                SettingsAction::OpenThinkTermConfigFile,
-            ),
-            (
                 crate::i18n::tr("settings-about-data-folder"),
                 SettingsAction::OpenDataFolder,
             ),
             (
-                crate::i18n::tr("settings-about-notices"),
-                SettingsAction::OpenThirdPartyNotices,
-            ),
-            (
-                crate::i18n::tr("settings-about-privacy"),
-                SettingsAction::OpenPrivacyPolicy,
+                crate::i18n::tr("settings-about-report-problem"),
+                SettingsAction::ReportProblem,
             ),
         ];
         let button_y = card_y + card_height + gap;
@@ -19346,6 +19360,21 @@ impl SettingsWindow {
             (logo_top + logo_height + logo_margin).max(self.content_bottom()),
         );
         Ok(())
+    }
+
+    /// The repository's bug form with its version field filled in: the
+    /// version, build and platform, and nothing that names the user or
+    /// their folders, which Copy Info does. The form opens in the browser,
+    /// so nothing goes anywhere until the user sends it.
+    fn problem_report_url(&self) -> String {
+        let version = [
+            format!("ThinkTerm {}", self.running_version_label()),
+            format!("Build: {}", config::wezterm_version()),
+            format!("Target: {}", config::wezterm_target_triple()),
+            format!("OS: {}", std::env::consts::OS),
+        ]
+        .join("\n");
+        problem_report_url_for(&version)
     }
 
     /// The block the About page's Copy button puts on the clipboard: what a

@@ -1301,15 +1301,12 @@ settings-update-manual-note = ThinkTerm never installs an update on its own.
 settings-about-version-line = Version { $version }
 settings-about-copy = Copy Info
 settings-about-copied = Copied
+settings-about-report-problem = Report a Problem
 settings-about-version = Version
 settings-about-build = Build
 settings-about-platform = Platform
 settings-about-source = Source Code
-settings-about-release-notes = Release Notes
 settings-about-license = License
-settings-about-notices = Notices
-settings-about-privacy = Privacy
-settings-about-config-file = Config File
 settings-about-data-folder = Data Folder
 # --- Sidebar ---------------------------------------------------------------
 settings-section-sidebar = Sidebar & Plugins

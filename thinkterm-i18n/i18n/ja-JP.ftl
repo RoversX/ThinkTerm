@@ -1259,15 +1259,12 @@ settings-update-manual-note = ThinkTerm が自動でアップデートをイン�
 settings-about-version-line = バージョン { $version }
 settings-about-copy = 情報をコピー
 settings-about-copied = コピーしました
+settings-about-report-problem = 問題を報告
 settings-about-version = バージョン
 settings-about-build = ビルド
 settings-about-platform = プラットフォーム
 settings-about-source = ソースコード
-settings-about-release-notes = リリースノート
 settings-about-license = ライセンス
-settings-about-notices = 表記
-settings-about-privacy = プライバシー
-settings-about-config-file = 設定ファイル
 settings-about-data-folder = データフォルダ
 # --- サイドバー ------------------------------------------------------------
 settings-section-sidebar = サイドバーとプラグイン

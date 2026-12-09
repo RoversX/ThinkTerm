@@ -1259,15 +1259,12 @@ settings-update-manual-note = ThinkTerm 不会自行安装更新。
 settings-about-version-line = 版本 { $version }
 settings-about-copy = 复制信息
 settings-about-copied = 已复制
+settings-about-report-problem = 反馈问题
 settings-about-version = 版本
 settings-about-build = 构建
 settings-about-platform = 平台
 settings-about-source = 源代码
-settings-about-release-notes = 发布说明
 settings-about-license = 许可证
-settings-about-notices = 第三方声明
-settings-about-privacy = 隐私
-settings-about-config-file = 配置文件
 settings-about-data-folder = 数据目录
 # --- 侧栏 ------------------------------------------------------------------
 settings-section-sidebar = 侧栏与插件
