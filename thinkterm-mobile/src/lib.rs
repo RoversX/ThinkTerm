@@ -829,7 +829,7 @@ impl Core {
     }
 
     /// The server status page is on show: the host says what it is doing
-    /// every `interval` seconds (5 or 7), published as "monitor"
+    /// every `interval` seconds (3, 5 or 7), published as "monitor"
     /// (`monitor::Snapshot`), until `monitor_stop`. Read-only commands on
     /// a channel beside the terminal's; nothing is installed on the host.
     /// Asked again with another interval, the charts are kept.

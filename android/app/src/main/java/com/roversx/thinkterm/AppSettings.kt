@@ -15,7 +15,7 @@ import kotlin.reflect.KProperty
 class AppSettings private constructor(private val prefs: SharedPreferences) {
     companion object {
         const val DEFAULT_MONITOR_INTERVAL = 5
-        val MONITOR_INTERVALS = listOf(DEFAULT_MONITOR_INTERVAL, 7)
+        val MONITOR_INTERVALS = listOf(3, DEFAULT_MONITOR_INTERVAL, 7)
         @Volatile private var instance: AppSettings? = null
 
         fun get(context: Context): AppSettings = instance ?: synchronized(this) {
@@ -133,7 +133,7 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     var keepSessionInBackground by pref("conn.background", true) { Sessions.connectionsChanged() }
     /// A connected computer's menu offers its Server Status page.
     var serverStatus by pref("monitor.enabled", true)
-    /// The Server Status page's seconds between samples (5 or 7), and
+    /// The Server Status page's seconds between samples (3, 5 or 7), and
     /// how its process list is sorted ("cpu" or "memory").
     var monitorInterval by pref("monitor.interval", DEFAULT_MONITOR_INTERVAL)
     init {

@@ -1,18 +1,17 @@
 # Server Status on the phone
 
 A connected computer's menu on the phone (the dots beside its name, where
-Disconnect is) opens Server Status: what the computer is doing, every five
-or seven seconds, on cards: the processors (each core split into user, system,
-steal, I/O wait and nice time), the load over the last hour, memory and swap,
-the network with the main interface's address, the disks and how full they
-are, NVIDIA GPUs (use, memory, fan, temperature, power and the programs on
+Disconnect is) opens Server Status: what the computer is doing, every three,
+five or seven seconds, on cards: the processors (each core split into user,
+system, steal, I/O wait and nice time), the load over the last hour, memory and
+swap, the network with the main interface's address, the disks and how full
+they are, NVIDIA GPUs (use, memory, fan, temperature, power and the programs on
 them) and temperature sensors where the computer has them, and a table of its
 busiest programs with who runs them. The default refresh interval is five
-seconds. It works on Linux and macOS computers.
-Settings › Connection turns the menu item off. A tap on a card's title folds
-it to that title and one figure (the processor's use, the network's rates),
-and the next opens it; the program table starts folded. What is folded is kept
-for every computer.
+seconds. It works on Linux and macOS computers. Settings › Connection turns the
+menu item off. A tap on a card's title folds it to that title and one figure
+(the processor's use, the network's rates), and the next opens it; the program
+table starts folded. What is folded is kept for every computer.
 
 ## How it reads the computer
 

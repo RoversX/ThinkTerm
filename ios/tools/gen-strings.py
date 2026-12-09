@@ -711,6 +711,8 @@ EXTRA = {
     "monitor.ago.m": ["%d min ago", "%d 分钟前", "%d分前", "il y a %d min", "vor %d Min."],
     "monitor.now": ["Now", "现在", "現在", "Maintenant", "Jetzt"],
     "monitor.folded": ["Collapsed", "已收起", "折りたたみ", "Replié", "Eingeklappt"],
+    "monitor.memory.label": ["Memory", "内存", "メモリ", "Mémoire", "Arbeitsspeicher"],
+    "monitor.uptime": ["Uptime", "已运行", "稼働時間", "Allumé depuis", "Laufzeit"],
 }
 
 

@@ -534,7 +534,9 @@
     "monitor.ago.s": "vor %d s",
     "monitor.ago.m": "vor %d Min.",
     "monitor.now": "Jetzt",
-    "monitor.folded": "Eingeklappt"
+    "monitor.folded": "Eingeklappt",
+    "monitor.memory.label": "Arbeitsspeicher",
+    "monitor.uptime": "Laufzeit"
   },
   "en-US": {
     "about.build": "Build",
@@ -1071,7 +1073,9 @@
     "monitor.ago.s": "%ds ago",
     "monitor.ago.m": "%d min ago",
     "monitor.now": "Now",
-    "monitor.folded": "Collapsed"
+    "monitor.folded": "Collapsed",
+    "monitor.memory.label": "Memory",
+    "monitor.uptime": "Uptime"
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -1608,7 +1612,9 @@
     "monitor.ago.s": "il y a %d s",
     "monitor.ago.m": "il y a %d min",
     "monitor.now": "Maintenant",
-    "monitor.folded": "Replié"
+    "monitor.folded": "Replié",
+    "monitor.memory.label": "Mémoire",
+    "monitor.uptime": "Allumé depuis"
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -2145,7 +2151,9 @@
     "monitor.ago.s": "%d秒前",
     "monitor.ago.m": "%d分前",
     "monitor.now": "現在",
-    "monitor.folded": "折りたたみ"
+    "monitor.folded": "折りたたみ",
+    "monitor.memory.label": "メモリ",
+    "monitor.uptime": "稼働時間"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -2682,6 +2690,8 @@
     "monitor.ago.s": "%d 秒前",
     "monitor.ago.m": "%d 分钟前",
     "monitor.now": "现在",
-    "monitor.folded": "已收起"
+    "monitor.folded": "已收起",
+    "monitor.memory.label": "内存",
+    "monitor.uptime": "已运行"
   }
 }

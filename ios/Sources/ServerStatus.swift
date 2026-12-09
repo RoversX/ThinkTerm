@@ -2,7 +2,7 @@ import SwiftUI
 import Charts
 
 private let defaultMonitorInterval = 5
-private let monitorIntervals = [defaultMonitorInterval, 7]
+private let monitorIntervals = [3, defaultMonitorInterval, 7]
 
 // MARK: - What the core publishes ("monitor", "monitor_processes")
 
@@ -248,7 +248,6 @@ private enum Ink {
     static let card = dynamic(light: 0xFFFFFF, dark: 0x1C1C1E)
     /// What is not in use: a pill off, a ring's rest, a bar's track.
     static let off = dynamic(light: 0xE5E5EA, dark: 0x3A3A3C)
-    static let chip = dynamic(light: 0xFFFFFF, dark: 0x1C1C1E)
     static let good = Color(hex: 0x22C55E)
     static let serious = Color(hex: 0xF59E0B)
     static let critical = Color(hex: 0xEF4444)
@@ -370,8 +369,12 @@ struct ServerStatusPage: View {
                 HostHead(snapshot: snapshot, hostName: hostName)
                 StateNote(snapshot: snapshot) { start() }
                 if let snapshot, let now = snapshot.now {
-                    if let cpu = now.cpu {
-                        CPUCard(cpu: cpu, system: snapshot.system, temp: now.temps.first { $0.name == "CPU" }?.celsius)
+                    // Shares and rates need a second sample: till it comes,
+                    // their cards stand ready with dashes, so the page does
+                    // not jump down when they fill.
+                    let pending = snapshot.history.t.isEmpty
+                    if now.cpu != nil || pending {
+                        CPUCard(cpu: now.cpu, system: snapshot.system, temp: now.temps.first { $0.name == "CPU" }?.celsius)
                     }
                     if let load = now.load, !snapshot.load_history.t.isEmpty {
                         LoadCard(load: load, snapshot: snapshot, cores: snapshot.system?.cores ?? 0)
@@ -382,8 +385,8 @@ struct ServerStatusPage: View {
                     if let memory = now.memory {
                         MemoryCard(memory: memory)
                     }
-                    if let network = now.network {
-                        NetworkCard(network: network, snapshot: snapshot)
+                    if now.network != nil || pending {
+                        NetworkCard(network: now.network, snapshot: snapshot)
                     }
                     if let disk = now.disk {
                         DiskCard(disk: disk, snapshot: snapshot)
@@ -510,33 +513,14 @@ private struct HostHead: View {
                                 // The mark's colour, lighter on the black.
                                 UIColor(traits.userInterfaceStyle == .dark ? brand.mix(with: .white, by: 0.4) : brand.mix(with: .black, by: 0.1))
                             }))
-                            .lineLimit(1)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(brand.opacity(0.18)))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer(minLength: 0)
             }
-            if let now = snapshot?.now, let system {
-                // One line of chips, the connection's first; one too many
-                // for the width scrolls rather than wraps.
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        LiveChip(snapshot: snapshot)
-                        Fact(symbol: "cpu", text: tr("monitor.cores", system.cores))
-                        if let memory = now.memory {
-                            Fact(symbol: "memorychip", text: MonitorFormat.memory(memory.total))
-                        }
-                        if let uptime = now.uptime {
-                            Fact(symbol: "power", text: MonitorFormat.duration(uptime))
-                        }
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            if let snapshot, let now = snapshot.now, let system {
+                Facts(snapshot: snapshot, system: system, now: now)
                 if let container = system.container {
                     Label(tr("monitor.container", container), systemImage: "shippingbox")
                         .font(.footnote)
@@ -549,40 +533,79 @@ private struct HostHead: View {
     }
 }
 
-private struct Fact: View {
-    let symbol: String
-    let text: String
+/// What the computer is, a name over each figure, two to a row: how
+/// quickly it answers, its processors, its memory, how long it has been
+/// up. One to a row at the largest text sizes, and a figure too long for
+/// its column goes on to a second line, so none is cut short.
+private struct Facts: View {
+    let snapshot: MonitorSnapshot
+    let system: MonitorSystem
+    let now: MonitorNow
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    private enum Figure {
+        case latency
+        case text(String)
+    }
+
+    private var facts: [(String, Figure)] {
+        var facts: [(String, Figure)] = [
+            (tr("monitor.latency.label"), .latency),
+            (tr("monitor.cores.label"), .text("\(system.cores)")),
+        ]
+        if let memory = now.memory { facts.append((tr("monitor.memory.label"), .text(MonitorFormat.memory(memory.total)))) }
+        if let uptime = now.uptime { facts.append((tr("monitor.uptime"), .text(MonitorFormat.duration(uptime)))) }
+        return facts
+    }
 
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol).imageScale(.small)
-            Text(text).monospacedDigit()
+        let facts = facts
+        let columns = textSize.isAccessibilitySize ? 1 : 2
+        Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 12) {
+            ForEach(Array(stride(from: 0, to: facts.count, by: columns)), id: \.self) { start in
+                GridRow {
+                    ForEach(start..<min(start + columns, facts.count), id: \.self) { i in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(facts[i].0)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            switch facts[i].1 {
+                            case .latency:
+                                Latency(snapshot: snapshot)
+                            case .text(let figure):
+                                Text(figure).monospacedDigit()
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(Ink.chip))
     }
 }
 
-/// How quickly the host answers, a chip as the facts beside it are: its
-/// dot green when quick, amber when slow, red when very slow, beating once
-/// with each sample; grey, "paused", while nothing comes.
-private struct LiveChip: View {
-    let snapshot: MonitorSnapshot?
+/// How quickly the host answers: a dot green when quick, amber when slow,
+/// red when very slow, beating once with each sample; grey, "paused",
+/// while nothing comes.
+private struct Latency: View {
+    let snapshot: MonitorSnapshot
 
     private var dot: Color {
-        guard snapshot?.state == "live" else { return Color.secondary.opacity(0.5) }
-        guard let ms = snapshot?.latency_ms else { return Ink.good }
+        guard snapshot.state == "live" else { return Color.secondary.opacity(0.5) }
+        guard let ms = snapshot.latency_ms else { return Ink.good }
         return ms < 100 ? Ink.good : ms < 300 ? Ink.serious : Ink.critical
     }
 
     var body: some View {
-        let live = snapshot?.state == "live"
-        HStack(spacing: 5) {
+        let live = snapshot.state == "live"
+        HStack(spacing: 6) {
             Circle()
                 .fill(dot)
                 .frame(width: 7, height: 7)
-                .keyframeAnimator(initialValue: 1.0, trigger: snapshot?.revision ?? 0) { dot, scale in
+                .keyframeAnimator(initialValue: 1.0, trigger: snapshot.revision) { dot, scale in
                     dot.scaleEffect(scale)
                 } keyframes: { _ in
                     KeyframeTrack {
@@ -590,15 +613,10 @@ private struct LiveChip: View {
                         CubicKeyframe(1.0, duration: 0.35)
                     }
                 }
-            Text(live ? (snapshot?.latency_ms.map { tr("monitor.ms", $0) } ?? tr("monitor.every", snapshot?.interval ?? defaultMonitorInterval)) : tr("monitor.paused"))
+            Text(live ? (snapshot.latency_ms.map { tr("monitor.ms", $0) } ?? tr("monitor.every", snapshot.interval)) : tr("monitor.paused"))
                 .foregroundStyle(live ? Color.primary : .secondary)
                 .monospacedDigit()
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(Ink.chip))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(tr("monitor.latency.label"))
     }
 }
 
@@ -844,7 +862,8 @@ private struct BigFigure: View {
 }
 
 private struct CPUCard: View {
-    let cpu: MonitorCPU
+    /// None till the first share comes.
+    let cpu: MonitorCPU?
     let system: MonitorSystem?
     let temp: Double?
     /// The host has had time stolen by its hypervisor since the page
@@ -853,7 +872,7 @@ private struct CPUCard: View {
     @State private var stealSeen = false
 
     var body: some View {
-        MonitorCard(symbol: "cpu", title: tr("monitor.cpu.usage"), tint: Ink.cpu, fold: "cpu", summary: String(format: "%.0f%%", cpu.total) + (temp.map { " · " + MonitorFormat.celsius($0) } ?? "")) {
+        MonitorCard(symbol: "cpu", title: tr("monitor.cpu.usage"), tint: Ink.cpu, fold: "cpu", summary: (cpu.map { String(format: "%.0f%%", $0.total) } ?? "–") + (temp.map { " · " + MonitorFormat.celsius($0) } ?? "")) {
             if let temp {
                 Text(MonitorFormat.celsius(temp))
                     .font(.subheadline)
@@ -862,7 +881,7 @@ private struct CPUCard: View {
             }
         } content: {
             HStack(alignment: .firstTextBaseline) {
-                BigFigure(value: cpu.total, text: String(format: "%.0f", cpu.total), unit: "%")
+                BigFigure(value: cpu?.total ?? 0, text: cpu.map { String(format: "%.0f", $0.total) } ?? "–", unit: "%")
                 Spacer(minLength: 8)
                 if let model = system?.cpu_model.nonEmpty {
                     Text(cpuLine(model))
@@ -872,14 +891,18 @@ private struct CPUCard: View {
                         .truncationMode(.middle)
                 }
             }
-            if cpu.cores.isEmpty {
+            if let cpu, !cpu.cores.isEmpty {
+                CoreRows(cores: cpu.cores, label: tr("monitor.cores", cpu.cores.count))
+            } else if let cpu {
                 CoreRows(cores: [[cpu.user, cpu.system, cpu.nice ?? 0, cpu.iowait ?? 0, cpu.steal ?? 0]], label: tr("monitor.cpu.usage"))
             } else {
-                CoreRows(cores: cpu.cores, label: tr("monitor.cores", cpu.cores.count))
+                // As many rows as there will be, all off.
+                let count = max(system?.cores ?? 1, 1)
+                CoreRows(cores: Array(repeating: [], count: count), label: tr("monitor.cores", count), pending: true)
             }
             Divider()
-            CPULegend(cpu: cpu, cores: system?.cores ?? cpu.cores.count, steal: stealSeen || (cpu.steal ?? 0) > 0)
-                .onChange(of: cpu.steal ?? 0) { _, steal in
+            CPULegend(cpu: cpu, cores: system?.cores ?? cpu?.cores.count ?? 0, steal: stealSeen || (cpu?.steal ?? 0) > 0)
+                .onChange(of: cpu?.steal ?? 0) { _, steal in
                     if steal > 0 { stealSeen = true }
                 }
         }
@@ -894,12 +917,23 @@ private struct CPUCard: View {
 /// The share of each kind of time, colour by colour, and the count of
 /// processors before them.
 private struct CPULegend: View {
-    let cpu: MonitorCPU
+    /// None till the first share comes: Linux's kinds, with dashes (a
+    /// Mac's share comes with its first sample).
+    let cpu: MonitorCPU?
     let cores: Int
     /// Steal is shown: none on a machine of its own, where it is always 0.
     let steal: Bool
 
     private var parts: [(String, Color?, String)] {
+        guard let cpu else {
+            return [
+                (tr("monitor.cores.label"), nil, cores > 0 ? "\(cores)" : "–"),
+                (tr("monitor.cpu.user"), Ink.user, "–"),
+                (tr("monitor.cpu.system"), Ink.system, "–"),
+                (tr("monitor.cpu.iowait"), Ink.iowait, "–"),
+                (tr("monitor.cpu.nice"), Ink.nice, "–"),
+            ]
+        }
         var parts: [(String, Color?, String)] = [
             (tr("monitor.cores.label"), nil, "\(cores)"),
             (tr("monitor.cpu.user"), Ink.user, MonitorFormat.percent(cpu.user)),
@@ -944,6 +978,8 @@ private struct CoreRows: View {
     /// What VoiceOver calls them: "8 cores", or the processor's use when
     /// the one row stands for all of it (macOS gives no core's own).
     let label: String
+    /// No shares yet: every pill off, a dash for each figure.
+    var pending = false
 
     private static let pitch: CGFloat = 16
 
@@ -972,15 +1008,17 @@ private struct CoreRows: View {
                     context.fill(Path(roundedRect: rect, cornerRadius: pill.width / 2), with: .color(kind.map { colors[$0] } ?? Ink.off))
                 }
                 let busy = min(core.reduce(0, +), 100)
-                let text = Text(String(format: "%.0f", busy)).font(.caption.monospacedDigit()).foregroundColor(.primary)
-                    + Text("%").font(.caption2).foregroundColor(.secondary)
+                let text = pending
+                    ? Text("–").font(.caption).foregroundColor(.secondary)
+                    : Text(String(format: "%.0f", busy)).font(.caption.monospacedDigit()).foregroundColor(.primary)
+                        + Text("%").font(.caption2).foregroundColor(.secondary)
                 context.draw(text, at: CGPoint(x: size.width, y: CGFloat(row) * Self.pitch + Self.pitch / 2), anchor: .trailing)
             }
         }
         .frame(height: CGFloat(cores.count) * Self.pitch)
         .accessibilityElement()
         .accessibilityLabel(label)
-        .accessibilityValue(cores.map { MonitorFormat.percent(min($0.reduce(0, +), 100)) }.joined(separator: ", "))
+        .accessibilityValue(pending ? "–" : cores.map { MonitorFormat.percent(min($0.reduce(0, +), 100)) }.joined(separator: ", "))
     }
 }
 
@@ -1184,13 +1222,15 @@ private struct Ring<Middle: View>: View {
 }
 
 private struct NetworkCard: View {
-    let network: MonitorNetwork
+    /// None till the first rates come.
+    let network: MonitorNetwork?
     let snapshot: MonitorSnapshot
 
     var body: some View {
         let history = snapshot.history
-        let primary = network.interfaces.first { $0.ip != nil } ?? network.interfaces.first
-        MonitorCard(symbol: "network", title: tr("monitor.network.title"), tint: Ink.network, fold: "network", summary: "↑ " + MonitorFormat.rate(network.tx) + "  ↓ " + MonitorFormat.rate(network.rx)) {
+        let interfaces = network?.interfaces ?? []
+        let primary = interfaces.first { $0.ip != nil } ?? interfaces.first
+        MonitorCard(symbol: "network", title: tr("monitor.network.title"), tint: Ink.network, fold: "network", summary: network.map { "↑ " + MonitorFormat.rate($0.tx) + "  ↓ " + MonitorFormat.rate($0.rx) } ?? "–") {
             EmptyView()
         } content: {
             if let primary {
@@ -1205,8 +1245,8 @@ private struct NetworkCard: View {
                 }
             }
             HStack(alignment: .top) {
-                Rate(symbol: "arrow.up.circle", color: Ink.network[0], label: tr("monitor.up"), value: network.tx)
-                Rate(symbol: "arrow.down.circle", color: Ink.networkSoft[0], label: tr("monitor.down"), value: network.rx)
+                Rate(symbol: "arrow.up.circle", color: Ink.network[0], label: tr("monitor.up"), value: network?.tx)
+                Rate(symbol: "arrow.down.circle", color: Ink.networkSoft[0], label: tr("monitor.down"), value: network?.rx)
             }
             RateBars(
                 snapshot: snapshot,
@@ -1216,9 +1256,9 @@ private struct NetworkCard: View {
                 lower: .init(label: tr("monitor.down"), mark: "↓", colors: Ink.networkSoft, values: history.rx),
                 height: 120
             )
-            if network.interfaces.count > 1 {
+            if interfaces.count > 1 {
                 VStack(spacing: 8) {
-                    ForEach(network.interfaces.filter { $0.id != primary?.id }) { nic in
+                    ForEach(interfaces.filter { $0.id != primary?.id }) { nic in
                         HStack {
                             Text(nic.name).font(.footnote.monospaced())
                             if let ip = nic.ip {
@@ -1243,7 +1283,8 @@ private struct Rate: View {
     let symbol: String
     let color: Color
     let label: String
-    let value: Double
+    /// None till the first rate comes: a dash.
+    let value: Double?
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -1252,10 +1293,10 @@ private struct Rate: View {
                 .foregroundStyle(color)
             VStack(alignment: .leading, spacing: 0) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
-                Text(MonitorFormat.rate(value))
+                Text(value.map(MonitorFormat.rate) ?? "–")
                     .font(.system(size: 22, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .contentTransition(.numericText(value: value))
+                    .contentTransition(.numericText(value: value ?? 0))
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
@@ -1935,11 +1976,14 @@ private struct RateBars: View {
                 }
                 .allowsHitTesting(false)
             }
+            // No chips over an empty chart: no scale yet to say.
             .overlay(alignment: .topLeading) {
-                chip(upper, selected.map(\.up) ?? topUp)
+                if !l.bars.isEmpty {
+                    chip(upper, selected.map(\.up) ?? topUp)
+                }
             }
             .overlay(alignment: .bottomLeading) {
-                if let lower {
+                if let lower, !l.bars.isEmpty {
                     chip(lower, selected.map(\.down) ?? topDown)
                 }
             }

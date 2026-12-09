@@ -17,7 +17,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,8 +33,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -420,7 +417,6 @@ private class Ink(private val dark: Boolean) {
     val card = pick(0xFFFFFFFF, 0xFF1C1C1E)
     /// What is not in use: a pill off, a ring's rest, a bar's track.
     val off = pick(0xFFE5E5EA, 0xFF3A3A3C)
-    val chip = pick(0xFFFFFFFF, 0xFF1C1C1E)
     val good = Color(0xFF22C55E)
     val serious = Color(0xFFF59E0B)
     val critical = Color(0xFFEF4444)
@@ -614,10 +610,11 @@ private fun StatusCards(
         trailing = {
             Box {
                 GlassTextButton(tr("monitor.seconds", interval)) { picking = true }
-                DropdownMenu(expanded = picking, onDismissRequest = { picking = false }) {
+                AppMenu(expanded = picking, onDismissRequest = { picking = false }) {
                     for (seconds in AppSettings.MONITOR_INTERVALS) {
-                        DropdownMenuItem(
-                            text = { Text(tr("monitor.seconds", seconds), fontWeight = if (seconds == interval) FontWeight.SemiBold else null) },
+                        AppMenuItem(
+                            text = { Text(tr("monitor.seconds", seconds)) },
+                            selected = seconds == interval,
                             onClick = {
                                 picking = false
                                 onInterval(seconds)
@@ -633,11 +630,15 @@ private fun StatusCards(
             StateNote(snapshot, onRetry)
             val now = snapshot?.now
             if (snapshot != null && now != null) {
-                now.cpu?.let { CpuCard(it, snapshot.system, now.temps.firstOrNull { t -> t.name == "CPU" }?.celsius, ink) }
+                // Shares and rates need a second sample: till it comes, their
+                // cards stand ready with dashes, so the page does not jump
+                // down when they fill.
+                val pending = snapshot.history.t.isEmpty()
+                if (now.cpu != null || pending) CpuCard(now.cpu, snapshot.system, now.temps.firstOrNull { t -> t.name == "CPU" }?.celsius, ink)
                 if (now.load != null && snapshot.loadHistory.t.isNotEmpty()) LoadCard(now.load, snapshot, snapshot.system?.cores ?: 0, ink)
                 if (now.gpus.isNotEmpty()) GpuCard(now.gpus, snapshot.system, ink)
                 now.memory?.let { MemoryCard(it, ink) }
-                now.network?.let { NetworkCard(it, snapshot, ink) }
+                if (now.network != null || pending) NetworkCard(now.network, snapshot, ink)
                 now.disk?.let { DiskCard(it, snapshot, ink) }
                 if (now.temps.isNotEmpty()) TempsCard(now.temps, ink)
                 ProcessesCard(model.serverMonitor, sort, { sort = it; settings.monitorSort = it }, ink, onRetryProcesses, onProcesses)
@@ -675,50 +676,60 @@ private fun HostHead(snapshot: MonitorSnapshot?, hostName: String, ink: Ink) {
                         color = if (colors.dark) androidx.compose.ui.graphics.lerp(brand, Color.White, 0.4f) else androidx.compose.ui.graphics.lerp(brand, Color.Black, 0.1f),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        modifier = Modifier.clip(CircleShape).background(brand.copy(alpha = 0.18f)).padding(horizontal = 10.dp, vertical = 4.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
         }
         val now = snapshot?.now
         if (now != null && system != null) {
-            // One line of chips, the connection's first; one too many for
-            // the width scrolls rather than wraps.
-            Row(
-                Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                LiveChip(snapshot, ink)
-                Fact("cpu", tr("monitor.cores", system.cores))
-                now.memory?.let { Fact("memory-stick", MonitorFormat.memory(it.total)) }
-                now.uptime?.let { Fact("power", MonitorFormat.duration(it)) }
-            }
+            Facts(snapshot, system, now, ink)
             system.container?.let { Text(tr("monitor.container", it), color = colors.secondary, fontSize = 13.sp) }
         }
     }
 }
 
+/// What the computer is, a name over each figure, two to a row: how
+/// quickly it answers, its processors, its memory, how long it has been up.
+/// One to a row at the largest text sizes, and a figure too long for its
+/// column goes on to a second line, so none is cut short.
 @Composable
-private fun Fact(icon: String, text: String) {
+private fun Facts(snapshot: MonitorSnapshot, system: MonitorSystem, now: MonitorNow, ink: Ink) {
     val colors = groupedColors()
-    val ink = Ink(colors.dark)
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clip(CircleShape).background(ink.chip).padding(horizontal = 8.dp, vertical = 4.dp)) {
-        DesktopIcon(icon, size = 13.dp, tint = colors.secondary)
-        Spacer(Modifier.width(3.dp))
-        Text(text, color = colors.secondary, fontSize = 12.sp, maxLines = 1)
+    // Each name and its figure; the latency's (null) is drawn with its dot.
+    val facts = buildList<Pair<String, String?>> {
+        add(tr("monitor.latency.label") to null)
+        add(tr("monitor.cores.label") to system.cores.toString())
+        now.memory?.let { add(tr("monitor.memory.label") to MonitorFormat.memory(it.total)) }
+        now.uptime?.let { add(tr("monitor.uptime") to MonitorFormat.duration(it)) }
+    }
+    val columns = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f) 1 else 2
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        for (start in facts.indices step columns) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                for (i in start until start + columns) {
+                    Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (i < facts.size) {
+                            val (name, figure) = facts[i]
+                            Text(name, color = colors.secondary, fontSize = 12.sp)
+                            if (figure == null) Latency(snapshot, ink) else Text(figure, color = colors.primary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-/// How quickly the host answers, a chip as the facts beside it are: its
-/// dot green when quick, amber when slow, red when very slow, beating once
-/// with each sample; grey, "paused", while nothing comes.
+/// How quickly the host answers: a dot green when quick, amber when slow,
+/// red when very slow, beating once with each sample; grey, "paused",
+/// while nothing comes.
 @Composable
-private fun LiveChip(snapshot: MonitorSnapshot?, ink: Ink) {
+private fun Latency(snapshot: MonitorSnapshot, ink: Ink) {
     val colors = groupedColors()
-    val live = snapshot?.state == "live"
-    val ms = snapshot?.latencyMs
+    val live = snapshot.state == "live"
+    val ms = snapshot.latencyMs
     val dot = when {
         !live -> colors.tertiary
         ms == null || ms < 100 -> ink.good
@@ -726,24 +737,20 @@ private fun LiveChip(snapshot: MonitorSnapshot?, ink: Ink) {
         else -> ink.critical
     }
     val beat = remember { Animatable(1f) }
-    LaunchedEffect(snapshot?.revision) {
+    LaunchedEffect(snapshot.revision) {
         if (live) {
             beat.snapTo(1.6f)
             beat.animateTo(1f, tween(350, easing = FastOutSlowInEasing))
         }
     }
-    Row(
-        Modifier.clip(CircleShape).background(ink.chip).padding(horizontal = 8.dp, vertical = 4.dp).semantics { contentDescription = tr("monitor.latency.label") },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(7.dp).scale(beat.value).clip(CircleShape).background(dot))
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(6.dp))
         Text(
             if (live) ms?.let { tr("monitor.ms", it) } ?: tr("monitor.every", snapshot.interval) else tr("monitor.paused"),
             color = if (live) colors.primary else colors.secondary,
-            fontSize = 12.sp,
-            maxLines = 1,
-            softWrap = false,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
         )
     }
 }
@@ -915,32 +922,33 @@ private fun Divider() = HorizontalDivider(thickness = 0.5.dp, color = groupedCol
 
 /// A large figure that rolls to each new value, its unit small beside it.
 @Composable
-private fun BigFigure(value: Double, unit: String) {
+private fun BigFigure(value: Double?, unit: String) {
     val colors = groupedColors()
-    val shown by animateFloatAsState(value.toFloat(), tween(350, easing = FastOutSlowInEasing), label = "figure")
+    val shown by animateFloatAsState((value ?: 0.0).toFloat(), tween(350, easing = FastOutSlowInEasing), label = "figure")
     Row {
-        Text(shown.roundToInt().toString(), color = colors.primary, fontSize = 40.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.alignByBaseline())
+        Text(if (value == null) "–" else shown.roundToInt().toString(), color = colors.primary, fontSize = 40.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.alignByBaseline())
         Spacer(Modifier.width(2.dp))
         Text(unit, color = colors.secondary, fontSize = 20.sp, modifier = Modifier.alignByBaseline())
     }
 }
 
+/// `cpu` is null till the first share comes.
 @Composable
-private fun CpuCard(cpu: MonitorCpu, system: MonitorSystem?, temp: Double?, ink: Ink) {
+private fun CpuCard(cpu: MonitorCpu?, system: MonitorSystem?, temp: Double?, ink: Ink) {
     val colors = groupedColors()
     // Time stolen by a hypervisor: a virtual machine's, shown once seen
     // rather than coming and going with each sample; never on a machine of
     // its own, where it is always 0. Kept here, not in the card's body, so
     // folding the card does not forget it.
     var stealSeen by remember { mutableStateOf(false) }
-    val stealNow = (cpu.steal ?: 0.0) > 0
+    val stealNow = (cpu?.steal ?: 0.0) > 0
     androidx.compose.runtime.SideEffect { if (stealNow) stealSeen = true }
-    val summary = "${cpu.total.roundToInt()}%" + (temp?.let { " · " + MonitorFormat.celsius(it) } ?: "")
+    val summary = (cpu?.let { "${it.total.roundToInt()}%" } ?: "–") + (temp?.let { " · " + MonitorFormat.celsius(it) } ?: "")
     MonitorCard("cpu", tr("monitor.cpu.usage"), ink.cpu, "cpu", summary, accessory = {
         temp?.let { Text(MonitorFormat.celsius(it), color = ink.cpu[0], fontSize = 14.sp) }
     }) {
         Row {
-            Box(Modifier.alignByBaseline()) { BigFigure(cpu.total, "%") }
+            Box(Modifier.alignByBaseline()) { BigFigure(cpu?.total, "%") }
             Spacer(Modifier.width(8.dp))
             val model = system?.cpuModel?.takeIf { it.isNotEmpty() }
             if (model != null) {
@@ -957,29 +965,39 @@ private fun CpuCard(cpu: MonitorCpu, system: MonitorSystem?, temp: Double?, ink:
                 )
             }
         }
-        if (cpu.cores.isEmpty()) {
+        if (cpu == null) {
+            // As many rows as there will be, all off.
+            val count = max(system?.cores ?: 1, 1)
+            CoreRows(List(count) { DoubleArray(0) }, tr("monitor.cores", count), ink, pending = true)
+        } else if (cpu.cores.isEmpty()) {
             CoreRows(listOf(doubleArrayOf(cpu.user, cpu.system, cpu.nice ?: 0.0, cpu.iowait ?: 0.0, cpu.steal ?: 0.0)), tr("monitor.cpu.usage"), ink)
         } else {
             CoreRows(cpu.cores, tr("monitor.cores", cpu.cores.size), ink)
         }
         Divider()
-        CpuLegend(cpu, system?.cores ?: cpu.cores.size, stealSeen || stealNow, ink)
+        CpuLegend(cpu, system?.cores ?: cpu?.cores?.size ?: 0, stealSeen || stealNow, ink)
     }
 }
 
 /// The share of each kind of time, colour by colour, and the count of
-/// processors before them.
+/// processors before them. Till the first share comes (`cpu` null),
+/// Linux's kinds with dashes: a Mac's share comes with its first sample.
 @Composable
-private fun CpuLegend(cpu: MonitorCpu, cores: Int, steal: Boolean, ink: Ink) {
+private fun CpuLegend(cpu: MonitorCpu?, cores: Int, steal: Boolean, ink: Ink) {
     val colors = groupedColors()
     val parts = mutableListOf<Triple<String, Color?, String>>(
-        Triple(tr("monitor.cores.label"), null, cores.toString()),
-        Triple(tr("monitor.cpu.user"), ink.kinds[0], MonitorFormat.percent(cpu.user)),
-        Triple(tr("monitor.cpu.system"), ink.kinds[1], MonitorFormat.percent(cpu.system)),
+        Triple(tr("monitor.cores.label"), null, if (cores > 0) cores.toString() else "–"),
+        Triple(tr("monitor.cpu.user"), ink.kinds[0], cpu?.let { MonitorFormat.percent(it.user) } ?: "–"),
+        Triple(tr("monitor.cpu.system"), ink.kinds[1], cpu?.let { MonitorFormat.percent(it.system) } ?: "–"),
     )
-    if (steal) cpu.steal?.let { parts += Triple(tr("monitor.cpu.steal"), ink.kinds[2], MonitorFormat.percent(it)) }
-    cpu.iowait?.let { parts += Triple(tr("monitor.cpu.iowait"), ink.kinds[3], MonitorFormat.percent(it)) }
-    cpu.nice?.let { parts += Triple(tr("monitor.cpu.nice"), ink.kinds[4], MonitorFormat.percent(it)) }
+    if (cpu == null) {
+        parts += Triple(tr("monitor.cpu.iowait"), ink.kinds[3], "–")
+        parts += Triple(tr("monitor.cpu.nice"), ink.kinds[4], "–")
+    } else {
+        if (steal) cpu.steal?.let { parts += Triple(tr("monitor.cpu.steal"), ink.kinds[2], MonitorFormat.percent(it)) }
+        cpu.iowait?.let { parts += Triple(tr("monitor.cpu.iowait"), ink.kinds[3], MonitorFormat.percent(it)) }
+        cpu.nice?.let { parts += Triple(tr("monitor.cpu.nice"), ink.kinds[4], MonitorFormat.percent(it)) }
+    }
     Row(Modifier.fillMaxWidth()) {
         for ((label, color, value) in parts) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1003,7 +1021,7 @@ private fun CpuLegend(cpu: MonitorCpu, cores: Int, steal: Boolean, ink: Ink) {
 /// processor's use when the one row stands for all of it (macOS gives no
 /// core's own).
 @Composable
-private fun CoreRows(cores: List<DoubleArray>, label: String, ink: Ink) {
+private fun CoreRows(cores: List<DoubleArray>, label: String, ink: Ink, pending: Boolean = false) {
     val colors = groupedColors()
     // A share's figure is one of 101: each laid out once, not again for
     // each core at each sample.
@@ -1013,7 +1031,7 @@ private fun CoreRows(cores: List<DoubleArray>, label: String, ink: Ink) {
     val pitch = 16.dp
     Canvas(
         Modifier.fillMaxWidth().height(pitch * cores.size).semantics {
-            contentDescription = label + ": " + cores.joinToString(", ") { MonitorFormat.percent(min(it.sum(), 100.0)) }
+            contentDescription = label + ": " + if (pending) "–" else cores.joinToString(", ") { MonitorFormat.percent(min(it.sum(), 100.0)) }
         },
     ) {
         val labelWidth = 38.dp.toPx()
@@ -1041,10 +1059,15 @@ private fun CoreRows(cores: List<DoubleArray>, label: String, ink: Ink) {
                     CornerRadius(pill.width / 2),
                 )
             }
+            // A dash for each figure till the shares come.
             val text = measurer.measure(
                 buildAnnotatedString {
-                    append(min(core.sum(), 100.0).roundToInt().toString())
-                    withStyle(unit) { append("%") }
+                    if (pending) {
+                        withStyle(unit) { append("–") }
+                    } else {
+                        append(min(core.sum(), 100.0).roundToInt().toString())
+                        withStyle(unit) { append("%") }
+                    }
                 },
                 figure,
             )
@@ -1214,12 +1237,14 @@ private fun Ring(parts: List<Pair<Float, List<Color>>>, width: Dp, ink: Ink, mod
     }
 }
 
+/// `network` is null till the first rates come.
 @Composable
-private fun NetworkCard(network: MonitorNetwork, snapshot: MonitorSnapshot, ink: Ink) {
+private fun NetworkCard(network: MonitorNetwork?, snapshot: MonitorSnapshot, ink: Ink) {
     val colors = groupedColors()
     val history = snapshot.history
-    val primary = network.interfaces.firstOrNull { it.ip != null } ?: network.interfaces.firstOrNull()
-    MonitorCard("network", tr("monitor.network.title"), ink.network, "network", "↑ " + MonitorFormat.rate(network.tx) + "  ↓ " + MonitorFormat.rate(network.rx)) {
+    val interfaces = network?.interfaces ?: emptyList()
+    val primary = interfaces.firstOrNull { it.ip != null } ?: interfaces.firstOrNull()
+    MonitorCard("network", tr("monitor.network.title"), ink.network, "network", network?.let { "↑ " + MonitorFormat.rate(it.tx) + "  ↓ " + MonitorFormat.rate(it.rx) } ?: "–") {
         if (primary != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 DesktopIcon(if (primary.name.startsWith("w")) "wifi" else "cable", size = 16.dp, tint = colors.secondary)
@@ -1229,8 +1254,8 @@ private fun NetworkCard(network: MonitorNetwork, snapshot: MonitorSnapshot, ink:
             }
         }
         Row {
-            Rate("circle-arrow-up", ink.network[0], tr("monitor.up"), network.tx, Modifier.weight(1f))
-            Rate("circle-arrow-down", ink.networkSoft[0], tr("monitor.down"), network.rx, Modifier.weight(1f))
+            Rate("circle-arrow-up", ink.network[0], tr("monitor.up"), network?.tx, Modifier.weight(1f))
+            Rate("circle-arrow-down", ink.networkSoft[0], tr("monitor.down"), network?.rx, Modifier.weight(1f))
         }
         RateBars(
             snapshot,
@@ -1240,7 +1265,7 @@ private fun NetworkCard(network: MonitorNetwork, snapshot: MonitorSnapshot, ink:
             120.dp,
             ink,
         )
-        val others = network.interfaces.filter { it !== primary }
+        val others = interfaces.filter { it !== primary }
         if (others.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (nic in others) {
@@ -1260,17 +1285,17 @@ private fun NetworkCard(network: MonitorNetwork, snapshot: MonitorSnapshot, ink:
 }
 
 /// A rate under its symbol, its colour the chart's; it rolls to each new
-/// value.
+/// value. A dash till the first comes (`value` null).
 @Composable
-private fun Rate(icon: String, color: Color, label: String, value: Double, modifier: Modifier = Modifier) {
+private fun Rate(icon: String, color: Color, label: String, value: Double?, modifier: Modifier = Modifier) {
     val colors = groupedColors()
-    val shown by animateFloatAsState(value.toFloat(), tween(350, easing = FastOutSlowInEasing), label = "rate")
+    val shown by animateFloatAsState((value ?: 0.0).toFloat(), tween(350, easing = FastOutSlowInEasing), label = "rate")
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         DesktopIcon(icon, size = 22.dp, tint = color)
         Spacer(Modifier.width(8.dp))
         Column {
             Text(label, color = colors.secondary, fontSize = 12.sp)
-            Text(MonitorFormat.rate(shown.toDouble()), color = colors.primary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(if (value == null) "–" else MonitorFormat.rate(shown.toDouble()), color = colors.primary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
 }
@@ -1874,8 +1899,11 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
                 drawRoundRect(series.colors.first().copy(alpha = 0.22f), at, Size(w, h), shape)
                 drawText(text, topLeft = Offset(at.x + padX, at.y + padY))
             }
-            chip(upper, selected?.up ?: max(peakUp, 1024.0), top = true)
-            if (lower != null) chip(lower, selected?.down ?: max(peakDown, 1024.0), top = false)
+            // No chips over an empty chart: no scale yet to say.
+            if (bars.isNotEmpty()) {
+                chip(upper, selected?.up ?: max(peakUp, 1024.0), top = true)
+                if (lower != null) chip(lower, selected?.down ?: max(peakDown, 1024.0), top = false)
+            }
         }
     }
 }

@@ -29,7 +29,7 @@ const LONG_STEP: f32 = 10.0;
 
 /// The seconds between samples a page may ask for.
 const DEFAULT_INTERVAL: u32 = 5;
-pub const INTERVALS: [u32; 2] = [DEFAULT_INTERVAL, 7];
+pub const INTERVALS: [u32; 3] = [3, DEFAULT_INTERVAL, 7];
 /// About how long one run of a script lasts before it ends by itself.
 const LIFETIME: u32 = 60;
 /// How far back the charts reach: about 90 samples, at most 5 minutes
@@ -1767,9 +1767,9 @@ mod tests {
 
     #[test]
     fn intervals_are_the_ones_offered_and_a_run_lasts_about_a_minute() {
-        assert_eq!(INTERVALS, [5, 7]);
+        assert_eq!(INTERVALS, [3, 5, 7]);
         assert_eq!(interval_of(60), 7);
-        for (asked, seconds, samples) in [(1, 5, 12), (2, 5, 12), (5, 5, 12), (7, 7, 9)] {
+        for (asked, seconds, samples) in [(1, 3, 20), (3, 3, 20), (4, 3, 20), (5, 5, 12), (6, 5, 12), (7, 7, 9)] {
             assert_eq!(interval_of(asked), seconds);
             assert!(stats_command(asked).ends_with(&format!(" sh {seconds} {samples}")));
             assert!(processes_command(asked, "").ends_with(&format!(" sh {seconds} {samples} ''")));
@@ -2091,7 +2091,7 @@ mod tests {
         let told = Arc::new(Told::default());
         let (link, mut rx) = crate::link::test_link_open();
         let mut monitor = Monitor::default();
-        monitor.start(2, Some(&link), &told);
+        monitor.start(5, Some(&link), &told);
         let asked = opened(&mut rx);
         assert_eq!(asked.len(), 1);
         assert!(asked[0].1.ends_with(" sh 5 12"));
@@ -2108,7 +2108,7 @@ mod tests {
 
         // The same again is no new channel.
         monitor.processes(true, "nginx", Some(&link), &told);
-        monitor.start(2, Some(&link), &told);
+        monitor.start(5, Some(&link), &told);
         assert!(opened(&mut rx).is_empty());
 
         // Lines of a channel no longer wanted are nobody's.
@@ -2129,7 +2129,7 @@ mod tests {
         assert_eq!(told.last("monitor")["state"], "failed");
         assert_eq!(told.last("monitor")["reason"], "refused");
         // Asked again, a failed page tries again.
-        monitor.start(2, Some(&link), &told);
+        monitor.start(5, Some(&link), &told);
         let again = opened(&mut rx);
         assert_eq!(again.len(), 2, "{again:?}");
         assert_eq!(again[0].1, "close");
@@ -2156,7 +2156,7 @@ mod tests {
         monitor.processes(true, "sshd", Some(&link), &told);
         assert!(opened(&mut rx).is_empty(), "nothing runs without the page");
         assert_eq!(told.last("monitor_processes")["state"], "waiting");
-        monitor.start(1, Some(&link), &told);
+        monitor.start(5, Some(&link), &told);
         let asked = opened(&mut rx);
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert!(asked[1].1.ends_with(" sh 5 12 'sshd'"));
