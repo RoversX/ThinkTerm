@@ -914,8 +914,8 @@ pub enum PreviewGlass {
 /// An Appearance tile's proportions in design pixels: the tile's width and
 /// height, and the window in it -- its left, top, width, height and corner
 /// radius -- the rest of the tile the desktop it stands on.
-pub const SETTINGS_TILE: (f32, f32) = (1195.0, 1053.0);
-pub const SETTINGS_TILE_WINDOW: (f32, f32, f32, f32, f32) = (128.0, 128.0, 952.0, 798.0, 103.0);
+pub const SETTINGS_TILE: (f32, f32) = (1195.0, 840.0);
+pub const SETTINGS_TILE_WINDOW: (f32, f32, f32, f32, f32) = (128.0, 112.0, 952.0, 616.0, 103.0);
 
 /// Where the small window sits in a tile `width` by `height` pixels: its
 /// left, top, width, height and corner radius, in whole pixels, so the

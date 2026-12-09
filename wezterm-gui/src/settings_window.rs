@@ -10328,15 +10328,69 @@ impl SettingsWindow {
                         current,
                     )?);
                 }
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Contrast,
-                    TileColor::Teal,
-                )?;
-                rows.add(this.paint_shades_row(layers, tx, rows.y, tw, rows.rule())?);
+                // How dark each area is, for the appearance in force: the
+                // one the window shows. The other keeps its own, set while
+                // it is the one in force.
+                let light = !this.palette().is_dark;
+                let appearance = this.native_settings.appearance.clone();
+                for sidebar in [true, false] {
+                    let (tx, tw) = this.paint_row_tile(
+                        layers,
+                        row_x,
+                        rows.y,
+                        row_width,
+                        if sidebar {
+                            SvgIcon::PanelLeft
+                        } else {
+                            SvgIcon::SquareTerminal
+                        },
+                        TileColor::Teal,
+                    )?;
+                    let current = if sidebar {
+                        appearance.sidebar_shade_in(light)
+                    } else {
+                        appearance.terminal_shade_in(light)
+                    };
+                    let options: Vec<(String, SettingsAction)> =
+                        crate::native_settings::NativeShade::ALL
+                            .iter()
+                            .map(|shade| {
+                                (
+                                    localized_shade_label(*shade),
+                                    if sidebar {
+                                        SettingsAction::SetSidebarShade(*shade, light)
+                                    } else {
+                                        SettingsAction::SetTerminalShade(*shade, light)
+                                    },
+                                )
+                            })
+                            .collect();
+                    let selected = crate::native_settings::NativeShade::ALL
+                        .iter()
+                        .position(|shade| *shade == current)
+                        .unwrap_or(0);
+                    let description = crate::i18n::tr(match (sidebar, light) {
+                        (true, true) => "settings-sidebar-shade-description-light",
+                        (true, false) => "settings-sidebar-shade-description-dark",
+                        (false, true) => "settings-terminal-shade-description-light",
+                        (false, false) => "settings-terminal-shade-description-dark",
+                    });
+                    rows.add(this.paint_segmented_setting_row(
+                        layers,
+                        tx,
+                        rows.y,
+                        tw,
+                        &crate::i18n::tr(if sidebar {
+                            "settings-sidebar-shade"
+                        } else {
+                            "settings-terminal-shade"
+                        }),
+                        &description,
+                        &options,
+                        selected,
+                        rows.rule(),
+                    )?);
+                }
             }
             let (tx, tw) = this.paint_row_tile(
                 layers,
@@ -20498,143 +20552,6 @@ impl SettingsWindow {
             segment_x += segment_width + gap;
         }
         Ok(())
-    }
-
-    /// The sidebars' and the terminal's shade on a see-through window, for
-    /// the light interface and the dark one: a small table on the right --
-    /// a column each, captioned, the one on show in the text's colour --
-    /// beside the row's name and explanation, as the other rows have them.
-    /// Returns how much taller than a row it is.
-    fn paint_shades_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        use crate::native_settings::NativeShade;
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-        let cell_height = self.metrics.cell_size.height as f32;
-        let control_height = self.ui_px(CONTROL_HEIGHT);
-        let rows = [
-            ("settings-shades-sidebar", true),
-            ("settings-shades-terminal", false),
-        ];
-        let labels: Vec<String> = rows.iter().map(|(key, _)| crate::i18n::tr(key)).collect();
-        let options_for = |light: bool, sidebar: bool| -> Vec<(String, SettingsAction)> {
-            NativeShade::ALL
-                .iter()
-                .map(|shade| {
-                    (
-                        localized_shade_label(*shade),
-                        if sidebar {
-                            SettingsAction::SetSidebarShade(*shade, light)
-                        } else {
-                            SettingsAction::SetTerminalShade(*shade, light)
-                        },
-                    )
-                })
-                .collect()
-        };
-
-        // The table: the rows' names, then two columns of controls.
-        let label_width = labels
-            .iter()
-            .map(|label| self.measure_text_width(&ui_font, label))
-            .fold(0.0, f32::max)
-            + self.ui_px(16.0);
-        let gap = self.ui_px(12.0);
-        let natural = self.segmented_control_natural_width(&options_for(true, true));
-        let column = natural
-            .min(((width * 0.62 - label_width - gap) / 2.0).max(self.ui_px(120.0)))
-            .floor();
-        let table_width = label_width + column * 2.0 + gap;
-        let table_x = x + width - table_width;
-        let columns_x = table_x + label_width;
-
-        // The row's name and explanation, left of it.
-        let text_width = (table_x - x - self.ui_px(24.0)).max(width * 0.3);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-shades"),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-shades-description"),
-            text_width,
-        )?;
-        let text_bottom = self.settings_row_description_y(y) + cell_height + extra;
-
-        let on_show_light = !palette.is_dark;
-        for (index, light) in [true, false].iter().copied().enumerate() {
-            let caption = crate::i18n::tr(if light {
-                "settings-shade-appearance-light"
-            } else {
-                "settings-shade-appearance-dark"
-            });
-            let caption_width = self.measure_text_width(&body_font, &caption).min(column);
-            self.draw_text(
-                layers,
-                &body_font,
-                columns_x + (column + gap) * index as f32 + (column - caption_width) / 2.0,
-                y,
-                &caption,
-                if light == on_show_light {
-                    palette.text
-                } else {
-                    palette.muted_text
-                },
-                column,
-            )?;
-        }
-        let mut row_y = y + cell_height + self.ui_px(10.0);
-        let appearance = self.native_settings.appearance.clone();
-        for ((_, sidebar), label) in rows.iter().zip(labels.iter()) {
-            self.draw_text(
-                layers,
-                &ui_font,
-                table_x,
-                self.control_text_y(row_y, control_height),
-                label,
-                palette.secondary_text,
-                label_width,
-            )?;
-            for (index, light) in [true, false].iter().copied().enumerate() {
-                let current = if *sidebar {
-                    appearance.sidebar_shade_in(light)
-                } else {
-                    appearance.terminal_shade_in(light)
-                };
-                let selected = NativeShade::ALL
-                    .iter()
-                    .position(|shade| *shade == current)
-                    .unwrap_or(0);
-                self.paint_segmented_control(
-                    layers,
-                    columns_x + (column + gap) * index as f32,
-                    row_y,
-                    column,
-                    &options_for(light, *sidebar),
-                    selected,
-                )?;
-            }
-            row_y += control_height + self.ui_px(8.0);
-        }
-        let bottom = text_bottom.max(row_y - self.ui_px(8.0));
-        Ok((bottom + self.ui_px(6.0) - (y + self.settings_row_visual_height())).max(0.0))
     }
 
     /// The window's opacity: a slider from `WINDOW_OPACITY_LEAST` to opaque
