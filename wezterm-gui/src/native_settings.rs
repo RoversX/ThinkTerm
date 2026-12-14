@@ -3269,6 +3269,7 @@ pub(crate) fn effective_color_scheme(
             .effective_appearance(system_appearance()),
         config.color_scheme.as_deref(),
         config.colors.is_some(),
+        config.colors.as_ref().and_then(|c| c.background),
     )
 }
 
@@ -3280,6 +3281,7 @@ fn resolve_color_scheme(
     appearance: Appearance,
     config_scheme: Option<&str>,
     config_has_inline_colors: bool,
+    config_inline_background: Option<config::RgbaColor>,
 ) -> Option<String> {
     if let Some(picked) = picked {
         return Some(picked.to_string());
@@ -3293,16 +3295,38 @@ fn resolve_color_scheme(
         Some(name) => name != config::MACOS_DEFAULT_COLOR_SCHEME,
         None => config_has_inline_colors,
     };
-    if chosen_in_the_file {
-        return None;
-    }
     match appearance {
         Appearance::Light | Appearance::LightHighContrast => {
+            if chosen_in_the_file {
+                return None;
+            }
             Some(config::MACOS_LIGHT_COLOR_SCHEME.to_string())
         }
-        // The configuration's own default is already the dark one; leaving it
-        // alone keeps the file in charge of everything it can be.
-        Appearance::Dark | Appearance::DarkHighContrast => None,
+        // A scheme the file names is in force and stays, macOS's fill of the
+        // dark default included: that fill only reaches a file that sets no
+        // colour at all, and its foreground is #ffffff rather than Grey70.
+        Appearance::Dark | Appearance::DarkHighContrast if config_scheme.is_some() => None,
+        // Nothing named. The terminal then falls back to WezTerm's own
+        // palette, whose foreground is Grey70. A theme that dims its secondary
+        // text towards that grey -- omp paints its thinking text `#cccccc`
+        // against a default-foreground body -- then reads as one colour, and
+        // brighter at that. Ship a dark scheme that lifts the foreground only.
+        // A file with inline `colors` lands here too, on every platform:
+        // inline colours veto the macOS fill, and they overlay a scheme rather
+        // than replace it, so a colour the user did choose still wins while
+        // the slots they left alone stop being Grey70.
+        // A light inline background is the one case the dark scheme cannot
+        // serve: its foreground is near-white, so it is handed back untouched
+        // instead -- the user chose that ground, and the scheme they get is
+        // theirs to name.
+        Appearance::Dark | Appearance::DarkHighContrast => {
+            if config_inline_background
+                .is_some_and(|background| config::is_light_terminal_background(*background))
+            {
+                return None;
+            }
+            Some(config::THINKTERM_DARK_COLOR_SCHEME.to_string())
+        }
     }
 }
 
@@ -5195,7 +5219,7 @@ mod tests {
         appearance: Appearance,
         config_scheme: Option<&str>,
     ) -> Option<String> {
-        resolve_color_scheme(picked, mode, appearance, config_scheme, false)
+        resolve_color_scheme(picked, mode, appearance, config_scheme, false, None)
     }
 
     /// The interface's side and the terminal's colours are one decision.
@@ -5214,8 +5238,9 @@ mod tests {
         );
     }
 
-    /// Dark hands the question back to the configuration, whose own default is
-    /// already the dark one. Nothing to override.
+    /// Dark hands the question back to the configuration when the file already
+    /// names a scheme: macOS fills the dark Apple scheme in there, and that is
+    /// the dark design. Nothing to override.
     #[test]
     fn a_dark_interface_leaves_the_configuration_in_charge() {
         assert_eq!(
@@ -5226,6 +5251,113 @@ mod tests {
                 Some(config::MACOS_DEFAULT_COLOR_SCHEME)
             ),
             None
+        );
+    }
+
+    /// Nothing named and nothing filled in: the terminal's own fallback puts
+    /// the foreground at Grey70, which a theme's dimmed text cannot be told
+    /// apart from, so a scheme has to be picked here rather than handed back.
+    #[test]
+    fn a_dark_interface_with_nothing_in_the_file_gets_the_dark_scheme() {
+        assert_eq!(
+            resolved(None, NativeThemeMode::Dark, Appearance::Dark, None),
+            Some(config::THINKTERM_DARK_COLOR_SCHEME.to_string())
+        );
+    }
+
+    /// A scheme the file names itself is the user's own. Nothing to override.
+    #[test]
+    fn a_dark_interface_keeps_a_scheme_the_file_names() {
+        assert_eq!(
+            resolved(
+                None,
+                NativeThemeMode::Dark,
+                Appearance::Dark,
+                Some("Gruvbox Dark (Gogh)")
+            ),
+            None
+        );
+    }
+
+    /// Inline `colors` overlay a scheme rather than replace it, and they veto
+    /// the macOS fill -- so a file that sets any colour at all is on Grey70
+    /// until dark names its scheme here.
+    #[test]
+    fn a_dark_interface_over_inline_colors_gets_the_dark_scheme() {
+        assert_eq!(
+            resolve_color_scheme(None, NativeThemeMode::Dark, Appearance::Dark, None, true, None),
+            Some(config::THINKTERM_DARK_COLOR_SCHEME.to_string())
+        );
+    }
+
+    /// A light inline background leaves the dark scheme's near-white foreground
+    /// unreadable, so the file's own ground wins and nothing is handed back.
+    #[test]
+    fn a_dark_interface_over_a_light_inline_background_gets_no_scheme() {
+        assert_eq!(
+            resolve_color_scheme(
+                None,
+                NativeThemeMode::Dark,
+                Appearance::Dark,
+                None,
+                true,
+                Some(color("#ffffff"))
+            ),
+            None
+        );
+    }
+
+    /// A dark inline background is what the dark scheme is for: its foreground
+    /// is still the lift the default terminal palette lacks.
+    #[test]
+    fn a_dark_interface_over_a_dark_inline_background_keeps_the_dark_scheme() {
+        assert_eq!(
+            resolve_color_scheme(
+                None,
+                NativeThemeMode::Dark,
+                Appearance::Dark,
+                None,
+                true,
+                Some(color("#101010"))
+            ),
+            Some(config::THINKTERM_DARK_COLOR_SCHEME.to_string())
+        );
+    }
+
+    /// The dark half has to be a scheme we ship -- `build_default_schemes`
+    /// unwraps every built-in scheme, so one that does not parse takes the
+    /// process down -- and it has to move the foreground alone: the black
+    /// ground, the xterm rows, the cursor and the selection are what the
+    /// terminal already had.
+    #[test]
+    fn the_dark_half_is_a_scheme_we_ship_and_only_lifts_the_foreground() {
+        let scheme = config::COLOR_SCHEMES
+            .get(config::THINKTERM_DARK_COLOR_SCHEME)
+            .expect("the dark default has to be a scheme we ship");
+        assert!(
+            scheme.ansi.is_some(),
+            "a scheme file has to name the ANSI row or it does not parse"
+        );
+        assert!(
+            scheme.indexed.is_empty(),
+            "naming indexed slots would change colours the bug is not about"
+        );
+
+        let mut expected = wezterm_term::color::ColorPalette::default();
+        expected.foreground = color("#f2f2f7").into();
+        // A scheme that names no split colour takes one mixed from its own
+        // ground and text, so the expectation has to mix it too.
+        expected.split = expected.background.interpolate(expected.foreground, 0.12);
+
+        let resolved: wezterm_term::color::ColorPalette = scheme.clone().into();
+        assert_eq!(
+            resolved, expected,
+            "the dark half lifts the foreground and nothing else"
+        );
+        assert_eq!(
+            crate::ui::UiPalette::appearance_of(expected.background.to_linear()),
+            Appearance::Dark,
+            "the dark half has to be on the dark side"
         );
     }
 
@@ -5257,7 +5389,7 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_color_scheme(None, NativeThemeMode::Light, Appearance::Light, None, true),
+            resolve_color_scheme(None, NativeThemeMode::Light, Appearance::Light, None, true, None),
             None,
             "inline `colors` is a choice as much as a named scheme"
         );
