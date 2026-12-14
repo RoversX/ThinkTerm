@@ -1,6 +1,7 @@
 //! Implements zwp_text_input_v3 for handling IME
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::globals::GlobalData;
 use wayland_client::backend::ObjectId;
@@ -29,6 +30,9 @@ struct PendingState {
 pub(super) struct TextInputState {
     text_input_manager: ZwpTextInputManagerV3,
     input_by_seat: HashMap<ObjectId, ZwpTextInputV3>,
+    /// When the input method was last asked for again, so a burst of modifier
+    /// presses does not turn into a burst of enables.
+    last_reassert: Mutex<Option<Instant>>,
 }
 
 impl TextInputState {
@@ -40,6 +44,7 @@ impl TextInputState {
         Ok(Self {
             text_input_manager,
             input_by_seat: HashMap::new(),
+            last_reassert: Mutex::new(None),
         })
     }
 
@@ -59,6 +64,36 @@ impl TextInputState {
         self.input_by_seat
             .entry(seat.id())
             .or_insert_with(|| manager.get_text_input(seat, qh, TextInputData::default()));
+    }
+
+    /// The text input whose focus interval sits on the window that holds the
+    /// keyboard, with the surface that interval is on. A live composition
+    /// answers for none: the input method plainly still has the enable, and
+    /// asking again mid-composition could drop the preedit.
+    fn input_focused_on_window(&self, window_id: usize) -> Option<(ZwpTextInputV3, WlSurface)> {
+        self.input_by_seat.values().find_map(|input| {
+            let data = input.data::<TextInputData>()?;
+            let pending = data.pending.lock().unwrap();
+            if pending.pre_edit.is_some() {
+                return None;
+            }
+            let surface = pending.surface.clone()?;
+            let surface_data = SurfaceUserData::try_from_wl(&surface)?;
+            (surface_data.window_id == window_id).then(|| (input.clone(), surface))
+        })
+    }
+
+    /// Whether an ask may go out now. Keeps a burst of modifier presses from
+    /// turning into a burst of enables.
+    fn take_reassert_slot(&self) -> bool {
+        const REASSERT_INTERVAL: Duration = Duration::from_millis(300);
+        let mut last = self.last_reassert.lock().unwrap();
+        let now = Instant::now();
+        if last.is_some_and(|then| now.duration_since(then) < REASSERT_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 
     /// Workaround for <https://gitlab.gnome.org/GNOME/gnome-shell/-/issues/4776>
@@ -177,6 +212,45 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WaylandState> for TextInputState {
 }
 
 impl WaylandState {
+    /// Ask the compositor to enable text input again for the window that
+    /// holds the keyboard.
+    ///
+    /// `enter` is the only moment the compositor opens a text-input focus
+    /// interval, and nothing re-sends it while the window keeps the focus. If
+    /// the input method rebuilds its contexts in that time — fcitx5
+    /// restarting, IBus reconnecting — the enable that went out with that
+    /// `enter` is gone and no event arrives to repair it: keys keep reaching
+    /// the terminal and the trigger key never reaches the input method. A
+    /// modifier going down proves the window still has the focus and never
+    /// belongs to a composition, so asking again there costs one round trip
+    /// and puts the rest of a chord such as ctrl+space in front of the input
+    /// method. Outside a focus interval the compositor ignores the request,
+    /// so there is nothing to ask for then.
+    pub(super) fn reassert_text_input(&self) {
+        let Some(window_id) = self.keyboard_window_id else {
+            return;
+        };
+        let Some(text_input) = self.text_input.as_ref() else {
+            return;
+        };
+        let Some((input, surface)) = text_input.input_focused_on_window(window_id) else {
+            return;
+        };
+        if !text_input.take_reassert_slot() {
+            return;
+        }
+        input.enable();
+        if let Some(surface_data) = SurfaceUserData::try_from_wl(&surface) {
+            if let Some(window) = self.window_by_id(surface_data.window_id) {
+                window
+                    .borrow()
+                    .send_text_cursor_rectangle(&input, surface_data);
+            }
+        }
+        input.commit();
+        log::debug!("wayland: text input asked for again for window {window_id}");
+    }
+
     fn dispatch_text_input_event(&self, surface: &WlSurface, event: WindowEvent) {
         if let Some(win) = SurfaceUserData::try_from_wl(surface)
             .and_then(|surface| self.window_by_id(surface.window_id))
