@@ -58,6 +58,13 @@ pub const MACOS_DEFAULT_COLOR_SCHEME: &str = "Apple System Colors";
 /// The light half of the above, for when the interface is on that side. See
 /// `native_settings::effective_color_scheme`.
 pub const MACOS_LIGHT_COLOR_SCHEME: &str = "Apple System Colors (Light)";
+/// The dark scheme a configuration that names none gets on the platforms that
+/// fill none in. Only macOS fills `color_scheme` with a dark default; anywhere
+/// else the terminal falls back to WezTerm's own palette, whose foreground is
+/// Grey70, and a theme that dims its secondary text towards that grey cannot
+/// be told apart from its body text. See
+/// `native_settings::effective_color_scheme`.
+pub const THINKTERM_DARK_COLOR_SCHEME: &str = "ThinkTerm Dark";
 const PRODUCT_DIR_NAME: &str = "thinkterm";
 const LEGACY_PRODUCT_DIR_NAME: &str = "wezterm";
 const DURABLE_LEGACY_DATA_ITEMS: &[&str] = &[

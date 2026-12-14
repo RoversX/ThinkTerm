@@ -5330,8 +5330,8 @@ impl TermWindow {
                 // config change do anything" needs a breadcrumb.
                 log::info!(
                     "color scheme overridden to {value:?} -- either picked in the command \
-                     palette or in Settings, or the light default that goes with a light \
-                     interface; pick \"Use configured default\" in the palette to follow the \
+                     palette or in Settings, or the default that goes with the interface's \
+                     side; pick \"Use configured default\" in the palette to follow the \
                      config file again"
                 );
             }
