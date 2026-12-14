@@ -239,6 +239,15 @@ impl WaylandState {
         if !text_input.take_reassert_slot() {
             return;
         }
+        // Enabling a text input the compositor already counts as enabled does
+        // not get it a new context: when the input method has restarted, the
+        // window is left holding a context that answers nobody, and asking
+        // again changes nothing. Dropping the enable and asking once more is
+        // what a focus change does, and it is what brings the context back. A
+        // live composition never reaches here -- it answers for no window --
+        // so nothing in flight is cancelled by the disable.
+        input.disable();
+        input.commit();
         input.enable();
         if let Some(surface_data) = SurfaceUserData::try_from_wl(&surface) {
             if let Some(window) = self.window_by_id(surface_data.window_id) {
