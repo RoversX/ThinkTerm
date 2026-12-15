@@ -9,7 +9,10 @@
 //! which server carries an address (`AllowedIPs`, the narrowest range
 //! first), that what a server sends comes from its own range, the 16-byte
 //! padding, the servers' addresses on the underlay, the persistent
-//! keepalive, and a new handshake when a server stops answering.
+//! keepalive, and a new handshake when a server stops answering -- which
+//! `ts_tunnel` can start by itself too, but which this does with more:
+//! the session forgotten, the server's other addresses tried, its name
+//! looked up again (see [`NO_ANSWER`]); `ts_tunnel`'s is turned off.
 
 use crate::config::{own_addresses, split_endpoint, TunnelConfig};
 use crate::report::{unix_now, PeerReport};
@@ -290,6 +293,10 @@ impl Wire {
         let private =
             ts_keys::Export::<ts_tunnel::NodePrivateKey>::from_bytes(config.private_key.0).import();
         let mut wg = Endpoint::new(NodeKeyPair::from(private));
+        // A server that stops answering is this file's to see to
+        // (NO_ANSWER): with ts_tunnel's rule on too, each would start a
+        // handshake, one cutting the other's short.
+        wg.set_no_answer_handshake(false);
         let mut peers = vec![];
         for (index, peer) in config.peers.iter().enumerate() {
             let id = PeerId(index as u32);

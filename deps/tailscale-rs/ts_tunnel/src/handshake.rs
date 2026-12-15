@@ -180,6 +180,12 @@ impl Handshake {
         !matches!(self.state, State::None)
     }
 
+    /// ThinkTerm (no answer): whether a handshake of ours is in flight, which retries until it
+    /// is answered or times out.
+    pub fn is_initiated(&self) -> bool {
+        matches!(self.state, State::Initiated(_))
+    }
+
     /// Abandon any in-flight handshake, returning to the idle state.
     pub fn abandon(&mut self) {
         self.state = State::None;

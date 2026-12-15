@@ -305,6 +305,24 @@ handshake replay (ts_tunnel)
     wireguard up`, and a server that has stopped answering).
     Drop when: upstream records the timestamp, and keeps it when a peer's sessions are reset.
 
+no answer (ts_tunnel)
+    Data sent to a peer, and nothing authenticated back from it for 15 s (KEEPALIVE_TIMEOUT
+    plus REKEY_TIMEOUT), starts a new handshake, as the kernel's wg_expired_new_handshake and
+    wireguard-go's expiredNewHandshake do. Upstream started one only on a send with no
+    session, or for the 120 s rotation, which only the initiator makes: a peer that restarted
+    forgets the session, drops what comes on it, and the other side sent into it until the
+    rotation, or the 180 s expiry when it had been the responder. Peer::send, and the queue
+    flushed once a handshake completes, arm the deadline (Event::NoAnswer) once, for data
+    and not keepalives; any authenticated packet from the peer -- data, a keepalive, a
+    handshake answered or taken -- clears it, and so do shutdown and restart_peer. Due with
+    a handshake of ours already in flight, it starts nothing: that one retries every 5 s
+    until it is answered or times out, so a peer gone for good is asked no more often.
+    Endpoint::set_no_answer_handshake turns it off; thinkterm-wireguard's engine does, as it
+    sees to a server that stops answering itself (NO_ANSWER in engine.rs: the session
+    forgotten, other addresses tried, the name looked up again).
+    Used by: the tailnet's node (through ts_dataplane), for every peer.
+    Drop when: upstream has the rule.
+
 return traffic (ts_dataplane)
     The inbound packet filter lets in a TCP segment that is not a bare SYN (SYN without ACK)
     whatever the tailnet's access rules say, as tailscaled's filter does ("tcp non-syn" in
@@ -369,6 +387,10 @@ build. The changes in behaviour have tests:
     handshake replay
                     handshake::tests (an older initiation, one too soon after the last);
                     endpoint::tests (a replayed initiation, one replayed after a restart)
+    no answer       endpoint::tests (data left unanswered by a restarted peer, and without the
+                    rule; one-way data answered by keepalives; an idle session; keepalives
+                    alone; a peer gone for good, asked no faster than a handshake retries;
+                    turned off while due)
     return traffic  return_traffic_tests in ts_dataplane (a SYN-ACK, a bare SYN, UDP, under
                     rules that let nothing in)
     device info     node::tests
