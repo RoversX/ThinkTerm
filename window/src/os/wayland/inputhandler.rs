@@ -11,7 +11,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
-    Event as TextInputEvent, ZwpTextInputV3,
+    ContentHint, ContentPurpose, Event as TextInputEvent, ZwpTextInputV3,
 };
 use wezterm_input_types::{KeyCode, KeyEvent, KeyboardLedStatus, Modifiers};
 
@@ -148,6 +148,13 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WaylandState> for TextInputState {
                     ..PendingState::default()
                 };
                 input.enable();
+                // Mutter only applies a content type when a request makes it
+                // pending. The screen lock's password prompt leaves the shared
+                // input focus at PURPOSE_PASSWORD; without this, GNOME Shell
+                // keeps reporting a password to the input method, and fcitx5
+                // refuses to switch away from its raw keyboard once unlocked.
+                // The purpose is left at the protocol default, normal.
+                input.set_content_type(ContentHint::None, ContentPurpose::Normal);
                 if let Some(surface_data) = SurfaceUserData::try_from_wl(&surface) {
                     if let Some(window) = state.window_by_id(surface_data.window_id) {
                         window
@@ -249,6 +256,9 @@ impl WaylandState {
         input.disable();
         input.commit();
         input.enable();
+        // The reassert may be the first thing after the lock screen, so carry
+        // the normal content type too and clear any stale password purpose.
+        input.set_content_type(ContentHint::None, ContentPurpose::Normal);
         if let Some(surface_data) = SurfaceUserData::try_from_wl(&surface) {
             if let Some(window) = self.window_by_id(surface_data.window_id) {
                 window
