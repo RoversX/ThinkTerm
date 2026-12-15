@@ -6518,6 +6518,12 @@ impl TermWindow {
                         dimensions,
                         window_state,
                     );
+                    // A configure the compositor sent after a frame of ours:
+                    // it has mapped and placed this window, so a remembered
+                    // maximized state can be asked for now. See `RestoreSettle`.
+                    if self.restore_settle.on_compositor_configure(Instant::now()) {
+                        window.maximize();
+                    }
                 }
                 Ok(true)
             }

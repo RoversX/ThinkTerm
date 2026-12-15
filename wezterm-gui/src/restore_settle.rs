@@ -21,15 +21,18 @@ use std::time::{Duration, Instant};
 /// the GUI notices at launch, the first frames it paints.
 const SETTLE_TIME: Duration = Duration::from_secs(3);
 
-/// Frames the compositor has to have composited before a maximized window is
-/// asked for, and how long after the first of them that is worth waiting.
+/// Frames this window has to have presented, and how long after the first of
+/// them, before a remembered maximized state is worth asking for -- together
+/// with a configure the compositor sent after the first of those frames.
 ///
 /// A Wayland window is mapped when the client commits a buffer, and the
-/// compositor places it then. A maximize that arrives with or before that
-/// commit is handled while the window still has no rect, so the rect it
-/// remembers for un-maximizing is the screen's origin. The compositor only
-/// asks for the next frame once it has composited the last one, so the second
-/// frame this window presents means it has been placed.
+/// compositor places it then. A maximize that arrives before that is handled
+/// while the window still has no rect, so the rect the compositor remembers
+/// for un-maximizing is the screen's origin. Frames on their own do not show
+/// that the window has been placed: the first ones go out before it is
+/// mapped, so two of them can be presented to a window nobody has placed yet.
+/// A configure the compositor sends after a frame of ours is the compositor
+/// talking to a window it has mapped, which is what this waits for.
 const COMPOSITED_FRAMES: u32 = 2;
 const COMPOSITED_AFTER: Duration = Duration::from_millis(100);
 
@@ -48,6 +51,8 @@ pub(crate) struct RestoreSettle {
     deadline: Option<Instant>,
     frames: u32,
     first_frame: Option<Instant>,
+    /// A configure the compositor sent after this window presented a frame.
+    placed: bool,
 }
 
 impl RestoreSettle {
@@ -65,6 +70,7 @@ impl RestoreSettle {
             deadline: Some(now + SETTLE_TIME),
             frames: 0,
             first_frame: None,
+            placed: false,
         }
     }
 
@@ -93,18 +99,38 @@ impl RestoreSettle {
         !self.maximize && !maximized && !self.is_settling(now)
     }
 
-    /// A frame of this window reached the screen. Returns true when a
-    /// remembered maximized state should be asked for now.
+    /// A frame of this window was submitted. Returns true when a remembered
+    /// maximized state should be asked for now.
+    ///
+    /// A submitted frame is not evidence that the compositor has placed the
+    /// window -- the first frames go out before it is mapped -- so this asks
+    /// on the timeout alone.
     pub(crate) fn on_frame_presented(&mut self, now: Instant) -> bool {
         self.frames = self.frames.saturating_add(1);
-        let first = *self.first_frame.get_or_insert(now);
+        self.first_frame.get_or_insert(now);
+        self.maximize_due(now)
+    }
+
+    /// The compositor configured this window. Returns true when a remembered
+    /// maximized state should be asked for now.
+    pub(crate) fn on_compositor_configure(&mut self, now: Instant) -> bool {
+        if self.first_frame.is_some() {
+            self.placed = true;
+        }
+        self.maximize_due(now)
+    }
+
+    fn maximize_due(&mut self, now: Instant) -> bool {
         if !self.maximize {
             return false;
         }
+        let Some(first) = self.first_frame else {
+            return false;
+        };
         let since_first = now.saturating_duration_since(first);
-        let composited = self.frames >= COMPOSITED_FRAMES && since_first >= COMPOSITED_AFTER;
+        let placed = self.placed && self.frames >= COMPOSITED_FRAMES && since_first >= COMPOSITED_AFTER;
         let waited_long_enough = since_first >= MAXIMIZE_BY;
-        if !(composited || waited_long_enough) {
+        if !(placed || waited_long_enough) {
             return false;
         }
         self.maximize = false;
@@ -147,18 +173,25 @@ mod tests {
     }
 
     #[test]
-    fn maximize_waits_for_the_compositor_to_composite() {
+    fn maximize_waits_for_the_compositor_to_place_the_window() {
         let base = Instant::now();
         let mut settle = RestoreSettle::arm(true, base);
 
-        // The first frame is committed, not composited.
+        // Frames alone are not evidence: the first ones go out before the
+        // window is mapped, so two of them can be presented to a window
+        // nobody has placed yet.
         assert!(!settle.on_frame_presented(at(base, 0)));
-        // Two frames, but the second came too soon to mean the compositor
-        // placed the window.
         assert!(!settle.on_frame_presented(at(base, 16)));
-        assert!(!settle.on_frame_presented(at(base, 60)));
-        // Two frames, long enough after the first.
-        assert!(settle.on_frame_presented(at(base, 120)));
+        assert!(!settle.on_frame_presented(at(base, 120)));
+        // Neither is a configure that arrived before the first frame: that is
+        // the compositor sizing a window it has not mapped yet.
+        let mut early = RestoreSettle::arm(true, base);
+        assert!(!early.on_compositor_configure(at(base, 0)));
+        assert!(!early.on_frame_presented(at(base, 10)));
+        assert!(!early.on_frame_presented(at(base, 120)));
+        // A configure after the frames is the compositor talking to a window
+        // it has placed.
+        assert!(settle.on_compositor_configure(at(base, 130)));
     }
 
     #[test]
@@ -166,9 +199,11 @@ mod tests {
         let base = Instant::now();
         let mut settle = RestoreSettle::arm(true, base);
         assert!(!settle.on_frame_presented(at(base, 0)));
-        assert!(settle.on_frame_presented(at(base, 120)));
-        // A later frame must not ask again: the window is maximized by then.
-        assert!(!settle.on_frame_presented(at(base, 200)));
+        assert!(!settle.on_frame_presented(at(base, 120)));
+        assert!(settle.on_compositor_configure(at(base, 130)));
+        // A later configure or frame must not ask again: the window is
+        // maximized by then.
+        assert!(!settle.on_compositor_configure(at(base, 200)));
         assert!(!settle.on_frame_presented(at(base, 5_000)));
     }
 
@@ -187,6 +222,7 @@ mod tests {
         let mut settle = RestoreSettle::arm(false, base);
         assert!(!settle.on_frame_presented(at(base, 0)));
         assert!(!settle.on_frame_presented(at(base, 120)));
+        assert!(!settle.on_compositor_configure(at(base, 130)));
         assert!(!settle.on_frame_presented(at(base, 5_000)));
     }
 
@@ -198,7 +234,8 @@ mod tests {
         // Before the maximize has been asked for, and after it.
         assert!(!settle.allows_size_request(at(base, 0), false));
         assert!(!settle.on_frame_presented(at(base, 0)));
-        assert!(settle.on_frame_presented(at(base, 120)));
+        assert!(!settle.on_frame_presented(at(base, 120)));
+        assert!(settle.on_compositor_configure(at(base, 130)));
         assert!(!settle.allows_size_request(at(base, 200), true));
 
         // And a window that is settled but maximized is still the
