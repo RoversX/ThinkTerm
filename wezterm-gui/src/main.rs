@@ -66,6 +66,7 @@ mod quad;
 mod renderer_choice;
 mod renderstate;
 mod resize_increment_calculator;
+mod restore_settle;
 mod scripting;
 mod scrollbar;
 mod secret;
