@@ -637,7 +637,7 @@ EXTRA = {
     # A connected computer's Server Status page (ServerStatus.swift, ServerStatus.kt)
     "monitor.title": ["Server Status", "服务器状态", "サーバーの状態", "État du serveur", "Serverstatus"],
     "monitor.setting": ["Server Status", "服务器状态", "サーバーの状態", "État du serveur", "Serverstatus"],
-    "monitor.setting.foot": ["Adds Server Status to a connected computer’s ⋯ menu. While that page is open, ThinkTerm runs read-only commands on the computer over the same connection every few seconds. Nothing is installed or saved.", "在已连接电脑的 ⋯ 菜单里加入“服务器状态”。只有这个页面开着时，ThinkTerm 才会通过同一条连接，每隔几秒在那台电脑上运行只读命令。不安装任何东西，也不保存数据。", "接続中のコンピュータの ⋯ メニューに「サーバーの状態」を追加します。このページを開いている間だけ、ThinkTerm は同じ接続を通じて数秒ごとに読み取り専用のコマンドをそのコンピュータで実行します。何もインストールせず、データも保存しません。", "Ajoute État du serveur au menu ⋯ d’un ordinateur connecté. Tant que cette page est ouverte, ThinkTerm exécute toutes les quelques secondes des commandes en lecture seule sur l’ordinateur, par la même connexion. Rien n’est installé ni enregistré.", "Fügt dem ⋯-Menü eines verbundenen Computers „Serverstatus“ hinzu. Solange diese Seite offen ist, führt ThinkTerm über dieselbe Verbindung alle paar Sekunden schreibgeschützte Befehle auf dem Computer aus. Es wird nichts installiert oder gespeichert."],
+    "monitor.setting.foot": ["Adds Server Status to a connected computer’s ⋯ menu and to the terminal’s sidebar. While that page is open, ThinkTerm runs read-only commands on the computer over the same connection every few seconds. Nothing is installed or saved.", "在已连接电脑的 ⋯ 菜单和终端的侧栏里加入“服务器状态”。只有这个页面开着时，ThinkTerm 才会通过同一条连接，每隔几秒在那台电脑上运行只读命令。不安装任何东西，也不保存数据。", "接続中のコンピュータの ⋯ メニューとターミナルのサイドバーに「サーバーの状態」を追加します。このページを開いている間だけ、ThinkTerm は同じ接続を通じて数秒ごとに読み取り専用のコマンドをそのコンピュータで実行します。何もインストールせず、データも保存しません。", "Ajoute État du serveur au menu ⋯ d’un ordinateur connecté et à la barre latérale du terminal. Tant que cette page est ouverte, ThinkTerm exécute toutes les quelques secondes des commandes en lecture seule sur l’ordinateur, par la même connexion. Rien n’est installé ni enregistré.", "Fügt dem ⋯-Menü eines verbundenen Computers und der Seitenleiste des Terminals „Serverstatus“ hinzu. Solange diese Seite offen ist, führt ThinkTerm über dieselbe Verbindung alle paar Sekunden schreibgeschützte Befehle auf dem Computer aus. Es wird nichts installiert oder gespeichert."],
     "monitor.rate": ["%@/s", "%@/s", "%@/s", "%@/s", "%@/s"],
     "monitor.d": ["%dd", "%d天", "%d日", "%d j", "%d T."],
     "monitor.h": ["%dh", "%d小时", "%d時間", "%d h", "%d Std."],
@@ -702,6 +702,8 @@ EXTRA = {
     "monitor.user": ["User", "用户", "ユーザ", "Utilisateur", "Benutzer"],
     "monitor.cpu.col": ["CPU%", "CPU%", "CPU%", "CPU %", "CPU %"],
     "monitor.mem.col": ["Mem", "内存", "メモリ", "Mém.", "Speicher"],
+    # Each program's share of the memory, a column of a wide table
+    "monitor.memshare.col": ["Mem%", "内存%", "メモリ%", "Mém. %", "RAM %"],
     "monitor.all": ["All processes", "全部进程", "すべてのプロセス", "Tous les processus", "Alle Prozesse"],
     "monitor.memory.available": ["Available", "可用", "利用可能", "Disponible", "Verfügbar"],
     "monitor.memory.uncached": ["Available excl. cache", "可用（不含缓存）", "利用可能（キャッシュを除く）", "Disponible hors cache", "Verfügbar ohne Cache"],

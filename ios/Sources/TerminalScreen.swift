@@ -32,6 +32,9 @@ struct TerminalScreen: View {
     @State private var skyStart: Date?
     @State private var skyRushAt: TimeInterval?
     @State private var showSettings = false
+    /// A computer's Server Status, from the sidebar's row: a page pushed
+    /// over the terminal.
+    @State private var serverStatus: ServerStatusRoute?
     @State private var menu: MenuSheet?
     @State private var editingHost: Host?
     /// A bar being dragged moves the divider it hangs from.
@@ -310,6 +313,13 @@ struct TerminalScreen: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        // A computer's Server Status, from the sidebar: the whole window's,
+        // an iPad's too, with the way back to the terminal.
+        .navigationDestination(item: $serverStatus) { route in
+            if let session = sessions.existing(route.id) {
+                ServerStatusPage(feed: session.serverMonitor, model: session, hostName: route.name)
+            }
+        }
         .performancePage(performancePageShown)
     }
 
@@ -415,6 +425,10 @@ struct TerminalScreen: View {
             onOverview: {
                 model.closeChat()
                 openOverview()
+            },
+            onServerStatus: { id, name in
+                if !wide { showTree = false }
+                serverStatus = ServerStatusRoute(id: id, name: name)
             },
             onLeave: { leave() },
             // Another host's terminal in this one's place: this one's chat
@@ -726,6 +740,7 @@ struct TerminalScreen: View {
             showRight = false
             showPanes = false
             showSettings = false
+            serverStatus = nil
             menu = nil
             editingHost = nil
             if overviewOpen { closeOverview() }

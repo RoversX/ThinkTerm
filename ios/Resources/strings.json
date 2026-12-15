@@ -461,7 +461,7 @@
     "agent.banner.failed": "%@ wurde mit einem Fehler beendet",
     "monitor.title": "Serverstatus",
     "monitor.setting": "Serverstatus",
-    "monitor.setting.foot": "Fügt dem ⋯-Menü eines verbundenen Computers „Serverstatus“ hinzu. Solange diese Seite offen ist, führt ThinkTerm über dieselbe Verbindung alle paar Sekunden schreibgeschützte Befehle auf dem Computer aus. Es wird nichts installiert oder gespeichert.",
+    "monitor.setting.foot": "Fügt dem ⋯-Menü eines verbundenen Computers und der Seitenleiste des Terminals „Serverstatus“ hinzu. Solange diese Seite offen ist, führt ThinkTerm über dieselbe Verbindung alle paar Sekunden schreibgeschützte Befehle auf dem Computer aus. Es wird nichts installiert oder gespeichert.",
     "monitor.rate": "%@/s",
     "monitor.d": "%d T.",
     "monitor.h": "%d Std.",
@@ -536,7 +536,8 @@
     "monitor.now": "Jetzt",
     "monitor.folded": "Eingeklappt",
     "monitor.memory.label": "Arbeitsspeicher",
-    "monitor.uptime": "Laufzeit"
+    "monitor.uptime": "Laufzeit",
+    "monitor.memshare.col": "RAM %"
   },
   "en-US": {
     "about.build": "Build",
@@ -1000,7 +1001,7 @@
     "agent.banner.failed": "%@ stopped with an error",
     "monitor.title": "Server Status",
     "monitor.setting": "Server Status",
-    "monitor.setting.foot": "Adds Server Status to a connected computer’s ⋯ menu. While that page is open, ThinkTerm runs read-only commands on the computer over the same connection every few seconds. Nothing is installed or saved.",
+    "monitor.setting.foot": "Adds Server Status to a connected computer’s ⋯ menu and to the terminal’s sidebar. While that page is open, ThinkTerm runs read-only commands on the computer over the same connection every few seconds. Nothing is installed or saved.",
     "monitor.rate": "%@/s",
     "monitor.d": "%dd",
     "monitor.h": "%dh",
@@ -1075,7 +1076,8 @@
     "monitor.now": "Now",
     "monitor.folded": "Collapsed",
     "monitor.memory.label": "Memory",
-    "monitor.uptime": "Uptime"
+    "monitor.uptime": "Uptime",
+    "monitor.memshare.col": "Mem%"
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -1539,7 +1541,7 @@
     "agent.banner.failed": "%@ s’est arrêté sur une erreur",
     "monitor.title": "État du serveur",
     "monitor.setting": "État du serveur",
-    "monitor.setting.foot": "Ajoute État du serveur au menu ⋯ d’un ordinateur connecté. Tant que cette page est ouverte, ThinkTerm exécute toutes les quelques secondes des commandes en lecture seule sur l’ordinateur, par la même connexion. Rien n’est installé ni enregistré.",
+    "monitor.setting.foot": "Ajoute État du serveur au menu ⋯ d’un ordinateur connecté et à la barre latérale du terminal. Tant que cette page est ouverte, ThinkTerm exécute toutes les quelques secondes des commandes en lecture seule sur l’ordinateur, par la même connexion. Rien n’est installé ni enregistré.",
     "monitor.rate": "%@/s",
     "monitor.d": "%d j",
     "monitor.h": "%d h",
@@ -1614,7 +1616,8 @@
     "monitor.now": "Maintenant",
     "monitor.folded": "Replié",
     "monitor.memory.label": "Mémoire",
-    "monitor.uptime": "Allumé depuis"
+    "monitor.uptime": "Allumé depuis",
+    "monitor.memshare.col": "Mém. %"
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -2078,7 +2081,7 @@
     "agent.banner.failed": "%@ がエラーで停止しました",
     "monitor.title": "サーバーの状態",
     "monitor.setting": "サーバーの状態",
-    "monitor.setting.foot": "接続中のコンピュータの ⋯ メニューに「サーバーの状態」を追加します。このページを開いている間だけ、ThinkTerm は同じ接続を通じて数秒ごとに読み取り専用のコマンドをそのコンピュータで実行します。何もインストールせず、データも保存しません。",
+    "monitor.setting.foot": "接続中のコンピュータの ⋯ メニューとターミナルのサイドバーに「サーバーの状態」を追加します。このページを開いている間だけ、ThinkTerm は同じ接続を通じて数秒ごとに読み取り専用のコマンドをそのコンピュータで実行します。何もインストールせず、データも保存しません。",
     "monitor.rate": "%@/s",
     "monitor.d": "%d日",
     "monitor.h": "%d時間",
@@ -2153,7 +2156,8 @@
     "monitor.now": "現在",
     "monitor.folded": "折りたたみ",
     "monitor.memory.label": "メモリ",
-    "monitor.uptime": "稼働時間"
+    "monitor.uptime": "稼働時間",
+    "monitor.memshare.col": "メモリ%"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -2617,7 +2621,7 @@
     "agent.banner.failed": "%@ 出错停下了",
     "monitor.title": "服务器状态",
     "monitor.setting": "服务器状态",
-    "monitor.setting.foot": "在已连接电脑的 ⋯ 菜单里加入“服务器状态”。只有这个页面开着时，ThinkTerm 才会通过同一条连接，每隔几秒在那台电脑上运行只读命令。不安装任何东西，也不保存数据。",
+    "monitor.setting.foot": "在已连接电脑的 ⋯ 菜单和终端的侧栏里加入“服务器状态”。只有这个页面开着时，ThinkTerm 才会通过同一条连接，每隔几秒在那台电脑上运行只读命令。不安装任何东西，也不保存数据。",
     "monitor.rate": "%@/s",
     "monitor.d": "%d天",
     "monitor.h": "%d小时",
@@ -2692,6 +2696,7 @@
     "monitor.now": "现在",
     "monitor.folded": "已收起",
     "monitor.memory.label": "内存",
-    "monitor.uptime": "已运行"
+    "monitor.uptime": "已运行",
+    "monitor.memshare.col": "内存%"
   }
 }

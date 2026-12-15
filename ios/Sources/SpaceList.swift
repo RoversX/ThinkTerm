@@ -126,6 +126,11 @@ struct SpaceList: View {
     var onEditHost: (() -> Void)? = nil
     /// A sidebar: the overview's row, lit while it is up, and its tap.
     var overview: (on: Bool, tap: () -> Void)? = nil
+    /// A connected computer's Server Status as a page of its own, by the
+    /// host's id and name: a sidebar's row under the overview's; on
+    /// Threads home, a computer's ⋯ menu on a wide screen, where the
+    /// sheet that menu is in would keep the page small.
+    var serverStatus: ((UUID, String) -> Void)? = nil
     /// A sidebar's drawer closes as something is picked in it, and as it
     /// is swiped away with no Space that way to go to.
     var done: () -> Void = {}
@@ -140,6 +145,8 @@ struct SpaceList: View {
 
     @EnvironmentObject private var store: HostStore
     @EnvironmentObject private var sessions: Sessions
+    /// Regular, the ⋯ menu's Server Status opens as a page of its own.
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ObservedObject private var lang = AppLanguage.shared
     @ObservedObject private var settings = AppSettings.shared
     /// Moves on as any host's tree or connection changes: the head, the
@@ -323,9 +330,17 @@ struct SpaceList: View {
                     settings.homeView = ""
                     pick(entries.first { $0.id == id }, nil, shown: shown, order: order, at: at)
                 },
-                session: { sessions.existing($0) }
+                session: { sessions.existing($0) },
+                openPage: serverStatusPage
             )
         }
+    }
+
+    /// On a wide screen the ⋯ menu's Server Status leaves the sheet, which
+    /// would keep it small, for a page of its own once the sheet is gone.
+    private var serverStatusPage: ((UUID, String) -> Void)? {
+        guard place == .home, sizeClass == .regular, let serverStatus else { return nil }
+        return { id, name in afterSheet = { serverStatus(id, name) } }
     }
 
     private var homePerformancePage: PerformancePage {
@@ -390,6 +405,8 @@ struct SpaceList: View {
                             folded: $folded,
                             skipGrouped: grouped,
                             overview: overview,
+                            // The computer whose Space this is.
+                            serverStatus: place == .panel ? serverStatus.map { open in { open(shown.id, shown.name) } } : nil,
                             openHost: {
                                 done()
                                 toTerminal(shown.id)
@@ -952,6 +969,9 @@ private struct SpaceRows: View {
     /// theirs, above, and only the rest here.
     var skipGrouped: Bool
     var overview: (on: Bool, tap: () -> Void)?
+    /// A sidebar: this computer's Server Status, a row under the
+    /// overview's while it is connected and the page is not turned off.
+    var serverStatus: (() -> Void)?
     /// Something here is to be shown on the host's terminal, its session
     /// told already.
     var openHost: () -> Void
@@ -978,6 +998,9 @@ private struct SpaceRows: View {
                 if let overview {
                     // The screen shuts the drawer itself, and waits for it.
                     SidebarRow(icon: "grid-2x2", title: tr("overview"), selected: overview.on, action: overview.tap)
+                }
+                if let serverStatus, settings.serverStatus, model.connectionUp {
+                    SidebarRow(icon: "cpu", title: tr("monitor.title"), action: serverStatus)
                 }
                 if let space = shownSpace {
                     spaceRows(space)
@@ -1811,18 +1834,16 @@ private struct HomeViewSheet: View {
     let newSpace: (UUID) -> Void
     /// A host's session, for its Server Status page.
     let session: (UUID) -> TerminalModel?
+    /// The Server Status page out of the sheet, on a wide screen: told
+    /// the host, the sheet goes. Otherwise it is pushed in the sheet.
+    let openPage: ((UUID, String) -> Void)?
     @Environment(\.dismiss) private var dismiss
     /// A Space to be deleted, asked about first: its threads' tabs close.
     @State private var deleting: Deleting?
     /// The computer whose Server Status is pushed, the sheet grown to the
     /// screen's height for it.
-    @State private var serverStatus: ServerRoute?
+    @State private var serverStatus: ServerStatusRoute?
     @State private var detent: PresentationDetent = .medium
-
-    private struct ServerRoute: Hashable, Identifiable {
-        let id: UUID
-        let name: String
-    }
 
     private struct Deleting: Identifiable {
         let host: UUID
@@ -1907,8 +1928,13 @@ private struct HomeViewSheet: View {
                                 Menu {
                                     if host.up && AppSettings.shared.serverStatus {
                                         Button {
-                                            detent = .large
-                                            serverStatus = ServerRoute(id: host.id, name: host.name)
+                                            if let openPage {
+                                                openPage(host.id, host.name)
+                                                dismiss()
+                                            } else {
+                                                detent = .large
+                                                serverStatus = ServerStatusRoute(id: host.id, name: host.name)
+                                            }
                                         } label: {
                                             Label(tr("monitor.title"), systemImage: "gauge.with.dots.needle.33percent")
                                         }

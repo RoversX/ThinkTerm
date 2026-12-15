@@ -13,6 +13,9 @@ struct SidebarPanel: View {
     var onEditHost: () -> Void
     var onSettings: () -> Void
     var onOverview: () -> Void
+    /// The Server Status of the computer whose Space is on show, by its
+    /// id and name: its row is under the overview's.
+    var onServerStatus: ((UUID, String) -> Void)? = nil
     /// Back to Threads.
     var onLeave: () -> Void
     /// Another host's terminal, for a thread or a Space of it picked here;
@@ -37,6 +40,7 @@ struct SidebarPanel: View {
             onBack: onLeave,
             onEditHost: onEditHost,
             overview: (on: overviewOn, tap: onOverview),
+            serverStatus: onServerStatus,
             done: done,
             inFront: model,
             drawerOpen: drawerOpen,

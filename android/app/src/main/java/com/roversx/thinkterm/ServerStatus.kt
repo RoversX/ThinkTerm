@@ -176,8 +176,21 @@ class MonitorNow(
     val temps: List<MonitorTemp>,
 )
 
-/// `first` is the first sample's number, counted from the page's start.
-class MonitorHistory(val first: Int, val t: DoubleArray, val rx: DoubleArray, val tx: DoubleArray, val read: DoubleArray, val write: DoubleArray)
+/// `first` is the first sample's number, counted from the page's start;
+/// `gpus`, each GPU's chart, in `MonitorNow.gpus`' order.
+class MonitorHistory(
+    val first: Int,
+    val t: DoubleArray,
+    val rx: DoubleArray,
+    val tx: DoubleArray,
+    val read: DoubleArray,
+    val write: DoubleArray,
+    val gpus: List<MonitorGpuHistory>,
+)
+
+/// A GPU's use and how full its memory is, in percent, one per `t`; NaN
+/// where the card did not say, or had not been seen yet.
+class MonitorGpuHistory(val util: DoubleArray, val mem: DoubleArray)
 
 class MonitorLoadHistory(val t: DoubleArray, val one: DoubleArray, val five: DoubleArray, val fifteen: DoubleArray)
 
@@ -214,6 +227,8 @@ object MonitorViews {
     private fun JSONObject.optDoubleOrNull(key: String): Double? = if (has(key) && !isNull(key)) getDouble(key) else null
     private fun JSONObject.optStringOrNull(key: String): String? = if (has(key) && !isNull(key)) getString(key) else null
     private fun JSONArray?.doubles(): DoubleArray = this?.let { a -> DoubleArray(a.length()) { a.getDouble(it) } } ?: DoubleArray(0)
+    /// Numbers of which some may be null: NaN for those.
+    private fun JSONArray?.shares(): DoubleArray = this?.let { a -> DoubleArray(a.length()) { if (a.isNull(it)) Double.NaN else a.getDouble(it) } } ?: DoubleArray(0)
     private fun <T> JSONArray?.list(read: (JSONObject) -> T): List<T> =
         this?.let { a -> List(a.length()) { read(a.getJSONObject(it)) } } ?: emptyList()
 
@@ -301,6 +316,7 @@ object MonitorViews {
                 h.optJSONArray("tx").doubles(),
                 h.optJSONArray("read").doubles(),
                 h.optJSONArray("write").doubles(),
+                h.optJSONArray("gpus").list { MonitorGpuHistory(it.optJSONArray("util").shares(), it.optJSONArray("mem").shares()) },
             ),
             loadHistory = MonitorLoadHistory(
                 l.optJSONArray("t").doubles(),
@@ -390,6 +406,10 @@ private class Ink(private val dark: Boolean) {
     val disk = pair(0xFF34D399 to 0xFF2DD4BF, 0xFF059669 to 0xFF0D9488)
     val diskSoft = pair(0xFF6EE7B7 to 0xFF99F6E4, 0xFF34D399 to 0xFF2DD4BF)
     val gpu = pair(0xFFA3E635 to 0xFF4ADE80, 0xFF65A30D to 0xFF16A34A)
+    /// A GPU's use in its bars: the card's green without the lime, which
+    /// reads harsh in filled bars. Its memory takes the memory card's
+    /// purple.
+    val gpuUse = pair(0xFF22C55E to 0xFF4ADE80, 0xFF16A34A to 0xFF22C55E)
     val temps = pair(0xFFFDBA74 to 0xFFFB7185, 0xFFEA580C to 0xFFE11D48)
     val processes = pair(0xFFFB7185 to 0xFFF472B6, 0xFFE11D48 to 0xFFDB2777)
     /// Cool to hot, for a temperature.
@@ -471,11 +491,12 @@ object MonitorFormat {
 /// How far back the rate charts reach: about 90 samples, at most 5 minutes.
 private fun windowOf(interval: Int) = min(300.0, max(interval, 1) * 90.0)
 
-/// A connected computer's Server Status, from its menu on Threads: what the
-/// host is doing, read every few seconds over the connection's own session
-/// while the page is on screen (`TerminalModel.monitorStart`), and nothing
-/// once it is not. Its busiest programs are read with it, for the table at
-/// its foot; the full list, searched, is a page of its own over it.
+/// A connected computer's Server Status, from its menu on Threads or the
+/// terminal sidebar's row: what the host is doing, read every few seconds
+/// over the connection's own session while the page is on screen
+/// (`TerminalModel.monitorStart`), and nothing once it is not. Its busiest
+/// programs are read with it, for the table at its foot; the full list,
+/// searched, is a page of its own over it.
 @Composable
 fun ServerStatusScreen(host: Host, onBack: () -> Unit) {
     val settings = AppSettings.get(LocalContext.current)
@@ -602,11 +623,15 @@ private fun StatusCards(
     val ink = remember(colors.dark) { Ink(colors.dark) }
     var picking by remember { mutableStateOf(false) }
     var sort by remember { mutableStateOf(settings.monitorSort) }
+    // The window's width, not the device's: a tablet, a phone on its side,
+    // a window beside another app's each get the columns that fit them.
+    val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp >= TWO_COLUMNS_AT
     GroupedPage(
         hostName,
         onBack,
         largeTitle = false,
         ground = pageGround(),
+        readableWidth = if (wide) TWO_COLUMNS_WIDTH else READABLE_WIDTH,
         trailing = {
             Box {
                 GlassTextButton(tr("monitor.seconds", interval)) { picking = true }
@@ -626,7 +651,7 @@ private fun StatusCards(
         },
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            HostHead(snapshot, hostName, ink)
+            HostHead(snapshot, hostName, ink, wide)
             StateNote(snapshot, onRetry)
             val now = snapshot?.now
             if (snapshot != null && now != null) {
@@ -634,18 +659,54 @@ private fun StatusCards(
                 // cards stand ready with dashes, so the page does not jump
                 // down when they fill.
                 val pending = snapshot.history.t.isEmpty()
-                if (now.cpu != null || pending) CpuCard(now.cpu, snapshot.system, now.temps.firstOrNull { t -> t.name == "CPU" }?.celsius, ink)
-                if (now.load != null && snapshot.loadHistory.t.isNotEmpty()) LoadCard(now.load, snapshot, snapshot.system?.cores ?: 0, ink)
-                if (now.gpus.isNotEmpty()) GpuCard(now.gpus, snapshot.system, ink)
-                now.memory?.let { MemoryCard(it, ink) }
-                if (now.network != null || pending) NetworkCard(now.network, snapshot, ink)
-                now.disk?.let { DiskCard(it, snapshot, ink) }
-                if (now.temps.isNotEmpty()) TempsCard(now.temps, ink)
-                ProcessesCard(model.serverMonitor, sort, { sort = it; settings.monitorSort = it }, ink, onRetryProcesses, onProcesses)
+                if (wide) {
+                    // The processors and their load on the left, where the
+                    // eye starts; memory, network, disks and temperatures on
+                    // the right.
+                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Top) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                            ProcessorCards(snapshot, now, pending, ink)
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                            OtherCards(snapshot, now, pending, ink)
+                        }
+                    }
+                } else {
+                    ProcessorCards(snapshot, now, pending, ink)
+                    OtherCards(snapshot, now, pending, ink)
+                }
+                // Under both columns, the whole width: room for more of each
+                // program.
+                ProcessesCard(model.serverMonitor, sort, { sort = it; settings.monitorSort = it }, ink, now.memory?.total, onRetryProcesses, onProcesses)
                 Text(tr("monitor.foot"), color = colors.secondary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp))
             }
         }
     }
+}
+
+/// From this width on the cards stand in two columns, each still as wide as
+/// a phone's one; and the widest the two run, past which they would only
+/// stretch.
+private val TWO_COLUMNS_AT = 760.dp
+private val TWO_COLUMNS_WIDTH = 1100.dp
+
+/// The processors' cards: their shares, their load, a GPU's. One column's
+/// top, or the left one of two.
+@Composable
+private fun ProcessorCards(snapshot: MonitorSnapshot, now: MonitorNow, pending: Boolean, ink: Ink) {
+    if (now.cpu != null || pending) CpuCard(now.cpu, snapshot.system, now.temps.firstOrNull { t -> t.name == "CPU" }?.celsius, ink)
+    if (now.load != null && snapshot.loadHistory.t.isNotEmpty()) LoadCard(now.load, snapshot, snapshot.system?.cores ?: 0, ink)
+    if (now.gpus.isNotEmpty()) GpuCard(now.gpus, snapshot.system, snapshot, ink)
+}
+
+/// The rest: memory, network, disks, temperatures. Under the processors' in
+/// one column, beside them in two.
+@Composable
+private fun OtherCards(snapshot: MonitorSnapshot, now: MonitorNow, pending: Boolean, ink: Ink) {
+    now.memory?.let { MemoryCard(it, ink) }
+    if (now.network != null || pending) NetworkCard(now.network, snapshot, ink)
+    now.disk?.let { DiskCard(it, snapshot, ink) }
+    if (now.temps.isNotEmpty()) TempsCard(now.temps, ink)
 }
 
 /// The page's ground: black in the dark, so the cards stand off it; the
@@ -658,7 +719,7 @@ private fun pageGround() = if (MaterialTheme.colorScheme.surface.luminance() < 0
 /// The computer: its system's mark, its name and its system, and a line of
 /// what it is, with how quickly it answers.
 @Composable
-private fun HostHead(snapshot: MonitorSnapshot?, hostName: String, ink: Ink) {
+private fun HostHead(snapshot: MonitorSnapshot?, hostName: String, ink: Ink, wide: Boolean) {
     val colors = groupedColors()
     val system = snapshot?.system
     Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -684,7 +745,7 @@ private fun HostHead(snapshot: MonitorSnapshot?, hostName: String, ink: Ink) {
         }
         val now = snapshot?.now
         if (now != null && system != null) {
-            Facts(snapshot, system, now, ink)
+            Facts(snapshot, system, now, ink, wide)
             system.container?.let { Text(tr("monitor.container", it), color = colors.secondary, fontSize = 13.sp) }
         }
     }
@@ -692,10 +753,11 @@ private fun HostHead(snapshot: MonitorSnapshot?, hostName: String, ink: Ink) {
 
 /// What the computer is, a name over each figure, two to a row: how
 /// quickly it answers, its processors, its memory, how long it has been up.
-/// One to a row at the largest text sizes, and a figure too long for its
-/// column goes on to a second line, so none is cut short.
+/// One to a row at the largest text sizes; on a wide page (`wide`) twice as
+/// many. A figure too long for its column goes on to a second line, so none
+/// is cut short.
 @Composable
-private fun Facts(snapshot: MonitorSnapshot, system: MonitorSystem, now: MonitorNow, ink: Ink) {
+private fun Facts(snapshot: MonitorSnapshot, system: MonitorSystem, now: MonitorNow, ink: Ink, wide: Boolean) {
     val colors = groupedColors()
     // Each name and its figure; the latency's (null) is drawn with its dot.
     val facts = buildList<Pair<String, String?>> {
@@ -704,7 +766,7 @@ private fun Facts(snapshot: MonitorSnapshot, system: MonitorSystem, now: Monitor
         now.memory?.let { add(tr("monitor.memory.label") to MonitorFormat.memory(it.total)) }
         now.uptime?.let { add(tr("monitor.uptime") to MonitorFormat.duration(it)) }
     }
-    val columns = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f) 1 else 2
+    val columns = (if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f) 1 else 2) * (if (wide) 2 else 1)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         for (start in facts.indices step columns) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -1342,7 +1404,7 @@ private fun DiskCard(disk: MonitorDisk, snapshot: MonitorSnapshot, ink: Ink) {
 }
 
 @Composable
-private fun GpuCard(gpus: List<MonitorGpu>, system: MonitorSystem?, ink: Ink) {
+private fun GpuCard(gpus: List<MonitorGpu>, system: MonitorSystem?, snapshot: MonitorSnapshot, ink: Ink) {
     val colors = groupedColors()
     // Their use on average, and the warmest.
     val use = gpus.mapNotNull { it.util }
@@ -1366,14 +1428,15 @@ private fun GpuCard(gpus: List<MonitorGpu>, system: MonitorSystem?, ink: Ink) {
         }
         for ((index, gpu) in gpus.withIndex()) {
             if (index > 0) Divider()
-            GpuBox(index, gpu, ink)
+            GpuBox(index, gpu, snapshot, ink)
         }
     }
 }
 
-/// One GPU: four rings, then its memory, its power and the programs on it.
+/// One GPU: four rings, its use and memory over the last few minutes, then
+/// its memory, its power and the programs on it.
 @Composable
-private fun GpuBox(index: Int, gpu: MonitorGpu, ink: Ink) {
+private fun GpuBox(index: Int, gpu: MonitorGpu, snapshot: MonitorSnapshot, ink: Ink) {
     val colors = groupedColors()
     val memShare = gpu.memUsed?.let { used -> gpu.memTotal?.takeIf { it > 0 }?.let { used / it } } ?: 0.0
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1390,6 +1453,7 @@ private fun GpuBox(index: Int, gpu: MonitorGpu, ink: Ink) {
             // colours: a cool GPU is green, not red at its tip.
             Dial(tr("monitor.gpu.temp"), gpu.temp?.let { ((it - 20) / 80).coerceIn(0.03, 1.0).toFloat() } ?: 0f, gpu.temp?.let { "${it.roundToInt()}°C" } ?: "–", ink.heat, ink, Modifier.weight(1f), gauge = true)
         }
+        GpuBars(snapshot, gpu, snapshot.history.gpus.getOrNull(index), ink)
         Divider()
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val used = gpu.memUsed
@@ -1418,6 +1482,26 @@ private fun GpuBox(index: Int, gpu: MonitorGpu, ink: Ink) {
             }
         }
     }
+}
+
+/// A GPU's use rising over the middle and how full its memory is falling
+/// under it, as bars over the minutes the network's cover, each half to
+/// 100 %. A half the card gives no figure for ("[N/A]") is left out.
+@Composable
+private fun GpuBars(snapshot: MonitorSnapshot, gpu: MonitorGpu, chart: MonitorGpuHistory?, ink: Ink) {
+    val use = gpu.util?.let { now ->
+        BarSeries(tr("monitor.gpu.util"), tr("monitor.gpu.util"), ink.gpuUse, chart?.util ?: DoubleArray(0), now)
+    }
+    val used = gpu.memUsed
+    val total = gpu.memTotal
+    val memory = if (used != null && total != null && total > 0) {
+        BarSeries(tr("monitor.gpu.mem"), tr("monitor.gpu.mem"), ink.memory, chart?.mem ?: DoubleArray(0), min(used / total * 100, 100.0))
+    } else {
+        null
+    }
+    val upper = use ?: memory ?: return
+    val lower = if (use == null) null else memory
+    RateBars(snapshot, snapshot.history, upper, lower, if (lower == null) 100.dp else 120.dp, ink, percent = true)
 }
 
 @Composable
@@ -1740,8 +1824,10 @@ private fun DrawScope.tooltip(
 }
 
 /// A rate chart's series: its name, what its chip says before its figure
-/// ("↑", "Read", or nothing), and its hue.
-private class BarSeries(val label: String, val mark: String, val colors: List<Color>, val values: DoubleArray)
+/// ("↑", "Read", or nothing), its hue, and one value a sample (a share not
+/// known is NaN); `now`, what its chip says with no bar framed, if not its
+/// half's top.
+private class BarSeries(val label: String, val mark: String, val colors: List<Color>, val values: DoubleArray, val now: Double? = null)
 
 /// A bar's samples, averaged, and its latest sample's time.
 private class Bar(val id: Int, val up: Double, val down: Double, val t: Double)
@@ -1752,9 +1838,11 @@ private class Bar(val id: Int, val up: Double, val down: Double, val t: Double)
 /// whose top the chip at its left says. Each bar has a track behind it, so
 /// the minutes still to come show empty; new bars slide in at the right,
 /// the newest growing as its samples come. A finger drawn across it frames
-/// a bar, and the chips say its values and the foot its time.
+/// a bar, and the chips say its values and the foot its time. Shares
+/// (`percent`, a GPU's) stand each half on 100 %, and their chips say the
+/// figure now.
 @Composable
-private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: BarSeries, lower: BarSeries?, height: Dp, ink: Ink) {
+private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: BarSeries, lower: BarSeries?, height: Dp, ink: Ink, percent: Boolean = false) {
     val times = history.t
     val colors = groupedColors()
     val measurer = rememberTextMeasurer()
@@ -1762,6 +1850,7 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
     val footStyle = TextStyle(fontSize = 11.sp, color = colors.secondary, fontFeatureSettings = "tnum")
     val clock = remember { DateFormat.getTimeInstance(DateFormat.MEDIUM) }
     var picked by remember { mutableStateOf<Float?>(null) }
+    val figure = { v: Double -> if (v.isNaN()) "–" else if (percent) MonitorFormat.percent(v) else MonitorFormat.rate(v) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // A bar is `per` samples, `per` the least that fits the window's
         // samples into bars at least 9 dp apart. Bars go by the samples'
@@ -1774,24 +1863,41 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
         val count = (capacity + per - 1) / per
         val newest = if (times.isEmpty()) 0 else (history.first + times.size - 1) / per
         val bars = remember(times, upper.values, lower?.values, per, count) {
+            // Each half's sum and how many samples it has: a share not
+            // known counts for neither.
             val sums = HashMap<Int, DoubleArray>()
             for ((i, t) in times.withIndex()) {
                 val b = (history.first + i) / per
                 if (b <= newest - count) continue
-                val sum = sums.getOrPut(b) { DoubleArray(4) }
-                sum[0] += upper.values.getOrElse(i) { 0.0 }
-                sum[1] += lower?.values?.getOrElse(i) { 0.0 } ?: 0.0
-                sum[2] += 1
-                sum[3] = t
+                val sum = sums.getOrPut(b) { DoubleArray(5) }
+                val up = upper.values.getOrElse(i) { Double.NaN }
+                if (!up.isNaN()) {
+                    sum[0] += up
+                    sum[1] += 1
+                }
+                val down = lower?.values?.getOrElse(i) { Double.NaN } ?: Double.NaN
+                if (!down.isNaN()) {
+                    sum[2] += down
+                    sum[3] += 1
+                }
+                sum[4] = t
             }
-            sums.keys.sorted().map { b -> sums.getValue(b).let { Bar(b, it[0] / it[2], it[1] / it[2], it[3]) } }
+            // A half with nothing known in its bar is NaN; a bar with
+            // nothing known at all is its track alone, as one still to come.
+            sums.keys.sorted().mapNotNull { b ->
+                sums.getValue(b).let {
+                    if (it[1] == 0.0 && it[3] == 0.0) null else Bar(b, if (it[1] > 0) it[0] / it[1] else Double.NaN, if (it[3] > 0) it[2] / it[3] else Double.NaN, it[4])
+                }
+            }
         }
-        val peakUp = bars.maxOfOrNull { it.up } ?: 0.0
-        val peakDown = bars.maxOfOrNull { it.down } ?: 0.0
+        val peakUp = bars.maxOfOrNull { it.up.takeUnless(Double::isNaN) ?: 0.0 } ?: 0.0
+        val peakDown = bars.maxOfOrNull { it.down.takeUnless(Double::isNaN) ?: 0.0 } ?: 0.0
         // Each half to its own top; a kilobyte a second at least, so an
-        // idle line's few bytes stay small.
-        val topUp by animateFloatAsState(max(peakUp, 1024.0).toFloat(), tween(300), label = "bars-up")
-        val topDown by animateFloatAsState(max(peakDown, 1024.0).toFloat(), tween(300), label = "bars-down")
+        // idle line's few bytes stay small. A share's is the whole.
+        val wholeUp = if (percent) 100.0 else max(peakUp, 1024.0)
+        val wholeDown = if (percent) 100.0 else max(peakDown, 1024.0)
+        val topUp by animateFloatAsState(wholeUp.toFloat(), tween(300), label = "bars-up")
+        val topDown by animateFloatAsState(wholeDown.toFloat(), tween(300), label = "bars-down")
         // Bars of another size are other bars: no sliding between them.
         val slide by key(per) { animateFloatAsState(newest.toFloat(), tween(300, easing = FastOutSlowInEasing), label = "bars-slide") }
         // The newest bar grows from nothing and then eases to each new
@@ -1806,8 +1912,8 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
                 growDown.snapTo(0f)
                 growing = newest
             }
-            launch { growUp.animateTo((last?.up ?: 0.0).toFloat(), tween(300)) }
-            launch { growDown.animateTo((last?.down ?: 0.0).toFloat(), tween(300)) }
+            launch { growUp.animateTo((last?.up?.takeUnless(Double::isNaN) ?: 0.0).toFloat(), tween(300)) }
+            launch { growDown.animateTo((last?.down?.takeUnless(Double::isNaN) ?: 0.0).toFloat(), tween(300)) }
         }
         Canvas(
             Modifier
@@ -1824,7 +1930,7 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
                     }
                 }
                 .semantics {
-                    contentDescription = listOfNotNull(upper, lower).joinToString(", ") { s -> s.label + " " + (s.values.lastOrNull()?.let(MonitorFormat::rate) ?: "–") }
+                    contentDescription = listOfNotNull(upper, lower).joinToString(", ") { s -> s.label + " " + ((s.now ?: s.values.lastOrNull())?.takeUnless(Double::isNaN)?.let(figure) ?: "–") }
                 },
         ) {
             val plotW = size.width
@@ -1837,7 +1943,7 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
             val gap = if (mirror) 1.5.dp.toPx() else 0f
             // Bar b's middle; the newest at the right once it has slid in.
             fun x(b: Int) = plotW - (slide - b + 0.5f) * pitch
-            fun length(v: Double, top: Float) = if (v <= 0) 0f else max(barW, ((room - gap) * (v / top)).toFloat()).coerceAtMost(room - gap)
+            fun length(v: Double, top: Float) = if (v.isNaN() || v <= 0) 0f else max(barW, ((room - gap) * (v / top)).toFloat()).coerceAtMost(room - gap)
             val radius = CornerRadius(barW / 2)
             val upBrush = Brush.verticalGradient(listOf(upper.colors.last(), upper.colors.first()), startY = 0f, endY = base)
             val downBrush = lower?.let { Brush.verticalGradient(listOf(it.colors.first(), it.colors.last()), startY = base, endY = plotH) }
@@ -1886,9 +1992,9 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
                 drawText(now, topLeft = Offset(plotW - now.size.width, footY))
             }
             // A half's figure, over its bars at the left: the framed bar's,
-            // or the half's top.
+            // or the half's top (a share's now).
             fun chip(series: BarSeries, value: Double, top: Boolean) {
-                val text = measurer.measure((if (series.mark.isEmpty()) "" else series.mark + " ") + MonitorFormat.rate(value), chipStyle)
+                val text = measurer.measure((if (series.mark.isEmpty()) "" else series.mark + " ") + figure(value), chipStyle)
                 val padX = 8.dp.toPx()
                 val padY = 3.dp.toPx()
                 val w = text.size.width + padX * 2
@@ -1901,8 +2007,8 @@ private fun RateBars(snapshot: MonitorSnapshot, history: MonitorHistory, upper: 
             }
             // No chips over an empty chart: no scale yet to say.
             if (bars.isNotEmpty()) {
-                chip(upper, selected?.up ?: max(peakUp, 1024.0), top = true)
-                if (lower != null) chip(lower, selected?.down ?: max(peakDown, 1024.0), top = false)
+                chip(upper, selected?.up ?: upper.now ?: wholeUp, top = true)
+                if (lower != null) chip(lower, selected?.down ?: lower.now ?: wholeDown, top = false)
             }
         }
     }
@@ -1917,7 +2023,7 @@ private fun sorted(rows: List<MonitorProcess>, sort: String) =
 /// that opens the full list. Folded, as it is at first, the host is not
 /// asked for them.
 @Composable
-private fun ProcessesCard(feed: ServerMonitorFeed, sort: String, onSort: (String) -> Unit, ink: Ink, retry: () -> Unit, open: () -> Unit) {
+private fun ProcessesCard(feed: ServerMonitorFeed, sort: String, onSort: (String) -> Unit, ink: Ink, memoryTotal: Double?, retry: () -> Unit, open: () -> Unit) {
     MonitorCard("sliders-vertical", tr("monitor.processes"), ink.processes, "processes") {
         // Read here, so a new list redraws this card and not the page.
         val now = feed.processes
@@ -1933,6 +2039,7 @@ private fun ProcessesCard(feed: ServerMonitorFeed, sort: String, onSort: (String
             onSort,
             list.waiting(),
             ink,
+            memoryTotal = memoryTotal,
             failure = if (failed) list.reason ?: "" else null,
             retry = if (list?.state == "failed") retry else null,
         )
@@ -1948,7 +2055,9 @@ private fun ProcessesCard(feed: ServerMonitorFeed, sort: String, onSort: (String
 
 /// PID, name, user, processor and memory, the sorted column's head marked
 /// and a tap on a head sorting by it. `failure` is the computer's reason
-/// the list could not be read ("" when it gave none).
+/// the list could not be read ("" when it gave none). Given the room
+/// (`PROCESSES_ROOMY_AT`), the user's name has more of it and each
+/// program's share of the memory (`memoryTotal`) has a column too.
 @Composable
 private fun ProcessTable(
     rows: List<MonitorProcess>,
@@ -1956,13 +2065,18 @@ private fun ProcessTable(
     onSort: (String) -> Unit,
     waiting: Boolean,
     ink: Ink,
+    memoryTotal: Double? = null,
     failure: String? = null,
     retry: (() -> Unit)? = null,
-) {
+) = BoxWithConstraints {
+    val roomy = maxWidth >= PROCESSES_ROOMY_AT
+    // The memory's total, when the shares have a column.
+    val sharesOf = memoryTotal?.takeIf { roomy && it > 0 }
     val colors = groupedColors()
     val pid = 58.dp
-    val user = 64.dp
+    val user = if (roomy) 110.dp else 64.dp
     val cpu = 54.dp
+    val share = 66.dp
     val mem = 66.dp
     val head = TextStyle(color = ink.processes[0], fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     Column {
@@ -1971,6 +2085,7 @@ private fun ProcessTable(
             Text(tr("monitor.process"), style = head, modifier = Modifier.weight(1f))
             Text(tr("monitor.user"), style = head, modifier = Modifier.width(user), maxLines = 1)
             SortHead("cpu", tr("monitor.cpu.col"), sort, onSort, head, ink, cpu)
+            if (sharesOf != null) Text(tr("monitor.memshare.col"), style = head, modifier = Modifier.width(share), maxLines = 1, textAlign = TextAlign.End)
             SortHead("memory", tr("monitor.mem.col"), sort, onSort, head, ink, mem)
         }
         Divider()
@@ -2008,12 +2123,17 @@ private fun ProcessTable(
                     Cell(row.name, colors.primary, Modifier.weight(1f), middle = true)
                     Cell(row.user, colors.secondary, Modifier.width(user))
                     Cell(row.cpu?.let { String.format(Locale.getDefault(), "%.1f", it) } ?: "–", colors.primary, Modifier.width(cpu), end = true, bold = sort == "cpu")
+                    if (sharesOf != null) Cell(String.format(Locale.getDefault(), "%.1f", row.mem / sharesOf * 100), colors.primary, Modifier.width(share), end = true)
                     Cell(MonitorFormat.memory(row.mem), colors.primary, Modifier.width(mem), end = true, bold = sort == "memory")
                 }
             }
         }
     }
 }
+
+/// From this width on the process table gives the user's name more room
+/// and each program's share of the memory a column.
+private val PROCESSES_ROOMY_AT = 560.dp
 
 @Composable
 private fun Cell(text: String, color: Color, modifier: Modifier, end: Boolean = false, bold: Boolean = false, middle: Boolean = false, size: TextUnit = 14.sp) {
@@ -2058,7 +2178,14 @@ private fun ProcessList(model: TerminalModel, query: String, onQuery: (String) -
         GlassSearchField(query, tr("monitor.search"), Modifier.padding(horizontal = 16.dp).padding(top = 8.dp), onQuery)
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Panel {
-                ProcessTable(sorted(list?.rows ?: emptyList(), sort), sort, { sort = it; settings.monitorSort = it }, list.waiting(), ink)
+                ProcessTable(
+                    sorted(list?.rows ?: emptyList(), sort),
+                    sort,
+                    { sort = it; settings.monitorSort = it },
+                    list.waiting(),
+                    ink,
+                    memoryTotal = model.serverMonitor.snapshot?.now?.memory?.total,
+                )
             }
             if (list != null && !list.waiting()) {
                 val footer = when {

@@ -192,7 +192,8 @@ fun SpaceList(
     done: () -> Unit = {},
     /// The terminal on screen's own session: it reads its views already.
     inFront: TerminalModel? = null,
-    /// Threads home: a connected computer's Server Status, from its menu.
+    /// A connected computer's Server Status: on Threads home from its ⋯
+    /// menu, in a sidebar from a row under the overview's.
     onServerStatus: ((Host) -> Unit)? = null,
     drawerOpen: Boolean = false,
     /// A sidebar: a Space of another host was picked (or swiped to): that
@@ -453,6 +454,8 @@ fun SpaceList(
                                         folded = folded,
                                         skipGrouped = grouped,
                                         overview = overview,
+                                        // The computer whose Space this is.
+                                        serverStatus = if (place == ListPlace.PANEL) onServerStatus?.let { open -> { open(listHost) } } else null,
                                         onOpen = { done(); toTerminal(listHost) },
                                         onRow = ::openRow,
                                         connect = { pick(listHost, null) },
@@ -1103,6 +1106,9 @@ private fun SpaceRows(
     folded: MutableList<String>,
     skipGrouped: Boolean,
     overview: Pair<Boolean, () -> Unit>?,
+    /// A sidebar: this computer's Server Status, a row under the
+    /// overview's while it is connected and the page is not turned off.
+    serverStatus: (() -> Unit)?,
     onOpen: () -> Unit,
     onRow: (Host, TerminalModel, TreeSpace, TreeProject, ThreadRow) -> Unit,
     connect: () -> Unit,
@@ -1130,6 +1136,9 @@ private fun SpaceRows(
     }
     val space = model.tree?.spaces?.firstOrNull { it.id == spaceId } ?: model.shownSpace()
     overview?.let { (on, tap) -> HomeRow(icon = "grid-2x2", title = tr("overview"), selected = on, onClick = tap) }
+    if (serverStatus != null && AppSettings.shared.serverStatus && model.isConnected) {
+        HomeRow(icon = "cpu", title = tr("monitor.title"), onClick = serverStatus)
+    }
     if (space == null) return
     // With projects by repository, the ones in a repository are listed in
     // theirs, above, and only the rest here.

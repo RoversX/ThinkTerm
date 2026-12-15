@@ -25,6 +25,9 @@ struct ThreadsHome: View {
         case terminal(UUID, panel: Bool)
         case hosts
         case settings
+        /// A computer's Server Status, by its host's id and name: from its
+        /// ⋯ menu on a wide screen, the whole window's.
+        case server(UUID, String)
     }
 
     var body: some View {
@@ -35,6 +38,7 @@ struct ThreadsHome: View {
                 onSettings: { path.append(Route.settings) },
                 onHosts: { path.append(Route.hosts) },
                 onAddHost: { adding = true },
+                serverStatus: { id, name in path.append(Route.server(id, name)) },
                 live: path.isEmpty
             )
             .toolbar(.hidden, for: .navigationBar)
@@ -48,6 +52,10 @@ struct ThreadsHome: View {
                     HostsView()
                 case .settings:
                     SettingsView(showLog: nil)
+                case .server(let id, let name):
+                    if let session = sessions.existing(id) {
+                        ServerStatusPage(feed: session.serverMonitor, model: session, hostName: name)
+                    }
                 }
             }
         }

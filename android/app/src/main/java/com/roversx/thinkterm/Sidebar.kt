@@ -79,6 +79,9 @@ fun SidebarPanel(
     onEditHost: () -> Unit,
     onSettings: () -> Unit,
     onOverview: () -> Unit,
+    /// The Server Status of the computer whose Space is on show: its row is
+    /// under the overview's.
+    onServerStatus: (Host) -> Unit,
     /// Back to Threads home.
     onLeave: () -> Unit,
     /// Another host's terminal, for a thread or (with the sidebar out) a
@@ -99,6 +102,7 @@ fun SidebarPanel(
         overview = overviewOn to onOverview,
         done = done,
         inFront = model,
+        onServerStatus = onServerStatus,
         drawerOpen = drawerOpen,
         onSwitch = { onHost(it, true) },
     )

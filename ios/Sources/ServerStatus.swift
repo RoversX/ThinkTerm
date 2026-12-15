@@ -133,6 +133,15 @@ struct MonitorHistory: Decodable {
     let tx: [Double]
     let read: [Double]
     let write: [Double]
+    /// Each GPU's chart, in `MonitorNow.gpus`' order.
+    let gpus: [MonitorGPUHistory]
+}
+
+/// A GPU's use and how full its memory is, in percent, one per `t`; none
+/// where the card did not say, or had not been seen yet.
+struct MonitorGPUHistory: Decodable {
+    let util: [Double?]
+    let mem: [Double?]
 }
 
 struct MonitorLoadHistory: Decodable {
@@ -222,6 +231,10 @@ private enum Ink {
     static let disk = pair(dark: (0x34D399, 0x2DD4BF), light: (0x059669, 0x0D9488))
     static let diskSoft = pair(dark: (0x6EE7B7, 0x99F6E4), light: (0x34D399, 0x2DD4BF))
     static let gpu = pair(dark: (0xA3E635, 0x4ADE80), light: (0x65A30D, 0x16A34A))
+    /// A GPU's use in its bars: the card's green without the lime, which
+    /// reads harsh in filled bars. Its memory takes the memory card's
+    /// purple.
+    static let gpuUse = pair(dark: (0x22C55E, 0x4ADE80), light: (0x16A34A, 0x22C55E))
     static let temps = pair(dark: (0xFDBA74, 0xFB7185), light: (0xEA580C, 0xE11D48))
     static let processes = pair(dark: (0xFB7185, 0xF472B6), light: (0xE11D48, 0xDB2777))
     /// Cool to hot, for a temperature.
@@ -339,11 +352,19 @@ enum MonitorFormat {
 
 // MARK: - The page
 
-/// A connected computer's Server Status, from its menu: what the host is
-/// doing, read every few seconds over the connection's own session while
-/// the page is on show (`TerminalModel.monitorStart`), and nothing once
-/// it is not. Its busiest programs are read with it while the table at
-/// its foot is unfolded or their full list is on show.
+/// A computer's Server Status as a page to go to: its host's id, and the
+/// name its page carries.
+struct ServerStatusRoute: Hashable, Identifiable {
+    let id: UUID
+    let name: String
+}
+
+/// A connected computer's Server Status, from its menu or the sidebar's
+/// row: what the host is doing, read every few seconds over the
+/// connection's own session while the page is on show
+/// (`TerminalModel.monitorStart`), and nothing once it is not. Its
+/// busiest programs are read with it while the table at its foot is
+/// unfolded or their full list is on show.
 struct ServerStatusPage: View {
     @ObservedObject var feed: ServerMonitorFeed
     /// Not watched: only told when the page comes and goes.
@@ -363,49 +384,66 @@ struct ServerStatusPage: View {
     private var snapshot: MonitorSnapshot? { feed.snapshot }
     private var interval: Int { monitorIntervals.contains(savedInterval) ? savedInterval : defaultMonitorInterval }
 
+    /// From this width on the cards stand in two columns, each still as
+    /// wide as a phone's one: an iPad, a phone on its side.
+    static let twoColumnsAt: CGFloat = 760
+    /// The widest the cards run in one column, and in two: past these
+    /// they would only stretch.
+    static let oneColumnWidth: CGFloat = 720
+    static let twoColumnsWidth: CGFloat = 1100
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HostHead(snapshot: snapshot, hostName: hostName)
-                StateNote(snapshot: snapshot) { start() }
-                if let snapshot, let now = snapshot.now {
-                    // Shares and rates need a second sample: till it comes,
-                    // their cards stand ready with dashes, so the page does
-                    // not jump down when they fill.
-                    let pending = snapshot.history.t.isEmpty
-                    if now.cpu != nil || pending {
-                        CPUCard(cpu: now.cpu, system: snapshot.system, temp: now.temps.first { $0.name == "CPU" }?.celsius)
+        // The page's own width, not the screen's: a window beside another
+        // app's, a phone turned, each gets the columns that fit it.
+        GeometryReader { geo in
+            let wide = geo.size.width >= Self.twoColumnsAt
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    HostHead(snapshot: snapshot, hostName: hostName, wide: wide)
+                    StateNote(snapshot: snapshot) { start() }
+                    if let snapshot, let now = snapshot.now {
+                        // Shares and rates need a second sample: till it
+                        // comes, their cards stand ready with dashes, so the
+                        // page does not jump down when they fill.
+                        let pending = snapshot.history.t.isEmpty
+                        if wide {
+                            // The processors and their load on the left,
+                            // where the eye starts; memory, network, disks
+                            // and temperatures on the right.
+                            HStack(alignment: .top, spacing: 18) {
+                                VStack(spacing: 18) {
+                                    processorCards(snapshot, now: now, pending: pending)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .top)
+                                VStack(spacing: 18) {
+                                    otherCards(snapshot, now: now, pending: pending)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .top)
+                            }
+                        } else {
+                            processorCards(snapshot, now: now, pending: pending)
+                            otherCards(snapshot, now: now, pending: pending)
+                        }
+                        // Under both columns, the whole width: room for
+                        // more of each program.
+                        ProcessesCard(
+                            feed: model.serverProcesses,
+                            sort: $sort,
+                            memoryTotal: now.memory?.total,
+                            retry: { model.monitorProcesses(wantsProcesses, query: query) }
+                        ) { processesOpen = true }
+                        Text(tr("monitor.foot"))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
                     }
-                    if let load = now.load, !snapshot.load_history.t.isEmpty {
-                        LoadCard(load: load, snapshot: snapshot, cores: snapshot.system?.cores ?? 0)
-                    }
-                    if !now.gpus.isEmpty {
-                        GPUCard(gpus: now.gpus, system: snapshot.system)
-                    }
-                    if let memory = now.memory {
-                        MemoryCard(memory: memory)
-                    }
-                    if now.network != nil || pending {
-                        NetworkCard(network: now.network, snapshot: snapshot)
-                    }
-                    if let disk = now.disk {
-                        DiskCard(disk: disk, snapshot: snapshot)
-                    }
-                    if !now.temps.isEmpty {
-                        TempsCard(temps: now.temps)
-                    }
-                    ProcessesCard(feed: model.serverProcesses, sort: $sort, retry: { model.monitorProcesses(wantsProcesses, query: query) }) { processesOpen = true }
-                    Text(tr("monitor.foot"))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 28)
+                .frame(maxWidth: wide ? Self.twoColumnsWidth : Self.oneColumnWidth)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-            .padding(.bottom, 28)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
         }
         // Black in the dark, as iOS's own pages of cards are, so the cards
         // stand off it; the grouped grey in the light.
@@ -429,7 +467,7 @@ struct ServerStatusPage: View {
             }
         }
         .sheet(isPresented: $processesOpen, onDismiss: { query = "" }) {
-            ProcessListSheet(feed: model.serverProcesses, query: $query, sort: $sort)
+            ProcessListSheet(feed: model.serverProcesses, query: $query, sort: $sort, memoryTotal: snapshot?.now?.memory?.total)
         }
         // The programs are read while their table is open or their list
         // is on show, and not otherwise.
@@ -474,6 +512,39 @@ struct ServerStatusPage: View {
         processesOpen || !Folded.has(folded, "processes")
     }
 
+    /// The processors' cards: their shares, their load, a GPU's. One
+    /// column's top, or the left one of two.
+    @ViewBuilder
+    private func processorCards(_ snapshot: MonitorSnapshot, now: MonitorNow, pending: Bool) -> some View {
+        if now.cpu != nil || pending {
+            CPUCard(cpu: now.cpu, system: snapshot.system, temp: now.temps.first { $0.name == "CPU" }?.celsius)
+        }
+        if let load = now.load, !snapshot.load_history.t.isEmpty {
+            LoadCard(load: load, snapshot: snapshot, cores: snapshot.system?.cores ?? 0)
+        }
+        if !now.gpus.isEmpty {
+            GPUCard(gpus: now.gpus, system: snapshot.system, snapshot: snapshot)
+        }
+    }
+
+    /// The rest: memory, network, disks, temperatures. Under the
+    /// processors' in one column, beside them in two.
+    @ViewBuilder
+    private func otherCards(_ snapshot: MonitorSnapshot, now: MonitorNow, pending: Bool) -> some View {
+        if let memory = now.memory {
+            MemoryCard(memory: memory)
+        }
+        if now.network != nil || pending {
+            NetworkCard(network: now.network, snapshot: snapshot)
+        }
+        if let disk = now.disk {
+            DiskCard(disk: disk, snapshot: snapshot)
+        }
+        if !now.temps.isEmpty {
+            TempsCard(temps: now.temps)
+        }
+    }
+
     private func start() {
         model.monitorStart(interval: interval)
         model.monitorProcesses(wantsProcesses, query: query)
@@ -494,6 +565,8 @@ struct ServerStatusPage: View {
 private struct HostHead: View {
     let snapshot: MonitorSnapshot?
     let hostName: String
+    /// The page has two columns of cards: the figures go in one row.
+    var wide = false
 
     var body: some View {
         let system = snapshot?.system
@@ -520,7 +593,7 @@ private struct HostHead: View {
                 Spacer(minLength: 0)
             }
             if let snapshot, let now = snapshot.now, let system {
-                Facts(snapshot: snapshot, system: system, now: now)
+                Facts(snapshot: snapshot, system: system, now: now, wide: wide)
                 if let container = system.container {
                     Label(tr("monitor.container", container), systemImage: "shippingbox")
                         .font(.footnote)
@@ -535,12 +608,14 @@ private struct HostHead: View {
 
 /// What the computer is, a name over each figure, two to a row: how
 /// quickly it answers, its processors, its memory, how long it has been
-/// up. One to a row at the largest text sizes, and a figure too long for
-/// its column goes on to a second line, so none is cut short.
+/// up. One to a row at the largest text sizes; on a wide page twice as
+/// many. A figure too long for its column goes on to a second line, so
+/// none is cut short.
 private struct Facts: View {
     let snapshot: MonitorSnapshot
     let system: MonitorSystem
     let now: MonitorNow
+    var wide = false
     @Environment(\.dynamicTypeSize) private var textSize
 
     private enum Figure {
@@ -560,7 +635,7 @@ private struct Facts: View {
 
     var body: some View {
         let facts = facts
-        let columns = textSize.isAccessibilitySize ? 1 : 2
+        let columns = (textSize.isAccessibilitySize ? 1 : 2) * (wide ? 2 : 1)
         Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 12) {
             ForEach(Array(stride(from: 0, to: facts.count, by: columns)), id: \.self) { start in
                 GridRow {
@@ -1365,6 +1440,8 @@ private struct DiskCard: View {
 private struct GPUCard: View {
     let gpus: [MonitorGPU]
     let system: MonitorSystem?
+    /// The charts' samples.
+    let snapshot: MonitorSnapshot
 
     /// Their use on average, and the warmest.
     private var summary: String {
@@ -1395,16 +1472,18 @@ private struct GPUCard: View {
             }
             ForEach(Array(gpus.enumerated()), id: \.offset) { index, gpu in
                 if index > 0 { Divider() }
-                GPUBox(index: index, gpu: gpu)
+                GPUBox(index: index, gpu: gpu, snapshot: snapshot)
             }
         }
     }
 }
 
-/// One GPU: four rings, then its memory, its power and the programs on it.
+/// One GPU: four rings, its use and memory over the last few minutes,
+/// then its memory, its power and the programs on it.
 private struct GPUBox: View {
     let index: Int
     let gpu: MonitorGPU
+    let snapshot: MonitorSnapshot
 
     private var memShare: Double {
         guard let used = gpu.mem_used, let total = gpu.mem_total, total > 0 else { return 0 }
@@ -1427,6 +1506,7 @@ private struct GPUBox: View {
                 // colours: a cool GPU is green, not red at its tip.
                 Dial(label: tr("monitor.gpu.temp"), share: gpu.temp.map { min(max(($0 - 20) / 80, 0.03), 1) } ?? 0, text: gpu.temp.map { String(format: "%.0f°C", $0) } ?? "–", colors: Ink.heat, gauge: true)
             }
+            GPUBars(snapshot: snapshot, gpu: gpu, chart: index < snapshot.history.gpus.count ? snapshot.history.gpus[index] : nil)
             Divider()
             VStack(spacing: 6) {
                 if let used = gpu.mem_used, let total = gpu.mem_total {
@@ -1461,6 +1541,34 @@ private struct GPUBox: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A GPU's use rising over the middle and how full its memory is falling
+/// under it, as bars over the minutes the network's cover, each half to
+/// 100 %. A half the card gives no figure for ("[N/A]") is left out.
+private struct GPUBars: View {
+    let snapshot: MonitorSnapshot
+    let gpu: MonitorGPU
+    let chart: MonitorGPUHistory?
+
+    private var use: RateBars.Series? {
+        guard let now = gpu.util else { return nil }
+        return RateBars.Series(label: tr("monitor.gpu.util"), mark: tr("monitor.gpu.util"), colors: Ink.gpuUse, values: (chart?.util ?? []).map { $0 ?? .nan }, now: now)
+    }
+
+    private var memory: RateBars.Series? {
+        guard let used = gpu.mem_used, let total = gpu.mem_total, total > 0 else { return nil }
+        return RateBars.Series(label: tr("monitor.gpu.mem"), mark: tr("monitor.gpu.mem"), colors: Ink.memory, values: (chart?.mem ?? []).map { $0 ?? .nan }, now: min(used / total * 100, 100))
+    }
+
+    var body: some View {
+        let use = self.use
+        let memory = self.memory
+        if let upper = use ?? memory {
+            let lower = use == nil ? nil : memory
+            RateBars(snapshot: snapshot, first: snapshot.history.first, times: snapshot.history.t, upper: upper, lower: lower, height: lower == nil ? 100 : 120, percent: true)
         }
     }
 }
@@ -1821,14 +1929,18 @@ private struct Tooltip: View {
 /// whose top the chip at its left says. Each bar has a track behind it, so
 /// the minutes still to come show empty; new bars come in at the right. A
 /// finger on it frames a bar, and the chips say its values and the foot
-/// its time.
+/// its time. Shares (`percent`, a GPU's) stand each half on 100 %, and
+/// their chips say the figure now.
 private struct RateBars: View {
     struct Series {
         let label: String
         /// Before its figure in the chip: "↑", "Read", or nothing.
         let mark: String
         let colors: [Color]
+        /// One per sample; a share not known is `.nan`.
         let values: [Double]
+        /// What its chip says with no bar framed, if not its half's top.
+        var now: Double? = nil
     }
 
     private struct Bar: Identifiable {
@@ -1856,6 +1968,7 @@ private struct RateBars: View {
     let upper: Series
     var lower: Series? = nil
     let height: CGFloat
+    var percent = false
     @State private var picked: Double?
 
     private static let foot: CGFloat = 20
@@ -1867,7 +1980,11 @@ private struct RateBars: View {
         .frame(height: height + Self.foot)
         .accessibilityElement()
         .accessibilityLabel(([upper] + (lower.map { [$0] } ?? [])).map(\.label).joined(separator: ", "))
-        .accessibilityValue(([upper] + (lower.map { [$0] } ?? [])).map { s in s.values.last.map(MonitorFormat.rate) ?? "–" }.joined(separator: ", "))
+        .accessibilityValue(([upper] + (lower.map { [$0] } ?? [])).map { s in (s.now ?? s.values.last).flatMap { $0.isNaN ? nil : figure($0) } ?? "–" }.joined(separator: ", "))
+    }
+
+    private func figure(_ value: Double) -> String {
+        value.isNaN ? "–" : percent ? MonitorFormat.percent(value) : MonitorFormat.rate(value)
     }
 
     /// A bar is `per` samples, `per` the least that fits the window's
@@ -1881,26 +1998,38 @@ private struct RateBars: View {
         let per = max(1, (capacity + fit - 1) / fit)
         let count = (capacity + per - 1) / per
         let newest = times.isEmpty ? 0 : (first + times.count - 1) / per
-        var sums: [Int: (up: Double, down: Double, n: Double, t: Double)] = [:]
+        // Each half's sum and how many samples it has: a share not known
+        // counts for neither.
+        var sums: [Int: (up: Double, ups: Double, down: Double, downs: Double, t: Double)] = [:]
         for (i, t) in times.enumerated() {
             let b = (first + i) / per
             guard b > newest - count else { continue }
-            let up = i < upper.values.count ? upper.values[i] : 0
-            let down = lower.map { i < $0.values.count ? $0.values[i] : 0 } ?? 0
-            let sum = sums[b] ?? (0, 0, 0, 0)
-            sums[b] = (sum.up + up, sum.down + down, sum.n + 1, t)
+            var sum = sums[b] ?? (0, 0, 0, 0, 0)
+            if i < upper.values.count, !upper.values[i].isNaN {
+                sum.up += upper.values[i]
+                sum.ups += 1
+            }
+            if let lower, i < lower.values.count, !lower.values[i].isNaN {
+                sum.down += lower.values[i]
+                sum.downs += 1
+            }
+            sum.t = t
+            sums[b] = sum
         }
-        let bars = sums.keys.sorted().map { b in
+        // A half with nothing known in its bar is `.nan`; a bar with
+        // nothing known at all is its track alone, as one still to come.
+        let bars = sums.keys.sorted().compactMap { b -> Bar? in
             let sum = sums[b]!
-            return Bar(id: b, up: sum.up / sum.n, down: sum.down / sum.n, t: sum.t)
+            guard sum.ups > 0 || sum.downs > 0 else { return nil }
+            return Bar(id: b, up: sum.ups > 0 ? sum.up / sum.ups : .nan, down: sum.downs > 0 ? sum.down / sum.downs : .nan, t: sum.t)
         }
         return Layout(
             count: count,
             per: per,
             newest: newest,
             bars: bars,
-            peakUp: bars.map(\.up).max() ?? 0,
-            peakDown: bars.map(\.down).max() ?? 0
+            peakUp: bars.map(\.up).filter { !$0.isNaN }.max() ?? 0,
+            peakDown: bars.map(\.down).filter { !$0.isNaN }.max() ?? 0
         )
     }
 
@@ -1917,9 +2046,9 @@ private struct RateBars: View {
         // A bar is no shorter than it is wide: a little shows as a dot.
         let least = Double(barWidth) * unit
         // Each half to its own top; a kilobyte a second at least, so an
-        // idle line's few bytes stay small.
-        let topUp = max(l.peakUp, 1024)
-        let topDown = max(l.peakDown, 1024)
+        // idle line's few bytes stay small. A share's is the whole.
+        let topUp = percent ? 100 : max(l.peakUp, 1024)
+        let topDown = percent ? 100 : max(l.peakDown, 1024)
         let selected = picked.flatMap { at in l.bars.first { $0.id == Int(at.rounded()) } }
         VStack(spacing: 0) {
             Chart {
@@ -1979,12 +2108,12 @@ private struct RateBars: View {
             // No chips over an empty chart: no scale yet to say.
             .overlay(alignment: .topLeading) {
                 if !l.bars.isEmpty {
-                    chip(upper, selected.map(\.up) ?? topUp)
+                    chip(upper, selected.map(\.up) ?? upper.now ?? topUp)
                 }
             }
             .overlay(alignment: .bottomLeading) {
                 if let lower, !l.bars.isEmpty {
-                    chip(lower, selected.map(\.down) ?? topDown)
+                    chip(lower, selected.map(\.down) ?? lower.now ?? topDown)
                 }
             }
             .frame(height: height)
@@ -2007,10 +2136,10 @@ private struct RateBars: View {
 
     /// A half's figure, over its bars at the left.
     private func chip(_ series: Series, _ value: Double) -> some View {
-        Text((series.mark.isEmpty ? "" : series.mark + " ") + MonitorFormat.rate(value))
+        Text((series.mark.isEmpty ? "" : series.mark + " ") + figure(value))
             .font(.caption.weight(.semibold))
             .monospacedDigit()
-            .contentTransition(.numericText(value: value))
+            .contentTransition(.numericText(value: value.isNaN ? 0 : value))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
@@ -2037,6 +2166,8 @@ private struct RateBars: View {
 private struct ProcessesCard: View {
     @ObservedObject var feed: ServerProcessFeed
     @Binding var sort: String
+    /// The computer's memory, for each program's share of it.
+    let memoryTotal: Double?
     /// Asks for the list again, after it failed.
     let retry: () -> Void
     let open: () -> Void
@@ -2051,6 +2182,7 @@ private struct ProcessesCard: View {
                 rows: Array(sorted(list?.rows ?? [], by: sort).prefix(8)),
                 sort: $sort,
                 waiting: feed.waiting,
+                memoryTotal: memoryTotal,
                 failure: failed ? list?.reason ?? "" : nil,
                 retry: list?.state == "failed" ? retry : nil
             )
@@ -2075,27 +2207,47 @@ private func sorted(_ rows: [MonitorProcess], by sort: String) -> [MonitorProces
 }
 
 /// PID, name, user, processor and memory, the sorted column's head marked
-/// and a tap on a head sorting by it.
+/// and a tap on a head sorting by it. Given the room (`roomyAt`), the
+/// user's name has more of it and each program's share of the memory
+/// has a column too.
 private struct ProcessTable: View {
     let rows: [MonitorProcess]
     @Binding var sort: String
     let waiting: Bool
+    /// The computer's memory, for each program's share of it.
+    var memoryTotal: Double? = nil
     /// The list could not be read: the computer's reason, if it gave one.
     var failure: String? = nil
     var retry: (() -> Void)? = nil
+    /// The table is at least `roomyAt` wide.
+    @State private var roomy = false
 
     static let pid: CGFloat = 58
     static let user: CGFloat = 64
+    static let roomyUser: CGFloat = 110
     static let cpu: CGFloat = 54
+    static let share: CGFloat = 66
     static let mem: CGFloat = 66
+    static let roomyAt: CGFloat = 560
+
+    private var userWidth: CGFloat { roomy ? Self.roomyUser : Self.user }
+    /// The memory's total, when the shares have a column.
+    private var sharesOf: Double? {
+        guard roomy, let memoryTotal, memoryTotal > 0 else { return nil }
+        return memoryTotal
+    }
 
     var body: some View {
+        let sharesOf = sharesOf
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(tr("monitor.pid")).frame(width: Self.pid, alignment: .leading)
                 Text(tr("monitor.process")).frame(maxWidth: .infinity, alignment: .leading)
-                Text(tr("monitor.user")).frame(width: Self.user, alignment: .leading)
+                Text(tr("monitor.user")).frame(width: userWidth, alignment: .leading)
                 head("cpu", tr("monitor.cpu.col"), width: Self.cpu)
+                if sharesOf != nil {
+                    Text(tr("monitor.memshare.col")).frame(width: Self.share, alignment: .trailing)
+                }
                 head("memory", tr("monitor.mem.col"), width: Self.mem)
             }
             .font(.subheadline.weight(.semibold))
@@ -2140,10 +2292,14 @@ private struct ProcessTable: View {
                 HStack(spacing: 8) {
                     Text("\(row.pid)").frame(width: Self.pid, alignment: .leading)
                     Text(row.name).frame(maxWidth: .infinity, alignment: .leading).truncationMode(.middle)
-                    Text(row.user).foregroundStyle(.secondary).frame(width: Self.user, alignment: .leading).truncationMode(.tail)
+                    Text(row.user).foregroundStyle(.secondary).frame(width: userWidth, alignment: .leading).truncationMode(.tail)
                     Text(row.cpu.map { String(format: "%.1f", $0) } ?? "–")
                         .fontWeight(sort == "cpu" ? .semibold : .regular)
                         .frame(width: Self.cpu, alignment: .trailing)
+                    if let sharesOf {
+                        Text(String(format: "%.1f", row.mem / sharesOf * 100))
+                            .frame(width: Self.share, alignment: .trailing)
+                    }
                     Text(MonitorFormat.memory(row.mem))
                         .fontWeight(sort == "memory" ? .semibold : .regular)
                         .frame(width: Self.mem, alignment: .trailing)
@@ -2156,6 +2312,7 @@ private struct ProcessTable: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: rows.map(\.pid))
+        .onGeometryChange(for: Bool.self) { $0.size.width >= Self.roomyAt } action: { roomy = $0 }
     }
 
     private func head(_ key: String, _ title: String, width: CGFloat) -> some View {
@@ -2180,6 +2337,8 @@ private struct ProcessListSheet: View {
     @ObservedObject var feed: ServerProcessFeed
     @Binding var query: String
     @Binding var sort: String
+    /// The computer's memory, for each program's share of it.
+    let memoryTotal: Double?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -2187,7 +2346,7 @@ private struct ProcessListSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     Panel {
-                        ProcessTable(rows: sorted(feed.list?.rows ?? [], by: sort), sort: $sort, waiting: feed.waiting)
+                        ProcessTable(rows: sorted(feed.list?.rows ?? [], by: sort), sort: $sort, waiting: feed.waiting, memoryTotal: memoryTotal)
                     }
                     if let list = feed.list, !feed.waiting {
                         Group {

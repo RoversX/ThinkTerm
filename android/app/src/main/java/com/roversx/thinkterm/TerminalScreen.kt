@@ -170,6 +170,9 @@ fun TerminalScreen(
     LaunchedEffect(showTree) { leftSlide.animateTo(if (showTree) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
     LaunchedEffect(showRight) { rightSlide.animateTo(if (showRight) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
     var showSettings by remember { mutableStateOf(false) }
+    // A computer's Server Status, from the sidebar's row: a page over the
+    // whole display, as the settings are.
+    var serverHost by remember { mutableStateOf<Host?>(null) }
     val showLog = remember { mutableStateOf(false) }
     var editingHost by remember { mutableStateOf<Host?>(null) }
     var hostView by remember { mutableStateOf<TerminalHostView?>(null) }
@@ -280,6 +283,7 @@ fun TerminalScreen(
         showTree = false
         showRight = false
         showPanes = false
+        serverHost = null
         closeOverview()
     }
 
@@ -296,6 +300,26 @@ fun TerminalScreen(
         // terminal only fades.
         if (currentThread == null) {
             scope.launch { zoom.animateTo(1f, tween(250)) }
+        }
+    }
+
+    /// A computer's Server Status over the terminal, the keyboard put away.
+    fun openServerStatus(to: Host) {
+        model.onHideKeyboard?.invoke()
+        serverHost = to
+    }
+    // Under Server Status the terminal is out of sight a while: once the
+    // page has slid over it its frame loop rests, as on the way back to
+    // Threads, and it runs again as the page goes.
+    var resting by remember { mutableStateOf(false) }
+    LaunchedEffect(serverHost != null) {
+        if (serverHost != null && !resting) {
+            delay(400)
+            model.leaveScreen()
+            resting = true
+        } else if (serverHost == null && resting) {
+            model.enterScreen()
+            resting = false
         }
     }
 
@@ -321,7 +345,8 @@ fun TerminalScreen(
     BackHandler {
         when {
             // What is over everything goes first: the sidebar waits under
-            // the settings and the host's editor.
+            // the settings, the host's editor and Server Status.
+            serverHost != null -> serverHost = null
             showSettings -> showSettings = false
             editingHost != null -> editingHost = null
             // Brought out over a chat, back goes on up from the sidebar to
@@ -351,7 +376,7 @@ fun TerminalScreen(
     // The pages over the terminal (settings, the host's editor) are the
     // app's, in the system's lightness; the rest takes the terminal's.
     val appScheme = MaterialTheme.colorScheme
-    val pageOpen = showSettings || editingHost != null
+    val pageOpen = showSettings || editingHost != null || serverHost != null
     SystemBars(
         dark = when {
             pageOpen -> isSystemInDarkTheme()
@@ -377,6 +402,7 @@ fun TerminalScreen(
                         onSettings = { showSettings = true },
                         // Under no chat: the overview is the terminal's.
                         onOverview = { showTree = false; model.closeChat(); if (overviewShown) closeOverview() else openOverview() },
+                        onServerStatus = { showTree = false; openServerStatus(it) },
                         // The whole page goes, the sidebar with it: one move.
                         onLeave = { onBack() },
                         onHost = onHost,
@@ -418,6 +444,7 @@ fun TerminalScreen(
                                 onEditHost = { editingHost = model.host },
                                 onSettings = { showSettings = true },
                                 onOverview = { model.closeChat(); if (overviewShown) closeOverview() else openOverview() },
+                                onServerStatus = { openServerStatus(it) },
                                 onLeave = { onBack() },
                                 onHost = onHost,
                                 overviewOn = overviewShown,
@@ -731,6 +758,20 @@ fun TerminalScreen(
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         SettingsScreen(model = model, showLog = showLog, onDone = { showSettings = false })
                     }
+                }
+            }
+            // The computer shown while its page slides away.
+            var lastServer by remember { mutableStateOf<Host?>(null) }
+            serverHost?.let { lastServer = it }
+            AnimatedVisibility(
+                serverHost != null,
+                enter = slideInHorizontally(tween(380, easing = FastOutSlowInEasing)) { it },
+                exit = slideOutHorizontally(tween(340, easing = FastOutSlowInEasing)) { it },
+                modifier = Modifier.zIndex(3f),
+            ) {
+                val h = lastServer ?: return@AnimatedVisibility
+                MaterialTheme(colorScheme = appScheme) {
+                    ServerStatusScreen(h) { serverHost = null }
                 }
             }
             // The host shown while the editor slides away.

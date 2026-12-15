@@ -76,6 +76,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -132,7 +133,8 @@ val CARD_RADIUS = 24.dp
 /// the scrolling to the content (a lazy list), which then starts under the
 /// title. `largeTitle` false has the bar carry the title from the start,
 /// for a page whose content heads itself; `ground` is another colour under
-/// the page's cards.
+/// the page's cards; `readableWidth` the widest its content runs, for a
+/// page whose cards go side by side on a wide screen.
 @Composable
 fun GroupedPage(
     title: String,
@@ -143,6 +145,7 @@ fun GroupedPage(
     scroll: Boolean = true,
     largeTitle: Boolean = true,
     ground: Color? = null,
+    readableWidth: Dp = READABLE_WIDTH,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = GroupedColors(MaterialTheme.colorScheme.surface.luminance() < 0.5f, ground)
@@ -159,7 +162,7 @@ fun GroupedPage(
         BoxWithConstraints(Modifier.fillMaxSize().background(colors.ground).imePadding()) {
             // On a wide screen the cards keep to a readable width, in the
             // middle, as iOS's grouped lists on an iPad.
-            val extra = ((maxWidth - READABLE_WIDTH) / 2).coerceAtLeast(0.dp)
+            val extra = ((maxWidth - readableWidth) / 2).coerceAtLeast(0.dp)
             Box(Modifier.matchParentSize().layerBackdrop(groundGlass).background(colors.ground))
             Column(
                 Modifier

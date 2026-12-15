@@ -1,17 +1,28 @@
 # Server Status on the phone
 
 A connected computer's menu on the phone (the dots beside its name, where
-Disconnect is) opens Server Status: what the computer is doing, every three,
-five or seven seconds, on cards: the processors (each core split into user,
-system, steal, I/O wait and nice time), the load over the last hour, memory and
-swap, the network with the main interface's address, the disks and how full
-they are, NVIDIA GPUs (use, memory, fan, temperature, power and the programs on
-them) and temperature sensors where the computer has them, and a table of its
-busiest programs with who runs them. The default refresh interval is five
-seconds. It works on Linux and macOS computers. Settings › Connection turns the
-menu item off. A tap on a card's title folds it to that title and one figure
-(the processor's use, the network's rates), and the next opens it; the program
-table starts folded. What is folded is kept for every computer.
+Disconnect is) opens Server Status, and so does the row under Live Overview in a
+terminal's sidebar, for the computer whose Space it shows: what the computer is
+doing, every three, five or seven seconds, on cards: the processors (each core
+split into user, system, steal, I/O wait and nice time), the load over the last
+hour, memory and swap, the network with the main interface's address, the disks
+and how full they are, NVIDIA GPUs (use, memory, fan, temperature, power and the
+programs on them, and bars of each one's use rising and its memory falling, as
+the network's are, over the same few minutes) and temperature sensors where the
+computer has them, and a table of its busiest programs with who runs them. The
+default refresh interval is five seconds. It works on Linux and macOS computers.
+Settings › Connection turns the menu item and the sidebar row off. A tap on a
+card's title folds it to that title and one figure (the processor's use, the
+network's rates), and the next opens it; the program table starts folded. What
+is folded is kept for every computer.
+
+The page follows its own width. From 760 points (dp on Android) on (an iPad, a
+tablet, a phone on its side) the cards stand in two columns, the processors,
+their load and the GPUs on the left, memory, network, disks and temperatures on
+the right, with the program table under both; it grows to 1,100 wide, one column
+to 720. A program table at least 560 wide gives the user's name more room and
+adds each program's share of the memory. On an iPad the page fills the window,
+from the sidebar and from the menu, rather than staying in the menu's sheet.
 
 ## How it reads the computer
 
@@ -61,9 +72,11 @@ Nothing runs on the computer unless the page is on screen:
 - The connection dropping shows as disconnected; the page picks up again when it
   is back.
 
-The rate charts reach back about 90 samples (5 minutes at most), the load chart
-an hour at a point every ten seconds; both are forgotten when the page closes.
-Nothing is saved, synced or sent anywhere else.
+The rate charts and the GPUs' bars reach back about 90 samples (5 minutes at
+most), the load chart an hour at a point every ten seconds; all are forgotten
+when the page closes. A GPU's bars go by the card's id, so a card that drops out
+of the list takes its bars with it and the others keep theirs. Nothing is saved,
+synced or sent anywhere else.
 
 ## Privacy
 

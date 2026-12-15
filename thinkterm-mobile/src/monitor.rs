@@ -392,6 +392,16 @@ pub struct History {
     pub tx: Vec<f32>,
     pub read: Vec<f32>,
     pub write: Vec<f32>,
+    /// Each GPU's chart, in `Now.gpus`' order.
+    pub gpus: Vec<GpuHistory>,
+}
+
+/// A GPU's use and how full its memory is, in percent, one per `t`; none
+/// where the card did not say, or had not been seen yet.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct GpuHistory {
+    pub util: Vec<Option<f32>>,
+    pub mem: Vec<Option<f32>>,
 }
 
 /// The load chart: a point every `LONG_STEP` seconds for up to an hour.
@@ -554,6 +564,9 @@ pub struct Stats {
     gpu_apps: Vec<(String, GpuProcess)>,
     now: Option<Now>,
     history: VecDeque<(f32, [f32; 4])>,
+    /// Each GPU's use and memory share at the last of `history`'s samples,
+    /// by the GPU's id (`gpu_id`), for as long as it has been there.
+    gpu_tracks: Vec<(String, VecDeque<[Option<f32>; 2]>)>,
     /// The rate samples ever kept, the dropped ones too.
     counted: u64,
     long: VecDeque<(f32, [f32; 3])>,
@@ -583,6 +596,7 @@ impl Stats {
             gpu_apps: Vec::new(),
             now: None,
             history: VecDeque::new(),
+            gpu_tracks: Vec::new(),
             counted: 0,
             long: VecDeque::new(),
             clock: None,
@@ -1033,6 +1047,23 @@ impl Stats {
             while self.history.front().is_some_and(|(at, _)| t - at > keep) {
                 self.history.pop_front();
             }
+            // Each GPU's use and memory with them, by its id: a card that
+            // went (one fallen off the bus) takes its chart with it, and
+            // the ones after it keep theirs.
+            let ids: Vec<String> = now.gpus.iter().enumerate().map(|(i, gpu)| gpu_id(gpu, i)).collect();
+            self.gpu_tracks.retain(|(id, _)| ids.contains(id));
+            for (id, gpu) in ids.into_iter().zip(&now.gpus) {
+                let shares = [gpu.util.map(round1), gpu_memory_share(gpu)];
+                match self.gpu_tracks.iter_mut().find(|(at, _)| *at == id) {
+                    Some((_, track)) => track.push_back(shares),
+                    None => self.gpu_tracks.push((id, VecDeque::from([shares]))),
+                }
+            }
+            for (_, track) in &mut self.gpu_tracks {
+                while track.len() > self.history.len() {
+                    track.pop_front();
+                }
+            }
         }
         // The load, a point every ten seconds for an hour.
         if let Some(load) = now.load {
@@ -1090,6 +1121,22 @@ impl Stats {
             history.read.push(v[2].round());
             history.write.push(v[3].round());
         }
+        if let Some(now) = &self.now {
+            for (i, gpu) in now.gpus.iter().enumerate() {
+                let id = gpu_id(gpu, i);
+                let track = self.gpu_tracks.iter().find(|(at, _)| *at == id).map(|(_, track)| track);
+                let len = track.map_or(0, VecDeque::len);
+                let kept = len.min(self.history.len());
+                // A card seen only lately: nothing before it came.
+                let missing = self.history.len() - kept;
+                let mut chart = GpuHistory { util: vec![None; missing], mem: vec![None; missing] };
+                for [util, mem] in track.into_iter().flatten().skip(len - kept) {
+                    chart.util.push(*util);
+                    chart.mem.push(*mem);
+                }
+                history.gpus.push(chart);
+            }
+        }
         let mut load_history = LoadHistory::default();
         for (t, v) in &self.long {
             load_history.t.push(round1(*t));
@@ -1120,6 +1167,22 @@ fn prefix_of_mask(mask: &str) -> Option<u32> {
 
 fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
+}
+
+/// A GPU as its charts know it: by its id, or where nvidia-smi gave none,
+/// by its place in the list.
+fn gpu_id(gpu: &Gpu, index: usize) -> String {
+    if gpu.uuid.is_empty() {
+        format!("#{index}")
+    } else {
+        gpu.uuid.clone()
+    }
+}
+
+/// How full a GPU's memory is, in percent.
+fn gpu_memory_share(gpu: &Gpu) -> Option<f32> {
+    let (used, total) = (gpu.mem_used?, gpu.mem_total.filter(|t| *t > 0)?);
+    Some(round1((used as f64 * 100.0 / total as f64).min(100.0) as f32))
 }
 
 /// Runs of spaces as one, as some processors name themselves.
@@ -2019,6 +2082,47 @@ mod tests {
         assert_eq!(stats.now().unwrap().gpus[0].processes.len(), 1);
         let system = stats.system().unwrap();
         assert_eq!((system.gpu_driver.as_deref(), system.cuda.as_deref()), (Some("100.20.03"), Some("10.1")));
+    }
+
+    #[test]
+    fn each_gpu_charts_its_use_and_memory_by_its_id() {
+        let mut stats = Stats::new(2);
+        let t0 = Instant::now();
+        feed(&mut stats, "@linux\n", t0);
+        let samples = [
+            // The first sample has no rates yet: no point on any chart.
+            "Example GPU, 10, 1000, 16000, 40, 30, 50, 250, GPU-a\nExample GPU, 20, 8000, 16000, 40, 30, 50, 250, GPU-b\n",
+            "Example GPU, 30, 4000, 16000, 40, 30, 50, 250, GPU-a\nExample GPU, [N/A], 8000, 16000, 40, 30, 50, 250, GPU-b\n",
+            // GPU-a has gone (fallen off the bus) and GPU-c has come.
+            "Example GPU, 40, 12000, 16000, 40, 30, 50, 250, GPU-b\nExample GPU, 50, 0, 0, 40, 30, 50, 250, GPU-c\n",
+        ];
+        for (n, rows) in samples.iter().enumerate() {
+            feed(&mut stats, &format!("@t\n@gpu\n{rows}@e\n"), t0 + Duration::from_secs(2 * n as u64));
+        }
+        let history = stats.snapshot("live", None, None, 1).history;
+        assert_eq!(history.t.len(), 2);
+        assert_eq!(
+            history.gpus,
+            vec![
+                GpuHistory { util: vec![None, Some(40.0)], mem: vec![Some(50.0), Some(75.0)] },
+                GpuHistory { util: vec![None, Some(50.0)], mem: vec![None, None] },
+            ]
+        );
+        assert_eq!(stats.gpu_tracks.len(), 2, "the gone card's chart went with it");
+        let json = serde_json::to_value(&history).unwrap();
+        assert_eq!(json["gpus"][0]["util"], serde_json::json!([null, 40.0]));
+
+        // As old samples go, each chart keeps one point per sample.
+        for n in 3..200u64 {
+            let rows = format!("Example GPU, {}, 12000, 16000, 40, 30, 50, 250, GPU-b\n", n % 100);
+            feed(&mut stats, &format!("@t\n@gpu\n{rows}@e\n"), t0 + Duration::from_secs(2 * n));
+        }
+        let history = stats.snapshot("live", None, None, 2).history;
+        assert!(history.t.len() < 197, "{}", history.t.len());
+        assert_eq!(history.gpus.len(), 1);
+        assert_eq!(history.gpus[0].util.len(), history.t.len());
+        assert_eq!(history.gpus[0].util.last(), Some(&Some(99.0)));
+        assert_eq!(stats.gpu_tracks[0].1.len(), history.t.len());
     }
 
     #[test]
