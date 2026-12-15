@@ -114,6 +114,14 @@ pub(crate) fn option_is_yes(config: &ConfigMap, key: &str) -> bool {
     config.get(key).is_some_and(|value| is_yes(value))
 }
 
+/// Whether this SSH configuration requests forwarding an agent (including
+/// a socket path or an environment variable naming one).
+pub fn forwards_agent(config: &ConfigMap) -> bool {
+    config
+        .get("forwardagent")
+        .is_some_and(|value| !value.is_empty() && !is_no(value))
+}
+
 /// A Pattern in a `Host` list
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Pattern {

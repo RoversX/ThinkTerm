@@ -23,6 +23,7 @@ tailnet = ["dep:thinkterm-tailnet", "dep:thinkterm-wireguard"]
 
 [dependencies]
 futures.workspace = true
+hex = { workspace = true, features = ["alloc"] }
 thinkterm-reverse-access = { path = "../thinkterm-reverse-access" }
 base64 = { workspace = true, features = ["std"] }
 thinkterm-tailnet = { workspace = true, optional = true }

@@ -51,6 +51,10 @@ pub struct Netstack {
     // Need to hold the sender to avoid closing the channel.
     command_tx: flume::Sender<Request>,
 
+    // ThinkTerm (UDP lifetime): a close must not compete with data for
+    // space in the command queue. Only the stack ever recycles handles.
+    udp_closes: (flume::Sender<SocketHandle>, flume::Receiver<SocketHandle>),
+
     /// Commands pending in a wouldblock state: to be processed again in the future for
     /// completion.
     blocked_commands: VecDeque<Request>,
@@ -112,6 +116,7 @@ impl Netstack {
             pinned: BTreeMap::new(),
             command_tx: tx,
             command_rx: rx,
+            udp_closes: flume::unbounded(),
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
@@ -145,6 +150,7 @@ impl Netstack {
         while let Ok(cmd) = self.command_rx.try_recv() {
             self.process_one_cmd(cmd);
         }
+        self.drain_udp_closes(); // ThinkTerm (UDP lifetime)
     }
 
     /// Synchronously block for a single command over the channel.

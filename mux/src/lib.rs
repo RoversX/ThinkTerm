@@ -324,12 +324,6 @@ impl TabFrontendLease {
 /// must still stop the desktop from silently assuming tab A. Filtering by
 /// `live` registrations guards against a viewport left behind by a client
 /// whose transport died without an orderly unregister.
-/// The same screen, as far as a lease is concerned: one user on one host.
-/// The process behind it changes on every restart; the device does not.
-fn same_device(a: &ClientId, b: &ClientId) -> bool {
-    a.hostname == b.hostname && a.username == b.username
-}
-
 fn is_sole_live_renderer(
     tabs: &HashMap<TabId, TabFrontendLease>,
     live: &HashSet<ClientId>,
@@ -1867,8 +1861,8 @@ impl Mux {
 
     /// Record one renderer's desired viewport for one tab. A passive resize
     /// never steals an established owner. The first renderer after server
-    /// startup seeds B's global handoff owner; after that owner disconnects,
-    /// passive reports remain blocked until an explicit claim.
+    /// startup seeds the global handoff owner. After a disconnect, only the
+    /// returning owner on the same device can resume without an explicit claim.
     pub fn set_client_viewport(
         &self,
         client_id: &ClientId,
@@ -1886,7 +1880,7 @@ impl Mux {
                     || lease
                         .handoff_last_owner
                         .as_ref()
-                        .is_some_and(|last| same_device(last, client_id)))
+                        .is_some_and(|last| last.same_device(client_id)))
             {
                 lease.set_handoff_owner(Some(client_id.clone()));
                 lease.handoff_ever_owned = true;
@@ -2050,7 +2044,6 @@ impl Mux {
         if registrations.get(client_id) != Some(&registration) {
             return false;
         }
-        drop(registrations);
         self.client_had_input(client_id);
         let (mode, handoff_owner, viewport, ever_rendered) = {
             let lease = self.frontend_lease.lock();
@@ -2064,6 +2057,9 @@ impl Mux {
                 lease.ever_rendered.contains(client_id),
             )
         };
+        // A transport replacement must not make the previous renderer
+        // look like a never-rendered CLI client between these two checks.
+        drop(registrations);
         match mode {
             // Same exemption as `client_has_frontend_access`: input from a
             // client that never renders (CLI automation) is not a second
@@ -2659,15 +2655,61 @@ impl Mux {
     pub fn register_client(&self, client_id: Arc<ClientId>) -> ClientRegistrationId {
         let registration = ClientRegistrationId::new();
         let key = (*client_id).clone();
+        let mut affected = Vec::new();
+        let mut access_changed = false;
+        let mut replaced_renderer = None;
         {
             // Registration generation and client metadata are one logical
             // replacement. Keep the generation lock until both are visible so
             // a stale Drop cannot remove the newly reconnected client between
             // the two writes.
             let mut registrations = self.client_registrations.write();
-            let mut clients = self.clients.write();
-            clients.insert(key.clone(), ClientInfo::new(client_id));
-            registrations.insert(key.clone(), registration);
+            // The proxy decorates the hostname and changes ssh_auth_sock.
+            // Only the same process, epoch and client id may replace a
+            // *live* renderer. Another process on this device must claim.
+            let previous = registrations
+                .keys()
+                .find(|old| **old != key && old.same_logical_client(&key))
+                .cloned();
+            {
+                let mut clients = self.clients.write();
+                if let Some(old) = &previous {
+                    clients.remove(old);
+                    registrations.remove(old);
+                }
+                clients.insert(key.clone(), ClientInfo::new(client_id.clone()));
+                registrations.insert(key.clone(), registration);
+            }
+            if let Some(old) = previous {
+                let mut lease = self.frontend_lease.lock();
+                if lease.ever_rendered.remove(&old) {
+                    lease.ever_rendered.insert(key.clone());
+                    replaced_renderer = Some(old.clone());
+                }
+                if lease.handoff_owner.as_ref() == Some(&old) {
+                    lease.set_handoff_owner(Some(key.clone()));
+                    access_changed = true;
+                }
+                for (&tab_id, tab) in &mut lease.tabs {
+                    if let Some(viewport) = tab.viewports.remove(&old) {
+                        tab.viewports.insert(key.clone(), viewport);
+                    }
+                    if tab.owner.as_ref() == Some(&old) {
+                        tab.set_owner(Some(key.clone()));
+                        affected.push(tab_id);
+                    }
+                }
+            }
+        }
+        if let Some(old) = replaced_renderer {
+            Mux::notify_from_any_thread(MuxNotification::ClientLeft(Arc::new(old)));
+            Mux::notify_from_any_thread(MuxNotification::ClientJoined(client_id));
+        }
+        if access_changed {
+            self.publish_frontend_access_state();
+        }
+        for tab_id in affected {
+            self.publish_frontend_viewport_state(tab_id);
         }
         registration
     }
@@ -2845,15 +2887,15 @@ impl Mux {
     /// Remove a client from the ordinary mux client list.
     /// Palette ownership is connection-scoped and is cleaned independently.
     pub fn unregister_client(&self, client_id: &ClientId, registration: ClientRegistrationId) {
-        {
+        let (affected, access_changed, left) = {
+            // Keep the generation lock through lease cleanup. A new
+            // registration can reuse this exact id before we notify.
             let mut registrations = self.client_registrations.write();
             if registrations.get(client_id) != Some(&registration) {
                 return;
             }
             self.clients.write().remove(client_id);
             registrations.remove(client_id);
-        }
-        let (affected, access_changed, left) = {
             let mut lease = self.frontend_lease.lock();
             let left = lease.ever_rendered.remove(client_id);
             let mut affected = Vec::new();
@@ -5436,13 +5478,96 @@ mod tests {
         );
     }
 
-    /// A's per-tab owner is reseeded by the survivor's next passive report
-    /// after a disconnect vacates it. That reseed must apply the survivor's
-    /// geometry AND publish with a bumped generation: the survivor's report
-    /// is typically byte-identical to its stored follower viewport, and an
-    /// unpublished reseed hands back a stale generation that the client
-    /// rejects - it then never learns it owns the tab, keeps sending bare
-    /// paneless viewports, and the server stays on the dead owner's geometry.
+    #[test]
+    fn switching_between_quic_and_the_ssh_proxy_keeps_the_vacated_lease() {
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let mux = Mux::new(None);
+        let tab = Arc::new(Tab::new(&TerminalSize::default()));
+        mux.add_tab_no_panes(&tab);
+        let viewport = FrontendViewport::CellGrid {
+            size: TerminalSize::default(),
+        };
+        let direct = client_id(70);
+        let proxy = |pid| ClientId {
+            hostname: format!("{} (via proxy pid {pid})", direct.hostname),
+            ssh_auth_sock: Some("/remote/agent".into()),
+            ..direct.clone()
+        };
+        for id in [direct.clone(), proxy(10), proxy(11), direct.clone()] {
+            let registration = mux.register_client(Arc::new(id.clone()));
+            let state = mux
+                .set_registered_client_viewport(&id, registration, tab.tab_id(), viewport.clone())
+                .unwrap();
+            assert_eq!(state.unwrap().access.owner.as_ref(), Some(&id));
+            mux.unregister_client(&id, registration);
+        }
+        for id in [
+            ClientId {
+                username: "someone-else".into(),
+                ..proxy(12)
+            },
+            ClientId {
+                hostname: format!("{} (via proxy pid bad)", direct.hostname),
+                ..direct.clone()
+            },
+        ] {
+            let registration = mux.register_client(Arc::new(id.clone()));
+            let state = mux
+                .set_registered_client_viewport(&id, registration, tab.tab_id(), viewport.clone())
+                .unwrap();
+            assert_eq!(state.unwrap().access.owner, None);
+            mux.unregister_client(&id, registration);
+        }
+    }
+
+    #[test]
+    fn a_transport_switch_replaces_a_still_registered_renderer() {
+        let _executor = promise::spawn::SimpleExecutor::new();
+        for mode in [FrontendAccessMode::Handoff, FrontendAccessMode::TmuxLatest] {
+            let mux = Mux::new(None);
+            mux.initialize_frontend_access_mode(mode);
+            let tab = Arc::new(Tab::new(&TerminalSize::default()));
+            mux.add_tab_no_panes(&tab);
+            let tab_id = tab.tab_id();
+            let grid = FrontendViewport::CellGrid {
+                size: TerminalSize::default(),
+            };
+            let direct = Arc::new(client_id(70));
+            let proxied = Arc::new(ClientId {
+                hostname: format!("{} (via proxy pid 321)", direct.hostname),
+                ssh_auth_sock: Some("via-proxy".to_string()),
+                ..client_id(70)
+            });
+            let first = mux.register_client(direct.clone());
+            mux.set_registered_client_viewport(&direct, first, tab_id, grid.clone())
+                .unwrap();
+            let second = mux.register_client(proxied.clone());
+            mux.set_registered_client_viewport(&proxied, second, tab_id, grid.clone())
+                .unwrap();
+            assert!(mux.registered_client_had_tab_input(&proxied, second, tab_id));
+            assert!(!mux.registered_client_had_tab_input(&direct, first, tab_id));
+            assert_eq!(mux.iter_clients().len(), 1);
+            assert!(mux.client_owns_frontend_lease(&proxied, tab_id));
+
+            // Return to the original id before either stale connection drops.
+            let current = mux.register_client(direct.clone());
+            mux.unregister_client(&direct, first);
+            mux.unregister_client(&proxied, second);
+            assert!(mux
+                .set_registered_client_viewport(&proxied, second, tab_id, grid.clone())
+                .unwrap()
+                .is_none());
+            mux.set_registered_client_viewport(&direct, current, tab_id, grid)
+                .unwrap();
+            assert!(mux.registered_client_had_tab_input(&direct, current, tab_id));
+            assert!(!mux.registered_client_had_tab_input(&direct, first, tab_id));
+            assert!(mux.client_owns_frontend_lease(&direct, tab_id));
+            assert_eq!(mux.frontend_lease.lock().ever_rendered.len(), 1);
+            mux.unregister_client(&direct, current);
+            assert!(mux.frontend_lease.lock().ever_rendered.is_empty());
+        }
+    }
+
     #[test]
     fn the_same_device_returning_inherits_the_handoff_lease() {
         let mux = Mux::new(None);
@@ -5460,6 +5585,24 @@ mod tests {
             mux.frontend_access_state().owner.as_ref(),
             Some(first.as_ref())
         );
+        // While the owner is still present a second process on the same
+        // device cannot supersede it, even through a proxy.
+        let other_process = Arc::new(ClientId {
+            pid: 7000,
+            hostname: format!("{} (via proxy pid 123)", first.hostname),
+            ..client_id(70)
+        });
+        let other_registration = mux.register_client(other_process.clone());
+        mux.set_registered_client_viewport(
+            &other_process,
+            other_registration,
+            tab_id,
+            grid.clone(),
+        )
+        .unwrap();
+        assert!(!mux.registered_client_had_tab_input(&other_process, other_registration, tab_id));
+        assert!(mux.registered_client_had_tab_input(&first, first_registration, tab_id));
+        mux.unregister_client(&other_process, other_registration);
         mux.unregister_client(&first, first_registration);
         assert_eq!(mux.frontend_access_state().owner, None);
 
@@ -5488,6 +5631,13 @@ mod tests {
         assert_eq!(mux.frontend_access_state().owner, None);
     }
 
+    /// A's per-tab owner is reseeded by the survivor's next passive report
+    /// after a disconnect vacates it. That reseed must apply the survivor's
+    /// geometry AND publish with a bumped generation: the survivor's report
+    /// is typically byte-identical to its stored follower viewport, and an
+    /// unpublished reseed hands back a stale generation that the client
+    /// rejects - it then never learns it owns the tab, keeps sending bare
+    /// paneless viewports, and the server stays on the dead owner's geometry.
     #[test]
     fn tmux_reseeding_a_vacated_tab_applies_and_publishes() {
         let mux = Mux::new(None);

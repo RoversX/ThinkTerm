@@ -23,6 +23,7 @@ members = [
   "thinkterm-import",
   "thinkterm-import-herdr",
   "thinkterm-proto",
+  "thinkterm-quic",
   "thinkterm-render",
   "thinkterm-mobile",
   "thinkterm-plugin-channel",
@@ -58,6 +59,7 @@ exclude = [
   "wezterm-char-props/codegen",
   "deps/tailscale-rs",
   "deps/smoltcp",
+  "deps/quinn-proto",
 ]
 
 [profile.release]
@@ -212,6 +214,7 @@ thinkterm-plugin-channel = { path = "thinkterm-plugin-channel", default-features
 thinkterm-plugin-panel = { path = "thinkterm-plugin-panel" }
 thinkterm-plugin-sdk = { path = "thinkterm-plugin-sdk" }
 thinkterm-proto = { path = "thinkterm-proto" }
+thinkterm-quic = { path = "thinkterm-quic" }
 thinkterm-render = { path = "thinkterm-render" }
 thinkterm-session = { path = "thinkterm-session" }
 thinkterm-tab-icons = { path = "thinkterm-tab-icons" }
@@ -472,6 +475,10 @@ zvariant = "4.0"
 cairo-sys-rs = {path="deps/cairo", version="0.18.0"}
 # Vendored to bound allocations by the bytes present, not by declared lengths.
 varbincode = {path="deps/varbincode", version="0.1.0"}
+# Vendored so that QUIC's loss probe carries the stream data lost at the tail,
+# as a keystroke often is, rather than a PING that only finds it lost a round
+# trip later ("probe data" in deps/quinn-proto/PATCHES.txt).
+quinn-proto = {path="deps/quinn-proto", version="0.11.19"}
 # Vendored to list every peer in the tailnet (Device::peers), which upstream
 # only offers as lookups by name or address, so that a forward to an actor
 # that is gone is an error rather than a panic, so that a DERP region's

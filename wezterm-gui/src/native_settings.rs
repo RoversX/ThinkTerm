@@ -1998,6 +1998,10 @@ pub(crate) struct NativeWorkspaceSettings {
     /// How often it looks again while it runs, in seconds. `None` follows
     /// `check_for_updates_interval_seconds` in the configuration.
     pub(crate) update_check_interval_seconds: Option<u64>,
+    /// Whether a host signed in to through the built-in tailnet moves to
+    /// QUIC through it as well: the switch in Remote Hosts' Tailscale
+    /// panel. `None` follows `quic_over_tailnet` in the configuration.
+    pub(crate) quic_over_tailnet: Option<bool>,
     /// Local terminals run in a background mux server (the default unix
     /// domain) instead of inside the GUI process, so they survive the GUI
     /// quitting, crashing or updating. Read once at launch.
@@ -2022,6 +2026,7 @@ impl Default for NativeWorkspaceSettings {
             check_for_updates: None,
             install_updates_automatically: true,
             update_check_interval_seconds: None,
+            quic_over_tailnet: None,
             // Preserve the behavior of older settings files without this field.
             // Fresh installs enable it in ThinkTermNativeSettings::for_new_install.
             local_sessions_via_mux: false,
@@ -3998,6 +4003,17 @@ pub(crate) fn remote_update_keeps_sessions() -> bool {
     load().workspaces.remote_update_keeps_sessions
 }
 
+/// The Tailscale panel's QUIC switch, once it has been used: what
+/// `wezterm_client::quic_way::over_tailnet` asks this process.
+pub(crate) fn quic_over_tailnet() -> Option<bool> {
+    load_shared().workspaces.quic_over_tailnet
+}
+
+/// Sets that switch. The next connection asks it, so no reload is owed.
+pub(crate) fn save_quic_over_tailnet(on: bool) -> anyhow::Result<()> {
+    update_ui_state_and_settings_window(|settings| settings.workspaces.quic_over_tailnet = Some(on))
+}
+
 pub(crate) fn update_download_source(
     settings: &ThinkTermNativeSettings,
 ) -> thinkterm_update::DownloadSource {
@@ -4092,6 +4108,19 @@ mod tests {
         let settings: ThinkTermNativeSettings =
             serde_json::from_str(r#"{"sharing": {"enabled": true}}"#).unwrap();
         assert!(settings.sharing.enabled);
+    }
+
+    /// The Tailscale panel's QUIC switch leaves it to the configuration
+    /// until it is used, a new install included.
+    #[test]
+    fn the_tailnet_quic_switch_follows_the_configuration_until_used() {
+        let settings: ThinkTermNativeSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.workspaces.quic_over_tailnet, None);
+        let new_install = ThinkTermNativeSettings::for_new_install();
+        assert_eq!(new_install.workspaces.quic_over_tailnet, None);
+        let settings: ThinkTermNativeSettings =
+            serde_json::from_str(r#"{"workspaces": {"quic_over_tailnet": false}}"#).unwrap();
+        assert_eq!(settings.workspaces.quic_over_tailnet, Some(false));
     }
 
     #[test]

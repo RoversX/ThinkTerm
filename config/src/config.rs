@@ -16,7 +16,7 @@ use crate::keyassignment::{
 };
 use crate::keys::{Key, LeaderKey, Mouse};
 use crate::lua::make_lua_context;
-use crate::ssh::{SshBackend, SshDomain};
+use crate::ssh::{QuicServer, SshBackend, SshDomain};
 use crate::tls::{TlsDomainClient, TlsDomainServer};
 use crate::units::Dimension;
 use crate::unix::UnixDomain;
@@ -427,6 +427,23 @@ pub struct Config {
     /// web token. Read at server start, like `tls_servers`.
     #[dynamic(default)]
     pub web_servers: Vec<WebServer>,
+
+    /// When running in server mode, QUIC for the clients that sign in over
+    /// SSH: see `QuicServer`. On by default; unlike the two above, read
+    /// again on every reload.
+    #[dynamic(default)]
+    pub quic_server: QuicServer,
+
+    /// Whether an SSH host signed in to through the built-in tailnet
+    /// (`thinkterm_network tailnet`) may move to QUIC through it too, as a
+    /// host reached over the system's network does (`SshQuic`), its
+    /// datagrams carried by the tailnet's node and never the system's
+    /// network. For this machine as a client; the desktop app's switch in
+    /// Remote Hosts' Tailscale panel decides instead once it has been used.
+    /// Off by default. The server's side is `QuicServer::over_tailnet`; see
+    /// `docs/thinkterm/quic.md`.
+    #[dynamic(default)]
+    pub quic_over_tailnet: bool,
 
     /// The set of tls domains that we can connect to as a client
     #[dynamic(default)]
@@ -1482,6 +1499,7 @@ impl Config {
 
     /// Check for logical conflicts in the config
     pub fn check_consistency(&self) -> anyhow::Result<()> {
+        self.quic_server.validate_ports()?;
         self.check_domain_consistency()?;
         Ok(())
     }

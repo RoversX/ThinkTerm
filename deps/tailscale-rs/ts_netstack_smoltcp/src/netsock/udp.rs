@@ -9,7 +9,7 @@ use smoltcp::iface::SocketHandle;
 
 use crate::{
     netcore,
-    netcore::{DisplayExt, HasChannel, Response, udp},
+    netcore::{DisplayExt, Response, udp},
     try_response_as,
 };
 
@@ -19,6 +19,8 @@ pub struct UdpSocket {
     pub(crate) handle: SocketHandle,
 
     pub(crate) local: SocketAddr,
+    // ThinkTerm (UDP lifetime): also owns cleanup for a cancelled bind.
+    pub(crate) _binding: udp::Binding,
 }
 
 impl Debug for UdpSocket {
@@ -31,6 +33,23 @@ impl Debug for UdpSocket {
 }
 
 impl UdpSocket {
+    pub(super) fn from_bind(resp: Response) -> Result<Self, netcore::Error> {
+        try_response_as!(
+            resp,
+            udp::Response::Bound {
+                local,
+                handle,
+                binding
+            }
+        );
+        Ok(Self {
+            sender: binding.wake.clone(),
+            local,
+            handle,
+            _binding: binding,
+        })
+    }
+
     /// Send a packet to the given endpoint with the provided data.
     pub fn send_to_blocking(
         &self,
@@ -128,15 +147,4 @@ impl UdpSocket {
     }
 
     socket_requestor_impl!();
-}
-
-impl Drop for UdpSocket {
-    fn drop(&mut self) {
-        if let Err(e) = self
-            .sender
-            .request_nonblocking(Some(self.handle), udp::Command::Close)
-        {
-            tracing::warn!(err = %e, "possible socket leak");
-        }
-    }
 }

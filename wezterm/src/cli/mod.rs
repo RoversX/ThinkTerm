@@ -20,6 +20,7 @@ mod list_clients;
 mod move_pane_to_new_tab;
 mod open_page;
 mod proxy;
+mod quic_creds;
 mod rename_workspace;
 mod restore_output;
 mod resume_programs;
@@ -218,6 +219,10 @@ enum CliSubCommand {
 
     #[command(name = "tlscreds", about = "obtain tls credentials")]
     TlsCreds(tls_creds::TlsCredsCommand),
+
+    /// Let a client in over QUIC; run by ThinkTerm over SSH
+    #[command(name = "quic-creds", hide = true)]
+    QuicCreds(quic_creds::QuicCredsCommand),
 
     /// Mint, list and revoke the tokens a browser presents at the
     /// server's web port
@@ -470,10 +475,16 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
     // in-process mux has neither. Asking the GUI (the default, for every
     // other command) answered "not accepting browser clients" while the
     // server was.
+    //
+    // QUIC is the same: a client let in is let into the mux server, which
+    // is where `cli proxy` over SSH would have taken it.
     let prefer_mux = cli.prefer_mux
         || matches!(
             cli.sub,
-            CliSubCommand::WebServer(_) | CliSubCommand::WebToken(_) | CliSubCommand::Share(_)
+            CliSubCommand::WebServer(_)
+                | CliSubCommand::WebToken(_)
+                | CliSubCommand::Share(_)
+                | CliSubCommand::QuicCreds(_)
         );
     // HTML takes its colours from the server's palette, which the server
     // sends unasked as the client registers: listened for before that.
@@ -548,6 +559,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         CliSubCommand::Proxy(cmd) => cmd.run(client, &crate::init_config(opts)?).await,
         CliSubCommand::ConnectReverseProxy(cmd) => cmd.run(client).await,
         CliSubCommand::TlsCreds(cmd) => cmd.run(client).await,
+        CliSubCommand::QuicCreds(cmd) => cmd.run(client).await,
         CliSubCommand::WebServer(cmd) => cmd.run(client).await,
         CliSubCommand::WebToken(cmd) => cmd.run(client).await,
         CliSubCommand::Share(cmd) => cmd.run(client).await,

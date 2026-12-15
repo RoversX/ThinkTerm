@@ -51,6 +51,10 @@ impl kameo::Actor for NetstackActor {
                     StackEvent::Bind(local, remote, peer)
                 }
                 netstack::StackOutput::Release(local, remote) => StackEvent::Release(local, remote),
+                // ThinkTerm (udp replies)
+                netstack::StackOutput::UdpClient(local, remote, live) => {
+                    StackEvent::UdpClient(local, remote, live)
+                }
             };
             drop(netstack_up.send((epoch, event)));
         });

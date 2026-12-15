@@ -42,9 +42,10 @@ pub use sftp::error::*;
 pub use sftp::types::*;
 pub use sftp::*;
 pub use through::{
-    dial_registered, pin_wireguard_revisions, set_dialer, set_wireguard_dialer,
-    set_wireguard_revisions, wireguard_revision, AddressFamily, Dialer, Network, TunnelDialer,
-    TunnelRevisions, NETWORK, WIREGUARD_REVISION, WIREGUARD_TUNNEL,
+    dial_datagrams, dial_registered, pin_wireguard_revisions, set_datagram_dialer, set_dialer,
+    set_tailnet_arrivals, set_wireguard_dialer, set_wireguard_revisions, tailnet_arrivals,
+    wireguard_revision, AddressFamily, DatagramDialer, Dialer, Network, TailnetArrivals,
+    TunnelDialer, TunnelRevisions, NETWORK, WIREGUARD_REVISION, WIREGUARD_TUNNEL,
 };
 
 // NOTE: Re-exported as is exposed in a public API of this crate

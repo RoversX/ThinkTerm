@@ -885,6 +885,9 @@ fn serve(mut stream: UnixStream, socket_path: &Path) {
             // The successor holds their records now: none goes as this
             // server's panes do.
             mux::program_resume::handed_over();
+            // Nor does it know this server's QUIC keys: those clients come
+            // back through SSH, to it.
+            crate::quic::shut_down();
             // Its panes' processes keep their local network access only
             // while it runs (see hold).
             #[cfg(target_os = "macos")]

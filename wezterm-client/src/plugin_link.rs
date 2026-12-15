@@ -55,6 +55,8 @@ pub enum PluginWay {
     Command { argv: Vec<String> },
     /// Another TLS connection.
     Tls(TlsWay),
+    /// Another stream of the QUIC connection.
+    Quic(thinkterm_quic::Dialed),
 }
 
 impl std::fmt::Debug for PluginWay {
@@ -64,6 +66,7 @@ impl std::fmt::Debug for PluginWay {
             Self::Unix { path } => write!(f, "PluginWay::Unix({})", path.display()),
             Self::Command { .. } => f.write_str("PluginWay::Command(..)"),
             Self::Tls(_) => f.write_str("PluginWay::Tls(..)"),
+            Self::Quic(_) => f.write_str("PluginWay::Quic(..)"),
         }
     }
 }
@@ -199,6 +202,12 @@ fn connect(way: PluginWay) -> anyhow::Result<(Box<dyn AsyncReadAndWrite>, HangUp
             Ok((paired_stream(ours.try_clone()?, ours)?, hang_up))
         }
         PluginWay::Tls(way) => Ok((tls_stream(&way, &mut |_| {})?, Box::new(|| {}))),
+        // The server hears of the stream with the first frame on it, which
+        // is the link's own `SubscribeEvents`.
+        PluginWay::Quic(dialed) => Ok((
+            Box::new(smol::block_on(dialed.open_stream())?),
+            Box::new(|| {}),
+        )),
     }
 }
 

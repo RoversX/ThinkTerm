@@ -582,11 +582,18 @@ pub(crate) fn refresh_connect_domain_for_ssh_host(spec: &crate::ssh_hosts::SshHo
             return;
         }
     };
-    if client.ssh_connection_config().is_some_and(|current| {
-        crate::ssh_hosts::same_dialing(&current.domain, &wanted.domain)
+    if let Some(current) = client.ssh_connection_config() {
+        if crate::ssh_hosts::same_dialing(&current.domain, &wanted.domain)
             && current.passwords == wanted.passwords
-    }) {
-        return;
+        {
+            // Reached the same way, the domain stays: whether its connection
+            // may move to QUIC is taken as it is now, from its next
+            // connection on.
+            if current.domain.quic != wanted.domain.quic {
+                client.set_ssh_connection_for_next_attach(wanted);
+            }
+            return;
+        }
     }
     if domain.state() != mux::domain::DomainState::Detached
         || client.is_attaching()
@@ -1611,6 +1618,11 @@ fn setup_mux(
     // ever decide what *this* process spawns, never what a remote server
     // runs for us.
     mux::default_prog::set_process_preference(crate::native_settings::default_shell);
+    // The Tailscale panel's QUIC switch decides, once used, whether this
+    // process's connections move to QUIC through the built-in tailnet.
+    wezterm_client::quic_way::set_over_tailnet_preference(
+        crate::native_settings::quic_over_tailnet,
+    );
     let client_id = Arc::new(mux::client::generate_client_id());
     mux.register_client(client_id.clone());
     mux.replace_identity(Some(client_id));

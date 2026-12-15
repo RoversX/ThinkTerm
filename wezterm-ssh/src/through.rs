@@ -326,6 +326,91 @@ pub(crate) fn dial(
         .with_context(|| format!("{host}:{port} is not reachable through the embedded tailnet"))?
 }
 
+/// Datagrams through the embedded tailnet between a port of this machine's
+/// own there and `SocketAddr`, which is to be the address, of its family,
+/// of the machine the name (as the SSH config has it) stands for there:
+/// the local stream that carries them, framed as `thinkterm_quic::relay`
+/// reads them, and the node's address they go from; why there are none; or
+/// None when the tailnet has no such machine at that address. Given the
+/// time the node has to find the machine, and a probe that turns true once
+/// the asker has gone. Never the OS's network.
+pub type DatagramDialer = dyn Fn(
+        &str,
+        std::net::SocketAddr,
+        Duration,
+        &dyn Fn() -> bool,
+    ) -> Option<anyhow::Result<(Socket, std::net::SocketAddr)>>
+    + Send
+    + Sync;
+
+static DATAGRAM_DIALER: Mutex<Option<Arc<DatagramDialer>>> = Mutex::new(None);
+
+/// Registers the way datagrams go through the embedded tailnet.
+pub fn set_datagram_dialer(dialer: Option<Arc<DatagramDialer>>) {
+    *DATAGRAM_DIALER.lock().unwrap() = dialer;
+}
+
+/// Datagrams through `network` to `to`, the address of the machine `host`
+/// names there (see [`DatagramDialer`]). Only the embedded tailnet carries
+/// them; any other network is refused rather than left to the OS.
+pub fn dial_datagrams(
+    network: &Network,
+    host: &str,
+    to: std::net::SocketAddr,
+    timeout: Duration,
+    closed: &dyn Fn() -> bool,
+) -> anyhow::Result<(Socket, std::net::SocketAddr)> {
+    if *network != Network::Tailnet {
+        bail!("{} carries no datagrams of ThinkTerm's", network.describe());
+    }
+    let dialer = DATAGRAM_DIALER
+        .lock()
+        .unwrap()
+        .clone()
+        .context("the embedded tailnet is unavailable")?;
+    dialer(host, to, timeout, closed)
+        .with_context(|| format!("{to} is not {host}'s address in the embedded tailnet"))?
+}
+
+/// How this machine's mux server takes QUIC in through the embedded
+/// tailnet, for the clients that reached its sshd through it: the node
+/// hands sshd each connection over loopback, so the SSH session names a
+/// loopback client, and only the node knows where it came from.
+pub trait TailnetArrivals: Send + Sync {
+    /// Where the SSH connection that reached sshd from `from` -- the
+    /// loopback address its session names as the client's -- came in: this
+    /// machine's address in the tailnet, and the client's. None for one
+    /// that did not come through the tailnet, or when no node answers.
+    fn arrival(
+        &self,
+        from: std::net::SocketAddr,
+    ) -> Option<(std::net::SocketAddr, std::net::SocketAddr)>;
+
+    /// Datagrams to and from this machine's address `ip` in the tailnet, at
+    /// the first port of `ports` free there: the local stream that carries
+    /// them, framed as `thinkterm_quic::relay` reads them, each from the
+    /// node with where it came from, and where they are.
+    fn listen(
+        &self,
+        ip: std::net::IpAddr,
+        ports: std::ops::RangeInclusive<u16>,
+    ) -> anyhow::Result<(Socket, std::net::SocketAddr)>;
+}
+
+static TAILNET_ARRIVALS: Mutex<Option<Arc<dyn TailnetArrivals>>> = Mutex::new(None);
+
+/// Registers how the mux server of this process takes QUIC in through the
+/// embedded tailnet.
+pub fn set_tailnet_arrivals(arrivals: Option<Arc<dyn TailnetArrivals>>) {
+    *TAILNET_ARRIVALS.lock().unwrap() = arrivals;
+}
+
+/// How this process takes QUIC in through the embedded tailnet, if it was
+/// registered.
+pub fn tailnet_arrivals() -> Option<Arc<dyn TailnetArrivals>> {
+    TAILNET_ARRIVALS.lock().unwrap().clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

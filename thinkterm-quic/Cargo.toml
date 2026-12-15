@@ -1,0 +1,20 @@
+[package]
+name = "thinkterm-quic"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+# Waking a sender when a relay's queue has room again (see relay.rs).
+event-listener = "5.4.1"
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+futures.workspace = true
+log.workspace = true
+quinn = { version = "0.11.12", default-features = false, features = ["futures-io", "log", "runtime-smol", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "std"] }
+smol.workspace = true
+socket2 = { version = "0.6.5", features = ["all"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "openbsd", target_vendor = "apple", target_os = "freebsd"))'.dependencies]
+rustix = { version = "1.1.2", features = ["time"] }

@@ -299,6 +299,20 @@ impl Device {
         self.channel.udp_bind(socket_addr).await.map_err(Into::into)
     }
 
+    /// ThinkTerm (UDP lifetime): let the stack select a free port. Start
+    /// clients at a random offset and listeners at the first allowed port.
+    /// Only a client specifies an endpoint it expects replies from. Keep
+    /// the stack error so the caller can distinguish an exhausted range.
+    pub async fn udp_bind_in(
+        &self,
+        ip: IpAddr,
+        ports: std::ops::RangeInclusive<u16>,
+        remote: Option<SocketAddr>,
+    ) -> Result<netstack::UdpSocket, netstack::Error> {
+        let offset = if remote.is_some() { rand::random() } else { 0 };
+        self.channel.udp_bind_in(ip, ports, offset, remote).await
+    }
+
     /// Bind a TCP listener to the specified [`SocketAddr`].
     pub async fn tcp_listen(
         &self,

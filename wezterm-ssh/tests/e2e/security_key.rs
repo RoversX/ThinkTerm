@@ -26,9 +26,12 @@ fn soft_key() -> &'static SoftKey {
 
 /// A key file only its owner may read, as ssh-keygen insists.
 fn write_private(path: &std::path::Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 /// What reaches `sshd` with the key file at `path`: the fixture's own key

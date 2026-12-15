@@ -826,6 +826,10 @@ fn connection_among(spec: &SshHostSpec, hosts: &[SshHostEntry]) -> Result<SshCon
                 if !same_dialing(&captured.domain, &domain) {
                     let passwords = StoredPasswords::of(&domain);
                     captured.update(domain, passwords);
+                } else {
+                    // Whether the connection may move to QUIC is no part of
+                    // the way there: it is taken as the record has it now.
+                    captured.domain.quic = domain.quic;
                 }
                 Ok(captured.clone())
             }
@@ -904,7 +908,9 @@ fn register_ssh_domain_among(spec: &SshHostSpec, hosts: &[SshHostEntry]) -> Resu
 
 /// Whether two domains made from a host dial it the same way: everything
 /// `build_ssh_domain` takes from the host's record, and its password, and
-/// the same of every jump host on its way.
+/// the same of every jump host on its way. Whether the connection may move
+/// to QUIC is not part of the way: a Connect domain takes it as it is
+/// (`refresh_connect_domain_for_ssh_host`).
 pub fn same_dialing(a: &SshDomain, b: &SshDomain) -> bool {
     a.name == b.name
         && a.remote_address == b.remote_address
@@ -1424,6 +1430,7 @@ fn parse_system_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
                 shell_integration_unsupported: None,
                 shell_integration_failure: None,
                 files_auto_connect: false,
+                quic: true,
                 icon: None,
                 jump_host: None,
                 from_ssh_config: true,
@@ -2188,6 +2195,8 @@ Host prod *.internal
         settled.shell_integration_applied = true;
         settled.files_auto_connect = true;
         settled.use_mosh = true;
+        // Taken by the Connect domain as it is, without making another.
+        settled.quic = false;
         assert!(same_ssh_domain(&saved, &settled));
 
         let mut tailnet = saved.clone();
@@ -2228,6 +2237,7 @@ Host prod *.internal
             shell_integration_unsupported: None,
             shell_integration_failure: None,
             files_auto_connect: false,
+            quic: true,
             icon: None,
             jump_host: None,
             from_ssh_config: false,

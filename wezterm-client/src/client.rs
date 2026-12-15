@@ -13,7 +13,9 @@ use mux::client::ClientId;
 use mux::connui::ConnectionUI;
 use mux::domain::{Domain, DomainId};
 use mux::pane::PaneId;
-use mux::ssh::{ssh_connect_with_ui_and_password, StoredPasswords};
+use mux::ssh::{
+    ssh_connect_with_ui_and_password, ssh_connect_with_ui_and_password_and_events, StoredPasswords,
+};
 use mux::Mux;
 use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
 use openssl::x509::X509;
@@ -52,6 +54,12 @@ static NEXT_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[error("Timeout")]
 struct Timeout;
 
+/// The bootstrap request got no answer. A server refusal, an incompatible
+/// codec and a connection to our own mux must still reach the caller.
+#[derive(Error, Debug)]
+#[error(transparent)]
+struct BootstrapTransportError(anyhow::Error);
+
 enum ReaderMessage {
     SendPdu {
         pdu: Pdu,
@@ -67,6 +75,20 @@ enum ReaderMessage {
     /// The connection has been idle for a while: send a keepalive ping,
     /// or declare the transport dead if the previous ping went unanswered.
     KeepaliveTick,
+}
+
+/// Only on final exit. A reconnect still needs the queued requests.
+/// The last failed reply can wake a caller that queues its next request
+/// (e.g. ListPanes after the optional OS query) as the reader exits.
+/// Closing alone keeps the queued promise alive as long as that caller
+/// holds a Client, leaving it waiting for the entire attach timeout.
+fn close_reader_queue(receiver: &Receiver<ReaderMessage>) {
+    receiver.close();
+    while let Ok(message) = receiver.try_recv() {
+        if let ReaderMessage::SendPdu { promise, .. } = message {
+            let _ = promise.try_send(Err(ChannelSendError.into()));
+        }
+    }
 }
 
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(150);
@@ -195,9 +217,16 @@ pub struct Client {
     connect_transport: Arc<Mutex<Option<ConnectTransport>>>,
     plugin_way: Arc<Mutex<Option<crate::plugin_link::PluginWay>>>,
     stored_passwords: Arc<Mutex<StoredPasswords>>,
+    quic_setting: Arc<Mutex<config::SshQuic>>,
 }
 
 impl Client {
+    /// Whether the next connection attempt of an ssh host may move to
+    /// QUIC. The connection up now stays as it is.
+    pub fn set_quic(&self, quic: config::SshQuic) {
+        *self.quic_setting.lock().unwrap() = quic;
+    }
+
     /// Have the next connection attempt sign in with `passwords`: the
     /// host's own and its jump hosts'.
     pub fn set_stored_passwords(&self, passwords: StoredPasswords) {
@@ -273,13 +302,17 @@ impl Client {
     }
 
     pub(crate) fn mark_attached(&self) -> anyhow::Result<()> {
-        self.attached.store(true, Ordering::Release);
+        // The reader clears this slot before checking `attached`. Either
+        // it sees us and reconnects, or we see it leave and can fall back.
+        let generation = self.abort.lock().unwrap();
         anyhow::ensure!(
-            !self.shutdown.is_closed()
+            generation.is_some()
+                && !self.shutdown.is_closed()
                 && !self.sender.is_closed()
                 && self.connection_phase() != ClientConnectionPhase::Detached,
-            "connection ended before its domain could attach"
+            BootstrapTransportError(anyhow!("connection ended before its domain could attach"))
         );
+        self.attached.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -380,28 +413,41 @@ const REMOTE_MUX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// `fd` read until the other end closes it, or `None` once `limit` has
 /// passed first, or the output grows past anything the probe prints.
 fn read_until_closed_within(fd: &mut FileDescriptor, limit: Duration) -> Option<String> {
+    read_bytes_until_closed_by(fd, std::time::Instant::now() + limit, 16 * 1024)
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output).into_owned())
+}
+
+/// Read until EOF. Distinguish a stalled session from an oversized reply.
+pub(crate) fn read_bytes_until_closed_by(
+    fd: &mut FileDescriptor,
+    deadline: std::time::Instant,
+    most: usize,
+) -> std::io::Result<Vec<u8>> {
     use filedescriptor::{poll, pollfd, AsRawSocketDescriptor, POLLIN};
-    const MAX_OUTPUT: usize = 16 * 1024;
-    let deadline = std::time::Instant::now() + limit;
+    use std::io::{Error, ErrorKind};
     let mut output = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
-        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or(ErrorKind::TimedOut)?;
         let mut pfd = [pollfd {
             fd: fd.as_socket_descriptor(),
             events: POLLIN,
             revents: 0,
         }];
-        match poll(&mut pfd, Some(left)) {
-            Ok(0) => return None,
-            Ok(_) => match fd.read(&mut buf) {
-                Ok(0) => return Some(String::from_utf8_lossy(&output).into_owned()),
-                Ok(len) if output.len() + len > MAX_OUTPUT => return None,
-                Ok(len) => output.extend_from_slice(&buf[..len]),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            },
-            Err(_) => return None,
+        if poll(&mut pfd, Some(left)).map_err(Error::other)? == 0 {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        match fd.read(&mut buf) {
+            Ok(0) => return Ok(output),
+            Ok(len) if output.len() + len > most => {
+                return Err(Error::new(ErrorKind::InvalidData, "SSH reply too large"));
+            }
+            Ok(len) => output.extend_from_slice(&buf[..len]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
         }
     }
 }
@@ -1622,6 +1668,14 @@ where
     }
 }
 
+/// A stream of an SSH host's QUIC connection (`crate::quic_way`).
+#[async_trait(?Send)]
+impl AsyncReadAndWrite for thinkterm_quic::QuicStream {
+    async fn wait_for_readable(&self) -> anyhow::Result<()> {
+        Ok(self.readable().await?)
+    }
+}
+
 /// Which rule produced the default unix domain.  Only the GUI-socket branch
 /// is a guess: it names whatever a GUI last published, which may have died
 /// between the liveness check and our connect.
@@ -1647,13 +1701,123 @@ struct Reconnectable {
     /// host can be given another while this is between tries, and the next
     /// try is to use it.
     stored_passwords: Arc<Mutex<StoredPasswords>>,
+    /// Whether an ssh host's connection may move to QUIC, as of now: like
+    /// the passwords, changed for the next try while this is between
+    /// them (`Client::set_quic`).
+    quic_setting: Arc<Mutex<config::SshQuic>>,
+    /// The QUIC an ssh host's connection rides when it does.
+    quic: crate::quic_way::QuicClient,
+}
+
+/// Held by the first attach until the mux has registered and listed its
+/// panes. The reader cannot reconnect yet: there is no domain inner to
+/// restore. A second channel on this sign-in can still run the proxy.
+pub(crate) struct SshFallback {
+    session: Arc<wezterm_ssh::Session>,
+    reverse_source: Option<String>,
+    target: crate::quic_way::Target,
+}
+
+impl SshFallback {
+    pub(crate) fn should_retry(&self, err: &anyhow::Error) -> bool {
+        if err.is::<VersionHandshakeStalled>() || err.is::<crate::domain::AttachTimeout>() {
+            // On a timeout the reader may still be running. Closing the
+            // client looks intentional to it, so record the failure here.
+            self.target.failed(err);
+            true
+        } else {
+            err.is::<BootstrapTransportError>() || err.is::<ChannelSendError>()
+        }
+    }
+
+    pub(crate) fn connect(
+        self,
+        domain_id: DomainId,
+        ssh: &SshDomain,
+        passwords: StoredPasswords,
+        ui: &mut ConnectionUI,
+    ) -> anyhow::Result<Client> {
+        let mut connection =
+            Reconnectable::new(ClientDomainConfig::Ssh(ssh.clone()), None, passwords);
+        // Bypass QUIC for this attempt even if another connection to the
+        // same host has succeeded in the meantime. Keep the configured
+        // preference for subsequent reconnects.
+        if let Err(err) = connection.ssh_proxy(
+            ssh,
+            self.session,
+            self.reverse_source,
+            ProxyStart::Fallback,
+            ui,
+        ) {
+            if ui.abandoned() {
+                return Err(err);
+            }
+            log::info!("cannot reuse the QUIC sign-in: {err:#}; signing in again");
+            connection.ssh_connect(ssh, true, ui, true, config::SshQuic::Off)?;
+        }
+        Ok(Client::new(Some(domain_id), connection))
+    }
+}
+
+enum ProxyStart {
+    Auto,
+    Existing,
+    Fallback,
+}
+
+const PROXY_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn open_proxy_until(
+    session: &wezterm_ssh::Session,
+    command: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<wezterm_ssh::ExecResult> {
+    session
+        .exec(command, None)
+        .or(async {
+            smol::Timer::at(deadline).await;
+            // Dropping exec cannot interrupt a blocking channel open.
+            session.shutdown();
+            Err(crate::quic_way::ExecTimedOut.into())
+        })
+        .await
+}
+
+/// If QUIC wins mid-open, keep the deadline alive independently. A
+/// healthy password-only session is still needed for reverse access.
+async fn raced_proxy(
+    session: Arc<wezterm_ssh::Session>,
+    command: String,
+    timeout: Duration,
+) -> anyhow::Result<wezterm_ssh::ExecResult> {
+    let deadline = std::time::Instant::now() + timeout;
+    let (tx, rx) = smol::channel::bounded(1);
+    smol::spawn(async move {
+        if !tx.is_closed() {
+            let result = open_proxy_until(&session, &command, deadline).await;
+            // Drop an unneeded channel, never the deadline of an open
+            // already in progress.
+            let _ = tx.try_send(result);
+        }
+    })
+    .detach();
+    rx.recv().await?
 }
 
 struct ConnectTransport {
-    session: wezterm_ssh::Session,
+    /// Shared, never cloned: a `wezterm_ssh::Session` clone that is dropped
+    /// tells the session it may end once no channel is open on it. Over
+    /// QUIC nothing else runs on this session, so a copy handed out for a
+    /// moment (`Client::verified_connect_session`) would end it.
+    session: Arc<wezterm_ssh::Session>,
     live: Arc<AtomicBool>,
     command: String,
     source: String,
+    /// Kept beside QUIC: where to say that a channel on the session did
+    /// not open in time, which ends QUIC too (`quic_way::watch_kept_session`).
+    /// None where the session carries the mux connection itself, whose end
+    /// is this one's.
+    suspect: Option<smol::channel::Sender<()>>,
 }
 
 impl std::fmt::Debug for ConnectTransport {
@@ -1672,10 +1836,11 @@ impl Drop for ConnectTransport {
 /// Connect transport. It cannot be reconstructed from a PDU or configuration.
 #[derive(Clone)]
 pub struct VerifiedConnectSession {
-    session: wezterm_ssh::Session,
+    session: Arc<wezterm_ssh::Session>,
     live: std::sync::Weak<AtomicBool>,
     command: String,
     source: String,
+    suspect: Option<smol::channel::Sender<()>>,
 }
 
 impl VerifiedConnectSession {
@@ -1696,6 +1861,14 @@ impl VerifiedConnectSession {
             .exec(&self.command, None)
             .or(async {
                 smol::Timer::after(Duration::from_secs(5)).await;
+                // Taken for a session that died with nothing on it to
+                // show so: kept beside QUIC, it is signed in again.
+                if let Some(suspect) = &self.suspect {
+                    // The worker may be inside the backend's channel open.
+                    // Dropping the session only queues a message behind it.
+                    self.session.shutdown();
+                    let _ = suspect.try_send(());
+                }
                 bail!("opening the Connect reverse channel timed out")
             })
             .await?;
@@ -1901,6 +2074,10 @@ impl Reconnectable {
         stream: Option<Box<dyn AsyncReadAndWrite>>,
         stored_passwords: StoredPasswords,
     ) -> Self {
+        let quic_setting = match &config {
+            ClientDomainConfig::Ssh(ssh) => ssh.quic,
+            _ => config::SshQuic::Off,
+        };
         Self {
             stored_passwords: Arc::new(Mutex::new(stored_passwords)),
             config,
@@ -1909,6 +2086,8 @@ impl Reconnectable {
             incoming_payload_limit: None,
             connect_transport: Arc::new(Mutex::new(None)),
             plugin_way: Arc::new(Mutex::new(None)),
+            quic_setting: Arc::new(Mutex::new(quic_setting)),
+            quic: Default::default(),
         }
     }
 
@@ -1987,7 +2166,11 @@ impl Reconnectable {
                 self.unix_connect(unix_dom, initial, ui, no_auto_start)
             }
             ClientDomainConfig::Tls(tls) => self.tls_connect(tls, initial, ui),
-            ClientDomainConfig::Ssh(ssh) => self.ssh_connect(ssh, initial, ui, no_auto_start),
+            ClientDomainConfig::Ssh(ssh) => {
+                let quic = *self.quic_setting.lock().unwrap();
+                self.ssh_connect(&ssh, initial, ui, no_auto_start, quic)
+                    .map(drop)
+            }
         }
     }
 
@@ -2017,6 +2200,20 @@ impl Reconnectable {
                  then exec thinkterm {args}; else exec wezterm {args}; fi"
             ),
         }
+    }
+
+    /// The command that asks the host's mux server to let `client_key` (a
+    /// public key, in hex) in over QUIC (`crate::quic_way`).
+    fn quic_creds_command(path: &Option<String>, auto_start: bool, client_key: &str) -> String {
+        // Hex, so nothing in it means anything to a shell.
+        debug_assert!(client_key.bytes().all(|b| b.is_ascii_hexdigit()));
+        Self::remote_mux_command(
+            path,
+            &format!(
+                "cli --prefer-mux{} quic-creds --client-key {client_key}",
+                if auto_start { "" } else { " --no-auto-start" }
+            ),
+        )
     }
 
     /// Whether `sess`'s host has no binary for the default proxy command.
@@ -2051,12 +2248,13 @@ impl Reconnectable {
 
     fn ssh_connect(
         &mut self,
-        ssh_dom: SshDomain,
+        ssh_dom: &SshDomain,
         initial: bool,
         ui: &mut ConnectionUI,
         no_auto_start: bool,
-    ) -> anyhow::Result<()> {
-        let ssh_config = mux::ssh::ssh_domain_to_ssh_config(&ssh_dom)?;
+        quic_setting: config::SshQuic,
+    ) -> anyhow::Result<Option<SshFallback>> {
+        let mut ssh_config = mux::ssh::ssh_domain_to_ssh_config(ssh_dom)?;
         let reverse_source = ssh_config
             .get("user")
             .zip(ssh_config.get("hostname"))
@@ -2073,8 +2271,59 @@ impl Reconnectable {
                     && thinkterm_reverse_access::protocol::display_text(source, 256) == *source
             });
 
-        // As they stand now: see `Client::set_stored_passwords`.
-        let sess = ssh_connect_with_ui_and_password(ssh_config, ui, self.stored_passwords())?;
+        // QUIC, where the host may have it (`crate::quic_way`): first the
+        // way back the server gave last time, without signing in again.
+        let quic_target = crate::quic_way::target(
+            quic_setting,
+            crate::quic_way::over_tailnet(),
+            ssh_dom,
+            &ssh_config,
+        );
+        if quic_target.is_some() {
+            // Its session may be kept beside QUIC, with nothing else on it.
+            crate::quic_way::keep_alive(&mut ssh_config);
+        }
+        // The reconnect loop reports the sessions it saw. A leftover
+        // transport is no evidence that a mux session was ever usable.
+        self.quic
+            .connection_ended(crate::quic_way::MuxSession::Abandoned);
+        use crate::quic_way::{OverSsh, Redial};
+        // A sign-in that needs nobody may be made beside it, should it take
+        // long (`QuicClient::redial`).
+        let redial = quic_target.as_ref().map(|target| {
+            let ssh_config = ssh_config.clone();
+            self.quic
+                .redial(target, move || mux::ssh::ssh_sign_in_unattended(ssh_config))
+        });
+        let (signed_in, ask_over_ssh) = match redial {
+            Some(Redial::Connected(stream, dialed)) => {
+                ui.output_str("Connected over QUIC\n");
+                self.stream.replace(Box::new(stream));
+                *self.plugin_way.lock().unwrap() =
+                    Some(crate::plugin_link::PluginWay::Quic(dialed));
+                return Ok(None);
+            }
+            Some(Redial::SignedIn(signed_in)) => (signed_in, true),
+            // As they stand now: see `Client::set_stored_passwords`.
+            redial => (
+                ssh_connect_with_ui_and_password_and_events(
+                    ssh_config.clone(),
+                    ui,
+                    self.stored_passwords(),
+                )?,
+                matches!(redial, Some(Redial::AskOverSsh)),
+            ),
+        };
+        self.quic
+            .signed_in_as(&signed_in.session, signed_in.asked, &ssh_config);
+        // What the session says from here on is only heard where it is
+        // kept beside QUIC (`quic_way::watch_kept_session`).
+        let mux::ssh::SignedIn {
+            session,
+            mut events,
+            ..
+        } = signed_in;
+        let mut sess = Arc::new(session);
         // A host with no mux binary would answer the proxy only with
         // "command not found" and a closed stream. Asked first, that case is
         // told apart, and the attach can offer to install ThinkTerm. Only the
@@ -2090,21 +2339,150 @@ impl Reconnectable {
             }
             .into());
         }
-        let cmd = if let Some(cmd) = ssh_dom.override_proxy_command.clone() {
+        let start = if initial || !no_auto_start {
+            ProxyStart::Auto
+        } else {
+            ProxyStart::Existing
+        };
+        // A redial that went unanswered asks over SSH too: a server that
+        // went away without a word (killed, or its machine restarted) is
+        // only found out about this way (`QuicClient::over_ssh`).
+        if let Some(target) = quic_target
+            .as_ref()
+            .filter(|target| ask_over_ssh && target.may_try())
+        {
+            ui.output_str("Trying QUIC\n");
+            let path = &ssh_dom.remote_wezterm_path;
+            let auto_start = initial || !no_auto_start;
+            // Should QUIC take long, the proxy is started beside it, on the
+            // same session.
+            let proxy = Self::proxy_command(ssh_dom, &start);
+            // A host signed in to with a password alone keeps its session
+            // for ThinkTerm Connect (below), which a reconnect without SSH
+            // would not have: it signs in each time, as it always has.
+            match self.quic.over_ssh(
+                &sess,
+                |client_key| Self::quic_creds_command(path, auto_start, client_key),
+                target,
+                || raced_proxy(Arc::clone(&sess), proxy.clone(), PROXY_OPEN_TIMEOUT),
+            ) {
+                Ok(OverSsh::Quic(stream, dialed)) => {
+                    ui.output_str("Connected over QUIC\n");
+                    self.stream.replace(Box::new(stream));
+                    let session = sess;
+                    let fallback = initial.then(|| SshFallback {
+                        session: Arc::clone(&session),
+                        reverse_source: reverse_source.clone(),
+                        target: target.clone(),
+                    });
+                    if self.quic.signed_in(&session) {
+                        if let Some(source) = reverse_source {
+                            // Kept open beside QUIC, for Connect alone. Its
+                            // end ends QUIC too, and the reconnect that
+                            // follows keeps another.
+                            let live = Arc::new(AtomicBool::new(true));
+                            let (suspect, suspected) = smol::channel::bounded(1);
+                            crate::quic_way::watch_kept_session(
+                                events,
+                                suspected,
+                                Arc::downgrade(&live),
+                                dialed.clone(),
+                            );
+                            *self.connect_transport.lock().unwrap() = Some(ConnectTransport {
+                                session,
+                                live,
+                                command: Self::remote_mux_command(
+                                    path,
+                                    "cli --prefer-mux --no-auto-start connect-reverse-proxy",
+                                ),
+                                source,
+                                suspect: Some(suspect),
+                            });
+                        }
+                    }
+                    *self.plugin_way.lock().unwrap() =
+                        Some(crate::plugin_link::PluginWay::Quic(dialed));
+                    return Ok(fallback);
+                }
+                Ok(OverSsh::Ssh(exec)) => {
+                    // Over SSH, the session's own end is the mux
+                    // connection's.
+                    drop(events);
+                    ui.output_str(&format!("Running: {}\n", proxy));
+                    self.proxy_over(ssh_dom, sess, reverse_source, proxy, exec)?;
+                    return Ok(None);
+                }
+                Ok(OverSsh::Neither) => {}
+                Err(crate::quic_way::ExecTimedOut) => {
+                    // The session went with the request that hung on it.
+                    ui.output_str(
+                        "The SSH channel timed out; \
+                         signing in again to go on over SSH\n",
+                    );
+                    let signed_in = ssh_connect_with_ui_and_password_and_events(
+                        ssh_config.clone(),
+                        ui,
+                        self.stored_passwords(),
+                    )?;
+                    self.quic
+                        .signed_in_as(&signed_in.session, signed_in.asked, &ssh_config);
+                    (sess, events) = (Arc::new(signed_in.session), signed_in.events);
+                }
+            }
+        }
+        // Over SSH, the session's own end is the mux connection's.
+        drop(events);
+        self.ssh_proxy(ssh_dom, sess, reverse_source, start, ui)?;
+        Ok(None)
+    }
+
+    /// The command that runs the proxy to the host's mux server, as
+    /// `start` says it may be started.
+    fn proxy_command(ssh_dom: &SshDomain, start: &ProxyStart) -> String {
+        if let Some(cmd) = ssh_dom.override_proxy_command.clone() {
             cmd
-        } else if initial || !no_auto_start {
+        } else if !matches!(start, ProxyStart::Existing) {
             Self::remote_mux_command(&ssh_dom.remote_wezterm_path, "cli --prefer-mux proxy")
         } else {
             Self::remote_mux_command(
                 &ssh_dom.remote_wezterm_path,
                 "cli --prefer-mux --no-auto-start proxy",
             )
-        };
+        }
+    }
+
+    fn ssh_proxy(
+        &mut self,
+        ssh_dom: &SshDomain,
+        sess: Arc<wezterm_ssh::Session>,
+        reverse_source: Option<String>,
+        start: ProxyStart,
+        ui: &ConnectionUI,
+    ) -> anyhow::Result<()> {
+        let cmd = Self::proxy_command(ssh_dom, &start);
         ui.output_str(&format!("Running: {}\n", cmd));
         log::debug!("going to run {}", cmd);
 
-        let exec = smol::block_on(sess.exec(&cmd, None))?;
+        let exec = smol::block_on(open_proxy_until(
+            &sess,
+            &cmd,
+            std::time::Instant::now() + PROXY_OPEN_TIMEOUT,
+        ))
+        .context("opening the SSH proxy channel")?;
+        self.proxy_over(ssh_dom, sess, reverse_source, cmd, exec)
+    }
 
+    /// Carries the mux connection over `exec`, the proxy command `cmd`
+    /// running on `sess`.
+    fn proxy_over(
+        &mut self,
+        ssh_dom: &SshDomain,
+        sess: Arc<wezterm_ssh::Session>,
+        reverse_source: Option<String>,
+        cmd: String,
+        exec: wezterm_ssh::ExecResult,
+    ) -> anyhow::Result<()> {
+        let password_only = self.quic.signed_in(&sess);
         let mut stderr = exec.stderr;
         std::thread::spawn(move || {
             let mut buf = [0u8; 1024];
@@ -2132,7 +2510,7 @@ impl Reconnectable {
         // Another channel of this session reaches the same server: the one
         // just reached, so it is never started for it.
         *self.plugin_way.lock().unwrap() = Some(crate::plugin_link::PluginWay::Ssh {
-            session: sess.clone(),
+            session: (*sess).clone(),
             command: match ssh_dom.override_proxy_command.clone() {
                 Some(command) => command,
                 None => Self::remote_mux_command(
@@ -2141,11 +2519,8 @@ impl Reconnectable {
                 ),
             },
         });
-        if ssh_dom.override_proxy_command.is_none()
-            && sess
-                .authentication_info()
-                .is_some_and(|info| info.is_verified_password_only())
-            && reverse_source.is_some()
+        if let Some(source) =
+            reverse_source.filter(|_| ssh_dom.override_proxy_command.is_none() && password_only)
         {
             *self.connect_transport.lock().unwrap() = Some(ConnectTransport {
                 session: sess,
@@ -2154,7 +2529,8 @@ impl Reconnectable {
                     &ssh_dom.remote_wezterm_path,
                     "cli --prefer-mux --no-auto-start connect-reverse-proxy",
                 ),
-                source: reverse_source.unwrap(),
+                source,
+                suspect: None,
             });
         }
         Ok(())
@@ -2546,6 +2922,7 @@ impl Client {
         let connect_transport = Arc::clone(&reconnectable.connect_transport);
         let plugin_way = Arc::clone(&reconnectable.plugin_way);
         let stored_passwords = Arc::clone(&reconnectable.stored_passwords);
+        let quic_setting = Arc::clone(&reconnectable.quic_setting);
         let client_domain_config = reconnectable.config.clone();
         let is_reconnectable = reconnectable.reconnectable();
         let is_local = reconnectable.is_local();
@@ -2674,6 +3051,30 @@ impl Client {
                     &abort_rx,
                 );
                 reconnectable.connect_transport.lock().unwrap().take();
+                // A connection over QUIC whose mux session never got going,
+                // or ended as soon as it had, sends this host's next ones
+                // to SSH for a while. One let go of, or handed to another
+                // client, says nothing about QUIC.
+                let ended_on_purpose = connection_result.as_ref().is_err_and(|e| {
+                    e.root_cause()
+                        .downcast_ref::<NotReconnectableError>()
+                        .is_some()
+                });
+                use crate::quic_way::MuxSession;
+                let was_ready = reader_connection_phase.load(Ordering::Acquire)
+                    == ClientConnectionPhase::Ready as u8;
+                let session_lasted = session_started.elapsed() >= SHORT_SESSION;
+                reconnectable
+                    .quic
+                    .connection_ended(if was_ready && session_lasted {
+                        MuxSession::Healthy {
+                            started: session_started,
+                        }
+                    } else if ended_on_purpose {
+                        MuxSession::Abandoned
+                    } else {
+                        MuxSession::Failed
+                    });
                 if let Err(e) = connection_result {
                     *reader_abort.lock().unwrap() = None;
                     // A client let go of on purpose ends so: nothing to warn
@@ -2732,18 +3133,12 @@ impl Client {
                         break;
                     }
 
-                    // Whether the session that just ended had been restored
-                    // and marked usable; one that died while registering,
-                    // or whose reattach was refused, never was.
-                    let was_ready = reader_connection_phase.load(Ordering::Acquire)
-                        == ClientConnectionPhase::Ready as u8;
                     reader_connection_phase
                         .store(ClientConnectionPhase::Reconnecting as u8, Ordering::Release);
                     crate::domain::wake_thinkterm_frontend();
                     // A Reconnect asked for while connected is not for this.
                     take_reconnect_request(&reader_retry_now, &resume_reconnect_rx);
 
-                    let session_lasted = session_started.elapsed() >= SHORT_SESSION;
                     if session_lasted {
                         // The previous connection genuinely worked; restart
                         // the retry schedule from scratch.
@@ -2959,7 +3354,7 @@ impl Client {
             // Whatever ended the loop (not reconnectable, or every Client
             // handle gone), don't leave the reconnect UI behind. The domain
             // detaches below, so we are no longer "reconnecting".
-            receiver.close();
+            close_reader_queue(&receiver);
             *reader_abort.lock().unwrap() = None;
             reader_connection_phase.store(ClientConnectionPhase::Detached as u8, Ordering::Release);
             crate::domain::wake_thinkterm_frontend();
@@ -3027,6 +3422,7 @@ impl Client {
             connect_transport,
             plugin_way,
             stored_passwords,
+            quic_setting,
         }
     }
 
@@ -3048,10 +3444,11 @@ impl Client {
         let transport = self.connect_transport.lock().ok()?;
         let transport = transport.as_ref()?;
         Some(VerifiedConnectSession {
-            session: transport.session.clone(),
+            session: Arc::clone(&transport.session),
             live: Arc::downgrade(&transport.live),
             command: transport.command.clone(),
             source: transport.source.clone(),
+            suspect: transport.suspect.clone(),
         })
     }
 
@@ -3171,7 +3568,7 @@ impl Client {
                 }
                 ui.output_str(&err.to_string());
                 log::error!("{:?}", err);
-                return Err(err.into());
+                Err(err.into())
             }
             Ok(Pdu::ErrorResponse(err)) => anyhow::bail!(err.reason),
             Ok(response) => {
@@ -3191,7 +3588,7 @@ impl Client {
                 }
                 let msg = describe_handshake_failure(&err);
                 ui.output_str(&msg);
-                bail!("{}", msg);
+                Err(BootstrapTransportError(anyhow!(msg)).into())
             }
         }
     }
@@ -3348,6 +3745,7 @@ impl Client {
         ui: &mut ConnectionUI,
     ) -> anyhow::Result<Self> {
         Self::new_ssh_with_passwords(local_domain_id, ssh_dom, StoredPasswords::of(ssh_dom), ui)
+            .map(|(client, _)| client)
     }
 
     pub(crate) fn new_ssh_with_passwords(
@@ -3355,21 +3753,31 @@ impl Client {
         ssh_dom: &SshDomain,
         passwords: StoredPasswords,
         ui: &mut ConnectionUI,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<(Self, Option<SshFallback>)> {
         let mut reconnectable =
             Reconnectable::new(ClientDomainConfig::Ssh(ssh_dom.clone()), None, passwords);
-        let no_auto_start = true;
-        reconnectable.connect(true, ui, no_auto_start)?;
-        Ok(Self::new(Some(local_domain_id), reconnectable))
+        let fallback = reconnectable.ssh_connect(ssh_dom, true, ui, true, ssh_dom.quic)?;
+        Ok((Self::new(Some(local_domain_id), reconnectable), fallback))
     }
 
     pub async fn send_pdu(&self, pdu: Pdu) -> anyhow::Result<Pdu> {
-        self.send_pdu_with_registration_requirement(pdu, true).await
+        // The first ListPanes follows registration, so it must stay on
+        // the ordinary queue. Tag only a missing reply, before rpc! turns
+        // a refusal or a wrong response into an application error.
+        let initial_panes =
+            matches!(&pdu, Pdu::ListPanes(_)) && !self.attached.load(Ordering::Acquire);
+        let reply = self.send_pdu_with_registration_requirement(pdu, true).await;
+        if initial_panes {
+            reply.map_err(|err| BootstrapTransportError(err).into())
+        } else {
+            reply
+        }
     }
 
     async fn send_bootstrap_pdu(&self, pdu: Pdu) -> anyhow::Result<Pdu> {
         self.send_pdu_with_registration_requirement(pdu, false)
             .await
+            .map_err(|err| BootstrapTransportError(err).into())
     }
 
     /// Put `pdu` on the wire now, behind everything sent before it, and
@@ -3547,6 +3955,7 @@ impl Client {
         GetConnectEndpointResponse
     );
     rpc!(get_tls_creds, GetTlsCreds = (), GetTlsCredsResponse);
+    rpc!(get_quic_creds, GetQuicCreds, GetQuicCredsResponse);
     rpc!(web_token_mint, WebTokenMint, WebTokenMintResponse);
     rpc!(web_token_list, WebTokenList = (), WebTokenListResponse);
     rpc!(web_token_revoke, WebTokenRevoke, WebTokenRevokeResponse);
@@ -3636,6 +4045,73 @@ mod tests {
     };
     use crate::domain::ClientDomainConfig;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_reverse_channel_timeout_interrupts_the_ssh_worker_kept_beside_quic() {
+        use super::{AtomicBool, VerifiedConnectSession};
+        use std::sync::Arc;
+
+        // The worker is blocked in SSH I/O and cannot drain its requests.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (session, events) = wezterm_ssh::Session::connect(wezterm_ssh::ConfigMap::from([
+            ("hostname".into(), "127.0.0.1".into()),
+            ("port".into(), port.to_string()),
+            ("user".into(), "test".into()),
+        ]))
+        .unwrap();
+        let (suspect, notified) = smol::channel::bounded(1);
+        let live = Arc::new(AtomicBool::new(true));
+        let kept = VerifiedConnectSession {
+            session: Arc::new(session),
+            live: Arc::downgrade(&live),
+            command: "true".into(),
+            source: "test".into(),
+            suspect: Some(suspect),
+        };
+        smol::block_on(async {
+            let err = kept.open_reverse_channel().await.err().unwrap();
+            assert!(err.to_string().contains("timed out"));
+            assert!(notified.try_recv().is_ok());
+            // The channel closes only when the SSH thread has exited, even
+            // though this test deliberately retains the Session handle.
+            smol::future::or(async { while events.recv().await.is_ok() {} }, async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                kept.session.shutdown();
+                panic!("the SSH worker is still blocked");
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn ending_the_reader_releases_requests_queued_after_the_last_reply() {
+        use super::{close_reader_queue, ChannelSendError, ReaderMessage};
+        use smol::channel::{bounded, unbounded};
+
+        let (sender, receiver) = unbounded();
+        let (promise, reply) = bounded(1);
+        sender
+            .try_send(ReaderMessage::RegistrationComplete {
+                connection_generation: 1,
+            })
+            .unwrap();
+        sender
+            .try_send(ReaderMessage::SendPdu {
+                pdu: codec::Pdu::ListPanes(codec::ListPanes {}),
+                promise,
+                registration_required: true,
+            })
+            .unwrap();
+        close_reader_queue(&receiver);
+        drop(receiver);
+        assert!(sender.is_closed());
+        assert!(reply
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .is::<ChannelSendError>());
+    }
 
     #[test]
     fn immediate_reconnect_consumes_the_request_before_a_later_suspension() {
@@ -3974,6 +4450,65 @@ mod tests {
         drop(theirs);
         let read = super::read_until_closed_within(&mut ours, Duration::from_secs(5));
         assert_eq!(read.as_deref(), Some("missing\n"));
+    }
+
+    #[test]
+    fn only_a_deadline_is_an_ssh_response_timeout() {
+        use std::io::{ErrorKind, Write};
+        let (mut ours, mut theirs) = filedescriptor::socketpair().unwrap();
+        theirs.write_all(b"too much").unwrap();
+        let oversized = super::read_bytes_until_closed_by(
+            &mut ours,
+            Instant::now() + Duration::from_secs(2),
+            3,
+        );
+        assert_eq!(oversized.unwrap_err().kind(), ErrorKind::InvalidData);
+        let stalled = super::read_bytes_until_closed_by(&mut ours, Instant::now(), 3);
+        assert_eq!(stalled.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    /// The command asking for QUIC reaches the host's binary whole, key
+    /// included, from a set path and from the one the default finds.
+    #[cfg(unix)]
+    #[test]
+    fn the_quic_creds_command_reaches_the_binary_with_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            Reconnectable::quic_creds_command(&Some("/opt/bin/thinkterm".to_string()), true, "ab"),
+            "/opt/bin/thinkterm cli --prefer-mux quic-creds --client-key ab"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let said = bin.join("thinkterm");
+        std::fs::write(&said, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        std::fs::set_permissions(&said, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (auto_start, args) in [
+            (true, "cli --prefer-mux quic-creds --client-key 0a1b"),
+            (
+                false,
+                "cli --prefer-mux --no-auto-start quic-creds --client-key 0a1b",
+            ),
+        ] {
+            let command = Reconnectable::quic_creds_command(&None, auto_start, "0a1b");
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&command)
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/nonexistent")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}: {:?}", command, out);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                args,
+                "{}",
+                command
+            );
+        }
     }
 
     #[test]

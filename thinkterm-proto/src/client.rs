@@ -19,6 +19,14 @@ impl ClientId {
     // lives in mux (`mux::client::generate_client_id`); it needs hostname,
     // getpid and the ssh agent proxy, none of which belong in a wire crate.
 
+    /// The same user on the same host, even across a restart or a switch
+    /// between QUIC and an SSH proxy. This can identify the last owner of
+    /// a vacant lease, never the owner of a live registration.
+    pub fn same_device(&self, other: &Self) -> bool {
+        proxy_hostname_base(&self.hostname) == proxy_hostname_base(&other.hostname)
+            && self.username == other.username
+    }
+
     /// Whether two ids describe the same logical client, allowing for the
     /// transport-only decoration applied by an SSH mux proxy.
     ///
@@ -26,8 +34,7 @@ impl ClientId {
     /// `ssh_auth_sock` so that `list-clients` can explain the route.  Neither
     /// change should make the originating renderer stop recognizing itself.
     pub fn same_logical_client(&self, other: &Self) -> bool {
-        proxy_hostname_base(&self.hostname) == proxy_hostname_base(&other.hostname)
-            && self.username == other.username
+        self.same_device(other)
             && self.pid == other.pid
             && self.epoch == other.epoch
             && self.id == other.id

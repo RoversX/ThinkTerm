@@ -109,13 +109,17 @@ impl<T: Clone> RemoteMirror<T> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("mux attachment request did not complete within {0:?}")]
+pub(crate) struct AttachTimeout(Duration);
+
 async fn with_attach_timeout<T>(
     operation: impl Future<Output = anyhow::Result<T>>,
     timeout: Duration,
 ) -> anyhow::Result<T> {
     smol::future::or(operation, async {
         smol::Timer::after(timeout).await;
-        bail!("mux attachment request did not complete within {timeout:?}")
+        Err(AttachTimeout(timeout).into())
     })
     .await
 }
@@ -1047,6 +1051,119 @@ fn remote_frontend_gate_from_state(
     }
 }
 
+#[derive(Clone)]
+struct ViewportReport {
+    revision: u64,
+    viewport: codec::ClientViewport,
+}
+
+struct TabViewportReports {
+    first_revision: u64,
+    // A rejection can reveal an older report again. A recovery that began
+    // before the rejected report was sent must still see a different version.
+    version: u64,
+    accepted: Option<ViewportReport>,
+    pending: Option<ViewportReport>,
+}
+
+impl TabViewportReports {
+    fn latest(&self) -> Option<&ViewportReport> {
+        self.pending.as_ref().or(self.accepted.as_ref())
+    }
+}
+
+#[derive(Default)]
+struct ReportedViewports {
+    revision: u64,
+    tabs: HashMap<TabId, TabViewportReports>,
+}
+
+impl ReportedViewports {
+    fn sent(&mut self, tab: TabId, viewport: codec::ClientViewport) -> ViewportReport {
+        self.revision += 1;
+        let report = ViewportReport {
+            revision: self.revision,
+            viewport,
+        };
+        let history = self.tabs.entry(tab).or_insert_with(|| TabViewportReports {
+            first_revision: report.revision,
+            version: report.revision,
+            accepted: None,
+            pending: None,
+        });
+        history.version = report.revision;
+        history.pending = Some(report.clone());
+        report
+    }
+
+    // A transport error leaves the latest intent available for recovery.
+    // An explicit refusal discards it. ACKs can complete out of order.
+    fn replied<T>(&mut self, tab: TabId, report: ViewportReport, result: &anyhow::Result<T>) {
+        let Some(history) = self.tabs.get_mut(&tab) else {
+            return;
+        };
+        if report.revision < history.first_revision {
+            return; // The runtime or this tab was replaced.
+        }
+        if let Err(err) = result {
+            if !crate::client::RemoteRpcError::is_cause_of(err) {
+                return;
+            }
+        }
+        let previous = history.latest().map(|report| report.revision);
+        if history
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.revision == report.revision)
+        {
+            history.pending = None;
+        }
+        if result.is_ok()
+            && history
+                .accepted
+                .as_ref()
+                .is_none_or(|accepted| accepted.revision < report.revision)
+        {
+            history.accepted = Some(report);
+        }
+        if history.latest().map(|report| report.revision) != previous {
+            self.revision += 1;
+            history.version = self.revision;
+        }
+    }
+
+    fn is_current(&self, tab: TabId, revision: u64) -> bool {
+        self.tabs
+            .get(&tab)
+            .is_some_and(|history| history.version == revision)
+    }
+
+    fn restored(&mut self, tab: TabId, revision: u64, viewport: Option<codec::ClientViewport>) {
+        if !self.is_current(tab, revision) {
+            return;
+        }
+        // A restore supersedes outstanding replies for the old registration,
+        // even when the fallback has exactly the same dimensions.
+        if let Some(viewport) = viewport {
+            self.revision += 1;
+            self.tabs.insert(
+                tab,
+                TabViewportReports {
+                    first_revision: self.revision,
+                    version: self.revision,
+                    accepted: Some(ViewportReport {
+                        revision: self.revision,
+                        viewport,
+                    }),
+                    pending: None,
+                },
+            );
+        } else {
+            self.tabs.remove(&tab);
+        }
+    }
+}
+
 pub struct ClientInner {
     pub client: Client,
     pub local_domain_id: DomainId,
@@ -1072,9 +1189,9 @@ pub struct ClientInner {
     remote_viewports: Mutex<HashMap<TabId, codec::ClientViewportState>>,
     /// Connection-wide A/B mode and exclusive handoff owner.
     remote_access: Mutex<Option<codec::FrontendAccessState>>,
-    /// Latest geometry this renderer actually reported for each remote tab.
-    /// Explicit claims copy this geometry into the same PDU as the owner move.
-    reported_viewports: Mutex<HashMap<TabId, codec::ClientViewport>>,
+    /// Input claims use accepted geometry. Recovery can also replay the
+    /// latest report when the transport dropped before its ACK.
+    reported_viewports: Mutex<ReportedViewports>,
     /// Frontend-owned recovery intents. GUI windows use independent stable
     /// slots; the TUI overwrites its single Primary slot as selection changes.
     /// This keeps every visible GUI Thread while avoiding eager restoration of
@@ -1538,7 +1655,7 @@ impl ClientInner {
         self.remote_to_local_tab.lock().unwrap().clear();
         self.remote_to_local_pane.lock().unwrap().clear();
         self.remote_to_local_stack.lock().unwrap().clear();
-        self.reported_viewports.lock().unwrap().clear();
+        self.reported_viewports.lock().unwrap().tabs.clear();
         self.remote_agent_statuses.lock().unwrap().clear();
         self.remote_foreground_programs.lock().unwrap().clear();
     }
@@ -1610,7 +1727,7 @@ impl ClientInner {
         self.remote_to_local_tab.lock().unwrap().clear();
         self.remote_to_local_pane.lock().unwrap().clear();
         self.remote_to_local_stack.lock().unwrap().clear();
-        self.reported_viewports.lock().unwrap().clear();
+        self.reported_viewports.lock().unwrap().tabs.clear();
         // The replacement server allocates pane ids from scratch, so the
         // retained statuses describe panes that no longer exist. Left in
         // place they would seed the replacement's mirrors (created before
@@ -1621,7 +1738,7 @@ impl ClientInner {
         mirrors
     }
 
-    fn reported_viewports_for_live_tabs(&self) -> Vec<(TabId, codec::ClientViewport)> {
+    fn reported_viewports_for_live_tabs(&self) -> Vec<TabId> {
         let live_tabs: HashSet<TabId> = self
             .remote_to_local_tab
             .lock()
@@ -1630,11 +1747,8 @@ impl ClientInner {
             .copied()
             .collect();
         let mut reported = self.reported_viewports.lock().unwrap();
-        reported.retain(|tab_id, _| live_tabs.contains(tab_id));
-        reported
-            .iter()
-            .map(|(tab_id, viewport)| (*tab_id, viewport.clone()))
-            .collect()
+        reported.tabs.retain(|tab_id, _| live_tabs.contains(tab_id));
+        reported.tabs.keys().copied().collect()
     }
 
     fn update_remote_access(&self, state: codec::FrontendAccessState) -> bool {
@@ -1661,15 +1775,15 @@ impl ClientInner {
         })
     }
 
-    fn remember_reported_viewport(&self, tab_id: TabId, viewport: codec::ClientViewport) {
+    fn accepted_viewport(&self, tab: TabId) -> Option<codec::ClientViewport> {
         self.reported_viewports
             .lock()
             .unwrap()
-            .insert(tab_id, viewport);
-    }
-
-    fn forget_reported_viewport(&self, tab_id: TabId) {
-        self.reported_viewports.lock().unwrap().remove(&tab_id);
+            .tabs
+            .get(&tab)?
+            .accepted
+            .as_ref()
+            .map(|report| report.viewport.clone())
     }
 
     /// Re-advertise one viewport after reconnecting to the runtime that
@@ -1683,16 +1797,28 @@ impl ClientInner {
     async fn restore_reported_viewport(
         &self,
         remote_tab_id: TabId,
-        viewport: codec::ClientViewport,
         live_panes: Option<&HashSet<PaneId>>,
         server_name: &str,
     ) -> anyhow::Result<Option<codec::ClientViewportState>> {
+        let Some((revision, viewport)) = self
+            .reported_viewports
+            .lock()
+            .unwrap()
+            .tabs
+            .get(&remote_tab_id)
+            .and_then(|history| Some((history.version, history.latest()?.viewport.clone())))
+        else {
+            return Ok(None);
+        };
         let Some(live_panes) = live_panes else {
             log::warn!(
                 "not restoring the viewport of remote tab {remote_tab_id} on {server_name}: \
                  the server no longer lists that tab"
             );
-            self.forget_reported_viewport(remote_tab_id);
+            self.reported_viewports
+                .lock()
+                .unwrap()
+                .restored(remote_tab_id, revision, None);
             return Ok(None);
         };
         let paneless = codec::ClientViewport::Native {
@@ -1713,6 +1839,14 @@ impl ClientInner {
             None => vec![viewport.clone()],
         };
         for attempt in attempts {
+            if !self
+                .reported_viewports
+                .lock()
+                .unwrap()
+                .is_current(remote_tab_id, revision)
+            {
+                return Ok(None);
+            }
             match self
                 .client
                 .set_client_viewport(codec::SetClientViewport {
@@ -1722,9 +1856,11 @@ impl ClientInner {
                 .await
             {
                 Ok(state) => {
-                    if attempt != viewport {
-                        self.remember_reported_viewport(remote_tab_id, attempt);
-                    }
+                    self.reported_viewports.lock().unwrap().restored(
+                        remote_tab_id,
+                        revision,
+                        Some(attempt),
+                    );
                     return Ok(Some(state));
                 }
                 Err(err) if crate::client::RemoteRpcError::is_cause_of(&err) => {
@@ -1744,7 +1880,10 @@ impl ClientInner {
             "dropping the recorded viewport of remote tab {remote_tab_id} on {server_name}; \
              the frontend will report it again"
         );
-        self.forget_reported_viewport(remote_tab_id);
+        self.reported_viewports
+            .lock()
+            .unwrap()
+            .restored(remote_tab_id, revision, None);
         Ok(None)
     }
 
@@ -1797,11 +1936,7 @@ impl ClientInner {
             return Ok(true);
         }
         let viewport = self
-            .reported_viewports
-            .lock()
-            .unwrap()
-            .get(&remote_tab_id)
-            .cloned()
+            .accepted_viewport(remote_tab_id)
             .ok_or_else(|| anyhow!("viewport for remote tab {remote_tab_id} is not ready"))?;
         let state = self
             .client
@@ -1859,7 +1994,9 @@ impl ClientInner {
                     .reported_viewports
                     .lock()
                     .unwrap()
-                    .contains_key(&remote_tab_id);
+                    .tabs
+                    .get(&remote_tab_id)
+                    .is_some_and(|history| history.accepted.is_some());
                 (!owned && !reported).then(|| {
                     format!(
                         "no window here shows remote tab {remote_tab_id}, so it has no size \
@@ -1957,7 +2094,7 @@ impl ClientInner {
             pending_kills: Mutex::new(HashSet::new()),
             remote_viewports: Mutex::new(HashMap::new()),
             remote_access: Mutex::new(None),
-            reported_viewports: Mutex::new(HashMap::new()),
+            reported_viewports: Mutex::new(ReportedViewports::default()),
             frontend_recovery_intents: Mutex::new(HashMap::new()),
             frontend_claim_locks: Mutex::new(HashMap::new()),
             remote_to_local_stack: Mutex::new(HashMap::new()),
@@ -2269,6 +2406,7 @@ impl ClientInner {
 /// touched, and the frontend sat behind "Restoring terminal state".
 #[derive(Default)]
 struct EarlyRemoteState {
+    generation: u64,
     access: Option<codec::FrontendAccessState>,
     viewports: Vec<codec::ClientViewportState>,
 }
@@ -2777,14 +2915,22 @@ impl ClientDomain {
     }
 
     /// Whether a PDU from connection `generation` is for this domain as it
-    /// stands. While no inner exists (the first attach is in flight) there
-    /// is no generation to hold it against, and what the server pushes
-    /// during the handshake -- where the frontend lease stands -- is the
-    /// state the attach is waiting to keep.
+    /// stands. During the first attach, a push from a failed QUIC attempt
+    /// can still be queued when its SSH replacement starts registering.
+    /// Only keep the newest generation's early lease reports.
     pub fn accepts_connection_generation(&self, generation: u64) -> bool {
         match self.connection_generation() {
             Some(current) => current == generation,
-            None => true,
+            None => {
+                let mut early = self.early_remote_state.lock().unwrap();
+                if generation > early.generation {
+                    *early = EarlyRemoteState {
+                        generation,
+                        ..Default::default()
+                    };
+                }
+                generation == early.generation
+            }
         }
     }
 
@@ -2876,6 +3022,7 @@ impl ClientDomain {
             inner
                 .client
                 .set_stored_passwords(connection.passwords.clone());
+            inner.client.set_quic(connection.domain.quic);
         }
         *guard = Some(connection);
     }
@@ -3619,11 +3766,10 @@ impl ClientDomain {
         // server refuses it every time, and treating that refusal as a
         // failed reattach made the client reconnect and replay the same
         // entry without end, until the process was restarted.
-        for (remote_tab_id, viewport) in reported {
+        for remote_tab_id in reported {
             if let Some(state) = inner
                 .restore_reported_viewport(
                     remote_tab_id,
-                    viewport,
                     live_tab_panes.get(&remote_tab_id),
                     client.config.name(),
                 )
@@ -4230,7 +4376,16 @@ impl ClientDomain {
             .local_to_remote_tab(local_tab_id)
             .ok_or_else(|| anyhow!("tab {local_tab_id} has no remote mapping"))?;
         let viewport = self.translate_client_viewport(viewport)?;
-        let reported = viewport.clone();
+        // Recorded as it is sent, not once the server has answered: a
+        // reconnect replays the record (`reattach`), and a replay of the
+        // one before, sent while this one is still on its way, reaches the
+        // server after it and leaves the server with the older geometry.
+        // The send below queues the request before it first waits.
+        let report = inner
+            .reported_viewports
+            .lock()
+            .unwrap()
+            .sent(remote_tab_id, viewport.clone());
         let started_at = Instant::now();
         if mux::geometrytrace::trace_enabled() {
             let summary = Self::viewport_trace(&viewport);
@@ -4248,6 +4403,11 @@ impl ClientDomain {
                 viewport,
             })
             .await;
+        inner
+            .reported_viewports
+            .lock()
+            .unwrap()
+            .replied(remote_tab_id, report, &result);
         mux::zoom_trace!(
             "gui.viewport.ack rpc=set tab={local_tab_id}/r{remote_tab_id} ok={} elapsed={:?}",
             result.is_ok(),
@@ -4271,7 +4431,6 @@ impl ClientDomain {
                 return Err(err);
             }
         };
-        inner.remember_reported_viewport(remote_tab_id, reported);
         self.process_remote_viewport_state(state.clone());
         Ok(state)
     }
@@ -4317,7 +4476,12 @@ impl ClientDomain {
             .local_to_remote_tab(local_tab_id)
             .ok_or_else(|| anyhow!("tab {local_tab_id} has no remote mapping"))?;
         let viewport = self.translate_client_viewport(viewport)?;
-        let reported = viewport.clone();
+        // As it is sent: see `set_client_viewport`.
+        let report = inner
+            .reported_viewports
+            .lock()
+            .unwrap()
+            .sent(remote_tab_id, viewport.clone());
         let started_at = Instant::now();
         if mux::geometrytrace::trace_enabled() {
             let summary = Self::viewport_trace(&viewport);
@@ -4335,6 +4499,11 @@ impl ClientDomain {
                 viewport,
             })
             .await;
+        inner
+            .reported_viewports
+            .lock()
+            .unwrap()
+            .replied(remote_tab_id, report, &result);
         mux::zoom_trace!(
             "gui.viewport.ack rpc=claim tab={local_tab_id}/r{remote_tab_id} ok={} elapsed={:?}",
             result.is_ok(),
@@ -4358,7 +4527,6 @@ impl ClientDomain {
                 return Err(err);
             }
         };
-        inner.remember_reported_viewport(remote_tab_id, reported);
         self.process_remote_viewport_state(state.clone());
         Ok(state)
     }
@@ -4376,16 +4544,26 @@ impl ClientDomain {
             .local_to_remote_tab(local_tab_id)
             .ok_or_else(|| anyhow!("tab {local_tab_id} has no remote mapping"))?;
         let viewport = self.translate_client_viewport(viewport)?;
-        let reported = viewport.clone();
-        let state = inner
+        // As it is sent: see `set_client_viewport`.
+        let report = inner
+            .reported_viewports
+            .lock()
+            .unwrap()
+            .sent(remote_tab_id, viewport.clone());
+        let result = inner
             .client
             .set_frontend_access_mode(codec::SetFrontendAccessMode {
                 mode,
                 tab_id: remote_tab_id,
                 viewport,
             })
-            .await?;
-        inner.remember_reported_viewport(remote_tab_id, reported);
+            .await;
+        inner
+            .reported_viewports
+            .lock()
+            .unwrap()
+            .replied(remote_tab_id, report, &result);
+        let state = result?;
         self.process_remote_access_state(state.clone());
         Ok(state)
     }
@@ -4990,7 +5168,8 @@ impl ClientDomain {
             }
             inner.client.mark_attached()?;
             if let Some(ssh) = ssh.as_ref() {
-                // A password edit may have arrived during the handshake.
+                // Host preferences may have changed during the handshake.
+                inner.client.set_quic(ssh.domain.quic);
                 inner.client.set_stored_passwords(ssh.passwords.clone());
             }
             guard.replace(Arc::clone(&inner));
@@ -5007,6 +5186,9 @@ impl ClientDomain {
         // What the server said about the lease before there was an inner
         // to hold it: applied now that the tabs it names exist here.
         let early = std::mem::take(&mut *domain.early_remote_state.lock().unwrap());
+        if early.generation != inner.client.connection_generation() {
+            return Ok(());
+        }
         if let Some(access) = early.access {
             domain.process_remote_access_state(access);
         }
@@ -7063,17 +7245,141 @@ impl ClientDomain {
         result.map(|()| AttachAttemptOutcome::AttachedHere)
     }
 
+    async fn initial_panes(
+        client: &Client,
+        ui: &ConnectionUI,
+    ) -> anyhow::Result<ListPanesResponse> {
+        ui.output_str("Version check OK!  Requesting pane list...\n");
+        let panes = with_attach_timeout(client.list_panes(), Duration::from_secs(150)).await?;
+        ui.output_str(&format!(
+            "Server has {} tabs.  Attaching to local UI...\n",
+            panes.tabs.len()
+        ));
+        Ok(panes)
+    }
+
+    async fn register_initial_client(
+        &self,
+        client: Client,
+        window_id: Option<WindowId>,
+        ui: &ConnectionUI,
+    ) -> anyhow::Result<()> {
+        ui.output_str("Checking server version\n");
+        client.verify_version_compat(ui).await?;
+        let panes = Self::initial_panes(&client, ui).await?;
+        Self::finish_attach(self.local_domain_id, client, panes, window_id)
+    }
+
+    async fn attach_ssh(
+        &self,
+        ssh: &SshDomain,
+        passwords: &StoredPasswords,
+        window_id: Option<WindowId>,
+        ui: &ConnectionUI,
+    ) -> anyhow::Result<()> {
+        use crate::remote_update::{RemoteInstallOutcome, RemoteUpdateOutcome};
+
+        let domain_id = self.local_domain_id;
+        let connect = || {
+            let ssh = ssh.clone();
+            let passwords = passwords.clone();
+            let mut ui = ui.clone();
+            spawn_into_new_thread(move || {
+                Client::new_ssh_with_passwords(domain_id, &ssh, passwords, &mut ui)
+            })
+        };
+
+        let first = match connect().await {
+            Ok(first) => first,
+            Err(err) => {
+                let Some(missing) = err.downcast_ref::<crate::client::RemoteMuxMissing>() else {
+                    return Err(err);
+                };
+                let host = missing.host.clone();
+                let ssh = ssh.clone();
+                let passwords = passwords.clone();
+                let ui = ui.clone();
+                let install = spawn_into_new_thread(move || {
+                    crate::remote_update::offer_remote_install_with_passwords(&ssh, passwords, &ui)
+                });
+                match install.await {
+                    Ok(RemoteInstallOutcome::Installed) => connect().await?,
+                    Ok(RemoteInstallOutcome::Declined) => {
+                        return Err(crate::client::RemoteInstallDeclined { host }.into());
+                    }
+                    Ok(RemoteInstallOutcome::Unavailable) => return Err(err),
+                    Err(why) => {
+                        return Err(err.context(format!("Installing ThinkTerm failed: {why:#}")))
+                    }
+                }
+            }
+        };
+
+        let register = |(client, fallback): (Client, Option<crate::client::SshFallback>)| async move {
+            let Some(fallback) = fallback else {
+                return self.register_initial_client(client, window_id, ui).await;
+            };
+            let Err(err) = self
+                .register_initial_client(client.clone(), window_id, ui)
+                .await
+            else {
+                return Ok(());
+            };
+            // Retry only a broken transport, before any pane has been
+            // installed. Never turn a server refusal into another sign-in.
+            if ui.abandoned() || !fallback.should_retry(&err) {
+                return Err(err);
+            }
+            client.close();
+            ui.output_str("QUIC disconnected during attach. Continuing over SSH.\n");
+            let ssh = ssh.clone();
+            let passwords = passwords.clone();
+            let mut proxy_ui = ui.clone();
+            let proxy = spawn_into_new_thread(move || {
+                fallback.connect(domain_id, &ssh, passwords, &mut proxy_ui)
+            })
+            .await?;
+            self.register_initial_client(proxy, window_id, ui).await
+        };
+
+        let Err(err) = register(first).await else {
+            return Ok(());
+        };
+        // An incompatible client was closed by verify_version_compat.
+        // Offer to update the remote once, on the same route.
+        let Some(mismatch) = err.downcast_ref::<crate::client::IncompatibleVersionError>() else {
+            return Err(err);
+        };
+        let update = {
+            let ssh = ssh.clone();
+            let passwords = passwords.clone();
+            let ui = ui.clone();
+            let mismatch = mismatch.clone();
+            spawn_into_new_thread(move || {
+                crate::remote_update::offer_remote_update_with_passwords(
+                    &ssh, passwords, &ui, &mismatch,
+                )
+            })
+        };
+        match update.await {
+            Ok(RemoteUpdateOutcome::Updated { restarted: true }) => {
+                ui.output_str("Reconnecting to the updated server\n");
+                register(connect().await?).await
+            }
+            Ok(_) => Err(err),
+            Err(why) => {
+                ui.output_str(&format!("Remote update failed: {why:#}\n"));
+                Err(err)
+            }
+        }
+    }
+
     async fn attach_with_ui_impl(
         &self,
         window_id: Option<WindowId>,
         ui: ConnectionUI,
     ) -> anyhow::Result<()> {
         let domain_id = self.local_domain_id;
-        let (config, passwords) = match self.ssh_connection_config() {
-            Some(ssh) => (ClientDomainConfig::Ssh(ssh.domain), ssh.passwords),
-            None => (self.config.clone(), StoredPasswords::default()),
-        };
-
         let activity = mux::activity::Activity::new();
         let title = match self.attach_attempt_progress() {
             Some((attempt, total)) => format!("ThinkTerm: Connecting... ({attempt}/{total})"),
@@ -7084,76 +7390,34 @@ impl ClientDomain {
         ui.async_run_and_log_error({
             let ui = ui.clone();
             async move {
-                let connect = |config: ClientDomainConfig, ui: ConnectionUI| {
-                    let passwords = passwords.clone();
+                let unix = match &self.config {
+                    ClientDomainConfig::Ssh(ssh) => {
+                        let saved = self
+                            .ssh_connection_config()
+                            .unwrap_or_else(|| SshConnectionConfig::new(ssh.clone()));
+                        return self
+                            .attach_ssh(&saved.domain, &saved.passwords, window_id, &ui)
+                            .await;
+                    }
+                    ClientDomainConfig::Tls(tls) => {
+                        let tls = tls.clone();
+                        let mut tls_ui = ui.clone();
+                        let client = spawn_into_new_thread(move || {
+                            Client::new_tls(domain_id, &tls, &mut tls_ui)
+                        })
+                        .await?;
+                        return self.register_initial_client(client, window_id, &ui).await;
+                    }
+                    ClientDomainConfig::Unix(unix) => unix,
+                };
+                let connect = || {
+                    let unix = unix.clone();
+                    let mut ui = ui.clone();
                     spawn_into_new_thread(move || {
-                        let mut cloned_ui = ui;
-                        match &config {
-                            ClientDomainConfig::Unix(unix) => {
-                                let initial = true;
-                                let no_auto_start = false;
-                                Client::new_unix_domain(
-                                    Some(domain_id),
-                                    unix,
-                                    initial,
-                                    &mut cloned_ui,
-                                    no_auto_start,
-                                )
-                            }
-                            ClientDomainConfig::Tls(tls) => {
-                                Client::new_tls(domain_id, tls, &mut cloned_ui)
-                            }
-                            ClientDomainConfig::Ssh(ssh) => {
-                                Client::new_ssh_with_passwords(domain_id, ssh, passwords, &mut cloned_ui)
-                            }
-                        }
+                        Client::new_unix_domain(Some(domain_id), &unix, true, &mut ui, false)
                     })
                 };
-                let mut client = match connect(config.clone(), ui.clone()).await {
-                    Ok(client) => client,
-                    Err(err) => {
-                        // A host with no ThinkTerm at all is the other
-                        // connect failure this side can repair: asked, it
-                        // gets this client's version over the same hop.
-                        let (ClientDomainConfig::Ssh(ssh), Some(missing)) =
-                            (&config, err.downcast_ref::<crate::client::RemoteMuxMissing>())
-                        else {
-                            return Err(err);
-                        };
-                        let host = missing.host.clone();
-                        let outcome = {
-                            let ssh = ssh.clone();
-                            let ui = ui.clone();
-                            let passwords = passwords.clone();
-                            spawn_into_new_thread(move || {
-                                crate::remote_update::offer_remote_install_with_passwords(&ssh, passwords, &ui)
-                            })
-                            .await
-                        };
-                        match outcome {
-                            Ok(crate::remote_update::RemoteInstallOutcome::Installed) => {
-                                connect(config.clone(), ui.clone()).await?
-                            }
-                            Ok(crate::remote_update::RemoteInstallOutcome::Declined) => {
-                                return Err(crate::client::RemoteInstallDeclined { host }.into());
-                            }
-                            // Why it could not be installed is on screen;
-                            // the host is still without ThinkTerm.
-                            Ok(crate::remote_update::RemoteInstallOutcome::Unavailable) => {
-                                return Err(err);
-                            }
-                            // The host is still without ThinkTerm, which
-                            // ends this attach; the reason it failed (a
-                            // cancelled password among them) goes with it.
-                            Err(install_err) => {
-                                return Err(err.context(format!(
-                                    "Installing ThinkTerm failed: {install_err:#}"
-                                )));
-                            }
-                        }
-                    }
-                };
-
+                let mut client = connect().await?;
                 ui.output_str("Checking server version\n");
                 let verified = client.verify_version_compat(&ui).await;
                 // The session server of this machine is brought to this
@@ -7163,9 +7427,7 @@ impl ClientDomain {
                 // an incompatible one refused as before. A newer release
                 // is not brought back: compatible it serves, incompatible
                 // it is refused without trying.
-                if let (ClientDomainConfig::Unix(unix), true) =
-                    (&config, config.is_local_session_host())
-                {
+                if self.config.is_local_session_host() {
                     let needs_takeover = match &verified {
                         Ok(info) => {
                             info.version_string != config::wezterm_version()
@@ -7201,7 +7463,7 @@ impl ClientDomain {
                                 // start over.
                                 *self.early_remote_state.lock().unwrap() =
                                     EarlyRemoteState::default();
-                                client = connect(config.clone(), ui.clone()).await?;
+                                client = connect().await?;
                                 client.verify_version_compat(&ui).await?;
                                 true
                             }
@@ -7260,7 +7522,7 @@ impl ClientDomain {
                                         ui.output_str("Reconnecting to a fresh server\n");
                                         *self.early_remote_state.lock().unwrap() =
                                             EarlyRemoteState::default();
-                                        client = connect(config.clone(), ui.clone()).await?;
+                                        client = connect().await?;
                                         client.verify_version_compat(&ui).await?;
                                     }
                                     Err(stop_err) => {
@@ -7275,51 +7537,10 @@ impl ClientDomain {
                     } else if needs_takeover && !taken_over {
                         verified?;
                     }
-                } else if let Err(err) = verified {
-                    // A codec mismatch over ssh is the one connect failure
-                    // this side can repair: the installer runs over the same
-                    // hop, at this client's version. Anything else, and a
-                    // declined offer, keeps the original error.
-                    let mismatch = err.downcast_ref::<crate::client::IncompatibleVersionError>();
-                    let (ClientDomainConfig::Ssh(ssh), Some(mismatch)) = (&config, mismatch) else {
-                        return Err(err);
-                    };
-                    // Updating can wait on a prompt indefinitely. Retire the
-                    // refused transport before opening that interaction.
-                    client.close();
-                    let outcome = {
-                        let ssh = ssh.clone();
-                        let ui = ui.clone();
-                        let mismatch = mismatch.clone();
-                        let passwords = passwords.clone();
-                        spawn_into_new_thread(move || {
-                            crate::remote_update::offer_remote_update_with_passwords(&ssh, passwords, &ui, &mismatch)
-                        })
-                        .await
-                    };
-                    match outcome {
-                        Ok(crate::remote_update::RemoteUpdateOutcome::Updated {
-                            restarted: true,
-                        }) => {
-                            ui.output_str("Reconnecting to the updated server\n");
-                            client = connect(config.clone(), ui.clone()).await?;
-                            client.verify_version_compat(&ui).await?;
-                        }
-                        Ok(_) => return Err(err),
-                        Err(update_err) => {
-                            ui.output_str(&format!("Remote update failed: {update_err:#}\n"));
-                            return Err(err);
-                        }
-                    }
+                } else {
+                    verified?;
                 }
-
-                ui.output_str("Version check OK!  Requesting pane list...\n");
-                let panes =
-                    with_attach_timeout(client.list_panes(), Duration::from_secs(150)).await?;
-                ui.output_str(&format!(
-                    "Server has {} tabs.  Attaching to local UI...\n",
-                    panes.tabs.len()
-                ));
+                let panes = Self::initial_panes(&client, &ui).await?;
                 ClientDomain::finish_attach(domain_id, client, panes, window_id)
             }
         })
@@ -7439,6 +7660,49 @@ mod reattach_viewport_tests {
             size: size(24, 40),
             frame: size(24, 40),
         }
+    }
+
+    #[test]
+    fn refused_geometry_leaves_input_the_latest_accepted_report() {
+        let mut cache = super::ReportedViewports::default();
+        let grid = |cols| codec::ClientViewport::CellGrid {
+            size: size(24, cols),
+        };
+        let previous = cache.sent(7, grid(80));
+        let recovering = previous.revision;
+        let rejected = cache.sent(7, grid(100));
+        cache.replied(7, previous, &Ok(()));
+        let refusal = crate::client::RemoteRpcError {
+            reason: "pane moved".into(),
+        };
+        cache.replied(7, rejected, &Err::<(), _>(refusal.into()));
+        cache.restored(7, recovering, None);
+        assert_eq!(cache.tabs[&7].accepted.as_ref().unwrap().viewport, grid(80));
+        assert_eq!(cache.tabs[&7].latest().unwrap().viewport, grid(80));
+    }
+
+    #[test]
+    fn recovery_cannot_replace_or_remove_a_newer_report() {
+        let mut cache = super::ReportedViewports::default();
+        let grid = |cols| codec::ClientViewport::CellGrid {
+            size: size(24, cols),
+        };
+        let old = cache.sent(7, grid(80));
+        let newer = cache.sent(7, grid(100));
+        cache.replied(
+            7,
+            newer.clone(),
+            &Err::<(), _>(anyhow::anyhow!("disconnected")),
+        );
+        cache.restored(7, old.revision, Some(grid(60)));
+        cache.restored(7, old.revision, None);
+        assert!(cache.is_current(7, newer.revision));
+        cache.restored(7, newer.revision, Some(grid(100)));
+        cache.replied(7, old, &Ok(()));
+        assert_eq!(
+            cache.tabs[&7].accepted.as_ref().unwrap().viewport,
+            grid(100)
+        );
     }
 
     #[test]

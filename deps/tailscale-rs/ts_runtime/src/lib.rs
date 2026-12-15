@@ -119,6 +119,9 @@ impl kameo::Actor for Runtime {
                 netstack::netcore::Config {
                     tcp_buffer_size: 64 * 1024,
                     command_channel_capacity: Some(128),
+                    // ThinkTerm (udp buffers): room for a burst of QUIC packets each way.
+                    udp_buffer_size: 256 * 1024,
+                    udp_message_count: 256,
                     ..Default::default()
                 },
                 netstack_up,

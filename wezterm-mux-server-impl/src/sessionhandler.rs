@@ -1711,6 +1711,9 @@ pub enum ConnectionPeer {
     /// itself may do; opening a listener the rest of the network can reach
     /// is not a thing to be able to arrange from off it.
     Tls,
+    /// An SSH-admitted remote client with the same permissions as mTLS.
+    /// Its registration carries no server-side agent socket.
+    Quic,
     Web(WebPeer),
     /// The share socket: another account on this machine, as the kernel
     /// named it, watching a pane shared with it. See `crate::share`.
@@ -1720,7 +1723,10 @@ pub enum ConnectionPeer {
 fn peer_may_import_sessions(peer: &ConnectionPeer) -> bool {
     // SSH proxies reach the Unix socket as its user; mTLS identifies the
     // same account. Web tokens retain their narrower RPC allowlist.
-    matches!(peer, ConnectionPeer::Local | ConnectionPeer::Tls)
+    matches!(
+        peer,
+        ConnectionPeer::Local | ConnectionPeer::Tls | ConnectionPeer::Quic
+    )
 }
 
 /// A browser connection admitted by `web_auth`. The identity it presents
@@ -2245,6 +2251,9 @@ impl SessionHandler {
                 // lost by the order: the next request on this connection
                 // is read only after this arm has returned.
                 send_response(Ok(Pdu::UnitResponse(UnitResponse {})));
+                if matches!(self.peer, ConnectionPeer::Quic) {
+                    client_id.ssh_auth_sock = None;
+                }
                 if is_proxy {
                     if self.proxy_client_id.is_none() {
                         // Copy proxy identity, but don't assign it to the mux;
@@ -3689,7 +3698,10 @@ impl SessionHandler {
                 // direction was already closed -- see `web_peer_may_send`,
                 // which keeps a browser from turning its token into a
                 // certificate -- and this is the same argument.
-                let on_this_machine = matches!(self.peer, ConnectionPeer::Local);
+                // A client over QUIC signed in over SSH, but what it holds
+                // now is a key that outlives that sign-in, as a certificate
+                // does. See `may_open_listener`.
+                let peer = &self.peer;
                 catch(
                     move || {
                         let Some(control) = crate::web_control::get() else {
@@ -3699,13 +3711,7 @@ impl SessionHandler {
                         };
                         if enabled {
                             let server = web_server_to_start(bind_address.as_deref())?;
-                            if !server.is_loopback() && !on_this_machine {
-                                anyhow::bail!(
-                                    "a client connected over TLS may not open a listener on {}; \
-                                     turn it on from a session on that machine, or over ssh",
-                                    server.bind_address
-                                );
-                            }
+                            may_open_listener(peer, &server)?;
                             if !crate::web_control::listening().contains(&server.bind_address) {
                                 // The token store is set up by whoever starts
                                 // the first listener. A server configured with
@@ -3749,6 +3755,31 @@ impl SessionHandler {
                     },
                     send_response,
                 );
+            }
+            Pdu::GetQuicCreds(codec::GetQuicCreds {
+                client_key,
+                address,
+                ssh_from,
+            }) => {
+                // cli quic-creds registers directly. A cli proxy (including
+                // the one used by the web relay) also uses the local socket,
+                // but must never mint a credential on behalf of its peer.
+                if self.direct_client_pid().is_none() {
+                    send_response(Err(anyhow!(
+                        "QUIC keys are only admitted from a session on this machine (direct registration required)"
+                    )));
+                    return;
+                }
+                // Asking the tailnet node about the SSH arrival and opening
+                // a listener both use blocking IPC. Keep the connection
+                // executor available for requests and keepalives meanwhile.
+                smol::spawn(async move {
+                    let result =
+                        smol::unblock(move || crate::quic::admit(&client_key, &address, &ssh_from))
+                            .await;
+                    send_response(result.map(Pdu::GetQuicCredsResponse));
+                })
+                .detach();
             }
             Pdu::WindowTitleChanged(WindowTitleChanged { window_id, title }) => {
                 spawn_into_main_thread(async move {
@@ -4110,6 +4141,7 @@ impl SessionHandler {
             | Pdu::GetConnectEndpointResponse { .. }
             | Pdu::WindowWorkspaceChanged { .. }
             | Pdu::GetTlsCredsResponse { .. }
+            | Pdu::GetQuicCredsResponse { .. }
             | Pdu::WebTokenMintResponse { .. }
             | Pdu::WebTokenListResponse { .. }
             | Pdu::WebTokenRevokeResponse { .. }
@@ -4653,6 +4685,158 @@ mod tests {
         assert!(!super::share_peer_may_send(&ask));
     }
 
+    /// Letting a QUIC key in is for a session on this machine: a browser,
+    /// a viewer of a shared pane, and a client in over TLS or QUIC are
+    /// refused, and nothing starts listening for them.
+    #[test]
+    fn quic_keys_are_only_admitted_from_this_machine() {
+        let _turn = crate::quic::TEST_TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ask = || {
+            Pdu::GetQuicCreds(codec::GetQuicCreds {
+                client_key: thinkterm_quic::Identity::generate()
+                    .unwrap()
+                    .public_key()
+                    .to_vec(),
+                address: "127.0.0.1".to_string(),
+                ssh_from: String::new(),
+            })
+        };
+        assert!(!super::web_peer_may_send(&ask()));
+        assert!(!super::share_peer_may_send(&ask()));
+
+        for peer in [super::ConnectionPeer::Tls, super::ConnectionPeer::Quic] {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&sent);
+            let mut handler = super::SessionHandler::for_peer(
+                PduSender::new(move |pdu| {
+                    sink.lock().unwrap().push(pdu);
+                    Ok(())
+                }),
+                peer,
+            );
+            handler.process_one(codec::DecodedPdu {
+                pdu: ask(),
+                serial: 1,
+            });
+            let sent = sent.lock().unwrap();
+            match &sent[..] {
+                [codec::DecodedPdu {
+                    pdu: Pdu::ErrorResponse(refused),
+                    serial: 1,
+                }] => assert!(
+                    refused
+                        .reason
+                        .contains("only admitted from a session on this machine"),
+                    "{}",
+                    refused.reason
+                ),
+                other => panic!("{:?}", other),
+            }
+        }
+        assert!(crate::quic::listening_at().is_empty());
+    }
+
+    #[test]
+    fn an_unregistered_or_proxied_local_connection_cannot_admit_quic_keys() {
+        let _turn = crate::quic::TEST_TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut handler = super::SessionHandler::new(PduSender::new(move |reply| {
+            if reply.serial == 7 {
+                tx.send(reply.pdu).unwrap();
+            }
+            Ok(())
+        }));
+        let key = thinkterm_quic::Identity::generate().unwrap();
+        // cli proxy registers itself first, then relays SetClientId from
+        // the other end. The latter must not turn it into a local client.
+        for register in [None, Some(true), Some(false)] {
+            if let Some(is_proxy) = register {
+                handler.process_one(codec::DecodedPdu {
+                    serial: 1,
+                    pdu: Pdu::SetClientId(codec::SetClientId {
+                        client_id: mux::client::generate_client_id(),
+                        is_proxy,
+                    }),
+                });
+            }
+            handler.process_one(codec::DecodedPdu {
+                serial: 7,
+                pdu: Pdu::GetQuicCreds(codec::GetQuicCreds {
+                    client_key: key.public_key().to_vec(),
+                    address: "127.0.0.1".into(),
+                    ssh_from: String::new(),
+                }),
+            });
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Pdu::ErrorResponse(error) if error.reason.contains("only admitted")
+            ));
+            assert!(crate::quic::listening_at().is_empty());
+        }
+    }
+
+    /// A listener the rest of the network can reach is opened only for a
+    /// session on this machine; a client in over TLS or QUIC is told so, in
+    /// the words for the way it came in. One on loopback is anyone's.
+    #[test]
+    fn only_a_session_on_this_machine_opens_a_listener_off_loopback() {
+        use super::{may_open_listener, ConnectionPeer};
+        let server = |address: &str| config::WebServer {
+            bind_address: address.to_string(),
+            ..Default::default()
+        };
+        for address in ["127.0.0.1:8088", "[::1]:8088", "localhost:8088"] {
+            for peer in [
+                ConnectionPeer::Local,
+                ConnectionPeer::Tls,
+                ConnectionPeer::Quic,
+            ] {
+                assert!(
+                    may_open_listener(&peer, &server(address)).is_ok(),
+                    "{} for {:?}",
+                    address,
+                    peer
+                );
+            }
+        }
+        for address in [
+            "0.0.0.0:8088",
+            "[::]:8088",
+            "192.168.1.5:8088",
+            "example.com:8088",
+            "LOCALHOST:8088",
+        ] {
+            assert!(may_open_listener(&ConnectionPeer::Local, &server(address)).is_ok());
+            let tls = may_open_listener(&ConnectionPeer::Tls, &server(address))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                tls.starts_with(&format!(
+                    "a client connected over TLS may not open a listener on {address};"
+                )),
+                "{}",
+                tls
+            );
+            let quic = may_open_listener(&ConnectionPeer::Quic, &server(address))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                quic.starts_with(&format!(
+                    "a client connected over QUIC may not open a listener on {address};"
+                )) && quic.ends_with("connect over SSH alone (QUIC off for the host)"),
+                "{}",
+                quic
+            );
+        }
+    }
+
     #[test]
     fn a_viewers_wheel_count_is_bounded_before_queueing_and_replay() {
         use super::{apply_mouse_input, PduSender, SHARE_WHEEL_NOTCH_LIMIT};
@@ -5011,6 +5195,29 @@ mod tests {
             workspace_for_moved_pane(&mux, None, None, None),
             Some("default".to_string())
         );
+    }
+
+    #[test]
+    fn quic_registration_discards_desktop_agent_paths() {
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let mut handler = super::SessionHandler::for_peer(
+            super::PduSender::new(|_| Ok(())),
+            super::ConnectionPeer::Quic,
+        );
+        for is_proxy in [true, false] {
+            let mut client_id = mux::client::generate_client_id();
+            client_id.ssh_auth_sock = Some("/desktop/agent.sock".into());
+            handler.process_one(codec::DecodedPdu {
+                serial: 1,
+                pdu: Pdu::SetClientId(codec::SetClientId {
+                    client_id,
+                    is_proxy,
+                }),
+            });
+        }
+        assert!(handler.client_id.as_ref().unwrap().ssh_auth_sock.is_none());
     }
 
     #[test]
@@ -5605,6 +5812,29 @@ fn web_urls(listening: &[String]) -> Vec<String> {
                 .urls()
         })
         .collect()
+}
+
+/// Whether a client in as `peer` may have `server` opened: one the rest of
+/// the network can reach only for a session on this machine (the
+/// `SetWebServer` arm of `SessionHandler::process_one` says why). A client
+/// in from elsewhere is told how else to do it.
+fn may_open_listener(peer: &ConnectionPeer, server: &config::WebServer) -> anyhow::Result<()> {
+    if server.is_loopback() || matches!(peer, ConnectionPeer::Local) {
+        return Ok(());
+    }
+    if matches!(peer, ConnectionPeer::Quic) {
+        anyhow::bail!(
+            "a client connected over QUIC may not open a listener on {}; turn it on \
+             from a session on that machine, or connect over SSH alone (QUIC off for \
+             the host)",
+            server.bind_address
+        );
+    }
+    anyhow::bail!(
+        "a client connected over TLS may not open a listener on {}; turn it on from a \
+         session on that machine, or over ssh",
+        server.bind_address
+    );
 }
 
 /// The listener a `SetWebServer { enabled: true }` should bring up.

@@ -39,6 +39,12 @@ pub enum StackEvent {
     Packet(PacketMut),
     /// The socket of this pair was reclaimed: its pin goes.
     Release(std::net::SocketAddr, std::net::SocketAddr),
+    /// ThinkTerm (udp replies): an outbound UDP socket and its lifetime.
+    UdpClient(
+        std::net::SocketAddr,
+        std::net::SocketAddr,
+        std::sync::Weak<()>,
+    ),
 }
 /// A [`StackEvent`] with the netstack epoch it belongs to.
 pub type StackInput = (u64, StackEvent);
@@ -319,6 +325,7 @@ impl DataPlane {
                 StackEvent::Started if epoch > core.stack_epoch => {
                     core.stack_epoch = epoch;
                     core.sync.tcp_pins.reset();
+                    core.sync.udp_flows = Default::default(); // ThinkTerm (udp replies)
                     return;
                 }
                 _ if epoch != core.stack_epoch => return,
@@ -329,6 +336,10 @@ impl DataPlane {
                 }
                 StackEvent::Release(local, remote) => {
                     core.sync.tcp_pins.release(local, remote);
+                    return;
+                }
+                StackEvent::UdpClient(local, remote, live) => {
+                    core.sync.udp_flows.bind(local, remote, live);
                     return;
                 }
                 StackEvent::Packet(packet) => {
