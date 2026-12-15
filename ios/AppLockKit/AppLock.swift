@@ -99,6 +99,18 @@ public final class AppLock: ObservableObject {
         return true
     }
 
+    /// The phone's own check, for one thing the app does only for its
+    /// owner (handing out a private key), whether the lock is on or not.
+    /// A phone with no passcode has nothing to check with, and anyone
+    /// holding it has the app open as it is: passed at once. Says whether
+    /// it passed.
+    @MainActor
+    public func confirm(reason: String) async -> Bool {
+        if passcodeOff { return true }
+        let (ok, noPasscode) = await ask(reason: reason)
+        return ok || noPasscode
+    }
+
     public func setLockAfter(_ seconds: Int) {
         guard Self.choices.contains(seconds) else { return }
         lockAfter = seconds

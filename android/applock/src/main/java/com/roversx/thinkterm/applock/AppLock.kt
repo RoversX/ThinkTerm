@@ -152,6 +152,16 @@ object AppLock {
         }
     }
 
+    /// The phone's own check, for one thing the app does only for its
+    /// owner (handing out a private key), whether the lock is on or not.
+    /// A phone with no screen lock has nothing to check with, and anyone
+    /// holding it has the app open as it is: passed at once. `done` hears
+    /// whether it passed.
+    fun confirm(activity: Activity, title: String, done: (Boolean) -> Unit) {
+        if (noScreenLock(activity)) return done(true)
+        ask(activity, title) { ok -> done(ok || noScreenLock(activity)) }
+    }
+
     private fun off() {
         enabled = false
         awayAt = null

@@ -18,6 +18,7 @@
 mod addresses;
 mod core;
 mod icons;
+mod key_export;
 mod link;
 mod monitor;
 pub mod painter;
@@ -421,7 +422,7 @@ impl Default for Published {
 }
 
 /// The system's randomness, as ssh-key's generator wants it.
-struct SysRng(ring::rand::SystemRandom);
+pub(crate) struct SysRng(pub(crate) ring::rand::SystemRandom);
 
 impl rand_core::TryRng for SysRng {
     type Error = std::convert::Infallible;
