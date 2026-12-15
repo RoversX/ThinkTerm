@@ -22,12 +22,20 @@
 //!
 //! * **A remembered rect is checked against the displays attached now**, not
 //!   the ones it was saved on. See [`placement_is_usable`].
+//!
+//! Linux has no frame to remember and no display geometry to check one
+//! against: a Wayland client is never told where its window is. What its
+//! backends do report is the size the window settled at, so there
+//! [`record_resized`] remembers that -- and whether the window was maximized
+//! -- from the resize events they already send.
 
 use crate::native_settings::{self, NativeMainWindowPlacement, NativeScreenRect};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use window::ScreenRect;
+#[cfg(target_os = "linux")]
+use window::{Dimensions, WindowState};
 
 /// How long the window has to stay still before its placement is written.
 const DEBOUNCE: Duration = Duration::from_millis(500);
@@ -102,6 +110,15 @@ pub(crate) fn record(mux_window_id: usize, frame: ScreenRect, maximized: bool) {
     if !claim_main_window(mux_window_id) {
         return;
     }
+    record_placement(frame, maximized);
+}
+
+/// Record without asking who owns the placement: the caller has already
+/// established that. A window can be adopted onto a live mux window while it
+/// starts up, and the claim it took at creation is then held under an id the
+/// window no longer has -- so the claim has to be checked against the id it
+/// was taken with, not the one the window happens to have now.
+fn record_placement(frame: ScreenRect, maximized: bool) {
     if !native_settings::restore_main_window_frame_enabled() {
         return;
     }
@@ -131,6 +148,72 @@ pub(crate) fn record(mux_window_id: usize, frame: ScreenRect, maximized: bool) {
     cvar.notify_all();
 }
 
+/// The size the main window had before it was maximized. A maximized window is
+/// handed the screen's size, which is not a size worth remembering: this is
+/// what it goes back to, and what a later launch reopens it at.
+#[cfg(target_os = "linux")]
+static NORMAL_SIZE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Record from a resize event, for the backends that never report a frame.
+///
+/// Wayland and X11 do not send [`window::WindowEvent::WindowFrameChanged`]: a
+/// Wayland client is never told where its window is, and neither backend is
+/// asked for a frame. What both do report is the size the window settled at
+/// and the state it is in, which is all a later launch needs to reopen it the
+/// same size -- and, when it was maximized, to maximize it again.
+///
+/// `claim_id` is the mux window id this window took the claim with, which is
+/// not necessarily the id it has now; see [`record_placement`].
+///
+/// The rect is the client area with no origin: there is no position to
+/// remember, and [`frame_to_restore`] reads only the size back out of it.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_resized(
+    claim_id: usize,
+    dimensions: Dimensions,
+    window_state: WindowState,
+) {
+    if !claim_main_window(claim_id) {
+        return;
+    }
+
+    // Neither state describes a geometry worth remembering.
+    if window_state.intersects(WindowState::FULL_SCREEN | WindowState::HIDDEN) {
+        return;
+    }
+
+    // A configure may carry a size of zero -- the compositor saying it has no
+    // preference -- and a window on its way out can report nonsense. Recording
+    // either would replace a size worth keeping with one the restore refuses.
+    if dimensions.pixel_width < MIN_FRAME_WIDTH as usize
+        || dimensions.pixel_height < MIN_FRAME_HEIGHT as usize
+    {
+        return;
+    }
+
+    let maximized = window_state.contains(WindowState::MAXIMIZED);
+    let normal = {
+        let mut normal = NORMAL_SIZE.lock().unwrap_or_else(|err| err.into_inner());
+        if !maximized {
+            *normal = Some((dimensions.pixel_width, dimensions.pixel_height));
+        }
+        *normal
+    };
+    let Some((width, height)) = normal else {
+        return;
+    };
+
+    // Written straight through to the debounce rather than held back while
+    // startup settles: a window that reopens at a size the desktop then
+    // adjusts to would otherwise never record where it actually ended up, and
+    // the next launch would ask for the same wrong size again. A burst of
+    // resizes costs one write, 500ms after the last of them.
+    record_placement(
+        euclid::rect(0isize, 0isize, width as isize, height as isize),
+        maximized,
+    );
+}
+
 /// Write any pending placement now, on this thread.
 pub(crate) fn flush() {
     let Some(state) = DEBOUNCE_STATE.get() else {
@@ -157,6 +240,26 @@ pub(crate) fn frame_to_restore() -> Option<RestoredFrame> {
     };
 
     let work_areas = work_areas();
+
+    // Linux reports no work areas, and a Wayland client cannot be placed at
+    // all, so there is no display to check the rect against. The size is still
+    // worth reopening at; a rect too small to be a window someone arranged is
+    // still damage, and is dropped the same way.
+    #[cfg(target_os = "linux")]
+    if work_areas.is_empty() {
+        if frame.width < MIN_FRAME_WIDTH || frame.height < MIN_FRAME_HEIGHT {
+            log::warn!(
+                "saved main window placement {frame:?} is too small to be a window; \
+                 using the default geometry"
+            );
+            return None;
+        }
+        return Some(RestoredFrame {
+            frame: euclid::rect(0isize, 0isize, frame.width as isize, frame.height as isize),
+            maximized: placement.maximized,
+        });
+    }
+
     if work_areas.is_empty() {
         // Nothing to check the rect against. Opening blind risks a window
         // nobody can reach, so take the default geometry instead.

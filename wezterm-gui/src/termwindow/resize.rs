@@ -2991,9 +2991,18 @@ impl super::TermWindow {
     pub fn apply_dimensions(
         &mut self,
         dimensions: &Dimensions,
-        mut scale_changed_cells: Option<RowsAndCols>,
+        scale_changed_cells: Option<RowsAndCols>,
         window: &Window,
     ) {
+        // A window that reopened at a remembered size must not resize itself
+        // while startup settles. Preserving the rows and columns is coupled to
+        // asking for a window that fits them, and that lands smaller than the
+        // size it reopened at -- and dropping only the window request leaves
+        // the terminal sized for a window that is not there. Lay out for the
+        // size the window has instead.
+        let mut scale_changed_cells =
+            scale_changed_cells.filter(|_| self.restore_settle.preserves_cells(Instant::now()));
+
         log::trace!(
             "apply_dimensions {:?} scale_changed_cells {:?}. window_state {:?}",
             dimensions,

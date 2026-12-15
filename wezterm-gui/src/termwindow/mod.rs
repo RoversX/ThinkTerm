@@ -11,6 +11,7 @@ use crate::overlay::{
 };
 use crate::quad::{HeapQuadAllocator, HeapQuadMark};
 use crate::resize_increment_calculator::ResizeIncrementCalculator;
+use crate::restore_settle::RestoreSettle;
 use crate::scripting::guiwin::GuiWin;
 use crate::scrollbar::*;
 use crate::selection::Selection;
@@ -3529,6 +3530,15 @@ pub struct TermWindow {
     /// resizing their own window.
     restored_frame_deadline: Option<Instant>,
 
+    /// What a window that reopened at a remembered size may do to itself
+    /// while startup is still moving it around. See [`RestoreSettle`].
+    restore_settle: RestoreSettle,
+    /// The mux window id this window took the main-window claim with. A window
+    /// can be adopted onto a live mux window while it starts up, and the claim
+    /// is then held under an id the window no longer has.
+    #[cfg(target_os = "linux")]
+    placement_claim_id: Option<usize>,
+
     /// Keeps track of double and triple clicks
     last_mouse_click: Option<LastMouseClick>,
 
@@ -5579,6 +5589,9 @@ impl TermWindow {
             dimensions,
             window_state: WindowState::default(),
             resizes_pending: resize::PendingResizes::default(),
+            restore_settle: RestoreSettle::idle(),
+            #[cfg(target_os = "linux")]
+            placement_claim_id: None,
             is_repaint_pending: false,
             pending_scale_changes: LinkedList::new(),
             terminal_size,
@@ -5999,6 +6012,22 @@ impl TermWindow {
             None
         };
 
+        // Linux restores a size, not a frame: a Wayland client is never told
+        // where its window is, and `windows_frame_rect` is honoured by the
+        // Windows backend alone. Without this the window is sized from the
+        // configured rows and columns -- or from whatever the mux tab happens
+        // to be -- and the size someone gave it is lost.
+        #[cfg(target_os = "linux")]
+        if let Some(restored) = restored_frame {
+            let width = restored.frame.size.width as usize;
+            let height = restored.frame.size.height as usize;
+            if width > 0 && height > 0 {
+                dimensions.pixel_width = width;
+                dimensions.pixel_height = height;
+                tw.borrow_mut().dimensions = dimensions;
+            }
+        }
+
         let geometry = RequestedWindowGeometry {
             width: Dimension::Pixels(dimensions.pixel_width as f32),
             height: Dimension::Pixels(dimensions.pixel_height as f32),
@@ -6049,6 +6078,23 @@ impl TermWindow {
                 tw.restored_frame_target = Some(restored.frame);
                 tw.restored_frame_attempts = RESTORED_FRAME_ATTEMPTS;
                 tw.restored_frame_deadline = Some(Instant::now() + RESTORED_FRAME_SETTLE_TIME);
+            }
+            // Linux: hold on to the size this window reopened at while startup
+            // settles, and ask for a remembered maximized state once the
+            // compositor has placed the window rather than here.
+            #[cfg(target_os = "linux")]
+            {
+                tw.placement_claim_id = Some(mux_window_id);
+                if let Some(restored) = restored_frame {
+                    tw.restore_settle = RestoreSettle::arm(restored.maximized, Instant::now());
+                }
+            }
+            // macOS: AppKit restores the frame, so there is no size to hold --
+            // but the same startup adjustment would resize the window away
+            // from it, and the frame autosave would remember that.
+            #[cfg(target_os = "macos")]
+            if !in_own_window && native_settings.window.restore_main_window_frame {
+                tw.restore_settle = RestoreSettle::arm(false, Instant::now());
             }
         }
 
@@ -6224,6 +6270,9 @@ impl TermWindow {
             // Windows puts the window back at, so unmaximizing lands on the
             // size the window had before it was maximized.
             if restored_frame.map_or(false, |restored| restored.maximized) {
+                // Linux asks from the paint path instead, once the compositor
+                // has composited a frame of ours; see `RestoreSettle`.
+                #[cfg(not(target_os = "linux"))]
                 window.maximize();
             }
             myself.subscribe_to_pane_updates();
@@ -6309,7 +6358,7 @@ impl TermWindow {
         match event {
             WindowEvent::Destroyed => {
                 if self.dedicated_thread.is_none() {
-                    crate::main_window_placement::window_closed(self.mux_window_id);
+                    crate::main_window_placement::window_closed(self.placement_claim_id());
                 }
                 self.flush_right_sidebar_note_blocking();
                 self.save_right_sidebar_markdown_preview_before_destroy();
@@ -6328,7 +6377,7 @@ impl TermWindow {
                 // the process gets going. The claim is kept: the close may
                 // still be called off by a confirmation prompt.
                 if self.dedicated_thread.is_none() {
-                    crate::main_window_placement::close_requested(self.mux_window_id);
+                    crate::main_window_placement::close_requested(self.placement_claim_id());
                 }
                 self.close_requested(window);
                 Ok(true)
@@ -6460,6 +6509,22 @@ impl TermWindow {
                 self.workspace_sidebar_hover.settle_immediately();
                 self.right_sidebar_hover.settle_immediately();
                 self.resize(dimensions, window_state, window, live_resizing);
+                // The backends that never report a frame change still report
+                // every size they settle at, which is what Linux remembers.
+                #[cfg(target_os = "linux")]
+                if self.dedicated_thread.is_none() {
+                    crate::main_window_placement::record_resized(
+                        self.placement_claim_id(),
+                        dimensions,
+                        window_state,
+                    );
+                    // A configure the compositor sent after a frame of ours:
+                    // it has mapped and placed this window, so a remembered
+                    // maximized state can be asked for now. See `RestoreSettle`.
+                    if self.restore_settle.on_compositor_configure(Instant::now()) {
+                        window.maximize();
+                    }
+                }
                 Ok(true)
             }
             WindowEvent::SetInnerSizeCompleted => {
@@ -6801,6 +6866,9 @@ impl TermWindow {
             }
         };
         let presented = window.finish_frame(frame).is_ok();
+        if presented && self.restore_settle.on_frame_presented(Instant::now()) {
+            window.maximize();
+        }
         if frame_can_acknowledge_output(outcome, presented) {
             self.acknowledge_presented_pane_output();
         } else {
@@ -6836,6 +6904,11 @@ impl TermWindow {
 
     fn do_paint_webgpu_impl(&mut self) -> anyhow::Result<bool> {
         let outcome = self.paint_impl(&mut RenderFrame::WebGpu)?;
+        if outcome.draw_submitted && self.restore_settle.on_frame_presented(Instant::now()) {
+            if let Some(window) = self.window.clone() {
+                window.maximize();
+            }
+        }
         if frame_can_acknowledge_output(outcome, outcome.draw_submitted) {
             self.acknowledge_presented_pane_output();
         } else {
@@ -7335,7 +7408,27 @@ impl TermWindow {
         Ok(())
     }
 
+    /// The mux window id this window holds the main-window claim under, which
+    /// is not necessarily the id it has now: a window can be adopted onto a
+    /// live mux window while it starts up.
+    fn placement_claim_id(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(claim_id) = self.placement_claim_id {
+            return claim_id;
+        }
+        self.mux_window_id
+    }
+
     fn set_inner_size(&mut self, window: &Window, width: usize, height: usize) {
+        // A window that is still settling on the size it reopened at, or that
+        // is maximized, is not the GUI's to resize; see `RestoreSettle`.
+        if !self.restore_settle.allows_size_request(
+            Instant::now(),
+            self.window_state.contains(WindowState::MAXIMIZED),
+        ) {
+            log::trace!("not asking for {width}x{height}: the window is not to be resized now");
+            return;
+        }
         self.resizes_pending.begin(Instant::now());
         window.set_inner_size(width, height);
         resize::PendingResizes::wake_after_wait(window);
