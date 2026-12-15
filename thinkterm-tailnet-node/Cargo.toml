@@ -17,6 +17,8 @@ doc = false
 
 [dependencies]
 config.workspace = true
+# Which records its log keeps (see main.rs).
+env_filter.workspace = true
 log = { workspace = true, features = ["std"] }
 thinkterm-tailnet = { workspace = true, features = ["node"] }
 # The machine's WireGuard tunnels, held here beside the node.

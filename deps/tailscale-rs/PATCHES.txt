@@ -348,6 +348,14 @@ return traffic (ts_dataplane)
     desktop's and the phone's).
     Drop when: upstream tracks connections, or lets return traffic in.
 
+send errors (ts_runtime)
+    DirectActor logs a failed send of a packet (an error) or of a disco message (a warning)
+    the first time it fails a way, and then once a minute at most, saying how many failed
+    that way unlogged meanwhile (SendErrors). Where the system refuses to send UDP at all, a
+    firewall rule that rejects it, every packet fails alike, and each was a line of its own:
+    the node's log grew by tens of lines a second while a connection retried through DERP.
+    Drop when: upstream logs failed sends less often.
+
 build (all eight)
     #![doc = include_str!("../README.md")] became a one-line //! doc in the lib.rs of
     ts_runtime, ts_control, ts_derp, ts_netmon, ts_netstack_smoltcp, ts_tunnel and
@@ -405,6 +413,7 @@ build. The changes in behaviour have tests:
                     turned off while due)
     return traffic  return_traffic_tests in ts_dataplane (a SYN-ACK, a bare SYN, UDP, under
                     rules that let nothing in)
+    send errors     send_errors_tests in ts_runtime's direct.rs
     device info     node::tests
     sign-in state   control_runner::tests (the reason given, a machine not let in)
     no panic        env::tests

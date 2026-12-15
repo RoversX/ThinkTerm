@@ -106,22 +106,26 @@ fn started_by() -> u32 {
 /// old. Readable by this user alone: a login link may be in it. On Windows
 /// it takes the folder's permissions, which under the user's profile are
 /// this user's, SYSTEM's and the Administrators'. Standard error when the
-/// file cannot be had. Panics go to it too.
+/// file cannot be had. Panics go to it too. What it keeps: see
+/// [`log_filter`].
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn log_to_file() {
     use std::io::Write;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct Log(Mutex<Box<dyn Write + Send>>);
+    struct Log {
+        out: Mutex<Box<dyn Write + Send>>,
+        filter: env_filter::Filter,
+    }
 
     impl log::Log for Log {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
-            metadata.level() <= log::Level::Info
+            self.filter.enabled(metadata)
         }
 
         fn log(&self, record: &log::Record) {
-            if !self.enabled(record.metadata()) {
+            if !self.filter.matches(record) {
                 return;
             }
             let since = SystemTime::now()
@@ -135,7 +139,7 @@ fn log_to_file() {
                 record.target(),
                 record.args()
             );
-            if let Ok(mut out) = self.0.lock() {
+            if let Ok(mut out) = self.out.lock() {
                 let _ = out.write_all(line.as_bytes());
             }
         }
@@ -161,8 +165,14 @@ fn log_to_file() {
             Box::new(std::io::stderr())
         }
     };
-    if log::set_boxed_logger(Box::new(Log(Mutex::new(out)))).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
+    let filter = log_filter(std::env::var(LOG_VAR).ok().as_deref());
+    let max_level = filter.filter();
+    let log = Log {
+        out: Mutex::new(out),
+        filter,
+    };
+    if log::set_boxed_logger(Box::new(log)).is_ok() {
+        log::set_max_level(max_level);
     }
     std::panic::set_hook(Box::new(|info| {
         log::error!(
@@ -170,6 +180,110 @@ fn log_to_file() {
             std::backtrace::Backtrace::force_capture()
         );
     }));
+}
+
+/// Says which records the log keeps, in `WEZTERM_LOG`'s form: `debug`, say,
+/// or `warn,ts_control=debug`.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const LOG_VAR: &str = "THINKTERM_TAILNET_LOG";
+
+/// Which records the log keeps: what `spec`, from [`LOG_VAR`], says when it
+/// says anything; else ThinkTerm's own from Info up, and the libraries' from
+/// Warn up. The tailnet's library logs at Info as each packet goes, and
+/// each time a span of its is entered: idle, that came to several KB a
+/// second, and while output went it came to several times the output.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn log_filter(spec: Option<&str>) -> env_filter::Filter {
+    use log::LevelFilter;
+    let mut filter = env_filter::Builder::new();
+    match spec.filter(|spec| !spec.trim().is_empty()) {
+        Some(spec) => {
+            filter.parse(spec);
+        }
+        None => {
+            filter
+                .filter_level(LevelFilter::Warn)
+                .filter_module("thinkterm", LevelFilter::Info);
+        }
+    }
+    filter.build()
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod tests {
+    use super::log_filter;
+    use log::{Level, LevelFilter};
+
+    fn keeps(filter: &env_filter::Filter, level: Level, target: &str) -> bool {
+        let metadata = log::Metadata::builder().level(level).target(target).build();
+        filter.enabled(&metadata)
+    }
+
+    #[test]
+    fn by_default_thinkterm_says_info_and_the_libraries_warnings() {
+        let filter = log_filter(None);
+        for target in [
+            "thinkterm_tailnet",
+            "thinkterm_tailnet::follow",
+            "thinkterm_tailnet_engine::node",
+            "thinkterm_wireguard::engine",
+        ] {
+            assert!(keeps(&filter, Level::Info, target), "{target} info");
+            assert!(!keeps(&filter, Level::Debug, target), "{target} debug");
+        }
+        // As the packets go: the tunnel's, the stack's, the actors' and a
+        // span's, entered.
+        for target in [
+            "ts_tunnel::endpoint",
+            "ts_netstack_smoltcp",
+            "kameo::actor::kind",
+            "tracing::span",
+            "ts_control::client::map_stream",
+        ] {
+            assert!(!keeps(&filter, Level::Info, target), "{target} info");
+            assert!(keeps(&filter, Level::Warn, target), "{target} warn");
+            assert!(keeps(&filter, Level::Error, target), "{target} error");
+        }
+        // Not a library's: "thinkterm" is no part of its name.
+        assert!(!keeps(&filter, Level::Info, "tailscale"));
+        assert_eq!(filter.filter(), LevelFilter::Info);
+    }
+
+    #[test]
+    fn nothing_said_is_the_default() {
+        for spec in ["", "  "] {
+            let filter = log_filter(Some(spec));
+            assert!(keeps(&filter, Level::Info, "thinkterm_tailnet"), "{spec:?}");
+            assert!(
+                !keeps(&filter, Level::Info, "ts_tunnel::endpoint"),
+                "{spec:?}"
+            );
+            assert!(
+                keeps(&filter, Level::Warn, "ts_tunnel::endpoint"),
+                "{spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_variable_says_instead() {
+        let filter = log_filter(Some("debug"));
+        assert!(keeps(&filter, Level::Debug, "ts_tunnel::endpoint"));
+        assert!(keeps(&filter, Level::Debug, "thinkterm_tailnet"));
+        assert!(!keeps(&filter, Level::Trace, "ts_tunnel::endpoint"));
+        assert_eq!(filter.filter(), LevelFilter::Debug);
+
+        // What it says is all that counts: ThinkTerm's Info goes too,
+        // unless it says so.
+        let filter = log_filter(Some("warn,ts_control=debug"));
+        assert!(keeps(&filter, Level::Debug, "ts_control::client::register"));
+        assert!(!keeps(&filter, Level::Info, "ts_tunnel::endpoint"));
+        assert!(keeps(&filter, Level::Warn, "ts_tunnel::endpoint"));
+        assert!(!keeps(&filter, Level::Info, "thinkterm_tailnet"));
+    }
 }
 
 /// The process it ends with, on Windows, which keeps a process's parent's

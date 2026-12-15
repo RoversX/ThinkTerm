@@ -9778,6 +9778,7 @@ name = "thinkterm-tailnet-node"
 version = "0.1.0"
 dependencies = [
  "config",
+ "env_filter",
  "libc",
  "log",
  "nix 0.29.0",
