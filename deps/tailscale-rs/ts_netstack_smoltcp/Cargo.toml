@@ -82,6 +82,8 @@ default-features = false
 version = "0.9"
 
 [dependencies.smoltcp]
+# ThinkTerm (TCP recovery): see deps/smoltcp/PATCHES.txt.
+path = "../../smoltcp"
 version = "0.14"
 features = [
     "alloc",

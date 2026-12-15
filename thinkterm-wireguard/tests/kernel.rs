@@ -7,8 +7,8 @@
 //! the namespace, and nothing of the machine's network is touched.
 //!
 //! Skipped, saying so, where the namespace cannot be had (unprivileged user
-//! namespaces turned off) or the kernel has no WireGuard. The long one --
-//! the handshake renewed after two minutes -- runs with `--ignored`.
+//! namespaces turned off) or the kernel has no WireGuard. The key renewal
+//! and wall-clock latency tests run with `--ignored`.
 
 #![cfg(target_os = "linux")]
 
@@ -402,6 +402,88 @@ fn a_persistent_keepalive_keeps_the_server_told() {
             after >= before + 2 * 32,
             "{before} then {after}: no keepalives"
         );
+    });
+}
+
+/// Cross-check the virtual TCP benchmark with an actual encrypted tunnel.
+/// A UDP relay adds about 80 ms per round trip. After warmup, lose a single
+/// outbound datagram every fourth exchange on an otherwise quiet stream.
+#[test]
+#[ignore = "wall-clock latency measurement with a Linux WireGuard peer"]
+fn keystroke_after_one_lost_datagram() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+    use tokio::time::{sleep, timeout};
+
+    if !in_own_namespace("keystroke_after_one_lost_datagram") {
+        return;
+    }
+    let private = Key::generate();
+    let Some(server) = Server::start(&public_key_of(&private), None) else {
+        return;
+    };
+    echo(&format!("10.77.0.1:{ECHO_PORT}"));
+    runtime().block_on(async {
+        let mut config = client_config(&private, &server.public_key(), None, "");
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        config.peers[0].endpoint = relay.local_addr().unwrap().to_string();
+        let dest: SocketAddr = ([127, 0, 0, 1], SERVER_PORT).into();
+        let lose = Arc::new(AtomicBool::new(false));
+        let drop_next = lose.clone();
+        let path = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut client = None;
+            loop {
+                let (len, from) = relay.recv_from(&mut buf).await.unwrap();
+                let to = if from == dest {
+                    client.unwrap()
+                } else {
+                    client = Some(from);
+                    if drop_next.swap(false, Relaxed) {
+                        continue;
+                    }
+                    dest
+                };
+                sleep(Duration::from_millis(40)).await;
+                relay.send_to(&buf[..len], to).await.unwrap();
+            }
+        });
+        let tunnel = Tunnel::start("test", config).await.unwrap();
+        let stream = tunnel
+            .connect(([10, 77, 0, 1], ECHO_PORT).into(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        let (mut read, mut write) = tokio::io::split(stream);
+        let mut normal = Vec::new();
+        let mut lost = Vec::new();
+        for n in 0..35 {
+            // Give the previous reply's ACK time to leave before arming loss.
+            sleep(Duration::from_millis(170)).await;
+            let outage = n >= 15 && n % 4 == 3;
+            lose.store(outage, Relaxed);
+            let start = Instant::now();
+            let mut echo = [0; 48];
+            write.write_all(&[n; 48]).await.unwrap();
+            timeout(Duration::from_secs(5), read.read_exact(&mut echo))
+                .await
+                .unwrap()
+                .unwrap();
+            let elapsed = start.elapsed().as_millis();
+            assert_eq!(echo, [n; 48]);
+            assert!(!lose.load(Relaxed));
+            if outage {
+                lost.push(elapsed);
+            } else {
+                normal.push(elapsed);
+            }
+        }
+        path.abort();
+        normal.sort_unstable();
+        lost.sort_unstable();
+        let baseline = normal[normal.len() / 2];
+        eprintln!("median echo {baseline} ms, echoes with one loss {lost:?} ms");
+        assert!(lost[lost.len() / 2] < baseline + 750, "one-second stall");
     });
 }
 

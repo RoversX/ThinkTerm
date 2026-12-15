@@ -50,8 +50,7 @@ impl Netstack {
                     return Response::Error(Error::invalid_socket_state());
                 }
                 let mut sock = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
-                super::notice_lost_peers(&mut sock); // ThinkTerm (lost peers)
-                super::send_at_once(&mut sock); // ThinkTerm (no delay)
+                super::configure_socket(&mut sock, &self.config); // ThinkTerm (TCP recovery)
 
                 if let Err(e) = sock.connect(self.iface.context(), remote_endpoint, local_endpoint)
                 {

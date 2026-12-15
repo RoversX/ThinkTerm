@@ -34,3 +34,4 @@ ts_control = { version = "0.7.1", optional = true }
 
 [dev-dependencies]
 ts_netstack_smoltcp = { version = "0.7.1", features = ["tokio"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }

@@ -293,6 +293,17 @@ no delay (ts_netstack_smoltcp, ts_derp)
     dials (thinkterm-wireguard), and every peer reached through DERP.
     Drop when: upstream turns Nagle's algorithm off on these sockets, or lets the caller.
 
+TCP recovery (ts_netstack_smoltcp)
+    configure_socket enables interactive recovery on outgoing connections, listeners and
+    replacement listeners. The built-in tailnet and WireGuard both use this default.
+    Config::tcp_interactive_recovery can turn it off for comparison. The timer changes
+    live in the workspace's copy of smoltcp, documented in deps/smoltcp/PATCHES.txt.
+
+    run samples the clock each time it polls the device. A timestamp taken before the
+    wait could predate the arriving ACK by a full round trip. Underestimating the RTT
+    that way caused retransmissions on lossless links with the shorter timers.
+    Drop when: upstream timestamps arrivals at poll time and offers equivalent recovery.
+
 handshake replay (ts_tunnel)
     Handshake::respond takes an initiation only if its timestamp is newer than that of the
     last one taken from the peer, and only if it comes more than HANDSHAKE_INITIATION_RATE
@@ -384,6 +395,7 @@ build. The changes in behaviour have tests:
                     going round the range, another endpoint keeping the port)
     no delay        netcore::socket_impl::tcp::tests (a connect's, a listener's and its
                     replacement's sockets); dial::tests in ts_derp (both ways of dialing)
+    TCP recovery    cargo test -p thinkterm-tailnet-engine --test tcp_echo -- --nocapture
     handshake replay
                     handshake::tests (an older initiation, one too soon after the last);
                     endpoint::tests (a replayed initiation, one replayed after a restart)

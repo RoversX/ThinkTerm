@@ -38,6 +38,14 @@ fn send_at_once(socket: &mut tcp::Socket) {
     socket.set_nagle_enabled(false);
 }
 
+/// ThinkTerm (TCP recovery): use the same policy for outgoing connections,
+/// the initial listener and every socket that takes its place after accept.
+fn configure_socket(socket: &mut tcp::Socket, config: &netcore::Config) {
+    notice_lost_peers(socket);
+    send_at_once(socket);
+    socket.set_interactive_recovery(config.tcp_interactive_recovery);
+}
+
 /// ThinkTerm (local ports): the dynamic port range, where a connect goes on looking when the
 /// local port it asked for is held.
 const DYNAMIC_PORTS: core::ops::RangeInclusive<u16> = 49152..=65535;
