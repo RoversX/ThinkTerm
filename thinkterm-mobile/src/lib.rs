@@ -32,7 +32,7 @@ mod security_key;
 mod ssh;
 mod tailnet;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -494,6 +494,8 @@ pub struct Core {
     /// The cards the App puts on tabs and capsules: the built-in ones,
     /// then the connected host's.
     icons: std::sync::Arc<icons::Shown>,
+    /// The size of the frame last drawn on the surface (`drawn_size`).
+    drawn: std::sync::Arc<AtomicU64>,
 }
 
 fn chat_attachments(attachments: Vec<ChatAttachment>) -> Vec<thinkterm_agent_chat::Attachment> {
@@ -517,6 +519,7 @@ impl Core {
         let published = std::sync::Arc::new(Mutex::new(Published::default()));
         let views_read = std::sync::Arc::new(AtomicBool::new(false));
         let icons = std::sync::Arc::new(icons::Shown::new(icons::catalog()));
+        let drawn = std::sync::Arc::new(AtomicU64::new(0));
         let thread = std::thread::Builder::new()
             .name("thinkterm-core".into())
             .spawn({
@@ -524,7 +527,8 @@ impl Core {
                 let published = std::sync::Arc::clone(&published);
                 let views_read = std::sync::Arc::clone(&views_read);
                 let icons = std::sync::Arc::clone(&icons);
-                move || core::with_autorelease_pool(|| core::run(tx, rx, notify, published, views_read, icons))
+                let drawn = std::sync::Arc::clone(&drawn);
+                move || core::with_autorelease_pool(|| core::run(tx, rx, notify, published, views_read, icons, drawn))
             })
             .expect("spawning the core thread");
         std::sync::Arc::new(Self {
@@ -533,7 +537,19 @@ impl Core {
             published,
             views_read,
             icons,
+            drawn,
         })
+    }
+
+    /// The size of the frame last drawn on the surface, in pixels, as
+    /// `width << 32 | height`; 0 with none drawn since the surface came.
+    /// A view just resized holds the last frame until one of its new size
+    /// is drawn: an Android TextureView stretches it to the view meanwhile,
+    /// so the shell shows it at its own scale instead until this matches
+    /// the view. Stored once that frame is handed to the surface, so a
+    /// match means it is there to be shown. An atomic read, nothing more.
+    pub fn drawn_size(&self) -> u64 {
+        self.drawn.load(Ordering::Acquire)
     }
 
     /// Give the core a CAMetalLayer (`layer` is the unretained pointer) to

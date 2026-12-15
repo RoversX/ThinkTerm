@@ -20,15 +20,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.clickable
@@ -80,10 +75,14 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -199,10 +198,23 @@ fun SpaceList(
     /// A sidebar: a Space of another host was picked (or swiped to): that
     /// host's terminal, with its sidebar out.
     onSwitch: ((Host) -> Unit)? = null,
+    /// A sidebar over the whole screen (`AppSettings.sidebarCover`): a
+    /// swipe to the left is its screen's, which takes it back, so its
+    /// Spaces are picked from the menu at its head, as on Threads home.
+    cover: Boolean = false,
+    /// Over the whole screen, how far it has come in, 0 to 1: its bars come
+    /// a moment after it, and go a moment before it.
+    reveal: (() -> Float)? = null,
 ) {
     val context = LocalContext.current
     val dark = LocalChrome.current.dark
     val ground = listBackdrop(dark)
+    // Over the whole screen, the ground is see-through, the screen blurred
+    // under it, and painted once: the layers the glass reads leave it out.
+    val coverGround = if (cover) ground.copy(alpha = COVER_GROUND) else ground
+    val layerGround = if (cover) Color.Transparent else ground
+    // The bars' bands fade into the ground as far as it is there.
+    val edgeCover = if (cover) GlassLooks.EDGE_COVER * COVER_GROUND else GlassLooks.EDGE_COVER
     val settings = AppSettings.get(context)
     val entries = listedHosts(context, store)
     val model = host?.let { Sessions.existing(it.id) }
@@ -293,17 +305,17 @@ fun SpaceList(
         onOpen(on)
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(ground)) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(coverGround).then(if (cover) Modifier.background(COVER_GLOW) else Modifier)) {
         // On a wide screen Threads home keeps to a readable width, in the
         // middle, as iOS's lists on an iPad.
         val extra = if (place == ListPlace.HOME) ((maxWidth - READABLE_WIDTH) / 2).coerceAtLeast(0.dp) else 0.dp
-        Box(Modifier.matchParentSize().layerBackdrop(groundGlass).background(ground))
+        Box(Modifier.matchParentSize().layerBackdrop(groundGlass).background(layerGround))
 
         // Swiped sideways, a sidebar's list goes to the Space before or
         // after the one on show, as the desktop's sidebar does: decided as
         // the touch sets off, plainly sideways, so a scroll stays a scroll.
-        // Threads home stays put: its Spaces are picked from the menu at
-        // its head.
+        // Threads home stays put, as does a sidebar over the whole screen:
+        // their Spaces are picked from the menu at their head.
         val spaceId = model?.shownSpace()?.id
         val shownKey = if (reposView) REPOS_KEY else (host?.id ?: "") + "/" + (spaceId ?: "")
         val order = swipeOrder(entries)
@@ -363,7 +375,7 @@ fun SpaceList(
                 (slideInHorizontally(spec) { if (forward) it / 3 else -it / 3 } + fadeIn(tween(240))) togetherWith
                     (slideOutHorizontally(spec) { if (forward) -it / 3 else it / 3 } + fadeOut(tween(200)))
             },
-            modifier = Modifier.fillMaxSize().then(if (searching || place == ListPlace.HOME) Modifier else swipe).graphicsLayer { translationX = drag },
+            modifier = Modifier.fillMaxSize().then(if (searching || place == ListPlace.HOME || cover) Modifier else swipe).graphicsLayer { translationX = drag },
             label = "space",
         ) { key ->
             val repos = key == REPOS_KEY
@@ -384,7 +396,7 @@ fun SpaceList(
                 }
             }
             LazyColumn(
-                Modifier.fillMaxSize().layerBackdrop(backdrop).background(ground)
+                Modifier.fillMaxSize().layerBackdrop(backdrop).background(layerGround)
                     .then(if (seeking) Modifier.onGloballyPositioned { viewport = it } else Modifier),
                 state = listState,
                 contentPadding = PaddingValues(
@@ -470,46 +482,63 @@ fun SpaceList(
 
         // The way back, the eye and the search, floating over the list:
         // what scrolls under them shows through, fading there.
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .progressiveBlur(backdrop, ground, top = true)
-                .padding(start = 14.dp + extra, end = 14.dp + extra, top = 6.dp + bars.calculateTopPadding(), bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (onBack != null) ListCircle("chevron-left", tr("threads"), backdrop, dark) { onBack() }
-            Spacer(Modifier.weight(1f))
-            // Only the threads the Status panel has something in, or every
-            // one; kept from one launch to the next. A search looks through
-            // them all, and the eye narrows away as it fades.
-            AnimatedVisibility(
-                !searching,
-                enter = fadeIn() + expandHorizontally(),
-                exit = fadeOut() + shrinkHorizontally(),
+        // Over the whole screen, the buttons come a moment after the
+        // sidebar; the band they float on comes with it.
+        val barsIn = if (reveal == null) Modifier else Modifier.graphicsLayer {
+            val seen = coverStep(reveal(), 0.7f, 1f)
+            alpha = seen
+            scaleX = 0.88f + 0.12f * seen
+            scaleY = scaleX
+            // Faded draw by draw: faded as one picture, they would be cut
+            // off at their bounds, the buttons' shadows with them.
+            compositingStrategy = CompositingStrategy.ModulateAlpha
+        }
+        // The band is a layer behind the buttons, not drawn under them: the
+        // library clips what it is drawn under to its bounds, and the
+        // buttons' shadows ended in a line along the band's edge.
+        Box(Modifier.fillMaxWidth()) {
+            Box(Modifier.matchParentSize().progressiveBlur(backdrop, ground, top = true, cover = edgeCover))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .then(barsIn)
+                    .padding(start = 14.dp + extra, end = 14.dp + extra, top = 6.dp + bars.calculateTopPadding(), bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row {
-                    ListCircle(
-                        "eye",
-                        tr(if (settings.agentsOnly) "home.agents.all" else "home.agents.only"),
-                        backdrop,
-                        dark,
-                        tint = if (settings.agentsOnly) LeadBlue else null,
-                    ) { settings.agentsOnly = !settings.agentsOnly }
-                    Spacer(Modifier.width(10.dp))
+                if (onBack != null) ListCircle("chevron-left", tr("threads"), backdrop, dark) { onBack() }
+                Spacer(Modifier.weight(1f))
+                // Only the threads the Status panel has something in, or every
+                // one; kept from one launch to the next. A search looks through
+                // them all, and the eye narrows away as it fades.
+                AnimatedVisibility(
+                    !searching,
+                    enter = fadeIn() + expandHorizontally(),
+                    exit = fadeOut() + shrinkHorizontally(),
+                ) {
+                    Row {
+                        ListCircle(
+                            "eye",
+                            tr(if (settings.agentsOnly) "home.agents.all" else "home.agents.only"),
+                            backdrop,
+                            dark,
+                            tint = if (settings.agentsOnly) LeadBlue else null,
+                        ) { settings.agentsOnly = !settings.agentsOnly }
+                        Spacer(Modifier.width(10.dp))
+                    }
                 }
-            }
-            ListCircle(if (searching) "x" else "search", tr(if (searching) "cancel" else "search"), backdrop, dark) {
-                searching = !searching
-                if (!searching) query = ""
+                ListCircle(if (searching) "x" else "search", tr(if (searching) "cancel" else "search"), backdrop, dark) {
+                    searching = !searching
+                    if (!searching) query = ""
+                }
             }
         }
 
-        if (!searching) {
+        if (!searching) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+            Box(Modifier.matchParentSize().progressiveBlur(backdrop, ground, top = false, cover = edgeCover))
             Row(
                 Modifier
-                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .progressiveBlur(backdrop, ground, top = false)
+                    .then(barsIn)
                     // Clear of a large rounded screen corner too.
                     .padding(
                         start = 14.dp + extra,
@@ -533,13 +562,18 @@ fun SpaceList(
                                 done()
                                 toTerminal(host)
                             }
+                            // The word on it is short; what it makes is said in full.
+                            .clearAndSetSemantics {
+                                contentDescription = tr("thread.new")
+                                role = Role.Button
+                            }
                             .padding(horizontal = 18.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // On the blue, in either lightness.
                         DesktopIcon("square-pen", size = 20.dp, tint = Color.White)
                         Spacer(Modifier.width(8.dp))
-                        Text(tr("thread.new"), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1)
+                        Text(tr("thread.new.short"), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1)
                     }
                 }
                 Spacer(Modifier.weight(1f))
@@ -575,6 +609,20 @@ fun SpaceList(
         }
     }
 }
+
+/// How much of the ground a sidebar over the whole screen keeps: the rest
+/// is the screen under it, blurred. As on iOS.
+private const val COVER_GROUND = 0.4f
+
+/// Over that ground, a light haze from the left edge, gone 40% of the way
+/// across: the side the list stands on a little lighter than the screen
+/// beyond it. As on iOS.
+private val COVER_GLOW = Brush.horizontalGradient(
+    0f to Color.White.copy(alpha = 0.09f),
+    0.15f to Color.White.copy(alpha = 0.06f),
+    0.25f to Color.White.copy(alpha = 0.025f),
+    0.4f to Color.White.copy(alpha = 0f),
+)
 
 /// Asked at the first tap on an agent a chat can be had with, on Threads or
 /// in the Agents list: whether such a tap opens its chat or its terminal
@@ -645,7 +693,9 @@ private fun HomeTitle(title: String, under: String, model: TerminalModel?, onCli
 /// delete one, and a new one at the end. A computer not connected says how
 /// its connection stands, and a tap connects it; its connection's own
 /// actions are behind the dots at its name.
-@OptIn(ExperimentalMaterial3Api::class)
+///
+/// As iOS's (`GlassSheet`): open to half the screen, it is glass over the
+/// page; drawn up to the whole, it grows opaque.
 @Composable
 private fun HomeViewSheet(
     entries: List<Host>,
@@ -665,140 +715,120 @@ private fun HomeViewSheet(
     val serverStatus = AppSettings.get(LocalContext.current).serverStatus
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val card = if (dark) Color(0xFF2C2C2E) else Color.White
-    val scope = rememberCoroutineScope()
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheet = rememberGlassSheetState()
     // Gone first, then what was picked: the list changes under no sheet.
-    val then = { act: () -> Unit -> scope.launch { state.hide() }.invokeOnCompletion { onDismiss(); act() } }
+    val then = { act: () -> Unit -> sheet.close(act) }
     // A Space to be deleted, asked about first: its threads' tabs close.
     var deleting by remember { mutableStateOf<Pair<TerminalModel, TreeSpace>?>(null) }
-    // The sheet's own content, for the glass of the menus on it: the page
-    // under the sheet is no part of what they cover.
-    val sheetGlass = rememberMenuGlass()
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = state,
-        containerColor = if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-    ) {
-        CompositionLocalProvider(LocalMenuGlass provides sheetGlass) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .menuGlassSource(sheetGlass)
-                    .background(if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7))
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 28.dp),
+    GlassSheet(sheet, dark, onGone = onDismiss) {
+        Text(
+            tr("home.view.pick"),
+            fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = ink,
+            modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp).semantics { heading() },
+        )
+        if (byRepo) {
+            ViewCard(card) {
+                ViewRow("git-branch", tr("home.view.repos"), tr("home.view.repos.all"), reposShown, ink, secondary) { then(onRepos) }
+            }
+        }
+        for (entry in entries) key(entry.id) {
+            val session = Sessions.existing(entry.id)
+            val ready = session?.listReady() == true
+            var menu by remember { mutableStateOf(false) }
+            // The computer: its dot and name, how its connection stands,
+            // and that connection's own actions.
+            Row(
+                Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp, top = 18.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    tr("home.view.pick"),
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = ink,
-                    modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp).semantics { heading() },
-                )
-                if (byRepo) {
-                    ViewCard(card) {
-                        ViewRow("git-branch", tr("home.view.repos"), tr("home.view.repos.all"), reposShown, ink, secondary) { then(onRepos) }
+                Box(Modifier.size(8.dp).clip(CircleShape).background(hostDot(session)))
+                Spacer(Modifier.width(8.dp))
+                Text(entry.display, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (session != null) {
+                    Box {
+                        Box(
+                            Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { menu = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            DesktopIcon("ellipsis", size = 18.dp, tint = secondary)
+                        }
+                        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            val up = session.isConnected && !(session.reconnecting && !session.autoReconnect)
+                            if (up && serverStatus && onServerStatus != null) {
+                                AppMenuItem(
+                                    text = { Text(tr("monitor.title")) },
+                                    leadingIcon = { MenuIcon("cpu") },
+                                    onClick = {
+                                        menu = false
+                                        then { onServerStatus(entry) }
+                                    },
+                                )
+                            }
+                            AppMenuItem(
+                                text = { Text(tr(if (up) "disconnect" else "reconnect")) },
+                                leadingIcon = { MenuIcon(if (up) "power" else "rotate-ccw") },
+                                onClick = {
+                                    menu = false
+                                    if (up) session.disconnect() else session.connect()
+                                },
+                            )
+                        }
                     }
                 }
-                for (entry in entries) key(entry.id) {
-                    val session = Sessions.existing(entry.id)
-                    val ready = session?.listReady() == true
-                    var menu by remember { mutableStateOf(false) }
-                    // The computer: its dot and name, how its connection stands,
-                    // and that connection's own actions.
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp, top = 18.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(hostDot(session)))
-                        Spacer(Modifier.width(8.dp))
-                        Text(entry.display, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        if (session != null) {
-                            Box {
-                                Box(
-                                    Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { menu = true },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    DesktopIcon("ellipsis", size = 18.dp, tint = secondary)
-                                }
-                                AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                    val up = session.isConnected && !(session.reconnecting && !session.autoReconnect)
-                                    if (up && serverStatus && onServerStatus != null) {
-                                        AppMenuItem(
-                                            text = { Text(tr("monitor.title")) },
-                                            leadingIcon = { MenuIcon("cpu") },
-                                            onClick = {
-                                                menu = false
-                                                then { onServerStatus(entry) }
-                                            },
-                                        )
-                                    }
+            }
+            ViewCard(card) {
+                val spaces = session?.takeIf { ready }?.tree?.spaces
+                if (session?.pendingHostKey != null) {
+                    // Its key waits to be trusted, on its terminal's screen.
+                    ViewRow("key-round", tr("hostkey.approve.title"), null, false, ink, secondary) { then { onOpen(entry) } }
+                } else if (spaces == null) {
+                    val word = when {
+                        session?.onItsWay() == true -> tr("connecting")
+                        session?.connection?.startsWith("failed") == true -> tr("reconnect")
+                        else -> tr("connect")
+                    }
+                    ViewRow("link-2", word, null, false, ink, secondary) { then { onPick(entry, null) } }
+                } else {
+                    for (space in spaces) key(space.id) {
+                        var actions by remember { mutableStateOf(false) }
+                        Box {
+                            ViewRow(
+                                "layers",
+                                space.name,
+                                null,
+                                !reposShown && entry.id == shown?.id && space.current,
+                                ink,
+                                secondary,
+                                onLongClick = { actions = true },
+                            ) { then { onPick(entry, space.id) } }
+                            AppMenu(expanded = actions, onDismissRequest = { actions = false }) {
+                                AppMenuItem(
+                                    text = { Text(tr("rename")) },
+                                    leadingIcon = { MenuIcon("pencil") },
+                                    onClick = {
+                                        actions = false
+                                        session.menuAction("rename-space:" + space.id)
+                                    },
+                                )
+                                if (spaces.size > 1) {
                                     AppMenuItem(
-                                        text = { Text(tr(if (up) "disconnect" else "reconnect")) },
-                                        leadingIcon = { MenuIcon(if (up) "power" else "rotate-ccw") },
+                                        text = { Text(tr("delete"), color = Color(0xFFFF453A)) },
+                                        leadingIcon = { MenuIcon("trash-2", tint = Color(0xFFFF453A)) },
                                         onClick = {
-                                            menu = false
-                                            if (up) session.disconnect() else session.connect()
+                                            actions = false
+                                            deleting = session to space
                                         },
                                     )
                                 }
                             }
                         }
                     }
-                    ViewCard(card) {
-                        val spaces = session?.takeIf { ready }?.tree?.spaces
-                        if (session?.pendingHostKey != null) {
-                            // Its key waits to be trusted, on its terminal's screen.
-                            ViewRow("key-round", tr("hostkey.approve.title"), null, false, ink, secondary) { then { onOpen(entry) } }
-                        } else if (spaces == null) {
-                            val word = when {
-                                session?.onItsWay() == true -> tr("connecting")
-                                session?.connection?.startsWith("failed") == true -> tr("reconnect")
-                                else -> tr("connect")
-                            }
-                            ViewRow("link-2", word, null, false, ink, secondary) { then { onPick(entry, null) } }
-                        } else {
-                            for (space in spaces) key(space.id) {
-                                var actions by remember { mutableStateOf(false) }
-                                Box {
-                                    ViewRow(
-                                        "layers",
-                                        space.name,
-                                        null,
-                                        !reposShown && entry.id == shown?.id && space.current,
-                                        ink,
-                                        secondary,
-                                        onLongClick = { actions = true },
-                                    ) { then { onPick(entry, space.id) } }
-                                    AppMenu(expanded = actions, onDismissRequest = { actions = false }) {
-                                        AppMenuItem(
-                                            text = { Text(tr("rename")) },
-                                            leadingIcon = { MenuIcon("pencil") },
-                                            onClick = {
-                                                actions = false
-                                                session.menuAction("rename-space:" + space.id)
-                                            },
-                                        )
-                                        if (spaces.size > 1) {
-                                            AppMenuItem(
-                                                text = { Text(tr("delete"), color = Color(0xFFFF453A)) },
-                                                leadingIcon = { MenuIcon("trash-2", tint = Color(0xFFFF453A)) },
-                                                onClick = {
-                                                    actions = false
-                                                    deleting = session to space
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            ViewRow("plus", tr("space.new"), null, false, ink, secondary) {
-                                then {
-                                    session.menuAction("new-space")
-                                    onPick(entry, null)
-                                }
-                            }
+                    ViewRow("plus", tr("space.new"), null, false, ink, secondary) {
+                        then {
+                            session.menuAction("new-space")
+                            onPick(entry, null)
                         }
                     }
                 }

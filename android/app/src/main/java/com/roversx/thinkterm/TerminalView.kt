@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.SurfaceTexture
@@ -46,6 +47,13 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
     private var window: Long = 0
     private var lastSize = Triple(0, 0, 0.0)
 
+    /// The frame on show is not the view's size (it was just resized): it
+    /// is shown at its own scale, from the top left, as iOS's layer shows
+    /// it, until the core draws one of the view's size. A TextureView would
+    /// stretch it to the view meanwhile, and the text would jump.
+    private var frameScaled = false
+    private val frameScale = Matrix()
+
     /// This view as the model's `surfaceLender`.
     private val lender = ++lenders
 
@@ -84,10 +92,14 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
                 surface?.release()
                 surface = null
                 lastSize = Triple(0, 0, 0.0)
+                unscaleFrame()
                 return true
             }
 
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            // Called as a frame is taken to be shown: its scale with it.
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                if (frameScaled) fitFrame()
+            }
         }
     }
 
@@ -141,6 +153,7 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
             model.surfaceLender = lender
             model.generation = gen
             lastSize = Triple(width, height, density)
+            unscaleFrame()
             Log.i("thinkterm", "shell: attached generation $gen (${width}x$height @$density)")
             if (gen == 0uL) Log.w("thinkterm", "shell: the core could not take the surface")
             // Keys go to the terminal from the start; the keyboard waits
@@ -149,7 +162,32 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
         } else if (lastSize != Triple(width, height, density)) {
             lastSize = Triple(width, height, density)
             model.core.resize(model.generation, width.toUInt(), height.toUInt(), density)
+            fitFrame()
         }
+    }
+
+    /// The frame the core drew last, at its own scale in the view: as is
+    /// once it is the view's size.
+    private fun fitFrame() {
+        val drawn = model.core.drawnSize()
+        val width = (drawn shr 32).toInt()
+        val height = (drawn and 0xffffffffuL).toInt()
+        val (viewWidth, viewHeight) = texture.width to texture.height
+        if (width <= 0 || height <= 0 || viewWidth <= 0 || viewHeight <= 0 ||
+            (width == viewWidth && height == viewHeight)
+        ) {
+            unscaleFrame()
+            return
+        }
+        frameScale.setScale(width.toFloat() / viewWidth, height.toFloat() / viewHeight)
+        texture.setTransform(frameScale)
+        frameScaled = true
+    }
+
+    private fun unscaleFrame() {
+        if (!frameScaled) return
+        texture.setTransform(null)
+        frameScaled = false
     }
 
     private companion object {

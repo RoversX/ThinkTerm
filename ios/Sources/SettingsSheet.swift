@@ -259,6 +259,15 @@ struct SettingsPageView: View {
                 push(tr("resize.mode"), selection: $settings.resizeMode, options: Self.resizes)
             }
         case .interface:
+            // A phone's sidebar over the terminal: over the whole screen,
+            // or a drawer the screen slides off. An iPad keeps the drawer.
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                Section {
+                    segment(tr("i.sidebar"), isOn: $settings.sidebarCover, off: tr("i.sidebar.drawer"), on: tr("i.sidebar.cover"))
+                } footer: {
+                    Text(tr("i.sidebar.note"))
+                }
+            }
             Section {
                 Toggle(tr("i.panebars"), isOn: $settings.paneBars)
                 Toggle(tr("sky.haptics"), isOn: $settings.skyHaptics)

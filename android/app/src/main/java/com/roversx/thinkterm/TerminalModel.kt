@@ -310,10 +310,18 @@ class TerminalModel(
     private var connectionBefore = 0uL
 
     private val frameNeeded = AtomicBoolean(false)
+    /// Up while the chat covers the terminal, or the full-screen sidebar
+    /// lies settled over it: a frame the core asks for is drawn once a
+    /// second at most (`heldFrame`), and at once when neither covers it.
     private val drawingHeld = AtomicBoolean(false)
+    /// What holds it, main thread only: the chat (`openChat`), and the
+    /// sidebar over the screen (`holdUnderCover`).
+    private var chatHolds = false
+    private var coverHolds = false
     private val heldFrameQueued = AtomicBoolean(false)
-    // The core still services stalled requests and completed uploads under chat.
-    // Coalesce those requests, and let an idle chat sleep.
+    // The core still services stalled requests and completed uploads under chat;
+    // under the sidebar it paints what shows through the blur. Coalesce those
+    // requests, and let an idle chat sleep.
     private val heldFrame = Runnable {
         heldFrameQueued.set(false)
         if (drawingHeld.get() && running && generation != 0uL && frameNeeded.getAndSet(false)) core.render()
@@ -325,6 +333,29 @@ class TerminalModel(
         } else if (frameNeeded.get() && heldFrameQueued.compareAndSet(false, true)) {
             main.postDelayed(heldFrame, HELD_FRAME_MS)
         }
+    }
+
+    /// Held while the chat or the full-screen sidebar covers the terminal;
+    /// let go, it draws at once what it came to meanwhile.
+    private fun applyHold() {
+        val hold = chatHolds || coverHolds
+        drawingHeld.set(hold)
+        if (hold) {
+            wakeForFrame()
+        } else {
+            frameNeeded.set(true)
+            wakeLoop()
+        }
+    }
+
+    /// The full-screen sidebar has settled over the terminal (`true`), or
+    /// moves, or is gone. Blurred away under it, the terminal need not draw
+    /// at the display's rate: it draws once a second, as under the chat,
+    /// and at once again the moment the sidebar moves.
+    fun holdUnderCover(hold: Boolean) {
+        if (hold == coverHolds) return
+        coverHolds = hold
+        applyHold()
     }
 
     private val changePending = AtomicBoolean(false)
@@ -725,6 +756,8 @@ class TerminalModel(
         // Their copies, which nothing reads once the core is down.
         for (upload in uploads) if (upload.ended == null) upload.file.parentFile?.deleteRecursively()
         copier.shutdown()
+        chatHolds = false
+        coverHolds = false
         drawingHeld.set(false)
         main.removeCallbacks(heldFrame)
         running = false
@@ -1181,10 +1214,11 @@ class TerminalModel(
         if (chatWith?.let { it.pane != pane || it.agent != agent || agent == "soul" } == true) {
             parkChatFiles(chat)
         }
-        if (!drawingHeld.getAndSet(true)) {
+        if (!chatHolds) {
+            chatHolds = true
+            applyHold()
             main.removeCallbacks(statsTick)
             core.setTerminalCovered(true)
-            wakeForFrame()
         }
         chromeClick("pane", pane = pane)
         chat = null
@@ -1227,11 +1261,12 @@ class TerminalModel(
         chat = null
         core.chatClose()
         updateStatsPolling()
-        // What the terminal came to meanwhile, drawn as the chat goes.
+        // What the terminal came to meanwhile, drawn as the chat goes (with
+        // the next held frame, under the sidebar still).
         core.setTerminalCovered(false)
-        drawingHeld.set(false)
+        chatHolds = false
         frameNeeded.set(true)
-        wakeLoop()
+        applyHold()
     }
 
     // MARK: files sent in the chat

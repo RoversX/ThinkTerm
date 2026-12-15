@@ -246,13 +246,20 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     var cursorRect = CGRect(x: 8, y: 8, width: 2, height: 20)
 
     private let frameNeeded = AtomicFlag()
-    /// Up while a chat covers the terminal: a frame the core asks for
-    /// waits, unseen, for the chat to go (`closeChat` draws it). An agent
-    /// at work changes its terminal many times a second, and drawing every
-    /// one under the chat kept the phone warm for nothing.
+    /// Up while a chat covers the terminal, or the full-screen sidebar lies
+    /// settled over it: a frame the core asks for waits for them to go
+    /// (`closeChat`, `holdUnderCover` draw it), but for one a second
+    /// (`heldFrames`). An agent at work changes its terminal many times a
+    /// second, and drawing every one under the chat kept the phone warm
+    /// for nothing.
     private let drawingHeld = AtomicFlag()
+    /// What holds it, main thread only: the chat (`openChat`), and the
+    /// sidebar over the screen (`holdUnderCover`).
+    private var chatHolds = false
+    private var coverHolds = false
     /// Service titles and stalled row requests once a second under the chat.
     /// The core skips paint and GPU uploads until the terminal is visible.
+    /// Under the sidebar, it paints what shows through its blur.
     private var heldFrames: Timer?
     private var displayLink: CADisplayLink?
     /// The display link rests while there is nothing to draw or read: up
@@ -1557,7 +1564,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if let shown = chatWith, shown.pane != pane || shown.agent != agent || agent == "soul" {
             parkChatFiles(chatFeed.chat)
         }
-        drawingHeld.set()
+        chatHolds = true
+        applyHold()
         core.setTerminalCovered(covered: true)
         chromeClick("pane", pane: pane)
         chatSubscription += 1
@@ -1572,12 +1580,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatShownKept = []
         chatWith = ChatTarget(pane: pane, agent: agent, place: place, thread: thread)
         core.chatSubscribe(pane: UInt32(pane), agent: agent, subscription: chatSubscription)
-        if heldFrames == nil {
-            heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
-                self.core.render()
-            }
-        }
         // Its rows go unread under the chat (`applyScreenWanted`). It
         // keeps the keyboard: giving it up would resize the terminal (and
         // redraw the agent in it), and taking it back would raise it over
@@ -1595,11 +1597,43 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // What the terminal came to meanwhile, drawn as the chat goes.
         applyVisibleFontSize(settings.fontSize)
         core.setTerminalCovered(covered: false)
-        _ = drawingHeld.take()
-        heldFrames?.invalidate()
-        heldFrames = nil
+        chatHolds = false
+        applyHold()
+        // With the next held frame, under the sidebar still.
         requestOneFrame()
         applyScreenWanted()
+    }
+
+    /// Held while the chat or the full-screen sidebar covers the terminal,
+    /// drawing once a second at most; let go when neither does.
+    private func applyHold() {
+        guard chatHolds || coverHolds else {
+            _ = drawingHeld.take()
+            heldFrames?.invalidate()
+            heldFrames = nil
+            return
+        }
+        drawingHeld.set()
+        if heldFrames == nil {
+            heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
+                self.core.render()
+                // As `tick`: unwanted rows are not kept current.
+                if !self.screenWanted { self.inputView?.dropScreen() }
+            }
+        }
+    }
+
+    /// The full-screen sidebar has settled over the terminal (`true`), or
+    /// moves, or is gone. Blurred away under it, the terminal need not
+    /// draw at the display's rate: it draws once a second, as under the
+    /// chat, and at once again the moment the sidebar moves.
+    func holdUnderCover(_ hold: Bool) {
+        guard hold != coverHolds else { return }
+        coverHolds = hold
+        applyHold()
+        // What it came to meanwhile, drawn as the sidebar goes.
+        if !hold { requestOneFrame() }
     }
 
     // MARK: files sent in the chat

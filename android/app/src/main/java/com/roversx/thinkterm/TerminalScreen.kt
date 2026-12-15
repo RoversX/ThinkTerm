@@ -19,6 +19,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -37,6 +40,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationSource
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
@@ -90,14 +95,20 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -113,11 +124,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import com.kyant.backdrop.Backdrop
@@ -167,12 +181,6 @@ fun TerminalScreen(
     LaunchedEffect(host.id) { AppSettings.get(context).spaceHost = host.id }
     /// The right sidebar is out from under the screen (`RightPanel`).
     var showRight by remember { mutableStateOf(false) }
-    // How far the screen has slid off each sidebar, 0 to 1: they lie under
-    // it, as on iOS, the right one the left one's mirror.
-    val leftSlide = remember { Animatable(0f) }
-    val rightSlide = remember { Animatable(0f) }
-    LaunchedEffect(showTree) { leftSlide.animateTo(if (showTree) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
-    LaunchedEffect(showRight) { rightSlide.animateTo(if (showRight) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
     var showSettings by remember { mutableStateOf(false) }
     // A computer's Server Status, from the sidebar's row: a page over the
     // whole display, as the settings are.
@@ -198,6 +206,31 @@ fun TerminalScreen(
         // Wide, the sidebar is a column: the drawer has no place.
         if (wide) showTree = false
     }
+    // On a phone held upright the sidebar covers the whole screen
+    // (`AppSettings.sidebarCover`), as on iOS: the screen blurs away under
+    // it, and a swipe to the left, or back, takes it back. A tablet keeps
+    // the drawer.
+    val cover = !wide && settings.sidebarCover && configuration.smallestScreenWidthDp < PHONE_WIDTH_DP
+    // How far the screen has slid off each sidebar, 0 to 1: they lie under
+    // it, as on iOS, the right one the left one's mirror. Over the screen,
+    // how far the sidebar has come in: all the way at once when it came
+    // with the screen.
+    val leftSlide = remember { Animatable(if (panelOut && cover) 1f else 0f) }
+    val rightSlide = remember { Animatable(0f) }
+    LaunchedEffect(showTree) {
+        leftSlide.animateTo(if (showTree) 1f else 0f, if (cover) COVER_SPRING else spring(dampingRatio = 0.86f, stiffness = 420f))
+    }
+    LaunchedEffect(showRight) { rightSlide.animateTo(if (showRight) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
+    // Settled over the screen, the sidebar holds the terminal under it to
+    // a frame a second, as the chat does: blurred away, it shows nothing a
+    // frame at the display's rate would add. Pushed by a finger, springing
+    // back, or going, the terminal draws at once again.
+    LaunchedEffect(model, cover) {
+        snapshotFlow { cover && showTree && !leftSlide.isRunning && leftSlide.value >= 1f }
+            .collect { model.holdUnderCover(it) }
+    }
+    DisposableEffect(model) { onDispose { model.holdUnderCover(false) } }
+    val coverReveal = remember { { leftSlide.value } }
     val pinned = wide && settings.sidebarPinned
     // The terminal's scheme follows the phone's side when none is picked.
     val systemDark = isSystemInDarkTheme()
@@ -223,6 +256,14 @@ fun TerminalScreen(
     var heroThread by remember { mutableStateOf<ThreadView?>(null) }
 
     val keyboardUp = WindowInsets.ime.getBottom(density) > 0
+    // The keyboard as it is, and where its slide began and ends (the
+    // same, at rest): the terminal is sized once a slide.
+    val keyboardNow = WindowInsets.ime
+    @OptIn(ExperimentalLayoutApi::class)
+    val keyboardFrom = WindowInsets.imeAnimationSource
+    @OptIn(ExperimentalLayoutApi::class)
+    val keyboardTo = WindowInsets.imeAnimationTarget
+    val keyboardHold = remember { KeyboardHold() }
     val currentThread = model.threads?.current
 
     // The connection does not wait for the surface: the core attaches to
@@ -397,8 +438,80 @@ fun TerminalScreen(
         BoxWithConstraints(Modifier.fillMaxSize().background(listBackdrop(chrome.dark))) {
             val drawerWidth = minOf(320.dp, maxWidth * 0.84f)
             val drawerPx = with(density) { drawerWidth.toPx() }
-            if (showTree || leftSlide.value > 0f) {
-                Box(Modifier.width(drawerWidth).fillMaxHeight().align(Alignment.TopStart)) {
+            // How far a swipe pushes the sidebar over the screen back before
+            // it goes, as on iOS.
+            val span = drawerPx * 0.7f
+            val pushCover = Modifier.pointerInput(span) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var moved = Offset.Zero
+                    // Plainly to the left as it sets off, so a scroll of the
+                    // list stays a scroll, and a row's tap a tap.
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                        if (!change.pressed || change.isConsumed) return@awaitEachGesture
+                        moved += change.positionChange()
+                        if (moved.getDistance() >= viewConfiguration.touchSlop * 2) {
+                            if (-moved.x < abs(moved.y) * 1.5f) return@awaitEachGesture
+                            change.consume()
+                            break
+                        }
+                    }
+                    // Followed to its end by hand, as the Space swipe is.
+                    val velocity = VelocityTracker()
+                    velocity.addPosition(down.uptimeMillis, down.position)
+                    var dx = moved.x
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        velocity.addPosition(change.uptimeMillis, change.position)
+                        if (!change.pressed) break
+                        dx += change.positionChangeIgnoreConsumed().x
+                        change.consume()
+                        val shown = 1f - (-dx / span).coerceIn(0f, 1f)
+                        scope.launch { leftSlide.snapTo(shown) }
+                    }
+                    // Far enough, or flung far enough, and not flung back;
+                    // short of that, it comes back.
+                    val fling = velocity.calculateVelocity().x
+                    val far = -dx > span / 3 || -(dx + fling * 0.2f) > span / 2
+                    if (far && fling < 200.dp.toPx()) showTree = false
+                    else scope.launch { leftSlide.animateTo(1f, COVER_SPRING) }
+                }
+            }
+            // Going, it keeps the touches that land on it: one meant for the
+            // terminal coming back opens no row of the sidebar going.
+            val keepsTouches = Modifier.pointerInput(Unit) {
+                awaitEachGesture {
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            // Over the screen, gone once it can no longer be seen.
+            if (showTree || leftSlide.value > if (cover) COVER_GONE else 0f) {
+                Box(
+                    if (cover) {
+                        // The sidebar over the whole screen, as on iOS: out of
+                        // a blur, from a little to the left, once the screen
+                        // under it has blurred; its bars a moment after it.
+                        Modifier
+                            .zIndex(2.5f)
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val shown = leftSlide.value
+                                val seen = coverStep(shown, COVER_GONE, 0.85f)
+                                alpha = seen
+                                // A finger pushing it back moves it a quarter as far.
+                                translationX = -(1f - shown.coerceIn(0f, 1f)) * 56.dp.toPx()
+                                val blur = (1f - seen) * 10.dp.toPx()
+                                if (blur > 0.1f) renderEffect = BlurEffect(blur, blur, TileMode.Decal)
+                            }
+                            .then(if (showTree) pushCover else keepsTouches)
+                    } else {
+                        Modifier.width(drawerWidth).fillMaxHeight().align(Alignment.TopStart)
+                    }
+                ) {
                     SidebarPanel(
                         model = model,
                         store = store,
@@ -415,6 +528,8 @@ fun TerminalScreen(
                         onHost = onHost,
                         overviewOn = overviewShown,
                         drawerOpen = showTree,
+                        cover = cover,
+                        reveal = if (cover) coverReveal else null,
                     )
                 }
             }
@@ -423,18 +538,27 @@ fun TerminalScreen(
                     RightPanel(model) { showRight = false }
                 }
             }
-            val moved = leftSlide.value > 0f || rightSlide.value > 0f
+            val moved = (!cover && leftSlide.value > 0f) || rightSlide.value > 0f
             // The screen, the whole height of the display: it slides off a
             // sidebar with its corners rounded and a shadow under it.
             Box(
                 Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        translationX = (leftSlide.value - rightSlide.value) * drawerPx
-                        if (leftSlide.value > 0f || rightSlide.value > 0f) {
+                        // The sidebar over it does not move it.
+                        val left = if (cover) 0f else leftSlide.value
+                        translationX = (left - rightSlide.value) * drawerPx
+                        if (left > 0f || rightSlide.value > 0f) {
                             shape = RoundedCornerShape(28.dp)
                             clip = true
                             shadowElevation = 24.dp.toPx()
+                        }
+                        if (cover) {
+                            // Under the sidebar over it: blurred all the way
+                            // by halfway, so the two are never both sharp,
+                            // and frosted through it once it is there.
+                            val blur = coverStep(leftSlide.value.coerceIn(0f, 1f), 0f, 0.5f) * 24.dp.toPx()
+                            if (blur > 0.1f) renderEffect = BlurEffect(blur, blur, TileMode.Clamp)
                         }
                     }
             ) {
@@ -571,7 +695,10 @@ fun TerminalScreen(
                             ) {
                                 AndroidView(
                                     factory = { TerminalHostView(it, model).also { v -> hostView = v } },
-                                    modifier = Modifier.fillMaxSize().layerBackdrop(glass),
+                                    modifier = Modifier
+                                        .holdThroughKeyboard(keyboardHold, keyboardNow, keyboardFrom, keyboardTo) { model.panelOpen }
+                                        .fillMaxSize()
+                                        .layerBackdrop(glass),
                                 )
                                 if (!overviewOpen) {
                                     CompositionLocalProvider(LocalGlass provides glass) {
@@ -606,7 +733,7 @@ fun TerminalScreen(
                                         Modifier
                                             .fillMaxWidth()
                                             .graphicsLayer { alpha = keysAlpha }
-                                            .padding(top = 6.dp, bottom = if (keyboardUp) 6.dp else 20.dp),
+                                            .keysPadding(keyboardNow),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         UploadStrip(model, pageGlass)
@@ -751,6 +878,16 @@ fun TerminalScreen(
                             }
                     )
                 }
+                if (cover && leftSlide.value > 0f) {
+                    // Dimmed a little as the sidebar comes over it: little
+                    // enough that it still shows through the sidebar.
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .graphicsLayer { alpha = leftSlide.value.coerceIn(0f, 1f) }
+                            .background(Color.Black.copy(alpha = if (chrome.dark) 0.15f else 0.05f))
+                    )
+                }
             }
             // Over the whole display, not the screen that slides off the
             // sidebar: the settings pushed in from the right, the host's
@@ -814,8 +951,94 @@ fun TerminalScreen(
     }
 }
 
+/// The terminal's heights a keyboard slide goes by: the one it had at
+/// rest last, and the one it had with the keyboard down, at that width.
+private class KeyboardHold {
+    var last = 0
+    var down = 0
+    var downWidth = 0
+}
+
+/// The terminal's size while the keyboard slides. The keyboard moves a
+/// frame at a time; a terminal sized every frame is resized every frame,
+/// the program told each time and the picture stretched until the next
+/// comes, and it twitches. Sized once a slide instead, as on iOS: coming
+/// up, it keeps the size it had, the keyboard covering its foot as it
+/// rises, and takes the new one once the keyboard is up; going down, it
+/// takes the size it will have at once, drawn ahead and uncovered as the
+/// keyboard goes. Not when the key panel takes the keyboard's place: then
+/// the size it ends at is the panel's, and it waits for the end. Laid out
+/// at the top of the place it is given, which clips what overhangs.
+private fun Modifier.holdThroughKeyboard(
+    hold: KeyboardHold,
+    now: WindowInsets,
+    from: WindowInsets,
+    to: WindowInsets,
+    panelOpen: () -> Boolean,
+): Modifier = layout { measurable, constraints ->
+    if (!constraints.hasBoundedHeight || !constraints.hasBoundedWidth) {
+        val free = measurable.measure(constraints)
+        return@layout layout(free.width, free.height) { free.place(0, 0) }
+    }
+    val slot = constraints.maxHeight
+    val at = now.getBottom(this)
+    val start = from.getBottom(this)
+    val end = to.getBottom(this)
+    val sliding = start != end || at != end
+    // Which way, by the slide's ends while it has them: its last frame
+    // may be at its end already.
+    val goingDown = if (start != end) end < start else end < at
+    if (!sliding) {
+        hold.last = slot
+        if (end == 0) {
+            hold.down = slot
+            hold.downWidth = constraints.maxWidth
+        }
+    }
+    val height = when {
+        !sliding || hold.last == 0 -> slot
+        goingDown && !panelOpen() && hold.down > 0 && hold.downWidth == constraints.maxWidth -> hold.down
+        else -> hold.last
+    }
+    val terminal = measurable.measure(Constraints.fixed(constraints.maxWidth, height))
+    layout(constraints.maxWidth, slot) { terminal.place(0, 0) }
+}
+
+/// The keys' room over and under them: under them 6 dp on the keyboard,
+/// 20 dp clear of the screen's edge without it. Read as they are laid
+/// out, as the keyboard's inset is, so both change in one frame: the
+/// keyboard's slide ends in the middle of one, and the terminal over the
+/// keys would be sized again a frame after it settled.
+private fun Modifier.keysPadding(keyboard: WindowInsets): Modifier = layout { measurable, constraints ->
+    val top = 6.dp.roundToPx()
+    val bottom = (if (keyboard.getBottom(this) > 0) 6.dp else 20.dp).roundToPx()
+    val keys = measurable.measure(constraints.offset(vertical = -(top + bottom)))
+    val height = (keys.height + top + bottom).coerceIn(constraints.minHeight, constraints.maxHeight)
+    layout(keys.width, height) { keys.place(0, top) }
+}
+
 /// The sidebar's width as a column beside the terminal, as iOS's.
 private val SIDEBAR_COLUMN = 280.dp
+
+/// Narrower than this at its narrowest, the device is a phone: its sidebar
+/// may cover the screen (`AppSettings.sidebarCover`). A tablet keeps the
+/// drawer.
+internal const val PHONE_WIDTH_DP = 600
+
+/// The sidebar over the screen coming and going: as iOS's, a touch longer
+/// than the drawer's slide, for its parts to come one after another.
+private val COVER_SPRING = spring<Float>(dampingRatio = 0.9f, stiffness = 305f)
+
+/// How far in the sidebar over the screen is when it is first seen, and
+/// last.
+private const val COVER_GONE = 0.15f
+
+/// The share of the way from `from` to `to` that `x` has come, eased at
+/// both ends: 0 before it, 1 after.
+internal fun coverStep(x: Float, from: Float, to: Float): Float {
+    val t = ((x - from) / (to - from)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
 
 // MARK: the bar
 
@@ -1220,7 +1443,8 @@ private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean) {
                         chip.place(x.dp.roundToPx().coerceIn(0, most), top.dp.roundToPx())
                     }
                 }
-                .glass(LocalGlass.current, LocalChrome.current.dark, RoundedCornerShape(8.dp)),
+                // A capsule, its ends half circles, as iOS's edit menu.
+                .glass(LocalGlass.current, LocalChrome.current.dark, CircleShape),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ClipChoice("copy", tr("copy"), enabled = model.selectionMenuCopies) { model.copyFromMenu() }

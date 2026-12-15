@@ -734,6 +734,11 @@ EXTRA = {
     "monitor.folded": ["Collapsed", "已收起", "折りたたみ", "Replié", "Eingeklappt"],
     "monitor.memory.label": ["Memory", "内存", "メモリ", "Mémoire", "Arbeitsspeicher"],
     "monitor.uptime": ["Uptime", "已运行", "稼働時間", "Allumé depuis", "Laufzeit"],
+    # A phone's sidebar over the terminal: over the whole screen, or a drawer
+    "i.sidebar": ["Sidebar", "侧栏", "サイドバー", "Barre latérale", "Seitenleiste"],
+    "i.sidebar.drawer": ["Drawer", "抽屉", "ドロワー", "Tiroir", "Schublade"],
+    "i.sidebar.cover": ["Full screen", "整屏", "全画面", "Plein écran", "Vollbild"],
+    "i.sidebar.note": ["Full screen: the sidebar covers the screen; swipe left to go back. Drawer: the screen slides aside for it.", "整屏：侧栏铺满屏幕，左滑回去。抽屉：屏幕往旁边让开。", "全画面：サイドバーが画面全体を覆い、左にスワイプすると戻ります。ドロワー：画面が横にずれて表示されます。", "Plein écran : la barre latérale couvre l’écran ; balayez vers la gauche pour revenir. Tiroir : l’écran glisse sur le côté.", "Vollbild: Die Seitenleiste bedeckt den Bildschirm; zum Zurückkehren nach links wischen. Schublade: Der Bildschirm gleitet zur Seite."],
     # The terminal: a link opened from its menu, and the scrollback's search
     "term.open": ["Open", "打开", "開く", "Ouvrir", "Öffnen"],
     "term.find": ["Find", "查找", "検索", "Rechercher", "Suchen"],
@@ -788,6 +793,9 @@ EXTRA = {
     "install.why.error": ["Something went wrong. The log says what.", "出错了，日志里有详情。", "問題が発生しました。詳細はログにあります。", "Une erreur s’est produite. Le journal dit laquelle.", "Etwas ist schiefgegangen. Das Protokoll sagt, was."],
     "install.declined": ["Nothing was installed.", "什么都没有安装。", "何もインストールしていません。", "Rien n’a été installé.", "Es wurde nichts installiert."],
     "install.log": ["Log", "日志", "ログ", "Journal", "Protokoll"],
+    "thread.new.short": ["New", "新建", "新規", "Nouveau", "Neu"],
+    "chat.field.expand": ["Expand", "展开", "展開", "Agrandir", "Vergrößern"],
+    "chat.field.collapse": ["Collapse", "收起", "折りたたむ", "Réduire", "Verkleinern"],
 }
 
 

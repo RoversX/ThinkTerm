@@ -538,6 +538,10 @@
     "monitor.memory.label": "Arbeitsspeicher",
     "monitor.uptime": "Laufzeit",
     "monitor.memshare.col": "RAM %",
+    "i.sidebar": "Seitenleiste",
+    "i.sidebar.drawer": "Schublade",
+    "i.sidebar.cover": "Vollbild",
+    "i.sidebar.note": "Vollbild: Die Seitenleiste bedeckt den Bildschirm; zum Zurückkehren nach links wischen. Schublade: Der Bildschirm gleitet zur Seite.",
     "term.open": "Öffnen",
     "term.find": "Suchen",
     "term.find.none": "Keine Treffer",
@@ -604,7 +608,10 @@
     "key.export.failed": "Export fehlgeschlagen",
     "key.export.unreadable": "Dieser Schlüssel ist nicht lesbar und kann daher nicht exportiert werden.",
     "key.export.unwritten": "Die Datei konnte nicht geschrieben werden.",
-    "key.export.nopicker": "Auf diesem Telefon gibt es keine App, mit der sich die Datei sichern lässt."
+    "key.export.nopicker": "Auf diesem Telefon gibt es keine App, mit der sich die Datei sichern lässt.",
+    "thread.new.short": "Neu",
+    "chat.field.expand": "Vergrößern",
+    "chat.field.collapse": "Verkleinern"
   },
   "en-US": {
     "about.build": "Build",
@@ -1145,6 +1152,10 @@
     "monitor.memory.label": "Memory",
     "monitor.uptime": "Uptime",
     "monitor.memshare.col": "Mem%",
+    "i.sidebar": "Sidebar",
+    "i.sidebar.drawer": "Drawer",
+    "i.sidebar.cover": "Full screen",
+    "i.sidebar.note": "Full screen: the sidebar covers the screen; swipe left to go back. Drawer: the screen slides aside for it.",
     "term.open": "Open",
     "term.find": "Find",
     "term.find.none": "No matches",
@@ -1211,7 +1222,10 @@
     "key.export.failed": "Export failed",
     "key.export.unreadable": "This key can’t be read, so it can’t be exported.",
     "key.export.unwritten": "The file could not be written.",
-    "key.export.nopicker": "There is no app on this phone to save the file with."
+    "key.export.nopicker": "There is no app on this phone to save the file with.",
+    "thread.new.short": "New",
+    "chat.field.expand": "Expand",
+    "chat.field.collapse": "Collapse"
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -1752,6 +1766,10 @@
     "monitor.memory.label": "Mémoire",
     "monitor.uptime": "Allumé depuis",
     "monitor.memshare.col": "Mém. %",
+    "i.sidebar": "Barre latérale",
+    "i.sidebar.drawer": "Tiroir",
+    "i.sidebar.cover": "Plein écran",
+    "i.sidebar.note": "Plein écran : la barre latérale couvre l’écran ; balayez vers la gauche pour revenir. Tiroir : l’écran glisse sur le côté.",
     "term.open": "Ouvrir",
     "term.find": "Rechercher",
     "term.find.none": "Aucun résultat",
@@ -1818,7 +1836,10 @@
     "key.export.failed": "Échec de l’export",
     "key.export.unreadable": "Cette clé est illisible, elle ne peut donc pas être exportée.",
     "key.export.unwritten": "Le fichier n’a pas pu être écrit.",
-    "key.export.nopicker": "Aucune app de ce téléphone ne peut enregistrer le fichier."
+    "key.export.nopicker": "Aucune app de ce téléphone ne peut enregistrer le fichier.",
+    "thread.new.short": "Nouveau",
+    "chat.field.expand": "Agrandir",
+    "chat.field.collapse": "Réduire"
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -2359,6 +2380,10 @@
     "monitor.memory.label": "メモリ",
     "monitor.uptime": "稼働時間",
     "monitor.memshare.col": "メモリ%",
+    "i.sidebar": "サイドバー",
+    "i.sidebar.drawer": "ドロワー",
+    "i.sidebar.cover": "全画面",
+    "i.sidebar.note": "全画面：サイドバーが画面全体を覆い、左にスワイプすると戻ります。ドロワー：画面が横にずれて表示されます。",
     "term.open": "開く",
     "term.find": "検索",
     "term.find.none": "一致なし",
@@ -2425,7 +2450,10 @@
     "key.export.failed": "書き出しに失敗しました",
     "key.export.unreadable": "この鍵を読み取れないため、書き出せません。",
     "key.export.unwritten": "ファイルを書き込めませんでした。",
-    "key.export.nopicker": "このスマートフォンにはファイルを保存できるアプリがありません。"
+    "key.export.nopicker": "このスマートフォンにはファイルを保存できるアプリがありません。",
+    "thread.new.short": "新規",
+    "chat.field.expand": "展開",
+    "chat.field.collapse": "折りたたむ"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -2966,6 +2994,10 @@
     "monitor.memory.label": "内存",
     "monitor.uptime": "已运行",
     "monitor.memshare.col": "内存%",
+    "i.sidebar": "侧栏",
+    "i.sidebar.drawer": "抽屉",
+    "i.sidebar.cover": "整屏",
+    "i.sidebar.note": "整屏：侧栏铺满屏幕，左滑回去。抽屉：屏幕往旁边让开。",
     "term.open": "打开",
     "term.find": "查找",
     "term.find.none": "无匹配",
@@ -3032,6 +3064,9 @@
     "key.export.failed": "导出失败",
     "key.export.unreadable": "这把密钥读不出来，没法导出。",
     "key.export.unwritten": "文件没能写入。",
-    "key.export.nopicker": "这台手机上没有能保存文件的应用。"
+    "key.export.nopicker": "这台手机上没有能保存文件的应用。",
+    "thread.new.short": "新建",
+    "chat.field.expand": "展开",
+    "chat.field.collapse": "收起"
   }
 }

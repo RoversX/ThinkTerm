@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.unit.Dp
@@ -36,6 +38,7 @@ import com.kyant.backdrop.effects.effect
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
 
 /// One kind of glass: the wash laid over what shows through it, on a dark
 /// page and on a light one; how far what shows is blurred; how far in from
@@ -86,6 +89,19 @@ object GlassLooks {
         elevation = 12.dp,
     )
 
+    /// A sheet at half the screen (the view sheet on Threads home): what is
+    /// under it shows through well blurred, as under iOS's half sheets.
+    /// Drawn up, it grows opaque over this, to its fill.
+    val sheet = GlassLook(
+        darkWash = Color(0xFF1C1C1E).copy(alpha = 0.3f),
+        lightWash = Color(0xFFF2F2F7).copy(alpha = 0.4f),
+        blur = 20.dp,
+        refractionHeight = 20.dp,
+        refractionAmount = 40.dp,
+        darkFill = Color(0xFF1C1C1E),
+        lightFill = Color(0xFFF2F2F7),
+    )
+
     /// Onboarding's buttons over the sky: clear, so the stars bend at their
     /// rims. The sky is dark in either mode.
     val sky = GlassLook(
@@ -134,9 +150,49 @@ fun Modifier.glassOf(
     ground: Color? = null,
 ): Modifier {
     if (backdrop == null) return clip(shape).background(fill)
-    return drawBackdrop(
+    return drawGlass(look, backdrop, { shape }, wash, moving, ground).clip(shape)
+}
+
+/// `glassOf` in a shape read each time it is drawn, for a glass whose
+/// corners change as it moves: a sheet's foot, round off the screen's edge
+/// and flush with it drawn up. `rim`, read as it draws, is how much of the
+/// light along its rim shows, 0 to 1.
+fun Modifier.glassOf(
+    look: GlassLook,
+    backdrop: Backdrop?,
+    dark: Boolean,
+    shape: () -> CornerBasedShape,
+    wash: Color = look.wash(dark),
+    fill: Color = look.fill(dark),
+    moving: (() -> Unit)? = null,
+    ground: Color? = null,
+    rim: () -> Float = { 1f },
+): Modifier {
+    if (backdrop == null) return clipTo(shape).background(fill)
+    return drawGlass(look, backdrop, shape, wash, moving, ground) {
+        val a = rim()
+        if (a <= 0f) null else Highlight.Default.let { it.copy(alpha = it.alpha * a.coerceAtMost(1f)) }
+    }.clipTo(shape)
+}
+
+private fun Modifier.clipTo(shape: () -> Shape): Modifier = graphicsLayer {
+    this.shape = shape()
+    clip = true
+}
+
+private fun Modifier.drawGlass(
+    look: GlassLook,
+    backdrop: Backdrop,
+    shape: () -> CornerBasedShape,
+    wash: Color,
+    moving: (() -> Unit)?,
+    ground: Color?,
+    highlight: () -> Highlight? = { Highlight.Default },
+): Modifier =
+    drawBackdrop(
         backdrop = backdrop,
-        shape = { shape },
+        shape = shape,
+        highlight = highlight,
         effects = {
             vibrancy()
             blur(look.blur.toPx())
@@ -149,8 +205,7 @@ fun Modifier.glassOf(
             draw()
         },
         onDrawSurface = { drawRect(wash) },
-    ).clip(shape)
-}
+    )
 
 /// Liquid glass, from the Backdrop library: what the terminal draws shows
 /// through every glass surface over it, blurred a little and bent at the

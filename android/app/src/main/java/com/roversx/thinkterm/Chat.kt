@@ -50,6 +50,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -93,6 +96,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -155,7 +159,9 @@ import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -793,6 +799,10 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     // The bar's row (back, and whom the chat is with), as tall as the
     // system's text size makes it.
     var barRow by remember { mutableIntStateOf(with(density) { 38.dp.roundToPx() }) }
+    // The page's height and its bar's: the room the field comes out into
+    // (`FieldOut`).
+    var pagePx by remember { mutableIntStateOf(0) }
+    var headerPx by remember { mutableIntStateOf(0) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     // The context's sheet, risen from the bottom.
@@ -830,6 +840,35 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     var opened by remember(target.pane) { mutableStateOf(false) }
     // Just said something: what comes of it is shown, wherever the person was.
     var follow by remember(target.pane) { mutableStateOf(false) }
+    // The field out over the page for a long message, and how far out it
+    // is: it springs out, a little past and back, and settles in again
+    // without passing. The list keeps the room it had under the field
+    // meanwhile, and what stands over the field waits for it to be back.
+    var fieldOut by remember(target.pane) { mutableStateOf(false) }
+    val fieldOutness = animateFloatAsState(
+        if (fieldOut) 1f else 0f,
+        if (fieldOut) spring(dampingRatio = 0.8f, stiffness = 400f) else spring(dampingRatio = 1f, stiffness = 500f),
+        label = "field out",
+    )
+    val fieldMoving by remember(target.pane) { derivedStateOf { fieldOut || fieldOutness.value > 0f } }
+    // All out, the field is opaque: nothing need blur under it.
+    val fieldSettled by remember(target.pane) { derivedStateOf { fieldOut && fieldOutness.value >= 0.995f } }
+    var footRaw by remember { mutableIntStateOf(0) }
+    // Back in, the cards over the field come back after it: the list keeps
+    // the room it had until they fill it again (or, one gone while the
+    // field was out, a moment later), not dropping and rising as they do.
+    var footHeld by remember(target.pane) { mutableStateOf(false) }
+    LaunchedEffect(fieldMoving) {
+        if (fieldMoving) {
+            footHeld = true
+            return@LaunchedEffect
+        }
+        // As long as their way in (`Appearing`), at the phone's pace.
+        val pace = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+        withTimeoutOrNull((450 * pace).toLong()) { snapshotFlow { footRaw >= footPx }.first { it } }
+        footHeld = false
+        footPx = footRaw
+    }
     // The row on top when older ones were asked for: it stays in its place.
     var keep by remember(target.pane) { mutableStateOf<String?>(null) }
     // Whether the person reads the end: as their last scroll (or the last
@@ -917,7 +956,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     var swipe by remember { mutableFloatStateOf(0f) }
     val gutterPx = with(density) { TIME_GUTTER.toPx() }
 
-    Box(Modifier.fillMaxSize().background(ground)) {
+    Box(Modifier.fillMaxSize().background(ground).onSizeChanged { pagePx = it.height }) {
         // The bars sample a uniform ground while only the loading indicator is shown.
         // Its animation stays in the list and does not invalidate the blur source.
         if (plainLoading) Spacer(Modifier.matchParentSize().layerBackdrop(backdrop).background(ground))
@@ -1094,6 +1133,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         Box(
             Modifier
                 .fillMaxWidth()
+                .onSizeChanged { headerPx = it.height }
                 // Nearly all ground under its words: no line passing under
                 // them reads as a smudge beside them.
                 .progressiveBlur(backdrop, ground, top = true, solid = bars.calculateTopPadding() + 6.dp + with(density) { barRow.toDp() }, cover = 0.94f)
@@ -1251,10 +1291,19 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .progressiveBlur(backdrop, ground, top = false, cover = 0.94f)
+                .then(if (fieldSettled) Modifier else Modifier.progressiveBlur(backdrop, ground, top = false, cover = 0.94f))
+                // The field coming out takes the ground with it: nothing of
+                // the chat shows beside it, all out.
+                .drawBehind {
+                    val t = fieldOutness.value.coerceIn(0f, 1f)
+                    if (t > 0f) drawRect(ground.copy(alpha = t))
+                }
                 .imePadding()
                 .navigationBarsPadding()
-                .onSizeChanged { footPx = it.height }
+                .onSizeChanged {
+                    footRaw = it.height
+                    if (!fieldMoving && !footHeld) footPx = it.height
+                }
                 // Clear of a large rounded screen corner, the keyboard down,
                 // and a little higher than that so it does not sit on the
                 // screen's edge.
@@ -1263,14 +1312,32 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         ) {
             // A chat's notices are numbered from one again: the count of
             // the ones shown is the chat's own.
-            key(target.pane) { Notice(chat?.notice, backdrop, dark) }
+            key(target.pane) { Notice(chat?.notice, backdrop, dark, hidden = fieldMoving) }
             // Cards over the field rise in and drop away, keeping what they
-            // said while they go.
-            Appearing(target.pane, chat?.problem) { ProblemCard(it, model, backdrop, dark) }
-            Appearing(target.pane, chat?.outdated) { OutdatedCard(it, model, backdrop, dark) }
-            Appearing(target.pane, chat?.ask) { AskCard(it, model, backdrop, dark, onTerminal = { model.closeChat() }) }
+            // said while they go -- and while the field is out over the page,
+            // where it is all there is down here.
+            Appearing(target.pane, chat?.problem?.takeUnless { fieldMoving }) { ProblemCard(it, model, backdrop, dark) }
+            Appearing(target.pane, chat?.outdated?.takeUnless { fieldMoving }) { OutdatedCard(it, model, backdrop, dark) }
+            Appearing(target.pane, chat?.ask?.takeUnless { fieldMoving }) { AskCard(it, model, backdrop, dark, onTerminal = { model.closeChat() }) }
+            // Out, the field reaches up to the bar's row, over its fading
+            // foot, from over the keyboard or the screen's foot: the page
+            // less this column's own margins.
+            val margins by rememberUpdatedState(
+                with(density) { (14.dp + 8.dp + (if (keyboardUp) 0.dp else footClearance + 6.dp) - 18.dp).roundToPx() },
+            )
+            val ime = WindowInsets.ime
+            val nav = WindowInsets.navigationBars
+            val out = remember(target.pane, ime, nav) {
+                FieldOut(
+                    out = { fieldOut },
+                    moving = { fieldMoving },
+                    outness = { fieldOutness.value },
+                    room = { pagePx - headerPx - maxOf(ime.getBottom(this), nav.getBottom(this)) - margins },
+                    set = { fieldOut = it },
+                )
+            }
             key(target.pane, chat?.sessionKey ?: chat?.binding) {
-                ChatField(chat, target, model, backdrop, dark, onSend = { follow = true })
+                ChatField(chat, target, model, backdrop, dark, out, onSend = { follow = true })
             }
         }
     }
@@ -2416,9 +2483,10 @@ private fun SubtasksSheet(model: TerminalModel, pane: Int, title: String, dark: 
     }
 }
 
-/// A word from the chat said once: shown a few seconds over the field.
+/// A word from the chat said once: shown a few seconds over the field --
+/// not while `hidden`, the field out over the page, though its seconds run.
 @Composable
-private fun Notice(notice: ChatNotice?, backdrop: Backdrop, dark: Boolean) {
+private fun Notice(notice: ChatNotice?, backdrop: Backdrop, dark: Boolean, hidden: Boolean = false) {
     var shown by remember { mutableStateOf<ChatNotice?>(null) }
     var seen by rememberSaveable { mutableStateOf(0L) }
     LaunchedEffect(notice?.seq) {
@@ -2429,7 +2497,7 @@ private fun Notice(notice: ChatNotice?, backdrop: Backdrop, dark: Boolean) {
             shown = null
         }
     }
-    AnimatedVisibility(shown != null, enter = fadeIn(), exit = fadeOut()) {
+    AnimatedVisibility(shown != null && !hidden, enter = fadeIn(), exit = fadeOut()) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Text(
                 shown?.text.orEmpty(),
@@ -3065,13 +3133,63 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
     }
 }
 
+/// The chat's field out over the page, for a long message (`ChatField`):
+/// whether it is `out`; whether it is `moving`, out or on its way out or
+/// back; how far out it is (`outness`, 0 in and 1 out, a spring's, which
+/// may pass a little), to be read as it is laid out or drawn; the height
+/// it comes out to (`room`, in pixels), read as it is laid out; and `set`,
+/// to send it out or back.
+private class FieldOut(
+    val out: () -> Boolean,
+    val moving: () -> Boolean,
+    val outness: () -> Float,
+    val room: Density.() -> Int,
+    val set: (Boolean) -> Unit,
+)
+
+/// The lines the field shows in its card before it scrolls; from
+/// `FIELD_OUT_LINES` on, it offers to come out over the page.
+private const val FIELD_LINES = 6
+private const val FIELD_OUT_LINES = 3
+
+/// The field's card's heights, as last laid out, to take it out and back
+/// with: the card's, the field's in it, and the field's as it stands in
+/// the card (`inField`) for each count of lines, as seen -- the height it
+/// goes back to.
+private class FieldSizes {
+    var card = 0
+    var field = 0
+    var text: TextLayoutResult? = null
+    val inField = IntArray(FIELD_LINES + 1)
+
+    /// The field's height in the card for what is in it now: as seen with
+    /// as many lines, or else as its lines come to, `pad` around them.
+    fun fieldIn(pad: Int): Int {
+        val text = text ?: return field
+        val lines = text.lineCount
+        val shown = lines.coerceIn(1, FIELD_LINES)
+        inField[shown].takeIf { it > 0 }?.let { return it }
+        val tall = if (lines <= FIELD_LINES) {
+            text.size.height
+        } else {
+            // All lines are the style's line height apart; the field shows
+            // the first ones.
+            val line = text.getLineBottom(1) - text.getLineBottom(0)
+            (text.size.height - (lines - FIELD_LINES) * line).roundToInt()
+        }
+        return tall + pad
+    }
+}
+
 /// The field to say something in, in one card with what goes with it:
 /// the + for files and pictures, the model, and send -- or stop, while
 /// the agent works and nothing is typed; with something typed, both. Over
 /// it, as a `/` is typed, the commands the agent takes. What is typed and
-/// not sent is kept for the pane's chat, as it comes and goes.
+/// not sent is kept for the pane's chat, as it comes and goes. Grown to
+/// a few lines, it offers to come out over the page (`out`), for a long
+/// message, and back.
 @Composable
-private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: TerminalModel, backdrop: Backdrop, dark: Boolean, onSend: () -> Unit) {
+private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: TerminalModel, backdrop: Backdrop, dark: Boolean, out: FieldOut, onSend: () -> Unit) {
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val view = LocalView.current
@@ -3126,6 +3244,8 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     }
     val send = { said: String ->
         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        // Said: the field goes back under the chat, to see what comes of it.
+        out.set(false)
         val original = field.text
         model.chatDrafts[draftKey] = original
         // Sent again knowingly.
@@ -3145,6 +3265,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (command.args == null && from == 0) {
             // One that runs as it is goes now, as typed.
+            out.set(false)
             val original = field.text
             model.chatDrafts[draftKey] = original
             model.chatCommand(command.name, chat?.binding, unanswered = { unanswered(original) }) { emptied(original) }
@@ -3153,9 +3274,20 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
             field = TextFieldValue(next, TextRange(next.length))
         }
     }
+    val isOut = out.out()
+    val moving = out.moving()
+    // Back takes the field back in before it takes the chat away.
+    BackHandler(enabled = isOut) { out.set(false) }
+    val scale = chatTextScale(model.settings.chatText)
+    val sizes = remember(scale) { FieldSizes() }
+    // Lines as laid out, wrapped ones counted.
+    var lines by remember { mutableIntStateOf(1) }
+    val offersOut = isOut || lines >= FIELD_OUT_LINES
+    val focus = remember { FocusRequester() }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         AnimatedVisibility(
-            visible = offer != null,
+            // Over the field come out, they would stand over the bar.
+            visible = offer != null && !moving,
             enter = fadeIn(tween(180)) +
                 scaleIn(tween(180), initialScale = 0.96f, transformOrigin = TransformOrigin(0.5f, 1f)) +
                 slideInVertically(tween(180)) { it / 16 },
@@ -3174,10 +3306,33 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
             }
         }
         val shape = RoundedCornerShape(24.dp)
+        // Opaque out over the page, as a sheet is: a raised ground.
+        val raised = if (dark) Color(0xFF1C1C1E) else Color.White
         Column(
             Modifier
                 .fillMaxWidth()
+                // On its way out or back, the card is as tall as `outness`
+                // says, from its height in to the room above it, and the
+                // field in it takes what that leaves.
+                .layout { measurable, constraints ->
+                    if (!moving) {
+                        val card = measurable.measure(constraints)
+                        sizes.card = card.height
+                        return@layout layout(card.width, card.height) { card.place(0, 0) }
+                    }
+                    val pad = (12.dp + 2.dp).roundToPx()
+                    val cardIn = sizes.card - sizes.field + sizes.fieldIn(pad)
+                    val room = out.room(this).coerceAtLeast(cardIn)
+                    val tall = (cardIn + (room - cardIn) * out.outness()).roundToInt().coerceIn(0, constraints.maxHeight)
+                    val card = measurable.measure(constraints.copy(minHeight = tall, maxHeight = tall))
+                    sizes.card = card.height
+                    layout(card.width, card.height) { card.place(0, 0) }
+                }
                 .glass(backdrop, dark, shape)
+                .drawBehind {
+                    val t = out.outness().coerceIn(0f, 1f)
+                    if (t > 0f) drawRect(raised.copy(alpha = t))
+                }
                 .border(0.5.dp, ink.copy(alpha = if (dark) 0.12f else 0.08f), shape)
                 .padding(horizontal = 4.dp, vertical = 2.dp),
         ) {
@@ -3193,49 +3348,86 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                     modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
                 )
             }
-            // As large as the chat's text is set to be.
-            val scale = chatTextScale(model.settings.chatText)
-            BasicTextField(
-                value = field,
-                onValueChange = { field = it },
-                textStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp),
-                cursorBrush = SolidColor(LeadBlue),
-                maxLines = 6,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // Return on a keyboard sends, as on the desktop; Shift+Return
-                    // breaks the line, which the field does not do itself.
-                    .onPreviewKeyEvent { e ->
-                        if (!keyboardReturn(e)) return@onPreviewKeyEvent false
-                        if (e.type == KeyEventType.KeyDown) {
-                            // The field as it is now, not as last drawn: the
-                            // last letter may have come a moment before.
-                            val now = field.text
-                            val breakLine = {
-                                val at = field.selection
-                                field = TextFieldValue(now.substring(0, at.min) + "\n" + now.substring(at.max), TextRange(at.min + 1))
+            Box(
+                (if (moving) Modifier.weight(1f) else Modifier)
+                    .layout { measurable, constraints ->
+                        val box = measurable.measure(constraints)
+                        sizes.field = box.height
+                        if (!moving) sizes.text?.let { sizes.inField[it.lineCount.coerceIn(1, FIELD_LINES)] = box.height }
+                        layout(box.width, box.height) { box.place(0, 0) }
+                    },
+            ) {
+                // As large as the chat's text is set to be.
+                BasicTextField(
+                    value = field,
+                    onValueChange = { field = it },
+                    textStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp),
+                    cursorBrush = SolidColor(LeadBlue),
+                    maxLines = if (moving) Int.MAX_VALUE else FIELD_LINES,
+                    onTextLayout = {
+                        sizes.text = it
+                        lines = it.lineCount
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (moving) Modifier.fillMaxHeight() else Modifier)
+                        .focusRequester(focus)
+                        // Return on a keyboard sends, as on the desktop; Shift+Return
+                        // breaks the line, which the field does not do itself.
+                        .onPreviewKeyEvent { e ->
+                            if (!keyboardReturn(e)) return@onPreviewKeyEvent false
+                            if (e.type == KeyEventType.KeyDown) {
+                                // The field as it is now, not as last drawn: the
+                                // last letter may have come a moment before.
+                                val now = field.text
+                                val breakLine = {
+                                    val at = field.selection
+                                    field = TextFieldValue(now.substring(0, at.min) + "\n" + now.substring(at.max), TextRange(at.min + 1))
+                                }
+                                when {
+                                    e.nativeKeyEvent.isShiftPressed -> breakLine()
+                                    e.nativeKeyEvent.repeatCount > 0 -> {}
+                                    sendableNow(now) -> send(now)
+                                    // Nothing that can go yet (a picture on its
+                                    // way): the line breaks, as it did before.
+                                    now.isNotBlank() -> breakLine()
+                                }
                             }
-                            when {
-                                e.nativeKeyEvent.isShiftPressed -> breakLine()
-                                e.nativeKeyEvent.repeatCount > 0 -> {}
-                                sendableNow(now) -> send(now)
-                                // Nothing that can go yet (a picture on its
-                                // way): the line breaks, as it did before.
-                                now.isNotBlank() -> breakLine()
+                            true
+                        }
+                        // Clear of the button to take it out, where that is.
+                        .padding(start = 12.dp, end = if (offersOut) 44.dp else 12.dp, top = 12.dp, bottom = 2.dp),
+                    decorationBox = { inner ->
+                        Box {
+                            if (text.isEmpty()) {
+                                Text(chat?.placeholder.orEmpty(), fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp, color = secondary.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            inner()
+                        }
+                    },
+                )
+                // Out over the page and back, beside the first line: over
+                // the field, not making it taller.
+                Box(Modifier.matchParentSize(), contentAlignment = Alignment.TopEnd) {
+                    // The plain one: the card column's own is not for in here.
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = offersOut,
+                        enter = fadeIn(tween(160)) + scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.6f),
+                        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.6f),
+                    ) {
+                        FieldOutButton(out, secondary) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            if (out.out()) {
+                                out.set(false)
+                            } else {
+                                out.set(true)
+                                // Out to write more in: the keyboard comes with it.
+                                runCatching { focus.requestFocus() }
                             }
                         }
-                        true
                     }
-                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 2.dp),
-                decorationBox = { inner ->
-                    Box {
-                        if (text.isEmpty()) {
-                            Text(chat?.placeholder.orEmpty(), fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp, color = secondary.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        inner()
-                    }
-                },
-            )
+                }
+            }
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -3332,6 +3524,43 @@ private fun SendButton(stop: Boolean, canSend: Boolean, dark: Boolean, onClick: 
                 DesktopIcon("arrow-up", size = 18.dp, tint = if (canSend) Color.White else secondary, modifier = Modifier.alpha(if (canSend) 1f else 0.55f))
             }
         }
+    }
+}
+
+/// The button in the field's corner that takes it out over the page and
+/// back: its two marks turn into each other as the field goes.
+@Composable
+private fun FieldOutButton(out: FieldOut, tint: Color, onClick: () -> Unit) {
+    val label = tr(if (out.out()) "chat.field.collapse" else "chat.field.expand")
+    Box(
+        Modifier
+            .padding(top = 6.dp, end = 4.dp)
+            .size(34.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        DesktopIcon(
+            "maximize-2",
+            Modifier.graphicsLayer {
+                val t = out.outness().coerceIn(0f, 1f)
+                alpha = 1f - t
+                rotationZ = 90f * t
+            },
+            size = 16.dp,
+            tint = tint,
+        )
+        DesktopIcon(
+            "minimize-2",
+            Modifier.graphicsLayer {
+                val t = out.outness().coerceIn(0f, 1f)
+                alpha = t
+                rotationZ = -90f * (1f - t)
+            },
+            size = 16.dp,
+            tint = tint,
+        )
     }
 }
 

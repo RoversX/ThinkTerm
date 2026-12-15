@@ -16,7 +16,8 @@ struct TerminalScreen: View {
     private var showsDiagnostics: Bool {
         phase == .active && model.chatWith == nil && (settings.devMode || showLog)
     }
-    /// The drawer is out (a narrow screen).
+    /// The sidebar is out on a narrow screen: the drawer, or the sidebar
+    /// over the screen (`covers`).
     @State private var showTree = false
     /// The screen is wide enough to keep the sidebar beside the terminal,
     /// and whether it is kept there.
@@ -50,6 +51,19 @@ struct TerminalScreen: View {
     @GestureState(resetTransaction: Transaction(animation: TerminalScreen.slide))
     private var edgePull: CGFloat = 0
     @State private var edgeDrag = EdgeDrag()
+    /// How far a swipe to the left has pushed back the sidebar that covers
+    /// the screen (`covers`), and that swipe: it follows the finger, and
+    /// springs back if let go short.
+    @GestureState(resetTransaction: Transaction(animation: TerminalScreen.coverMove))
+    private var coverPush: CGFloat = 0
+    @State private var coverDrag = EdgeDrag()
+    /// Counts the changes of the sidebar over the screen: a hold of the
+    /// terminal under it waiting for it to settle is the last one's only.
+    @State private var coverHold = 0
+    @Environment(\.accessibilityReduceMotion) private var still
+    /// Less transparency asked for: the sidebar over the screen is solid,
+    /// not frosted.
+    @Environment(\.accessibilityReduceTransparency) private var solid
     /// Where the system puts a bar along the top (`barRoom`): on an
     /// unfolded Duo, below the rounded corners, not at the screen's top.
     @State private var topRoom = EdgeInsets()
@@ -107,11 +121,13 @@ struct TerminalScreen: View {
         _drawerShown = State(initialValue: panelOut)
     }
 
-    /// On a phone held upright the sidebar is a drawer the whole screen
-    /// slides off, rounding its corner -- by the button or a swipe from the
-    /// left edge -- and a tap on what shows of it comes back; on a wide screen (an iPad, an unfolded Duo, landscape) it stays
-    /// at the left at full height, and the bar runs over the terminal only,
-    /// as on the desktop.
+    /// On a phone held upright the sidebar covers the whole screen, which
+    /// blurs away under it -- by the button or a swipe from the left edge
+    /// -- and a swipe to the left takes it back (`covers`); set so, it is a
+    /// drawer instead, which the screen slides off, rounding its corner,
+    /// and a tap on what shows of the screen comes back. On a wide screen
+    /// (an iPad, an unfolded Duo, landscape) it stays at the left at full
+    /// height, and the bar runs over the terminal only, as on the desktop.
     var body: some View {
         GeometryReader { geo in
             // Decided in the pass that lays it out, so the terminal is sized
@@ -119,12 +135,26 @@ struct TerminalScreen: View {
             let wide = geo.size.width >= Self.wideWidth
             let drawerOpen = showTree && !wide
             let drawerWidth = min(Self.columnWidth + 40, geo.size.width * 0.84)
-            let pulled = drawerOpen || edgePull > 0
+            let cover = !wide && covers
+            // How far a finger draws the cover in, or pushes it back: less
+            // than the drawer's width, as nothing follows it across.
+            let span = cover ? drawerWidth * Self.coverSpan : drawerWidth
+            // How far the cover is in, 0 to 1: a finger's, or all the way.
+            let coverIn: CGFloat = !cover ? 0
+                : drawerOpen ? 1 - min(1, coverPush / span)
+                : min(1, edgePull / span)
+            let pulled = !cover && (drawerOpen || edgePull > 0)
             // The right sidebar is the drawer's mirror: under the screen
             // at its other edge, the screen sliding off it the other way.
             let rightPulled = showRight || rightPull > 0
+            // How far the screen has slid off a sidebar under it.
+            let slid: CGFloat = drawerOpen ? (cover ? 0 : drawerWidth)
+                : showRight ? -drawerWidth
+                : (cover ? 0 : min(edgePull, drawerWidth)) - min(rightPull, drawerWidth)
+            // What shows of the screen beside a sidebar takes it back.
+            let shows = (drawerOpen && !cover) || showRight
             ZStack(alignment: .topLeading) {
-                if !wide {
+                if !wide && !cover {
                     // The drawer lies under the screen, which slides off it.
                     sidebar(live: pulled || drawerShown, locateSelection: drawerOpen)
                         .frame(width: drawerWidth)
@@ -155,7 +185,7 @@ struct TerminalScreen: View {
                                 .ignoresSafeArea()
                         }
                         .overlay {
-                            if drawerOpen || showRight {
+                            if shows {
                                 // What shows of the screen takes it back.
                                 // Fainter on a light page, where the dark
                                 // one's shade reads as a grey veil.
@@ -173,11 +203,12 @@ struct TerminalScreen: View {
                             radius: scheme == .dark ? 20 : 12
                         )
                 }
-                .offset(
-                    x: drawerOpen ? drawerWidth
-                        : showRight ? -drawerWidth
-                        : min(edgePull, drawerWidth) - min(rightPull, drawerWidth)
-                )
+                .offset(x: slid)
+                // Under the sidebar that covers it: blurred and dimmed as it
+                // comes, frosted through it once it is there. Under a chat,
+                // which hides it, it is left be: one blur, not two.
+                .modifier(CoverOut(shown: model.chatWith == nil ? coverIn : 0, seeThrough: !solid, dark: scheme == .dark))
+                .accessibilityHidden(cover && drawerOpen)
                 if model.chatWith != nil {
                     // The chat with an agent, over its pane's terminal: the
                     // thread's view as the terminal is. Its sidebar comes out
@@ -192,7 +223,7 @@ struct TerminalScreen: View {
                                 .ignoresSafeArea()
                         }
                         .overlay {
-                            if drawerOpen || showRight {
+                            if shows {
                                 // What shows of it takes it back, as of the screen.
                                 RoundedRectangle(cornerRadius: 28, style: .continuous)
                                     .fill(Color.black.opacity(scheme == .dark ? 0.35 : 0.08))
@@ -204,13 +235,27 @@ struct TerminalScreen: View {
                             }
                         }
                         .padding(.leading, wide && sidebarPinned ? Self.columnWidth + 1 : 0)
-                        .offset(
-                            x: drawerOpen ? drawerWidth
-                                : showRight ? -drawerWidth
-                                : min(edgePull, drawerWidth) - min(rightPull, drawerWidth)
-                        )
-                        .transition(.move(edge: .trailing))
+                        .offset(x: slid)
+                        .modifier(CoverOut(shown: coverIn, seeThrough: !solid, dark: scheme == .dark))
+                        .accessibilityHidden(cover && drawerOpen)
+                        // Opened or closed from the sidebar over it, under
+                        // it: there, nothing would see it slide.
+                        .transition(cover && drawerShown ? .identity : .move(edge: .trailing))
                         .zIndex(10)
+                }
+                if cover {
+                    // The sidebar over the whole screen: it comes out of a
+                    // blur, from a little to the left, its bars a moment
+                    // after it; a swipe to the left anywhere on it takes it
+                    // back, following the finger. Made while it shows.
+                    sidebar(live: coverIn > 0 || drawerShown, locateSelection: drawerOpen, cover: true)
+                        .environment(\.coverReveal, coverIn)
+                        .modifier(CoverIn(shown: coverIn, over: drawerOpen ? 0 : max(0, edgePull - span), still: still))
+                        .simultaneousGesture(coverPushGesture(span), including: drawerOpen ? .all : .subviews)
+                        .allowsHitTesting(drawerOpen)
+                        .accessibilityHidden(!drawerOpen)
+                        .accessibilityAction(.escape) { showTree = false }
+                        .zIndex(20)
                 }
             }
             .animation(Self.slide, value: model.chatWith)
@@ -229,7 +274,7 @@ struct TerminalScreen: View {
                     }
                     .onEnded { drag in
                         // Far enough, or flung far enough, and not flung back.
-                        let far = drag.translation.width > drawerWidth / 3 || drag.predictedEndTranslation.width > drawerWidth / 2
+                        let far = drag.translation.width > span / 3 || drag.predictedEndTranslation.width > span / 2
                         if far && drag.velocity.width > -200 && pullsDrawer(drag) { showSidebar() }
                         edgeDrag.start = nil
                     },
@@ -259,13 +304,13 @@ struct TerminalScreen: View {
                     // is its list's, which goes to another Space with it.
                     let move = drag.translation
                     guard abs(move.width) > abs(move.height) else { return }
-                    if drawerOpen && move.width < -60 && drag.startLocation.x > drawerWidth { showTree = false }
+                    if drawerOpen && !cover && move.width < -60 && drag.startLocation.x > drawerWidth { showTree = false }
                     if showRight && move.width > 60 { showRight = false }
                 },
-                including: drawerOpen || showRight ? .all : .subviews
+                including: (drawerOpen && !cover) || showRight ? .all : .subviews
             )
             .animation(Self.slide, value: showRight)
-            .animation(Self.slide, value: showTree)
+            .animation(cover ? Self.coverMove : Self.slide, value: showTree)
             .animation(Self.slide, value: sidebarPinned)
             .onAppear {
                 self.wide = wide
@@ -274,12 +319,20 @@ struct TerminalScreen: View {
                 model.edgePullsDrawer = !wide && !showTree
                 // No room for a split's panes side by side: one at a time.
                 model.setOnePane(!wide)
+                holdUnderCover(cover && drawerOpen && coverPush == 0)
             }
             .onChange(of: wide) { _, wide in
                 self.wide = wide
                 if wide { showTree = false }
                 model.edgePullsDrawer = !wide && !showTree
                 model.setOnePane(!wide)
+            }
+            // Settled over the screen, the sidebar holds the terminal under
+            // it to a frame a second, as a chat does: blurred away, it shows
+            // nothing a frame at the display's rate would add. Pushed by a
+            // finger, springing back, or going, it draws at once again.
+            .onChange(of: cover && drawerOpen && coverPush == 0) { _, settled in
+                holdUnderCover(settled)
             }
         }
         // Under the status bar: the terminal's colour, or the sidebar's
@@ -330,6 +383,15 @@ struct TerminalScreen: View {
     /// The screen sliding off the drawer and back, and the column coming
     /// and going.
     private static let slide = Animation.spring(response: 0.34, dampingFraction: 0.88)
+    /// The sidebar over the screen coming and going (`covers`): a touch
+    /// longer than the slide, for its parts to come one after another.
+    private static let coverMove = Animation.spring(response: 0.36, dampingFraction: 0.9)
+    /// A little past the time `coverMove` takes to come to rest (within a
+    /// thousandth of its way in about half a second).
+    private static let coverSettles: TimeInterval = 0.6
+    /// How far a finger draws the sidebar over the screen, or pushes it
+    /// back, as a share of the drawer's width.
+    private static let coverSpan: CGFloat = 0.7
     private static let columnWidth: CGFloat = 280
     private static let barHeight: CGFloat = 54
     /// How far in from an end of the tab strip its tabs fade.
@@ -346,6 +408,54 @@ struct TerminalScreen: View {
     }
 
     private var drawerOpen: Bool { showTree && !wide }
+
+    /// A narrow screen's sidebar covers it rather than lying under it as
+    /// a drawer: on a phone, as set (`AppSettings.sidebarCover`). An iPad's
+    /// narrow window keeps the drawer.
+    private var covers: Bool {
+        settings.sidebarCover && UIDevice.current.userInterfaceIdiom == .phone
+    }
+
+    /// The terminal under the full-screen sidebar: held to a frame a second
+    /// (`TerminalModel.holdUnderCover`) once the sidebar has come to rest,
+    /// its spring and all; let go at once.
+    private func holdUnderCover(_ settled: Bool) {
+        coverHold &+= 1
+        guard settled else { return model.holdUnderCover(false) }
+        let hold = coverHold
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.coverSettles) {
+            if coverHold == hold { model.holdUnderCover(true) }
+        }
+    }
+
+    /// A swipe to the left on the sidebar over the screen: it goes back as
+    /// the finger goes, and let go far enough, or flung, it is gone.
+    private func coverPushGesture(_ span: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .updating($coverPush) { drag, push, transaction in
+                let next = pushesCover(drag) ? max(0, -drag.translation.width) : 0
+                if next == 0 && push > 0 {
+                    transaction.animation = Self.coverMove
+                }
+                push = next
+            }
+            .onEnded { drag in
+                let far = -drag.translation.width > span / 3 || -drag.predictedEndTranslation.width > span / 2
+                if far && drag.velocity.width < 200 && pushesCover(drag) { showTree = false }
+                coverDrag.start = nil
+            }
+    }
+
+    /// A drag that pushes the sidebar over the screen back: plainly to the
+    /// left as it sets off, so a scroll of its list stays a scroll; kept.
+    private func pushesCover(_ drag: DragGesture.Value) -> Bool {
+        if coverDrag.start != drag.startLocation {
+            let move = drag.translation
+            coverDrag.start = drag.startLocation
+            coverDrag.pulls = -move.width > abs(move.height) * 1.5
+        }
+        return coverDrag.pulls
+    }
 
     /// A drag that pulls the drawer out: from the screen's left edge and
     /// sideways, over the terminal (the bar's buttons are above it, the
@@ -422,7 +532,7 @@ struct TerminalScreen: View {
         return ""
     }
 
-    private func sidebar(live: Bool, locateSelection: Bool) -> some View {
+    private func sidebar(live: Bool, locateSelection: Bool, cover: Bool = false) -> some View {
         SidebarPanel(
             model: model,
             done: { if !wide { showTree = false } },
@@ -448,7 +558,8 @@ struct TerminalScreen: View {
             },
             overviewOn: overviewOpen,
             drawerOpen: locateSelection,
-            live: live
+            live: live,
+            cover: cover
         )
     }
 
@@ -888,6 +999,7 @@ struct TerminalScreen: View {
             // overview left open, or on its way, lets its screens go.
             moves.onScreen = false
             overviewClosed()
+            holdUnderCover(false)
             model.leaveScreen()
             // A chat opened on Threads ends with the screen it was over --
             // only when going back there: a picture opened full screen
@@ -2303,6 +2415,77 @@ final class OverviewMoves {
 private struct StripEnds: Equatable {
     var before = false
     var after = false
+}
+
+extension EnvironmentValues {
+    /// How far the sidebar over the screen has come in, 0 to 1
+    /// (`TerminalScreen.covers`): its bars come a moment after it.
+    @Entry var coverReveal: CGFloat = 1
+}
+
+/// The share of the way from `from` to `to` that `x` has come, eased at
+/// both ends: 0 before it, 1 after.
+func coverStep(_ x: CGFloat, _ from: CGFloat, _ to: CGFloat) -> CGFloat {
+    let t = min(max((x - from) / (to - from), 0), 1)
+    return t * t * (3 - 2 * t)
+}
+
+/// The sidebar over the screen as it comes in, `shown` 0 to 1: out of a
+/// blur, from a little to the left, once the screen under it has blurred;
+/// a little past its place as a finger pulls it on further (`over`).
+/// Reduced motion, it does not move.
+private struct CoverIn: ViewModifier, Animatable {
+    var shown: CGFloat
+    var over: CGFloat
+    let still: Bool
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(shown, over) }
+        set {
+            shown = newValue.first
+            over = newValue.second
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let seen = coverStep(shown, 0.15, 0.85)
+        let away = 1 - min(max(shown, 0), 1)
+        content
+            .blur(radius: (1 - seen) * 10)
+            .opacity(seen)
+            // A finger pushing it back moves it a quarter as far.
+            .offset(x: still ? 0 : -away * 56 + 28 * (1 - 1 / (1 + over / 160)))
+    }
+}
+
+/// What the sidebar comes over, as it comes, `shown` 0 to 1: blurred --
+/// all the way by halfway, so the two are never both sharp -- and dimmed a
+/// little, and frosted through the sidebar once that is all there. Seen
+/// through nothing (`seeThrough` false: the sidebar is solid), it is not
+/// drawn then, so a terminal printing on under it costs no blur.
+private struct CoverOut: ViewModifier, Animatable {
+    var shown: CGFloat
+    let seeThrough: Bool
+    let dark: Bool
+
+    var animatableData: CGFloat {
+        get { shown }
+        set { shown = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let p = min(max(shown, 0), 1)
+        content
+            .blur(radius: coverStep(p, 0, 0.5) * 24, opaque: true)
+            .overlay {
+                if p > 0 {
+                    Color.black.opacity(p * (dark ? 0.15 : 0.05))
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+            }
+            .opacity(!seeThrough && p >= 1 ? 0 : 1)
+    }
 }
 
 /// Where the drag from the left edge under way set off, and whether it

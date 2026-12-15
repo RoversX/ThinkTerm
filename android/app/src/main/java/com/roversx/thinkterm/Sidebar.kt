@@ -90,6 +90,12 @@ fun SidebarPanel(
     /// The overview is up: its row is lit.
     overviewOn: Boolean,
     drawerOpen: Boolean = false,
+    /// It covers the whole screen (`AppSettings.sidebarCover`): a swipe to
+    /// the left takes it back, not to another Space.
+    cover: Boolean = false,
+    /// Over the whole screen, how far it has come in, 0 to 1: its bars
+    /// come a moment after it.
+    reveal: (() -> Float)? = null,
 ) {
     SpaceList(
         place = ListPlace.PANEL,
@@ -105,6 +111,8 @@ fun SidebarPanel(
         onServerStatus = onServerStatus,
         drawerOpen = drawerOpen,
         onSwitch = { onHost(it, true) },
+        cover = cover,
+        reveal = reveal,
     )
 }
 

@@ -74,6 +74,14 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(paneBars, forKey: "ui.panebars") }
     }
 
+    /// On a phone held upright, the terminal's sidebar covers the whole
+    /// screen, coming in over it as the screen blurs away, and goes with
+    /// a swipe to the left; off, it is the drawer the screen slides off.
+    /// A wide screen keeps its column either way.
+    @Published var sidebarCover: Bool {
+        didSet { defaults.set(sidebarCover, forKey: "ui.sidebar.cover") }
+    }
+
     /// A tap on an agent in the Agents list, or on a thread one runs in on
     /// Threads, opens its chat (Codex, Pi, OpenCode) rather than its
     /// terminal; off, its chat button still does.
@@ -240,6 +248,7 @@ final class AppSettings: ObservableObject {
         bell = d.object(forKey: "bell") as? Bool ?? false
         resizeMode = d.string(forKey: "resize.mode") ?? "auto"
         paneBars = d.object(forKey: "ui.panebars") as? Bool ?? true
+        sidebarCover = d.object(forKey: "ui.sidebar.cover") as? Bool ?? true
         chatFirst = d.object(forKey: "chat.first") as? Bool ?? false
         chatFirstAsked = d.object(forKey: "chat.first.asked") as? Bool ?? (d.object(forKey: "chat.first") != nil)
         chatText = d.string(forKey: "chat.text") ?? "m"

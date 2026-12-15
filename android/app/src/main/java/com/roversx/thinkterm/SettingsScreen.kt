@@ -72,6 +72,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -398,6 +399,17 @@ private fun SettingsSection(
                 PushRow(tr("resize.mode"), label(resizes(), settings.resizeMode)) { onPush("resize.mode") }
             }
             "interface" -> {
+                // A phone's sidebar over the terminal: over the whole screen,
+                // or a drawer the screen slides off. A tablet keeps the drawer.
+                if (LocalConfiguration.current.smallestScreenWidthDp < PHONE_WIDTH_DP) {
+                    Group(footer = tr("i.sidebar.note")) {
+                        SegmentRow(
+                            tr("i.sidebar"),
+                            listOf(tr("i.sidebar.drawer"), tr("i.sidebar.cover")),
+                            if (settings.sidebarCover) 1 else 0,
+                        ) { settings.sidebarCover = it == 1 }
+                    }
+                }
                 Group {
                     SwitchRow(tr("i.panebars"), settings.paneBars) { settings.paneBars = it }
                     SwitchRow(tr("sky.haptics"), settings.skyHaptics) { settings.skyHaptics = it }

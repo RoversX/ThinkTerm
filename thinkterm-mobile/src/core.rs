@@ -20,7 +20,7 @@ use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -635,6 +635,8 @@ struct State {
     published: Arc<Mutex<Published>>,
     /// The shell reads the views there; until it does, none are made.
     views_read: Arc<AtomicBool>,
+    /// The size of the frame last drawn, for the shell (`Core::drawn_size`).
+    drawn: Arc<AtomicU64>,
     /// Something the views show changed since they were last made.
     views_dirty: Rc<Cell<bool>>,
     /// The chat on show, if any (`Cmd::Chat`).
@@ -744,8 +746,9 @@ pub fn run(
     published: Arc<Mutex<Published>>,
     views_read: Arc<AtomicBool>,
     icons: Arc<icons::Shown>,
+    drawn: Arc<AtomicU64>,
 ) {
-    let mut state = State::new(cmd_tx, notify, published, views_read, icons);
+    let mut state = State::new(cmd_tx, notify, published, views_read, icons, drawn);
     state.notify.on_log("core thread up".into());
     state.set_status("idle");
 
@@ -789,6 +792,7 @@ impl State {
         published: Arc<Mutex<Published>>,
         views_read: Arc<AtomicBool>,
         icons: Arc<icons::Shown>,
+        drawn: Arc<AtomicU64>,
     ) -> Self {
         let pool = LocalPool::new();
         let notify: Arc<dyn Notify> = Arc::from(notify);
@@ -829,6 +833,7 @@ impl State {
             palette_untold: false,
             published,
             views_read,
+            drawn,
             views_dirty: Rc::new(Cell::new(true)),
             chat: None,
             chat_openings: 0,
@@ -3560,16 +3565,27 @@ impl State {
         self.stats.height = height;
         self.stats.scale = scale;
         if let Some(app) = self.app.clone() {
+            // The App paints at the new size before it returns.
             app.resize();
+            self.note_drawn();
         } else if let Some(gpu) = self.gpu.as_mut() {
             gpu.resize(width, height);
             self.request_frame();
         }
     }
 
+    /// A frame of the target's size was just handed to the surface.
+    fn note_drawn(&self) {
+        if let Some(target) = &self.target {
+            let size = u64::from(target.width) << 32 | u64::from(target.height);
+            self.drawn.store(size, Ordering::Release);
+        }
+    }
+
     fn detach(&mut self, generation: u64) {
         match self.target.take() {
             Some(target) if target.generation == generation => {
+                self.drawn.store(0, Ordering::Release);
                 if let Some(app) = &self.app {
                     app.detach_surface();
                 } else if let Some(gpu) = self.gpu.as_mut() {
@@ -3633,6 +3649,7 @@ impl State {
                 self.stats.last_frame_us = started.elapsed().as_micros();
                 // Output changes the rows without changing a view.
                 self.screen_dirty = true;
+                self.note_drawn();
             }
             return;
         }
@@ -3647,6 +3664,7 @@ impl State {
             self.fail(format!("render: {err:#}"));
             return;
         }
+        self.note_drawn();
         self.stats.frames += 1;
         #[cfg(target_os = "ios")]
         crate::performance::record(&crate::performance::FRAMES, 1);
@@ -3934,6 +3952,7 @@ mod tests {
             Arc::new(Mutex::new(Published::default())),
             Arc::new(AtomicBool::new(views_read)),
             Arc::new(icons::Shown::new(icons::catalog())),
+            Arc::new(AtomicU64::new(0)),
         )
     }
 
@@ -4820,6 +4839,7 @@ mod tests {
             Arc::new(Mutex::new(Published::default())),
             Arc::new(AtomicBool::new(true)),
             Arc::new(icons::Shown::new(icons::catalog())),
+            Arc::new(AtomicU64::new(0)),
         );
         let serial = state.link_serial;
         let link = crate::link::test_link();

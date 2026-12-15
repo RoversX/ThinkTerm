@@ -142,6 +142,11 @@ struct SpaceList: View {
     /// keeps its folds and search for when it opens; Threads home under a
     /// page pushed over it keeps its rows and asks nothing.
     var live = true
+    /// A sidebar over the whole screen (`TerminalScreen.covers`): a swipe
+    /// to the left is its screen's, which takes it back, so its Spaces are
+    /// picked from the menu at its head, as on Threads home; its bars come
+    /// in a moment after it (`coverReveal`).
+    var cover = false
 
     @EnvironmentObject private var store: HostStore
     @EnvironmentObject private var sessions: Sessions
@@ -149,6 +154,9 @@ struct SpaceList: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @ObservedObject private var lang = AppLanguage.shared
     @ObservedObject private var settings = AppSettings.shared
+    /// Less transparency asked for: a sidebar over the whole screen is
+    /// solid, not frosted.
+    @Environment(\.accessibilityReduceTransparency) private var solid
     /// Moves on as any host's tree or connection changes: the head, the
     /// menu and the swipe read every host's.
     @StateObject private var watch = TreesWatch()
@@ -178,6 +186,22 @@ struct SpaceList: View {
     @State private var chatAsk: (() -> Void)?
 
     private static let backdrop = Color.chromeBackdrop
+    /// How much of the ground a sidebar over the whole screen keeps: the
+    /// rest is the screen under it, blurred.
+    private static let coverGround: Double = 0.4
+    /// Over that ground, a light haze from the left edge, gone 40% of the
+    /// way across: the side the list stands on a little lighter than the
+    /// screen beyond it. As Android's.
+    private static let coverGlow = LinearGradient(
+        stops: [
+            .init(color: .white.opacity(0.09), location: 0),
+            .init(color: .white.opacity(0.06), location: 0.15),
+            .init(color: .white.opacity(0.025), location: 0.25),
+            .init(color: .white.opacity(0), location: 0.4),
+        ],
+        startPoint: .leading,
+        endPoint: .trailing
+    )
     /// The header's row and the footer's, their padding included.
     private static let headerHeight: CGFloat = 60
     private static let footerHeight: CGFloat = 64
@@ -223,8 +247,20 @@ struct SpaceList: View {
             if !open { centeredTarget = nil }
         }
         .foregroundColor(.primary)
-        .background(Self.backdrop.ignoresSafeArea())
+        .background {
+            ZStack {
+                ground
+                if cover && !solid { Self.coverGlow }
+            }
+            .ignoresSafeArea()
+        }
         .modifier(ChatFirstAsk(then: $chatAsk))
+    }
+
+    /// The list's ground, and what it fades into under its bars: over the
+    /// whole screen, see-through to the screen, blurred under it.
+    private var ground: Color {
+        cover && !solid ? Self.backdrop.opacity(Self.coverGround) : Self.backdrop
     }
 
     private struct DrawerSelection: Equatable {
@@ -285,20 +321,22 @@ struct SpaceList: View {
         .scrollDismissesKeyboard(.immediately)
         // Swiped sideways, a sidebar's list goes to the Space before or
         // after the one on show, as the desktop's sidebar does. A search
-        // stays put, and so does Threads home: its Spaces are picked from
-        // the menu at its head.
-        .simultaneousGesture(swipeGesture(entries, shown: shown, order: order, at: at), including: searching || place == .home ? .subviews : .all)
-        .floatingBar(edge: .top, fading: Self.backdrop, scrim: true) {
+        // stays put, and so do Threads home and a sidebar over the whole
+        // screen: their Spaces are picked from the menu at their head.
+        .simultaneousGesture(swipeGesture(entries, shown: shown, order: order, at: at), including: searching || place == .home || cover ? .subviews : .all)
+        .floatingBar(edge: .top, fading: ground, scrim: true) {
             VStack(spacing: 0) {
                 header
                 if searching { searchField }
             }
             .readable(place == .home)
+            .modifier(CoverBars())
         }
-        .floatingBar(edge: .bottom, fading: Self.backdrop) {
+        .floatingBar(edge: .bottom, fading: ground) {
             if !searching {
                 footer(shown, model, reposView: reposView)
                     .readable(place == .home)
+                    .modifier(CoverBars())
             }
         }
         .barRoom(.top, height: Self.headerHeight, $headerRoom)
@@ -583,7 +621,9 @@ struct SpaceList: View {
         HStack(spacing: 10) {
             if let onBack {
                 Button {
-                    done()
+                    // Over the whole screen, it goes with the screen: shut
+                    // on the way, it would show the terminal going.
+                    if !cover { done() }
                     onBack()
                 } label: {
                     DesktopIcon(name: "chevron-left")
@@ -665,7 +705,7 @@ struct SpaceList: View {
                 } label: {
                     HStack(spacing: 8) {
                         DesktopIcon(name: "square-pen")
-                        Text(tr("thread.new"))
+                        Text(tr("thread.new.short"))
                             .font(.body.weight(.semibold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
@@ -677,6 +717,8 @@ struct SpaceList: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                // The word on it is short; what it makes is said in full.
+                .accessibilityLabel(tr("thread.new"))
                 .glassCapsule(tint: .accentColor)
             }
             Spacer(minLength: 0)
@@ -1162,6 +1204,36 @@ private struct SidebarSelection {
 
 private extension EnvironmentValues {
     @Entry var sidebarSelection: SidebarSelection? = nil
+}
+
+/// A bar of the sidebar over the whole screen comes in a moment after the
+/// sidebar, growing a little to its size, and goes a moment before it
+/// (`coverReveal`); anywhere else it is just there. Not blurred: its glass
+/// would lose what it shows through.
+private struct CoverBars: ViewModifier {
+    @Environment(\.coverReveal) private var reveal
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    func body(content: Content) -> some View {
+        content.modifier(Reveal(shown: reveal, still: still))
+    }
+
+    private struct Reveal: ViewModifier, Animatable {
+        var shown: CGFloat
+        let still: Bool
+
+        var animatableData: CGFloat {
+            get { shown }
+            set { shown = newValue }
+        }
+
+        func body(content: Content) -> some View {
+            let seen = coverStep(shown, 0.7, 1)
+            content
+                .opacity(seen)
+                .scaleEffect(still ? 1 : 0.88 + 0.12 * seen)
+        }
+    }
 }
 
 /// The selected row reports itself once it is present in the drawer's layout.
