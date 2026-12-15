@@ -938,25 +938,21 @@ fn luaify(value: Value, is_top: bool) -> String {
             format!("wat {a:?}")
         }
         Value::Object(o) if is_top => {
-            for (k, v) in o {
-                let k = match k {
-                    Value::String(s) => s,
-                    _ => unreachable!(),
-                };
-                let arg = match v {
-                    Value::String(_) => format!(" {}", luaify(v, false)),
-                    Value::Array(a) => {
-                        let b: Vec<String> = a.into_iter().map(|v| luaify(v, false)).collect();
-                        format!("{{ {} }}", b.join(", "))
-                    }
-                    Value::I64(i) => format!("({i})"),
-                    Value::U64(i) => format!("({i})"),
-                    Value::F64(i) => format!("({i})"),
-                    _ => luaify(v, false),
-                };
-                return format!("act.{k}{arg}");
-            }
-            unreachable!()
+            let Some((Value::String(k), v)) = o.into_iter().next() else {
+                unreachable!("expected a named key assignment");
+            };
+            let arg = match v {
+                Value::String(_) => format!(" {}", luaify(v, false)),
+                Value::Array(a) => {
+                    let b: Vec<String> = a.into_iter().map(|v| luaify(v, false)).collect();
+                    format!("{{ {} }}", b.join(", "))
+                }
+                Value::I64(i) => format!("({i})"),
+                Value::U64(i) => format!("({i})"),
+                Value::F64(i) => format!("({i})"),
+                _ => luaify(v, false),
+            };
+            format!("act.{k}{arg}")
         }
         Value::Object(o) => {
             let mut fields = vec![];
@@ -1081,6 +1077,18 @@ fn show_key_table_as_lua(table: &config::keyassignment::KeyTable, indent: usize)
 mod tests {
     use super::*;
     use crate::native_settings::KeymapEntry;
+
+    #[test]
+    fn named_key_assignments_keep_their_arguments_in_lua() {
+        assert_eq!(
+            luaify(KeyAssignment::ActivateTabRelative(-2).to_dynamic(), true),
+            "act.ActivateTabRelative(-2)"
+        );
+        assert_eq!(
+            luaify(KeyAssignment::SendString("a'b".into()).to_dynamic(), true),
+            r"act.SendString 'a\'b'"
+        );
+    }
 
     fn entry(key: char, mods: Modifiers, action: KeyAssignment) -> KeymapEntry {
         KeymapEntry {

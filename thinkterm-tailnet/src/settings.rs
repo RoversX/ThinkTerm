@@ -555,6 +555,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn settings_are_changed_only_by_whoever_owns_their_folder() {
         let dir = tempfile::tempdir().unwrap();

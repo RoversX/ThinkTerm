@@ -1420,24 +1420,26 @@ pub(crate) fn paint_glass_edge_on<S: GlassSurface + ?Sized>(
     };
     let light: fn(f32) -> f32 = match edge {
         GlassEdge::Dark => {
-            let mut outset = 1.0_f32;
-            while dark {
-                let alpha =
-                    across_pixel(glass_shade_on_dark, (outset - 1.0) / pixel, outset / pixel);
-                if alpha <= 0.0 {
-                    break;
+            if dark {
+                let mut outset = 1.0_f32;
+                loop {
+                    let alpha =
+                        across_pixel(glass_shade_on_dark, (outset - 1.0) / pixel, outset / pixel);
+                    if alpha <= 0.0 {
+                        break;
+                    }
+                    paint_glass_edge_ring_on(
+                        surface,
+                        layers,
+                        layer_num,
+                        rect,
+                        radius,
+                        -outset,
+                        mix.shade_outside(alpha * strength),
+                        GlassRing::Ends,
+                    )?;
+                    outset += 1.0;
                 }
-                paint_glass_edge_ring_on(
-                    surface,
-                    layers,
-                    layer_num,
-                    rect,
-                    radius,
-                    -outset,
-                    mix.shade_outside(alpha * strength),
-                    GlassRing::Ends,
-                )?;
-                outset += 1.0;
             }
             glass_light_on_dark
         }

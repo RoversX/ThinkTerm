@@ -1356,7 +1356,8 @@ fn read_from_pane_pty(
             }
             if pfd[1].revents != 0 {
                 let mut drained = [0u8; 16];
-                wake_read.read(&mut drained).ok();
+                // Wake bytes carry no payload. The pause flag below is authoritative.
+                let _ = wake_read.read(&mut drained);
             }
             if control.paused.load(Ordering::SeqCst) {
                 control.park();
