@@ -219,6 +219,11 @@ class TerminalModel(
             if (value != 0uL) wakeForFrame()
         }
 
+    /// Which view lent that surface (`TerminalHostView`): Android can put a
+    /// second copy of the app's screen over the first, each with a view of
+    /// this terminal, and only the lender gives it back.
+    var surfaceLender = 0
+
     /// The view sets these so the core can ask for the keyboard and the
     /// selection can be redrawn when the screen changes.
     var onFocusRequested: (() -> Unit)? = null
@@ -693,8 +698,11 @@ class TerminalModel(
         connect()
     }
 
+    /// "idle" is a core that has not dialled yet: a terminal page opened on
+    /// it must dial, as iOS's does, not wait on a connection never asked for.
     val isConnected: Boolean
-        get() = connection.isNotEmpty() && !connection.startsWith("disconnected") && !connection.startsWith("failed")
+        get() = connection.isNotEmpty() && !connection.startsWith("disconnected") &&
+            !connection.startsWith("failed") && !connection.startsWith("idle")
 
     /// What keeps connections up while the app is away is for this one
     /// (`Sessions.connectionsChanged`): attached, or redialing by itself

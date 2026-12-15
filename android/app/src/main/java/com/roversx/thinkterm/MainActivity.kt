@@ -47,6 +47,14 @@ class MainActivity : ComponentActivity() {
         // themselves; 13 and 14 are asked to, so the app looks the same.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // The launcher's icon, with the app's task already open from
+        // elsewhere (a notification, the store's Open): Android puts a
+        // second copy of this screen on top, which opens on Threads home.
+        // The icon asks for the app as it was, under it.
+        if (!isTaskRoot && intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            finish()
+            return
+        }
         // The core opens the faces as files, so they leave the APK once.
         Assets.install(this)
         AppSettings.get(this)
@@ -199,8 +207,8 @@ private fun Root(store: HostStore, debuggable: Boolean) {
     androidx.compose.runtime.DisposableEffect(lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
-                androidx.lifecycle.Lifecycle.Event.ON_STOP -> Sessions.enteredBackground()
-                androidx.lifecycle.Lifecycle.Event.ON_START -> Sessions.enteredForeground()
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> Sessions.screenStopped()
+                androidx.lifecycle.Lifecycle.Event.ON_START -> Sessions.screenStarted()
                 else -> {}
             }
         }
