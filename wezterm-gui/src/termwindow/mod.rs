@@ -6089,6 +6089,13 @@ impl TermWindow {
                     tw.restore_settle = RestoreSettle::arm(restored.maximized, Instant::now());
                 }
             }
+            // macOS: AppKit restores the frame, so there is no size to hold --
+            // but the same startup adjustment would resize the window away
+            // from it, and the frame autosave would remember that.
+            #[cfg(target_os = "macos")]
+            if !in_own_window && native_settings.window.restore_main_window_frame {
+                tw.restore_settle = RestoreSettle::arm(false, Instant::now());
+            }
         }
 
         Self::apply_icon(&window)?;
