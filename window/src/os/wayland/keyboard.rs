@@ -34,10 +34,25 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     log::warn!("{:?}, no known surface", event);
                 }
             }
-            WlKeyboardEvent::Leave { serial, .. }
-            | WlKeyboardEvent::Key { serial, .. }
-            | WlKeyboardEvent::Modifiers { serial, .. } => {
+            WlKeyboardEvent::Leave { serial, .. } | WlKeyboardEvent::Key { serial, .. } => {
                 *state.last_serial.borrow_mut() = *serial;
+            }
+            WlKeyboardEvent::Modifiers {
+                serial,
+                mods_depressed,
+                ..
+            } => {
+                *state.last_serial.borrow_mut() = *serial;
+                // Control, Alt or Super going down starts a chord, and the
+                // input method's own trigger (ctrl+space) is the chord that
+                // matters here. Asking for the text input again before the
+                // other half arrives makes that half reach the input method
+                // even if its context had gone stale; a modifier never
+                // belongs to a composition, so this cannot disturb one.
+                const CONTROL_ALT_SUPER: u32 = (1 << 2) | (1 << 3) | (1 << 6);
+                if *mods_depressed & CONTROL_ALT_SUPER != 0 {
+                    state.reassert_text_input();
+                }
             }
             WlKeyboardEvent::RepeatInfo { rate, delay } => {
                 *state.key_repeat_rate.borrow_mut() = *rate;
