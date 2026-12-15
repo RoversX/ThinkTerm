@@ -463,6 +463,7 @@ pub fn fallback_check(
                     text,
                     size_pt,
                     dpi,
+                    thinkterm_font_web::Style::Regular,
                     None,
                     thinkterm_font_core::Direction::LeftToRight,
                     None,

@@ -468,6 +468,13 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         model.selectionMenuAt = null
         val x = (downX / density).toDouble()
         val y = (downY / density).toDouble()
+        // A link opens, unless the program under it has the mouse: the tap
+        // is its, as a click is on the desktop. A long press on it still
+        // offers it (the chip's Open).
+        model.linkAt(x, y, tap = true)?.let { link ->
+            openLink(context, link)
+            return
+        }
         // The tap may give another pane the focus.
         lineDisturbed()
         model.pointer("down", x, y)

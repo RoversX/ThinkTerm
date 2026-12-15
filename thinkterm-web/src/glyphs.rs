@@ -119,6 +119,8 @@ struct ShapeKey {
     /// out of this cache entry and decides how far a fallback glyph
     /// advances the column.
     cells: u16,
+    /// Bold and italic text shapes in other faces.
+    style: thinkterm_font_web::Style,
 }
 
 pub struct GlyphCache {
@@ -324,6 +326,7 @@ impl GlyphCache {
     pub fn shape(
         &mut self,
         text: &str,
+        style: thinkterm_font_web::Style,
         presentation: Option<termwiz::cell::Presentation>,
         presentation_width: Option<&thinkterm_font_core::PresentationWidth>,
         cells: usize,
@@ -335,6 +338,7 @@ impl GlyphCache {
                 termwiz::cell::Presentation::Emoji => 1,
             }),
             cells: cells.min(u16::MAX as usize) as u16,
+            style,
         };
         if let Some(shaped) = self.shapes.get(&key) {
             return Ok(Rc::clone(shaped));
@@ -343,6 +347,7 @@ impl GlyphCache {
             text,
             self.size_pt,
             self.dpi,
+            style,
             presentation,
             thinkterm_font_core::Direction::LeftToRight,
             None,
@@ -695,9 +700,12 @@ impl GlyphCache {
         let num_cells = num_cells.max(1) as f64;
         let max_pixel_width = base_metrics.cell_width.get() * (num_cells + 0.25);
 
+        // The base face's bold and italic draw as it does: they are the
+        // same family, made for the same cell.
+        let base = self.fonts.is_base(info.font_idx);
         let scale;
         let mut metrics_only_scale = 1.0;
-        if info.font_idx == 0 {
+        if base {
             scale = if allow_width_overflow || glyph.width as f64 <= max_pixel_width {
                 1.0
             } else {
@@ -724,7 +732,7 @@ impl GlyphCache {
             }
         }
 
-        let descender_adjust = if info.font_idx == 0 {
+        let descender_adjust = if base {
             PixelLength::new(0.0)
         } else {
             idx_metrics.force_y_adjust

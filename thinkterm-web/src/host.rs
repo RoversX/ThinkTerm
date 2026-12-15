@@ -39,6 +39,9 @@ pub struct Events {
     wake: RefCell<Option<Rc<dyn Fn()>>>,
     /// A pane rang its bell; the platform decides what that sounds like.
     bell: RefCell<Option<Rc<dyn Fn(HostPaneId)>>>,
+    /// A program asked for a notification (OSC 9, OSC 777): the title it
+    /// gave, if any, and what it said. The platform shows it.
+    notice: RefCell<Option<Rc<dyn Fn(HostPaneId, Option<String>, String)>>>,
 }
 
 impl Events {
@@ -48,6 +51,10 @@ impl Events {
 
     pub fn set_bell(&self, bell: Rc<dyn Fn(HostPaneId)>) {
         *self.bell.borrow_mut() = Some(bell);
+    }
+
+    pub fn set_notice(&self, notice: Rc<dyn Fn(HostPaneId, Option<String>, String)>) {
+        *self.notice.borrow_mut() = Some(notice);
     }
 
     pub fn take_dirty(&self) -> std::collections::HashSet<HostPaneId> {
@@ -67,10 +74,18 @@ impl SessionEvents for Events {
         self.mark(pane);
     }
     fn alert(&self, pane: HostPaneId, alert: wezterm_term::Alert) {
-        if matches!(alert, wezterm_term::Alert::Bell) {
-            if let Some(bell) = self.bell.borrow().clone() {
-                bell(pane);
+        match alert {
+            wezterm_term::Alert::Bell => {
+                if let Some(bell) = self.bell.borrow().clone() {
+                    bell(pane);
+                }
             }
+            wezterm_term::Alert::ToastNotification { title, body, .. } => {
+                if let Some(notice) = self.notice.borrow().clone() {
+                    notice(pane, title, body);
+                }
+            }
+            _ => {}
         }
     }
     fn agent_status_changed(&self, _pane: HostPaneId) {}
@@ -133,6 +148,31 @@ pub struct Config {
     /// are then on hand, where a screen of the short grid fell well short
     /// of them and the top of the pane showed blank for a round trip.
     tallest_rows: Cell<usize>,
+}
+
+/// The web addresses in a line's text that a tap opens (`App::link_at`),
+/// read as the desktop reads them (`config::default_hyperlink_rules`,
+/// which this crate cannot reach) but for its addresses to mail: on a
+/// phone a tap on a prompt's `user@host.example.com` is to raise the
+/// keyboard. Read for a tap alone, across the rows a wrap split, rather
+/// than on every row that comes (`Config::hyperlink_rules` gives none).
+pub fn link_rules() -> &'static [termwiz::hyperlink::Rule] {
+    use termwiz::hyperlink::{Rule, CLOSING_PARENTHESIS_HYPERLINK_PATTERN, GENERIC_HYPERLINK_PATTERN};
+    static RULES: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        [
+            // Wrapped in brackets: (http://foo) [http://foo] <http://foo>
+            Rule::with_highlight(r"\((\w+://\S+)\)", "$1", 1),
+            Rule::with_highlight(r"\[(\w+://\S+)\]", "$1", 1),
+            Rule::with_highlight(r"<(\w+://\S+)>", "$1", 1),
+            // Bare, with a balanced closing parenthesis, or ending in _, / or -.
+            Rule::new(CLOSING_PARENTHESIS_HYPERLINK_PATTERN, "$0"),
+            Rule::new(GENERIC_HYPERLINK_PATTERN, "$0"),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect()
+    })
 }
 
 impl Default for Config {
@@ -408,6 +448,31 @@ mod tests {
     use codec::{GetImageCell, Pdu, SerializedImageCell};
     use termwiz::image::TextureCoordinate;
     use wezterm_term::kitty_animation::{KittyAnimation, Playback};
+
+    #[test]
+    fn a_bell_and_a_programs_notification_reach_their_own_hooks() {
+        let events = Events::default();
+        let rung = Rc::new(RefCell::new(Vec::new()));
+        let told = Rc::new(RefCell::new(Vec::new()));
+        {
+            let rung = Rc::clone(&rung);
+            events.set_bell(Rc::new(move |pane| rung.borrow_mut().push(pane)));
+            let told = Rc::clone(&told);
+            events.set_notice(Rc::new(move |pane, title, body| told.borrow_mut().push((pane, title, body))));
+        }
+        events.alert(3, wezterm_term::Alert::Bell);
+        events.alert(
+            4,
+            wezterm_term::Alert::ToastNotification {
+                title: Some("Build".into()),
+                body: "done".into(),
+                focus: true,
+            },
+        );
+        events.alert(5, wezterm_term::Alert::CommandFinished { exit_code: Some(0) });
+        assert_eq!(*rung.borrow(), vec![3]);
+        assert_eq!(*told.borrow(), vec![(4, Some("Build".to_string()), "done".to_string())]);
+    }
 
     #[test]
     fn relative_motion_updates_the_scene_without_invalidating_terminal_rows() {

@@ -57,6 +57,16 @@ pub struct AgentRow {
     pub chat: bool,
 }
 
+/// Where a pane is and what it is called (`App::pane_named`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PaneNamed {
+    pub place: String,
+    pub thread: Option<String>,
+    pub title: String,
+    /// An agent runs there.
+    pub agent: bool,
+}
+
 /// One of a program's sub-tasks, as the desktop's panel lists them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentSubtask {

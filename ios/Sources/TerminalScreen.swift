@@ -380,22 +380,29 @@ struct TerminalScreen: View {
     /// The sidebar, opened (a drawer) or brought back (a column).
     private func showSidebar() {
         moves.waiting = false
-        if wide { sidebarPinned = true } else { model.dismissKeyboard(); showTree = true }
+        if wide { sidebarPinned = true } else { dropKeyboard(); showTree = true }
     }
 
     /// A drawer covers the terminal and takes its keyboard down; a column
     /// leaves both be.
     private func toggleSidebar() {
         moves.waiting = false
-        if wide { sidebarPinned.toggle() } else { model.dismissKeyboard(); showTree.toggle() }
+        if wide { sidebarPinned.toggle() } else { dropKeyboard(); showTree.toggle() }
     }
 
     /// The right sidebar, the screen sliding off it; it takes the
     /// keyboard down, as the drawer does.
     private func openRight() {
         moves.waiting = false
-        model.dismissKeyboard()
+        dropKeyboard()
         showRight = true
+    }
+
+    /// Whoever has the keyboard gives it up: the terminal, or a chat's
+    /// composer or the find bar, which the terminal's own
+    /// (`dismissKeyboard`) would leave up.
+    private func dropKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     /// Back to the hosts, an overview waiting to open left shut: the
@@ -591,6 +598,15 @@ struct TerminalScreen: View {
                     // and go.
                     .overlay(alignment: .bottom) {
                         UploadStrip(model: model).padding(.bottom, 8)
+                    }
+                    // The search bar too, over the terminal's foot: the
+                    // keyboard comes up under it.
+                    .overlay(alignment: .bottom) {
+                        if model.finding {
+                            FindBar(model: model)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 10)
+                        }
                     }
                     // The connection's word floats over the terminal's top
                     // for the same reason.
@@ -2278,4 +2294,69 @@ private struct StripEnds: Equatable {
 final class EdgeDrag {
     var start: CGPoint?
     var pulls = false
+}
+
+/// The search bar: what to look for in the scrollback of the pane in
+/// front, how many matches there are and which is in hand, and the way to
+/// the one above it and the one below, as the desktop's bar has them. The
+/// keyboard's Search goes up, as the desktop's Enter does.
+struct FindBar: View {
+    @ObservedObject var model: TerminalModel
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 6)
+            TextField(tr("term.find"), text: Binding(
+                get: { model.findText },
+                set: { model.find($0.replacingOccurrences(of: "\n", with: " ")) }
+            ))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.search)
+            .focused($focused)
+            .onSubmit {
+                model.findSubmit()
+                focused = true
+            }
+            Text(said)
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+            button("chevron.up", tr("term.find.older"), enabled: model.findStatus.count > 0) { model.findStep(older: true) }
+            button("chevron.down", tr("term.find.newer"), enabled: model.findStatus.count > 0) { model.findStep(older: false) }
+            button("xmark", tr("close")) { model.endFind() }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .frame(height: 44)
+        .frame(maxWidth: 520)
+        .glassPanel(radius: 22)
+        .onAppear { focused = true }
+    }
+
+    /// "3/17", "…" while the first answer is on its way, a "+" while more
+    /// are looked for.
+    private var said: String {
+        let status = model.findStatus
+        if model.findText.isEmpty { return "" }
+        if status.count == 0 { return status.searching ? "…" : tr("term.find.none") }
+        return "\(status.current)/\(status.count)" + (status.searching ? "+" : "")
+    }
+
+    private func button(_ symbol: String, _ label: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(enabled ? .primary : .tertiary)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
 }

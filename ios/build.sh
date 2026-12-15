@@ -169,7 +169,9 @@ python3 ios/tools/gen-licenses.py ios/Generated/licenses.json $DEVICE_TARGET
 
 echo "== fonts"
 mkdir -p ios/Resources
-cp assets/fonts/JetBrainsMono-Regular.ttf assets/fonts/FiraCode-Regular.ttf assets/fonts/SymbolsNerdFontMono-Regular.ttf ios/Resources/
+# The terminal's bold and italic text is drawn in these; Fira Code has
+# none, and the core makes its own from the regular face.
+cp assets/fonts/JetBrainsMono-Regular.ttf assets/fonts/JetBrainsMono-Bold.ttf assets/fonts/JetBrainsMono-Italic.ttf assets/fonts/JetBrainsMono-BoldItalic.ttf assets/fonts/FiraCode-Regular.ttf assets/fonts/SymbolsNerdFontMono-Regular.ttf ios/Resources/
 # The colour schemes the theme picker offers: the web page's list.
 cp thinkterm-web/www/schemes.json ios/Resources/
 

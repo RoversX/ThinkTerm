@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.compose.runtime.getValue
@@ -54,6 +55,14 @@ object AgentLinks {
 object AgentAlerts {
     private const val CHANNEL = "agents"
     private const val ID = 7501
+    private const val NOTICES = "notices"
+    private const val NOTICE_ID = 9
+    /// A pane's notices that come sooner than this after one that sounded
+    /// come quietly: the words in the shade change, with no sound or
+    /// heads-up again.
+    private const val NOTICE_SOUND_GAP_MS = 30_000L
+    /// When each pane's notice last sounded, by its tag (`notice`).
+    private val noticeSounded = HashMap<String, Long>()
 
     fun waiting(context: Context, host: Host, json: String) {
         if (!Sessions.away) return
@@ -100,10 +109,60 @@ object AgentAlerts {
         runCatching { manager.notify(tag(host, pane), ID, notification) }
     }
 
+    /// A program asked for a notification (OSC 9, OSC 777) while the app
+    /// is away: one, as the desktop shows one, a tap going to its pane. A
+    /// pane's next takes the place of its last, quietly when it comes soon
+    /// after (`NOTICE_SOUND_GAP_MS`).
+    fun notice(context: Context, host: Host, json: String) {
+        if (!Sessions.away) return
+        val told = runCatching { JSONObject(json) }.getOrNull() ?: return
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(NOTICES) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(NOTICES, tr("notice.channel"), NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+        val pane = told.optInt("pane")
+        val place = told.optString("place")
+        val detail = told.optString("detail")
+        val launch = Intent(context, MainActivity::class.java)
+            .setAction(AgentLinks.ACTION)
+            .putExtra("host", host.id)
+            .putExtra("pane", pane)
+            .putExtra("place", place)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val open = PendingIntent.getActivity(
+            context,
+            noticeTag(host, pane).hashCode(),
+            launch,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val where = listOf(host.name.ifEmpty { host.hostname }, place).filter { it.isNotEmpty() }.joinToString(" · ")
+        val tag = noticeTag(host, pane)
+        val now = SystemClock.elapsedRealtime()
+        val quiet = noticeSounded[tag]?.let { now - it < NOTICE_SOUND_GAP_MS } ?: false
+        if (!quiet) noticeSounded[tag] = now
+        val notification = NotificationCompat.Builder(context, NOTICES)
+            .setSmallIcon(R.drawable.ic_notify_terminal)
+            .setContentTitle(told.optString("name").ifEmpty { tr("notice.title") })
+            .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+            .setSubText(where)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setSilent(quiet)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .build()
+        runCatching { manager.notify(tag, NOTICE_ID, notification) }
+    }
+
     fun resumed(context: Context, host: Host, pane: String) {
         val id = pane.toIntOrNull() ?: return
         context.getSystemService(NotificationManager::class.java)?.cancel(tag(host, id), ID)
     }
 
     private fun tag(host: Host, pane: Int) = "agent:${host.id}:$pane"
+
+    private fun noticeTag(host: Host, pane: Int) = "notice:${host.id}:$pane"
 }

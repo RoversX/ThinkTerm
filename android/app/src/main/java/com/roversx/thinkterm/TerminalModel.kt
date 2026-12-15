@@ -3,7 +3,9 @@ package com.roversx.thinkterm
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -261,6 +263,9 @@ class TerminalModel(
     /// Whether the chip has something to copy: a right click with nothing
     /// selected offers its Paste alone, its Copy greyed.
     var selectionMenuCopies by mutableStateOf(true)
+    /// The link where the chip was opened, which its Open opens: the way to
+    /// one in a program that takes taps itself (`linkAt`).
+    var selectionMenuLink by mutableStateOf<String?>(null)
     /// The pane the chip was opened over, the focused one then
     /// (`openClipChip`).
     private var selectionMenuPane: UInt? = null
@@ -837,7 +842,104 @@ class TerminalModel(
     fun openClipChip(x: Double, y: Double, copies: Boolean) {
         selectionMenuCopies = copies
         selectionMenuPane = core.focusedPane()
+        selectionMenuLink = linkAt(x, y)
         selectionMenuAt = Pair(x, y)
+    }
+
+    /// The link under `x`, `y` in dp from the terminal's origin that a tap
+    /// opens: a web page's, or an address to mail a program wrote as a
+    /// link; null for none, and for a `tap` where the program there has
+    /// the mouse (the tap is its).
+    fun linkAt(x: Double, y: Double, tap: Boolean = false): String? = core.linkAt(x, y, tap).ifEmpty { null }
+
+    // MARK: search
+
+    /// The search bar over the terminal is up (`FindBar`): what it looks
+    /// for in the scrollback of the pane in front, and how the search
+    /// stands -- how many matches, which is in hand (1, the newest), and
+    /// whether more are being looked for (`onPublished`'s "search").
+    var finding by mutableStateOf(false)
+        private set
+    var findText by mutableStateOf("")
+        private set
+    var findCount by mutableIntStateOf(0)
+        private set
+    var findCurrent by mutableIntStateOf(0)
+        private set
+    var findSearching by mutableStateOf(false)
+        private set
+    /// Typing waits a moment before it asks, as the desktop's bar does: a
+    /// word typed is one search, not one a letter.
+    private val findLater = Runnable {
+        findWaiting = false
+        core.search(findText, false)
+    }
+    /// `findLater` is on its way.
+    private var findWaiting = false
+
+    /// The chip's Find: the bar up, looking for the first line of what is
+    /// selected, if anything is.
+    fun findFromMenu() {
+        val selected = if (selectionMenuCopies) core.selectedText().orEmpty() else ""
+        clearSelection()
+        finding = true
+        find(selected.lineSequence().firstOrNull().orEmpty().trim().take(200))
+    }
+
+    /// What the bar says meanwhile is the new text's: nothing found yet,
+    /// being looked for -- not the old search's count and arrows.
+    fun find(text: String) {
+        findText = text
+        main.removeCallbacks(findLater)
+        findWaiting = text.isNotEmpty()
+        if (text.isEmpty()) {
+            core.search("", false)
+            return
+        }
+        findCount = 0
+        findCurrent = 0
+        findSearching = true
+        main.postDelayed(findLater, 250)
+    }
+
+    /// The next match up the scrollback (`older`) or down it.
+    fun findStep(older: Boolean) {
+        if (findCount > 0) core.searchStep(older)
+    }
+
+    /// Return in the bar: a search still waiting to ask is asked now;
+    /// else on to the next match up.
+    fun findSubmit() {
+        if (findWaiting) {
+            main.removeCallbacks(findLater)
+            findLater.run()
+            return
+        }
+        findStep(older = true)
+    }
+
+    fun endFind() {
+        main.removeCallbacks(findLater)
+        findWaiting = false
+        finding = false
+        findText = ""
+        core.search("", false)
+    }
+
+    private fun searchIs(json: String) {
+        val told = if (json.isEmpty()) null else runCatching { org.json.JSONObject(json) }.getOrNull()
+        findCount = told?.optInt("count") ?: 0
+        findCurrent = told?.optInt("current") ?: 0
+        findSearching = told?.optBoolean("searching") ?: false
+    }
+
+    /// The chip's Open: its link, and the chip put away with any selection
+    /// it stood over.
+    fun openLinkFromMenu() {
+        val link = selectionMenuLink ?: return
+        selectionMenuAt = null
+        clearSelection()
+        openLink(context, link)
     }
 
     /// Whether the chip still stands over the focused pane. Another one
@@ -1839,6 +1941,13 @@ class TerminalModel(
                     AgentAlerts.resumed(context, host, value)
                     AgentBanners.resumed(host, value)
                 }
+                "search" -> main.post { searchIs(value) }
+                // A program asked for a notification (OSC 9, OSC 777): one
+                // while the app is away, a banner while it is in front.
+                "program_notice" -> main.post {
+                    AgentAlerts.notice(context, host, value)
+                    AgentBanners.post(this@TerminalModel, value, waiting = false, notice = true)
+                }
             }
         }
 
@@ -1870,7 +1979,10 @@ class TerminalModel(
 /// The fonts the core shapes with: copied out of the APK once, because
 /// the core opens them as files.
 object Assets {
-    private val faces = listOf("JetBrainsMono-Regular.ttf", "SymbolsNerdFontMono-Regular.ttf", "FiraCode-Regular.ttf")
+    private val faces = listOf(
+        "JetBrainsMono-Regular.ttf", "JetBrainsMono-Bold.ttf", "JetBrainsMono-Italic.ttf",
+        "JetBrainsMono-BoldItalic.ttf", "SymbolsNerdFontMono-Regular.ttf", "FiraCode-Regular.ttf",
+    )
 
     fun install(context: Context) {
         for (name in faces) {
@@ -1898,11 +2010,16 @@ object Assets {
         }
     }
 
-    /// The chosen face first, the symbols fallback after it.
-    fun fontPaths(context: Context, face: String = "JetBrainsMono-Regular.ttf"): List<String> =
-        listOf(face, "SymbolsNerdFontMono-Regular.ttf")
+    /// The chosen face first, the symbols fallback after it, then the
+    /// chosen face's bold and italic files where it has them: the core
+    /// knows them by name, and makes its own for a face without.
+    fun fontPaths(context: Context, face: String = "JetBrainsMono-Regular.ttf"): List<String> {
+        val family = face.removeSuffix("-Regular.ttf")
+        val styles = listOf("Bold", "Italic", "BoldItalic").map { "$family-$it.ttf" }
+        return (listOf(face, "SymbolsNerdFontMono-Regular.ttf") + styles)
             .map { java.io.File(context.filesDir, it).absolutePath }
             .filter { java.io.File(it).exists() }
+    }
 }
 
 /// The uploads folder as a process finds it holds only what one before it
@@ -1930,4 +2047,12 @@ private object UploadsFolder {
         File(cache, "uploads").deleteRecursively()
         cleared = true
     }
+}
+
+/// A link from the terminal, in the app that opens it: the browser, or the
+/// mail app for an address to mail. Nothing happens where none does.
+fun openLink(context: Context, link: String) {
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure { Log.i("thinkterm", "no app opens the link: ${it.javaClass.simpleName}") }
 }

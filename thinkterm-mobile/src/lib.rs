@@ -1168,6 +1168,31 @@ impl Core {
         ack.recv().unwrap_or(false)
     }
 
+    /// Search the scrollback of the pane in front for `text`, in any case
+    /// unless `case_sensitive`: every match marked, the newest in view.
+    /// How it stands comes back as `on_published("search", ...)`. Empty
+    /// ends the search, its marks with it.
+    pub fn search(&self, text: String, case_sensitive: bool) {
+        let _ = self.tx.send(core::Cmd::Search { text, case_sensitive });
+    }
+
+    /// The next match up the scrollback (`older`) or down it, in view.
+    pub fn search_step(&self, older: bool) {
+        let _ = self.tx.send(core::Cmd::SearchStep { older });
+    }
+
+    /// The link under a point, in points, that a tap opens: a web page's
+    /// address, or one to mail a program wrote as a link, read across the
+    /// rows a wrap split it onto. Empty where there is none, and for a
+    /// `tap` where the program there has the mouse: the tap is its.
+    pub fn link_at(&self, x: f64, y: f64, tap: bool) -> String {
+        let (reply, ack) = mpsc::channel();
+        if self.tx.send(core::Cmd::LinkAt { x, y, tap, reply }).is_err() {
+            return String::new();
+        }
+        ack.recv().ok().flatten().unwrap_or_default()
+    }
+
     /// Scroll at a point by `lines`; positive is back into history.
     pub fn wheel(&self, x: f64, y: f64, lines: f64) {
         let _ = self.tx.send(core::Cmd::Wheel { x, y, lines });

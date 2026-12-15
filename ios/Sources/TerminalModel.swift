@@ -444,11 +444,17 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     // MARK: connection
 
-    /// The chosen face first, the symbols fallback after it.
+    /// The chosen face first, the symbols fallback after it, then the
+    /// chosen face's bold and italic files where it has them: the core
+    /// knows them by name, and makes its own for a face without. Fewer
+    /// than two paths means a needed file is missing from the bundle.
     var fontPaths: [String] {
-        [terminalFace, "SymbolsNerdFontMono-Regular"].compactMap {
-            Bundle.main.path(forResource: $0, ofType: "ttf")
-        }
+        let family = terminalFace.replacingOccurrences(of: "-Regular", with: "")
+        let styles = ["Bold", "Italic", "BoldItalic"].map { "\(family)-\($0)" }
+        let find = { (name: String) in Bundle.main.path(forResource: name, ofType: "ttf") }
+        let needed = [terminalFace, "SymbolsNerdFontMono-Regular"].compactMap(find)
+        guard needed.count == 2 else { return needed }
+        return needed + styles.compactMap(find)
     }
 
     /// This install's name to the servers, made once: the tab this phone
@@ -564,7 +570,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             )
         }
         let paths = fontPaths
-        guard paths.count == 2 else {
+        guard paths.count >= 2 else {
             log("shell: fonts missing from the bundle (\(paths))")
             return
         }
@@ -707,6 +713,93 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     func pointer(_ kind: String, at point: CGPoint) {
         core.pointer(kind: kind, x: point.x, y: point.y)
+    }
+
+    /// The link under `point` that a tap opens: a web page's, or an
+    /// address to mail a program wrote as a link; nil for none, and for a
+    /// `tap` where the program there has the mouse (the tap is its).
+    func link(at point: CGPoint, tap: Bool = false) -> String? {
+        let link = core.linkAt(x: point.x, y: point.y, tap: tap)
+        return link.isEmpty ? nil : link
+    }
+
+    /// A link from the terminal, in the app that opens it: the browser, or
+    /// Mail for an address to mail.
+    func open(link: String) {
+        guard let url = URL(string: link) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    // MARK: search
+
+    /// How a search of the scrollback stands (`onPublished`'s "search"):
+    /// how many matches, which is in hand (1, the newest), and whether
+    /// more are being looked for.
+    struct FindStatus: Decodable, Equatable {
+        var count = 0
+        var current = 0
+        var searching = false
+    }
+
+    /// The search bar over the terminal is up (`FindBar`), and what it
+    /// looks for in the scrollback of the pane in front.
+    @Published var finding = false
+    @Published var findText = ""
+    @Published var findStatus = FindStatus()
+    private var findLater: DispatchWorkItem?
+
+    /// The bar up, looking for `text` (the first line of a selection).
+    func beginFind(_ text: String = "") {
+        finding = true
+        find(String(text.split(whereSeparator: \.isNewline).first ?? "").trimmingCharacters(in: .whitespaces).prefix(200).description)
+    }
+
+    /// Typing waits a moment before it asks, as the desktop's bar does: a
+    /// word typed is one search, not one a letter.
+    /// What the bar says meanwhile is the new text's: nothing found yet,
+    /// being looked for -- not the old search's count and arrows.
+    func find(_ text: String) {
+        findText = text
+        findLater?.cancel()
+        findLater = nil
+        guard !text.isEmpty else {
+            core.search(text: "", caseSensitive: false)
+            return
+        }
+        findStatus = FindStatus(count: 0, current: 0, searching: true)
+        let later = DispatchWorkItem { [weak self] in
+            guard let self, self.finding else { return }
+            self.findLater = nil
+            self.core.search(text: self.findText, caseSensitive: false)
+        }
+        findLater = later
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: later)
+    }
+
+    /// The next match up the scrollback (`older`) or down it.
+    func findStep(older: Bool) {
+        guard findStatus.count > 0 else { return }
+        core.searchStep(older: older)
+    }
+
+    /// Return in the bar: a search still waiting to ask is asked now;
+    /// else on to the next match up.
+    func findSubmit() {
+        if let later = findLater {
+            later.cancel()
+            findLater = nil
+            if finding && !findText.isEmpty { core.search(text: findText, caseSensitive: false) }
+            return
+        }
+        findStep(older: true)
+    }
+
+    func endFind() {
+        findLater?.cancel()
+        findLater = nil
+        finding = false
+        findText = ""
+        core.search(text: "", caseSensitive: false)
     }
 
     func wheel(at point: CGPoint, lines: Double) {
@@ -1063,6 +1156,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         case "agent_resumed":
             guard let pane = Int(value) else { return }
             DispatchQueue.main.async { AgentBanners.shared.resumed(pane: pane, from: self) }
+        case "search":
+            let status = value.isEmpty ? FindStatus() : (ViewJSON.decode(FindStatus.self, value) ?? FindStatus())
+            DispatchQueue.main.async { if self.findStatus != status { self.findStatus = status } }
+        case "program_notice":
+            // A program asked for a notification (OSC 9, OSC 777): a banner
+            // while the app is in front. Away, the app hears nothing.
+            guard let told = ViewJSON.decode(AgentTold.self, value) else { return }
+            DispatchQueue.main.async { AgentBanners.shared.post(told, kind: .notice, from: self) }
         default:
             return
         }

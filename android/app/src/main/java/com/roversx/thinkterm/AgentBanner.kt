@@ -24,6 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PriorityHigh
 import androidx.compose.material3.Icon
@@ -56,9 +57,10 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 /// A word in the app that an agent finished, failed or waits on the
-/// person: a banner over whatever is on show, while the app is in front.
-/// A tap goes to the agent as a notification's does (`AgentLinks`), on
-/// whichever host it is.
+/// person, or that a program asked for a notification: a banner over
+/// whatever is on show, while the app is in front. A tap goes to the agent
+/// or the program as a notification's does (`AgentLinks`), on whichever
+/// host it is.
 data class AgentNotice(
     val id: Long,
     val kind: Kind,
@@ -79,13 +81,15 @@ data class AgentNotice(
     val card: String?,
     val core: Core,
 ) {
-    enum class Kind { FINISHED, FAILED, WAITING }
+    enum class Kind { FINISHED, FAILED, WAITING, NOTICE }
 
     val title: String
         get() = when (kind) {
             Kind.FINISHED -> tr("agent.banner.finished", name)
             Kind.FAILED -> tr("agent.banner.failed", name)
             Kind.WAITING -> tr("chat.notify.title", name)
+            // The program's title, or its pane's when it gave none.
+            Kind.NOTICE -> name.ifEmpty { tr("notice.title") }
         }
 
     /// Where it is: the host, when not the one on show, and its place.
@@ -104,10 +108,11 @@ object AgentBanners {
     const val SHOWN_FOR_MS = 5_000L
 
     /// The core told of an agent that finished ("agent_finished") or waits
-    /// on the person ("agent_waiting"): a banner, unless the app is away
-    /// (a notification says it then, `AgentAlerts`) or the person is
-    /// looking at the agent already.
-    fun post(model: TerminalModel, json: String, waiting: Boolean) {
+    /// on the person ("agent_waiting"), or of a program's notification
+    /// ("program_notice", `notice`): a banner, unless the app is away (a
+    /// notification says it then, `AgentAlerts`) or the person is looking
+    /// at the agent or the program already.
+    fun post(model: TerminalModel, json: String, waiting: Boolean, notice: Boolean = false) {
         if (Sessions.away) return
         val told = runCatching { JSONObject(json) }.getOrNull() ?: return
         // Looked at already, or a wait told before the connection was let
@@ -117,6 +122,7 @@ object AgentBanners {
         shown = AgentNotice(
             id = ++made,
             kind = when {
+                notice -> AgentNotice.Kind.NOTICE
                 waiting -> AgentNotice.Kind.WAITING
                 told.optString("state") == "error" -> AgentNotice.Kind.FAILED
                 else -> AgentNotice.Kind.FINISHED
@@ -222,6 +228,7 @@ private fun AgentBannerCard(notice: AgentNotice, glass: Backdrop?) {
         AgentNotice.Kind.FINISHED -> Icons.Filled.Check to Color(0xFF34C759)
         AgentNotice.Kind.FAILED -> Icons.Filled.PriorityHigh to Color(0xFFFF9500)
         AgentNotice.Kind.WAITING -> Icons.Filled.Notifications to colors.primary
+        AgentNotice.Kind.NOTICE -> Icons.Filled.Info to colors.primary
     }
     val said = listOf(notice.title, notice.detail, notice.where).filter { it.isNotEmpty() }.joinToString(". ")
     Row(

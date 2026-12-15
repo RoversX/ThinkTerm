@@ -734,6 +734,15 @@ EXTRA = {
     "monitor.folded": ["Collapsed", "已收起", "折りたたみ", "Replié", "Eingeklappt"],
     "monitor.memory.label": ["Memory", "内存", "メモリ", "Mémoire", "Arbeitsspeicher"],
     "monitor.uptime": ["Uptime", "已运行", "稼働時間", "Allumé depuis", "Laufzeit"],
+    # The terminal: a link opened from its menu, and the scrollback's search
+    "term.open": ["Open", "打开", "開く", "Ouvrir", "Öffnen"],
+    "term.find": ["Find", "查找", "検索", "Rechercher", "Suchen"],
+    "term.find.none": ["No matches", "无匹配", "一致なし", "Aucun résultat", "Keine Treffer"],
+    "term.find.older": ["Previous match", "上一个", "前の一致", "Résultat précédent", "Vorheriger Treffer"],
+    "term.find.newer": ["Next match", "下一个", "次の一致", "Résultat suivant", "Nächster Treffer"],
+    # A program's own notification (OSC 9, OSC 777): its banner and channel
+    "notice.title": ["Notification", "通知", "通知", "Notification", "Benachrichtigung"],
+    "notice.channel": ["Program notifications", "程序通知", "プログラムの通知", "Notifications des programmes", "Programmbenachrichtigungen"],
 }
 
 

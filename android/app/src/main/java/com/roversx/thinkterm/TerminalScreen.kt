@@ -82,6 +82,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -356,6 +359,9 @@ fun TerminalScreen(
             showRight -> showRight = false
             showPanes -> showPanes = false
             overviewShown -> closeOverview()
+            // The find bar goes before the page it is on, but only once
+            // nothing covers it: a page over it takes the back first.
+            model.finding && model.chatWith == null -> model.endFind()
             // The chat is the thread's view as the terminal is: back from it
             // is its sidebar, from which Threads is a tap away. Wide, the
             // sidebar is a column: brought back, or, there already, Threads.
@@ -1083,6 +1089,74 @@ private fun ClipChoice(icon: String, label: String, enabled: Boolean = true, onC
     }
 }
 
+/// The search bar: what to look for in the scrollback of the pane in
+/// front, how many matches there are and which is in hand, and the way to
+/// the one above it and the one below, as the desktop's bar has them. Its
+/// keyboard's Search goes up, as the desktop's Enter does.
+@Composable
+private fun BoxScope.FindBar(model: TerminalModel) {
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    // Back ends it from the screen's own handler, after what covers it.
+    Row(
+        Modifier
+            .align(Alignment.BottomCenter)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .widthIn(max = 520.dp)
+            .fillMaxWidth()
+            .height(44.dp)
+            .glass(LocalGlass.current, LocalChrome.current.dark, CircleShape)
+            .padding(start = 14.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DesktopIcon("search", size = 17.dp, tint = ink.copy(alpha = 0.6f))
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.weight(1f)) {
+            if (model.findText.isEmpty()) {
+                Text(tr("term.find"), color = ink.copy(alpha = 0.45f), fontSize = 16.sp, maxLines = 1)
+            }
+            androidx.compose.foundation.text.BasicTextField(
+                value = model.findText,
+                onValueChange = { model.find(it.replace("\n", " ")) },
+                singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(color = ink, fontSize = 16.sp),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(ink),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None,
+                    autoCorrectEnabled = false,
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+                ),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { model.findSubmit() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            )
+        }
+        val said = when {
+            model.findText.isEmpty() -> ""
+            model.findCount == 0 && model.findSearching -> "…"
+            model.findCount == 0 -> tr("term.find.none")
+            else -> "${model.findCurrent}/${model.findCount}" + if (model.findSearching) "+" else ""
+        }
+        Text(said, color = ink.copy(alpha = 0.6f), fontSize = 13.sp, maxLines = 1, modifier = Modifier.padding(horizontal = 6.dp))
+        FindButton("arrow-up", tr("term.find.older"), enabled = model.findCount > 0) { model.findStep(older = true) }
+        FindButton("arrow-down", tr("term.find.newer"), enabled = model.findCount > 0) { model.findStep(older = false) }
+        FindButton("x", tr("close")) { model.endFind() }
+    }
+}
+
+@Composable
+private fun FindButton(icon: String, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        DesktopIcon(icon, size = 17.dp, tint = if (enabled) ink else ink.copy(alpha = 0.3f))
+    }
+}
+
 /// The bars over split panes, the scrollbar, the stats, the composition,
 /// the take-over card, the log, the selection's copy chip, and the card
 /// while there is no terminal to show.
@@ -1150,8 +1224,13 @@ private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean) {
         ) {
             ClipChoice("copy", tr("copy"), enabled = model.selectionMenuCopies) { model.copyFromMenu() }
             ClipChoice("clipboard-paste", tr("paste")) { model.pasteFromMenu() }
+            if (model.selectionMenuLink != null) {
+                ClipChoice("arrow-up-right", tr("term.open")) { model.openLinkFromMenu() }
+            }
+            ClipChoice("search", tr("term.find")) { model.findFromMenu() }
         }
     }
+    if (model.finding) FindBar(model)
     model.status?.card?.let { card ->
         TakeOverBanner(model, card, Modifier.align(Alignment.BottomCenter))
     }

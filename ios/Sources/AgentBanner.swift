@@ -2,7 +2,9 @@ import SwiftUI
 import UIKit
 
 /// What the core tells of an agent that finished or waits on the person
-/// (`Notify.onPublished`'s "agent_finished" and "agent_waiting").
+/// (`Notify.onPublished`'s "agent_finished" and "agent_waiting"), and of a
+/// program's notification ("program_notice": its title as the name, what
+/// it said as the detail).
 struct AgentTold: Decodable {
     let pane: Int
     let agent: String
@@ -22,11 +24,12 @@ struct AgentTold: Decodable {
 }
 
 /// A word in the app that an agent finished, failed or waits on the
-/// person: a banner over whatever is on show, while the app is in front.
-/// A tap goes to the agent as a tap on its row in the Agents panel does,
+/// person, or that a program asked for a notification: a banner over
+/// whatever is on show, while the app is in front. A tap goes to the agent
+/// as a tap on its row in the Agents panel does, or to the program's pane,
 /// on whichever host it is.
 struct AgentNotice: Identifiable, Equatable {
-    enum Kind { case finished, failed, waiting }
+    enum Kind { case finished, failed, waiting, notice }
 
     let id = UUID()
     let kind: Kind
@@ -41,6 +44,8 @@ struct AgentNotice: Identifiable, Equatable {
         case .finished: tr("agent.banner.finished", told.name)
         case .failed: tr("agent.banner.failed", told.name)
         case .waiting: tr("chat.notify.title", told.name)
+        // The program's title, or its pane's when it gave none.
+        case .notice: told.name.isEmpty ? tr("notice.title") : told.name
         }
     }
 
@@ -304,6 +309,7 @@ struct AgentBannerView: View {
         case .finished: "checkmark.circle.fill"
         case .failed: "exclamationmark.circle.fill"
         case .waiting: "bell.circle.fill"
+        case .notice: "info.circle.fill"
         }
     }
 
@@ -311,7 +317,7 @@ struct AgentBannerView: View {
         switch notice.kind {
         case .finished: .green
         case .failed: .orange
-        case .waiting: .accentColor
+        case .waiting, .notice: .accentColor
         }
     }
 }

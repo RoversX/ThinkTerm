@@ -349,6 +349,10 @@ const PLUGIN_PIPE_LINGER_MS: f64 = 30_000.0;
 /// How long a snippet's Run or Paste waits for its text: a command that
 /// arrives later than this is not the one the press was for.
 const SNIPPET_SEND_WAIT_MS: f64 = 3_000.0;
+/// How long a search waits to run again once its pane printed more or was
+/// rewrapped: output often keeps coming, and each run walks the whole
+/// scrollback on the server.
+const SEARCH_AGAIN_MS: f64 = 1_000.0;
 /// After this many failed attempts the status line stops saying
 /// "reconnecting" and admits it may never work.
 const RECONNECT_DOUBT_AFTER: u32 = 6;
@@ -398,6 +402,40 @@ struct Hit {
     row: usize,
     x_off: isize,
     y_off: isize,
+}
+
+/// The link on cell `col` of row `at` of `rows` that a tap opens: one a
+/// program wrote, or a web address in the text of the logical line the
+/// row is part of -- the rows a wrap split it onto, as the desktop reads
+/// one -- when a browser or a mail app opens it (`openable_link`).
+fn link_in(rows: &mut [termwiz::surface::Line], at: usize, col: usize) -> Option<String> {
+    if at >= rows.len() {
+        return None;
+    }
+    let mut start = at;
+    while start > 0 && rows[start - 1].last_cell_was_wrapped() {
+        start -= 1;
+    }
+    let mut end = at;
+    while end + 1 < rows.len() && rows[end].last_cell_was_wrapped() {
+        end += 1;
+    }
+    let mut logical: Vec<&mut termwiz::surface::Line> = rows[start..=end].iter_mut().collect();
+    for line in logical.iter_mut() {
+        let seqno = line.current_seqno();
+        line.invalidate_implicit_hyperlinks(seqno);
+    }
+    termwiz::surface::Line::apply_hyperlink_rules(crate::host::link_rules(), &mut logical);
+    let link = rows[at].get_cell(col)?.attrs().hyperlink()?.uri().to_string();
+    openable_link(&link).then_some(link)
+}
+
+/// A link a tap may open (`App::link_at`): a web page's, or an address to
+/// mail, with nothing in it a terminal's text should not carry.
+fn openable_link(link: &str) -> bool {
+    let lower = link.get(..8).unwrap_or(link).to_ascii_lowercase();
+    let scheme = ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s));
+    scheme && link.len() <= 8192 && !link.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// The rows a pane that holds a plugin's page shows where the page is not
@@ -509,6 +547,9 @@ pub struct Inner<P: Platform, L: Link> {
     frame_control_epoch: u64,
     animation_clock: crate::graphics::AnimationClock,
     focused_pane: PaneId,
+    /// A search of a pane's scrollback under way, its matches marked.
+    search: Option<crate::search::Search>,
+    search_generation: u64,
     host: Arc<AppHost<P, L>>,
     /// One per connection, shared by every session: a picture one pane
     /// fetched is not fetched again by another.
@@ -987,6 +1028,8 @@ impl<P: Platform, L: Link> App<P, L> {
             frame_control_epoch: 0,
             animation_clock: crate::graphics::AnimationClock::default(),
             focused_pane: setup.pane_id,
+            search: None,
+            search_generation: 0,
             host: setup.host,
             images: setup.images,
             remote_tab_id: setup.remote_tab_id,
@@ -1613,6 +1656,258 @@ impl<P: Platform, L: Link> App<P, L> {
         Self::text_of(&inner, &selection)
     }
 
+    /// Search the scrollback of the pane in front for `text`, in any case
+    /// unless `case_sensitive`, as the desktop's search bar does: every
+    /// match marked, the newest in hand and in view. Empty, the search
+    /// ends and its marks go. With no pane in front yet, nothing starts.
+    pub fn search(self: &Rc<Self>, text: &str, case_sensitive: bool) {
+        let (ended, generation) = {
+            let mut inner = self.inner.borrow_mut();
+            let inner = &mut *inner;
+            let ended = inner.search.take().is_some();
+            let pane_id = inner.focused_pane;
+            let generation = match inner.panes.get(&pane_id) {
+                Some(cell) if !text.is_empty() => {
+                    let pattern = if case_sensitive {
+                        thinkterm_proto::Pattern::CaseSensitiveString(text.to_string())
+                    } else {
+                        thinkterm_proto::Pattern::CaseInSensitiveString(text.to_string())
+                    };
+                    let dims = Self::shown_dims(&cell.session);
+                    let seqno = cell.session.current_seqno();
+                    inner.search_generation += 1;
+                    let generation = inner.search_generation;
+                    inner.search = Some(crate::search::Search::new(pane_id, pattern, generation, &dims, seqno));
+                    Some(generation)
+                }
+                _ => None,
+            };
+            (ended, generation)
+        };
+        if ended || generation.is_some() {
+            self.request_frame();
+        }
+        if let Some(generation) = generation {
+            let app = Rc::clone(self);
+            self.spawn(async move { app.search_blocks(generation).await });
+        }
+    }
+
+    /// Keeps a search to the pane in front, as each frame is drawn: one
+    /// left behind by a move to another pane ends (the shell, its bar
+    /// still open, runs it again there: `search`), and one whose pane
+    /// printed more or was rewrapped runs again a moment later, as the
+    /// desktop's search bar does -- once a run under way has finished,
+    /// unless the width changed under it.
+    fn search_keep_up(self: &Rc<Self>) {
+        let mut inner = self.inner.borrow_mut();
+        let inner = &mut *inner;
+        let focused = inner.focused_pane;
+        let Some(search) = inner.search.as_mut() else {
+            return;
+        };
+        let cell = inner.panes.get(&search.pane_id).filter(|_| search.pane_id == focused);
+        let Some(cell) = cell else {
+            inner.search = None;
+            Self::notify(inner);
+            return;
+        };
+        if search.again_due || search.failed {
+            return;
+        }
+        let cols = Self::shown_dims(&cell.session).cols;
+        let seqno = cell.session.current_seqno();
+        if !search.stale(seqno, cols) || (search.asking.is_some() && !search.rewrapped(cols)) {
+            return;
+        }
+        search.again_due = true;
+        let generation = search.generation;
+        let weak = Rc::downgrade(self);
+        self.platform.set_timeout(
+            SEARCH_AGAIN_MS,
+            Box::new(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.search_again(generation);
+                }
+            }),
+        );
+    }
+
+    /// The search `search_keep_up` found behind its pane, run again.
+    fn search_again(self: &Rc<Self>, generation: u64) {
+        let generation = {
+            let mut inner = self.inner.borrow_mut();
+            let inner = &mut *inner;
+            let Some(search) = inner.search.as_mut().filter(|search| search.generation == generation) else {
+                return;
+            };
+            let Some(cell) = inner.panes.get(&search.pane_id) else {
+                return;
+            };
+            inner.search_generation += 1;
+            search.again(inner.search_generation, &Self::shown_dims(&cell.session), cell.session.current_seqno());
+            inner.search_generation
+        };
+        let app = Rc::clone(self);
+        self.spawn(async move { app.search_blocks(generation).await });
+    }
+
+    /// Asks the server for the matches a block of rows at a time, until
+    /// the search has them all, or enough, or is gone.
+    async fn search_blocks(self: Rc<Self>, generation: u64) {
+        loop {
+            let (link, request) = {
+                let inner = self.inner.borrow();
+                let Some(search) = inner.search.as_ref().filter(|s| s.generation == generation) else {
+                    return;
+                };
+                let Some(range) = search.asking.clone() else {
+                    return;
+                };
+                // All of the block's, as the desktop asks: the server goes
+                // through a block from its oldest row, so a limit would
+                // leave out its newest matches, the ones kept
+                // (`Search::found` keeps no more than `MOST`).
+                let request = Pdu::SearchScrollbackRequest(codec::SearchScrollbackRequest {
+                    pane_id: search.pane_id,
+                    pattern: search.pattern.clone(),
+                    range,
+                    limit: None,
+                });
+                (inner.link.clone(), request)
+            };
+            let answer = link.request(request).await;
+            let redraw = {
+                let mut inner = self.inner.borrow_mut();
+                let inner = &mut *inner;
+                let shown = Self::search_rows_shown(inner);
+                let Some(search) = inner.search.as_mut().filter(|s| s.generation == generation) else {
+                    return;
+                };
+                let top = inner
+                    .panes
+                    .get(&search.pane_id)
+                    .map_or(0, |cell| Self::shown_dims(&cell.session).scrollback_top);
+                // Drawn again only when what is on the screen changes: the
+                // count is the search bar's (`notify`), and a long
+                // scrollback is a hundred blocks, run again each second the
+                // pane prints.
+                let held = search.current().cloned();
+                let mut redraw = search.replacing();
+                match answer {
+                    Ok(Pdu::SearchScrollbackResponse(answer)) => {
+                        redraw |= shown.as_ref().is_none_or(|rows| {
+                            answer.results.iter().any(|result| result.start_y < rows.end && result.end_y >= rows.start)
+                        });
+                        let show = search.found(answer.results, top);
+                        redraw |= show || search.current() != held.as_ref();
+                        if show {
+                            Self::show_search_match(inner);
+                        }
+                    }
+                    // A pane busy, gone, or a server without it: nothing
+                    // more is looked for, nor asked again.
+                    other => {
+                        if let Err(err) = &other {
+                            log::info!("searching the scrollback: {err:#}");
+                        }
+                        search.fail();
+                    }
+                }
+                Self::notify(inner);
+                redraw
+            };
+            if redraw {
+                self.request_frame();
+            }
+        }
+    }
+
+    /// The rows of the searched pane on the screen now, the one a fraction
+    /// of a row scrolled in included; `None` when it is not laid out.
+    fn search_rows_shown(inner: &Inner<P, L>) -> Option<std::ops::Range<StableRowIndex>> {
+        let pane_id = inner.search.as_ref()?.pane_id;
+        let place = Self::placements(inner).into_iter().find(|p| p.pane_id == pane_id)?;
+        let rows = Self::shown_in(inner, &place).1;
+        let cell = inner.panes.get(&pane_id)?;
+        let dims = Self::shown_dims(&cell.session);
+        Some(crate::viewport::visible_rows_px(&dims, rows, cell.scroll_from_bottom, cell.scroll_px))
+    }
+
+    /// The next match up the scrollback (`older`) or down it, brought into
+    /// view.
+    pub fn search_step(self: &Rc<Self>, older: bool) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            let inner = &mut *inner;
+            let Some(search) = inner.search.as_mut() else {
+                return;
+            };
+            if search.step(older).is_none() {
+                return;
+            }
+            Self::show_search_match(inner);
+            Self::notify(inner);
+        }
+        self.request_frame();
+    }
+
+    /// How the search stands, while there is one.
+    pub fn search_status(&self) -> Option<crate::search::SearchStatus> {
+        self.inner.borrow().search.as_ref().map(|search| search.status())
+    }
+
+    /// Scrolls the searched pane to the match in hand, when it is on show.
+    fn show_search_match(inner: &mut Inner<P, L>) {
+        let Some(search) = inner.search.as_ref() else {
+            return;
+        };
+        let Some(row) = search.current().map(|result| result.start_y) else {
+            return;
+        };
+        let pane_id = search.pane_id;
+        let Some(place) = Self::placements(inner).into_iter().find(|p| p.pane_id == pane_id) else {
+            return;
+        };
+        let rows = Self::shown_in(inner, &place).1;
+        let Some(cell) = inner.panes.get_mut(&pane_id) else {
+            return;
+        };
+        let dims = Self::shown_dims(&cell.session);
+        let scroll = crate::search::scroll_to_show(&dims, rows, cell.scroll_from_bottom, row);
+        if scroll != cell.scroll_from_bottom {
+            cell.scroll_from_bottom = scroll;
+            cell.scroll_px = 0.0;
+        }
+    }
+
+    /// The address of the link under the point `x`, `y` (as `pointer`
+    /// takes one): one a program wrote as a link, or one in the text that
+    /// reads as a web address (`host::link_rules`), read across the rows
+    /// the width wrapped it onto, as the desktop reads one. Only one a
+    /// browser or a mail app opens: a program's link to anything else -- a
+    /// file on its own host, another app's scheme -- is nothing a tap
+    /// should open. For a `tap`, none where the program there has the
+    /// mouse: the tap is its, as a click is on the desktop.
+    pub fn link_at(&self, x: f64, y: f64, tap: bool) -> Option<String> {
+        let inner = self.inner.borrow();
+        let hit = Self::hit_under(&inner, x, y)?;
+        let place = Self::placements(&inner).into_iter().find(|p| p.pane_id == hit.pane_id)?;
+        let cell = inner.panes.get(&hit.pane_id)?;
+        if tap && cell.session.is_mouse_grabbed() {
+            return None;
+        }
+        let dims = Self::shown_dims(&cell.session);
+        let rows = Self::shown_in(&inner, &place).1;
+        // The rows on show, which the screen holds already: read for this
+        // tap alone, not as every row comes.
+        let shown = visible_rows(&dims, rows, cell.scroll_from_bottom);
+        let row = shown.start + hit.row as StableRowIndex;
+        let (first, mut lines) = cell.session.get_lines(shown);
+        let at = usize::try_from(row - first).ok()?;
+        link_in(&mut lines, at, hit.col)
+    }
+
     /// Whether the program in the pane under the point `x`, `y` (as
     /// `pointer` takes one) asked for the mouse: a right click there is the
     /// program's, as on the desktop, rather than the platform's own menu.
@@ -2047,6 +2342,23 @@ impl<P: Platform, L: Link> App<P, L> {
             Pdu::PluginFrame(codec::PluginFrame { data }) => {
                 drop(inner);
                 self.plugin_frame(data);
+            }
+            // A bell, or a program asking for a notification (OSC 9, OSC
+            // 777). Every pane on the server pushes its alerts to every
+            // client: a bell is heard from the panes on this page alone, as
+            // a window rings for its own; a notification comes from any
+            // pane, as the desktop shows one from any.
+            Pdu::NotifyAlert(codec::NotifyAlert { pane_id, alert }) => {
+                let wanted = match &alert {
+                    wezterm_term::Alert::Bell => inner.panes.contains_key(&pane_id),
+                    wezterm_term::Alert::ToastNotification { .. } => true,
+                    _ => false,
+                };
+                if wanted {
+                    let host = Arc::clone(&inner.host);
+                    drop(inner);
+                    thinkterm_session::host::SessionEvents::alert(&host.events, pane_id, alert);
+                }
             }
             Pdu::SetClipboard(clip) => {
                 // Every pane on the server pushes to every client. Only a
@@ -5520,6 +5832,27 @@ impl<P: Platform, L: Link> App<P, L> {
         crate::agents::AgentsView { rows, summary, tabs, active: inner.right_panel.clone(), labeled }
     }
 
+    /// What a word about `pane` says of where it is: its place ("Project
+    /// · Thread", as the Agents panel says one), its thread's id, its title
+    /// (its own when this page shows it, else its tab's), and whether an
+    /// agent runs there.
+    pub fn pane_named(&self, pane: PaneId) -> crate::agents::PaneNamed {
+        let inner = self.inner.borrow();
+        let (place, _, thread) = inner.tree.place_of_pane(pane);
+        let title = inner
+            .panes
+            .get(&pane)
+            .map(|cell| crate::navbar::display_title(&cell.title).0)
+            .or_else(|| inner.tree.tab_title_of_pane(pane).map(str::to_string))
+            .unwrap_or_default();
+        crate::agents::PaneNamed {
+            place,
+            thread,
+            title,
+            agent: inner.tree.agent_id(pane).is_some(),
+        }
+    }
+
     /// Every sub-task the program in `pane` reported (`agents::all_subtasks`).
     pub fn subtasks_view(&self, pane: PaneId) -> Vec<crate::agents::AgentSubtask> {
         crate::agents::all_subtasks(&self.inner.borrow().tree, pane)
@@ -8616,6 +8949,11 @@ impl<P: Platform, L: Link> App<P, L> {
             self.plugin_panel_follow_place();
             inner = self.inner.borrow_mut();
         }
+        if inner.search.is_some() {
+            drop(inner);
+            self.search_keep_up();
+            inner = self.inner.borrow_mut();
+        }
         if self.terminal_covered.get() {
             // The chrome around the terminal, a chat over it included, takes
             // the scheme's colour all the same: a scheme that arrives while
@@ -9071,6 +9409,13 @@ impl<P: Platform, L: Link> App<P, L> {
             }
             for (i, line) in lines.iter().enumerate() {
                 let row = first + i as StableRowIndex;
+                // A search's matches, marked as the desktop marks them.
+                let marked = inner
+                    .search
+                    .as_ref()
+                    .filter(|search| search.pane_id == place.pane_id)
+                    .and_then(|search| search.marked(row, line));
+                let line = marked.as_ref().unwrap_or(line);
                 let sel_range = match &selection {
                     Some(sel) => Self::selection_on_row(cols_shown, sel, row, line),
                     None => 0..0,
@@ -9223,6 +9568,36 @@ pub fn grid_for(w: u32, h: u32, cell_w: u32, cell_h: u32) -> Option<(usize, usiz
 #[cfg(test)]
 mod tests {
     use super::grid_for;
+
+    #[test]
+    fn a_tap_opens_a_web_address_whichever_row_of_its_wrap_it_is_on() {
+        use termwiz::cell::CellAttributes;
+        use termwiz::surface::{Line, SEQ_ZERO};
+        let row = |text: &str, wrapped: bool| {
+            let mut line = Line::from_text(text, &CellAttributes::default(), SEQ_ZERO, None);
+            line.set_last_cell_was_wrapped(wrapped, SEQ_ZERO);
+            line
+        };
+        let address = "https://example.com/a/long/path";
+        let mut rows =
+            vec![row("first line", false), row("see https://example.com/a", true), row("/long/path then", false)];
+        assert_eq!(super::link_in(&mut rows.clone(), 1, 8).as_deref(), Some(address));
+        assert_eq!(super::link_in(&mut rows.clone(), 2, 3).as_deref(), Some(address), "its second row too");
+        assert_eq!(super::link_in(&mut rows, 2, 12), None, "the words after it");
+        assert_eq!(super::link_in(&mut [row("x", false)], 3, 0), None, "no such row");
+
+        // A prompt's user@host is no address to mail on a tap; a program's
+        // own link is, and one to a file on the host is not.
+        let mut prompt = vec![row("root@vps.example.com:~$", false)];
+        assert_eq!(super::link_in(&mut prompt, 0, 2), None);
+        let link = |uri: &str| {
+            let mut attrs = CellAttributes::default();
+            attrs.set_hyperlink(Some(std::sync::Arc::new(termwiz::hyperlink::Hyperlink::new(uri))));
+            vec![Line::from_text("here", &attrs, SEQ_ZERO, None)]
+        };
+        assert_eq!(super::link_in(&mut link("mailto:a@example.com"), 0, 1).as_deref(), Some("mailto:a@example.com"));
+        assert_eq!(super::link_in(&mut link("file://host/etc/passwd"), 0, 1), None);
+    }
 
     #[test]
     fn a_page_pane_says_whose_page_it_is_in_the_middle_of_its_rows() {

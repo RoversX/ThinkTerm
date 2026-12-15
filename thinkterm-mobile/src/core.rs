@@ -18,14 +18,14 @@ use crate::{Notify, Published, ViewSet};
 use anyhow::{anyhow, Context, Result};
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thinkterm_font_core::FontShaper as _;
-use thinkterm_font_web::{Face, FontSet};
+use thinkterm_font_web::{Face, FontSet, Style};
 use thinkterm_agent_chat::view::{Chat as ChatModel, PendingSends, ViewChange};
 use thinkterm_agent_chat::{Choice as ChatChoice, Op as ChatOp};
 use thinkterm_render::pipeline::GpuTexture;
@@ -360,6 +360,20 @@ pub enum Cmd {
         y: f64,
         reply: Sender<bool>,
     },
+    LinkAt {
+        x: f64,
+        y: f64,
+        tap: bool,
+        reply: Sender<Option<String>>,
+    },
+    /// Search the pane in front's scrollback; empty ends the search.
+    Search {
+        text: String,
+        case_sensitive: bool,
+    },
+    SearchStep {
+        older: bool,
+    },
     FocusedPane {
         reply: Sender<Option<u32>>,
     },
@@ -644,6 +658,16 @@ struct State {
     agents_server: Option<String>,
     /// The App's views changed since the agents were last looked at.
     agents_dirty: Rc<Cell<bool>>,
+    /// The notifications programs asked for since they were last told
+    /// (`report_notices`): by pane, the title and what was said.
+    notices: Rc<RefCell<Vec<(usize, Option<String>, String)>>>,
+    /// What each pane's program said last, and when (`report_notices`).
+    notices_said: std::collections::HashMap<usize, (String, Instant)>,
+    /// The search as the shell was last told of it (`report_search`).
+    search_told: Option<thinkterm_web::search::SearchStatus>,
+    /// What the search bar looks for while it is open (`Cmd::Search`):
+    /// run again on the pane in front when it has no search of its own.
+    search_wanted: Option<(String, bool)>,
     /// The shell's text input reads the rows: keep them current.
     screen_wanted: bool,
     terminal_covered: bool,
@@ -712,6 +736,8 @@ pub fn run(
             state.pool.run_until_stalled();
             state.report_link();
             state.report_agents();
+            state.report_notices();
+            state.report_search();
             state.publish_chat_owed();
             state.redial_if_due();
             state.chat_redial_if_due();
@@ -792,6 +818,10 @@ impl State {
             agents_waited: std::collections::HashMap::new(),
             agents_server: None,
             agents_dirty: Rc::new(Cell::new(false)),
+            notices: Rc::new(RefCell::new(Vec::new())),
+            notices_said: std::collections::HashMap::new(),
+            search_told: None,
+            search_wanted: None,
             screen_wanted: false,
             terminal_covered: false,
             views_listed: false,
@@ -1029,6 +1059,73 @@ impl State {
             let mut told = self.agent_told(app, row);
             told["state"] = row.state.into();
             self.notify.on_published("agent_finished".into(), told.to_string());
+        }
+    }
+
+    /// How a search of the scrollback stands, told the shell's search bar
+    /// as it changes (`Notify::on_published`, "search": `{"count", "current",
+    /// "searching"}`, or empty once there is none).
+    fn report_search(&mut self) {
+        // The bar still open over a pane with no search: another pane came
+        // to the front, or the connection came back as a new App.
+        if let (Some(app), Some((text, case_sensitive))) = (self.app.as_ref(), self.search_wanted.as_ref()) {
+            if app.search_status().is_none() {
+                app.search(text, *case_sensitive);
+            }
+        }
+        let status = self.app.as_ref().and_then(|app| app.search_status());
+        if status == self.search_told {
+            return;
+        }
+        let said = status.as_ref().map(json).unwrap_or_default();
+        self.search_told = status;
+        self.notify.on_published("search".into(), said);
+    }
+
+    /// The notifications programs asked for (OSC 9, OSC 777), told the
+    /// shell as an agent's word is (`Notify::on_published`,
+    /// "program_notice", the same fields): a banner while the app is in
+    /// front, a notification while it is away (Android's). The newest of
+    /// a pane's alone, and none from a pane an agent runs in: the agent's
+    /// own word says it (`report_agents`), and twice would be noise.
+    fn report_notices(&mut self) {
+        let queued = std::mem::take(&mut *self.notices.borrow_mut());
+        let Some(app) = self.app.clone() else {
+            return;
+        };
+        let mut newest: Vec<(usize, Option<String>, String)> = Vec::new();
+        for notice in queued.into_iter().rev() {
+            if !newest.iter().any(|(pane, ..)| *pane == notice.0) {
+                newest.insert(0, notice);
+            }
+        }
+        for (pane, title, body) in newest {
+            let named = app.pane_named(pane);
+            if named.agent {
+                continue;
+            }
+            let title = title.map(|title| notice_text(&title)).filter(|title| !title.is_empty());
+            let body = notice_text(&body);
+            if title.is_none() && body.is_empty() {
+                continue;
+            }
+            let said = format!("{}\n{body}", title.as_deref().unwrap_or_default());
+            if notice_repeats(&mut self.notices_said, pane, said, Instant::now()) {
+                continue;
+            }
+            let pane = pane as u32;
+            let told = serde_json::json!({
+                "pane": pane,
+                "agent": "",
+                "name": title.unwrap_or_else(|| notice_text(&named.title)),
+                "place": named.place,
+                "thread": named.thread,
+                "detail": body,
+                "chat": false,
+                "card": null,
+                "seen": self.agent_seen(&app, pane),
+            });
+            self.notify.on_published("program_notice".into(), told.to_string());
         }
     }
 
@@ -2086,6 +2183,20 @@ impl State {
             Cmd::MouseGrabbedAt { x, y, reply } => {
                 let _ = reply.send(self.app.as_ref().is_some_and(|app| app.mouse_grabbed_at(x, y)));
             }
+            Cmd::LinkAt { x, y, tap, reply } => {
+                let _ = reply.send(self.app.as_ref().and_then(|app| app.link_at(x, y, tap)));
+            }
+            Cmd::Search { text, case_sensitive } => {
+                if let Some(app) = self.app.clone() {
+                    app.search(&text, case_sensitive);
+                }
+                self.search_wanted = (!text.is_empty()).then_some((text, case_sensitive));
+            }
+            Cmd::SearchStep { older } => {
+                if let Some(app) = self.app.clone() {
+                    app.search_step(older);
+                }
+            }
             Cmd::TextBetween { anchor, head, reply } => {
                 let _ = reply.send(self.app.as_ref().and_then(|app| app.text_between(anchor, head)));
             }
@@ -2433,18 +2544,7 @@ impl State {
             self.pending_sends.clear();
         }
         self.device_id = params.device_id.clone();
-        let mut faces = Vec::new();
-        for path in &params.font_paths {
-            let bytes = std::fs::read(path).with_context(|| format!("reading the font {path}"))?;
-            let name = std::path::Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("font")
-                .to_string();
-            faces.push(Face::new(&name, bytes, 0).with_context(|| name.clone())?);
-        }
-        anyhow::ensure!(!faces.is_empty(), "no fonts given");
-        self.fonts = Some(Rc::new(FontSet::new(faces)?));
+        self.fonts = Some(Rc::new(load_fonts(&params.font_paths)?));
         self.size_pt = params.size_pt;
         self.glyph_platform = Some(Rc::new(GlyphSeams::new(painter)));
         self.ssh = Some(params.ssh.clone());
@@ -3096,7 +3196,27 @@ impl State {
         host.events.set_wake(app.wake());
         {
             let platform = Rc::clone(&app.platform);
-            host.events.set_bell(Rc::new(move |_| platform.bell()));
+            let rang = Cell::new(None::<Instant>);
+            host.events.set_bell(Rc::new(move |_| {
+                let now = Instant::now();
+                if rang.get().is_some_and(|at| now.duration_since(at) < BELL_GAP) {
+                    return;
+                }
+                rang.set(Some(now));
+                platform.bell();
+            }));
+        }
+        {
+            // Inside the App's own call: queued, and told between commands.
+            let notices = Rc::clone(&self.notices);
+            host.events.set_notice(Rc::new(move |pane, title, body| {
+                let mut notices = notices.borrow_mut();
+                // A program saying it over and over fills nothing.
+                if notices.len() >= NOTICES_KEPT {
+                    notices.remove(0);
+                }
+                notices.push((pane, title, body));
+            }));
         }
         {
             let app = Rc::clone(&app);
@@ -3439,6 +3559,111 @@ impl State {
     }
 }
 
+/// The most notifications held between two looks (`report_notices`).
+const NOTICES_KEPT: usize = 16;
+
+/// How long a pane's program has to stay off saying the same words for
+/// them to be told again (`report_notices`).
+const NOTICE_REPEAT_QUIET: Duration = Duration::from_secs(60);
+
+/// The least time between two of the bell's rings: a binary `cat` carries
+/// thousands of bells, each a call to the shell and a buzz.
+const BELL_GAP: Duration = Duration::from_millis(500);
+
+/// Whether `pane`'s program said `said` already, with no more than
+/// `NOTICE_REPEAT_QUIET` between each time: a loop that says "still
+/// building" every few seconds is one banner, one buzz, until it has been
+/// quiet a while. Remembered either way.
+fn notice_repeats(
+    said_before: &mut std::collections::HashMap<usize, (String, Instant)>,
+    pane: usize,
+    said: String,
+    now: Instant,
+) -> bool {
+    let again = said_before
+        .get(&pane)
+        .is_some_and(|(before, at)| *before == said && now.duration_since(*at) < NOTICE_REPEAT_QUIET);
+    said_before.insert(pane, (said, now));
+    again
+}
+
+/// A program's words for a notification, as one line a banner can hold:
+/// its control characters spaces, its runs of space one, and no more than
+/// a few lines' worth.
+fn notice_text(text: &str) -> String {
+    const MOST: usize = 400;
+    let mut out = String::new();
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.chars().count() > MOST {
+            let cut: String = out.chars().take(MOST - 1).collect();
+            return cut + "…";
+        }
+    }
+    out
+}
+
+/// The fonts the terminal is drawn in, from their files: the fallback list
+/// in the order given, and each face's bold and italic files, known by
+/// their names -- `JetBrainsMono-Bold.ttf` is the bold of
+/// `JetBrainsMono-Regular.ttf`. A style whose family has no regular face
+/// here is left out; a style missing is made from the regular face.
+fn load_fonts(paths: &[String]) -> Result<FontSet> {
+    let mut faces = Vec::new();
+    let mut families = Vec::new();
+    let mut styled = Vec::new();
+    for path in paths {
+        let bytes = std::fs::read(path).with_context(|| format!("reading the font {path}"))?;
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("font")
+            .to_string();
+        let face = Face::new(&name, bytes, 0).with_context(|| name.clone())?;
+        let (family, style) = font_style(&name);
+        let family = family.to_string();
+        if style == Style::Regular {
+            families.push(family);
+            faces.push(face);
+        } else {
+            styled.push((family, style, face));
+        }
+    }
+    anyhow::ensure!(!faces.is_empty(), "no fonts given");
+    let styles = styled
+        .into_iter()
+        .filter_map(|(family, style, face)| {
+            let at = families.iter().position(|f| *f == family);
+            if at.is_none() {
+                log::warn!("font {}: no regular face of its family", face.name());
+            }
+            Some((at?, style, face))
+        })
+        .collect();
+    FontSet::with_styles(faces, styles)
+}
+
+/// A font file's family and style, from its name.
+fn font_style(stem: &str) -> (&str, Style) {
+    for (suffix, style) in [
+        ("-BoldItalic", Style::BoldItalic),
+        ("-Bold", Style::Bold),
+        ("-Italic", Style::Italic),
+        ("-Regular", Style::Regular),
+    ] {
+        if let Some(family) = stem.strip_suffix(suffix) {
+            return (family, style);
+        }
+    }
+    (stem, Style::Regular)
+}
+
 fn json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value)
         .unwrap_or_else(|err| format!("{{\"error\":{:?}}}", err.to_string()))
@@ -3485,6 +3710,42 @@ fn stable_identity(device_id: &str) -> (u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_is_one_line_of_reasonable_length() {
+        assert_eq!(notice_text("  Build\tdone\r\n in 3 s \u{7}"), "Build done in 3 s");
+        assert_eq!(notice_text("\u{1b}[31m"), "[31m", "escapes are not run, only said");
+        let long = notice_text(&"word ".repeat(200));
+        assert_eq!(long.chars().count(), 400);
+        assert!(long.ends_with('…'));
+        assert_eq!(notice_text(""), "");
+    }
+
+    #[test]
+    fn font_files_are_sorted_into_faces_and_their_styles() {
+        assert_eq!(font_style("JetBrainsMono-BoldItalic"), ("JetBrainsMono", Style::BoldItalic));
+        assert_eq!(font_style("JetBrainsMono-Bold"), ("JetBrainsMono", Style::Bold));
+        assert_eq!(font_style("JetBrainsMono-Italic"), ("JetBrainsMono", Style::Italic));
+        assert_eq!(font_style("FiraCode-Regular"), ("FiraCode", Style::Regular));
+        assert_eq!(font_style("mono"), ("mono", Style::Regular));
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/fonts/");
+        let names = [
+            "JetBrainsMono-Regular",
+            "SymbolsNerdFontMono-Regular",
+            "JetBrainsMono-Bold",
+            "JetBrainsMono-Italic",
+            "JetBrainsMono-BoldItalic",
+        ];
+        let set = load_fonts(&names.map(|name| format!("{dir}{name}.ttf"))).unwrap();
+        let loaded: Vec<_> = set.faces().iter().map(|f| f.name().to_string()).collect();
+        // The list as given, then each face's three styles in turn: the
+        // files where there are some, made ones for the symbols.
+        assert_eq!(&loaded[..5], &names);
+        assert_eq!(loaded.len(), 2 + 2 * 3);
+        assert!(loaded[5..].iter().all(|n| n.starts_with("SymbolsNerdFontMono-Regular (")));
+        // A style alone is not a face.
+        assert!(load_fonts(&[format!("{dir}JetBrainsMono-Bold.ttf")]).is_err());
+    }
 
     /// Says nothing, and counts `on_change`.
     struct QuietNotify {
@@ -4577,5 +4838,22 @@ mod tests {
         assert_eq!(state.agents_waited, told(&[3, 4]));
         state.forget_agents();
         assert!(state.agents_waited.is_empty(), "another server's are no such");
+    }
+
+    #[test]
+    fn a_programs_notification_said_over_and_over_is_told_once_until_it_is_quiet() {
+        let mut said = std::collections::HashMap::new();
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert!(!notice_repeats(&mut said, 1, "\nstill building".into(), at(0)));
+        assert!(notice_repeats(&mut said, 1, "\nstill building".into(), at(2)));
+        // Said every few seconds, it stays quiet however long it goes on.
+        assert!(notice_repeats(&mut said, 1, "\nstill building".into(), at(50)));
+        assert!(notice_repeats(&mut said, 1, "\nstill building".into(), at(100)));
+        // Other words, or another pane's, are told; so are the same words
+        // after a quiet minute.
+        assert!(!notice_repeats(&mut said, 2, "\nstill building".into(), at(100)));
+        assert!(!notice_repeats(&mut said, 1, "Build\ndone".into(), at(101)));
+        assert!(!notice_repeats(&mut said, 1, "Build\ndone".into(), at(101 + NOTICE_REPEAT_QUIET.as_secs())));
     }
 }

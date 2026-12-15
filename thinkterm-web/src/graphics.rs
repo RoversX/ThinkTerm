@@ -24,6 +24,12 @@ const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const DECODED_BUDGET: usize = 128 * 1024 * 1024;
 /// How many images, decoded or found not to decode, are remembered.
 const MAX_DECODED: usize = 256;
+/// The largest animation that plays, in bytes of RGBA a frame: a 2048 ×
+/// 2048 one. Each of its frames is decoded and uploaded whole, on the
+/// thread that also takes the input; a larger one shows its first frame.
+const MAX_ANIMATED_BYTES: usize = 16 * 1024 * 1024;
+/// The largest animation's file that plays: it is kept while it plays.
+const MAX_ANIMATED_FILE: usize = 32 * 1024 * 1024;
 type ImageKey = [u8; 32];
 
 /// One clock mapping per mux connection. Prefer the least-delayed round trip;
@@ -97,10 +103,10 @@ fn pixels(data: &ImageDataType, frame: u32) -> Option<(u32, u32, &[u8], ImageKey
 /// The pixels of an image that arrived encoded, as one still frame: a PNG,
 /// GIF, JPEG or WebP kept as the program sent it, as the iTerm2 protocol's
 /// are, which the desktop decodes for itself. Other formats are not drawn
-/// here: their decoders would all come into the web page. An animation gives
-/// its first frame, all that is drawn of one here. `None` when it does not
-/// decode, or its header says it would take more than `largest` bytes: then
-/// it is not decoded at all.
+/// here: their decoders would all come into the web page. An animation is
+/// played instead (`Playing`); this is its first frame where it will not
+/// play. `None` when it does not decode, or its header says it would take
+/// more than `largest` bytes: then it is not decoded at all.
 fn decode_encoded(bytes: &[u8], largest: usize) -> Option<ImageDataType> {
     use image::codecs::{gif::GifDecoder, jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder};
     let cursor = std::io::Cursor::new(bytes);
@@ -119,10 +125,22 @@ fn decode_encoded(bytes: &[u8], largest: usize) -> Option<ImageDataType> {
     ))
 }
 
+/// What a decoder of an image of at most `largest` bytes of RGBA may take
+/// in all: an APNG's, the most, keeps the picture twice (as it is and as it
+/// was) and decodes a frame beside them, then turns that into RGBA. A frame
+/// that says it is larger than its picture -- a GIF frame's size is its
+/// own to say -- is refused, not allocated: 64K by 64K pixels is 17 GB,
+/// and failing to get that ends the app.
+fn decode_limits(largest: usize) -> image::Limits {
+    let mut limits = image::Limits::no_limits();
+    limits.max_alloc = Some((largest as u64).saturating_mul(4));
+    limits
+}
+
 /// The first frame `decoder` has, when it is within `largest` bytes both as
 /// it decodes (16 bits a channel takes twice as many) and as RGBA: known
 /// from the header, before any of it is decoded.
-fn still(decoder: impl image::ImageDecoder, largest: usize) -> Option<image::RgbaImage> {
+fn still(mut decoder: impl image::ImageDecoder, largest: usize) -> Option<image::RgbaImage> {
     let (width, height) = decoder.dimensions();
     let size = (width as usize)
         .checked_mul(height as usize)?
@@ -131,11 +149,125 @@ fn still(decoder: impl image::ImageDecoder, largest: usize) -> Option<image::Rgb
         log::info!("not drawing a {width}x{height} image here: too large to decode");
         return None;
     }
+    decoder.set_limits(decode_limits(largest)).ok()?;
     Some(
         image::DynamicImage::from_decoder(decoder)
             .ok()?
             .into_rgba8(),
     )
+}
+
+/// A frame of an animation is on show for its own delay, but one of 10 ms
+/// or less for 100 ms, as browsers show a GIF: they are made for browsers,
+/// and there a delay of 0 is the viewer's choice, not "as fast as it can".
+fn frame_delay(frame: &image::Frame) -> u64 {
+    let (numer, denom) = frame.delay().numer_denom_ms();
+    let ms = u64::from(numer) / u64::from(denom.max(1));
+    if ms <= 10 {
+        100
+    } else {
+        ms
+    }
+}
+
+/// The frames of an animated GIF, APNG or WebP, from its first, each the
+/// whole picture; `None` for any other image, for a file larger than
+/// `MAX_ANIMATED_FILE`, or for one larger than `largest` bytes of RGBA,
+/// known from its header.
+fn animation(encoded: &Rc<[u8]>, largest: usize) -> Option<image::Frames<'static>> {
+    use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+    use image::{AnimationDecoder, ImageDecoder};
+    if encoded.len() > MAX_ANIMATED_FILE {
+        return None;
+    }
+    let fits = |decoder: &dyn ImageDecoder| {
+        let (width, height) = decoder.dimensions();
+        let size = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        (size > 0 && size <= largest && decoder.total_bytes() <= largest as u64).then_some(())
+    };
+    let cursor = std::io::Cursor::new(Rc::clone(encoded));
+    match image::guess_format(encoded).ok()? {
+        image::ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(cursor).ok()?;
+            fits(&decoder)?;
+            decoder.set_limits(decode_limits(largest)).ok()?;
+            Some(decoder.into_frames())
+        }
+        image::ImageFormat::Png => {
+            let mut decoder = PngDecoder::new(cursor).ok()?;
+            if !decoder.is_apng().ok()? {
+                return None;
+            }
+            fits(&decoder)?;
+            decoder.set_limits(decode_limits(largest)).ok()?;
+            Some(decoder.apng().ok()?.into_frames())
+        }
+        image::ImageFormat::WebP => {
+            let mut decoder = WebPDecoder::new(cursor).ok()?;
+            if !decoder.has_animation() {
+                return None;
+            }
+            fits(&decoder)?;
+            decoder.set_limits(decode_limits(largest)).ok()?;
+            Some(decoder.into_frames())
+        }
+        _ => None,
+    }
+}
+
+/// An animation that arrived encoded, playing: decoded a frame at a time as
+/// it is shown, as a video is, rather than whole -- a GIF of a few seconds
+/// is tens of megabytes of frames, and only one is ever on screen. Round
+/// and round, as the desktop plays one, from when it is first drawn.
+struct Playing {
+    encoded: Rc<[u8]>,
+    frames: image::Frames<'static>,
+    /// The frames shown so far, all told: a new number is a new picture
+    /// for the texture to take.
+    count: u32,
+    /// Frames shown since the animation last began again. One frame, round
+    /// and round, is a still picture, and stops.
+    in_round: u32,
+    /// When the frame on show came up, on the clock `Graphics::begin_frame`
+    /// is given, and how long it stays.
+    since: u64,
+    delay: u64,
+}
+
+impl Playing {
+    /// The next frame, and its delay; the first again after the last.
+    /// `None` when it stops: one frame, or one that does not decode.
+    fn next(&mut self, largest: usize) -> Option<(image::RgbaImage, u64)> {
+        let frame = match self.frames.next() {
+            Some(frame) => frame.ok()?,
+            None => {
+                if self.in_round <= 1 {
+                    return None;
+                }
+                self.in_round = 0;
+                self.frames = animation(&self.encoded, largest)?;
+                self.frames.next()?.ok()?
+            }
+        };
+        self.in_round += 1;
+        let delay = frame_delay(&frame);
+        Some((frame.into_buffer(), delay))
+    }
+}
+
+/// One frame's pixels, under a key of its own: the image's, told apart by
+/// the number of the frame.
+fn frame_pixels(image: ImageKey, count: u32, frame: image::RgbaImage) -> ImageDataType {
+    let mut hash = image;
+    let tail: [u8; 4] = hash[28..].try_into().expect("four bytes");
+    hash[28..].copy_from_slice(&(u32::from_le_bytes(tail) ^ count).to_le_bytes());
+    let (width, height) = frame.dimensions();
+    ImageDataType::Rgba8 {
+        data: frame.into_vec(),
+        width,
+        height,
+        hash,
+    }
 }
 
 /// Pixels this side decoded from the images on screen that arrived encoded,
@@ -150,10 +282,18 @@ struct DecodedImages {
     budget: usize,
     most: usize,
     largest: usize,
+    /// The largest frame an animation plays at (`MAX_ANIMATED_BYTES`).
+    animated: usize,
+    /// The frame's time, on the animations' clock.
+    now: u64,
+    /// When the next frame of an animation drawn in the last frame is due.
+    next_due: Option<u64>,
 }
 
 struct DecodedImage {
+    /// A still picture, or the frame on show of a `playing` one.
     pixels: Option<Rc<ImageDataType>>,
+    playing: Option<Playing>,
     bytes: usize,
     generation: u64,
     used: u64,
@@ -175,6 +315,61 @@ impl DecodedImages {
             budget,
             most,
             largest,
+            animated: largest.min(MAX_ANIMATED_BYTES),
+            now: 0,
+            next_due: None,
+        }
+    }
+
+    /// The number of the frame of `data` to draw now, when it is an
+    /// animation that arrived encoded and is playing: the next one once the
+    /// one on show has had its time, never more than one a frame. 0 for
+    /// anything else.
+    fn advance(&mut self, data: &ImageData) -> u32 {
+        let (now, largest) = (self.now, self.animated);
+        let Some(entry) = self.entries.get_mut(&data.hash()) else {
+            return 0;
+        };
+        if entry.generation != data.generation() {
+            return 0;
+        }
+        let Some(playing) = entry.playing.as_mut() else {
+            return 0;
+        };
+        // Drawn from its texture, a still lets its pixels go; an animation
+        // keeps its place in the file, or it would start again each time.
+        self.clock += 1;
+        entry.used = self.clock;
+        entry.seen = true;
+        // A clock set back, as a new connection's is, starts the frame
+        // again rather than holding it until the old time comes round.
+        if now < playing.since {
+            playing.since = now;
+        }
+        if now < playing.since.saturating_add(playing.delay) {
+            return playing.count;
+        }
+        match playing.next(largest) {
+            Some((frame, delay)) => {
+                playing.count = playing.count.wrapping_add(1);
+                playing.since = now;
+                playing.delay = delay;
+                entry.pixels = Some(Rc::new(frame_pixels(data.hash(), playing.count, frame)));
+                playing.count
+            }
+            None => {
+                // Stopped where it is: the frame on show stays; the file
+                // and the decoder go.
+                let count = playing.count;
+                entry.playing = None;
+                let held = match entry.pixels.as_deref() {
+                    Some(ImageDataType::Rgba8 { data, .. }) => data.len(),
+                    _ => 0,
+                };
+                self.bytes -= entry.bytes - held;
+                entry.bytes = held;
+                count
+            }
         }
     }
 
@@ -202,32 +397,67 @@ impl DecodedImages {
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.bytes;
         }
-        let pixels = encoded
-            .and_then(|bytes| decode_encoded(&bytes, self.largest))
-            .map(Rc::new);
-        let bytes = match pixels.as_deref() {
+        let (largest, animated, now) = (self.largest, self.animated, self.now);
+        let decoded = encoded.map(Rc::<[u8]>::from).and_then(|bytes| {
+            // An animation that does not decode as one, or is too large to
+            // play, is drawn as the still it may yet be, as the desktop
+            // draws one.
+            if let Some(mut frames) = animation(&bytes, animated) {
+                if let Some(Ok(first)) = frames.next() {
+                    let delay = frame_delay(&first);
+                    let pixels = Rc::new(frame_pixels(key, 0, first.into_buffer()));
+                    let playing = Playing {
+                        encoded: bytes,
+                        frames,
+                        count: 0,
+                        in_round: 1,
+                        since: now,
+                        delay,
+                    };
+                    return Some((pixels, Some(playing)));
+                }
+            }
+            decode_encoded(&bytes, largest).map(|still| (Rc::new(still), None))
+        });
+        let (pixels, mut playing) = match decoded {
+            Some((pixels, playing)) => (Some(pixels), playing),
+            None => (None, None),
+        };
+        let still_bytes = match pixels.as_deref() {
             Some(ImageDataType::Rgba8 { data, .. }) => data.len(),
             _ => 0,
         };
-        // Let the least recently used go until this one fits.
-        while !self.entries.is_empty()
-            && (self.bytes + bytes > self.budget || self.entries.len() >= self.most)
-        {
+        // Playing, it holds its file and the decoder's own picture too.
+        let mut bytes = still_bytes + playing.as_ref().map_or(0, |play| play.encoded.len() + still_bytes);
+        // Let the least recently used go until this one fits -- but none
+        // drawn in this frame: two that do not fit together would push each
+        // other out every frame, each starting again from its first.
+        while self.bytes + bytes > self.budget || self.entries.len() >= self.most {
             let oldest = self
                 .entries
                 .iter()
+                .filter(|(_, entry)| !entry.seen)
                 .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| *key)
-                .expect("not empty");
+                .map(|(key, _)| *key);
+            let Some(oldest) = oldest else {
+                break;
+            };
             if let Some(entry) = self.entries.remove(&oldest) {
                 self.bytes -= entry.bytes;
             }
+        }
+        // Still too much beside what this frame draws: this one is shown
+        // still, its first frame.
+        if playing.is_some() && self.bytes + bytes > self.budget {
+            playing = None;
+            bytes = still_bytes;
         }
         self.bytes += bytes;
         self.entries.insert(
             key,
             DecodedImage {
                 pixels: pixels.clone(),
+                playing,
                 bytes,
                 generation,
                 used: self.clock,
@@ -247,17 +477,24 @@ impl DecodedImages {
         }
     }
 
-    /// At a frame's end: lets go of the images it did not draw.
+    /// At a frame's end: lets go of the images it did not draw, and notes
+    /// when the animations it did draw next change.
     fn sweep(&mut self) {
         let bytes = &mut self.bytes;
+        let mut next_due: Option<u64> = None;
         self.entries.retain(|_, entry| {
             if !entry.seen {
                 *bytes -= entry.bytes;
                 return false;
             }
             entry.seen = false;
+            if let Some(playing) = &entry.playing {
+                let due = playing.since.saturating_add(playing.delay);
+                next_due = Some(next_due.map_or(due, |next| next.min(due)));
+            }
             true
         });
+        self.next_due = next_due;
     }
 }
 
@@ -534,11 +771,13 @@ impl Graphics {
                 }
                 selection.sample?.next_at_ms
             })
+            .chain(self.decoded.next_due)
             .min()
     }
 
     pub fn begin_frame(&mut self, animation_now: u64) {
         self.animation_now = animation_now;
+        self.decoded.now = animation_now;
         for selection in self.selections.values_mut() {
             selection.sample = None;
         }
@@ -725,9 +964,12 @@ impl Graphics {
         }
         let decoded = self.decoded.get(data);
         let payload = data.data();
-        let Some((source_width, source_height, pixels, content)) =
-            pixels(decoded.as_deref().unwrap_or(&payload), frame)
-        else {
+        // What this side decoded is the frame on show, whichever it is.
+        let source = match decoded.as_deref() {
+            Some(decoded) => pixels(decoded, 0),
+            None => pixels(&payload, frame),
+        };
+        let Some((source_width, source_height, pixels, content)) = source else {
             return Ok(false);
         };
         if upload[2] > source_width || upload[3] > source_height {
@@ -1011,7 +1253,10 @@ impl Graphics {
                     (id, sample.frame)
                 })
         });
-        let frame = selected.map_or(0, |(_, frame)| frame);
+        let frame = match selected {
+            Some((_, frame)) => frame,
+            None => self.decoded.advance(image),
+        };
 
         let key = TextureKey {
             image: image.hash(),
@@ -1508,7 +1753,9 @@ mod tests {
         let (a, b, c) = (encoded(png(2, 2)), encoded(png(2, 1)), encoded(png(1, 2)));
         decoded.get(&a).unwrap();
         decoded.get(&b).unwrap();
-        // Drawn from its texture: only its size is asked for.
+        decoded.sweep();
+        // The next frame: drawn from its texture, only its size is asked
+        // for; b not drawn yet when c comes.
         decoded.touch(&a.hash());
         decoded.get(&c).unwrap();
         assert!(decoded.entries.contains_key(&a.hash()));
@@ -1518,6 +1765,52 @@ mod tests {
         );
         assert!(decoded.entries.contains_key(&c.hash()));
         assert_eq!(decoded.bytes, 16 + 8);
+    }
+
+    #[test]
+    fn images_drawn_together_past_the_budget_do_not_push_each_other_out() {
+        // Room for one 2 × 2 picture (16 bytes); a frame draws two.
+        let mut decoded = DecodedImages::with_limits(16, 8, 1024);
+        let (a, b) = (encoded(png(2, 2)), encoded(png(2, 2).into_iter().chain([0]).collect()));
+        for _ in 0..3 {
+            decoded.get(&a).unwrap();
+            decoded.get(&b).unwrap();
+            decoded.sweep();
+        }
+        assert_eq!(decoded.entries.len(), 2, "both kept, neither decoded again");
+        assert_eq!(decoded.bytes, 32);
+    }
+
+    #[test]
+    fn an_animation_past_the_budget_beside_one_drawn_is_shown_still() {
+        let first = gif(&[(RED, 100), (GREEN, 100)]);
+        // Room for the first one playing, not for a second beside it.
+        let room = first.len() + 2 * 2 * 2 * 4;
+        let mut decoded = DecodedImages::with_limits(room, 8, 1024);
+        let (a, b) = (encoded(first), encoded(gif(&[(BLUE, 100), (GREEN, 100)])));
+        assert_eq!(shown(&mut decoded, &a), RED);
+        assert_eq!(shown(&mut decoded, &b), BLUE);
+        assert!(decoded.entries[&a.hash()].playing.is_some());
+        assert!(decoded.entries[&b.hash()].playing.is_none(), "its first frame, still");
+    }
+
+    #[test]
+    fn a_gif_frame_larger_than_its_picture_is_refused_not_allocated() {
+        // A 2 × 2 GIF whose second frame says it is 65535 × 65535.
+        let mut file = gif(&[(RED, 100), (GREEN, 100)]);
+        let descriptors: Vec<usize> = (0..file.len() - 9)
+            .filter(|&at| file[at] == 0x2c && file[at + 5..at + 9] == [2, 0, 2, 0])
+            .collect();
+        let second = *descriptors.get(1).expect("two frames");
+        file[second + 5..second + 9].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        let mut decoded = DecodedImages::default();
+        let data = encoded(file);
+        assert_eq!(shown(&mut decoded, &data), RED);
+        decoded.sweep();
+        decoded.now = 100;
+        // It stops at the frame it has; the app goes on.
+        decoded.advance(&data);
+        assert_eq!(shown(&mut decoded, &data), RED);
     }
 
     #[test]
@@ -1537,6 +1830,154 @@ mod tests {
         decoded.sweep();
         assert!(decoded.entries.is_empty());
         assert_eq!(decoded.bytes, 0);
+    }
+
+    /// A looping GIF of `frames`, each a whole 2 × 2 picture of one colour
+    /// shown for its delay in milliseconds.
+    fn gif(frames: &[([u8; 4], u32)]) -> Vec<u8> {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            for &(colour, delay) in frames {
+                let buffer = image::RgbaImage::from_pixel(2, 2, image::Rgba(colour));
+                let delay = image::Delay::from_numer_denom_ms(delay, 1);
+                encoder.encode_frame(image::Frame::from_parts(buffer, 0, 0, delay)).unwrap();
+            }
+        }
+        bytes
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    /// The colour of the first pixel of what `decoded` holds for `data`.
+    fn shown(decoded: &mut DecodedImages, data: &ImageData) -> [u8; 4] {
+        let image = decoded.get(data).expect("decoded");
+        let (_, _, rgba, _) = pixels(&image, 0).expect("drawable");
+        rgba[..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn a_gif_plays_each_frame_for_its_delay_and_round_again() {
+        let mut decoded = DecodedImages::default();
+        decoded.now = 1000;
+        let data = encoded(gif(&[(RED, 200), (GREEN, 50), (BLUE, 0)]));
+        assert_eq!(shown(&mut decoded, &data), RED);
+        assert_eq!(decoded.advance(&data), 0, "not yet");
+        decoded.sweep();
+        assert_eq!(decoded.next_due, Some(1200));
+        decoded.now = 1200;
+        assert_eq!(decoded.advance(&data), 1);
+        assert_eq!(decoded.advance(&data), 1, "one frame a frame");
+        assert_eq!(shown(&mut decoded, &data), GREEN);
+        decoded.sweep();
+        assert_eq!(decoded.next_due, Some(1250));
+        decoded.now = 1250;
+        assert_eq!(decoded.advance(&data), 2);
+        assert_eq!(shown(&mut decoded, &data), BLUE);
+        decoded.sweep();
+        // A delay of 0 is a browser's 100 ms.
+        assert_eq!(decoded.next_due, Some(1350));
+        // Late, as a phone in a pocket is: the next frame, from now.
+        decoded.now = 9000;
+        assert_eq!(decoded.advance(&data), 3);
+        assert_eq!(shown(&mut decoded, &data), RED, "round again");
+        decoded.sweep();
+        assert_eq!(decoded.next_due, Some(9200));
+        // Each frame is a picture of its own to the textures.
+        let first = decoded.get(&data).unwrap();
+        decoded.now = 9200;
+        decoded.advance(&data);
+        let second = decoded.get(&data).unwrap();
+        assert_ne!(pixels(&first, 0).unwrap().3, pixels(&second, 0).unwrap().3);
+    }
+
+    #[test]
+    fn a_playing_gif_holds_one_frame_not_all_of_them() {
+        let mut decoded = DecodedImages::default();
+        let file = gif(&[(RED, 100), (GREEN, 100), (BLUE, 100)]);
+        let size = file.len();
+        let data = encoded(file);
+        decoded.get(&data).unwrap();
+        // The file, the frame on show and the decoder's own picture.
+        assert_eq!(decoded.bytes, size + 2 * 2 * 2 * 4);
+    }
+
+    #[test]
+    fn a_gif_drawn_from_its_texture_keeps_its_place() {
+        let mut decoded = DecodedImages::default();
+        let data = encoded(gif(&[(RED, 100), (GREEN, 100)]));
+        decoded.get(&data).unwrap();
+        decoded.sweep();
+        decoded.now = 100;
+        assert_eq!(decoded.advance(&data), 1);
+        decoded.sweep();
+        // Frames that only ask which frame it is, the texture holding it.
+        decoded.now = 150;
+        assert_eq!(decoded.advance(&data), 1);
+        decoded.sweep();
+        decoded.now = 200;
+        assert_eq!(decoded.advance(&data), 2, "played on, not begun again");
+        // Not drawn at all, it goes, and schedules nothing.
+        decoded.sweep();
+        decoded.sweep();
+        assert!(decoded.entries.is_empty());
+        assert_eq!(decoded.next_due, None);
+    }
+
+    #[test]
+    fn a_gif_of_one_frame_stops_after_it() {
+        let mut decoded = DecodedImages::default();
+        let data = encoded(gif(&[(GREEN, 100)]));
+        assert_eq!(shown(&mut decoded, &data), GREEN);
+        decoded.now = 100;
+        assert_eq!(decoded.advance(&data), 0);
+        assert_eq!(shown(&mut decoded, &data), GREEN);
+        decoded.sweep();
+        assert_eq!(decoded.next_due, None, "nothing more to draw");
+        // Stopped, it keeps its frame and lets the file go.
+        assert_eq!(decoded.bytes, 2 * 2 * 4);
+    }
+
+    #[test]
+    fn a_large_animation_shows_its_first_frame_and_does_not_play() {
+        assert_eq!(DecodedImages::default().animated, MAX_ANIMATED_BYTES);
+        // 2 x 2 is 16 bytes a frame: past an animation's 8, within a
+        // still's.
+        let mut decoded = DecodedImages::default();
+        decoded.animated = 8;
+        let data = encoded(gif(&[(RED, 100), (GREEN, 100)]));
+        assert_eq!(shown(&mut decoded, &data), RED);
+        decoded.now = 1000;
+        assert_eq!(decoded.advance(&data), 0, "a still");
+        decoded.sweep();
+        assert_eq!(decoded.next_due, None);
+        assert_eq!(decoded.bytes, 2 * 2 * 4);
+    }
+
+    #[test]
+    fn a_clock_set_back_starts_the_frame_again() {
+        let mut decoded = DecodedImages::default();
+        decoded.now = 50_000;
+        let data = encoded(gif(&[(RED, 100), (GREEN, 100)]));
+        decoded.get(&data).unwrap();
+        // A new connection's clock starts near nothing.
+        decoded.now = 10;
+        assert_eq!(decoded.advance(&data), 0);
+        decoded.sweep();
+        assert_eq!(decoded.next_due, Some(110));
+        decoded.now = 110;
+        assert_eq!(decoded.advance(&data), 1);
+    }
+
+    #[test]
+    fn an_animation_too_large_is_not_decoded() {
+        // 2 × 2 is 16 bytes a frame: past a limit of 8, from its header.
+        let mut decoded = DecodedImages::with_limits(1024, 8, 8);
+        assert!(decoded.get(&encoded(gif(&[(RED, 100), (GREEN, 100)]))).is_none());
     }
 
     #[test]
