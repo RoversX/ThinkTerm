@@ -438,6 +438,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             try? FileManager.default.removeItem(at: upload.file.deletingLastPathComponent())
         }
         detach()
+        installAwake(false)
         core.disconnect()
         core.shutdown()
     }
@@ -802,6 +803,70 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         core.search(text: "", caseSensitive: false)
     }
 
+    // MARK: ThinkTerm on the host
+
+    /// ThinkTerm's install on the host from here, or its update to this
+    /// app's release, as the core tells it (`onPublished`'s
+    /// "host_install"): the connection page shows it (`InstallCard`) in
+    /// place of its card. Nil when there is none.
+    @Published private(set) var install: HostInstall?
+    /// The job whose end has already dialled again.
+    private var installDialled: UInt64 = 0
+    /// While one runs, the app keeps running a while in the background: a
+    /// host left half changed is worse than a phone that stayed awake.
+    private var installTask: UIBackgroundTaskIdentifier = .invalid
+
+    /// Install ThinkTerm on the host, which has none, or (`update`) bring
+    /// its older one to this app's release. A build with no release of
+    /// its own (Xcode's, 0.0.0) is told so by the core.
+    func installStart(update: Bool) {
+        core.hostInstall(update: update, version: About.version)
+    }
+
+    func installAnswer(go: Bool) {
+        let source = install?.chosenSource(settings.downloadSource) ?? "auto"
+        core.hostInstallAnswer(go: go, source: source, keepSessions: settings.keepSessionsOnUpdate)
+    }
+
+    func installRestart(_ restart: Bool) {
+        core.hostInstallRestart(restart: restart)
+    }
+
+    func installClose() {
+        install = nil
+        installAwake(false)
+        core.hostInstallClose()
+    }
+
+    private func installIs(_ told: HostInstall?) {
+        if install != told { install = told }
+        installAwake(told != nil && told?.done == nil)
+        // Done, and the host now answers with this release: connect, once.
+        guard let told, told.reconnects, installDialled != told.id else { return }
+        installDialled = told.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.install?.id == told.id else { return }
+            self.installClose()
+            self.connect()
+        }
+    }
+
+    private func installAwake(_ awake: Bool) {
+        if awake, installTask == .invalid {
+            // Its time up, the task ends whether or not this model is still
+            // here to end it: one left open, iOS ends the app.
+            var task = UIBackgroundTaskIdentifier.invalid
+            task = UIApplication.shared.beginBackgroundTask(withName: "thinkterm-install") { [weak self] in
+                UIApplication.shared.endBackgroundTask(task)
+                if self?.installTask == task { self?.installTask = .invalid }
+            }
+            installTask = task
+        } else if !awake, installTask != .invalid {
+            UIApplication.shared.endBackgroundTask(installTask)
+            installTask = .invalid
+        }
+    }
+
     func wheel(at point: CGPoint, lines: Double) {
         core.wheel(x: point.x, y: point.y, lines: lines)
     }
@@ -1164,6 +1229,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             // while the app is in front. Away, the app hears nothing.
             guard let told = ViewJSON.decode(AgentTold.self, value) else { return }
             DispatchQueue.main.async { AgentBanners.shared.post(told, kind: .notice, from: self) }
+        case "host_install":
+            let told = value.isEmpty ? nil : ViewJSON.decode(HostInstall.self, value)
+            DispatchQueue.main.async { self.installIs(told) }
         default:
             return
         }

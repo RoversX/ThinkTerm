@@ -146,6 +146,13 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     /// The notification that keeps connections up (`ConnectionService`) was
     /// asked leave to show once already.
     var notificationsAsked by pref("conn.notificationsasked", false)
+    /// Where a host's install of ThinkTerm from here downloads the release
+    /// from: "auto", "direct" or a mirror's host, as the desktop's setting
+    /// of the same name (`InstallCard`).
+    var downloadSource by pref("install.source", "auto")
+    /// A host's update from here hands the running server's sessions to
+    /// the new version rather than ask to stop it, as on the desktop.
+    var keepSessionsOnUpdate by pref("install.keepsessions", true)
 
     // MARK: diagnostics
 

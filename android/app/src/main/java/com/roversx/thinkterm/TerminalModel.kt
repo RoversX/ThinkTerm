@@ -933,6 +933,53 @@ class TerminalModel(
         findSearching = told?.optBoolean("searching") ?: false
     }
 
+    // MARK: ThinkTerm on the host
+
+    /// ThinkTerm's install on the host from here, or its update to this
+    /// app's release, as the core tells it (`onPublished`'s
+    /// "host_install"): the connection page shows it (`InstallCard`) in
+    /// place of its card. Null when there is none.
+    var install by mutableStateOf<HostInstall?>(null)
+        private set
+    /// The job whose end has already dialled again.
+    private var installDialled = 0L
+
+    /// This app's version: the release the host is brought to.
+    private val appVersion: String by lazy {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "dev"
+    }
+
+    /// Install ThinkTerm on the host, which has none, or (`update`) bring
+    /// its older one to this app's release.
+    fun installStart(update: Boolean) = core.hostInstall(update, appVersion)
+
+    fun installAnswer(go: Boolean) {
+        val source = install?.chosenSource(settings.downloadSource) ?: "auto"
+        core.hostInstallAnswer(go, source, settings.keepSessionsOnUpdate)
+    }
+
+    fun installRestart(restart: Boolean) = core.hostInstallRestart(restart)
+
+    fun installClose() {
+        install = null
+        core.hostInstallClose()
+    }
+
+    private fun installIs(json: String) {
+        val told = HostInstall.of(json)
+        install = told
+        // Done, and the host now answers with this release: connect, once.
+        if (told != null && told.reconnects && installDialled != told.id) {
+            installDialled = told.id
+            main.postDelayed({
+                if (install?.id == told.id) {
+                    installClose()
+                    connect()
+                }
+            }, 1200)
+        }
+    }
+
     /// The chip's Open: its link, and the chip put away with any selection
     /// it stood over.
     fun openLinkFromMenu() {
@@ -1942,6 +1989,7 @@ class TerminalModel(
                     AgentBanners.resumed(host, value)
                 }
                 "search" -> main.post { searchIs(value) }
+                "host_install" -> main.post { installIs(value) }
                 // A program asked for a notification (OSC 9, OSC 777): one
                 // while the app is away, a banner while it is in front.
                 "program_notice" -> main.post {

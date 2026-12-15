@@ -1075,6 +1075,140 @@ pub fn spawn(params: SshParams, deliver: Box<dyn Fn(Net) + Send>) -> UnboundedSe
     out_tx
 }
 
+/// Install ThinkTerm on the host, or bring its own to the app's release
+/// (`install`), on a session of its own, on a thread of its own, as the
+/// desktop opens one for it: what the job says goes to `tell`, the
+/// person's answers come through the sender returned. Dropping it ends
+/// the job where it may still be stopped.
+pub fn spawn_install(
+    params: SshParams,
+    job: crate::install::Job,
+    tell: Box<dyn Fn(crate::install::Event) + Send>,
+) -> UnboundedSender<crate::install::Reply> {
+    let (reply_tx, mut replies) = unbounded_channel();
+    std::thread::Builder::new()
+        .name("thinkterm-install".into())
+        .spawn(move || {
+            let done = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime.block_on(async {
+                    // A key to approve, or any other question of the
+                    // connection's, ends it: the host was reached before.
+                    let connect = async { signed_in(&params, &|_: Net| {}).await.map(Remote) };
+                    crate::install::run(job, &crate::install::Https, connect, &mut replies, &*tell).await
+                }),
+                Err(err) => {
+                    tell(crate::install::Event::Line(format!("tokio runtime: {err}")));
+                    crate::install::Done::Failed(crate::install::Why::Error)
+                }
+            };
+            tell(crate::install::Event::Done(done));
+        })
+        .expect("spawning the install thread");
+    reply_tx
+}
+
+/// The host, signed in to, for the install's commands.
+struct Remote(SignedIn);
+
+/// The longest the host's installer may say nothing: it prints its
+/// download's progress every two seconds, and unpacking is quick.
+const INSTALL_QUIET: Duration = Duration::from_secs(10 * 60);
+
+/// After the exit status, the rest of the output is waited for this long.
+const AFTER_EXIT: Duration = Duration::from_secs(5);
+
+/// A line of the host's longer than this is given in pieces.
+const INSTALL_LINE: usize = 16 * 1024;
+
+/// The whole lines in `pending`, each without its newline, given to
+/// `line`; a line too long for `INSTALL_LINE` in pieces. What is left is
+/// the start of the next.
+fn take_lines(pending: &mut Vec<u8>, line: &mut dyn FnMut(String)) {
+    while let Some(end) = pending
+        .iter()
+        .take(INSTALL_LINE)
+        .position(|&b| b == b'\n')
+        .or((pending.len() >= INSTALL_LINE).then_some(INSTALL_LINE - 1))
+    {
+        let rest = pending.split_off(end + 1);
+        let whole = pending.strip_suffix(b"\n").unwrap_or(pending);
+        line(String::from_utf8_lossy(whole).into_owned());
+        *pending = rest;
+    }
+}
+
+impl crate::install::Host for Remote {
+    async fn capture(&self, command: &str) -> Result<String> {
+        let out = output(&self.0.session, command.to_string(), 64 << 10).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    async fn relay(&self, command: &str, input: Vec<u8>, line: &mut dyn FnMut(String)) -> Result<Option<u32>> {
+        let channel = bounded("opening a channel", self.0.session.channel_open_session()).await?;
+        bounded("exec", channel.exec(true, command)).await?;
+        let (mut reader, writer) = channel.split();
+        // The input goes while the output is read; it stays open until the
+        // command has ended, which reads it by exact lengths.
+        let send = async {
+            if !input.is_empty() {
+                writer.data(&input[..]).await.context("sending the installer over SSH")?;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        let read = async {
+            let (mut out, mut err, mut status) = (Vec::new(), Vec::new(), None);
+            loop {
+                let wait = if status.is_some() { AFTER_EXIT } else { INSTALL_QUIET };
+                match tokio::time::timeout(wait, reader.wait()).await {
+                    Ok(Some(ChannelMsg::Data { data })) => {
+                        out.extend_from_slice(&data);
+                        take_lines(&mut out, line);
+                    }
+                    Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                        err.extend_from_slice(&data);
+                        take_lines(&mut err, line);
+                    }
+                    Ok(Some(ChannelMsg::ExitStatus { exit_status })) => status = Some(exit_status),
+                    Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
+                    Ok(Some(_)) => {}
+                    Err(_) if status.is_some() => break,
+                    Err(_) => anyhow::bail!("the host said nothing for {} minutes", INSTALL_QUIET.as_secs() / 60),
+                }
+            }
+            for rest in [out, err] {
+                if !rest.is_empty() {
+                    line(String::from_utf8_lossy(&rest).into_owned());
+                }
+            }
+            Ok(status)
+        };
+        // Done once the reading is: input the command never took leaves the
+        // sending parked on a window that does not open again (it stopped
+        // reading, or the link died), and nothing else wakes it.
+        let (sent, read) = {
+            tokio::pin!(send, read);
+            let mut sent = None;
+            loop {
+                tokio::select! {
+                    result = &mut send, if sent.is_none() => sent = Some(result),
+                    result = &mut read => break (sent, result),
+                }
+            }
+        };
+        let _ = writer.close().await;
+        // Ended with a status, that is what it says, all of its input taken
+        // in or not: a command that stops early (a host it does not run on)
+        // reads no more, and the input's failing to go is no news.
+        match read? {
+            Some(status) => Ok(Some(status)),
+            None => match sent {
+                Some(sent) => sent.map(|()| None),
+                None => Err(anyhow!("the host stopped taking the installer")),
+            },
+        }
+    }
+}
+
 /// How long any one step of the handshake may take. The transport's
 /// own keepalive only starts once the login is through, so until then
 /// this is the only thing that ends a server that stops answering.
@@ -1381,11 +1515,20 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
     Ok(session)
 }
 
-async fn run(
-    params: SshParams,
-    mut out_rx: UnboundedReceiver<Out>,
-    deliver: &dyn Fn(Net),
-) -> Result<String> {
+/// A session signed in to the host, and what it took to reach it.
+struct SignedIn {
+    session: client::Handle<HostKeyCheck>,
+    /// The jump host's session it runs through, held as long as it.
+    _through: Option<Arc<client::Handle<HostKeyCheck>>>,
+    /// The other address of the host's it went through, as a person
+    /// writes it (`addresses`).
+    via: Option<String>,
+}
+
+/// Reach the host and sign in, as every connection to it is made: through
+/// the app's tailnet, its jump host or the system's network, each of its
+/// addresses raced, its key held to the one seen before.
+async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn> {
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: (params.keepalive_secs > 0).then(|| Duration::from_secs(params.keepalive_secs)),
@@ -1490,6 +1633,15 @@ async fn run(
         addresses::remember_reached(&own.0, own.1, &way, &address);
     }
     let via = (address != own).then(|| addresses::shown(&address, params.port));
+    Ok(SignedIn { session, _through, via })
+}
+
+async fn run(
+    params: SshParams,
+    mut out_rx: UnboundedReceiver<Out>,
+    deliver: &dyn Fn(Net),
+) -> Result<String> {
+    let SignedIn { session, _through, via } = signed_in(&params, deliver).await?;
 
     let mut channel = bounded("opening a session channel", session.channel_open_session()).await?;
     // The CLI's path, when found, runs the chat's bridge too.
@@ -2776,5 +2928,132 @@ mod post_quantum_tests {
             log.contains("kex: algorithm: mlkem768x25519-sha256"),
             "{log}"
         );
+    }
+}
+
+/// The install's commands on a real sshd: what they print, line by line,
+/// and how they end, their input held open as the installer's is. Only
+/// harmless commands run; the installer itself never does here.
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use crate::install::Host;
+    use std::process::Command;
+
+    fn sshd_binary() -> Option<&'static str> {
+        ["/usr/sbin/sshd", "/usr/bin/sshd"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+    }
+
+    /// A signed-in session to a test sshd of this user's, and the sshd.
+    async fn reached(dir: &std::path::Path) -> Option<(Remote, TestSshd)> {
+        let sshd = sshd_binary()?;
+        let path = |name: &str| dir.join(name);
+        for key in ["host_key", "user_key"] {
+            let made = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(path(key)).status().unwrap();
+            assert!(made.success());
+        }
+        let listed = Command::new("ssh-keygen").args(["-l", "-E", "sha256", "-f"]).arg(path("host_key.pub")).output().unwrap();
+        let fingerprint = String::from_utf8(listed.stdout).unwrap().split_whitespace().nth(1).unwrap().to_string();
+        std::fs::copy(path("user_key.pub"), path("authorized_keys")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(
+            path("sshd_config"),
+            format!(
+                "ListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\n\
+                 AuthenticationMethods publickey\nUsePAM no\nStrictModes no\nPrintMotd no\n",
+                path("host_key").display(),
+                path("authorized_keys").display(),
+                path("sshd.pid").display(),
+            ),
+        )
+        .unwrap();
+        let server = TestSshd(
+            Command::new(sshd)
+                .args(["-D", "-e", "-p", &port.to_string(), "-f"])
+                .arg(path("sshd_config"))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap().trim().to_string();
+        let params = SshParams {
+            request_id: "install".into(),
+            host: "127.0.0.1".into(),
+            port,
+            other_addresses: Vec::new(),
+            user,
+            auth: Auth::KeyPem { pem: std::fs::read_to_string(path("user_key")).unwrap(), passphrase: None },
+            known_host: Some(fingerprint),
+            remote_command: String::new(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let signed = signed_in(&params, &|_: Net| {}).await.expect("signed in");
+        Some((Remote(signed), server))
+    }
+
+    #[tokio::test]
+    async fn the_install_reads_the_hosts_answers_and_lines_and_how_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((remote, _server)) = reached(dir.path()).await else {
+            return;
+        };
+        // A probe's answer is what it printed on stdout.
+        let said = remote.capture("{ echo one; echo two >&2; printf three; }").await.unwrap();
+        assert_eq!(said, "one\nthree");
+
+        // The input is read by its exact length while ours stays open, as
+        // the installer's payload is; lines come whole whatever the reads,
+        // from either stream, and the last without its newline too.
+        let payload = vec![b'x'; 200_000];
+        let command = "head -c 200000 > /dev/null && echo got-it; printf 'part'; sleep 0.2; printf 'ial\\n'; \
+                       echo on-stderr >&2; printf 'no newline'; exit 7";
+        let mut lines = Vec::new();
+        let status = tokio::time::timeout(Duration::from_secs(20), remote.relay(command, payload, &mut |line| lines.push(line)))
+            .await
+            .expect("the command ended without our input ending")
+            .unwrap();
+        assert_eq!(status, Some(7));
+        assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
+        assert!(lines.contains(&"got-it".to_string()), "{lines:?}");
+        assert!(lines.contains(&"partial".to_string()), "{lines:?}");
+        assert!(lines.contains(&"on-stderr".to_string()), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("no newline"), "{lines:?}");
+
+        // A command with nothing to read, and a clean exit.
+        let mut lines = Vec::new();
+        let status = remote.relay("{ echo done; } </dev/null", Vec::new(), &mut |line| lines.push(line)).await.unwrap();
+        assert_eq!((status, lines), (Some(0), vec!["done".to_string()]));
+    }
+
+    #[test]
+    fn lines_come_without_their_newline() {
+        // Each line once, with no blank one after it, so a download's
+        // progress lines can take each other's place in the log.
+        let mut pending = b"one\n    1.0 MB 2% of 40.0 MB\r\n\nthr".to_vec();
+        let mut lines = Vec::new();
+        take_lines(&mut pending, &mut |line| lines.push(line));
+        assert_eq!(lines, ["one", "    1.0 MB 2% of 40.0 MB\r", ""]);
+        assert_eq!(pending, b"thr");
+    }
+
+    #[test]
+    fn a_long_line_comes_in_pieces() {
+        let mut pending = vec![b'a'; INSTALL_LINE + 10];
+        pending.extend_from_slice(b"\nrest");
+        let mut lines = Vec::new();
+        take_lines(&mut pending, &mut |line| lines.push(line));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), INSTALL_LINE);
+        assert_eq!(lines[1], "a".repeat(10));
+        assert_eq!(pending, b"rest");
     }
 }

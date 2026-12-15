@@ -492,7 +492,7 @@ struct TerminalScreen: View {
                     .allowsHitTesting(skyRushAt == nil)
                     .transition(.opacity)
             }
-            if connectionCovers, ConnectionPhase(status: model.connection) == nil {
+            if connectionCovers, model.install == nil, ConnectionPhase(status: model.connection) == nil {
                 // Asked not to redial: the card offers it instead.
                 ConnectionCard(phase: .disconnected, hostName: hostName, endpoint: endpoint, canEdit: model.host != nil) { action in
                     switch action {
@@ -501,10 +501,16 @@ struct TerminalScreen: View {
                     }
                 }
             }
-            if connectionCovers, let phase = ConnectionPhase(status: model.connection) {
+            if connectionCovers, let install = model.install {
+                // ThinkTerm put on the host from here, in the card's place.
+                InstallCard(model: model, install: install, hostName: hostName, endpoint: endpoint)
+                    .transition(.opacity)
+            } else if connectionCovers, let phase = ConnectionPhase(status: model.connection) {
                 ConnectionCard(phase: phase, hostName: hostName, endpoint: endpoint, canEdit: model.host != nil) { action in
                     switch action {
                     case .retry: model.connect()
+                    case .install: model.installStart(update: false)
+                    case .update: model.installStart(update: true)
                     case .forgetKeyAndRetry:
                         if case .failed(let reason) = phase {
                             model.forgetKeyAndRetry(reason: reason, sessions: sessions)
@@ -1993,7 +1999,7 @@ enum ConnectionPhase: Equatable {
 /// where a thumb is. The sky is night whatever the terminal's colours, so
 /// the words are white.
 struct ConnectionCard: View {
-    enum Action { case retry, forgetKeyAndRetry, edit, back }
+    enum Action { case retry, forgetKeyAndRetry, edit, back, install, update }
 
     @ObservedObject private var lang = AppLanguage.shared
 
@@ -2171,8 +2177,18 @@ struct ConnectionCard: View {
         switch phase {
         case .failed(let reason):
             VStack(spacing: 10) {
+                // A host with no ThinkTerm, or an older one: put this app's
+                // release there, as the desktop offers to.
+                let offer = HostInstall.offer(for: reason)
+                if let offer {
+                    lead(tr(offer == .update ? "install.offer.update" : "install.offer")) {
+                        act(offer == .update ? .update : .install)
+                    }
+                }
                 if reason.contains("key changed") && canEdit {
                     lead(tr("forgetretry")) { act(.forgetKeyAndRetry) }
+                } else if offer != nil {
+                    plain(tr("retry")) { act(.retry) }
                 } else {
                     lead(tr("retry")) { act(.retry) }
                 }
@@ -2230,10 +2246,10 @@ struct ConnectionCard: View {
         if r.contains("timed out") || r.contains("connection refused") || r.contains("unreachable") || r.contains("no route") {
             return tr("hint.unreachable")
         }
-        if r.contains("not found") || r.contains("exit 127") || r.contains("no such file") {
+        if r.contains("not found") || r.contains("exit 127") || r.contains("no such file") || r.contains("no thinkterm") {
             return tr("hint.notfound")
         }
-        if r.contains("codec") || r.contains("version") {
+        if r.contains("older thinkterm") || r.contains("newer thinkterm") || r.contains("codec") || r.contains("version") {
             return tr("hint.version")
         }
         return nil

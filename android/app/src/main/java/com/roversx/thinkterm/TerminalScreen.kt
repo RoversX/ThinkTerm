@@ -120,6 +120,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import kotlin.math.max
 import kotlin.math.min
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.flow.drop
@@ -1603,7 +1604,7 @@ sealed class ConnectionPhase {
     }
 }
 
-enum class CardAction { Retry, ForgetKeyAndRetry, Edit, Back }
+enum class CardAction { Retry, ForgetKeyAndRetry, Edit, Back, Install, Update }
 
 /// The connection page, over the whole screen, the bars included: the star
 /// sky, and on it how the connection is going (`ConnectionCard`).
@@ -1639,10 +1640,25 @@ private fun BoxScope.ConnectionPage(model: TerminalModel, overviewOpen: Boolean,
             skyUp = false
         }
     }
+    // The sky's recording, for the glass of the page's buttons
+    // (`pageGlass`): the terminal's, the glass's ground elsewhere on this
+    // screen, lies hidden under the sky. A new sky, a new recording.
+    val sky = key(skyKey) { rememberLayerBackdrop() }
     AnimatedVisibility(skyUp, enter = EnterTransition.None, exit = fadeOut(tween(250))) {
-        key(skyKey) { ConnectionSky(rushing = skyRushing) }
+        key(skyKey) { ConnectionSky(rushing = skyRushing, glass = sky) }
     }
-    if (covered && phase == null) {
+    CompositionLocalProvider(LocalGlass provides sky) { ConnectionCards(model, phase, covered, onEditHost, onBack) }
+}
+
+/// What the connection page says over its sky: the install's card, or the
+/// connection's.
+@Composable
+private fun BoxScope.ConnectionCards(model: TerminalModel, phase: ConnectionPhase?, covered: Boolean, onEditHost: () -> Unit, onBack: () -> Unit) {
+    val install = model.install
+    if (covered && install != null) {
+        // ThinkTerm going onto the host from here, in the card's place.
+        InstallCard(model, install, model.host.display, endpointOf(model.host))
+    } else if (covered && phase == null) {
         // Asked not to redial: the card offers it instead.
         ConnectionCard(
             ConnectionPhase.Disconnected, model.host.display, endpointOf(model.host),
@@ -1654,7 +1670,7 @@ private fun BoxScope.ConnectionPage(model: TerminalModel, overviewOpen: Boolean,
             }
         }
     }
-    if (covered && phase != null) {
+    if (covered && phase != null && install == null) {
         ConnectionCard(
             phase, model.host.display, endpointOf(model.host),
             canEdit = model.host.id != Host.PROBE_ID,
@@ -1664,6 +1680,8 @@ private fun BoxScope.ConnectionPage(model: TerminalModel, overviewOpen: Boolean,
                 CardAction.ForgetKeyAndRetry -> model.forgetKeyAndRetry((phase as? ConnectionPhase.Failed)?.reason.orEmpty())
                 CardAction.Edit -> onEditHost()
                 CardAction.Back -> onBack()
+                CardAction.Install -> model.installStart(update = false)
+                CardAction.Update -> model.installStart(update = true)
             }
         }
     }
@@ -1794,10 +1812,19 @@ private fun BoxScope.ConnectionCard(
             ) {
                 when (phase) {
                     is ConnectionPhase.Failed -> {
+                        // A host with no ThinkTerm, or an older one: put
+                        // this app's release there, as the desktop offers to.
+                        val offer = HostInstall.offerFor(phase.reason)
+                        if (offer != null) {
+                            val update = offer == "update"
+                            PageButton(tr(if (update) "install.offer.update" else "install.offer"), lead = true) {
+                                act(if (update) CardAction.Update else CardAction.Install)
+                            }
+                        }
                         if (phase.reason.contains("key changed") && canEdit) {
                             PageButton(tr("forgetretry"), lead = true) { act(CardAction.ForgetKeyAndRetry) }
                         } else {
-                            PageButton(tr("retry"), lead = true) { act(CardAction.Retry) }
+                            PageButton(tr("retry"), lead = offer == null) { act(CardAction.Retry) }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             if (canEdit) PageButton(tr("edithost"), lead = false, Modifier.weight(1f)) { act(CardAction.Edit) }
@@ -1846,16 +1873,20 @@ private fun ConnectionStep(label: String, state: Int) {
     }
 }
 
-/// A button at the page's foot: the lead one in the desktop's blue, the
-/// rest a frosted white over the sky.
+/// Glass over the connection page's sky (`LocalGlass` there): clear, so
+/// the stars bend at its rim, as on the launch's pages; the lead one
+/// washed in the desktop's blue. iOS's are glass too.
+private fun Modifier.pageGlass(sky: Backdrop?, lead: Boolean): Modifier =
+    if (lead) glass(sky, dark = true, CircleShape, tint = LeadBlue)
+    else glassOf(GlassLooks.sky, sky, dark = true, CircleShape)
+
+/// A button at the page's foot (`pageGlass`).
 @Composable
 private fun PageButton(label: String, lead: Boolean, modifier: Modifier = Modifier.fillMaxWidth(), onClick: () -> Unit) {
     Box(
         modifier
             .height(if (lead) 54.dp else 50.dp)
-            .clip(CircleShape)
-            .background(if (lead) LeadBlue else Color.White.copy(alpha = 0.14f))
-            .border(1.dp, Color.White.copy(alpha = if (lead) 0.18f else 0.12f), CircleShape)
+            .pageGlass(LocalGlass.current, lead)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1900,8 +1931,249 @@ private fun hintFor(reason: String): String? {
         r.contains("refused the login") || r.contains("auth") -> tr("hint.auth")
         r.contains("key changed") -> tr("hint.keychanged")
         r.contains("timed out") || r.contains("connection refused") || r.contains("unreachable") || r.contains("no route") -> tr("hint.unreachable")
-        r.contains("not found") || r.contains("exit 127") || r.contains("no such file") -> tr("hint.notfound")
+        r.contains("not found") || r.contains("exit 127") || r.contains("no such file") || r.contains("no thinkterm") -> tr("hint.notfound")
+        r.contains("older thinkterm") || r.contains("newer thinkterm") -> tr("hint.version")
         r.contains("codec") || r.contains("version") -> tr("hint.version")
         else -> null
+    }
+}
+
+// MARK: ThinkTerm onto the host
+
+/// ThinkTerm's install on the host, or its update to this app's release,
+/// over the star sky in the connection card's place: the desktop's
+/// question first -- what goes where, from which download source, the
+/// sessions kept -- then what the host prints as it goes, and how it
+/// ended. The iOS app draws the same.
+@Composable
+private fun BoxScope.InstallCard(model: TerminalModel, install: HostInstall, hostName: String, endpoint: String) {
+    val settings = model.settings
+    val clear = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.6f), blurRadius = 16f))
+    // Back closes it while that stops it; once the host is being changed,
+    // it goes on to its end.
+    BackHandler { if (install.mayStop) model.installClose() }
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                }
+            }
+            .safeDrawingPadding()
+            .padding(horizontal = 28.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = maxHeight),
+        ) {
+            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.weight(1f))
+            Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                when {
+                    install.stopped -> Icon(Icons.Default.Warning, contentDescription = null, tint = Amber, modifier = Modifier.size(40.dp))
+                    install.reconnects -> Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF30D158), modifier = Modifier.size(40.dp))
+                    else -> {}
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        tr(if (install.update) "install.title.update" else "install.title", install.version),
+                        color = if (install.stopped) Amber else Color.White.copy(alpha = 0.7f),
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = clear,
+                    )
+                    BasicText(
+                        hostName,
+                        style = clear.copy(color = Color.White, fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        autoSize = TextAutoSize.StepBased(minFontSize = 18.sp, maxFontSize = 34.sp),
+                    )
+                    if (endpoint.isNotEmpty()) {
+                        Text(endpoint, color = Color.White.copy(alpha = 0.55f), fontSize = 15.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = clear)
+                    }
+                }
+                val said = Color.White.copy(alpha = 0.85f)
+                when {
+                    install.phase == "asking" -> {
+                        Text(tr(if (install.update) "install.body.update" else "install.body"), color = said, fontSize = 16.sp, lineHeight = 22.sp, style = clear)
+                        when (install.packageNote) {
+                            "updated" -> Text(tr("install.package.updated"), color = said, fontSize = 15.sp, lineHeight = 21.sp, style = clear)
+                            "left_behind" -> Text(tr("install.package.left", install.packageReason), color = Amber, fontSize = 15.sp, lineHeight = 21.sp, style = clear)
+                        }
+                        val chosen = install.chosenSource(settings.downloadSource)
+                        InstallSources(install, chosen) { settings.downloadSource = it }
+                        if (install.update) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(tr("install.keep"), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                                    Text(tr("install.keep.note"), color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp, lineHeight = 18.sp)
+                                }
+                                IosSwitch(settings.keepSessionsOnUpdate) { settings.keepSessionsOnUpdate = it }
+                            }
+                        }
+                        install.commands[chosen]?.let { command ->
+                            InstallCommand(command) { model.copyQuietly(command) }
+                        }
+                    }
+                    install.phase == "asking_restart" -> {
+                        Text(tr("install.restart.title"), color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, style = clear)
+                        Text(tr("install.restart.body"), color = said, fontSize = 16.sp, lineHeight = 22.sp, style = clear)
+                    }
+                    install.outcome != null -> Text(install.outcome!!, color = said, fontSize = 17.sp, lineHeight = 23.sp, style = clear)
+                    else -> install.working?.let { working ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                            Text(working, color = said, fontSize = 17.sp, style = clear)
+                        }
+                    }
+                }
+                if (install.lines.isNotEmpty()) InstallLog(install.lines)
+            }
+            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.weight(2f))
+            Column(
+                Modifier.fillMaxWidth().padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when {
+                    install.phase == "asking" -> {
+                        PageButton(tr(if (install.update) "install.go.update" else "install.go"), lead = true) { model.installAnswer(go = true) }
+                        PageButton(tr("cancel"), lead = false) { model.installClose() }
+                    }
+                    install.phase == "asking_restart" -> {
+                        PageButton(tr("install.leave"), lead = true) { model.installRestart(false) }
+                        PageButton(tr("install.restart"), lead = false) { model.installRestart(true) }
+                    }
+                    install.done.isNotEmpty() && !install.reconnects -> {
+                        if (install.retries) {
+                            PageButton(tr("retry"), lead = true) { model.installStart(install.update) }
+                        }
+                        PageButton(tr("close"), lead = !install.retries) { model.installClose() }
+                    }
+                    install.done.isEmpty() && install.mayStop -> PageButton(tr("cancel"), lead = false) { model.installClose() }
+                }
+            }
+        }
+    }
+}
+
+/// Where the host downloads the release from, as the desktop's Settings
+/// has it: one row with the choice, a menu of the others (the chosen one
+/// kept for next time), and what the choice does in plain words.
+@Composable
+private fun InstallSources(install: HostInstall, chosen: String, choose: (String) -> Unit) {
+    var picking by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(tr("install.source"), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Box {
+                Row(
+                    Modifier
+                        .pageGlass(LocalGlass.current, lead = false)
+                        .clickable { picking = true }
+                        .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(HostInstall.sourceLabel(chosen), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    DesktopIcon("chevrons-up-down", size = 16.dp, tint = Color.White.copy(alpha = 0.7f))
+                }
+                AppMenu(expanded = picking, onDismissRequest = { picking = false }) {
+                    val (mirrors, others) = install.sources.partition(HostInstall::isMirror)
+                    val row: @Composable (String) -> Unit = { source ->
+                        AppMenuItem(
+                            text = { Text(HostInstall.sourceLabel(source)) },
+                            selected = source == chosen,
+                            onClick = {
+                                picking = false
+                                choose(source)
+                            },
+                        )
+                    }
+                    others.forEach { row(it) }
+                    if (mirrors.isNotEmpty()) {
+                        AppMenuDivider()
+                        Text(
+                            tr("install.source.mirrors"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+                        )
+                        mirrors.forEach { row(it) }
+                    }
+                }
+            }
+        }
+        Text(
+            HostInstall.sourceNote(chosen) + "\n" + tr("install.source.check"),
+            color = Color.White.copy(alpha = 0.6f),
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+        )
+    }
+}
+
+/// The command that does the same by hand, on the host; a tap copies it.
+@Composable
+private fun InstallCommand(command: String, copy: () -> Unit) {
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("install.manual"), color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Text(tr(if (copied) "copied" else "copy"), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Text(
+            command,
+            color = Color.White.copy(alpha = 0.75f),
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.White.copy(alpha = 0.08f))
+                .clickable {
+                    copy()
+                    copied = true
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+    }
+}
+
+/// What the install has said, and the host's output, the newest in view.
+@Composable
+private fun InstallLog(lines: List<String>) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(lines.size, lines.lastOrNull()) { scroll.animateScrollTo(scroll.maxValue) }
+    androidx.compose.foundation.text.selection.SelectionContainer {
+        Text(
+            lines.joinToString("\n"),
+            color = Color.White.copy(alpha = 0.7f),
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 240.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black.copy(alpha = 0.35f))
+                .verticalScroll(scroll)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        )
     }
 }

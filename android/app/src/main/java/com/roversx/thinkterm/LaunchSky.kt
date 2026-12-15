@@ -212,9 +212,10 @@ fun LaunchSkyHost(
 /// its way (`TerminalOverlays`): it fades in over the terminal, the stars
 /// come out and drift, and once `rushing` they streak past as its black
 /// clears to the pane under it, as the app comes out from behind the
-/// launch's. The iOS app plays the same.
+/// launch's. The iOS app plays the same. It draws into `glass`, the
+/// recording the page's glass buttons show through.
 @Composable
-fun ConnectionSky(rushing: Boolean) {
+fun ConnectionSky(rushing: Boolean, glass: LayerBackdrop) {
     var t by remember { mutableFloatStateOf(0f) }
     var rushAt by remember { mutableStateOf<Float?>(null) }
     val context = LocalContext.current
@@ -228,9 +229,8 @@ fun ConnectionSky(rushing: Boolean) {
         val start = withFrameNanos { it }
         while (true) withFrameNanos { now -> t = (now - start) / 1e9f }
     }
-    val sky = rememberLayerBackdrop()
     // Rushing off, it lets the pane under it take touches at once.
-    Sky(t, rushAt, sky, 0f, 0f, out(seg(t, 0f, .35f)), takesTouches = !rushing)
+    Sky(t, rushAt, glass, 0f, 0f, out(seg(t, 0f, .35f)), takesTouches = !rushing)
 }
 
 /// The sky itself, over everything, taking the touches meant for an app

@@ -18,6 +18,7 @@
 mod addresses;
 mod core;
 mod icons;
+mod install;
 mod key_export;
 mod link;
 mod monitor;
@@ -1179,6 +1180,41 @@ impl Core {
     /// The next match up the scrollback (`older`) or down it, in view.
     pub fn search_step(&self, older: bool) {
         let _ = self.tx.send(core::Cmd::SearchStep { older });
+    }
+
+    /// Install ThinkTerm on the host last dialled, which has none
+    /// (`update` false), or bring the older one there to `version`, this
+    /// app's release: as the desktop does, asked first, the host checked,
+    /// the release's signed information and installer sent over a session
+    /// of its own, the running server handed over. How it goes comes back
+    /// as `on_published("host_install", ...)`: JSON (`install::Sheet`), or
+    /// empty once the sheet is closed. One under way is shown again.
+    pub fn host_install(&self, update: bool, version: String) {
+        let _ = self.tx.send(core::Cmd::InstallStart { update, version });
+    }
+
+    /// The answer to the install's question: go ahead (`go`), the release
+    /// fetched from `source` ("auto", "direct" or a mirror's host, as the
+    /// sheet lists them), an update handing the running server's sessions
+    /// over when `keep_sessions`; or not.
+    pub fn host_install_answer(&self, go: bool, source: String, keep_sessions: bool) {
+        let reply = if go {
+            install::Reply::Go { source: install::Source::from_name(&source), keep_sessions }
+        } else {
+            install::Reply::No
+        };
+        let _ = self.tx.send(core::Cmd::InstallReply(reply));
+    }
+
+    /// Installed, the old server still running: stop it, ending every
+    /// session in it (`restart`), or leave it.
+    pub fn host_install_restart(&self, restart: bool) {
+        let _ = self.tx.send(core::Cmd::InstallReply(install::Reply::Restart(restart)));
+    }
+
+    /// The install's sheet closed: a job that may still be stopped is.
+    pub fn host_install_close(&self) {
+        let _ = self.tx.send(core::Cmd::InstallClose);
     }
 
     /// The link under a point, in points, that a tap opens: a web page's

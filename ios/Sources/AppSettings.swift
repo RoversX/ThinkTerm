@@ -199,6 +199,17 @@ final class AppSettings: ObservableObject {
     @Published var serverStatus: Bool {
         didSet { defaults.set(serverStatus, forKey: "monitor.enabled") }
     }
+    /// Where a host's install of ThinkTerm from here downloads the release
+    /// from: "auto", "direct" or a mirror's host, as the desktop's setting
+    /// of the same name (`InstallCard`).
+    @Published var downloadSource: String {
+        didSet { defaults.set(downloadSource, forKey: "install.source") }
+    }
+    /// A host's update from here hands the running server's sessions to
+    /// the new version rather than ask to stop it, as on the desktop.
+    @Published var keepSessionsOnUpdate: Bool {
+        didSet { defaults.set(keepSessionsOnUpdate, forKey: "install.keepsessions") }
+    }
 
     // MARK: diagnostics
 
@@ -250,6 +261,8 @@ final class AppSettings: ObservableObject {
         keepAliveSeconds = d.object(forKey: "conn.keepalive") as? Int ?? 30
         keepSessionInBackground = d.object(forKey: "conn.background") as? Bool ?? true
         serverStatus = d.object(forKey: "monitor.enabled") as? Bool ?? true
+        downloadSource = d.string(forKey: "install.source") ?? "auto"
+        keepSessionsOnUpdate = d.object(forKey: "install.keepsessions") as? Bool ?? true
         devMode = d.object(forKey: "dev.mode") as? Bool ?? false
         onboarded = d.object(forKey: "onboarded") as? Bool ?? false
     }

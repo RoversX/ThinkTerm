@@ -205,6 +205,15 @@ impl AgentRuns {
 const CHANNEL_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 const CHANNELS_KEPT: usize = 4;
 
+/// An install of ThinkTerm on the host (`Core::install_start`).
+struct Installing {
+    sheet: crate::install::Sheet,
+    /// The job's ear while it runs.
+    replies: Option<tokio::sync::mpsc::UnboundedSender<crate::install::Reply>>,
+    /// The sheet was closed while the job went on.
+    closed: bool,
+}
+
 pub struct ConnectParams {
     pub ssh: SshParams,
     pub font_paths: Vec<String>,
@@ -373,6 +382,21 @@ pub enum Cmd {
     },
     SearchStep {
         older: bool,
+    },
+    /// Install ThinkTerm on the host last dialled, which has none, or
+    /// bring the older one there to `version`, the app's (`install`).
+    InstallStart {
+        update: bool,
+        version: String,
+    },
+    /// The person's answer to the install's question.
+    InstallReply(crate::install::Reply),
+    /// The install's sheet was closed.
+    InstallClose,
+    /// What install `id` says of its way.
+    InstallEvent {
+        id: u64,
+        event: crate::install::Event,
     },
     FocusedPane {
         reply: Sender<Option<u32>>,
@@ -668,6 +692,14 @@ struct State {
     /// What the search bar looks for while it is open (`Cmd::Search`):
     /// run again on the pane in front when it has no search of its own.
     search_wanted: Option<(String, bool)>,
+    /// ThinkTerm's install on the host, or its update, under way or just
+    /// done (`install`): its sheet, the way to answer it while it runs,
+    /// and whether the sheet was closed meanwhile.
+    install: Option<Installing>,
+    /// The last install's number.
+    install_serial: u64,
+    /// The install's sheet changed since the shell was told.
+    install_dirty: bool,
     /// The shell's text input reads the rows: keep them current.
     screen_wanted: bool,
     terminal_covered: bool,
@@ -738,6 +770,7 @@ pub fn run(
             state.report_agents();
             state.report_notices();
             state.report_search();
+            state.report_install();
             state.publish_chat_owed();
             state.redial_if_due();
             state.chat_redial_if_due();
@@ -822,6 +855,9 @@ impl State {
             notices_said: std::collections::HashMap::new(),
             search_told: None,
             search_wanted: None,
+            install: None,
+            install_serial: 0,
+            install_dirty: false,
             screen_wanted: false,
             terminal_covered: false,
             views_listed: false,
@@ -1080,6 +1116,103 @@ impl State {
         let said = status.as_ref().map(json).unwrap_or_default();
         self.search_told = status;
         self.notify.on_published("search".into(), said);
+    }
+
+    /// The install's sheet, told the shell as it changes
+    /// (`Notify::on_published`, "host_install": `install::Sheet::json`, or
+    /// empty once there is none).
+    fn report_install(&mut self) {
+        if !std::mem::take(&mut self.install_dirty) {
+            return;
+        }
+        let said = self
+            .install
+            .as_ref()
+            .filter(|install| !install.closed)
+            .map(|install| install.sheet.json().to_string())
+            .unwrap_or_default();
+        self.notify.on_published("host_install".into(), said);
+    }
+
+    fn install_start(&mut self, update: bool, version: String) {
+        self.install_dirty = true;
+        // The one under way is shown again rather than a second begun.
+        if let Some(install) = self.install.as_mut().filter(|install| install.sheet.done().is_none()) {
+            install.closed = false;
+            return;
+        }
+        self.install_serial += 1;
+        let id = self.install_serial;
+        let mut sheet = crate::install::Sheet::new(id, update, version.clone());
+        let Some(params) = self.ssh.clone() else {
+            sheet.event(crate::install::Event::Line("No host has been dialled.".into()));
+            sheet.event(crate::install::Event::Done(crate::install::Done::Failed(crate::install::Why::Error)));
+            self.install = Some(Installing { sheet, replies: None, closed: false });
+            return;
+        };
+        let job = crate::install::Job {
+            update,
+            version,
+            host: params.host.clone(),
+            remote_command: !params.remote_command.trim().is_empty(),
+        };
+        let tx = self.cmd_tx.clone();
+        let replies = crate::ssh::spawn_install(
+            params,
+            job,
+            Box::new(move |event| {
+                let _ = tx.send(Cmd::InstallEvent { id, event });
+            }),
+        );
+        self.install = Some(Installing { sheet, replies: Some(replies), closed: false });
+    }
+
+    fn install_event(&mut self, id: u64, event: crate::install::Event) {
+        let Some(install) = self.install.as_mut().filter(|install| install.sheet.id == id) else {
+            return;
+        };
+        let finished = matches!(event, crate::install::Event::Done(_));
+        if let crate::install::Event::Done(done) = &event {
+            self.notify.on_log(format!("host install {id}: {done:?}"));
+        }
+        // Out of sight, a question has no one to answer it: no (an old
+        // server left running).
+        if install.closed && matches!(event, crate::install::Event::Ask { .. } | crate::install::Event::AskRestart) {
+            if let Some(replies) = &install.replies {
+                let _ = replies.send(crate::install::Reply::No);
+            }
+        }
+        install.sheet.event(event);
+        if finished {
+            install.replies = None;
+            // Closed while it could not stop: gone now it has.
+            if install.closed {
+                self.install = None;
+            }
+        }
+        self.install_dirty = true;
+    }
+
+    /// The sheet closed. A job still running is kept, out of sight, to
+    /// its end: told no while it may still stop, its questions answered
+    /// no, an old server left running; opened again before then, it shows
+    /// again, and no second job starts beside it. One that has ended goes.
+    fn install_close(&mut self) {
+        self.install_dirty = true;
+        let Some(install) = self.install.as_mut() else {
+            return;
+        };
+        let Some(replies) = &install.replies else {
+            self.install = None;
+            return;
+        };
+        // The job may be past stopping already, the sheet not yet told;
+        // it does not take this no for its last question
+        // (`install::run`).
+        if install.sheet.may_stop() {
+            let _ = replies.send(crate::install::Reply::No);
+        }
+        install.closed = true;
     }
 
     /// The notifications programs asked for (OSC 9, OSC 777), told the
@@ -2197,6 +2330,14 @@ impl State {
                     app.search_step(older);
                 }
             }
+            Cmd::InstallStart { update, version } => self.install_start(update, version),
+            Cmd::InstallReply(reply) => {
+                if let Some(replies) = self.install.as_ref().and_then(|install| install.replies.as_ref()) {
+                    let _ = replies.send(reply);
+                }
+            }
+            Cmd::InstallClose => self.install_close(),
+            Cmd::InstallEvent { id, event } => self.install_event(id, event),
             Cmd::TextBetween { anchor, head, reply } => {
                 let _ = reply.send(self.app.as_ref().and_then(|app| app.text_between(anchor, head)));
             }
@@ -4855,5 +4996,66 @@ mod tests {
         assert!(!notice_repeats(&mut said, 2, "\nstill building".into(), at(100)));
         assert!(!notice_repeats(&mut said, 1, "Build\ndone".into(), at(101)));
         assert!(!notice_repeats(&mut said, 1, "Build\ndone".into(), at(101 + NOTICE_REPEAT_QUIET.as_secs())));
+    }
+
+    #[test]
+    fn an_install_closed_past_stopping_goes_on_out_of_sight_and_shows_again() {
+        use crate::install::{Done, Event, Reply, Sheet, Step};
+        let mut state = state();
+        let (published, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(published) });
+        let said = |publications: &std::sync::mpsc::Receiver<(String, String)>| {
+            let mut last = None;
+            while let Ok((key, value)) = publications.try_recv() {
+                if key == "host_install" {
+                    last = Some(value);
+                }
+            }
+            last
+        };
+        let (replies, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let mut sheet = Sheet::new(7, true, "9.9.9".into());
+        sheet.event(Event::Step(Step::Installing));
+        state.install = Some(Installing { sheet, replies: Some(replies), closed: false });
+
+        // Closed while the host is being changed: hidden, not stopped.
+        state.install_close();
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
+        assert!(asked.try_recv().is_err(), "no answer sent to a question not asked");
+        // Its question then has no one to answer it: no.
+        state.install_event(7, Event::AskRestart);
+        assert_eq!(asked.try_recv().ok(), Some(Reply::No));
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
+        // Opened again: shown, as it is, and kept to its end.
+        state.install_start(true, "9.9.9".into());
+        state.report_install();
+        let shown: serde_json::Value = serde_json::from_str(&said(&publications).unwrap()).unwrap();
+        assert_eq!(shown["id"], 7);
+        assert_eq!(shown["phase"], "asking_restart");
+        state.install_event(7, Event::Done(Done::LeftRunning));
+        state.report_install();
+        let shown: serde_json::Value = serde_json::from_str(&said(&publications).unwrap()).unwrap();
+        assert_eq!(shown["done"], "left_running");
+
+        // Closed while it may still stop: told to, out of sight, and gone
+        // once it has. Until then an install asked for is this one, not a
+        // second beside it (the job may have gone past stopping unheard).
+        let (replies, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let mut sheet = Sheet::new(8, false, "9.9.9".into());
+        sheet.event(Event::Step(Step::LookingUp));
+        state.install = Some(Installing { sheet, replies: Some(replies), closed: false });
+        state.install_close();
+        assert_eq!(asked.try_recv().ok(), Some(Reply::No));
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
+        state.install_start(false, "9.9.9".into());
+        assert_eq!(state.install.as_ref().map(|install| (install.sheet.id, install.closed)), Some((8, false)));
+        state.install_close();
+        state.install_event(8, Event::Done(Done::Declined));
+        assert!(state.install.is_none());
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
     }
 }
