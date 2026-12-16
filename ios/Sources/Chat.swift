@@ -1895,6 +1895,7 @@ private struct ChatComposer: View, Equatable {
     @State private var sent = 0
     @FocusState private var typing: Bool
     @Environment(\.chatTextScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var still
     /// The field's height with its margins, and the card's, in: the lines
     /// it holds, and what of the card is not the field.
     @State private var fieldHeight: CGFloat = 0
@@ -1902,6 +1903,8 @@ private struct ChatComposer: View, Equatable {
     /// What of the card is not the field, as it was in: out, the field
     /// grows into the frame and the two heights no longer tell it.
     @State private var restHeight: CGFloat = 0
+    /// The field and its buttons' height (`FieldRows`), whatever their rows.
+    @State private var rowsHeight: CGFloat = 0
 
     static func == (a: ChatComposer, b: ChatComposer) -> Bool {
         a.model === b.model && a.pane == b.pane && a.binding == b.binding && a.sessionKey == b.sessionKey && a.placeholder == b.placeholder && a.canSend == b.canSend && a.canStop == b.canStop
@@ -1910,16 +1913,30 @@ private struct ChatComposer: View, Equatable {
     }
 
     /// The field's margins over and under its lines, and a line's height.
-    private static let fieldMargins: CGFloat = 13 + 3
+    private static let fieldTop: CGFloat = 13
+    private static let fieldBottom: CGFloat = 3
+    private static let fieldMargins = fieldTop + fieldBottom
     private var lineHeight: CGFloat { UIFont.systemFont(ofSize: 16 * scale).lineHeight }
+
+    /// The round buttons' circle: 40 points, or as much more as a line of
+    /// the field's taller text needs, so one row's pill (`FieldRows.pill`)
+    /// stays 4 points round them at any text size. Their frame is 3 more
+    /// each side.
+    private var circle: CGFloat { max(40, 20 + lineHeight) }
+    private var buttonFrame: CGFloat { circle + 6 }
 
     /// Lines as laid out, wrapped ones counted (six at most, in).
     private var lines: Int {
         max(1, Int(((fieldHeight - Self.fieldMargins) / lineHeight).rounded()))
     }
 
-    /// What of the card is not the field: its other rows and margins.
+    /// What of the card is not the field: its other rows and margins, the
+    /// field over its own row of buttons.
     private var rest: CGFloat { restHeight }
+
+    /// Not typed in (the keyboard down) and not out: the field and its
+    /// buttons in one row.
+    private var oneRow: Bool { !typing && !out }
 
     /// Room enough over it to come out into, and lines enough in it: three.
     private var offersOut: Bool {
@@ -1974,13 +1991,15 @@ private struct ChatComposer: View, Equatable {
     /// The field to say something in, in one card with what goes with it:
     /// the + for files and pictures, the model, and send -- or stop, while
     /// the agent works and nothing is typed. Over it, as a `/` is typed,
-    /// the commands the agent takes.
+    /// the commands the agent takes. Not typed in, it is one row, the +
+    /// and send either side of the field (`FieldRows`).
     private var field: some View {
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let sendable = self.sendable
         let stop = canStop && blank && files.isEmpty
         let offer = commandOffer(commands, text: text)
-        let card = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        // A pill in one row of one line, a card's corners taller.
+        let card = FieldCard(pill: FieldRows.pill(line: lineHeight, top: Self.fieldTop, row: buttonFrame))
         let offersOut = self.offersOut
         // Opaque out over the page, as a sheet is: a raised ground.
         let raised = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.11, green: 0.11, blue: 0.118, alpha: 1) : .white })
@@ -2017,72 +2036,103 @@ private struct ChatComposer: View, Equatable {
                         .padding(.top, 10)
                         .transition(.opacity)
                 }
-                TextField(placeholder, text: $text, axis: .vertical)
-                    .lineLimit(out ? outLines...outLines : 1...6)
-                    .font(.system(size: 16 * scale))
-                    .focused($typing)
-                    .padding(.leading, 14)
-                    // Clear of the button to take it out, where that is.
-                    .padding(.trailing, offersOut ? 44 : 14)
-                    .padding(.top, 13)
-                    .padding(.bottom, 3)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        fieldHeight = height
-                        if !out { restHeight = max(0, cardHeight - height) }
-                    }
-                    // Out over the page and back, beside the first line.
-                    .overlay(alignment: .topTrailing) {
-                        if offersOut {
-                            Button {
-                                setOut(!out)
-                                // Out to write more in: the keyboard comes with it.
-                                if !out { typing = true }
-                            } label: {
-                                Image(systemName: out ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .contentTransition(.symbolEffect(.replace))
-                                    .frame(width: 34, height: 34)
-                                    .contentShape(Rectangle())
+                // Keyboard down, one row: the +, the field, send. Typing,
+                // the field over a row of its own, with the model beside
+                // the + -- as out over the page. The field slides from its
+                // place in one to its place in the other.
+                FieldRows(rows: oneRow ? 0 : 1, line: lineHeight, top: Self.fieldTop, bottom: Self.fieldBottom) {
+                    // In one row, what to type here on one line, cut short
+                    // if long: the field's own would wrap, a long one making
+                    // the narrow field two lines high. Typing, the field's
+                    // own, which steps aside for letters still being put
+                    // together into a word, before the text has them.
+                    TextField(placeholder, text: $text, prompt: Text(oneRow ? "" : placeholder), axis: .vertical)
+                        .lineLimit(out ? outLines...outLines : 1...6)
+                        .font(.system(size: 16 * scale))
+                        .focused($typing)
+                        .overlay(alignment: .topLeading) {
+                            if oneRow && text.isEmpty {
+                                Text(placeholder)
+                                    .font(.system(size: 16 * scale))
+                                    .foregroundStyle(Color(uiColor: .placeholderText))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(tr(out ? "chat.field.collapse" : "chat.field.expand"))
-                            .padding(.top, 5)
-                            .padding(.trailing, 6)
-                            .transition(.scale(scale: 0.6).combined(with: .opacity))
                         }
+                        .padding(.leading, 14)
+                        // Clear of the button to take it out, where that is.
+                        .padding(.trailing, offersOut ? 44 : 14)
+                        .padding(.top, Self.fieldTop)
+                        .padding(.bottom, Self.fieldBottom)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            fieldHeight = height
+                        }
+                        // Out over the page and back, beside the first line.
+                        .overlay(alignment: .topTrailing) {
+                            if offersOut {
+                                Button {
+                                    setOut(!out)
+                                    // Out to write more in: the keyboard comes with it.
+                                    if !out { typing = true }
+                                } label: {
+                                    Image(systemName: out ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .contentTransition(.symbolEffect(.replace))
+                                        .frame(width: 34, height: 34)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(tr(out ? "chat.field.collapse" : "chat.field.expand"))
+                                .padding(.top, 5)
+                                .padding(.trailing, 6)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                            }
+                        }
+                        .animation(.spring(response: 0.3, dampingFraction: 0.6), value: offersOut)
+                        .layoutValue(key: FieldRows.Role.self, value: .field)
+                    if out {
+                        // The room under the lines is the field's too.
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { typing = true }
+                            .layoutValue(key: FieldRows.Role.self, value: .room)
                     }
-                    .animation(.spring(response: 0.3, dampingFraction: 0.6), value: offersOut)
-                if out {
-                    // The room under the lines is the field's too.
-                    Color.clear
-                        .frame(maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .onTapGesture { typing = true }
-                }
-                HStack(spacing: 0) {
                     if canAttach {
                         attachMenu
+                            .layoutValue(key: FieldRows.Role.self, value: .attach)
                     }
                     if let menu {
+                        // In one row, not there to see or tap.
                         modelChip(menu)
+                            .opacity(oneRow ? 0 : 1)
+                            .allowsHitTesting(!oneRow)
+                            .accessibilityHidden(oneRow)
+                            .layoutValue(key: FieldRows.Role.self, value: .model)
                     }
-                    Spacer(minLength: 0)
                     // Something typed while it works: stopping stays at hand.
                     if canStop && !stop {
                         stopButton
                             .transition(.scale(scale: 0.8).combined(with: .opacity))
+                            .layoutValue(key: FieldRows.Role.self, value: .stop)
                     }
                     sendButton(canSend: sendable, stop: stop)
+                        .layoutValue(key: FieldRows.Role.self, value: .send)
                 }
                 .animation(.snappy(duration: 0.16), value: canStop && !stop)
-                .padding(.horizontal, 4)
-                .padding(.bottom, 2)
+                .animation(still ? nil : .smooth(duration: 0.25), value: oneRow)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    rowsHeight = height
+                    if !out { restHeight = max(0, cardHeight - height + buttonFrame + FieldRows.under) }
+                }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                 if !out {
                     cardHeight = height
-                    restHeight = max(0, height - fieldHeight)
+                    restHeight = max(0, height - rowsHeight + buttonFrame + FieldRows.under)
                 }
             }
             // Out, as tall as the room over it, following the keyboard.
@@ -2226,11 +2276,11 @@ private struct ChatComposer: View, Equatable {
             sent += 1
         } label: {
             Image(systemName: "stop.fill")
-                .font(.system(size: 12, weight: .bold))
+                .font(.system(size: 12 * circle / 40, weight: .bold))
                 .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
+                .frame(width: circle, height: circle)
                 .background(Circle().fill(Color.primary.opacity(0.12)))
-                .frame(width: 46, height: 46)
+                .frame(width: buttonFrame, height: buttonFrame)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2247,14 +2297,14 @@ private struct ChatComposer: View, Equatable {
             }
         } label: {
             Image(systemName: stop ? "stop.fill" : "arrow.up")
-                .font(.system(size: stop ? 12 : 15, weight: .bold))
+                .font(.system(size: (stop ? 12 : 15) * circle / 40, weight: .bold))
                 .foregroundStyle(stop ? Color(uiColor: .systemBackground) : canSend ? .white : .secondary)
                 .contentTransition(.symbolEffect(.replace))
-                .frame(width: 40, height: 40)
+                .frame(width: circle, height: circle)
                 .background(
                     Circle().fill(stop ? Color.primary : canSend ? Color.accentColor : Color.primary.opacity(0.1))
                 )
-                .frame(width: 46, height: 46)
+                .frame(width: buttonFrame, height: buttonFrame)
                 .contentShape(Rectangle())
                 .animation(.easeOut(duration: 0.16), value: canSend)
                 .animation(.easeOut(duration: 0.16), value: stop)
@@ -2279,11 +2329,11 @@ private struct ChatComposer: View, Equatable {
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 16 * circle / 40, weight: .semibold))
                 .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
+                .frame(width: circle, height: circle)
                 .background(Circle().fill(Color.primary.opacity(0.07)))
-                .frame(width: 46, height: 46)
+                .frame(width: buttonFrame, height: buttonFrame)
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)
@@ -2330,6 +2380,156 @@ private struct ChatComposer: View, Equatable {
         .accessibilityLabel("\(tr("chat.model")): \(menu.label)")
         .sheet(isPresented: $pickingModel) {
             ModelSheet(menu: menu) { id, effort in model.chatSetModel(id, effort: effort, binding: binding) }.performancePage(.menu)
+        }
+    }
+}
+
+/// The composer's card: half its height round -- a pill, its ends half
+/// circles -- while it stands one row of one line high, easing to a card's
+/// 24-point corners as it grows past that into two rows. By its height
+/// alone: one row of one line is `pill` (a point over, still that), two
+/// rows are 30 more at least, at any text size.
+private struct FieldCard: InsettableShape {
+    /// One row of one line's height (`FieldRows.pill`).
+    var pill: CGFloat
+    var inset: CGFloat = 0
+
+    func radius(_ tall: CGFloat) -> CGFloat {
+        let round = pill + 1, rows = pill + 28, card: CGFloat = 24
+        if tall <= round { return tall / 2 }
+        if tall >= rows { return card }
+        return round / 2 + (card - round / 2) * (tall - round) / (rows - round)
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let inner = rect.insetBy(dx: inset, dy: inset)
+        let corner = max(0, radius(rect.height) - inset)
+        // All round: true half circles, not the continuous curve, which
+        // at half the height is not one.
+        if corner >= inner.height / 2 - 0.01 { return Capsule(style: .circular).path(in: inner) }
+        return RoundedRectangle(cornerRadius: corner, style: .continuous).path(in: inner)
+    }
+
+    func inset(by amount: CGFloat) -> FieldCard {
+        var shape = self
+        shape.inset += amount
+        return shape
+    }
+}
+
+/// The composer's field and what goes with it, two ways. In one row
+/// (`rows` 0): the +, the field, then stop and send. Of one line, a pill
+/// (`pill`), the line and the buttons in its middle, the + and send each in
+/// the middle of an end's half circle; of more, the buttons beside the
+/// middle of the field's last line. In two (1): the field across the card,
+/// over a row of the +, the model, stop and send. Between the two, each is
+/// where it is on its way. Out over the page, the field's room (`.room`)
+/// takes what the field and the row leave of the height given.
+private struct FieldRows: Layout {
+    var rows: CGFloat
+    /// A line's height in the field, and the field's margins over and
+    /// under its lines.
+    var line: CGFloat
+    var top: CGFloat
+    var bottom: CGFloat
+
+    enum Part { case field, room, attach, model, stop, send }
+    struct Role: LayoutValueKey { static let defaultValue = Part.field }
+
+    /// The row's margins at the sides and under it.
+    static let side: CGFloat = 4
+    static let under: CGFloat = 2
+    /// How far into a button's frame the field reaches in one row: to just
+    /// clear of its circle.
+    static let reach: CGFloat = 3
+
+    /// One row of one line's height: the line's middle level with the
+    /// buttons' middle, as much over them as under, and that the margin
+    /// under the row at least.
+    static func pill(line: CGFloat, top: CGFloat, row: CGFloat) -> CGFloat {
+        2 * max(0, top + line / 2 - row / 2) + row + under
+    }
+
+    var animatableData: CGFloat {
+        get { rows }
+        set { rows = newValue }
+    }
+
+    private func arrange(width w: CGFloat, height: CGFloat?, _ subviews: Subviews) -> (CGFloat, [CGRect]) {
+        let t = min(max(rows, 0), 1)
+        var attach = CGSize.zero, stop = CGSize.zero, send = CGSize.zero
+        for view in subviews {
+            switch view[Role.self] {
+            case .attach: attach = view.sizeThatFits(.unspecified)
+            case .stop: stop = view.sizeThatFits(.unspecified)
+            case .send: send = view.sizeThatFits(.unspecified)
+            default: break
+            }
+        }
+        let row = max(attach.height, stop.height, send.height)
+        let trail = stop.width + send.width
+        // In one row the field between the buttons, to just clear of
+        // their circles, where they stand in one line's pill: its width
+        // is what tells the lines.
+        let pill = Self.pill(line: line, top: top, row: row)
+        let inX = attach.width > 0 ? pill / 2 + attach.width / 2 - Self.reach : 0
+        let inEnd = trail > 0 ? w - pill / 2 - send.width / 2 - stop.width + Self.reach : w
+        let inWidth = max(0, inEnd - inX)
+        let fieldX = inX * (1 - t)
+        let fieldWidth = inWidth + (w - inWidth) * t
+        let fieldHeight = subviews.first { $0[Role.self] == .field }?
+            .sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil)).height ?? 0
+        // In one row: the field's last line's middle level with the
+        // buttons' middle.
+        let drop = fieldHeight - (bottom + line / 2) - row / 2
+        let oneLine = fieldHeight < top + bottom + line * 1.5
+        let oneFieldY, oneRowY, oneTall: CGFloat
+        if oneLine {
+            oneTall = max(pill, 2 * max(drop, 0) + row + Self.under)
+            oneRowY = (oneTall - row) / 2
+            oneFieldY = oneRowY - drop
+        } else {
+            oneFieldY = max(-drop, 0)
+            oneTall = max(oneFieldY + fieldHeight, max(drop, 0) + row) + Self.under
+            oneRowY = oneTall - Self.under - row
+        }
+        // The middles of the ends' half circles, the + and send's in one
+        // row -- where they were in one line, as the words wrap.
+        let end = (oneLine ? oneTall : pill) / 2
+        let twoTall = fieldHeight + row + Self.under
+        var tall = oneTall + (twoTall - oneTall) * t
+        if let height, subviews.contains(where: { $0[Role.self] == .room }) { tall = max(tall, height) }
+        let fieldY = oneFieldY * (1 - t)
+        let rowY = oneRowY + (tall - Self.under - row - oneRowY) * t
+        let modelWidth = max(0, w - 2 * Self.side - attach.width - trail)
+        func x(_ one: CGFloat, _ two: CGFloat) -> CGFloat { one + (two - one) * t }
+        let frames = subviews.map { view -> CGRect in
+            func inRow(_ x: CGFloat, _ size: CGSize) -> CGRect {
+                CGRect(x: x, y: rowY + (row - size.height) / 2, width: size.width, height: size.height)
+            }
+            switch view[Role.self] {
+            case .field: return CGRect(x: fieldX, y: fieldY, width: fieldWidth, height: fieldHeight)
+            case .room: return CGRect(x: 0, y: fieldHeight, width: w, height: max(0, rowY - fieldHeight))
+            case .attach: return inRow(x(end - attach.width / 2, Self.side), attach)
+            case .model:
+                let size = view.sizeThatFits(ProposedViewSize(width: modelWidth, height: row))
+                return inRow(Self.side + attach.width, CGSize(width: min(size.width, modelWidth), height: size.height))
+            case .stop: return inRow(x(w - end - send.width / 2 - stop.width, w - Self.side - trail), stop)
+            case .send: return inRow(x(w - end - send.width / 2, w - Self.side - send.width), send)
+            }
+        }
+        return (tall, frames)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 320
+        return CGSize(width: width, height: arrange(width: width, height: proposal.height, subviews).0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let (_, frames) = arrange(width: bounds.width, height: bounds.height, subviews)
+        for (view, frame) in zip(subviews, frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
         }
     }
 }

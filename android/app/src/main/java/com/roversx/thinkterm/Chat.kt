@@ -1,5 +1,6 @@
 package com.roversx.thinkterm
 
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.view.HapticFeedbackConstants
@@ -53,6 +54,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -60,12 +62,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
@@ -105,6 +109,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -126,6 +134,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -159,6 +168,7 @@ import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -179,6 +189,8 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import kotlinx.coroutines.Job
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlin.math.abs
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.TileMode
@@ -204,6 +216,8 @@ import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.text.TextLayoutResult
 import kotlin.math.floor
 import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.imeAnimationSource
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 
@@ -858,6 +872,12 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     // the room it had until they fill it again (or, one gone while the
     // field was out, a moment later), not dropping and rising as they do.
     var footHeld by remember(target.pane) { mutableStateOf(false) }
+    // The field changing rows (`FieldOut.ahead`): how much more its card
+    // has to grow (less, to shrink) on the way. The list takes the room it
+    // will have at once and keeps it as the card goes, not laid out again
+    // at each step; anything else down here (the keyboard's margin) counts
+    // as it comes.
+    var footAhead by remember(target.pane) { mutableStateOf<(() -> Int)?>(null) }
     LaunchedEffect(fieldMoving) {
         if (fieldMoving) {
             footHeld = true
@@ -867,7 +887,8 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         val pace = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
         withTimeoutOrNull((450 * pace).toLong()) { snapshotFlow { footRaw >= footPx }.first { it } }
         footHeld = false
-        footPx = footRaw
+        // Changing rows, the room it will have.
+        footPx = footRaw + (footAhead?.invoke() ?: 0)
     }
     // The row on top when older ones were asked for: it stays in its place.
     var keep by remember(target.pane) { mutableStateOf<String?>(null) }
@@ -1302,7 +1323,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                 .navigationBarsPadding()
                 .onSizeChanged {
                     footRaw = it.height
-                    if (!fieldMoving && !footHeld) footPx = it.height
+                    if (!fieldMoving && !footHeld) footPx = it.height + (footAhead?.invoke() ?: 0)
                 }
                 // Clear of a large rounded screen corner, the keyboard down,
                 // and a little higher than that so it does not sit on the
@@ -1327,13 +1348,27 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             )
             val ime = WindowInsets.ime
             val nav = WindowInsets.navigationBars
-            val out = remember(target.pane, ime, nav) {
+            val keyboardShown by rememberUpdatedState(keyboardUp)
+            val view = LocalView.current
+            val out = remember(target.pane, ime, nav, view) {
                 FieldOut(
                     out = { fieldOut },
                     moving = { fieldMoving },
                     outness = { fieldOutness.value },
                     room = { pagePx - headerPx - maxOf(ime.getBottom(this), nav.getBottom(this)) - margins },
                     set = { fieldOut = it },
+                    // As last composed, and as the window has it now: the
+                    // first still says shown as the keyboard ends its way down.
+                    keyboardShown = {
+                        keyboardShown && ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) != false
+                    },
+                    ahead = { left ->
+                        // Held as the cards over it come back, the list
+                        // keeps their room, and the card's rows change it.
+                        if (left != null && footHeld && !fieldMoving) footPx += left()
+                        footAhead = left
+                        if (!fieldMoving && !footHeld) footPx = footRaw + (left?.invoke() ?: 0)
+                    },
                 )
             }
             key(target.pane, chat?.sessionKey ?: chat?.binding) {
@@ -3145,6 +3180,13 @@ private class FieldOut(
     val outness: () -> Float,
     val room: Density.() -> Int,
     val set: (Boolean) -> Unit,
+    /// The keyboard shown, as the page knows it (one floating over the page
+    /// takes no room at its foot, and shows only here).
+    val keyboardShown: () -> Boolean,
+    /// The field changing rows: how much more its card has to grow on the
+    /// way (px, less to shrink), asked as it goes, for the list to make the
+    /// room at once; null once it is there.
+    val ahead: ((() -> Int)?) -> Unit,
 )
 
 /// The lines the field shows in its card before it scrolls; from
@@ -3161,6 +3203,22 @@ private class FieldSizes {
     var field = 0
     var text: TextLayoutResult? = null
     val inField = IntArray(FIELD_LINES + 1)
+
+    /// How much shorter the card is than with the field over its own row
+    /// (`placeFieldRows`): what its way out starts from. None on the way.
+    var short = 0
+
+    /// The field and its buttons' height in one row of one line, as last
+    /// laid out: the pill the buttons stand in the ends of; and the
+    /// buttons' row it was laid out with (another row, another pill).
+    var pill = 0
+    var pillRow = 0
+
+    /// The field and its buttons' height as last laid out: now, in one row,
+    /// and in two (`placeFieldRows`).
+    var tall = 0
+    var one = 0
+    var two = 0
 
     /// The field's height in the card for what is in it now: as seen with
     /// as many lines, or else as its lines come to, `pad` around them.
@@ -3187,7 +3245,9 @@ private class FieldSizes {
 /// it, as a `/` is typed, the commands the agent takes. What is typed and
 /// not sent is kept for the pane's chat, as it comes and goes. Grown to
 /// a few lines, it offers to come out over the page (`out`), for a long
-/// message, and back.
+/// message, and back. With the keyboard down it is one row, the + and
+/// send either side of the field (`placeFieldRows`).
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: TerminalModel, backdrop: Backdrop, dark: Boolean, out: FieldOut, onSend: () -> Unit) {
     val ink = LocalChrome.current.ink
@@ -3242,9 +3302,15 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         }
         onSend()
     }
+    // Asked out over the page from one row: on the way to two rows first.
+    // Sent on the way, it stays in.
+    var expanding by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
     val send = { said: String ->
         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         // Said: the field goes back under the chat, to see what comes of it.
+        expanding?.cancel()
+        expanding = null
         out.set(false)
         val original = field.text
         model.chatDrafts[draftKey] = original
@@ -3265,6 +3331,8 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (command.args == null && from == 0) {
             // One that runs as it is goes now, as typed.
+            expanding?.cancel()
+            expanding = null
             out.set(false)
             val original = field.text
             model.chatDrafts[draftKey] = original
@@ -3282,8 +3350,13 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     val sizes = remember(scale) { FieldSizes() }
     // Lines as laid out, wrapped ones counted.
     var lines by remember { mutableIntStateOf(1) }
+    // One line's height as the field lays it out, in px, once it has: its
+    // height with one line, less its margins. (Empty, the text's own line
+    // is only the font's; the field keeps a line's room.)
+    var laidLine by remember(scale) { mutableIntStateOf(0) }
     val offersOut = isOut || lines >= FIELD_OUT_LINES
     val focus = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         AnimatedVisibility(
             // Over the field come out, they would stand over the bar.
@@ -3305,7 +3378,8 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                 )
             }
         }
-        val shape = RoundedCornerShape(24.dp)
+        // A pill in one row of one line, a card's corners taller.
+        val shape = remember(sizes) { RoundedCornerShape(FieldCorner(sizes)) }
         // Opaque out over the page, as a sheet is: a raised ground.
         val raised = if (dark) Color(0xFF1C1C1E) else Color.White
         Column(
@@ -3321,7 +3395,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                         return@layout layout(card.width, card.height) { card.place(0, 0) }
                     }
                     val pad = (12.dp + 2.dp).roundToPx()
-                    val cardIn = sizes.card - sizes.field + sizes.fieldIn(pad)
+                    val cardIn = sizes.card + sizes.short - sizes.field + sizes.fieldIn(pad)
                     val room = out.room(this).coerceAtLeast(cardIn)
                     val tall = (cardIn + (room - cardIn) * out.outness()).roundToInt().coerceIn(0, constraints.maxHeight)
                     val card = measurable.measure(constraints.copy(minHeight = tall, maxHeight = tall))
@@ -3348,116 +3422,309 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                     modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
                 )
             }
-            Box(
-                (if (moving) Modifier.weight(1f) else Modifier)
-                    .layout { measurable, constraints ->
-                        val box = measurable.measure(constraints)
-                        sizes.field = box.height
-                        if (!moving) sizes.text?.let { sizes.inField[it.lineCount.coerceIn(1, FIELD_LINES)] = box.height }
-                        layout(box.width, box.height) { box.place(0, 0) }
-                    },
-            ) {
-                // As large as the chat's text is set to be.
-                BasicTextField(
-                    value = field,
-                    onValueChange = { field = it },
-                    textStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp),
-                    cursorBrush = SolidColor(LeadBlue),
-                    maxLines = if (moving) Int.MAX_VALUE else FIELD_LINES,
-                    onTextLayout = {
-                        sizes.text = it
-                        lines = it.lineCount
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(if (moving) Modifier.fillMaxHeight() else Modifier)
-                        .focusRequester(focus)
-                        // Return on a keyboard sends, as on the desktop; Shift+Return
-                        // breaks the line, which the field does not do itself.
-                        .onPreviewKeyEvent { e ->
-                            if (!keyboardReturn(e)) return@onPreviewKeyEvent false
-                            if (e.type == KeyEventType.KeyDown) {
-                                // The field as it is now, not as last drawn: the
-                                // last letter may have come a moment before.
-                                val now = field.text
-                                val breakLine = {
-                                    val at = field.selection
-                                    field = TextFieldValue(now.substring(0, at.min) + "\n" + now.substring(at.max), TextRange(at.min + 1))
-                                }
-                                when {
-                                    e.nativeKeyEvent.isShiftPressed -> breakLine()
-                                    e.nativeKeyEvent.repeatCount > 0 -> {}
-                                    sendableNow(now) -> send(now)
-                                    // Nothing that can go yet (a picture on its
-                                    // way): the line breaks, as it did before.
-                                    now.isNotBlank() -> breakLine()
-                                }
-                            }
-                            true
-                        }
-                        // Clear of the button to take it out, where that is.
-                        .padding(start = 12.dp, end = if (offersOut) 44.dp else 12.dp, top = 12.dp, bottom = 2.dp),
-                    decorationBox = { inner ->
-                        Box {
-                            if (text.isEmpty()) {
-                                Text(chat?.placeholder.orEmpty(), fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp, color = secondary.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            inner()
-                        }
-                    },
-                )
-                // Out over the page and back, beside the first line: over
-                // the field, not making it taller.
-                Box(Modifier.matchParentSize(), contentAlignment = Alignment.TopEnd) {
-                    // The plain one: the card column's own is not for in here.
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = offersOut,
-                        enter = fadeIn(tween(160)) + scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.6f),
-                        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.6f),
-                    ) {
-                        FieldOutButton(out, secondary) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            if (out.out()) {
-                                out.set(false)
-                            } else {
-                                out.set(true)
-                                // Out to write more in: the keyboard comes with it.
-                                runCatching { focus.requestFocus() }
-                            }
-                        }
+            // Keyboard down, one row: the +, the field, send. Typing, the
+            // field over a row of its own, with the model beside the + --
+            // as out over the page. `rows` goes from the one (0) to the
+            // other (1), and the field slides from its place in one to its
+            // place in the other. Keys plugged in count as the keyboard up.
+            val keys by rememberUpdatedState(
+                LocalConfiguration.current.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO,
+            )
+            // Where the keyboard is going, known as it starts to slide: the
+            // field changes rows with it, not once it is all the way up or
+            // down. Followed outside of composition: the keyboard coming and
+            // going lays the card out again, and composes nothing.
+            val keyboard = WindowInsets.imeAnimationTarget
+            val keyboardFrom = WindowInsets.imeAnimationSource
+            val keyboardNow = WindowInsets.ime
+            val density = LocalDensity.current
+            // A line of the field's text as it is laid out -- not its sp:
+            // under a large system font size the text's sizes grow less
+            // than in proportion, a line by its font's size. Till laid
+            // out, what its sp makes.
+            val line = with(density) { if (laidLine > 0) laidLine.toDp() else (22 * scale).sp.toDp() }
+            // The round buttons: 40 dp, or as much more as a line of the
+            // field's taller text needs, so one row's pill stays 6 dp round
+            // them at any text size (`placeFieldRows`: the pill is the
+            // taller of their frame and the field's margins and line).
+            val button = maxOf(40.dp, 16.dp + line)
+            val rows = remember { Animatable(if (isOut || moving) 1f else 0f) }
+            val still by rememberUpdatedState(rememberReducedMotion())
+            LaunchedEffect(rows, keyboard, keyboardFrom, keyboardNow, density, out, sizes) {
+                snapshotFlow {
+                    // A keyboard floating over the page takes no room at its
+                    // foot: shown, with none taken and none being given back.
+                    val floating = out.keyboardShown() && keyboardNow.getBottom(density) == 0 &&
+                        keyboardFrom.getBottom(density) == 0
+                    (focused && (keys || floating || keyboard.getBottom(density) > 0)) || expanding != null || out.out() || out.moving()
+                }.collectLatest { two ->
+                    val goal = if (two) 1f else 0f
+                    if (rows.value == goal) return@collectLatest
+                    if (still) {
+                        rows.snapTo(goal)
+                        return@collectLatest
+                    }
+                    // As it is laid out on the way: wrapped lines may change
+                    // with the field's width.
+                    if (!out.moving()) out.ahead { (if (two) sizes.two else sizes.one) - sizes.tall }
+                    try {
+                        rows.animateTo(goal, spring(dampingRatio = 1f, stiffness = 600f))
+                    } finally {
+                        out.ahead(null)
                     }
                 }
             }
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (chat?.canAttach == true) AttachMenu(model, dark)
-                // The model takes the room there is, send keeps to the end.
-                Box(Modifier.weight(1f)) {
-                    chat?.model?.let { ModelChip(it, model, dark) }
-                }
-                // Something typed while it works: stopping stays at hand.
-                AnimatedVisibility(
-                    visible = working && !stop,
-                    enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.8f),
-                    exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.8f),
-                ) {
-                    StopButton(dark) {
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        model.chatInterrupt(chat?.binding)
+            Layout(
+                modifier = if (moving) Modifier.weight(1f) else Modifier,
+                content = {
+                    Box(
+                        Modifier
+                            .layoutId(FieldPart.FIELD)
+                            .layout { measurable, constraints ->
+                                val box = measurable.measure(constraints)
+                                sizes.field = box.height
+                                if (!moving) sizes.text?.let { sizes.inField[it.lineCount.coerceIn(1, FIELD_LINES)] = box.height }
+                                if (!moving && (sizes.text?.lineCount ?: 1) <= 1) laidLine = box.height - 12.dp.roundToPx() - 2.dp.roundToPx()
+                                layout(box.width, box.height) { box.place(0, 0) }
+                            },
+                    ) {
+                        // As large as the chat's text is set to be.
+                        BasicTextField(
+                            value = field,
+                            onValueChange = { field = it },
+                            textStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp),
+                            cursorBrush = SolidColor(LeadBlue),
+                            maxLines = if (moving) Int.MAX_VALUE else FIELD_LINES,
+                            onTextLayout = {
+                                sizes.text = it
+                                lines = it.lineCount
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (moving) Modifier.fillMaxHeight() else Modifier)
+                                .focusRequester(focus)
+                                .onFocusChanged { focused = it.isFocused }
+                                // Return on a keyboard sends, as on the desktop; Shift+Return
+                                // breaks the line, which the field does not do itself.
+                                .onPreviewKeyEvent { e ->
+                                    if (!keyboardReturn(e)) return@onPreviewKeyEvent false
+                                    if (e.type == KeyEventType.KeyDown) {
+                                        // The field as it is now, not as last drawn: the
+                                        // last letter may have come a moment before.
+                                        val now = field.text
+                                        val breakLine = {
+                                            val at = field.selection
+                                            field = TextFieldValue(now.substring(0, at.min) + "\n" + now.substring(at.max), TextRange(at.min + 1))
+                                        }
+                                        when {
+                                            e.nativeKeyEvent.isShiftPressed -> breakLine()
+                                            e.nativeKeyEvent.repeatCount > 0 -> {}
+                                            sendableNow(now) -> send(now)
+                                            // Nothing that can go yet (a picture on its
+                                            // way): the line breaks, as it did before.
+                                            now.isNotBlank() -> breakLine()
+                                        }
+                                    }
+                                    true
+                                }
+                                // Clear of the button to take it out, where that is.
+                                .padding(start = 12.dp, end = if (offersOut) 44.dp else 12.dp, top = 12.dp, bottom = 2.dp),
+                            decorationBox = { inner ->
+                                Box {
+                                    if (text.isEmpty()) {
+                                        Text(chat?.placeholder.orEmpty(), fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp, color = secondary.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    inner()
+                                }
+                            },
+                        )
+                        // Out over the page and back, beside the first line: over
+                        // the field, not making it taller.
+                        Box(Modifier.matchParentSize(), contentAlignment = Alignment.TopEnd) {
+                            // The plain one: the card column's own is not for in here.
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = offersOut,
+                                enter = fadeIn(tween(160)) + scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.6f),
+                                exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.6f),
+                            ) {
+                                FieldOutButton(out, secondary) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    if (out.out()) {
+                                        out.set(false)
+                                    } else {
+                                        // Out to write more in: the keyboard comes with it.
+                                        runCatching { focus.requestFocus() }
+                                        if (rows.value >= 1f) {
+                                            out.set(true)
+                                        } else if (expanding == null) {
+                                            // From one row: into two first, then out.
+                                            expanding = scope.launch {
+                                                try {
+                                                    snapshotFlow { rows.value >= 1f }.first { it }
+                                                    out.set(true)
+                                                } finally {
+                                                    if (expanding === coroutineContext[Job]) expanding = null
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                SendButton(stop, canSend, dark) {
-                    if (stop) {
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        model.chatInterrupt(chat?.binding)
-                    } else {
-                        send(text)
+                    if (chat?.canAttach == true) Box(Modifier.layoutId(FieldPart.ATTACH)) { AttachMenu(model, dark, button) }
+                    chat?.model?.let { Box(Modifier.layoutId(FieldPart.MODEL)) { ModelChip(it, model, dark) } }
+                    // Something typed while it works: stopping stays at hand.
+                    Box(Modifier.layoutId(FieldPart.STOP)) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = working && !stop,
+                            enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.8f),
+                            exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.8f),
+                        ) {
+                            StopButton(dark, button) {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                model.chatInterrupt(chat?.binding)
+                            }
+                        }
                     }
-                }
+                    Box(Modifier.layoutId(FieldPart.SEND)) {
+                        SendButton(stop, canSend, dark, button) {
+                            if (stop) {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                model.chatInterrupt(chat?.binding)
+                            } else {
+                                send(text)
+                            }
+                        }
+                    }
+                },
+            ) { measurables, constraints ->
+                // Out over the page and on the way, in two rows.
+                val shown = if (isOut || moving) 1f else rows.value
+                placeFieldRows(measurables, constraints, shown, moving, line, sizes)
             }
         }
+    }
+}
+
+/// The field card's corners: half its height -- a pill, its ends half
+/// circles -- while it stands one row of one line high, easing to a card's
+/// 24 dp as it grows past that into two rows. By its height alone: one row
+/// of one line is `FieldSizes.pill` and the card's margins over and under
+/// it (a dp over, still that), two rows are 30 dp more at least, at any
+/// text size. Not laid out in one row yet: a card's.
+private class FieldCorner(private val sizes: FieldSizes) : CornerSize {
+    override fun toPx(shapeSize: Size, density: Density): Float = with(density) {
+        val card = 24.dp.toPx()
+        val tall = shapeSize.height
+        if (sizes.pill <= 0) return@with minOf(card, tall / 2)
+        // The margins as `ChatField`'s padding rounds them.
+        val pill = (sizes.pill + 2 * 2.dp.roundToPx()).toFloat()
+        val round = pill + 1.dp.toPx()
+        val rows = pill + 28.dp.toPx()
+        when {
+            tall <= round -> tall / 2
+            tall >= rows -> card
+            else -> round / 2 + (card - round / 2) * (tall - round) / (rows - round)
+        }
+    }
+}
+
+/// The parts of the field's card that `placeFieldRows` places.
+private enum class FieldPart { FIELD, ATTACH, MODEL, STOP, SEND }
+
+/// The field and what goes with it, two ways. In one row (`rows` 0): the +,
+/// the field, then stop and send, the buttons beside the middle of the
+/// field's last line -- with one line, in the middles of the pill's half
+/// circles (`FieldCorner`). In two (1): the field across the card, over a
+/// row of the +, the model, stop and send. Between the two, each is where
+/// it is on its way, the model fading in. On the way out or back
+/// (`moving`, in two rows), the field takes what its row leaves of the
+/// height given.
+private fun MeasureScope.placeFieldRows(
+    measurables: List<Measurable>,
+    constraints: Constraints,
+    rows: Float,
+    moving: Boolean,
+    line: Dp,
+    sizes: FieldSizes,
+): MeasureResult {
+    fun part(p: FieldPart) = measurables.firstOrNull { it.layoutId == p }
+    val t = rows.coerceIn(0f, 1f)
+    val w = constraints.maxWidth
+    val loose = Constraints(maxWidth = w, maxHeight = constraints.maxHeight)
+    val attach = part(FieldPart.ATTACH)?.measure(loose)
+    val stop = part(FieldPart.STOP)?.measure(loose)
+    val send = part(FieldPart.SEND)?.measure(loose)
+    val lead = attach?.width ?: 0
+    val trail = (stop?.width ?: 0) + (send?.width ?: 0)
+    val row = maxOf(attach?.height ?: 0, stop?.height ?: 0, send?.height ?: 0)
+    // In one row the field reaches into the buttons' margins, to just
+    // clear of their circles.
+    val reach = 4.dp.roundToPx()
+    // In one row the + and send stand in the middles of the pill's half
+    // circles (`FieldCorner`): as far in from its ends as it is half tall,
+    // less what the card's margins are wider at its sides than over and
+    // under it (4 dp against 2, `ChatField`'s padding, each rounded as the
+    // padding rounds it). As tall as one line makes it -- also once the
+    // words wrap, so the buttons stay where they were. The field, between
+    // them, goes by the height last seen.
+    val sides = 4.dp.roundToPx() - 2.dp.roundToPx()
+    val lineTall = maxOf(row, 24.dp.roundToPx() + line.roundToPx())
+    val sendW = send?.width ?: 0
+    val stopW = stop?.width ?: 0
+    val pill = if (sizes.pill > 0 && sizes.pillRow == row) sizes.pill else lineTall
+    val endGuess = pill / 2 - sides
+    val inX = if (lead > 0) endGuess + lead / 2 - reach else 0
+    val inEnd = if (trail > 0) w - endGuess - sendW / 2 - stopW + reach else w
+    val inW = (inEnd - inX).coerceAtLeast(0)
+    val fieldX = (inX * (1 - t)).roundToInt()
+    val fieldW = (inW + (w - inW) * t).roundToInt().coerceIn(0, w)
+    val field = part(FieldPart.FIELD)!!.measure(
+        if (moving) {
+            Constraints.fixed(fieldW, (constraints.maxHeight - row).coerceAtLeast(0))
+        } else {
+            Constraints(minWidth = fieldW, maxWidth = fieldW, maxHeight = constraints.maxHeight)
+        },
+    )
+    // In one row: the field's last line's middle (its bottom margin and
+    // half a line up from its foot) level with the buttons' middle.
+    val lastMid = 2.dp.roundToPx() + line.roundToPx() / 2
+    val drop = field.height - lastMid - row / 2
+    val oneFieldY = maxOf(-drop, 0)
+    val oneRowY = maxOf(drop, 0)
+    // One line in one row: as much room under the buttons as over them, so
+    // the line and the buttons are in the card's middle at any text size.
+    val oneLine = (sizes.text?.lineCount ?: 1) <= 1
+    val oneTall = maxOf(oneFieldY + field.height, oneRowY + row + if (oneLine) oneRowY else 0)
+    if (oneLine && !moving) {
+        sizes.pill = oneTall
+        sizes.pillRow = row
+    }
+    val end = (if (oneLine) oneTall else pill) / 2 - sides
+    fun x(one: Int, two: Int) = (one + (two - one) * t).roundToInt()
+    val twoTall = field.height + row
+    val tall = (oneTall + (twoTall - oneTall) * t).roundToInt().coerceIn(constraints.minHeight, constraints.maxHeight)
+    sizes.short = if (moving) 0 else twoTall - tall
+    // Out or on the way, the field is as tall as the page gives: not a
+    // size to go back to.
+    if (!moving) {
+        sizes.tall = tall
+        sizes.one = oneTall
+        sizes.two = twoTall
+    }
+    val fieldY = (oneFieldY * (1 - t)).roundToInt()
+    val rowY = (oneRowY + (field.height - oneRowY) * t).roundToInt()
+    val model = part(FieldPart.MODEL)?.measure(Constraints(maxWidth = (w - lead - trail).coerceAtLeast(0), maxHeight = row))
+    return layout(w, tall) {
+        field.placeRelative(fieldX, fieldY)
+        // Not there at all in one row: not to be tapped under the field.
+        if (model != null && t > 0f) {
+            model.placeRelativeWithLayer(lead, rowY + (row - model.height) / 2) { alpha = t }
+        }
+        attach?.let { it.placeRelative(x(end - lead / 2, 0), rowY + (row - it.height) / 2) }
+        stop?.let { it.placeRelative(x(w - end - sendW / 2 - stopW, w - trail), rowY + (row - it.height) / 2) }
+        send?.let { it.placeRelative(x(w - end - sendW / 2, w - sendW), rowY + (row - it.height) / 2) }
     }
 }
 
@@ -3474,27 +3741,31 @@ private fun keyboardReturn(e: KeyEvent): Boolean {
 /// Stop, beside send while something is typed: the agent can be stopped
 /// without giving up what was typed.
 @Composable
-private fun StopButton(dark: Boolean, onClick: () -> Unit) {
+private fun StopButton(dark: Boolean, size: Dp, onClick: () -> Unit) {
     val ink = LocalChrome.current.ink
     val label = tr("chat.stop")
+    val k = size / 40.dp
     Box(
         Modifier
-            .minimumInteractiveComponentSize()
-            .size(40.dp)
+            .roundButton(size)
             .clip(CircleShape)
             .background(ink.copy(alpha = if (dark) 0.14f else 0.10f))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(ink))
+        Box(Modifier.size(11.dp * k).clip(RoundedCornerShape(2.5.dp * k)).background(ink))
     }
 }
+
+/// A round button's place: `across` wide, in a frame 4 dp wider each side
+/// -- 48 dp, a finger's room, for the standard 40.
+private fun Modifier.roundButton(across: Dp): Modifier = size(across + 8.dp).wrapContentSize().size(across)
 
 /// Send, or stop: the one round button at the field's end, small, with
 /// all of a finger's room around it.
 @Composable
-private fun SendButton(stop: Boolean, canSend: Boolean, dark: Boolean, onClick: () -> Unit) {
+private fun SendButton(stop: Boolean, canSend: Boolean, dark: Boolean, size: Dp, onClick: () -> Unit) {
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val fill by animateColorAsState(
@@ -3507,10 +3778,10 @@ private fun SendButton(stop: Boolean, canSend: Boolean, dark: Boolean, onClick: 
         label = "send",
     )
     val label = tr(if (stop) "chat.stop" else "chat.send")
+    val k = size / 40.dp
     Box(
         Modifier
-            .minimumInteractiveComponentSize()
-            .size(40.dp)
+            .roundButton(size)
             .clip(CircleShape)
             .background(fill)
             .clickable(enabled = stop || canSend, role = Role.Button, onClick = onClick)
@@ -3519,9 +3790,9 @@ private fun SendButton(stop: Boolean, canSend: Boolean, dark: Boolean, onClick: 
     ) {
         Crossfade(stop, animationSpec = tween(160), label = "send-icon") { stopping ->
             if (stopping) {
-                Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(listBackdrop(dark)))
+                Box(Modifier.size(11.dp * k).clip(RoundedCornerShape(2.5.dp * k)).background(listBackdrop(dark)))
             } else {
-                DesktopIcon("arrow-up", size = 18.dp, tint = if (canSend) Color.White else secondary, modifier = Modifier.alpha(if (canSend) 1f else 0.55f))
+                DesktopIcon("arrow-up", size = 18.dp * k, tint = if (canSend) Color.White else secondary, modifier = Modifier.alpha(if (canSend) 1f else 0.55f))
             }
         }
     }
@@ -3706,7 +3977,7 @@ private fun CommandRow(command: ChatCommand, onClick: () -> Unit) {
 /// The + beside the field: a photo, a file, or the clipboard's picture,
 /// put on the host to go with what is said next.
 @Composable
-private fun AttachMenu(model: TerminalModel, dark: Boolean) {
+private fun AttachMenu(model: TerminalModel, dark: Boolean, size: Dp) {
     val context = LocalContext.current
     val ink = LocalChrome.current.ink
     var menu by remember { mutableStateOf(false) }
@@ -3731,15 +4002,14 @@ private fun AttachMenu(model: TerminalModel, dark: Boolean) {
     Box {
         Box(
             Modifier
-                .minimumInteractiveComponentSize()
-                .size(40.dp)
+                .roundButton(size)
                 .clip(CircleShape)
                 .background(ink.copy(alpha = if (dark) 0.10f else 0.07f))
                 .clickable(role = Role.Button) { menu = true }
                 .semantics { contentDescription = label },
             contentAlignment = Alignment.Center,
         ) {
-            DesktopIcon("plus", size = 19.dp, tint = ink)
+            DesktopIcon("plus", size = 19.dp * (size / 40.dp), tint = ink)
         }
         AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
             // A phone with nothing to pick with says so rather than closing.
