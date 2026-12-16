@@ -89,13 +89,33 @@ goes. While it is set, when the system refuses to send the tailnet's UDP, as
 a firewall may, the error is logged the first time, then at most once a
 minute for each kind of error, with the number not logged since.
 
+## On a phone, through the Tailscale app
+
+By default, while the app's own tailnet is on, a phone reaches the tailnet's
+machines through the app's own node. To use the Tailscale app for them
+instead, turn on **Connect through the Tailscale app** in the app's Tailscale
+settings. The tailnet's addresses and names then go over the phone's own
+network, which the Tailscale app carries, exactly as with the app's own
+tailnet off: names are looked up by the phone's resolver, which is the
+network's DNS server while the Tailscale app is off, and a host with a jump
+host goes through it. The app stays signed in to the tailnet, so its machine
+list still works.
+
+The switch is off by default and shown only while the app's own tailnet is on.
+It applies to new connections; open ones stay as they were made. When a
+machine it sent over the phone's network cannot be reached, the error says
+that it went through the Tailscale app, and the app suggests checking that the
+Tailscale app is on and connected. The app does not check that itself.
+
 ## Where it differs from Tailscale's client
 
 - **Tailnet Lock.** The node does not check the signatures Tailnet Lock puts on
   node keys. The SSH host key of each machine is still checked.
-- **Names.** On a phone, while the app's own tailnet is on, a name under
-  `ts.net` or the tailnet's own domain that its node does not know, or cannot
-  be asked because it is not running, is not looked up on the network's DNS
-  server, which would learn the tailnet's name from it. That includes another
-  tailnet's names that the Tailscale app would resolve: reach those machines
-  by their 100.x address while the app's own tailnet is on.
+- **Names.** On a phone, while the app's own tailnet is on and **Connect
+  through the Tailscale app** is off, a name under `ts.net` or the tailnet's
+  own domain that its node does not know, or cannot be asked because it is
+  not running, is not looked up on the network's DNS server, which would learn
+  the tailnet's name from it. That includes another tailnet's names that the
+  Tailscale app would resolve: reach those machines by their 100.x address
+  while the app's own tailnet is on, or turn on **Connect through the
+  Tailscale app**.

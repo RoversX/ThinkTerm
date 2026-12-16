@@ -1622,7 +1622,7 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
             Some(Err(err)) => Err(err.context("reaching the jump host through the tailnet")),
             None => {
                 let began = std::time::Instant::now();
-                let stream = tcp(&host, port).await?;
+                let stream = tcp(&host, port).await.map_err(|err| crate::tailnet::system_failed(&host, err))?;
                 Ok((Box::new(stream) as Stream, began.elapsed(), ()))
             }
         }
@@ -1723,7 +1723,7 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
                 }
                 None => {
                     let began = std::time::Instant::now();
-                    let stream = tcp(&host, port).await?;
+                    let stream = tcp(&host, port).await.map_err(|err| crate::tailnet::system_failed(&host, err))?;
                     Ok((Box::new(stream) as Stream, began.elapsed(), Way::System))
                 }
             }

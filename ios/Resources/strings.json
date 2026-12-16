@@ -613,7 +613,10 @@
     "chat.field.expand": "Vergrößern",
     "chat.field.collapse": "Verkleinern",
     "c.quic": "QUIC verwenden, wenn verfügbar",
-    "c.quic.foot": "Wo ThinkTerm auf dem Computer es anbietet, wechselt das Terminal nach der Anmeldung über SSH zu QUIC: Die Verbindung übersteht einen Netzwechsel und ist nach einem Abbruch schneller wieder da. Uploads, Chat und Serverstatus bleiben bei SSH."
+    "c.quic.foot": "Wo ThinkTerm auf dem Computer es anbietet, wechselt das Terminal nach der Anmeldung über SSH zu QUIC: Die Verbindung übersteht einen Netzwechsel und ist nach einem Abbruch schneller wieder da. Uploads, Chat und Serverstatus bleiben bei SSH.",
+    "tn.useapp": "Über die Tailscale-App verbinden",
+    "tn.useapp.foot": "Die Geräte deines Tailnets werden über das Netzwerk dieses Telefons erreicht, also über die Tailscale-App, die eingeschaltet und verbunden sein muss. ThinkTerm bleibt für die Geräteliste im Tailnet. Gilt für neue Verbindungen.",
+    "hint.tailscaleapp": "Dieses Gerät wird jetzt über die Tailscale-App erreicht. Prüfen Sie, ob die App eingeschaltet und verbunden ist, oder schalten Sie „Über die Tailscale-App verbinden“ in den Tailscale-Einstellungen von ThinkTerm aus."
   },
   "en-US": {
     "about.build": "Build",
@@ -1229,7 +1232,10 @@
     "chat.field.expand": "Expand",
     "chat.field.collapse": "Collapse",
     "c.quic": "Use QUIC when available",
-    "c.quic.foot": "Where the computer’s ThinkTerm offers it, the terminal moves to QUIC after signing in over SSH: the connection survives a change of network and comes back faster after a drop. Uploads, chat and Server Status stay on SSH."
+    "c.quic.foot": "Where the computer’s ThinkTerm offers it, the terminal moves to QUIC after signing in over SSH: the connection survives a change of network and comes back faster after a drop. Uploads, chat and Server Status stay on SSH.",
+    "tn.useapp": "Connect through the Tailscale app",
+    "tn.useapp.foot": "Your tailnet’s machines are reached over this phone’s own network, through the Tailscale app, which must be on and connected. ThinkTerm stays in the tailnet for the machine list. Applies to new connections.",
+    "hint.tailscaleapp": "This machine is reached through the Tailscale app now. Check that the app is on and connected, or turn off “Connect through the Tailscale app” in ThinkTerm’s Tailscale settings."
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -1845,7 +1851,10 @@
     "chat.field.expand": "Agrandir",
     "chat.field.collapse": "Réduire",
     "c.quic": "Utiliser QUIC si disponible",
-    "c.quic.foot": "Là où ThinkTerm le propose sur l’ordinateur, le terminal passe à QUIC après la connexion SSH : la connexion survit à un changement de réseau et revient plus vite après une coupure. Les envois de fichiers, le chat et l’état du serveur restent sur SSH."
+    "c.quic.foot": "Là où ThinkTerm le propose sur l’ordinateur, le terminal passe à QUIC après la connexion SSH : la connexion survit à un changement de réseau et revient plus vite après une coupure. Les envois de fichiers, le chat et l’état du serveur restent sur SSH.",
+    "tn.useapp": "Se connecter via l’app Tailscale",
+    "tn.useapp.foot": "Les machines de votre tailnet sont jointes par le réseau de ce téléphone, via l’app Tailscale, qui doit être activée et connectée. ThinkTerm reste dans le tailnet pour la liste des machines. S’applique aux nouvelles connexions.",
+    "hint.tailscaleapp": "Cette machine est désormais jointe via l’app Tailscale. Vérifiez que l’app est activée et connectée, ou désactivez « Se connecter via l’app Tailscale » dans les réglages Tailscale de ThinkTerm."
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -2461,7 +2470,10 @@
     "chat.field.expand": "展開",
     "chat.field.collapse": "折りたたむ",
     "c.quic": "利用できるときは QUIC を使う",
-    "c.quic.foot": "コンピュータの ThinkTerm が対応していれば、SSH でサインインしたあとターミナルは QUIC に切り替わります。ネットワークが変わっても接続が続き、切れたあとの再接続も速くなります。アップロード、チャット、サーバーの状態は SSH のままです。"
+    "c.quic.foot": "コンピュータの ThinkTerm が対応していれば、SSH でサインインしたあとターミナルは QUIC に切り替わります。ネットワークが変わっても接続が続き、切れたあとの再接続も速くなります。アップロード、チャット、サーバーの状態は SSH のままです。",
+    "tn.useapp": "Tailscale アプリ経由で接続",
+    "tn.useapp.foot": "tailnet のマシンへは、この端末のネットワークから Tailscale アプリを通して接続します。Tailscale アプリをオンにして接続しておく必要があります。マシン一覧のため、ThinkTerm 自身も tailnet に参加したままです。新しい接続から適用されます。",
+    "hint.tailscaleapp": "このマシンには現在 Tailscale アプリ経由で接続しています。アプリがオンで接続済みか確認するか、ThinkTerm の Tailscale 設定で「Tailscale アプリ経由で接続」をオフにしてください。"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -3077,6 +3089,9 @@
     "chat.field.expand": "展开",
     "chat.field.collapse": "收起",
     "c.quic": "可用时使用 QUIC",
-    "c.quic.foot": "电脑上的 ThinkTerm 支持时，终端在通过 SSH 登录后改走 QUIC：换网络时连接不断，断线后也重连得更快。上传、聊天和服务器状态仍走 SSH。"
+    "c.quic.foot": "电脑上的 ThinkTerm 支持时，终端在通过 SSH 登录后改走 QUIC：换网络时连接不断，断线后也重连得更快。上传、聊天和服务器状态仍走 SSH。",
+    "tn.useapp": "用 Tailscale App 连接",
+    "tn.useapp.foot": "连 tailnet 里的机器时改走手机自己的网络，也就是 Tailscale App，需要它已打开并连上。ThinkTerm 自己仍留在 tailnet 里，用来显示机器列表。只影响之后的新连接。",
+    "hint.tailscaleapp": "现在连这台机器走的是 Tailscale App。检查它是否已打开并连上，或者在 ThinkTerm 的 Tailscale 设置里关掉“用 Tailscale App 连接”。"
   }
 }

@@ -60,6 +60,7 @@ import com.roversx.thinkterm.core.tailnetRestart
 import com.roversx.thinkterm.core.tailnetSet
 import com.roversx.thinkterm.core.tailnetStatus
 import com.roversx.thinkterm.core.tailnetSupported
+import com.roversx.thinkterm.core.tailnetUseSystemNetwork
 import kotlinx.coroutines.delay
 
 /// The app's own device in a tailnet: ThinkTerm joins by itself, so the
@@ -95,6 +96,11 @@ object TailnetStore {
     /// Blank for a name made from the device's keys.
     var hostname by mutableStateOf("")
         private set
+    /// The tailnet's machines go by the phone's own network, for the
+    /// Tailscale app to carry, not through the node, which runs on for
+    /// the machine list. Off unless chosen.
+    var useApp by mutableStateOf(false)
+        private set
 
     fun init(context: Context, hosts: HostStore) {
         if (::prefs.isInitialized) return
@@ -105,6 +111,16 @@ object TailnetStore {
         controlUrl = prefs.getString("tailnet.control", "") ?: ""
         hostname = prefs.getString("tailnet.hostname", "") ?: ""
         hasAuthKey = store.appSecret(AUTH_KEY) != null
+        useApp = prefs.getBoolean("tailnet.useApp", false)
+        // Told before the node is asked for (`apply`), so no machine of
+        // the tailnet's is dialled through it first.
+        tailnetUseSystemNetwork(useApp)
+    }
+
+    fun keepUseApp(on: Boolean) {
+        useApp = on
+        prefs.edit().putBoolean("tailnet.useApp", on).apply()
+        tailnetUseSystemNetwork(on)
     }
 
     fun join(on: Boolean) {
@@ -521,6 +537,14 @@ private fun TailnetMainScreen(onBack: () -> Unit, openAdvanced: () -> Unit) {
                     RowTitle(tr("tn.machines"))
                     RowValue(tr("tn.online.count", TailnetStore.machines.count { it.online == true }.toString()))
                 }
+            }
+        }
+
+        // Only while the node is asked for: with it off, the tailnet's
+        // machines go by the phone's own network anyway.
+        if (TailnetStore.enabled) {
+            Group(footer = tr("tn.useapp.foot")) {
+                SwitchRow(tr("tn.useapp"), TailnetStore.useApp) { TailnetStore.keepUseApp(it) }
             }
         }
 

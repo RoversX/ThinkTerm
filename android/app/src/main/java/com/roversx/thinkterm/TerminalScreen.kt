@@ -2149,6 +2149,9 @@ private fun connectionCovers(model: TerminalModel): Boolean {
 private fun hintFor(reason: String): String? {
     val r = reason.lowercase()
     return when {
+        // A machine of the tailnet's, sent by the phone's own network for
+        // the Tailscale app to carry, that did not answer there.
+        r.contains("through the tailscale app") -> tr("hint.tailscaleapp")
         // Before "auth": the host refused nothing, the key never signed.
         r.contains("security key") && r.contains("cancelled") -> tr("hint.sk.cancelled")
         r.contains("security key") -> tr("hint.sk.failed")

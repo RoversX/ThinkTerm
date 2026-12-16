@@ -362,6 +362,7 @@ EXTRA = {
         "L’hôte utilise une autre version de ThinkTerm. Mettez l’un des deux à jour.",
         "Auf dem Host läuft eine andere ThinkTerm-Version. Aktualisieren Sie eine von beiden.",
     ],
+    "hint.tailscaleapp": ["This machine is reached through the Tailscale app now. Check that the app is on and connected, or turn off “Connect through the Tailscale app” in ThinkTerm’s Tailscale settings.", "现在连这台机器走的是 Tailscale App。检查它是否已打开并连上，或者在 ThinkTerm 的 Tailscale 设置里关掉“用 Tailscale App 连接”。", "このマシンには現在 Tailscale アプリ経由で接続しています。アプリがオンで接続済みか確認するか、ThinkTerm の Tailscale 設定で「Tailscale アプリ経由で接続」をオフにしてください。", "Cette machine est désormais jointe via l’app Tailscale. Vérifiez que l’app est activée et connectée, ou désactivez « Se connecter via l’app Tailscale » dans les réglages Tailscale de ThinkTerm.", "Dieses Gerät wird jetzt über die Tailscale-App erreicht. Prüfen Sie, ob die App eingeschaltet und verbunden ist, oder schalten Sie „Über die Tailscale-App verbinden“ in den Tailscale-Einstellungen von ThinkTerm aus."],
     # files left on the host from the phone
     "attach": ["Attach", "添加附件", "添付", "Joindre", "Anhängen"],
     "attach.photo": ["Photo Library", "照片图库", "写真ライブラリ", "Photothèque", "Fotomediathek"],
@@ -415,6 +416,9 @@ EXTRA = {
     "tn.online.count": ["%@ online", "%@ 台在线", "%@ 台オンライン", "%@ en ligne", "%@ online"],
     "tn.turnoff": ["Turn Off for Now", "暂时关闭", "一時的にオフ", "Désactiver pour l’instant", "Vorerst ausschalten"],
     "tn.turnoff.foot": ["Turning off keeps the sign-in: on again, it connects at once. Logging out needs a new sign-in.", "暂时关闭会保留登录，下次打开直接连上；退出登录后要重新登录。", "オフにしてもログインは残り、次にオンにするとすぐ接続します。ログアウトすると再ログインが必要です。", "Désactiver garde la connexion au compte : réactivé, il se connecte aussitôt. Se déconnecter demande de se reconnecter.", "Ausschalten behält die Anmeldung: wieder eingeschaltet, verbindet es sich sofort. Nach dem Abmelden musst du dich neu anmelden."],
+    # tailnet machines over the phone's own network, for the Tailscale app
+    "tn.useapp": ["Connect through the Tailscale app", "用 Tailscale App 连接", "Tailscale アプリ経由で接続", "Se connecter via l’app Tailscale", "Über die Tailscale-App verbinden"],
+    "tn.useapp.foot": ["Your tailnet’s machines are reached over this phone’s own network, through the Tailscale app, which must be on and connected. ThinkTerm stays in the tailnet for the machine list. Applies to new connections.", "连 tailnet 里的机器时改走手机自己的网络，也就是 Tailscale App，需要它已打开并连上。ThinkTerm 自己仍留在 tailnet 里，用来显示机器列表。只影响之后的新连接。", "tailnet のマシンへは、この端末のネットワークから Tailscale アプリを通して接続します。Tailscale アプリをオンにして接続しておく必要があります。マシン一覧のため、ThinkTerm 自身も tailnet に参加したままです。新しい接続から適用されます。", "Les machines de votre tailnet sont jointes par le réseau de ce téléphone, via l’app Tailscale, qui doit être activée et connectée. ThinkTerm reste dans le tailnet pour la liste des machines. S’applique aux nouvelles connexions.", "Die Geräte deines Tailnets werden über das Netzwerk dieses Telefons erreicht, also über die Tailscale-App, die eingeschaltet und verbunden sein muss. ThinkTerm bleibt für die Geräteliste im Tailnet. Gilt für neue Verbindungen."],
     # Settings, About: what the app ships that is not its own (Licenses.swift).
     "licenses": ["Open Source Licenses", "开源许可", "オープンソースライセンス", "Licences open source", "Open-Source-Lizenzen"],
     "licenses.assets": ["Fonts and Icons", "字体和图标", "フォントとアイコン", "Polices et icônes", "Schriften und Symbole"],

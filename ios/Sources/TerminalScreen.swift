@@ -2349,6 +2349,11 @@ struct ConnectionCard: View {
     /// What the reason usually means, in plain words.
     static func hint(for reason: String) -> String? {
         let r = reason.lowercased()
+        // A machine of the tailnet's, sent by the phone's own network for
+        // the Tailscale app to carry, that did not answer there.
+        if r.contains("through the tailscale app") {
+            return tr("hint.tailscaleapp")
+        }
         if r.contains("refused the login") || r.contains("auth") {
             return tr("hint.auth")
         }

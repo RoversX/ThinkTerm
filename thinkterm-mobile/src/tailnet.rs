@@ -10,7 +10,12 @@
 //! connections to the tailnet's machines go through it (`dial`), and
 //! everything else by the system's network as before. Where the library
 //! does not run there is no node and nothing goes through one.
+//!
+//! A person can send the tailnet's machines by the system's network too
+//! (`tailnet_use_system_network`), for the Tailscale app to carry them.
+//! The node runs on then, for its machine list.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Where the node is and the machines it sees, for the shell to draw.
@@ -507,6 +512,32 @@ mod held {
         }
     }
 
+    /// Whether `host` would have gone through the node but for the switch
+    /// (`super::SYSTEM_NETWORK`): the node is asked for, and `host` is one
+    /// of the tailnet's machines as far as can be told without asking the
+    /// network -- an address in its ranges, a name only a tailnet
+    /// resolves, or a machine the node lists.
+    pub fn diverted(host: &str) -> bool {
+        let host = host.trim_end_matches('.');
+        let (wanted, node) = {
+            let state = STATE.lock().unwrap();
+            (state.wanted.is_some(), state.node.clone())
+        };
+        if !wanted {
+            return false;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return in_tailnet_ranges(ip);
+        }
+        let Some(node) = node else {
+            return node::is_tailnet_name(host, None);
+        };
+        node.shared().is_tailnet_name(host)
+            || node.peers().iter().any(|peer| {
+                peer.name.eq_ignore_ascii_case(host) || peer.fqdn.trim_end_matches('.').eq_ignore_ascii_case(host)
+            })
+    }
+
     /// Whether `ip` is in the ranges a tailnet gives its machines:
     /// 100.64.0.0/10 and fd7a:115c:a1e0::/48.
     pub(super) fn in_tailnet_ranges(ip: std::net::IpAddr) -> bool {
@@ -524,7 +555,9 @@ mod held {
 
     #[cfg(test)]
     mod tests {
-        use super::in_tailnet_ranges;
+        use super::{in_tailnet_ranges, NodeConfig, STATE};
+        use crate::tailnet::{dial, system_failed, tailnet_use_system_network};
+        use anyhow::anyhow;
 
         #[test]
         fn only_a_tailnet_s_addresses_are_its_machines() {
@@ -534,6 +567,59 @@ mod held {
             for ip in ["100.63.255.255", "100.128.0.1", "192.0.2.10", "2001:db8::1", "fd7a:115c:a1e1::5"] {
                 assert!(!in_tailnet_ranges(ip.parse().unwrap()), "{ip}");
             }
+        }
+
+        #[tokio::test]
+        async fn the_switch_sends_the_tailnet_s_machines_by_the_system_s_network() {
+            // The switch clears what QUIC keeps, which its tests use.
+            let _one = crate::quic::one_at_a_time();
+            // A node asked for that could not start, put in place by hand
+            // so that no node starts: the tailnet's names then fail here,
+            // and are looked up nowhere else.
+            let before = {
+                let mut state = STATE.lock().unwrap();
+                let wanted = NodeConfig {
+                    control_url: None,
+                    hostname: None,
+                    auth_key: None,
+                    node_keys: String::new(),
+                    forward_ports: Vec::new(),
+                    ports_opened_to: None,
+                };
+                (state.wanted.replace(wanted), state.error.replace("could not start".into()))
+            };
+            let name = "box.example.ts.net";
+            let said = |err: anyhow::Error| format!("{err:#}");
+
+            assert!(matches!(dial(name, 22).await, Some(Err(_))));
+            assert_eq!(said(system_failed(name, anyhow!("connecting timed out"))), "connecting timed out");
+
+            tailnet_use_system_network(true);
+            assert!(dial(name, 22).await.is_none());
+            assert!(dial("100.100.1.2", 22).await.is_none());
+            for host in [name, "100.100.1.2", "fd7a:115c:a1e0::9"] {
+                assert_eq!(
+                    said(system_failed(host, anyhow!("connecting timed out"))),
+                    "reaching the tailnet's machine through the Tailscale app: connecting timed out",
+                    "{host}"
+                );
+            }
+            // A host that is not the tailnet's failed as it would have anyway.
+            for host in ["192.0.2.10", "host.example.com"] {
+                let failed = system_failed(host, anyhow!("connecting timed out"));
+                assert_eq!(said(failed), "connecting timed out", "{host}");
+            }
+            // With no node asked for, every host went by the system's network
+            // without the switch, so it is not what sent this one there.
+            let wanted = STATE.lock().unwrap().wanted.take();
+            assert_eq!(said(system_failed(name, anyhow!("connecting timed out"))), "connecting timed out");
+            STATE.lock().unwrap().wanted = wanted;
+
+            tailnet_use_system_network(false);
+            assert!(matches!(dial(name, 22).await, Some(Err(_))));
+
+            let mut state = STATE.lock().unwrap();
+            (state.wanted, state.error) = before;
         }
     }
 }
@@ -564,9 +650,50 @@ mod held {
     pub async fn dial(_host: &str, _port: u16) -> Option<Result<tokio::io::DuplexStream>> {
         None
     }
+
+    pub fn diverted(_host: &str) -> bool {
+        false
+    }
 }
 
-pub use held::dial;
+/// The tailnet's machines go by the system's network, as every other
+/// host does: the person's choice, for the Tailscale app to carry them
+/// (`tailnet_use_system_network`). Off unless the shell says so.
+static SYSTEM_NETWORK: AtomicBool = AtomicBool::new(false);
+
+/// A connection to `host` through the app's own node, when it is one of
+/// the tailnet's machines (`held::dial`); none for any other host, nor
+/// for any while the tailnet's go by the system's network.
+pub async fn dial(host: &str, port: u16) -> Option<anyhow::Result<tokio::io::DuplexStream>> {
+    if SYSTEM_NETWORK.load(Ordering::SeqCst) {
+        return None;
+    }
+    held::dial(host, port).await
+}
+
+/// What a connection to `host` by the system's network failed with, said
+/// as having been for the Tailscale app to carry when the switch sent it
+/// there: the shells look for these words to point at the app.
+pub fn system_failed(host: &str, err: anyhow::Error) -> anyhow::Error {
+    if SYSTEM_NETWORK.load(Ordering::SeqCst) && held::diverted(host) {
+        return err.context("reaching the tailnet's machine through the Tailscale app");
+    }
+    err
+}
+
+/// Send the tailnet's machines by the system's network -- through the
+/// Tailscale app, when it is on -- or, as by default, through the app's
+/// own node. Either way the node runs on as it was asked to, and its
+/// machine list with it. Connections made already stay as they are.
+#[uniffi::export]
+pub fn tailnet_use_system_network(on: bool) {
+    // A machine reached by the system's network before may be reached
+    // through the node now, and stays on SSH then (`ssh::run`): nothing a
+    // reconnect would dial at once by the system's network is kept.
+    if SYSTEM_NETWORK.swap(on, Ordering::SeqCst) != on {
+        crate::quic::tailnet_changed();
+    }
+}
 
 /// Whether this build can join a tailnet by itself: what the backend it
 /// holds a node with says, not the engine alone.

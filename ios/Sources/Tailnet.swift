@@ -32,6 +32,15 @@ final class TailnetStore: ObservableObject {
     @Published var hostname: String {
         didSet { defaults.set(hostname, forKey: "tailnet.hostname") }
     }
+    /// The tailnet's machines go by the phone's own network, for the
+    /// Tailscale app to carry, not through the node, which runs on for
+    /// the machine list. Off unless chosen.
+    @Published var useApp: Bool {
+        didSet {
+            defaults.set(useApp, forKey: "tailnet.useApp")
+            tailnetUseSystemNetwork(on: useApp)
+        }
+    }
 
     private let defaults = UserDefaults.standard
     private var poll: Timer?
@@ -42,6 +51,10 @@ final class TailnetStore: ObservableObject {
         enabled = defaults.bool(forKey: "tailnet.enabled")
         controlURL = defaults.string(forKey: "tailnet.control") ?? ""
         hostname = defaults.string(forKey: "tailnet.hostname") ?? ""
+        useApp = defaults.bool(forKey: "tailnet.useApp")
+        // Told before the node is asked for (`apply`), so no machine of
+        // the tailnet's is dialled through it first.
+        tailnetUseSystemNetwork(on: useApp)
     }
 
     /// An auth key, for joining without a login in the browser; kept with
@@ -353,6 +366,16 @@ struct TailnetSettingsView: View {
                         }
                     }
                     LabeledContent(tr("tn.machines"), value: tr("tn.online.count", "\(tailnet.machines.filter { $0.online == true }.count)"))
+                }
+            }
+
+            // Only while the node is asked for: with it off, the tailnet's
+            // machines go by the phone's own network anyway.
+            if tailnet.enabled {
+                Section {
+                    Toggle(tr("tn.useapp"), isOn: $tailnet.useApp)
+                } footer: {
+                    Text(tr("tn.useapp.foot"))
                 }
             }
 
