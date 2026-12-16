@@ -2320,7 +2320,9 @@ impl crate::TermWindow {
     /// content: a rounded thumb the height of the visible share of the
     /// scrollback, positioned by the pixel, shown while the view moves and
     /// fading out afterwards. Nothing is reserved for it in the layout.
-    /// The hit area is wider than the thumb so a 5px line can be grabbed.
+    /// The strip it claims along the pane's edge is far wider than the
+    /// thumb, so a hairline can be grabbed without aiming, and moving the
+    /// pointer onto it brings back a bar that has already faded out.
     fn paint_overlay_scrollbar(
         &mut self,
         layers: &mut TripleLayerQuadAllocator,
@@ -2333,10 +2335,29 @@ impl crate::TermWindow {
     ) -> anyhow::Result<()> {
         let pane_id = pos.pane.pane_id();
         let dims = pos.pane.get_dimensions();
-        // Nothing to indicate while the whole history fits on screen.
-        if dims.scrollback_rows <= dims.viewport_rows {
+        let tokens = crate::ui::UiTokens::for_dpi(self.dimensions.dpi);
+        let track_top = content_top + tokens.scrollbar_margin_y;
+        let track_height =
+            (content_bottom - content_top - 2.0 * tokens.scrollbar_margin_y).max(0.0);
+        // The strip, recorded whether or not the bar is up: a bar that has
+        // faded out is brought back by the pointer entering it, which needs
+        // its geometry while there is nothing to draw. Nothing to indicate
+        // while the whole history fits on screen.
+        let hit_width = crate::termwindow::OVERLAY_SCROLLBAR_HIT_WIDTH
+            * crate::ui::ui_scale_for_dpi(self.dimensions.dpi);
+        let strip = (dims.scrollback_rows > dims.viewport_rows
+            && track_height >= tokens.scrollbar_min_thumb)
+            .then(|| crate::termwindow::OverlayScrollStrip {
+                x: (content_right - tokens.scrollbar_inset - hit_width).max(0.0),
+                width: hit_width,
+                top: track_top,
+                height: track_height,
+            });
+        self.pane_state(pane_id).scrollbar_strip = strip;
+        let Some(strip) = strip else {
             return Ok(());
-        }
+        };
+
         let now = Instant::now();
         let (opacity, next_frame) = self.overlay_scrollbar_opacity(pane_id, now);
         if let Some(due) = next_frame {
@@ -2346,15 +2367,8 @@ impl crate::TermWindow {
             return Ok(());
         }
 
-        let tokens = crate::ui::UiTokens::for_dpi(self.dimensions.dpi);
         let ui_palette =
             self.chrome();
-        let track_top = content_top + tokens.scrollbar_margin_y;
-        let track_height =
-            (content_bottom - content_top - 2.0 * tokens.scrollbar_margin_y).max(0.0);
-        if track_height < tokens.scrollbar_min_thumb {
-            return Ok(());
-        }
         let thumb = ScrollHit::thumb_px(
             &*pos.pane,
             current_viewport,
@@ -2375,11 +2389,11 @@ impl crate::TermWindow {
         let thumb_x = content_right - tokens.scrollbar_inset - thumb_width;
         let thumb_top = track_top + thumb.top as f32;
 
-        // Hit areas: a strip three thumbs wide, so the pointer need not
-        // land on the line itself. Pushed after the pane's own items, so
+        // Hit areas: the strip the bar claimed above, so the pointer need
+        // not land on the line itself. Pushed after the pane's own items, so
         // they win the reverse walk in resolve_ui_item.
-        let hit_width = (tokens.scrollbar_width * 3.0).max(12.0);
-        let hit_x = (content_right - tokens.scrollbar_inset - hit_width).max(0.0) as usize;
+        let hit_x = strip.x as usize;
+        let hit_width = strip.width as usize;
         let track = ScrollTrack {
             pane_id,
             track_top: track_top as usize,
