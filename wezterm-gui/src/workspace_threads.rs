@@ -9412,6 +9412,16 @@ impl WorkspaceThreadStore {
             .filter(|space| Self::space_in_scope(space, scope))
             .collect();
         let space_ids: Vec<SpaceId> = spaces.iter().map(|space| space.id.clone()).collect();
+        // A remote server's tree also carries Spaces this device does not hold
+        // under this name: another device's, one held under the name the
+        // server was reached by before, one the ingest refused. Their rows
+        // are not this connection's to remove -- treating them as deleted
+        // here once wiped a Space off a server reached under a second name.
+        // So only rows inside the Spaces held under this name are removed.
+        let removable = |space_id: &str| match scope {
+            PublishScope::Domain(_) => space_ids.iter().any(|id| id == space_id),
+            PublishScope::Host => true,
+        };
 
         let mut ops = vec![];
         // Reorders go after every create so each row they name exists.
@@ -9508,7 +9518,31 @@ impl WorkspaceThreadStore {
                 }
                 for thread in &project.threads {
                     live_threads.insert(thread.id.as_str());
-                    let Some(known) = last_known.thread(&thread.id) else {
+                    let mut known = last_known.thread(&thread.id);
+                    // A thread that changed project ("Move to Space"). No op
+                    // moves a thread to another project, and every other
+                    // thread op finds its thread by id wherever it is, so the
+                    // move is restated as a delete and a create under the same
+                    // id. Both travel in this one batch, which the server
+                    // applies at once: no device sees the thread gone, and the
+                    // layout it keeps by thread id stays. A destination another
+                    // device removed meanwhile makes the server refuse the pair
+                    // whole (`codec::apply_ops`), leaving the thread where it
+                    // was. Left unsaid, the server kept the thread where it was
+                    // and its next tree put it back there, cut off from its
+                    // renamed terminal.
+                    if let Some(moved) = known.filter(|known| {
+                        known.project_id != project.id
+                            && last_known
+                                .project(&known.project_id)
+                                .is_some_and(|from| removable(&from.space_id))
+                    }) {
+                        ops.push(codec::TreeOp::DeleteThread {
+                            thread_id: moved.id.clone(),
+                        });
+                        known = None;
+                    }
+                    let Some(known) = known else {
                         ops.push(codec::TreeOp::CreateThread {
                             thread_id: thread.id.clone(),
                             project_id: project.id.clone(),
@@ -9586,17 +9620,6 @@ impl WorkspaceThreadStore {
         }
         ops.extend(order_ops);
 
-        // A remote server's tree also carries Spaces this device does not hold
-        // under this name: another device's, one held under the name the
-        // server was reached by before, one the ingest refused. Their rows
-        // are not this connection's to remove -- treating them as deleted
-        // here once wiped a Space off a server reached under a second name.
-        // So only rows inside the Spaces held under this name are removed.
-        let removable = |space_id: &str| match scope {
-            PublishScope::Domain(_) => space_ids.iter().any(|id| id == space_id),
-            PublishScope::Host => true,
-        };
-
         // Threads and projects first: deleting their Space would take them
         // with it, and we want the narrower removal when only a row went away.
         for project in &last_known.projects {
@@ -9657,7 +9680,7 @@ impl WorkspaceThreadStore {
     ///   Such a workspace is kept under an id of its own as well
     ///   (`server_project_ids`). Its threads that name no workspace yet are
     ///   given the one the server would derive, so both ends agree on it.
-    /// - A thread whose id is a thread of another workspace here is left
+    /// - A thread whose id belongs to another server or a local project is left
     ///   out, and so is a thread on a workspace the desktop opened by itself
     ///   (its startup terminal, `default`): this device has a workspace of
     ///   that name of its own, and tearing one down would close the other.
@@ -9716,6 +9739,14 @@ impl WorkspaceThreadStore {
             project.space_id = local_space.clone();
             let server_project_id = project.id.clone();
             let local_project = self.kept_project_id(local_space, &server_project_id, &mut minted);
+            // The previous snapshot can still show a moved thread in
+            // another project of this server. Its rows will be replaced by
+            // this same ingest, including on takeover by another name.
+            let previous_holder = self
+                .spaces
+                .iter()
+                .find(|space| space.id == *local_space)
+                .and_then(|space| space.client_domain.as_deref());
             project.threads.retain(|thread| {
                 let own_terminal = thread
                     .materialized_workspace_name
@@ -9723,7 +9754,14 @@ impl WorkspaceThreadStore {
                     .or(thread.planned_workspace_name.as_deref())
                     .is_some_and(|workspace| !workspace.starts_with("thinkterm:"));
                 let clashes = self.projects.iter().any(|other| {
-                    other.id != local_project && other.threads.iter().any(|t| t.id == thread.id)
+                    other.id != local_project
+                        && other.threads.iter().any(|t| t.id == thread.id)
+                        && !self.spaces.iter().any(|space| {
+                            space.id == other.space_id
+                                && space.client_domain.as_deref().is_some_and(|holder| {
+                                    holder == domain_name || Some(holder) == previous_holder
+                                })
+                        })
                 });
                 if own_terminal || clashes {
                     log::debug!(
@@ -10193,9 +10231,45 @@ impl WorkspaceThreadStore {
         // Splice the rebuilt block in where the old one started so that the
         // Space menu and sidebar do not reshuffle on every push.
         let spaces = splice_in_place(&self.spaces, new_spaces, |space| held(space));
-        let projects = splice_in_place(&self.projects, new_projects, |project| {
+        let mut projects = splice_in_place(&self.projects, new_projects, |project| {
             owned_space_ids.contains(&project.space_id)
         });
+        // The Spaces another name held that the tree does not carry stay
+        // behind under that name. A thread of theirs the tree has is one
+        // the server moved out before it let go of their Space: it is the
+        // tree's row now, and the copy left behind would be a second thread
+        // under its id (and a lookup by id could find that one).
+        if !taken_over.is_empty() {
+            let left_behind: std::collections::HashSet<&str> = spaces
+                .iter()
+                .filter(|space| {
+                    space
+                        .client_domain
+                        .as_deref()
+                        .is_some_and(|holder| taken_over.iter().any(|(_, other)| other == holder))
+                })
+                .map(|space| space.id.as_str())
+                .collect();
+            let taken: std::collections::HashSet<&str> = tree_projects
+                .iter()
+                .flat_map(|project| &project.threads)
+                .map(|thread| thread.id.as_str())
+                .collect();
+            for project in projects
+                .iter_mut()
+                .filter(|project| left_behind.contains(project.space_id.as_str()))
+            {
+                project
+                    .threads
+                    .retain(|thread| !taken.contains(thread.id.as_str()));
+                if project.active_thread_id.as_ref().is_some_and(|active| {
+                    !project.threads.iter().any(|thread| &thread.id == active)
+                }) {
+                    project.active_thread_id =
+                        project.threads.first().map(|thread| thread.id.clone());
+                }
+            }
+        }
 
         // Land where this device last was on that server, as under its old
         // name. What this name remembers so far may be only the stand-in the
@@ -10251,7 +10325,17 @@ impl WorkspaceThreadStore {
         let scope = PublishScope::Host;
         let server_had_space = |id: &str| known.is_some_and(|known| known.space(id).is_some());
         let server_had_project = |id: &str| known.is_some_and(|known| known.project(id).is_some());
-        let server_had_thread = |id: &str| known.is_some_and(|known| known.thread(id).is_some());
+        // A local row its project's list lacks is kept as not yet published
+        // only if neither tree has the thread in any project. One another
+        // client moved is in another project there; kept here as well, it
+        // would show twice.
+        let server_threads: std::collections::HashSet<&str> = known
+            .into_iter()
+            .chain(std::iter::once(tree))
+            .flat_map(|snapshot| &snapshot.projects)
+            .flat_map(|project| &project.threads)
+            .map(|thread| thread.id.as_str())
+            .collect();
         let published: std::collections::HashSet<ProjectId> = self
             .projects
             .iter()
@@ -10299,6 +10383,16 @@ impl WorkspaceThreadStore {
             .map(|space| space.id.as_str())
             .collect();
 
+        // What only this device knows of a thread (its layout, its work
+        // marks) is found by id in any project: one another client moved is
+        // in a different project here than in the tree.
+        let local_threads: HashMap<_, _> = self
+            .projects
+            .iter()
+            .filter(|project| published.contains(&project.id))
+            .flat_map(|project| &project.threads)
+            .map(|thread| (thread.id.as_str(), thread))
+            .collect();
         let from_tree = |known: &codec::TtThread, local: Option<&WorkspaceThread>| WorkspaceThread {
             id: known.id.clone(),
             name: known.name.clone(),
@@ -10338,15 +10432,14 @@ impl WorkspaceThreadStore {
                         .threads
                         .iter()
                         .map(|thread| {
-                            from_tree(thread, project.threads.iter().find(|t| t.id == thread.id))
+                            from_tree(thread, local_threads.get(thread.id.as_str()).copied())
                         })
                         .collect();
                     threads.extend(
                         project
                             .threads
                             .iter()
-                            .filter(|t| !known.threads.iter().any(|k| k.id == t.id))
-                            .filter(|t| !server_had_thread(&t.id))
+                            .filter(|t| !server_threads.contains(t.id.as_str()))
                             .cloned(),
                     );
                     let active_thread_id = project
@@ -10365,7 +10458,26 @@ impl WorkspaceThreadStore {
                         archived_at: known.archived_at,
                     });
                 }
-                None if !server_had_project(&project.id) => projects.push(project.clone()),
+                None if !server_had_project(&project.id) => {
+                    let mut project = project.clone();
+                    // With nothing to compare against, the project may also be
+                    // one another client deleted after moving threads out of
+                    // it. A thread the tree has elsewhere is where that client
+                    // put it: kept here as well it would show twice, and the
+                    // reconcile would move it back.
+                    if known.is_none() {
+                        project
+                            .threads
+                            .retain(|thread| !server_threads.contains(thread.id.as_str()));
+                        if project.active_thread_id.as_ref().is_some_and(|active| {
+                            !project.threads.iter().any(|thread| &thread.id == active)
+                        }) {
+                            project.active_thread_id =
+                                project.threads.first().map(|thread| thread.id.clone());
+                        }
+                    }
+                    projects.push(project);
+                }
                 None => {}
             }
         }
@@ -10380,12 +10492,43 @@ impl WorkspaceThreadStore {
                 space_id: known.space_id.clone(),
                 name: known.name.clone(),
                 path: local_path(&known.path),
-                threads: known.threads.iter().map(|thread| from_tree(thread, None)).collect(),
+                threads: known
+                    .threads
+                    .iter()
+                    .map(|thread| from_tree(thread, local_threads.get(thread.id.as_str()).copied()))
+                    .collect(),
                 active_thread_id: None,
                 threads_collapsed: false,
                 active_note_path: None,
                 archived_at: known.archived_at,
             });
+        }
+
+        // A Space never references its own threads: a local move lets go of
+        // the destination's reference (`move_thread_to_space`). So does one
+        // another client made, here: the thread is that Space's own now,
+        // and its reference would show it a second time.
+        for space in spaces
+            .iter_mut()
+            .filter(|space| space.client_domain.is_none() && !space.thread_refs.is_empty())
+        {
+            let own: std::collections::HashSet<&str> = projects
+                .iter()
+                .filter(|project| project.space_id == space.id)
+                .flat_map(|project| &project.threads)
+                .map(|thread| thread.id.as_str())
+                .collect();
+            space.thread_refs.retain(|id| !own.contains(id.as_str()));
+            space
+                .thread_ref_meta
+                .retain(|id, _| !own.contains(id.as_str()));
+            if space
+                .active_thread_ref
+                .as_deref()
+                .is_some_and(|id| own.contains(id))
+            {
+                space.active_thread_ref = None;
+            }
         }
 
         // The order of the published projects is the server's too: what
@@ -18863,6 +19006,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_move_into_the_remapped_default_space_survives_the_first_push() {
+        let mut store = test_store();
+        let mut server = desktop_server_tree("bob", Some("custom"));
+        server.projects.push(codec::TtProject {
+            id: "source".into(),
+            space_id: "custom".into(),
+            threads: vec![tree_thread("mover", "source", "work")],
+            ..Default::default()
+        });
+        let mut first = server.clone();
+        store.tree_from_server("host", &mut first, &no_runtime_ids, &Default::default());
+        assert!(store.ingest_remote_tree("host", &first));
+
+        let mut moved = server.projects[1].threads.pop().unwrap();
+        moved.project_id = "project-bob".into();
+        server.projects[0].threads.push(moved);
+        server.revision += 1;
+        store.tree_from_server("host", &mut server, &no_runtime_ids, &Default::default());
+        assert!(store.ingest_remote_tree("host", &server));
+        assert_eq!(
+            store.thread_record("mover").unwrap().project_id,
+            "project-bob"
+        );
+
+        let mut other = desktop_server_tree("other", None);
+        other.projects[0]
+            .threads
+            .push(tree_thread("mover", "project-other", "copy"));
+        let distinct = |host: &str| Some(host.to_string());
+        store.tree_from_server("other", &mut other, &distinct, &Default::default());
+        assert!(other.thread("mover").is_none());
+    }
+
     /// A desktop's startup terminal sits on a workspace it opened by itself
     /// (`default`), a name this device has a workspace of too: tearing one
     /// down would close the other. It is left out here, and so is a thread
@@ -19946,6 +20123,370 @@ mod tests {
         assert!(!ops
             .iter()
             .any(|op| matches!(op, codec::TreeOp::MoveThreadBefore { .. })));
+    }
+
+    /// GitHub #53: with local terminals in the session server, a thread moved
+    /// to another Space vanished. No op said the move, so the server kept
+    /// the thread in its old project and its next tree put it back there.
+    #[test]
+    fn a_thread_moved_to_another_space_moves_on_the_host_too() {
+        let mut store = host_test_store();
+        add_space_b(&mut store);
+        let ids = local_thread_ids(&store);
+        let mover = ids[1].clone();
+        {
+            let thread = &mut store.projects[0].threads[1];
+            thread.is_pinned = true;
+            thread.is_unread = true;
+            thread.materialized_workspace_name = Some(workspace_name_for_thread("local-1", &mover));
+        }
+        let mut server = codec::ThinkTermTree::default();
+        for op in store.reconcile_ops_for_scope(PublishScope::Host, &server) {
+            codec::apply_op(&mut server, &op);
+        }
+        server.revision = 1;
+        assert_eq!(server.thread(&mover).unwrap().project_id, "local-1");
+
+        store.move_thread_to_space(&mover, "space-b").unwrap();
+        // What the mux rename does when the terminal is up; a unit test has
+        // no mux to rename in.
+        let renamed = workspace_name_for_thread("proj-b", &mover);
+        store
+            .projects
+            .iter_mut()
+            .flat_map(|project| project.threads.iter_mut())
+            .find(|thread| thread.id == mover)
+            .unwrap()
+            .materialized_workspace_name = Some(renamed.clone());
+
+        let ops = store.reconcile_ops_for_scope(PublishScope::Host, &server);
+        let delete = ops
+            .iter()
+            .position(
+                |op| matches!(op, codec::TreeOp::DeleteThread { thread_id } if *thread_id == mover),
+            )
+            .expect("the old row goes");
+        let create = ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    codec::TreeOp::CreateThread { thread_id, project_id, workspace, .. }
+                        if *thread_id == mover
+                            && project_id == "proj-b"
+                            && workspace.as_deref() == Some(renamed.as_str())
+                )
+            })
+            .expect("the thread comes back under its new project, with its terminal");
+        assert!(delete < create, "{:?}", ops);
+
+        // The server applies the batch in one go.
+        let mut after = server.clone();
+        for op in &ops {
+            codec::apply_op(&mut after, op);
+        }
+        after.revision = 2;
+        let moved = after.thread(&mover).unwrap();
+        assert_eq!(moved.project_id, "proj-b");
+        assert_eq!(
+            moved.materialized_workspace_name.as_deref(),
+            Some(renamed.as_str())
+        );
+        assert!(
+            moved.is_pinned && moved.is_unread,
+            "the pin and the unread mark go with it"
+        );
+        assert_eq!(after.projects_in_space("space-b").count(), 1);
+        assert!(after
+            .project("local-1")
+            .unwrap()
+            .threads
+            .iter()
+            .all(|thread| thread.id != mover));
+        assert!(after.thread(&ids[0]).is_some(), "its sibling stays");
+
+        // And the server's next tree keeps it where it went.
+        store.ingest_host_tree(&after, Some(&server));
+        let home = store
+            .projects
+            .iter()
+            .find(|project| project.threads.iter().any(|thread| thread.id == mover))
+            .unwrap();
+        assert_eq!(home.id, "proj-b");
+        assert_eq!(
+            store
+                .projects
+                .iter()
+                .flat_map(|project| &project.threads)
+                .filter(|thread| thread.id == mover)
+                .count(),
+            1
+        );
+        let again = store.reconcile_ops_for_scope(PublishScope::Host, &after);
+        assert!(
+            !again.iter().any(|op| matches!(
+                op,
+                codec::TreeOp::DeleteThread { .. } | codec::TreeOp::CreateThread { .. }
+            )),
+            "{:?}",
+            again
+        );
+    }
+
+    /// A thread another client moved to another Space comes in a project
+    /// other than the one it is in here. It keeps what only this device
+    /// knows of it (its stored layout), and it shows once: the copy in its
+    /// old project is not kept as one the server has yet to see, not even
+    /// from a connection's first tree.
+    #[test]
+    fn a_thread_another_client_moved_keeps_its_layout_and_shows_once() {
+        let mut store = host_test_store();
+        add_space_b(&mut store);
+        let mover = local_thread_ids(&store)[1].clone();
+        let layout = WorkspaceThreadLayoutSnapshot {
+            active_tab: 0,
+            tabs: vec![serde_json::json!({"pane_id": 42})],
+            terminal_specs: vec![],
+            strict_cwd_spawns: true,
+        };
+        store.projects[0].threads[1].layout = Some(layout.clone());
+        let mut server = codec::ThinkTermTree::default();
+        for op in store.reconcile_ops_for_scope(PublishScope::Host, &server) {
+            codec::apply_op(&mut server, &op);
+        }
+        server.revision = 1;
+
+        // The other client's move, said as this desktop says one.
+        let name = server.thread(&mover).unwrap().name.clone();
+        let mut moved = server.clone();
+        for op in [
+            codec::TreeOp::DeleteThread {
+                thread_id: mover.clone(),
+            },
+            codec::TreeOp::CreateThread {
+                thread_id: mover.clone(),
+                project_id: "proj-b".into(),
+                name,
+                workspace: Some(workspace_name_for_thread("proj-b", &mover)),
+                created_at: 1,
+            },
+        ] {
+            assert!(codec::apply_op(&mut moved, &op));
+        }
+        moved.revision = 2;
+
+        for known in [Some(&server), None] {
+            let mut store = store.clone();
+            store.ingest_host_tree(&moved, known);
+            let copies: Vec<&WorkspaceThread> = store
+                .projects
+                .iter()
+                .flat_map(|project| &project.threads)
+                .filter(|thread| thread.id == mover)
+                .collect();
+            assert_eq!(copies.len(), 1, "first tree: {}", known.is_none());
+            assert_eq!(copies[0].project_id, "proj-b");
+            assert_eq!(copies[0].layout.as_ref(), Some(&layout));
+        }
+    }
+
+    /// The publish of `store` to an empty host, and that tree with another
+    /// client's move of `mover` to proj-b, said as this desktop says one.
+    fn published_and_moved(
+        store: &WorkspaceThreadStore,
+        mover: &str,
+    ) -> (codec::ThinkTermTree, codec::ThinkTermTree) {
+        let mut server = codec::ThinkTermTree::default();
+        for op in store.reconcile_ops_for_scope(PublishScope::Host, &server) {
+            codec::apply_op(&mut server, &op);
+        }
+        server.revision = 1;
+        let name = server.thread(mover).unwrap().name.clone();
+        let mut moved = server.clone();
+        assert!(codec::apply_ops(
+            &mut moved,
+            &[
+                codec::TreeOp::DeleteThread {
+                    thread_id: mover.to_string(),
+                },
+                codec::TreeOp::CreateThread {
+                    thread_id: mover.to_string(),
+                    project_id: "proj-b".into(),
+                    name,
+                    workspace: Some(workspace_name_for_thread("proj-b", mover)),
+                    created_at: 1,
+                },
+            ]
+        ));
+        moved.revision = 2;
+        (server, moved)
+    }
+
+    #[test]
+    fn a_thread_moved_out_of_a_workspace_deleted_since_is_not_kept_there_too() {
+        let mut store = host_test_store();
+        add_space_b(&mut store);
+        let source = store.projects[0].id.clone();
+        let ids = local_thread_ids(&store);
+        let (stays, mover) = (ids[0].clone(), ids[1].clone());
+        let layout = WorkspaceThreadLayoutSnapshot {
+            active_tab: 0,
+            tabs: vec![serde_json::json!({"pane_id": 42})],
+            terminal_specs: vec![],
+            strict_cwd_spawns: true,
+        };
+        store.projects[0].threads[1].layout = Some(layout.clone());
+        // While this desktop was away, another client moved the thread and
+        // then deleted the workspace it came from.
+        let (_, mut server) = published_and_moved(&store, &mover);
+        assert!(codec::apply_op(
+            &mut server,
+            &codec::TreeOp::RemoveProject {
+                project_id: source.clone(),
+            }
+        ));
+
+        // The connection's first tree: nothing to compare it with.
+        store.ingest_host_tree(&server, None);
+        let copies: Vec<&WorkspaceThread> = store
+            .projects
+            .iter()
+            .flat_map(|project| &project.threads)
+            .filter(|thread| thread.id == mover)
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].project_id, "proj-b");
+        assert_eq!(copies[0].layout.as_ref(), Some(&layout));
+        // The workspace itself is kept, as every row the server lacks
+        // without proof of a delete, with the rest of what it held.
+        let kept = store
+            .projects
+            .iter()
+            .find(|project| project.id == source)
+            .unwrap();
+        let kept: Vec<&str> = kept.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(kept, [stays.as_str()]);
+        // And the reconcile that follows leaves the thread where it went.
+        let ops = store.reconcile_ops_for_scope(PublishScope::Host, &server);
+        assert!(
+            !ops.iter().any(|op| matches!(
+                op,
+                codec::TreeOp::DeleteThread { thread_id } if *thread_id == mover
+            )),
+            "{:?}",
+            ops
+        );
+    }
+
+    #[test]
+    fn a_space_another_client_moved_a_thread_into_lets_go_of_its_reference() {
+        let mut store = host_test_store();
+        add_space_b(&mut store);
+        let mover = local_thread_ids(&store)[1].clone();
+        assert!(store.add_thread_ref("space-b", &mover));
+        let space_b = |store: &WorkspaceThreadStore| {
+            store
+                .spaces
+                .iter()
+                .find(|space| space.id == "space-b")
+                .unwrap()
+                .clone()
+        };
+        store
+            .spaces
+            .iter_mut()
+            .find(|space| space.id == "space-b")
+            .unwrap()
+            .active_thread_ref = Some(mover.clone());
+        let (server, moved) = published_and_moved(&store, &mover);
+
+        assert!(store.ingest_host_tree(&moved, Some(&server)));
+        let b = space_b(&store);
+        assert!(b.thread_refs.is_empty(), "{:?}", b.thread_refs);
+        assert!(b.thread_ref_meta.is_empty());
+        assert_eq!(b.active_thread_ref, None);
+        let in_b = store
+            .projects
+            .iter()
+            .filter(|project| project.space_id == "space-b")
+            .flat_map(|project| &project.threads)
+            .filter(|thread| thread.id == mover)
+            .count();
+        assert_eq!(in_b, 1);
+    }
+
+    /// Reached under its other name, a server has moved a thread out of a
+    /// Space and deleted that Space meanwhile. The Space stays behind under
+    /// the old name, but the thread is only where the tree has it.
+    #[test]
+    fn a_thread_the_server_moved_out_of_a_space_it_deleted_is_not_left_behind_too() {
+        let mut store = remote_test_store("syd-before");
+        let mut before = sample_tree();
+        before.spaces.push(codec::TtSpace {
+            id: "space-gone".to_string(),
+            name: "Old".to_string(),
+        });
+        before.projects.push(codec::TtProject {
+            id: "rp-gone".to_string(),
+            space_id: "space-gone".to_string(),
+            name: "old".to_string(),
+            path: "/home/x/old".to_string(),
+            threads: vec![
+                tree_thread("rt-moved", "rp-gone", "moved"),
+                tree_thread("rt-left", "rp-gone", "left"),
+            ],
+            archived_at: None,
+        });
+        assert!(store.ingest_remote_tree("syd-before", &before));
+
+        let mut after = sample_tree();
+        after.projects[0]
+            .threads
+            .push(tree_thread("rt-moved", "rp1", "moved"));
+        assert!(store.ingest_remote_tree_with("syd", &after, &|_| false));
+        let holders: Vec<&str> = store
+            .projects
+            .iter()
+            .filter(|project| project.threads.iter().any(|t| t.id == "rt-moved"))
+            .map(|project| project.id.as_str())
+            .collect();
+        assert_eq!(holders, ["rp1"]);
+        // What else the Space left behind held stays with it.
+        let left = store
+            .projects
+            .iter()
+            .find(|project| project.id == "rp-gone")
+            .unwrap();
+        let left: Vec<&str> = left.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(left, ["rt-left"]);
+    }
+
+    /// A second local Space, "space-b", holding one workspace, "proj-b".
+    fn add_space_b(store: &mut WorkspaceThreadStore) {
+        store.spaces.push(Space {
+            id: "space-b".to_string(),
+            name: "B".to_string(),
+            active_project_id: None,
+            note_vault: None,
+            is_default: false,
+            client_domain: None,
+            is_collection: false,
+            thread_refs: Vec::new(),
+            thread_ref_meta: HashMap::new(),
+            active_thread_ref: None,
+            folder_order: Vec::new(),
+        });
+        store.projects.push(test_project_in_space(
+            "space-b",
+            "proj-b",
+            "Home",
+            PathBuf::from("/tmp/b"),
+            vec![WorkspaceThread::new(
+                "proj-b".to_string(),
+                "main".to_string(),
+                None,
+            )],
+        ));
     }
 
     /// The host's tree as it stands after the desktop published

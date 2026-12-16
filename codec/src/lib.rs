@@ -54,8 +54,8 @@ pub use import::{
 pub mod kitty_queue;
 pub mod kitty_metadata;
 pub use thinkterm_tree::{
-    apply_op, ensure_unique_thread_names, ThinkTermTree, TreeOp, TtProject, TtProjectId, TtSpace,
-    TtSpaceId, TtThread, TtThreadId,
+    apply_op, apply_ops, ensure_unique_thread_names, ThinkTermTree, TreeOp, TtProject, TtProjectId,
+    TtSpace, TtSpaceId, TtThread, TtThreadId,
 };
 
 #[derive(Error, Debug)]

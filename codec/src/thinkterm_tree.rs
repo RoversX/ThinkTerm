@@ -650,6 +650,52 @@ pub fn apply_op(tree: &mut ThinkTermTree, op: &TreeOp) -> bool {
     }
 }
 
+/// Apply a client's batch in order, returning whether anything changed.
+///
+/// No op moves a thread to another project, so a client restates a move as
+/// a `DeleteThread` and, later in the same batch, a `CreateThread` of the
+/// same id in the new project. Applied op by op, a destination another
+/// device removed a moment earlier would take the delete and refuse the
+/// create, and the thread would be gone from every device. So the delete of
+/// such a pair goes through only when its create will land. Otherwise both
+/// are left out: the thread stays where it was, and the client's next tree
+/// has it there.
+pub fn apply_ops(tree: &mut ThinkTermTree, ops: &[TreeOp]) -> bool {
+    let mut changed = false;
+    for (index, op) in ops.iter().enumerate() {
+        if let TreeOp::DeleteThread { thread_id } = op {
+            if !delete_goes_through(tree, thread_id, &ops[index + 1..]) {
+                continue;
+            }
+        }
+        changed |= apply_op(tree, op);
+    }
+    changed
+}
+
+/// Whether a delete of `thread_id`, followed by `later`, goes through:
+/// always, unless `later` creates the thread again in a project that is
+/// neither in `tree` nor created in `later` before that.
+fn delete_goes_through(tree: &ThinkTermTree, thread_id: &str, later: &[TreeOp]) -> bool {
+    let mut created: Vec<&str> = Vec::new();
+    for op in later {
+        match op {
+            TreeOp::CreateProject { project_id, .. } => created.push(project_id),
+            TreeOp::CreateThread {
+                thread_id: id,
+                project_id,
+                ..
+            } if id == thread_id => {
+                return tree.project(project_id).is_some()
+                    || created.contains(&project_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    // A delete and nothing more.
+    true
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1108,6 +1154,69 @@ mod test {
                 archived_at: Some(1),
             }
         ));
+    }
+
+    #[test]
+    fn a_move_restated_as_delete_and_create_never_loses_the_thread() {
+        let restate = |to: &str| {
+            vec![
+                TreeOp::DeleteThread {
+                    thread_id: "t2".into(),
+                },
+                TreeOp::CreateThread {
+                    thread_id: "t2".into(),
+                    project_id: to.into(),
+                    name: "t2".into(),
+                    workspace: None,
+                    created_at: 100,
+                },
+            ]
+        };
+        let mut tree = seeded();
+        assert!(apply_ops(&mut tree, &restate("p2")));
+        assert_eq!(thread_ids(&tree, "p1"), ["t1", "t3"]);
+        assert_eq!(thread_ids(&tree, "p2"), ["t2"]);
+
+        // Another device removed the destination first: the move is refused
+        // as a whole, and the thread stays where it was.
+        let mut tree = seeded();
+        assert!(apply_op(
+            &mut tree,
+            &TreeOp::RemoveProject {
+                project_id: "p2".into(),
+            }
+        ));
+        let before = tree.clone();
+        assert!(!apply_ops(&mut tree, &restate("p2")));
+        assert_eq!(tree, before);
+        assert_eq!(thread_ids(&tree, "p1"), ["t1", "t2", "t3"]);
+
+        // A destination the same batch creates before the create is one the
+        // thread lands in.
+        let mut tree = seeded();
+        let mut ops = restate("p4");
+        ops.insert(
+            1,
+            TreeOp::CreateProject {
+                project_id: "p4".into(),
+                space_id: "s1".into(),
+                name: "delta".into(),
+                path: "/srv/delta".into(),
+            },
+        );
+        assert!(apply_ops(&mut tree, &ops));
+        assert_eq!(thread_ids(&tree, "p1"), ["t1", "t3"]);
+        assert_eq!(thread_ids(&tree, "p4"), ["t2"]);
+
+        // A delete with no create after it is a delete.
+        let mut tree = seeded();
+        assert!(apply_ops(
+            &mut tree,
+            &[TreeOp::DeleteThread {
+                thread_id: "t2".into(),
+            }]
+        ));
+        assert_eq!(tree.thread("t2"), None);
     }
 
     #[test]

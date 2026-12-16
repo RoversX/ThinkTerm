@@ -2,9 +2,9 @@
 //!
 //! The mux server is the single source of truth for Space/Project/Thread on a
 //! remote host: any number of devices can attach and they all see the same
-//! rows. Clients send one `TreeOp` at a time, the op is applied here with
-//! `codec::apply_op` — the same function the client ran locally — and the
-//! resulting tree is broadcast to every connection.
+//! rows. Clients send `TreeOp`s in batches, a batch is applied here with
+//! `codec::apply_ops` (op by op, each as `codec::apply_op` applies it) and
+//! the resulting tree is broadcast to every connection.
 //!
 //! Storage is a single JSON file. The server is one process, so all writes are
 //! already serialized through this mutex; there is nothing a database would
@@ -12,7 +12,7 @@
 
 use anyhow::{Context, Result};
 use codec::{
-    apply_op, ensure_unique_thread_names, ThinkTermTree, TreeOp, TtProject, TtSpace, TtThread,
+    apply_ops, ensure_unique_thread_names, ThinkTermTree, TreeOp, TtProject, TtSpace, TtThread,
 };
 use mux::{Mux, MuxNotification};
 use std::io::Write;
@@ -327,10 +327,9 @@ fn apply_and_persist(
     path: &Path,
 ) -> Result<(ThinkTermTree, bool)> {
     let mut candidate = current.clone();
-    let mut changed = false;
-    for op in ops {
-        changed |= apply_op(&mut candidate, op);
-    }
+    // As a batch: a thread moved by a delete and a create in it is never
+    // deleted for a create the tree refuses (`apply_ops`).
+    let changed = apply_ops(&mut candidate, ops);
     if !changed {
         return Ok((candidate, false));
     }
@@ -395,7 +394,7 @@ pub fn mutate(ops: &[TreeOp]) -> Result<ThinkTermTree> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use codec::TreeOp;
+    use codec::{apply_op, TreeOp};
 
     fn sample() -> ThinkTermTree {
         let mut tree = ThinkTermTree::default();
@@ -525,6 +524,31 @@ mod test {
         assert!(apply_and_persist(&current, &[op], &path).is_err());
         assert_eq!(current.space("s1").unwrap().name, "Work");
         assert_eq!(current.revision, 0);
+    }
+
+    #[test]
+    fn a_move_into_a_project_removed_meanwhile_is_refused_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thinkterm_tree.json");
+        let current = sample();
+        // "t1 is now in p2", restated by a client whose p2 another device
+        // has just removed.
+        let ops = [
+            TreeOp::DeleteThread {
+                thread_id: "t1".into(),
+            },
+            TreeOp::CreateThread {
+                thread_id: "t1".into(),
+                project_id: "p2".into(),
+                name: "main".into(),
+                workspace: Some("thinkterm:p2:t1".into()),
+                created_at: 42,
+            },
+        ];
+        let (candidate, changed) = apply_and_persist(&current, &ops, &path).unwrap();
+        assert!(!changed);
+        assert_eq!(candidate, current, "t1 stays in p1");
+        assert!(!path.exists(), "nothing changed, nothing written");
     }
 
     #[test]
