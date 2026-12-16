@@ -1177,130 +1177,36 @@ fn fetch_creds(
 /// The server's address in what it said, once what it said is all as it
 /// should be.
 fn checked(creds: &GetQuicCredsResponse) -> anyhow::Result<SocketAddr> {
-    anyhow::ensure!(
-        thinkterm_quic::is_public_key(&creds.server_key),
-        "the host's QUIC key is not one ThinkTerm makes"
-    );
-    anyhow::ensure!(creds.port != 0, "the host gave no QUIC port");
-    let ip: IpAddr = creds
-        .address
-        .parse()
-        .map_err(|_| anyhow::anyhow!("the host gave {:?} as its QUIC address", creds.address))?;
-    Ok(SocketAddr::new(ip, creds.port))
+    thinkterm_quic::server_address(&creds.server_key, &creds.address, creds.port)
 }
 
-/// Start each batch as soon as its name resolves. Keep trying later
-/// answers while earlier dials are in flight. The server's advertised
-/// address alone is a last resort, only once *no* name produced an IP.
+/// Start each batch as soon as its name resolves (see
+/// [`thinkterm_quic::dial_as_resolved`]).
 async fn dial_as_resolved<F, D, T>(
     lookups: impl IntoIterator<Item = F>,
     resolve_by: Instant,
     server: SocketAddr,
     family: Family,
-    mut dial: impl FnMut(Vec<SocketAddr>) -> D,
+    dial: impl FnMut(Vec<SocketAddr>) -> D,
 ) -> anyhow::Result<(T, Vec<SocketAddr>)>
 where
     F: Future<Output = std::io::Result<Vec<SocketAddr>>>,
     D: Future<Output = anyhow::Result<T>>,
 {
-    use futures::stream::{self, FuturesUnordered, StreamExt};
-    use thinkterm_quic::DIAL_MAX_ADDRESSES;
-
-    let pending: FuturesUnordered<_> = lookups
-        .into_iter()
-        .enumerate()
-        .map(|(index, lookup)| async move { (index, lookup.await) })
-        .collect();
-    let mut answers = vec![Vec::new(); pending.len()];
-    let mut tried = Vec::new();
-    let connected = {
-        let attempts = pending
-            .take_until(smol::Timer::at(resolve_by))
-            .map(Some)
-            .chain(stream::once(std::future::ready(None)))
-            .filter_map(|answer| {
-                let mut batch = match answer {
-                    Some((index, Ok(addrs))) if !addrs.is_empty() => {
-                        let ips = &mut answers[index];
-                        ips.extend(addrs.into_iter().map(|a| a.ip()));
-                        candidates(server, ips, family)
-                    }
-                    None if answers.iter().all(Vec::is_empty) => candidates(server, &[], family),
-                    _ => Vec::new(),
-                };
-                batch.retain(|address| !tried.contains(address));
-                batch.truncate(DIAL_MAX_ADDRESSES - tried.len());
-                tried.extend_from_slice(&batch);
-                std::future::ready((!batch.is_empty()).then(|| dial(batch)))
-            })
-            .buffer_unordered(DIAL_MAX_ADDRESSES);
-        futures::pin_mut!(attempts);
-        let mut last_error = None;
-        loop {
-            match attempts.next().await {
-                Some(Ok(connected)) => break connected,
-                Some(Err(err)) => last_error = Some(err),
-                None => {
-                    return Err(last_error.unwrap_or_else(|| {
-                        anyhow::anyhow!("no address of the host to try QUIC at")
-                    }))
-                }
-            }
-        }
-    };
-    // Preserve the names' configured order in the reconnect ticket,
-    // without waiting for answers still outstanding when one connected.
-    let ips = answers
-        .into_iter()
-        .flatten()
-        .filter(|ip| tried.contains(&SocketAddr::new(*ip, server.port())))
-        .collect::<Vec<_>>();
-    let mut addresses = candidates(server, &ips, family);
-    addresses.retain(|address| tried.contains(address));
-    Ok((connected, addresses))
+    thinkterm_quic::dial_as_resolved(
+        lookups,
+        smol::Timer::at(resolve_by),
+        server,
+        |ip| family.allows(ip),
+        dial,
+    )
+    .await
 }
 
-/// The addresses to try: the host's own, as looked up here, at the port
-/// the server gave, where the server said it listens first. Where the
-/// server said is its word, and the client sends there: taken only when
-/// it is one of the host's own -- behind NAT it is an address of the
-/// host's network, and on the client's it may be anyone's -- or when the
-/// host's names could not be looked up, and then only as an address a
-/// machine can be reached at.
+/// The addresses to try, of the kinds `family` allows (see
+/// [`thinkterm_quic::candidates`]).
 fn candidates(server: SocketAddr, resolved: &[IpAddr], family: Family) -> Vec<SocketAddr> {
-    let mut addresses = Vec::new();
-    if resolved.contains(&server.ip()) || (resolved.is_empty() && reachable(&server.ip())) {
-        addresses.push(server);
-    }
-    for ip in resolved {
-        let address = SocketAddr::new(*ip, server.port());
-        if !addresses.contains(&address) {
-            addresses.push(address);
-        }
-    }
-    addresses.retain(|address| family.allows(&address.ip()));
-    addresses.truncate(thinkterm_quic::DIAL_MAX_ADDRESSES);
-    addresses
-}
-
-/// Whether `ip` is an address another machine can be reached at.
-fn reachable(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_unspecified()
-                && !v4.is_loopback()
-                && !v4.is_multicast()
-                && !v4.is_broadcast()
-                && !v4.is_link_local()
-        }
-        IpAddr::V6(v6) => {
-            !v6.is_unspecified()
-                && !v6.is_loopback()
-                && !v6.is_multicast()
-                && !v6.is_unicast_link_local()
-                && v6.to_ipv4_mapped().is_none()
-        }
-    }
+    thinkterm_quic::candidates(server, resolved, |ip| family.allows(ip))
 }
 
 #[cfg(test)]

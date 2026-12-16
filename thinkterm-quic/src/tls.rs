@@ -206,7 +206,7 @@ pub fn client_config(
     let quic =
         quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(identity, server_key)?)?;
     let mut config = quinn::ClientConfig::new(Arc::new(quic));
-    config.transport_config(crate::transport::transport());
+    config.transport_config(crate::transport::client_transport());
     config.token_store(Arc::new(quinn::NoneTokenStore));
     Ok(config)
 }

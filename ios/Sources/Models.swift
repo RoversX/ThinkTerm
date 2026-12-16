@@ -187,10 +187,11 @@ final class HostStore: ObservableObject {
     }
 
     /// A host's line with the other address its session went through, if
-    /// it went through one.
-    static func withVia(_ line: String, _ via: String?) -> String {
-        guard let via, !via.isEmpty else { return line }
-        return line + "  ·  " + tr("reached.at", via)
+    /// it went through one, and QUIC while that carries it.
+    static func withVia(_ line: String, _ via: String?, _ quic: Bool = false) -> String {
+        var reached = line
+        if let via, !via.isEmpty { reached += "  ·  " + tr("reached.at", via) }
+        return quic ? reached + "  ·  QUIC" : reached
     }
 
     func forgetHostKey(for id: UUID) {

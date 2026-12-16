@@ -136,6 +136,9 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     /// Hold the connection when the app goes to the background; off,
     /// drop it at once and redial on return.
     var keepSessionInBackground by pref("conn.background", true) { Sessions.connectionsChanged() }
+    /// Move a connection to QUIC once signed in over SSH, where the host's
+    /// ThinkTerm offers it; the next connection takes it. Off until turned on.
+    var quic by pref("conn.quic", false) { Sessions.all.forEach { it.applyQuic() } }
     /// A connected computer's menu offers its Server Status page.
     var serverStatus by pref("monitor.enabled", true)
     /// The Server Status page's seconds between samples (3, 5 or 7), and

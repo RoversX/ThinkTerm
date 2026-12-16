@@ -9810,6 +9810,7 @@ dependencies = [
  "thinkterm-font-core",
  "thinkterm-font-web",
  "thinkterm-proto",
+ "thinkterm-quic",
  "thinkterm-render",
  "thinkterm-security-key",
  "thinkterm-session",

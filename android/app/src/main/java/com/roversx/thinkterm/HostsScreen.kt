@@ -203,9 +203,12 @@ internal fun hostLine(store: HostStore, host: Host): String =
     store.jumpOf(host)?.let { host.address + "  ·  " + tr("jump.via", it.title) } ?: host.address
 
 /// A host's line with the other address its session went through, if it
-/// went through one (`TerminalModel.reachedVia`).
-internal fun withVia(line: String, via: String?): String =
-    if (via.isNullOrEmpty()) line else line + "  ·  " + tr("reached.at", via)
+/// went through one (`TerminalModel.reachedVia`), and QUIC while that
+/// carries it (`TerminalModel.reachedQuic`).
+internal fun withVia(line: String, via: String?, quic: Boolean = false): String {
+    val reached = if (via.isNullOrEmpty()) line else line + "  ·  " + tr("reached.at", via)
+    return if (quic) "$reached  ·  QUIC" else reached
+}
 
 /// The hosts themselves: searched, grouped, each a row that opens its page.
 @Composable
@@ -250,7 +253,9 @@ private fun HostList(
                     for (host in section.hosts) {
                         HostListRow(
                             host = host,
-                            line = withVia(hostLine(store, host), Sessions.existing(host.id)?.reachedVia),
+                            line = Sessions.existing(host.id).let { session ->
+                                withVia(hostLine(store, host), session?.reachedVia, session?.reachedQuic == true)
+                            },
                             session = Sessions.existing(host.id),
                             // Disconnected, not closed: a session the list no
                             // longer holds is one home connects again.

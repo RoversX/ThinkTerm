@@ -89,6 +89,12 @@ class TerminalModel(
         core.setSetting("auto-reconnect", autoReconnect.toString())
     }
 
+    /// Whether the next connections may move to QUIC (`AppSettings.quic`);
+    /// one up now stays as it is.
+    internal fun applyQuic() {
+        core.setSetting("quic", settings.quic.toString())
+    }
+
     /// The server is asked which git repository each project is in only
     /// while Threads home groups by them; off, what was known is forgotten.
     internal fun applyByRepo() {
@@ -141,6 +147,10 @@ class TerminalModel(
     /// The host's other address the connection went through, when it went
     /// through one (`Notify.onPublished` "via"); none while it is down.
     var reachedVia by mutableStateOf<String?>(null)
+        private set
+    /// Whether QUIC carries the connection (`Notify.onPublished`
+    /// "transport"); false while it is down.
+    var reachedQuic by mutableStateOf(false)
         private set
     var attached by mutableStateOf(false)
         private set
@@ -440,6 +450,7 @@ class TerminalModel(
         applyTerminalPrefs()
         applyFontSize()
         applyAutoReconnect()
+        applyQuic()
         applyByRepo()
         appliedFamily = settings.fontFamily
         appliedSettings = followedSettings()
@@ -1929,6 +1940,7 @@ class TerminalModel(
                 "link" -> main.post { linkIs(down = value == "down") }
                 "chat_closed" -> main.post { if (chatSubscription == value.toLongOrNull()) closeChat() }
                 "via" -> main.post { reachedVia = value.ifEmpty { null } }
+                "transport" -> main.post { reachedQuic = value == "quic" }
                 // Read here, off the screen's thread; the page alone watches it.
                 "monitor" -> MonitorViews.snapshot(value)?.let { main.post { serverMonitor.take(it) } }
                 "monitor_processes" -> MonitorViews.processes(value)?.let { main.post { serverMonitor.take(it) } }

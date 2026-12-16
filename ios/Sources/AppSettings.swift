@@ -203,6 +203,11 @@ final class AppSettings: ObservableObject {
     @Published var keepSessionInBackground: Bool {
         didSet { defaults.set(keepSessionInBackground, forKey: "conn.background") }
     }
+    /// Move a connection to QUIC once signed in over SSH, where the host's
+    /// ThinkTerm offers it; the next connection takes it. Off until turned on.
+    @Published var quic: Bool {
+        didSet { defaults.set(quic, forKey: "conn.quic") }
+    }
     /// A connected computer's menu offers its Server Status page.
     @Published var serverStatus: Bool {
         didSet { defaults.set(serverStatus, forKey: "monitor.enabled") }
@@ -269,6 +274,7 @@ final class AppSettings: ObservableObject {
         autoReconnect = d.object(forKey: "conn.autoreconnect") as? Bool ?? true
         keepAliveSeconds = d.object(forKey: "conn.keepalive") as? Int ?? 30
         keepSessionInBackground = d.object(forKey: "conn.background") as? Bool ?? true
+        quic = d.object(forKey: "conn.quic") as? Bool ?? false
         serverStatus = d.object(forKey: "monitor.enabled") as? Bool ?? true
         downloadSource = d.string(forKey: "install.source") ?? "auto"
         keepSessionsOnUpdate = d.object(forKey: "install.keepsessions") as? Bool ?? true

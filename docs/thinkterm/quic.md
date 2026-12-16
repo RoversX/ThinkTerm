@@ -254,6 +254,75 @@ A mux server that stops, or hands its sessions to a newer one when ThinkTerm
 is updated, tells its QUIC desktops so. They come back through SSH at once,
 to whichever server is there then.
 
+## On the phone
+
+The Android and iPhone apps move a connection to QUIC as the desktop does,
+when the host's ThinkTerm offers it. It is off by default. To turn it on, go
+to **Settings → Connection → Use QUIC when available**. It takes effect at
+the next connection. While QUIC carries a connection, the host's line in the
+host list and on its page ends in "QUIC".
+
+The app tries QUIC only for a host it reaches straight over the phone's own
+network. A host behind a jump host, one reached through the app's own
+tailnet, or one with a remote command of its own stays on SSH. A host on the
+Tailscale app is on the phone's network, as on the desktop. When the app's
+own tailnet settings change, the app forgets what hosts said for
+reconnects, so a host that the tailnet now reaches stays on SSH. If a
+reconnect signs in through the app's tailnet all the same, the app forgets
+what that host said, and the connection stays on SSH unless QUIC already
+carries it.
+
+After signing in over SSH, the app asks the host for QUIC as the desktop
+does, with the same 1.2-second head start before it starts the SSH proxy
+beside it. The proxy counts as started once the host says it runs it.
+Failures, the wait after them and what the app keeps follow the desktop's
+rules, with these differences:
+
+- The SSH session stays open beside QUIC. It carries uploads, the chat,
+  Server Status and the tab icons. A network change ends it while QUIC moves
+  to the new network. When it ends, the app signs in again at once. If the
+  sessions keep ending soon after they start, the app signs in again only
+  when one of those needs the session. A host signed in to with a security
+  key is signed in to again only when one of those needs the session. A
+  sign-in refused for the login or the key, or a security key prompt that
+  was cancelled, is not tried again until the next connection. A sign-in
+  that the network cut off is tried again once one of those needs the
+  session.
+- The app notices that the session ended within 5 seconds while it is new,
+  and within 30 seconds after that. Whatever needs the session sooner waits
+  for the next sign-in. What ran on a lost session goes on on the next: the
+  chat reconnects and Server Status opens again. An upload on it ends with
+  an error, and can be sent again.
+- When a channel on that session does not open in time, the app checks the
+  session, and signs in again if it is gone. With the keepalive turned off,
+  that is how a session that a network dropped without a word is found.
+- If the host's SSH key changed, or is not approved yet, the connection
+  ends with that error, as it does without QUIC. This holds for the sign-in
+  beside a reconnect over QUIC too. The app then forgets what the host said
+  for reconnects, so the next connection signs in first and stops at the
+  key as well.
+- A reconnect with what the host said last time dials QUIC at once and signs
+  in over SSH at the same time. If the sign-in is done and QUIC has not
+  answered after its head start, the app asks over SSH again, as on a first
+  connection. The head start is the desktop's: three round trips of the
+  last connection and 50 ms, at least 1.2 seconds and at most 3 seconds. A
+  host signed in to with a security key gets no such reconnect: it signs in
+  first.
+- When the phone's network changes, or the app comes back to the front, the
+  app checks within 5 seconds that QUIC and the SSH session beside it still
+  hear from the host. A session busy with an upload is given until about 30
+  seconds after the upload last moved. A connection found gone that way
+  does not count against QUIC, unless the host never answered on it. The
+  15 seconds a connection must last to count as working include any time
+  the phone slept.
+- The app's key is in memory only. After the app is closed, its next
+  connection asks over SSH again.
+
+QUIC keeps a quiet connection alive with a packet every 10 seconds, because
+some NATs forget a UDP flow after 30 seconds. SSH's keepalive is every 30
+seconds by default. A phone that keeps its connection in the background
+therefore wakes its radio more often over QUIC.
+
 ## Taking access away
 
 Removing someone's SSH access does not end a QUIC connection that is open,
@@ -266,7 +335,8 @@ their connections close, and only SSH lets them back.
 
 ## Limits
 
-- The phone apps reach hosts over SSH only.
+- The phone apps keep a host behind a jump host, or reached through the
+  app's own tailnet, on SSH (see "On the phone").
 - A host is listened for at the addresses SSH connections arrive at, at most
   8 of them, not at every address it has.
 - A host reached at a link-local IPv6 address (`fe80::`) stays on SSH: its

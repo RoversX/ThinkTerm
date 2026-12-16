@@ -932,7 +932,7 @@ private fun HostHero(host: Host, line: String, page: HostPageActions) {
         Text(line, color = colors.secondary, fontSize = 14.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(10.dp))
         val (said, tint) = when (state) {
-            SessionState.CONNECTED -> withVia(tr("host.connected"), session?.reachedVia) to Color(0xFF34C759)
+            SessionState.CONNECTED -> withVia(tr("host.connected"), session?.reachedVia, session?.reachedQuic == true) to Color(0xFF34C759)
             SessionState.CONNECTING -> tr("connecting") to Color(0xFFFF9F0A)
             SessionState.LOST -> tr("conn.disconnected") to colors.destructive
             SessionState.NONE -> tr("host.notconnected") to colors.secondary

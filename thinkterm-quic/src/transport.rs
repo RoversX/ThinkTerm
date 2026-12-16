@@ -35,7 +35,7 @@ const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
 /// QUIC version 1 (RFC 9000), and no other.
 const QUIC_V1: u32 = 1;
 
-pub(crate) fn transport() -> Arc<quinn::TransportConfig> {
+fn settings() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config
         .max_concurrent_bidi_streams(MAX_STREAMS.into())
@@ -48,6 +48,23 @@ pub(crate) fn transport() -> Arc<quinn::TransportConfig> {
         .receive_window(CONNECTION_WINDOW.into())
         .send_window(u64::from(CONNECTION_WINDOW))
         .datagram_receive_buffer_size(None);
+    config
+}
+
+pub(crate) fn transport() -> Arc<quinn::TransportConfig> {
+    Arc::new(settings())
+}
+
+/// A client's: as `transport`, sending one datagram at a time. A client
+/// sends little (keys, acknowledgements), so segmentation offload buys it
+/// nothing, and some network drivers cannot do it: Linux says so only by
+/// failing the send (EIO), as the Android emulator's network does. That
+/// send is the first flight, which the post-quantum key share makes two
+/// datagrams, and it is then lost until sent again a second later, on
+/// every dial: each has a socket of its own.
+pub(crate) fn client_transport() -> Arc<quinn::TransportConfig> {
+    let mut config = settings();
+    config.enable_segmentation_offload(false);
     Arc::new(config)
 }
 

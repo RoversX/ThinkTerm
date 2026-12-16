@@ -55,6 +55,13 @@ impl Dialed {
         self.heard.last()
     }
 
+    /// How many datagrams have come from the server: one more than
+    /// before says it is still there -- an acknowledgement of what was
+    /// sent since counts, as does anything else.
+    pub fn datagrams_in(&self) -> u64 {
+        self.connection.stats().udp_rx.datagrams
+    }
+
     /// Whether the connection is over: closed by either end, or lost.
     pub fn is_closed(&self) -> bool {
         self.connection.close_reason().is_some()

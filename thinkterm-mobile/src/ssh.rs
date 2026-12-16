@@ -20,6 +20,7 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use futures::FutureExt;
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thinkterm_tab_icons::WireCatalog;
@@ -56,6 +57,9 @@ pub struct SshParams {
     pub keepalive_secs: u64,
     /// The host this one is reached through, if any (`ssh -J`).
     pub jump: Option<JumpParams>,
+    /// Whether the protocol may move to QUIC where the host's ThinkTerm
+    /// offers it (`quic`): the app's setting.
+    pub quic: bool,
 }
 
 /// A host the connection goes through on its way, as `ssh -J` has it: it
@@ -121,10 +125,16 @@ pub enum Net {
     },
     /// Signed in, the proxy running. `via` is the address the connection
     /// went through when it was one of the host's others (`addresses`),
-    /// as a person writes it.
+    /// as a person writes it; `quic` when QUIC carries the protocol
+    /// (`quic`), SSH what goes beside it.
     Connected {
         via: Option<String>,
+        quic: bool,
     },
+    /// The SSH session beside QUIC signed in to (again), as `via` in
+    /// `Connected`: QUIC may connect before it, and it may go another way
+    /// after a network change.
+    Via(Option<String>),
     Data(Vec<u8>),
     Stderr(String),
     Exit(u32),
@@ -224,6 +234,8 @@ struct Chat {
     /// The end of what the command said on stderr, and how it ended.
     err: String,
     exit: Option<u32>,
+    /// The session beside QUIC it is on, to end with it (`run_chat`).
+    on: Option<Rc<client::Handle<HostKeyCheck>>>,
 }
 
 /// Longest line taken from the bridge; a longer one is dropped whole.
@@ -244,6 +256,7 @@ impl Chat {
             partial: Vec::new(),
             err: String::new(),
             exit: None,
+            on: None,
         })
     }
 
@@ -379,20 +392,29 @@ async fn chat_wait(chats: &mut [Chat]) -> (usize, Option<ChannelMsg>) {
 /// open: the one on show, and ones left a while ago, kept to show again
 /// at once.
 async fn run_chat(
-    session: &client::Handle<HostKeyCheck>,
+    side: &Side,
     cli: Option<String>,
     remote_command: String,
     mut asks: UnboundedReceiver<ChatAsk>,
     deliver: &dyn Fn(Net),
 ) {
     let mut chats: Vec<Chat> = Vec::new();
+    let mut side_now = side.now.clone();
     loop {
         tokio::select! {
             ask = asks.recv() => match ask {
                 None => break,
                 Some(ChatAsk::Open { pane, generation }) => {
                     let command = chat_command(cli.as_deref(), &remote_command, pane);
-                    match Chat::open(session, command, generation).await {
+                    let opened = match side.session().await {
+                        Ok(session) => {
+                            let opened = Chat::open(&session, command, generation).await;
+                            side.came_to(&session, &opened);
+                            opened.map(|chat| Chat { on: Some(session), ..chat })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match opened {
                         Ok(opened) => chats.push(opened),
                         Err(err) => deliver(Net::ChatEnded { generation, missing: false, reason: format!("{err:#}") }),
                     }
@@ -415,6 +437,24 @@ async fn run_chat(
                 if let Some(ended) = chats[at].take(msg, deliver) {
                     chats.remove(at);
                     deliver(ended);
+                }
+            }
+            // The session beside QUIC lost: its chats end with it, to open
+            // again on the next (`core::chat_ended`). Their channels are
+            // let go, not closed: the host may no longer answer.
+            Ok(()) = side_now.changed() => {
+                let mut at = 0;
+                while at < chats.len() {
+                    if side.still_on(chats[at].on.as_ref()) {
+                        at += 1;
+                        continue;
+                    }
+                    let lost = chats.remove(at);
+                    deliver(Net::ChatEnded {
+                        generation: lost.generation,
+                        missing: false,
+                        reason: SIDE_LOST.into(),
+                    });
                 }
             }
         }
@@ -554,6 +594,9 @@ struct Watched {
     err: String,
     exit: Option<u32>,
     started: tokio::time::Instant,
+    /// The session beside QUIC it is on, to open again on the next once
+    /// that is lost (`run_monitor`).
+    on: Option<Rc<client::Handle<HostKeyCheck>>>,
 }
 
 /// Allows for the slowest refresh (7 s) and slow host tools.
@@ -592,6 +635,7 @@ impl Watched {
             err: String::new(),
             exit: None,
             started: tokio::time::Instant::now(),
+            on: None,
         };
         Ok((watched, latency))
     }
@@ -661,15 +705,25 @@ async fn monitor_wait(watched: &mut [Watched]) -> (usize, Option<ChannelMsg>) {
 /// polled with it, as the chats' are: every one is read to its end, a
 /// channel nobody reads stalling the session's every channel. A run that
 /// ends by itself, as each does after about a minute, starts again at
-/// once while it is wanted; one that fails is said, and left.
+/// once while it is wanted, and so does one whose session beside QUIC was
+/// lost; one that fails is said, and left.
 async fn run_monitor(
-    session: &client::Handle<HostKeyCheck>,
+    side: &Side,
     mut asks: UnboundedReceiver<MonitorAsk>,
     deliver: &dyn Fn(Net),
 ) {
     let mut watched: Vec<Watched> = Vec::new();
+    let mut side_now = side.now.clone();
     let open = |generation: u64, kind: SampleKind, command: String| async move {
-        match Watched::open(session, generation, kind, command).await {
+        let opened = match side.session().await {
+            Ok(session) => {
+                let opened = Watched::open(&session, generation, kind, command).await;
+                side.came_to(&session, &opened);
+                opened.map(|(watched, latency)| (Watched { on: Some(session), ..watched }, latency))
+            }
+            Err(err) => Err(err),
+        };
+        match opened {
             Ok((opened, latency_ms)) => {
                 deliver(Net::MonitorOpened { generation, latency_ms });
                 Some(opened)
@@ -702,7 +756,15 @@ async fn run_monitor(
             (at, msg) = monitor_wait(&mut watched) => {
                 if let Some(ended) = watched[at].take(msg, deliver) {
                     let done = watched.remove(at);
+                    // Ended with the session under it, not by the host's
+                    // script.
+                    let lost = done.on.as_ref().is_some_and(|on| on.is_closed()) || !side.still_on(done.on.as_ref());
                     match ended {
+                        _ if lost => {
+                            if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
+                                watched.push(opened);
+                            }
+                        }
                         Ok(()) if done.started.elapsed() >= MONITOR_RUN_MIN => {
                             if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
                                 watched.push(opened);
@@ -725,8 +787,32 @@ async fn run_monitor(
                 while let Some(at) = watched.iter().position(|w| w.deadline() <= now) {
                     let quiet = watched.remove(at);
                     let generation = quiet.generation;
+                    // Its session may be what went quiet: looked at, and
+                    // the page opens again on the next should it be.
+                    if let Some(on) = &quiet.on {
+                        side.doubt(on);
+                    }
                     quiet.close().await;
                     deliver(Net::MonitorEnded { generation, reason: "the host did not finish a monitor sample in time".into() });
+                }
+            }
+            // The session beside QUIC lost: what ran on it opens again on
+            // the next. Its channels are let go, not closed: the host may
+            // no longer answer.
+            Ok(()) = side_now.changed() => {
+                let mut lost = Vec::new();
+                let mut at = 0;
+                while at < watched.len() {
+                    if side.still_on(watched[at].on.as_ref()) {
+                        at += 1;
+                    } else {
+                        lost.push(watched.remove(at));
+                    }
+                }
+                for done in lost {
+                    if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
+                        watched.push(opened);
+                    }
                 }
             }
         }
@@ -1224,8 +1310,25 @@ where
     match tokio::time::timeout(STEP, fut).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(err)) => Err(anyhow::Error::new(err).context(what)),
-        Err(_) => Err(anyhow!("{what} timed out")),
+        Err(_) => Err(anyhow::Error::new(TimedOut(what))),
     }
+}
+
+/// A step of a session's (`bounded`) the host did not answer in time.
+#[derive(Debug)]
+struct TimedOut(&'static str);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} timed out", self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// Whether what failed was a step the host did not answer in time.
+fn timed_out(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<TimedOut>())
 }
 
 /// Sign in to a session's host as `user`. `who` names that host in what
@@ -1288,8 +1391,22 @@ async fn sign_in(
             }
         })
     }
-    .await
-    .with_context(|| format!("signing in to {who}"))?;
+    .await;
+    // The session gone under the sign-in says nothing of the login or the
+    // key: the network went, and signing in again may well work. A host
+    // that turns the login down says so first, and names what else it
+    // takes; russh answers a session that ended with a failure naming
+    // nothing.
+    let gone = session.is_closed()
+        && match &auth {
+            Err(_) => true,
+            Ok(client::AuthResult::Failure { remaining_methods, .. }) => remaining_methods.is_empty(),
+            Ok(client::AuthResult::Success) => false,
+        };
+    if gone {
+        anyhow::bail!("the connection to {who} closed while signing in");
+    }
+    let auth = auth.with_context(|| format!("signing in to {who}"))?;
     if !auth.success() {
         anyhow::bail!("{who} refused the login for {user}");
     }
@@ -1515,6 +1632,17 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
     Ok(session)
 }
 
+/// How a session reached its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// Over the phone's own network.
+    System,
+    /// Through the app's own tailnet node.
+    Tailnet,
+    /// Through a channel on the jump host's session.
+    Jump,
+}
+
 /// A session signed in to the host, and what it took to reach it.
 struct SignedIn {
     session: client::Handle<HostKeyCheck>,
@@ -1523,6 +1651,7 @@ struct SignedIn {
     /// The other address of the host's it went through, as a person
     /// writes it (`addresses`).
     via: Option<String>,
+    way: Way,
 }
 
 /// Reach the host and sign in, as every connection to it is made: through
@@ -1555,7 +1684,7 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
         let jump_login = jump_login.clone();
         async move {
             match crate::tailnet::dial(&host, port).await {
-                Some(Ok(stream)) => return Ok((Box::new(stream) as Stream, Duration::ZERO, false)),
+                Some(Ok(stream)) => return Ok((Box::new(stream) as Stream, Duration::ZERO, Way::Tailnet)),
                 Some(Err(err)) => return Err(err.context("reaching the machine through the tailnet")),
                 None => {}
             }
@@ -1569,12 +1698,12 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
                         session.channel_open_direct_tcpip(host.as_str(), u32::from(port), "127.0.0.1", 0),
                     )
                     .await?;
-                    Ok((Box::new(tunnel.into_stream()) as Stream, Duration::ZERO, true))
+                    Ok((Box::new(tunnel.into_stream()) as Stream, Duration::ZERO, Way::Jump))
                 }
                 None => {
                     let began = std::time::Instant::now();
                     let stream = tcp(&host, port).await?;
-                    Ok((Box::new(stream) as Stream, began.elapsed(), false))
+                    Ok((Box::new(stream) as Stream, began.elapsed(), Way::System))
                 }
             }
         }
@@ -1588,7 +1717,7 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
     // Through a jump host one address at a time: each the jump host
     // connects to stays open there until the session ends, won or not.
     let one_at_a_time = params.jump.is_some();
-    let (dial, address, through_jump) =
+    let (dial, address, reached_by) =
         match transport(&config, &own, candidates, one_at_a_time, &params.known_host, &seen, reach).await {
             Ok(reached) => reached,
             Err(err) => {
@@ -1612,8 +1741,8 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
                 return Err(err);
             }
         };
-    let _through = match (through_jump, jump_login.as_ref().and_then(|login| login.peek())) {
-        (true, Some(Ok(session))) => Some(Arc::clone(session)),
+    let _through = match (reached_by, jump_login.as_ref().and_then(|login| login.peek())) {
+        (Way::Jump, Some(Ok(session))) => Some(Arc::clone(session)),
         _ => None,
     };
     drop(jump_login);
@@ -1633,15 +1762,268 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
         addresses::remember_reached(&own.0, own.1, &way, &address);
     }
     let via = (address != own).then(|| addresses::shown(&address, params.port));
-    Ok(SignedIn { session, _through, via })
+    Ok(SignedIn {
+        session,
+        _through,
+        via,
+        way: reached_by,
+    })
+}
+
+/// The SSH session the channels beside the protocol open on, as it stands.
+/// With SSH carrying the protocol it is that session, for as long as the
+/// connection lasts; with QUIC carrying it, the one signed in to beside it,
+/// signed in to again once lost (`carry`).
+#[derive(Clone)]
+enum Beside {
+    Up(Rc<client::Handle<HostKeyCheck>>),
+    /// Being signed in to.
+    Coming,
+    /// Not there, and why; `on_demand` when a channel that asks for it has
+    /// it signed in to again.
+    Down { why: String, on_demand: bool },
+}
+
+/// What a channel on the session beside QUIC ends with when that session
+/// is lost while it runs.
+const SIDE_LOST: &str = "the SSH session beside QUIC was lost";
+
+/// How often the session beside QUIC is looked at, to see whether it ended:
+/// often while it is new (`SIDE_RETRY`), as a host that drops each new
+/// session is found out by how soon it does; seldom after, as a channel
+/// that finds it ended has it looked at anyway (`Side::session`), and each
+/// look wakes the phone.
+const SIDE_CHECK: Duration = Duration::from_secs(5);
+const SIDE_CHECK_SETTLED: Duration = Duration::from_secs(30);
+
+/// The least time between two sign-ins beside QUIC that channels asked
+/// for; and how long a session beside QUIC must have lasted for its loss
+/// to have it signed in to again at once (`carry`).
+const SIDE_RETRY: Duration = Duration::from_secs(10);
+
+/// The session beside the protocol, as the channels see it, where they ask
+/// for it while it is down, and where they say it may be gone.
+#[derive(Clone)]
+struct Side {
+    now: tokio::sync::watch::Receiver<Beside>,
+    want: UnboundedSender<()>,
+    suspect: UnboundedSender<Rc<client::Handle<HostKeyCheck>>>,
+}
+
+impl Side {
+    /// The session once it is up: waited for while it is being signed in
+    /// to -- each step of a sign-in has its time -- and asked for while it
+    /// is down, where a channel's asking signs in again. One that ended
+    /// before `carry` looked is said to be gone, and the next waited for.
+    async fn session(&self) -> Result<Rc<client::Handle<HostKeyCheck>>> {
+        let mut now = self.now.clone();
+        let mut asked = false;
+        loop {
+            let state = now.borrow_and_update().clone();
+            match state {
+                Beside::Up(session) if session.is_closed() => {
+                    if self.suspect.send(session).is_err() {
+                        return Err(anyhow!("the connection ended"));
+                    }
+                }
+                Beside::Up(session) => return Ok(session),
+                Beside::Down { why, on_demand } if !on_demand || asked => return Err(anyhow!("{why}")),
+                Beside::Down { .. } => {
+                    asked = true;
+                    if self.want.send(()).is_err() {
+                        return Err(anyhow!("the connection ended"));
+                    }
+                }
+                Beside::Coming => {}
+            }
+            if now.changed().await.is_err() {
+                return Err(anyhow!("the connection ended"));
+            }
+        }
+    }
+
+    /// The session, if it is up now.
+    fn up(&self) -> Option<Rc<client::Handle<HostKeyCheck>>> {
+        match &*self.now.borrow() {
+            Beside::Up(session) => Some(Rc::clone(session)),
+            _ => None,
+        }
+    }
+
+    /// Whether a channel opened on `on` -- none, for one not opened here
+    /// -- is on the session as it stands.
+    fn still_on(&self, on: Option<&Rc<client::Handle<HostKeyCheck>>>) -> bool {
+        on.is_none_or(|on| self.up().is_some_and(|now| Rc::ptr_eq(&now, on)))
+    }
+
+    /// Once `session` is no longer the one: lost beside QUIC, while what
+    /// ran on it may wait on a host that no longer answers. Over SSH it
+    /// stays the one as long as the connection.
+    async fn gone(&self, session: &Rc<client::Handle<HostKeyCheck>>) {
+        let mut now = self.now.clone();
+        loop {
+            if !self.still_on(Some(session)) || now.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// What a channel on `session` came to. A step the host did not answer
+    /// in time says the session may be gone without a word -- a NAT that
+    /// forgot it, with no keepalive to find that out -- and has it looked
+    /// at (`carry`).
+    fn came_to<T>(&self, session: &Rc<client::Handle<HostKeyCheck>>, result: &Result<T>) {
+        if result.as_ref().is_err_and(timed_out) {
+            self.doubt(session);
+        }
+    }
+
+    /// `session` gave no sign of life when it should have: it is looked at
+    /// (`carry`).
+    fn doubt(&self, session: &Rc<client::Handle<HostKeyCheck>>) {
+        let _ = self.suspect.send(Rc::clone(session));
+    }
+}
+
+/// Whether signing in with `auth` may need someone to answer: a security
+/// key waits for a touch. Beside QUIC, such a sign-in is made only when a
+/// channel asks for it. A key file kept under a passphrase is told by its
+/// public part, as `sign_in` opens it as a security key's.
+fn needs_someone(auth: &Auth) -> bool {
+    match auth {
+        Auth::KeyPath(path) => read_security_key(path).is_some(),
+        Auth::KeyPem { pem, .. } => crate::security_key::public_of(pem).is_some(),
+        Auth::Password(_) => false,
+    }
+}
+
+/// What a sign-in that would fail the same again says it failed of: the
+/// login refused, the key to approve or changed, the key unreadable, a
+/// security key's sheet cancelled or no key come -- signing in again would
+/// only put the sheet up again.
+pub(crate) const SIGN_IN_LASTING: &[&str] = &[
+    "refused the login",
+    "host key",
+    "key changed",
+    "authentication",
+    "permission denied",
+    "private key",
+    "loading the key",
+    "passphrase",
+    "security key",
+];
+
+/// Whether a sign-in that failed so would fail again (`SIGN_IN_LASTING`).
+fn fails_again(err: &anyhow::Error) -> bool {
+    let said = format!("{err:#}").to_ascii_lowercase();
+    SIGN_IN_LASTING.iter().any(|word| said.contains(word))
+}
+
+/// Whether a sign-in failed over the host's key: changed, or not approved.
+/// Beside QUIC that ends the connection, as it does over SSH: what the
+/// host's key says is never left unheard while QUIC goes on.
+fn key_refused(err: &anyhow::Error) -> bool {
+    let said = format!("{err:#}");
+    said.contains("the host's key changed") || said.contains("host key approval required")
+}
+
+/// A sign-in, as the session beside QUIC is made.
+type SigningIn<'a> = std::pin::Pin<Box<dyn Future<Output = Result<SignedIn>> + 'a>>;
+
+/// What carries the protocol.
+enum Carrier {
+    /// The proxy, run on this channel of the session, and what the channel
+    /// said first if that was taken already (`start_proxy`); the session's
+    /// end is the connection's.
+    Ssh(russh::Channel<client::Msg>, Option<ChannelMsg>),
+    /// A QUIC stream to the host's mux server (`quic`).
+    Quic(crate::quic::Carried),
+}
+
+/// The SSH session beside the protocol as `carry` starts.
+enum SideStart<'a> {
+    /// Signed in to; with SSH carrying the protocol, the session it runs
+    /// on.
+    Up(client::Handle<HostKeyCheck>),
+    /// Being signed in to, beside a reconnect over QUIC.
+    Signing(SigningIn<'a>),
+    /// Signing in failed, beside a reconnect over QUIC.
+    Failed(anyhow::Error),
 }
 
 async fn run(
     params: SshParams,
-    mut out_rx: UnboundedReceiver<Out>,
+    out_rx: UnboundedReceiver<Out>,
     deliver: &dyn Fn(Net),
 ) -> Result<String> {
-    let SignedIn { session, _through, via } = signed_in(&params, deliver).await?;
+    let target = crate::quic::target(&params);
+    let mut sign_in: SigningIn<'_> = Box::pin(signed_in(&params, deliver));
+    // A reconnect with what the host's server said last time goes over QUIC
+    // at once, the SSH sign-in beside it: for the channels only SSH carries,
+    // and to fall back on. A security key's sign-in waits for a touch, as
+    // every connection's has: it goes first.
+    let mut signed = None;
+    let redial = target
+        .as_ref()
+        .filter(|_| !needs_someone(&params.auth))
+        .and_then(|target| Some((target, crate::quic::redial(target)?)));
+    if let Some((target, redial)) = redial {
+        // Once signed in, QUIC has its head start and no more: where it
+        // does not answer, the server is asked again over SSH, as on a
+        // first connection.
+        let wait = redial.head_start;
+        let head_start = tokio::time::sleep(wait);
+        tokio::pin!(head_start);
+        let dial = redial.dial(target);
+        tokio::pin!(dial);
+        let carried = loop {
+            tokio::select! {
+                carried = &mut dial => break carried.ok(),
+                done = &mut sign_in, if signed.is_none() => match done {
+                    // What the host's key says is heard out, QUIC or not,
+                    // and what would come back without SSH goes with it.
+                    Err(err) if key_refused(&err) => {
+                        target.asked_again();
+                        return Err(err);
+                    }
+                    // A host the sign-in reached through the app's tailnet
+                    // stays on SSH, as on a first connection: the tailnet
+                    // may have come up since QUIC last carried it.
+                    Ok(done) if done.way != Way::System => {
+                        log::info!("QUIC: signed in through the app's tailnet; staying on SSH");
+                        target.asked_again();
+                        signed = Some(Ok(done));
+                        break None;
+                    }
+                    done => signed = Some(done),
+                },
+                () = &mut head_start, if matches!(signed, Some(Ok(_))) => {
+                    log::info!("QUIC: signed in over SSH beside a reconnect without it, which had not connected {wait:?} after setting out");
+                    break None;
+                }
+            }
+        };
+        if let Some(carried) = carried {
+            let via = signed.as_ref().and_then(|done| done.as_ref().ok()).and_then(|done| done.via.clone());
+            let side = match signed {
+                Some(Ok(done)) => SideStart::Up(done.session),
+                Some(Err(err)) => SideStart::Failed(err),
+                None => SideStart::Signing(sign_in),
+            };
+            let cli = Some(carried.cli.clone());
+            deliver(Net::Connected { via, quic: true });
+            return carry(&params, deliver, out_rx, Carrier::Quic(carried), side, None, cli).await;
+        }
+    }
+    let SignedIn {
+        session,
+        _through,
+        via,
+        way,
+    } = match signed {
+        Some(done) => done?,
+        None => sign_in.await?,
+    };
 
     let mut channel = bounded("opening a session channel", session.channel_open_session()).await?;
     // The CLI's path, when found, runs the chat's bridge too.
@@ -1654,50 +2036,361 @@ async fn run(
     } else {
         params.remote_command.clone()
     };
-    let command = command.as_str();
-    bounded("exec", channel.exec(true, command)).await?;
-    deliver(Net::Connected { via });
+    // QUIC, where the host may have it: asked for over this session, the
+    // proxy started beside it should it take long.
+    let took = match (target.filter(|target| way == Way::System && target.may_try()), &cli) {
+        (Some(target), Some(found)) => over_ssh(&session, &mut channel, &command, target, found).await?,
+        _ => {
+            bounded("exec", channel.exec(true, command)).await?;
+            Took::Proxy(None)
+        }
+    };
+    let carrier = match took {
+        Took::Quic(carried) => {
+            // The proxy's channel, started or not, goes.
+            let _ = channel.close().await;
+            Carrier::Quic(carried)
+        }
+        Took::Proxy(first) => Carrier::Ssh(channel, first),
+    };
+    let quic = matches!(carrier, Carrier::Quic(_));
+    deliver(Net::Connected { via, quic });
+    carry(&params, deliver, out_rx, carrier, SideStart::Up(session), _through, cli).await
+}
 
-    // A write waits for the remote's window, and the window only grows
-    // through messages the reader takes in; russh parks its session loop
-    // on a full inbound queue. So the writer runs apart from the reader,
-    // and a stalled write never stops the reading.
-    let (mut reader, writer) = channel.split();
-    // Files go on channels of their own, opened here where the session is.
-    let (upload_tx, mut upload_rx) = unbounded_channel::<Out>();
-    let mut sender = tokio::spawn(async move {
-        while let Some(out) = out_rx.recv().await {
-            match out {
-                Out::Bytes(bytes) => {
-                    writer.data(&bytes[..]).await.context("writing to the channel")?;
-                    #[cfg(target_os = "ios")]
-                    crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+/// What carries the protocol, as `over_ssh` leaves it.
+enum Took {
+    Quic(crate::quic::Carried),
+    /// The proxy, started on the channel, and what the channel said first
+    /// when that was more than that it started.
+    Proxy(Option<ChannelMsg>),
+}
+
+/// Starts the proxy `command` on `channel`: there once the host says it
+/// runs it -- or says anything at all on the channel, which is handed on.
+async fn start_proxy(channel: &mut russh::Channel<client::Msg>, command: &str) -> Result<Option<ChannelMsg>> {
+    bounded("exec", channel.exec(true, command)).await?;
+    match tokio::time::timeout(STEP, channel.wait()).await {
+        Err(_) => Err(anyhow::Error::new(TimedOut("starting the proxy"))),
+        Ok(None) => Err(anyhow!("the proxy's channel closed as it started")),
+        Ok(Some(ChannelMsg::Success)) => Ok(None),
+        Ok(Some(ChannelMsg::Failure)) => Err(anyhow!("the host would not start the proxy")),
+        Ok(Some(first)) => Ok(Some(first)),
+    }
+}
+
+/// Asks the host's mux server for QUIC over `session`, with the CLI at
+/// `cli`, and connects. Should QUIC not connect within its head start, the
+/// proxy `command` is started on `channel` beside it, and the first there
+/// carries the protocol: QUIC's connection, or the proxy once the host
+/// says it runs. A QUIC dial the proxy got ahead of is left to end by
+/// itself, and closed if it connects.
+///
+/// Whatever the server said before goes (`Target::asked_again`). QUIC
+/// failing has it wait a while for this host -- unless what failed was
+/// finding its mux server at all, which says nothing about QUIC.
+async fn over_ssh(
+    session: &client::Handle<HostKeyCheck>,
+    channel: &mut russh::Channel<client::Msg>,
+    command: &str,
+    target: crate::quic::Target,
+    cli: &str,
+) -> Result<Took> {
+    target.asked_again();
+    let asked = match crate::quic::identity() {
+        Ok(identity) => quic_creds(session, cli, &identity).await.map(|asked| (identity, asked)),
+        Err(err) => Err(err),
+    };
+    let (identity, asked) = match asked {
+        Ok(asked) => asked,
+        Err(err) => {
+            if crate::quic::no_mux_server(&err) {
+                log::info!("QUIC: {err:#}; staying on SSH");
+            } else {
+                target.failed(&err);
+            }
+            return Ok(Took::Proxy(start_proxy(channel, command).await?));
+        }
+    };
+    let mut dial = tokio::spawn(crate::quic::dial(identity, asked, target.clone(), cli.to_string()));
+    enum Raced {
+        Quic(crate::quic::Carried),
+        QuicFailed(anyhow::Error),
+        Proxy(Result<Option<ChannelMsg>>),
+    }
+    // Told to start the proxy before the head start is out.
+    let now = tokio::sync::Notify::new();
+    let mut proxy = std::pin::pin!(async {
+        tokio::select! {
+            () = tokio::time::sleep(crate::quic::HEAD_START) => {}
+            () = now.notified() => {}
+        }
+        start_proxy(channel, command).await
+    });
+    let raced = tokio::select! {
+        dialed = &mut dial => match dialed {
+            Ok(Ok(carried)) => Raced::Quic(carried),
+            Ok(Err(err)) => Raced::QuicFailed(err),
+            Err(err) => Raced::QuicFailed(anyhow!("the QUIC dial ended: {err}")),
+        },
+        started = &mut proxy => Raced::Proxy(started),
+    };
+    match raced {
+        Raced::Quic(carried) => Ok(Took::Quic(carried)),
+        // SSH carries it, at once.
+        Raced::QuicFailed(err) => {
+            target.failed(&err);
+            now.notify_one();
+            Ok(Took::Proxy(proxy.await?))
+        }
+        Raced::Proxy(Ok(first)) => {
+            log::info!("QUIC: not connected {:?} after setting out, and the SSH proxy started first; staying on SSH", crate::quic::HEAD_START);
+            tokio::spawn(async move {
+                match dial.await {
+                    Ok(Ok(carried)) => {
+                        log::info!("QUIC: connected at {} only once SSH had; closing it", carried.dialed.remote_address());
+                        crate::quic::let_go(&carried);
+                    }
+                    Ok(Err(err)) => target.failed(&err),
+                    Err(_) => {}
                 }
-                beside @ (Out::Upload { .. }
-                | Out::CancelUpload(_)
-                | Out::Probe
-                | Out::ChatOpen { .. }
-                | Out::ChatLine { .. }
-                | Out::ChatClose(_)
-                | Out::MonitorOpen { .. }
-                | Out::MonitorClose(_)) => {
-                    let _ = upload_tx.send(beside);
+            });
+            Ok(Took::Proxy(first))
+        }
+        // The proxy did not start: QUIC may still get there.
+        Raced::Proxy(Err(why)) => match dial.await {
+            Ok(Ok(carried)) => Ok(Took::Quic(carried)),
+            Ok(Err(err)) => {
+                target.failed(&err);
+                Err(why)
+            }
+            Err(_) => Err(why),
+        },
+    }
+}
+
+/// Asks the host's mux server, through its CLI at `cli` over `session`, to
+/// let `identity` in over QUIC, within `CREDS_TIMEOUT`: what it answered,
+/// checked. Its error output and how it exited are looked at only for
+/// saying why there is no answer.
+async fn quic_creds(
+    session: &client::Handle<HostKeyCheck>,
+    cli: &str,
+    identity: &thinkterm_quic::Identity,
+) -> Result<crate::quic::Asked> {
+    let command = crate::quic::creds_command(cli, identity);
+    let mut channel = bounded("opening a channel for QUIC", session.channel_open_session()).await?;
+    let read = async {
+        bounded("asking for QUIC", channel.exec(true, command)).await?;
+        let (mut out, mut err, mut status) = (Vec::new(), String::new(), None);
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    out.extend_from_slice(&data);
+                    anyhow::ensure!(out.len() <= crate::quic::CREDS_MAX, "the host said more than a QUIC answer");
                 }
-                Out::Close => break,
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    err.push_str(&String::from_utf8_lossy(&data));
+                    if err.len() > crate::quic::CREDS_MAX {
+                        let mut cut = err.len() - crate::quic::CREDS_MAX;
+                        while !err.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        err.drain(..cut);
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
             }
         }
-        let _ = writer.eof().await;
-        let _ = writer.close().await;
-        Ok::<(), anyhow::Error>(())
-    });
+        let said = err.lines().map(str::trim).filter(|line| !line.is_empty()).last().unwrap_or("");
+        crate::quic::read_creds(&out, said, status)
+    };
+    let asked = match tokio::time::timeout(crate::quic::CREDS_TIMEOUT, read).await {
+        Ok(asked) => asked,
+        Err(_) => Err(anyhow!("asking for QUIC timed out")),
+    };
+    // Its end, whether it ended by itself or not.
+    let _ = channel.close().await;
+    asked
+}
+
+/// Whether the QUIC connection `dialed` has heard from its server since it
+/// had heard `before` datagrams, within `PROBE_WAIT`.
+async fn heard_since(dialed: thinkterm_quic::Dialed, before: u64) -> bool {
+    let until = tokio::time::Instant::now() + PROBE_WAIT;
+    loop {
+        if dialed.datagrams_in() > before {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The next message on the proxy's channel, the one taken already
+/// (`start_proxy`) first; never without a channel.
+async fn ssh_read(reader: &mut Option<russh::ChannelReadHalf>, first: &mut Option<ChannelMsg>) -> Option<ChannelMsg> {
+    if let Some(first) = first.take() {
+        return Some(first);
+    }
+    match reader {
+        Some(reader) => reader.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next bytes on the QUIC stream; never without one.
+async fn quic_read(
+    stream: &mut Option<futures::io::ReadHalf<thinkterm_quic::QuicStream>>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match stream {
+        Some(stream) => futures::AsyncReadExt::read(stream, buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Carries the protocol between the core and the host until either ends,
+/// with the channels beside it -- the tab icons, uploads, probes, the
+/// chat, the server status page -- on the SSH session beside it.
+///
+/// With SSH carrying the protocol the session's end is the connection's.
+/// With QUIC carrying it the session is signed in to again once lost,
+/// while QUIC goes on (`Beside`): at once where nobody need answer it,
+/// otherwise when a channel asks for it.
+async fn carry<'a>(
+    params: &'a SshParams,
+    deliver: &'a dyn Fn(Net),
+    mut out_rx: UnboundedReceiver<Out>,
+    carrier: Carrier,
+    side: SideStart<'a>,
+    _through: Option<Arc<client::Handle<HostKeyCheck>>>,
+    cli: Option<String>,
+) -> Result<String> {
+    // The SSH session beside the protocol, as the channels see it, and
+    // the sign-in under way for it.
+    let mut signing: Option<SigningIn<'a>> = None;
+    let start = match side {
+        SideStart::Up(session) => Beside::Up(Rc::new(session)),
+        SideStart::Signing(sign_in) => {
+            signing = Some(sign_in);
+            Beside::Coming
+        }
+        SideStart::Failed(err) => {
+            log::info!("QUIC: signing in over SSH beside it failed: {err:#}");
+            Beside::Down {
+                why: format!("the SSH session beside QUIC: {err:#}"),
+                on_demand: !fails_again(&err),
+            }
+        }
+    };
+    // When the session beside it last came up.
+    let mut side_up_at = matches!(start, Beside::Up(_)).then(tokio::time::Instant::now);
+    let (side_tx, side_now) = tokio::sync::watch::channel(start);
+    let (want_tx, mut want_rx) = unbounded_channel::<()>();
+    let (suspect_tx, mut suspect_rx) = unbounded_channel::<Rc<client::Handle<HostKeyCheck>>>();
+    let side = Side {
+        now: side_now,
+        want: want_tx,
+        suspect: suspect_tx,
+    };
+    // When a sign-in beside QUIC last started.
+    let mut signed_in_at = tokio::time::Instant::now();
+    let eager = !needs_someone(&params.auth);
+    // When the session beside QUIC is next looked at (`SIDE_CHECK`).
+    let side_check = tokio::time::sleep(SIDE_CHECK);
+    tokio::pin!(side_check);
+
+    // Files go on channels of their own, opened here where the session is;
+    // so do the other asks beside the protocol.
+    let (upload_tx, mut upload_rx) = unbounded_channel::<Out>();
+    // A look at whether QUIC still carries: the datagrams heard before it
+    // was asked.
+    let (probe_tx, mut probe_rx) = unbounded_channel::<u64>();
+    // A write waits for the remote's window, and the window only grows
+    // through messages the reader takes in. So the writer runs apart from
+    // the reader, and a stalled write never stops the reading.
+    let (mut ssh_in, mut ssh_first) = (None, None);
+    let mut quic_in = None;
+    let mut quic = None;
+    let mut sender = match carrier {
+        Carrier::Ssh(channel, first) => {
+            let (reader, writer) = channel.split();
+            (ssh_in, ssh_first) = (Some(reader), first);
+            tokio::spawn(async move {
+                while let Some(out) = out_rx.recv().await {
+                    match out {
+                        Out::Bytes(bytes) => {
+                            writer.data(&bytes[..]).await.context("writing to the channel")?;
+                            #[cfg(target_os = "ios")]
+                            crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+                        }
+                        Out::Close => break,
+                        beside => {
+                            let _ = upload_tx.send(beside);
+                        }
+                    }
+                }
+                let _ = writer.eof().await;
+                let _ = writer.close().await;
+                Ok::<(), anyhow::Error>(())
+            })
+        }
+        Carrier::Quic(carried) => {
+            let crate::quic::Carried { stream, dialed, target, .. } = carried;
+            let (reader, mut writer) = futures::AsyncReadExt::split(stream);
+            quic_in = Some(reader);
+            let probing = dialed.clone();
+            quic = Some((dialed, target, crate::quic::Began::now()));
+            let mut ping = Vec::new();
+            codec::Pdu::Ping(codec::Ping {}).encode(&mut ping, 0).context("encoding a ping")?;
+            tokio::spawn(async move {
+                use futures::AsyncWriteExt as _;
+                while let Some(out) = out_rx.recv().await {
+                    match out {
+                        Out::Bytes(bytes) => {
+                            writer.write_all(&bytes).await.context("writing over QUIC")?;
+                            #[cfg(target_os = "ios")]
+                            crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+                        }
+                        // The server answers a ping; anything heard from it
+                        // after says it is still there. Written between
+                        // whole PDUs, as everything here is.
+                        Out::Probe => {
+                            let _ = probe_tx.send(probing.datagrams_in());
+                            let _ = writer.write_all(&ping).await;
+                            let _ = upload_tx.send(Out::Probe);
+                        }
+                        Out::Close => break,
+                        beside => {
+                            let _ = upload_tx.send(beside);
+                        }
+                    }
+                }
+                let _ = writer.close().await;
+                Ok::<(), anyhow::Error>(())
+            })
+        }
+    };
+    let over_quic = quic.is_some();
+    // Whether the server sent anything over QUIC.
+    let mut answered = false;
+    let mut buf = vec![0u8; 64 * 1024];
     // What the command last said and how it ended: the reason a session
     // that dies at once gives, instead of a bare "ended".
     let (mut last_err, mut exit) = (String::new(), None);
     // The host's tab icons come on channels of their own while the
     // terminal is already in use.
-    let cards = tab_icons(&session);
+    let cards = side_icons(&side);
     tokio::pin!(cards);
     let mut cards_read = false;
+    // Whether they failed for want of a session, and are read again on
+    // the next.
+    let mut cards_wanting = false;
     // How many uploads are under way, and when the host last took more of
     // one in: a probe stuck behind their data is no sign of a dead
     // connection while they go on moving (`UPLOAD_STILL`).
@@ -1709,23 +2402,25 @@ async fn run(
     let mut waiting: std::collections::VecDeque<(u64, String, String)> = Default::default();
     // Each one's word that it was given up, until it ends.
     let mut cancels: std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>> = Default::default();
-    // A look at whether the connection still carries anything: a channel
+    // A look at whether the SSH session still carries anything: a channel
     // opened and closed again, which needs the host's answer.
     let mut probes = futures::stream::FuturesUnordered::new();
+    // And at whether QUIC does.
+    let mut quic_probes = futures::stream::FuturesUnordered::new();
     // The chat's channel, in a future of its own polled with the protocol.
     let (chat_tx, chat_rx) = unbounded_channel::<ChatAsk>();
-    let chats = run_chat(&session, cli.clone(), params.remote_command.clone(), chat_rx, deliver);
+    let chats = run_chat(&side, cli.clone(), params.remote_command.clone(), chat_rx, deliver);
     tokio::pin!(chats);
     let mut chats_done = false;
     // The server status page's channels, likewise.
     let (monitor_tx, monitor_rx) = unbounded_channel::<MonitorAsk>();
-    let monitors = run_monitor(&session, monitor_rx, deliver);
+    let monitors = run_monitor(&side, monitor_rx, deliver);
     tokio::pin!(monitors);
     let mut monitors_done = false;
     let start = |id: u64, name: String, path: String, cancels: &mut std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>| {
         let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
         cancels.insert(id, cancel_tx);
-        let (session, moved) = (&session, &moved);
+        let (side, moved) = (&side, &moved);
         async move {
             // Told at each hundredth, not at each message.
             let last = std::cell::Cell::new(u64::MAX);
@@ -1736,14 +2431,92 @@ async fn run(
                 }
             };
             let took = || moved.set(Some(std::time::Instant::now()));
-            let result = upload(session, &name, &path, &cancel, &progress, &took).await;
+            // Given up while it waits for the session, it ends there.
+            let session = tokio::select! {
+                biased;
+                () = given_up(&cancel) => Err(anyhow!("cancelled")),
+                session = side.session() => session,
+            };
+            let result = match session {
+                Ok(session) => {
+                    // Its session lost beside QUIC, it ends with it: the
+                    // host it was writing to may no longer answer.
+                    let result = tokio::select! {
+                        result = upload(&session, &name, &path, &cancel, &progress, &took) => result,
+                        () = side.gone(&session) => Err(anyhow!(SIDE_LOST)),
+                    };
+                    side.came_to(&session, &result);
+                    result
+                }
+                Err(err) => Err(err),
+            };
             (id, result.map_err(|err| format!("{err:#}")))
         }
     };
-    loop {
+    // A look at whether the session `session` still answers: a channel
+    // opened and closed again.
+    let look_at = |session: Rc<client::Handle<HostKeyCheck>>| {
+        let (going, moved) = (&going, &moved);
+        async move {
+            let alive = async {
+                let asked = std::time::Instant::now();
+                let open = session.channel_open_session();
+                tokio::pin!(open);
+                loop {
+                    match tokio::time::timeout(PROBE_WAIT, &mut open).await {
+                        Ok(Ok(channel)) => {
+                            let _ = channel.close().await;
+                            return true;
+                        }
+                        // Turned down -- the host allows only so many
+                        // channels -- but answered: the connection carries.
+                        Ok(Err(russh::Error::ChannelOpenFailure(_))) => return true,
+                        Ok(Err(_)) => return false,
+                        // No answer yet: behind uploads that go on moving,
+                        // it is waited for.
+                        Err(_) => {
+                            let since = moved.get().map_or(asked, |at| at.max(asked));
+                            if going.get() == 0 || since.elapsed() >= UPLOAD_STILL {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            .await;
+            (alive, session)
+        }
+    };
+    // The session beside QUIC is lost: it says so, and is signed in to
+    // again at once where nobody need answer -- unless sessions keep being
+    // lost soon after they came up, as on a host that drops each new one:
+    // after the second such loss in a row, once a channel asks for it.
+    let mut quick_losses = 0u32;
+    let mut lose_side = |why: &str, up_at: Option<tokio::time::Instant>, signing: &mut Option<SigningIn<'a>>, signed_in_at: &mut tokio::time::Instant| {
+        log::info!("QUIC: {why}");
+        quick_losses = match up_at.is_some_and(|at| at.elapsed() >= SIDE_RETRY) {
+            true => 0,
+            false => quick_losses.saturating_add(1),
+        };
+        if eager && quick_losses <= 1 && signing.is_none() {
+            *signing = Some(Box::pin(signed_in(params, deliver)));
+            *signed_in_at = tokio::time::Instant::now();
+            side_tx.send_replace(Beside::Coming);
+        } else {
+            side_tx.send_replace(Beside::Down {
+                why: why.to_string(),
+                on_demand: true,
+            });
+        }
+    };
+    // Whether the core closed it, or a probe found it gone; and whether
+    // the writer ended, however it did.
+    let (mut let_go, mut probed_gone, mut writer_ended) = (false, false, false);
+    let ended: Result<String> = loop {
         tokio::select! {
-            read = &mut cards, if !cards_read => {
+            (read, wanting) = &mut cards, if !cards_read => {
                 cards_read = true;
+                cards_wanting = wanting;
                 deliver(Net::TabIcons(read.map_err(|err| format!("{err:#}"))));
             }
             Some(asked) = upload_rx.recv() => match asked {
@@ -1756,34 +2529,8 @@ async fn run(
                     }
                 }
                 Out::Probe => {
-                    if probes.is_empty() {
-                        let (session, going, moved) = (&session, &going, &moved);
-                        probes.push(async move {
-                            let asked = std::time::Instant::now();
-                            let open = session.channel_open_session();
-                            tokio::pin!(open);
-                            loop {
-                                match tokio::time::timeout(PROBE_WAIT, &mut open).await {
-                                    Ok(Ok(channel)) => {
-                                        let _ = channel.close().await;
-                                        return true;
-                                    }
-                                    // Turned down -- the host allows only so
-                                    // many channels -- but answered: the
-                                    // connection carries.
-                                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => return true,
-                                    Ok(Err(_)) => return false,
-                                    // No answer yet: behind uploads that go
-                                    // on moving, it is waited for.
-                                    Err(_) => {
-                                        let since = moved.get().map_or(asked, |at| at.max(asked));
-                                        if going.get() == 0 || since.elapsed() >= UPLOAD_STILL {
-                                            return false;
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                    if let Some(session) = side.up().filter(|_| probes.is_empty()) {
+                        probes.push(look_at(session));
                     }
                 }
                 Out::CancelUpload(id) => {
@@ -1813,12 +2560,42 @@ async fn run(
             },
             () = &mut chats, if !chats_done => chats_done = true,
             () = &mut monitors, if !monitors_done => monitors_done = true,
-            Some(alive) = futures::StreamExt::next(&mut probes), if !probes.is_empty() => {
+            // A channel on the session beside QUIC did not open in time, or
+            // found it ended: it is looked at, if it is still the one. Over
+            // SSH the session is the connection, which the core's own looks
+            // see to: a slow channel is no reason to end it.
+            Some(session) = suspect_rx.recv() => {
+                if over_quic && probes.is_empty() && side.up().is_some_and(|now| Rc::ptr_eq(&now, &session)) {
+                    probes.push(look_at(session));
+                }
+            }
+            Some((alive, session)) = futures::StreamExt::next(&mut probes), if !probes.is_empty() => {
                 if !alive {
-                    // Gone without a word, as a connection is that a
-                    // network change or a long sleep cut off.
-                    sender.abort();
-                    return Ok("the connection dropped".into());
+                    if !over_quic {
+                        // Gone without a word, as a connection is that a
+                        // network change or a long sleep cut off.
+                        break Ok("the connection dropped".into());
+                    }
+                    // Beside QUIC, only the session is gone, if it is
+                    // still the one.
+                    if side.up().is_some_and(|now| Rc::ptr_eq(&now, &session)) {
+                        let why = match session.is_closed() {
+                            true => "the SSH session beside QUIC ended",
+                            false => "the SSH session beside QUIC stopped answering",
+                        };
+                        lose_side(why, side_up_at, &mut signing, &mut signed_in_at);
+                    }
+                }
+            }
+            Some(before) = probe_rx.recv() => {
+                if let Some((dialed, ..)) = quic.as_ref().filter(|_| quic_probes.is_empty()) {
+                    quic_probes.push(heard_since(dialed.clone(), before));
+                }
+            }
+            Some(heard) = futures::StreamExt::next(&mut quic_probes), if !quic_probes.is_empty() => {
+                if !heard {
+                    probed_gone = true;
+                    break Ok("the connection dropped".into());
                 }
             }
             Some((id, result)) = futures::StreamExt::next(&mut uploads), if !uploads.is_empty() => {
@@ -1829,17 +2606,104 @@ async fn run(
                 }
                 going.set(uploads.len());
             }
+            // The session beside QUIC, signed in to (again).
+            done = async { signing.as_mut().expect("checked").await }, if signing.is_some() => {
+                signing = None;
+                match done {
+                    Ok(done) => {
+                        log::info!("QUIC: signed in over SSH beside it");
+                        // Through the app's tailnet now: the host's next
+                        // connection stays on SSH, as a first one would.
+                        if done.way != Way::System {
+                            if let Some((_, target, _)) = quic.as_ref() {
+                                target.asked_again();
+                            }
+                        }
+                        side_up_at = Some(tokio::time::Instant::now());
+                        side_check.as_mut().reset(tokio::time::Instant::now() + SIDE_CHECK);
+                        side_tx.send_replace(Beside::Up(Rc::new(done.session)));
+                        deliver(Net::Via(done.via));
+                        // The icons wait for it, or failed for want of it.
+                        if cards_read && cards_wanting {
+                            cards.set(side_icons(&side));
+                            cards_read = false;
+                        }
+                    }
+                    // What the host's key says is heard out, as over SSH:
+                    // the connection ends with it. Nothing is kept to come
+                    // back without SSH either, so the next connection signs
+                    // in first and stops at the key, as one over SSH does.
+                    Err(err) if key_refused(&err) => {
+                        log::info!("QUIC: signing in over SSH beside it failed over the host's key: {err:#}");
+                        if let Some((_, target, _)) = quic.as_ref() {
+                            target.asked_again();
+                        }
+                        let_go = true;
+                        break Err(err);
+                    }
+                    Err(err) => {
+                        log::info!("QUIC: signing in over SSH beside it failed: {err:#}");
+                        side_tx.send_replace(Beside::Down {
+                            why: format!("the SSH session beside QUIC: {err:#}"),
+                            on_demand: !fails_again(&err),
+                        });
+                    }
+                }
+            }
+            // A channel wants the session beside QUIC while it is down.
+            Some(()) = want_rx.recv() => {
+                let down = matches!(&*side_tx.borrow(), Beside::Down { on_demand: true, .. });
+                if down && signing.is_none() && signed_in_at.elapsed() >= SIDE_RETRY {
+                    signing = Some(Box::pin(signed_in(params, deliver)));
+                    signed_in_at = tokio::time::Instant::now();
+                    side_tx.send_replace(Beside::Coming);
+                } else if signing.is_none() {
+                    // Not now: whoever asked hears it is still down.
+                    side_tx.send_modify(|_| {});
+                }
+            }
+            () = &mut side_check, if over_quic => {
+                if side.up().is_some_and(|session| session.is_closed()) {
+                    lose_side("the SSH session beside QUIC ended", side_up_at, &mut signing, &mut signed_in_at);
+                }
+                let every = match side_up_at.is_some_and(|at| at.elapsed() < SIDE_RETRY) {
+                    true => SIDE_CHECK,
+                    false => SIDE_CHECK_SETTLED,
+                };
+                side_check.as_mut().reset(tokio::time::Instant::now() + every);
+            }
             sent = &mut sender => {
-                let _ = session
-                    .disconnect(russh::Disconnect::ByApplication, "closed", "")
-                    .await;
-                return match sent {
-                    Ok(Ok(())) => Ok("closed by the client".into()),
+                writer_ended = true;
+                break match sent {
+                    Ok(Ok(())) => {
+                        let_go = true;
+                        Ok("closed by the client".into())
+                    }
                     Ok(Err(err)) => Err(err),
                     Err(err) => Err(anyhow!("the writer ended: {err}")),
                 };
             }
-            msg = reader.wait() => match msg {
+            read = quic_read(&mut quic_in, &mut buf) => match read {
+                Ok(n) if n > 0 => {
+                    answered = true;
+                    #[cfg(target_os = "ios")]
+                    crate::performance::record(&crate::performance::MUX_RX, n as u64);
+                    deliver(Net::Data(buf[..n].to_vec()));
+                }
+                ended => {
+                    // The server's end crossing the core's close is the
+                    // core's close all the same.
+                    if sender.is_finished() && matches!((&mut sender).await, Ok(Ok(()))) {
+                        (let_go, writer_ended) = (true, true);
+                        break Ok("closed by the client".into());
+                    }
+                    break Ok(match ended {
+                        Ok(_) => "the host's mux server closed the connection".into(),
+                        Err(err) => format!("the connection dropped: {err}"),
+                    });
+                }
+            },
+            msg = ssh_read(&mut ssh_in, &mut ssh_first) => match msg {
                 Some(ChannelMsg::Data { data }) => {
                     #[cfg(target_os = "ios")]
                     crate::performance::record(&crate::performance::MUX_RX, data.len() as u64);
@@ -1859,12 +2723,8 @@ async fn run(
                 Some(ChannelMsg::Eof) => {}
                 // The session itself ended under the channel, with no
                 // word from the host: the connection was cut.
-                None if exit.is_none() => {
-                    sender.abort();
-                    return Ok("the connection dropped".into());
-                }
+                None if exit.is_none() => break Ok("the connection dropped".into()),
                 Some(ChannelMsg::Close) | None => {
-                    sender.abort();
                     let mut reason = String::from("the remote command ended");
                     if let Some(code) = exit.filter(|c| *c != 0) {
                         reason.push_str(&format!(" with status {code}"));
@@ -1872,12 +2732,42 @@ async fn run(
                     if !last_err.is_empty() {
                         reason.push_str(&format!(": {last_err}"));
                     }
-                    return Ok(reason);
+                    break Ok(reason);
                 }
                 Some(_) => {}
             },
         }
+    };
+    sender.abort();
+    if let Some((dialed, target, started)) = quic.as_ref() {
+        let how = match (let_go, probed_gone) {
+            (true, _) => crate::quic::Ended::LetGo,
+            (false, true) => crate::quic::Ended::Probed,
+            (false, false) => crate::quic::Ended::Lost,
+        };
+        crate::quic::ended(target, dialed, *started, answered, how);
     }
+    // The session goes with the writer; beside QUIC, with QUIC.
+    if writer_ended || over_quic {
+        if let Some(session) = side.up() {
+            let _ = session.disconnect(russh::Disconnect::ByApplication, "closed", "").await;
+        }
+    }
+    ended
+}
+
+/// The host desktop's tab icon cards (`tab_icons`), read on the session
+/// beside the protocol once it is up; and whether they failed for want of
+/// a session -- none, or one that did not answer.
+async fn side_icons(side: &Side) -> (Result<WireCatalog>, bool) {
+    let session = match side.session().await {
+        Ok(session) => session,
+        Err(err) => return (Err(err), true),
+    };
+    let read = tab_icons(&session).await;
+    side.came_to(&session, &read);
+    let wanting = read.as_ref().is_err_and(timed_out);
+    (read, wanting)
 }
 
 #[cfg(test)]
@@ -1978,6 +2868,7 @@ mod host_key_tests {
             remote_command: "test".into(),
             keepalive_secs: 0,
             jump: None,
+            quic: false,
         };
         // The server refuses a session after the login.
         let result = tokio::time::timeout(
@@ -2027,6 +2918,7 @@ mod host_key_tests {
             remote_command: "test".into(),
             keepalive_secs: 0,
             jump: None,
+            quic: false,
         };
         let result = tokio::time::timeout(Duration::from_secs(5), run(params, receiver, &|_| {}))
             .await
@@ -2055,6 +2947,7 @@ mod host_key_tests {
             remote_command: "test".into(),
             keepalive_secs: 0,
             jump: None,
+            quic: false,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2095,6 +2988,7 @@ mod host_key_tests {
             remote_command: "test".into(),
             keepalive_secs: 0,
             jump: None,
+            quic: false,
         };
         let err = format!("{:#}", run(params, receiver, &|_| {}).await.unwrap_err());
         assert!(err.starts_with("none of the host's addresses answered: "), "{err}");
@@ -2150,6 +3044,7 @@ mod host_key_tests {
                 keepalive_secs: 0,
                 jump: None,
                 other_addresses: Vec::new(),
+                quic: false,
             };
             // The server intentionally refuses opening a session after auth.
             let result = tokio::time::timeout(
@@ -2337,6 +3232,7 @@ mod jump_tests {
             keepalive_secs: 0,
             jump: Some(jump),
             other_addresses: Vec::new(),
+            quic: false,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(10),
@@ -2760,6 +3656,7 @@ mod security_key_tests {
             remote_command: "echo signed-in-with-a-security-key".into(),
             keepalive_secs: 0,
             jump: None,
+            quic: false,
         };
         let (_sender, receiver) = unbounded_channel();
         let events = std::cell::RefCell::new(Vec::new());
@@ -2895,6 +3792,7 @@ mod post_quantum_tests {
             remote_command: "echo signed-in-after-ml-kem".into(),
             keepalive_secs: 0,
             jump: None,
+            quic: false,
         };
         let (_sender, receiver) = unbounded_channel();
         let events = std::cell::RefCell::new(Vec::new());
@@ -2995,6 +3893,7 @@ mod install_tests {
             remote_command: String::new(),
             keepalive_secs: 0,
             jump: None,
+            quic: false,
         };
         let signed = signed_in(&params, &|_: Net| {}).await.expect("signed in");
         Some((Remote(signed), server))
@@ -3055,5 +3954,1098 @@ mod install_tests {
         assert_eq!(lines[0].len(), INSTALL_LINE);
         assert_eq!(lines[1], "a".repeat(10));
         assert_eq!(pending, b"rest");
+    }
+}
+
+#[cfg(test)]
+mod quic_tests {
+    use super::*;
+    use russh::server::{Auth as Answer, ChannelOpenHandle, Msg, Session};
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::quic::one_at_a_time;
+    use thinkterm_quic::Identity;
+
+    /// Where the app's CLI is on the stand-in host.
+    const CLI: &str = "/opt/tt/bin/thinkterm";
+
+    /// A stand-in for the host's mux server over QUIC, on this machine's
+    /// loopback: it lets the app's key in, and sends back what it reads
+    /// -- unless told to say nothing.
+    struct MuxServer {
+        identity: Identity,
+        endpoint: thinkterm_quic::Endpoint,
+        at: SocketAddr,
+        connections: Arc<Mutex<Vec<thinkterm_quic::Connection>>>,
+    }
+
+    impl MuxServer {
+        fn new(echo: bool) -> Self {
+            let identity = Identity::generate().unwrap();
+            let admitted = Arc::new(thinkterm_quic::Admitted::new(Duration::from_secs(60 * 60)));
+            admitted.admit(crate::quic::identity().unwrap().public_key()).unwrap();
+            let config = thinkterm_quic::server_config(&identity, admitted).unwrap();
+            let (endpoint, port) = thinkterm_quic::bind_server(Ipv4Addr::LOCALHOST.into(), 0..=0, config).unwrap();
+            let connections = Arc::new(Mutex::new(Vec::new()));
+            let (accepting, kept) = (endpoint.clone(), Arc::clone(&connections));
+            thinkterm_quic::spawn(async move {
+                while let Some(incoming) = accepting.accept().await {
+                    let kept = Arc::clone(&kept);
+                    thinkterm_quic::spawn(async move {
+                        let Ok(connection) = incoming.await else {
+                            return;
+                        };
+                        kept.lock().unwrap().push(connection.clone());
+                        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                            thinkterm_quic::spawn(async move {
+                                let mut buf = vec![0u8; 64 * 1024];
+                                while let Ok(Some(n)) = recv.read(&mut buf).await {
+                                    if echo && send.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                    })
+                    .detach();
+                }
+            })
+            .detach();
+            Self {
+                identity,
+                endpoint,
+                at: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+                connections,
+            }
+        }
+
+        /// What the server says over SSH for it to be reached at `at`.
+        fn asked(&self, at: SocketAddr) -> crate::quic::Asked {
+            crate::quic::Asked {
+                server_key: self.identity.public_key().to_vec(),
+                server: at,
+                idle_lifetime: Duration::from_secs(60 * 60),
+            }
+        }
+
+        /// What `cli quic-creds` prints for it.
+        fn creds(&self, port: u16) -> Vec<u8> {
+            let mut out = Vec::new();
+            codec::Pdu::GetQuicCredsResponse(codec::GetQuicCredsResponse {
+                server_key: self.identity.public_key().to_vec(),
+                address: "127.0.0.1".into(),
+                port,
+                idle_lifetime_secs: 60 * 60,
+            })
+            .encode(&mut out, 0)
+            .unwrap();
+            out
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.lock().unwrap().len()
+        }
+
+        /// How many of its connections are open still.
+        fn open(&self) -> usize {
+            self.connections.lock().unwrap().iter().filter(|connection| connection.close_reason().is_none()).count()
+        }
+
+        /// Closes every connection it has with `code`.
+        fn close_all(&self, code: u32) {
+            for connection in self.connections.lock().unwrap().iter() {
+                connection.close(code.into(), b"");
+            }
+        }
+    }
+
+    impl Drop for MuxServer {
+        fn drop(&mut self) {
+            self.endpoint.close(0u32.into(), b"");
+        }
+    }
+
+    /// A UDP path between the app and `server` that can be cut: while it
+    /// is, nothing gets through either way.
+    struct Path {
+        at: SocketAddr,
+        cut: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Path {
+        fn to(server: SocketAddr) -> Self {
+            let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let at = socket.local_addr().unwrap();
+            let (cut, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (cutting, ending) = (Arc::clone(&cut), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let (mut client, mut buf) = (None, [0u8; 2048]);
+                while !ending.load(Ordering::Acquire) {
+                    let Ok((n, from)) = socket.recv_from(&mut buf) else {
+                        continue;
+                    };
+                    if cutting.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if from == server {
+                        if let Some(client) = client {
+                            let _ = socket.send_to(&buf[..n], client);
+                        }
+                    } else {
+                        client = Some(from);
+                        let _ = socket.send_to(&buf[..n], server);
+                    }
+                }
+            });
+            Self { at, cut, done }
+        }
+    }
+
+    impl Drop for Path {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+        }
+    }
+
+    fn params(port: u16, fingerprint: Option<String>) -> SshParams {
+        SshParams {
+            request_id: "quic".into(),
+            host: "127.0.0.1".into(),
+            port,
+            other_addresses: Vec::new(),
+            user: "someone".into(),
+            auth: Auth::Password("test-secret".into()),
+            known_host: fingerprint,
+            remote_command: String::new(),
+            keepalive_secs: 0,
+            jump: None,
+            quic: true,
+        }
+    }
+
+    /// A stand-in for a host with ThinkTerm, over SSH: it lets `someone`
+    /// in with a password, has its CLI at `CLI`, answers `quic-creds` with
+    /// what `creds` holds -- or as a CLI that found no mux server does,
+    /// holding nothing -- and runs the proxy, the chat's bridge and any
+    /// command that starts with "hold " as an echo, held open; an upload
+    /// it takes in and never answers. It notes
+    /// every command, and the sessions it has, to cut them; while
+    /// `drop_after_login` holds, ends each session soon after letting it
+    /// in (`kill`), as a host that allows no more does; and while
+    /// `stall_login` holds, never answers a login, saying it was asked.
+    struct FakeHost {
+        logins: Arc<AtomicUsize>,
+        commands: Arc<Mutex<Vec<String>>>,
+        creds: Arc<Mutex<Option<Vec<u8>>>>,
+        echoing: HashSet<russh::ChannelId>,
+        drop_after_login: Arc<AtomicBool>,
+        kill: Arc<tokio::sync::Notify>,
+        stall_login: Arc<AtomicBool>,
+        login_asked: Arc<tokio::sync::Notify>,
+    }
+
+    impl russh::server::Handler for FakeHost {
+        type Error = anyhow::Error;
+        async fn auth_password(&mut self, user: &str, password: &str) -> Result<Answer> {
+            if self.stall_login.load(Ordering::SeqCst) {
+                self.login_asked.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if user != "someone" || password != "test-secret" {
+                return Ok(Answer::reject());
+            }
+            self.logins.fetch_add(1, Ordering::SeqCst);
+            if self.drop_after_login.load(Ordering::SeqCst) {
+                let kill = Arc::clone(&self.kill);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    kill.notify_one();
+                });
+            }
+            Ok(Answer::Accept)
+        }
+        async fn channel_open_session(&mut self, _: russh::Channel<Msg>, reply: ChannelOpenHandle, _: &mut Session) -> Result<()> {
+            reply.accept().await;
+            Ok(())
+        }
+        async fn exec_request(&mut self, channel: russh::ChannelId, command: &[u8], session: &mut Session) -> Result<()> {
+            let command = String::from_utf8_lossy(command).to_string();
+            self.commands.lock().unwrap().push(command.clone());
+            session.channel_success(channel)?;
+            if command.ends_with(" proxy") || command.contains(" agent chat ") || command.starts_with("hold ") {
+                self.echoing.insert(channel);
+                return Ok(());
+            }
+            // An upload: the file is taken in, and nothing said of it.
+            if command.contains(".thinkterm-upload.") {
+                return Ok(());
+            }
+            if command.contains(" quic-creds ") {
+                match self.creds.lock().unwrap().clone() {
+                    Some(creds) => {
+                        session.data(channel, creds)?;
+                        session.exit_status_request(channel, 0)?;
+                    }
+                    None => {
+                        session.extended_data(channel, 1, &b"Error: no mux server is running\n"[..])?;
+                        session.exit_status_request(channel, 4)?;
+                    }
+                }
+            } else {
+                // The probe for the CLI, and the rest: where the CLI is.
+                session.data(channel, format!("{CLI}\n").into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+            }
+            session.eof(channel)?;
+            session.close(channel)?;
+            Ok(())
+        }
+        async fn data(&mut self, channel: russh::ChannelId, data: &[u8], session: &mut Session) -> Result<()> {
+            if self.echoing.contains(&channel) {
+                session.data(channel, data.to_vec())?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The stand-in host, on a port of its own for as long as the test
+    /// runs.
+    struct Host {
+        port: u16,
+        fingerprint: String,
+        logins: Arc<AtomicUsize>,
+        commands: Arc<Mutex<Vec<String>>>,
+        creds: Arc<Mutex<Option<Vec<u8>>>>,
+        drop_after_login: Arc<AtomicBool>,
+        stall_login: Arc<AtomicBool>,
+        login_asked: Arc<tokio::sync::Notify>,
+        /// The way to each session, and where to tell it to go quiet.
+        sessions: Arc<Mutex<Vec<(tokio::task::AbortHandle, Arc<tokio::sync::Notify>)>>>,
+    }
+
+    impl Host {
+        async fn new() -> Self {
+            let key = russh::keys::PrivateKey::random(
+                &mut crate::SysRng(ring::rand::SystemRandom::new()),
+                russh::keys::Algorithm::Ed25519,
+            )
+            .unwrap();
+            let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+            let config = Arc::new(russh::server::Config {
+                keys: vec![key],
+                auth_rejection_time: Duration::ZERO,
+                auth_rejection_time_initial: Some(Duration::ZERO),
+                ..Default::default()
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let host = Self {
+                port,
+                fingerprint,
+                logins: Default::default(),
+                commands: Default::default(),
+                creds: Default::default(),
+                drop_after_login: Default::default(),
+                stall_login: Default::default(),
+                login_asked: Default::default(),
+                sessions: Default::default(),
+            };
+            let (logins, commands, creds, drop_after_login, sessions) = (
+                Arc::clone(&host.logins),
+                Arc::clone(&host.commands),
+                Arc::clone(&host.creds),
+                Arc::clone(&host.drop_after_login),
+                Arc::clone(&host.sessions),
+            );
+            let (stall_login, login_asked) = (Arc::clone(&host.stall_login), Arc::clone(&host.login_asked));
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let kill = Arc::new(tokio::sync::Notify::new());
+                    let handler = FakeHost {
+                        logins: Arc::clone(&logins),
+                        commands: Arc::clone(&commands),
+                        creds: Arc::clone(&creds),
+                        echoing: HashSet::new(),
+                        drop_after_login: Arc::clone(&drop_after_login),
+                        kill: Arc::clone(&kill),
+                        stall_login: Arc::clone(&stall_login),
+                        login_asked: Arc::clone(&login_asked),
+                    };
+                    // The session runs on a task of russh's own: what can
+                    // be cut is the way to it.
+                    let (mut near, far) = tokio::io::duplex(64 * 1024);
+                    let config = Arc::clone(&config);
+                    tokio::spawn(async move {
+                        if let Ok(session) = russh::server::run_stream(config, far, handler).await {
+                            let _ = session.await;
+                        }
+                    });
+                    let quiet = Arc::new(tokio::sync::Notify::new());
+                    let gone_quiet = Arc::clone(&quiet);
+                    let way = tokio::spawn(async move {
+                        let mut stream = stream;
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut stream, &mut near) => {}
+                            () = kill.notified() => {}
+                            () = gone_quiet.notified() => {
+                                // Held open, and nothing goes either way:
+                                // as a NAT that forgot the connection.
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    });
+                    sessions.lock().unwrap().push((way.abort_handle(), quiet));
+                }
+            });
+            host
+        }
+
+        fn params(&self) -> SshParams {
+            params(self.port, Some(self.fingerprint.clone()))
+        }
+
+        /// How many of its commands asked for QUIC, and ran the proxy.
+        fn asked(&self) -> (usize, usize) {
+            let commands = self.commands.lock().unwrap();
+            let creds = commands.iter().filter(|command| command.contains(" quic-creds ")).count();
+            let proxies = commands.iter().filter(|command| command.ends_with(" proxy")).count();
+            (creds, proxies)
+        }
+
+        /// Ends every SSH session it has, as a network change ends them.
+        fn cut(&self) {
+            for (session, _) in self.sessions.lock().unwrap().drain(..) {
+                session.abort();
+            }
+        }
+
+        /// Has every SSH session it has go quiet, without a word.
+        fn quieten(&self) {
+            for (_, quiet) in self.sessions.lock().unwrap().iter() {
+                quiet.notify_one();
+            }
+        }
+    }
+
+    /// What the network thread told the core.
+    #[derive(Default)]
+    struct Told(RefCell<Vec<Net>>);
+
+    impl Told {
+        fn tell(&self, net: Net) {
+            self.0.borrow_mut().push(net);
+        }
+
+        /// Whether it said it connected, and over QUIC.
+        fn connected(&self) -> Option<bool> {
+            self.0.borrow().iter().find_map(|net| match net {
+                Net::Connected { quic, .. } => Some(*quic),
+                _ => None,
+            })
+        }
+
+        fn data(&self) -> Vec<u8> {
+            self.0
+                .borrow()
+                .iter()
+                .filter_map(|net| match net {
+                    Net::Data(data) => Some(data.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        }
+
+        fn icons(&self) -> Option<Result<(), String>> {
+            self.0.borrow().iter().rev().find_map(|net| match net {
+                Net::TabIcons(read) => Some(read.as_ref().map(|_| ()).map_err(String::clone)),
+                _ => None,
+            })
+        }
+
+        fn uploaded(&self, id: u64) -> Option<Result<String, String>> {
+            self.0.borrow().iter().find_map(|net| match net {
+                Net::Uploaded { id: done, result } if *done == id => Some(result.clone()),
+                _ => None,
+            })
+        }
+
+        fn chat_ended(&self, generation: u64) -> Option<String> {
+            self.0.borrow().iter().find_map(|net| match net {
+                Net::ChatEnded { generation: ended, reason, .. } if *ended == generation => Some(reason.clone()),
+                _ => None,
+            })
+        }
+
+        fn chat_lines(&self, generation: u64) -> usize {
+            let told = self.0.borrow();
+            told.iter().filter(|net| matches!(net, Net::ChatLine { generation: of, .. } if *of == generation)).count()
+        }
+
+        /// How much of upload `id` went, of how much, as last told.
+        fn upload_sent(&self, id: u64) -> Option<(u64, u64)> {
+            self.0.borrow().iter().rev().find_map(|net| match net {
+                Net::UploadProgress { id: of, sent, total } if *of == id => Some((*sent, *total)),
+                _ => None,
+            })
+        }
+
+        /// How often the server status channel `generation` opened.
+        fn monitor_opened(&self, generation: u64) -> usize {
+            let told = self.0.borrow();
+            told.iter().filter(|net| matches!(net, Net::MonitorOpened { generation: of, .. } if *of == generation)).count()
+        }
+
+        fn monitor_ended(&self, generation: u64) -> Option<String> {
+            self.0.borrow().iter().find_map(|net| match net {
+                Net::MonitorEnded { generation: ended, reason } if *ended == generation => Some(reason.clone()),
+                _ => None,
+            })
+        }
+    }
+
+    /// Runs `going` -- a connection's network side -- until `done` holds,
+    /// within `within`; its end instead, if it ends first.
+    async fn until<F: Future<Output = Result<String>>>(
+        mut going: std::pin::Pin<&mut F>,
+        within: Duration,
+        done: impl Fn() -> bool,
+    ) -> Option<Result<String>> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if done() {
+                return None;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "not done within {within:?}");
+            tokio::select! {
+                ended = &mut going => return Some(ended),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    }
+
+    /// Runs `going` to its end, within `within`.
+    async fn ended<F: Future<Output = Result<String>>>(going: std::pin::Pin<&mut F>, within: Duration) -> Result<String> {
+        tokio::time::timeout(within, going).await.expect("it ends in time")
+    }
+
+    /// Runs `going` for `long`: its end, if it ends.
+    async fn runs_for<F: Future<Output = Result<String>>>(going: std::pin::Pin<&mut F>, long: Duration) -> Option<Result<String>> {
+        tokio::time::timeout(long, going).await.ok()
+    }
+
+    #[tokio::test]
+    async fn a_host_with_quic_is_carried_over_it_and_reached_again_without_asking() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let target = crate::quic::target(&host.params()).unwrap();
+
+        for time in ["first", "again"] {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let params = host.params();
+            let deliver = |net| told.tell(net);
+            let going = run(params, out_rx, &deliver);
+            tokio::pin!(going);
+            // Connected, and signed in over SSH beside it: the icons are
+            // read there.
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+            assert!(early.is_none(), "{time}: ended before it connected: {early:?}");
+            assert_eq!(told.connected(), Some(true), "{time}: over QUIC");
+            out.send(Out::Bytes(b"over quic".to_vec())).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"over quic").await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+            assert!(crate::quic::has_ticket(&target), "{time}: what the server said is kept");
+            // Asked over SSH the first time only, and the proxy never ran.
+            assert_eq!(host.asked(), (1, 0), "{time}");
+            assert_eq!(server.connections(), if time == "first" { 1 } else { 2 });
+        }
+        assert_eq!(host.logins.load(Ordering::SeqCst), 2, "each signed in over SSH beside QUIC");
+    }
+
+    #[tokio::test]
+    async fn where_quic_does_not_get_through_ssh_carries_it_and_quic_waits() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        // Nothing listens where the server says it does.
+        let nowhere = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        *host.creds.lock().unwrap() = Some(server.creds(nowhere));
+        let target = crate::quic::target(&host.params()).unwrap();
+
+        for time in ["first", "again"] {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(host.params(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            assert_eq!(told.connected(), Some(false), "{time}: over SSH");
+            out.send(Out::Bytes(b"over ssh".to_vec())).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"over ssh").await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            if time == "first" {
+                // The dial goes on beside it until its time is up; QUIC
+                // then waits for this host.
+                let early = until(going.as_mut(), Duration::from_secs(8), || !target.may_try()).await;
+                assert!(early.is_none(), "{early:?}");
+            }
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+            // Asked the first time only: the second waits.
+            assert_eq!(host.asked(), (1, if time == "first" { 1 } else { 2 }), "{time}");
+        }
+        assert!(!crate::quic::has_ticket(&target));
+        assert_eq!(server.connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_host_without_its_mux_server_stays_on_ssh_and_is_asked_again() {
+        let _one = one_at_a_time();
+        let host = Host::new().await;
+        let target = crate::quic::target(&host.params()).unwrap();
+        for (time, quic) in [("first", true), ("again", true), ("turned off", false)] {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(SshParams { quic, ..host.params() }, out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            assert_eq!(told.connected(), Some(false), "{time}");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+            // A missing server says nothing against QUIC.
+            assert!(target.may_try(), "{time}");
+        }
+        assert_eq!(host.asked(), (2, 3), "asked each time QUIC was on");
+    }
+
+    /// The connection over QUIC to `server`, at `at`, as made after signing
+    /// in over SSH to the host on `port`.
+    async fn carried(server: &MuxServer, at: SocketAddr, port: u16) -> crate::quic::Carried {
+        let target = crate::quic::target(&params(port, None)).unwrap();
+        let identity = crate::quic::identity().unwrap();
+        crate::quic::dial(identity, server.asked(at), target, CLI.into()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn how_the_server_ends_it_says_what_is_kept_and_whether_quic_waits() {
+        // A port nothing answers on: the session beside QUIC is never up.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let refused = || SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+        for (code, kept, waits) in [
+            (thinkterm_quic::CLOSE_GOING_AWAY, false, false),
+            (thinkterm_quic::CLOSE_REFUSED, false, false),
+            (thinkterm_quic::CLOSE_TURNED_OFF, false, true),
+            // Ended by itself as soon as it began.
+            (thinkterm_quic::CLOSE_DONE, false, true),
+        ] {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let carried = carried(&server, server.at, port).await;
+            let target = carried.target.clone();
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let params = params(port, None);
+            let (out, out_rx) = unbounded_channel();
+            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), refused(), None, Some(CLI.into()));
+            tokio::pin!(going);
+            out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
+            assert!(early.is_none(), "{code}: {early:?}");
+            server.close_all(code);
+            let why = ended(going.as_mut(), Duration::from_secs(5)).await.unwrap();
+            assert_eq!(why, "the host's mux server closed the connection", "{code}");
+            assert_eq!(crate::quic::has_ticket(&target), kept, "{code}: kept");
+            assert_eq!(!target.may_try(), waits, "{code}: waits");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_let_go_of_soon_keeps_what_the_server_said() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A server that has not said a thing yet.
+        let server = MuxServer::new(false);
+        let carried = carried(&server, server.at, port).await;
+        let target = carried.target.clone();
+        let told = Told::default();
+        let deliver = |net| told.tell(net);
+        let params = params(port, None);
+        let (out, out_rx) = unbounded_channel();
+        let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        tokio::pin!(going);
+        out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        assert!(target.may_try());
+        assert!(crate::quic::redial(&target).is_some(), "dialed again next time without asking");
+    }
+
+    #[tokio::test]
+    async fn a_path_gone_quiet_is_found_out_by_a_probe() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = MuxServer::new(true);
+        let path = Path::to(server.at);
+        let carried = carried(&server, path.at, port).await;
+        let target = carried.target.clone();
+        let told = Told::default();
+        let deliver = |net| told.tell(net);
+        let params = params(port, None);
+        let (out, out_rx) = unbounded_channel();
+        let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        tokio::pin!(going);
+        out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
+        assert!(early.is_none(), "{early:?}");
+        // While the path carries, a probe finds the connection there.
+        out.send(Out::Probe).unwrap();
+        let early = runs_for(going.as_mut(), PROBE_WAIT + Duration::from_secs(1)).await;
+        assert!(early.is_none(), "{early:?}");
+        path.cut.store(true, Ordering::Release);
+        out.send(Out::Probe).unwrap();
+        let why = ended(going.as_mut(), PROBE_WAIT + Duration::from_secs(3)).await.unwrap();
+        assert_eq!(why, "the connection dropped");
+        // The network took it, not QUIC: no wait, and the server is dialed
+        // again next time.
+        assert!(target.may_try());
+        assert!(crate::quic::redial(&target).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_session_beside_quic_is_signed_in_to_again_once_lost() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let told = Told::default();
+        let (out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let going = run(host.params(), out_rx, &deliver);
+        tokio::pin!(going);
+        let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        assert_eq!(told.connected(), Some(true));
+        // The stand-in's answer is no icons file, read over the session.
+        let read = told.icons().unwrap().unwrap_err();
+        assert!(!read.contains("beside QUIC"), "{read}");
+        assert_eq!(host.logins.load(Ordering::SeqCst), 1);
+
+        host.cut();
+        let early = until(going.as_mut(), SIDE_CHECK + Duration::from_secs(5), || {
+            host.logins.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        assert!(early.is_none(), "QUIC goes on without the session: {early:?}");
+        // And carries as before.
+        out.send(Out::Bytes(b"still here".to_vec())).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"still here").await;
+        assert!(early.is_none(), "{early:?}");
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+    }
+
+    #[tokio::test]
+    async fn a_session_beside_quic_that_cannot_be_had_says_why() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = MuxServer::new(true);
+        for said in ["ssh transport: Connection refused", "the host refused the login"] {
+            let carried = carried(&server, server.at, port).await;
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let params = params(port, None);
+            let (out, out_rx) = unbounded_channel();
+            let side = SideStart::Failed(anyhow!("{said}"));
+            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+            tokio::pin!(going);
+            // Asked for at once: too soon after the sign-in that failed, or
+            // one that would fail again.
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.icons().is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            let why = told.icons().unwrap().unwrap_err();
+            assert!(why.contains("the SSH session beside QUIC") && why.contains(said), "{why}");
+            out.send(Out::Upload { id: 7, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() }).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.uploaded(7).is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            let why = told.uploaded(7).unwrap().unwrap_err();
+            assert!(why.contains("the SSH session beside QUIC"), "{why}");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        }
+    }
+
+    #[test]
+    fn what_a_sign_in_beside_quic_failed_of_says_what_comes_next() {
+        // Tried again only once something asks, or not at all.
+        assert!(!fails_again(&anyhow!("ssh transport: Connection refused")));
+        assert!(fails_again(&anyhow!("signing in to the host: the host refused the login for someone")));
+        assert!(fails_again(&anyhow!("security key auth: cancelled")));
+        assert!(!fails_again(&anyhow!("the connection to the host closed while signing in")));
+        // The host's key ends the connection.
+        let changed = anyhow!("the host's key changed: expected SHA256:one, got SHA256:two").context("ssh transport");
+        assert!(key_refused(&changed));
+        assert!(key_refused(&anyhow!("host key approval required before authentication").context("ssh transport")));
+        assert!(!key_refused(&anyhow!("the host refused the login for someone")));
+    }
+
+    #[tokio::test]
+    async fn a_host_key_that_changed_ends_a_reconnect_over_quic_as_over_ssh() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let target = crate::quic::target(&host.params()).unwrap();
+        {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(host.params(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            assert_eq!(told.connected(), Some(true));
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        }
+        assert!(crate::quic::has_ticket(&target));
+
+        // The key the host shows is not the one seen before.
+        let elsewhere = SshParams {
+            known_host: Some("SHA256:not-the-key-the-host-shows".into()),
+            ..host.params()
+        };
+        let told = Told::default();
+        let (_out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let err = ended(std::pin::pin!(run(elsewhere.clone(), out_rx, &deliver)), Duration::from_secs(10)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        // QUIC does not go on without it, and nothing is kept to come back
+        // without SSH: the next connection signs in first. QUIC itself is
+        // not held against the host.
+        let mut waited = Duration::ZERO;
+        while server.open() > 0 && waited < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waited += Duration::from_millis(20);
+        }
+        assert_eq!(server.open(), 0);
+        assert!(!crate::quic::has_ticket(&target));
+        assert!(target.may_try());
+        // And stops at the key before it connects, as one over SSH does.
+        let before = server.connections();
+        let told = Told::default();
+        let (_out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let err = ended(std::pin::pin!(run(elsewhere, out_rx, &deliver)), Duration::from_secs(10)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        assert_eq!(told.connected(), None);
+        assert_eq!(server.connections(), before);
+    }
+
+    #[tokio::test]
+    async fn a_host_key_that_changed_ends_a_reconnect_before_quic_answers() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let path = Path::to(server.at);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(path.at.port()));
+        let target = crate::quic::target(&host.params()).unwrap();
+        {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(host.params(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            assert_eq!(told.connected(), Some(true));
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        }
+        assert!(crate::quic::has_ticket(&target));
+
+        // QUIC no longer gets through, and the key the host shows is not
+        // the one seen before: the sign-in beside the reconnect stops at the
+        // key while QUIC is still being dialled.
+        path.cut.store(true, Ordering::Release);
+        let elsewhere = SshParams {
+            known_host: Some("SHA256:not-the-key-the-host-shows".into()),
+            ..host.params()
+        };
+        let told = Told::default();
+        let (_out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let err = ended(std::pin::pin!(run(elsewhere, out_rx, &deliver)), Duration::from_secs(5)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        assert_eq!(told.connected(), None);
+        assert!(!crate::quic::has_ticket(&target));
+        assert!(target.may_try());
+    }
+
+    #[test]
+    fn a_security_key_file_under_a_passphrase_waits_for_someone_too() {
+        // thinkterm-security-key's own fixture: an sk-ssh-ed25519 file under
+        // the passphrase "correct horse", its public key and key handle
+        // made up. A security key's file holds no secret. Its BEGIN and END
+        // lines are made at run time, as a key block written out in the
+        // source reads as key material to the privacy check.
+        const BODY: &str = "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABC4DBhc3O
+Pn1ihfc7b3PjrHAAAAEAAAAAEAAABKAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t
+AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAAAABHNzaDoAAACgtrtjc8
+kDQLEs1T8JaT89bIqmLEDwNc8/T+XWdA8GsNIHgASUjaYZ25IPzXl7g7RobjwC1RCyhTbA
+6BrmhHOJ6ZOWOx/xdz2dFc2M45Z9y2OMAzrEL/U9z89z0BCUJi2lCvbti3pcw8HjlRZKMz
+R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
+";
+        let pem = format!("-----BEGIN OPENSSH {}-----\n{BODY}-----END OPENSSH {0}-----\n", "PRIVATE KEY");
+        for passphrase in [Some("correct horse".to_string()), None] {
+            assert!(needs_someone(&Auth::KeyPem { pem: pem.clone(), passphrase }));
+        }
+        let key = russh::keys::PrivateKey::random(
+            &mut crate::SysRng(ring::rand::SystemRandom::new()),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let ordinary = key.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap().to_string();
+        assert!(!needs_someone(&Auth::KeyPem { pem: ordinary, passphrase: None }));
+        assert!(!needs_someone(&Auth::Password("test-secret".into())));
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_finds_the_session_beside_quic_ended_waits_for_the_next() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let told = Told::default();
+        let (out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let going = run(host.params(), out_rx, &deliver);
+        tokio::pin!(going);
+        let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        assert_eq!(told.connected(), Some(true));
+        // The session beside QUIC ends, and a chat asks for it before the
+        // next look at it (`SIDE_CHECK`): it opens on the next one.
+        host.cut();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        out.send(Out::ChatOpen { pane: 1, generation: 1 }).unwrap();
+        out.send(Out::ChatLine { generation: 1, line: "{}".into() }).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(3), || told.chat_lines(1) == 1).await;
+        assert!(early.is_none(), "{early:?}");
+        assert_eq!(told.chat_ended(1), None);
+        assert_eq!(host.logins.load(Ordering::SeqCst), 2);
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+    }
+
+    #[tokio::test]
+    async fn an_upload_on_a_session_beside_quic_that_stopped_answering_ends_with_it() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let size = 256 * 1024;
+        std::fs::write(&path, vec![b'x'; size]).unwrap();
+        let told = Told::default();
+        let (out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let going = run(host.params(), out_rx, &deliver);
+        tokio::pin!(going);
+        let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        // All of the file goes; the host says nothing of it.
+        let name = "notes.txt".to_string();
+        out.send(Out::Upload { id: 7, name, path: path.to_string_lossy().into() }).unwrap();
+        let all = Some((size as u64, size as u64));
+        let early = until(going.as_mut(), Duration::from_secs(5), || told.upload_sent(7) == all).await;
+        assert!(early.is_none(), "{early:?}");
+        // Then the session beside QUIC stops answering, as the phone's
+        // network changes: once found out -- an upload under way has its
+        // look wait `UPLOAD_STILL` -- the upload ends with it.
+        host.quieten();
+        out.send(Out::Probe).unwrap();
+        let within = UPLOAD_STILL + PROBE_WAIT + Duration::from_secs(5);
+        let early = until(going.as_mut(), within, || told.uploaded(7).is_some()).await;
+        assert!(early.is_none(), "QUIC goes on without the session: {early:?}");
+        assert_eq!(told.uploaded(7), Some(Err(SIDE_LOST.to_string())));
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_the_network_cut_off_is_not_taken_for_a_refused_login() {
+        let host = Host::new().await;
+        host.stall_login.store(true, Ordering::SeqCst);
+        let params = host.params();
+        let deliver = |_: Net| {};
+        let signing = signed_in(&params, &deliver);
+        tokio::pin!(signing);
+        tokio::select! {
+            _ = &mut signing => panic!("the sign-in ended before the host was asked"),
+            () = host.login_asked.notified() => {}
+        }
+        host.cut();
+        let err = match tokio::time::timeout(Duration::from_secs(5), signing).await {
+            Ok(Err(err)) => err,
+            Ok(Ok(_)) => panic!("signed in"),
+            Err(_) => panic!("no end in time"),
+        };
+        assert_eq!(format!("{err:#}"), "the connection to the host closed while signing in");
+        assert!(!fails_again(&err));
+    }
+
+    #[tokio::test]
+    async fn what_ran_on_a_session_beside_quic_that_was_lost_ends_with_it_or_opens_again() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let told = Told::default();
+        let (out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let going = run(host.params(), out_rx, &deliver);
+        tokio::pin!(going);
+        let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        assert_eq!(told.connected(), Some(true));
+
+        // A chat and the server status page, each on a channel the host
+        // holds open.
+        out.send(Out::ChatOpen { pane: 1, generation: 1 }).unwrap();
+        out.send(Out::ChatLine { generation: 1, line: "{}".into() }).unwrap();
+        let watch = "hold the server status".to_string();
+        out.send(Out::MonitorOpen { generation: 7, kind: SampleKind::Stats, command: watch }).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(6), || {
+            told.chat_lines(1) == 1 && told.monitor_opened(7) == 1
+        })
+        .await;
+        assert!(early.is_none(), "{early:?}");
+
+        // The phone's network changes, and the session beside QUIC stops
+        // answering: the chat ends with it, to be opened again; the page
+        // opens again on the next session by itself.
+        host.quieten();
+        out.send(Out::Probe).unwrap();
+        let early = until(going.as_mut(), PROBE_WAIT + Duration::from_secs(5), || {
+            told.chat_ended(1).is_some() && told.monitor_opened(7) == 2
+        })
+        .await;
+        assert!(early.is_none(), "QUIC goes on without the session: {early:?}");
+        assert_eq!(told.chat_ended(1).as_deref(), Some(SIDE_LOST));
+        assert_eq!(told.monitor_ended(7), None);
+        assert_eq!(host.logins.load(Ordering::SeqCst), 2);
+        out.send(Out::Bytes(b"still here".to_vec())).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(4), || told.data().ends_with(b"still here")).await;
+        assert!(early.is_none(), "{early:?}");
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+    }
+
+    #[tokio::test]
+    async fn a_session_beside_quic_gone_quiet_is_found_out_by_a_channel_that_does_not_open() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let told = Told::default();
+        let (out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        // No keepalive (`params`): nothing else would find it out.
+        let going = run(host.params(), out_rx, &deliver);
+        tokio::pin!(going);
+        let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        assert_eq!(told.connected(), Some(true));
+
+        host.quieten();
+        out.send(Out::ChatOpen { pane: 1, generation: 1 }).unwrap();
+        let early = until(going.as_mut(), STEP + PROBE_WAIT + Duration::from_secs(10), || {
+            host.logins.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        assert!(early.is_none(), "QUIC goes on without the session: {early:?}");
+        let why = told.chat_ended(1).expect("the chat said why");
+        assert!(why.contains("timed out"), "{why}");
+        out.send(Out::Bytes(b"still here".to_vec())).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"still here").await;
+        assert!(early.is_none(), "{early:?}");
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_drops_each_new_session_is_not_signed_in_to_again_and_again() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        let told = Told::default();
+        let (out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let going = run(host.params(), out_rx, &deliver);
+        tokio::pin!(going);
+        let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+
+        // Lost soon after it came up: signed in to again at once, once.
+        host.drop_after_login.store(true, Ordering::SeqCst);
+        host.cut();
+        let early = until(going.as_mut(), SIDE_CHECK + Duration::from_secs(5), || {
+            host.logins.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        assert!(early.is_none(), "{early:?}");
+        // That one goes as soon too: no more until something asks.
+        assert!(runs_for(going.as_mut(), SIDE_CHECK * 3).await.is_none());
+        assert_eq!(host.logins.load(Ordering::SeqCst), 2);
+        out.send(Out::ChatOpen { pane: 1, generation: 1 }).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(10), || host.logins.load(Ordering::SeqCst) == 3).await;
+        assert!(early.is_none(), "{early:?}");
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+    }
+
+    #[tokio::test]
+    async fn an_upload_given_up_while_the_session_beside_quic_comes_ends_at_once() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = MuxServer::new(true);
+        let carried = carried(&server, server.at, port).await;
+        let told = Told::default();
+        let deliver = |net| told.tell(net);
+        let params = params(port, None);
+        let (out, out_rx) = unbounded_channel();
+        // A sign-in that takes its time.
+        let side = SideStart::Signing(Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err::<SignedIn, _>(anyhow!("never"))
+        }));
+        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        tokio::pin!(going);
+        out.send(Out::Upload { id: 7, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() }).unwrap();
+        assert!(runs_for(going.as_mut(), Duration::from_millis(300)).await.is_none());
+        assert_eq!(told.uploaded(7), None, "waiting for the session");
+        out.send(Out::CancelUpload(7)).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(2), || told.uploaded(7).is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        assert_eq!(told.uploaded(7), Some(Err("cancelled".into())));
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
     }
 }

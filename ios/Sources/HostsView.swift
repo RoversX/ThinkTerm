@@ -251,12 +251,15 @@ struct HostRow: View {
     /// The other address its session went through, if it went through one:
     /// kept from the session's, so the row redraws for that alone.
     @State private var via: String?
+    /// Whether QUIC carries its session, kept likewise.
+    @State private var quic = false
 
     var body: some View {
-        HostRowLayout(title: host.title, subtitle: HostStore.withVia(line ?? host.address, via), monospaced: true, session: session) {
+        HostRowLayout(title: host.title, subtitle: HostStore.withVia(line ?? host.address, via, quic), monospaced: true, session: session) {
             Image(systemName: host.iconSymbol).font(.system(size: 17, weight: .medium))
         }
         .onReceive(session?.$reachedVia.eraseToAnyPublisher() ?? Just(nil).eraseToAnyPublisher()) { via = $0 }
+        .onReceive(session?.$reachedQuic.eraseToAnyPublisher() ?? Just(false).eraseToAnyPublisher()) { quic = $0 }
     }
 }
 
