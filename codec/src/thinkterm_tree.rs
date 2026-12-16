@@ -224,6 +224,13 @@ impl ThinkTermTree {
             .flat_map(|project| project.threads.iter_mut())
             .find(|thread| thread.id == thread_id)
     }
+
+    fn take_thread(&mut self, thread_id: &str) -> Option<TtThread> {
+        self.projects.iter_mut().find_map(|project| {
+            let index = project.threads.iter().position(|t| t.id == thread_id)?;
+            Some(project.threads.remove(index))
+        })
+    }
 }
 
 fn thread_name_in_use(project: &TtProject, ignored_thread_id: Option<&str>, name: &str) -> bool {
@@ -495,19 +502,7 @@ pub fn apply_op(tree: &mut ThinkTermTree, op: &TreeOp) -> bool {
             false
         }
 
-        TreeOp::DeleteThread { thread_id } => {
-            for project in tree.projects.iter_mut() {
-                if let Some(index) = project
-                    .threads
-                    .iter()
-                    .position(|thread| thread.id == *thread_id)
-                {
-                    project.threads.remove(index);
-                    return true;
-                }
-            }
-            false
-        }
+        TreeOp::DeleteThread { thread_id } => tree.take_thread(thread_id).is_some(),
 
         // Mirrors WorkspaceThreadStore::move_thread_before: pinned threads
         // render in the sidebar's separate cross-project section, so they are
@@ -652,47 +647,58 @@ pub fn apply_op(tree: &mut ThinkTermTree, op: &TreeOp) -> bool {
 
 /// Apply a client's batch in order, returning whether anything changed.
 ///
-/// No op moves a thread to another project, so a client restates a move as
-/// a `DeleteThread` and, later in the same batch, a `CreateThread` of the
-/// same id in the new project. Applied op by op, a destination another
-/// device removed a moment earlier would take the delete and refuse the
-/// create, and the thread would be gone from every device. So the delete of
-/// such a pair goes through only when its create will land. Otherwise both
-/// are left out: the thread stays where it was, and the client's next tree
-/// has it there.
+/// A delete followed by a create of the same thread id encodes a move.
+/// Leave the row in place until the create: the batch may itself create
+/// the destination, and only then do we know whether it actually exists.
 pub fn apply_ops(tree: &mut ThinkTermTree, ops: &[TreeOp]) -> bool {
+    let mut moving = std::collections::HashSet::new();
     let mut changed = false;
     for (index, op) in ops.iter().enumerate() {
-        if let TreeOp::DeleteThread { thread_id } = op {
-            if !delete_goes_through(tree, thread_id, &ops[index + 1..]) {
-                continue;
+        match op {
+            TreeOp::DeleteThread { thread_id }
+                if ops[index + 1..].iter().any(|later| {
+                    matches!(later, TreeOp::CreateThread { thread_id: id, .. } if id == thread_id)
+                }) =>
+            {
+                moving.insert(thread_id);
             }
+            TreeOp::CreateThread {
+                thread_id,
+                project_id,
+                workspace,
+                ..
+            } if moving.remove(thread_id) => {
+                changed |= move_thread(tree, thread_id, project_id, workspace.as_deref());
+            }
+            _ => changed |= apply_op(tree, op),
         }
-        changed |= apply_op(tree, op);
     }
     changed
 }
 
-/// Whether a delete of `thread_id`, followed by `later`, goes through:
-/// always, unless `later` creates the thread again in a project that is
-/// neither in `tree` nor created in `later` before that.
-fn delete_goes_through(tree: &ThinkTermTree, thread_id: &str, later: &[TreeOp]) -> bool {
-    let mut created: Vec<&str> = Vec::new();
-    for op in later {
-        match op {
-            TreeOp::CreateProject { project_id, .. } => created.push(project_id),
-            TreeOp::CreateThread {
-                thread_id: id,
-                project_id,
-                ..
-            } if id == thread_id => {
-                return tree.project(project_id).is_some()
-                    || created.contains(&project_id.as_str());
-            }
-            _ => {}
-        }
+/// Only the destination and terminal binding come from the move. The
+/// client's copy of the thread can predate a rename, pin or even deletion.
+fn move_thread(
+    tree: &mut ThinkTermTree,
+    thread_id: &str,
+    project_id: &str,
+    workspace: Option<&str>,
+) -> bool {
+    let Some(to) = tree.projects.iter().position(|p| p.id == project_id) else {
+        return false;
+    };
+    if tree.projects[to].threads.iter().any(|t| t.id == thread_id) {
+        return false;
     }
-    // A delete and nothing more.
+    let Some(mut thread) = tree.take_thread(thread_id) else {
+        return false;
+    };
+    let target = &mut tree.projects[to];
+    thread.name = unique_thread_name(target, None, &thread.name);
+    thread.project_id = target.id.clone();
+    thread.planned_workspace_name = None;
+    thread.materialized_workspace_name = workspace.map(str::to_owned);
+    target.threads.push(thread);
     true
 }
 
@@ -1176,6 +1182,8 @@ mod test {
         assert!(apply_ops(&mut tree, &restate("p2")));
         assert_eq!(thread_ids(&tree, "p1"), ["t1", "t3"]);
         assert_eq!(thread_ids(&tree, "p2"), ["t2"]);
+        // A push can already include the move when a client overlays it.
+        assert!(!apply_ops(&mut tree, &restate("p2")));
 
         // Another device removed the destination first: the move is refused
         // as a whole, and the thread stays where it was.
@@ -1208,6 +1216,14 @@ mod test {
         assert_eq!(thread_ids(&tree, "p1"), ["t1", "t3"]);
         assert_eq!(thread_ids(&tree, "p4"), ["t2"]);
 
+        // The project create can itself fail (its Space was deleted).
+        let mut tree = seeded();
+        if let TreeOp::CreateProject { space_id, .. } = &mut ops[1] {
+            *space_id = "gone".into();
+        }
+        assert!(!apply_ops(&mut tree, &ops));
+        assert_eq!(tree, seeded());
+
         // A delete with no create after it is a delete.
         let mut tree = seeded();
         assert!(apply_ops(
@@ -1217,6 +1233,42 @@ mod test {
             }]
         ));
         assert_eq!(tree.thread("t2"), None);
+        // A stale move must not recreate a thread somebody else deleted.
+        assert!(!apply_ops(&mut tree, &restate("p2")));
+        assert_eq!(tree.thread("t2"), None);
+    }
+
+    #[test]
+    fn a_move_resolves_name_collisions_with_the_current_name() {
+        let mut tree = seeded();
+        tree.thread_mut("t2").unwrap().name = "renamed".into();
+        assert!(apply_op(
+            &mut tree,
+            &TreeOp::CreateThread {
+                thread_id: "other".into(),
+                project_id: "p2".into(),
+                name: "renamed".into(),
+                workspace: None,
+                created_at: 1,
+            },
+        ));
+        assert!(apply_ops(
+            &mut tree,
+            &[
+                TreeOp::DeleteThread {
+                    thread_id: "t2".into(),
+                },
+                TreeOp::CreateThread {
+                    thread_id: "t2".into(),
+                    project_id: "p2".into(),
+                    name: "old".into(),
+                    workspace: None,
+                    created_at: 1,
+                },
+            ]
+        ));
+        assert_eq!(tree.thread("t2").unwrap().name, "renamed 2");
+        assert_eq!(tree.thread("other").unwrap().name, "renamed");
     }
 
     #[test]

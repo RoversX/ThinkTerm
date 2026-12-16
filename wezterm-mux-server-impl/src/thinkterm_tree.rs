@@ -3,7 +3,7 @@
 //! The mux server is the single source of truth for Space/Project/Thread on a
 //! remote host: any number of devices can attach and they all see the same
 //! rows. Clients send `TreeOp`s in batches, a batch is applied here with
-//! `codec::apply_ops` (op by op, each as `codec::apply_op` applies it) and
+//! `codec::apply_ops` (including moves encoded as delete/create pairs) and
 //! the resulting tree is broadcast to every connection.
 //!
 //! Storage is a single JSON file. The server is one process, so all writes are
@@ -327,8 +327,7 @@ fn apply_and_persist(
     path: &Path,
 ) -> Result<(ThinkTermTree, bool)> {
     let mut candidate = current.clone();
-    // As a batch: a thread moved by a delete and a create in it is never
-    // deleted for a create the tree refuses (`apply_ops`).
+    // Keep the batch intact so a move carries the authoritative row.
     let changed = apply_ops(&mut candidate, ops);
     if !changed {
         return Ok((candidate, false));
@@ -526,14 +525,8 @@ mod test {
         assert_eq!(current.revision, 0);
     }
 
-    #[test]
-    fn a_move_into_a_project_removed_meanwhile_is_refused_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("thinkterm_tree.json");
-        let current = sample();
-        // "t1 is now in p2", restated by a client whose p2 another device
-        // has just removed.
-        let ops = [
+    fn move_to_p2() -> [TreeOp; 2] {
+        [
             TreeOp::DeleteThread {
                 thread_id: "t1".into(),
             },
@@ -544,11 +537,49 @@ mod test {
                 workspace: Some("thinkterm:p2:t1".into()),
                 created_at: 42,
             },
-        ];
-        let (candidate, changed) = apply_and_persist(&current, &ops, &path).unwrap();
+        ]
+    }
+
+    #[test]
+    fn a_move_into_a_project_removed_meanwhile_is_refused_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thinkterm_tree.json");
+        let current = sample();
+        let (candidate, changed) = apply_and_persist(&current, &move_to_p2(), &path).unwrap();
         assert!(!changed);
         assert_eq!(candidate, current, "t1 stays in p1");
         assert!(!path.exists(), "nothing changed, nothing written");
+    }
+
+    #[test]
+    fn a_move_persists_the_thread_another_device_just_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thinkterm_tree.json");
+        let mut current = sample();
+        assert!(apply_op(
+            &mut current,
+            &TreeOp::CreateProject {
+                project_id: "p2".into(),
+                space_id: "s1".into(),
+                name: "other".into(),
+                path: "/other".into(),
+            },
+        ));
+        let latest = &mut current.projects[0].threads[0];
+        latest.name = "renamed".into();
+        latest.last_active_at = 100;
+        latest.is_pinned = true;
+        latest.is_unread = true;
+        let mut expected = latest.clone();
+        expected.project_id = "p2".into();
+        expected.materialized_workspace_name = Some("thinkterm:p2:t1".into());
+
+        let (after, changed) = apply_and_persist(&current, &move_to_p2(), &path).unwrap();
+        assert!(changed);
+        assert_eq!(after.revision, current.revision + 1);
+        assert!(after.project("p1").unwrap().threads.is_empty());
+        assert_eq!(after.thread("t1"), Some(&expected));
+        assert_eq!(load_from_path(&path).unwrap(), after);
     }
 
     #[test]

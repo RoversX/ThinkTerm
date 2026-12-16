@@ -29,6 +29,7 @@ use wezterm_term::TerminalSize;
 pub type SpaceId = String;
 pub type ProjectId = String;
 pub type WorkspaceThreadId = String;
+type TreeBatch = Vec<codec::TreeOp>;
 
 const DEFAULT_SPACE_ID: &str = "space-default";
 const DEFAULT_SPACE_NAME: &str = "Default";
@@ -921,7 +922,8 @@ lazy_static::lazy_static! {
     /// replayed after a disconnect.  A remote edit is rejected while the
     /// domain is unavailable, and a reconnect always starts from the server's
     /// tree rather than from client intent left over from the old connection.
-    static ref IN_FLIGHT_TREE_OPS: Mutex<HashMap<String, Vec<codec::TreeOp>>> =
+    /// Keep RPC boundaries: a move must be applied and retired as a pair.
+    static ref IN_FLIGHT_TREE_OPS: Mutex<HashMap<String, Vec<TreeBatch>>> =
         Mutex::new(HashMap::new());
     /// Remote Spaces this device has disconnected from, keyed by domain name.
     /// The server still has them and other devices still see them; this device
@@ -5827,35 +5829,39 @@ const MAX_IN_FLIGHT_TREE_OPS: usize = 1024;
 fn queue_in_flight_tree_ops(domain_name: &str, ops: &[codec::TreeOp]) {
     let mut in_flight = IN_FLIGHT_TREE_OPS.lock();
     let queue = in_flight.entry(domain_name.to_string()).or_default();
-    if queue.len() >= MAX_IN_FLIGHT_TREE_OPS {
+    let pending: usize = queue.iter().map(Vec::len).sum();
+    if pending >= MAX_IN_FLIGHT_TREE_OPS {
         log::warn!(
-            "dropping {} ThinkTerm tree ops for {domain_name}: {} already waiting to be acked",
-            ops.len(),
-            queue.len()
+            "dropping {} ThinkTerm tree ops for {domain_name}: {pending} already waiting to be acked",
+            ops.len()
         );
         return;
     }
-    queue.extend(ops.iter().cloned());
+    queue.push(ops.to_vec());
 }
 
-fn take_in_flight_tree_ops(domain_name: &str) -> Vec<codec::TreeOp> {
+fn take_in_flight_tree_ops(domain_name: &str) -> Vec<TreeBatch> {
     IN_FLIGHT_TREE_OPS
         .lock()
         .remove(domain_name)
         .unwrap_or_default()
 }
 
-/// Put back the ops an arriving tree did not account for, bypassing the cap:
-/// this is the same set coming round again, not new growth.
-fn restore_in_flight_tree_ops(domain_name: &str, ops: Vec<codec::TreeOp>) {
-    IN_FLIGHT_TREE_OPS
-        .lock()
-        .insert(domain_name.to_string(), ops);
+/// A push may already account for a batch, in which case it retires here.
+fn overlay_in_flight_tree_ops(domain_name: &str, tree: &mut codec::ThinkTermTree) {
+    let mut in_flight = IN_FLIGHT_TREE_OPS.lock();
+    let Some(queue) = in_flight.get_mut(domain_name) else {
+        return;
+    };
+    queue.retain(|batch| codec::apply_ops(tree, batch));
+    if queue.is_empty() {
+        in_flight.remove(domain_name);
+    }
 }
 
 /// Drop the ops the server has just told us it processed.
 ///
-/// One occurrence each, by value: a batch that creates a row and deletes it
+/// One batch, by value: a batch that creates a row and deletes it
 /// again is settled the moment the server has run both, and re-deriving that
 /// from the resulting tree is impossible — the net effect is invisible there.
 fn retire_sent_tree_ops(domain_name: &str, sent: &[codec::TreeOp]) {
@@ -5863,10 +5869,8 @@ fn retire_sent_tree_ops(domain_name: &str, sent: &[codec::TreeOp]) {
     let Some(queue) = in_flight.get_mut(domain_name) else {
         return;
     };
-    for op in sent {
-        if let Some(index) = queue.iter().position(|queued| queued == op) {
-            queue.remove(index);
-        }
+    if let Some(index) = queue.iter().position(|queued| queued == sent) {
+        queue.remove(index);
     }
     if queue.is_empty() {
         in_flight.remove(domain_name);
@@ -6364,22 +6368,12 @@ pub fn ingest_remote_tree(domain_name: &str, tree: codec::ThinkTermTree) {
     // the request is on the wire.  These ops are never persisted separately,
     // never accepted while offline and never re-sent after reconnect.
     //
-    // An op that no longer changes the server's tree is one the server has
-    // accounted for, so it retires here; the rest go back on the queue. The
-    // last-known tree deliberately stays the server's own copy: until it says
-    // otherwise these ops are still a local difference.
-    //
-    let mut unacked = take_in_flight_tree_ops(domain_name);
-    let mut patched = tree.clone();
-    unacked.retain(|op| codec::apply_op(&mut patched, op));
-    if !unacked.is_empty() {
-        restore_in_flight_tree_ops(domain_name, unacked.clone());
-    }
-    let tree_for_store = patched;
+    // Keep the last-known tree as the server's own copy.
+    let mut tree_for_store = tree.clone();
+    overlay_in_flight_tree_ops(domain_name, &mut tree_for_store);
 
     let scope = publish_scope(domain_name);
     let host = scope == PublishScope::Host;
-    let mut tree_for_store = tree_for_store;
     if host && first_of_connection {
         // A Space the server minted on its own (a browser's first attach,
         // before the desktop published) is only noise next to the
@@ -6790,8 +6784,8 @@ pub fn reconcile_remote_subtree(domain_name: &str) {
     // Ops already on the wire count as said: diffing against the server's
     // copy alone would restate them until the reply lands.
     if let Some(in_flight) = IN_FLIGHT_TREE_OPS.lock().get(domain_name) {
-        for op in in_flight {
-            codec::apply_op(&mut last_known, op);
+        for batch in in_flight {
+            codec::apply_ops(&mut last_known, batch);
         }
     }
     let ops = {
@@ -9518,31 +9512,23 @@ impl WorkspaceThreadStore {
                 }
                 for thread in &project.threads {
                     live_threads.insert(thread.id.as_str());
-                    let mut known = last_known.thread(&thread.id);
-                    // A thread that changed project ("Move to Space"). No op
-                    // moves a thread to another project, and every other
-                    // thread op finds its thread by id wherever it is, so the
-                    // move is restated as a delete and a create under the same
-                    // id. Both travel in this one batch, which the server
-                    // applies at once: no device sees the thread gone, and the
-                    // layout it keeps by thread id stays. A destination another
-                    // device removed meanwhile makes the server refuse the pair
-                    // whole (`codec::apply_ops`), leaving the thread where it
-                    // was. Left unsaid, the server kept the thread where it was
-                    // and its next tree put it back there, cut off from its
-                    // renamed terminal.
-                    if let Some(moved) = known.filter(|known| {
+                    let known = last_known.thread(&thread.id);
+                    // "Move to Space" travels as a delete/create pair. The
+                    // server moves its own row (codec::apply_ops), so keep
+                    // the baseline for the field diffs below. Replaying a
+                    // cached pin here could undo another client's unpin.
+                    let moving = known.is_some_and(|known| {
                         known.project_id != project.id
                             && last_known
                                 .project(&known.project_id)
                                 .is_some_and(|from| removable(&from.space_id))
-                    }) {
+                    });
+                    if moving {
                         ops.push(codec::TreeOp::DeleteThread {
-                            thread_id: moved.id.clone(),
+                            thread_id: thread.id.clone(),
                         });
-                        known = None;
                     }
-                    let Some(known) = known else {
+                    if moving || known.is_none() {
                         ops.push(codec::TreeOp::CreateThread {
                             thread_id: thread.id.clone(),
                             project_id: project.id.clone(),
@@ -9557,6 +9543,8 @@ impl WorkspaceThreadStore {
                                 materialized: thread.materialized_workspace_name.clone(),
                             });
                         }
+                    }
+                    let Some(known) = known else {
                         if thread.is_pinned {
                             ops.push(codec::TreeOp::SetThreadPinned {
                                 thread_id: thread.id.clone(),
@@ -9600,8 +9588,12 @@ impl WorkspaceThreadStore {
                             at: thread.last_active_at,
                         });
                     }
-                    if known.planned_workspace_name != thread.planned_workspace_name
-                        || known.materialized_workspace_name != thread.materialized_workspace_name
+                    // A move already carries its binding. A second write by
+                    // id would rebind the source even if the move was refused.
+                    if !moving
+                        && (known.planned_workspace_name != thread.planned_workspace_name
+                            || known.materialized_workspace_name
+                                != thread.materialized_workspace_name)
                     {
                         ops.push(codec::TreeOp::SetThreadWorkspaceName {
                             thread_id: thread.id.clone(),
@@ -20182,9 +20174,7 @@ mod tests {
 
         // The server applies the batch in one go.
         let mut after = server.clone();
-        for op in &ops {
-            codec::apply_op(&mut after, op);
-        }
+        assert!(codec::apply_ops(&mut after, &ops));
         after.revision = 2;
         let moved = after.thread(&mover).unwrap();
         assert_eq!(moved.project_id, "proj-b");
@@ -20233,6 +20223,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn moving_a_thread_preserves_concurrent_edits_in_both_directions() {
+        for pinned in [false, true] {
+            let mut store = host_test_store();
+            add_space_b(&mut store);
+            let mover = local_thread_ids(&store)[1].clone();
+            let thread = &mut store.projects[0].threads[1];
+            thread.is_pinned = pinned;
+            thread.is_unread = pinned;
+            thread.last_active_at = 1;
+            let mut server = codec::ThinkTermTree::default();
+            let seed = store.reconcile_ops_for_scope(PublishScope::Host, &server);
+            assert!(codec::apply_ops(&mut server, &seed));
+
+            // Both desktops prepared their edits against the same tree.
+            let mut other = store.clone();
+            store.move_thread_to_space(&mover, "space-b").unwrap();
+            let ops = store.reconcile_ops_for_scope(PublishScope::Host, &server);
+            assert!(other.rename_thread(&mover, "renamed".into()));
+            assert!(other.toggle_thread_pinned(&mover));
+            other.projects[0].threads[1].is_unread = !pinned;
+            let edits = other.reconcile_ops_for_scope(PublishScope::Host, &server);
+            assert!(codec::apply_ops(&mut server, &edits));
+
+            // The push overtakes the move. Its preview and the committed
+            // move should both use the newly edited row.
+            let mut expected = server.thread(&mover).unwrap().clone();
+            expected.project_id = "proj-b".into();
+            let domain = "move-preserves-edits";
+            queue_in_flight_tree_ops(domain, &ops);
+            let mut preview = server.clone();
+            overlay_in_flight_tree_ops(domain, &mut preview);
+            assert_eq!(preview.thread(&mover), Some(&expected));
+            store.ingest_host_tree(&preview, Some(&server));
+            assert!(codec::apply_ops(&mut server, &ops));
+            assert_eq!(server, preview);
+            retire_sent_tree_ops(domain, &ops);
+            assert!(take_in_flight_tree_ops(domain).is_empty());
+            assert!(store
+                .reconcile_ops_for_scope(PublishScope::Host, &server)
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn a_move_still_sends_local_edits_made_before_the_same_reconcile() {
+        let mut store = host_test_store();
+        add_space_b(&mut store);
+        let mover = local_thread_ids(&store)[1].clone();
+        let mut server = codec::ThinkTermTree::default();
+        let seed = store.reconcile_ops_for_scope(PublishScope::Host, &server);
+        assert!(codec::apply_ops(&mut server, &seed));
+        store.move_thread_to_space(&mover, "space-b").unwrap();
+        assert!(store.rename_thread(&mover, "new name".into()));
+        assert!(store.toggle_thread_pinned(&mover));
+        assert!(store.mark_thread_unread(&mover));
+        let ops = store.reconcile_ops_for_scope(PublishScope::Host, &server);
+        assert!(codec::apply_ops(&mut server, &ops));
+        let thread = server.thread(&mover).unwrap();
+        assert_eq!(thread.project_id, "proj-b");
+        assert_eq!(thread.name, "new name");
+        assert!(thread.is_pinned && thread.is_unread);
+    }
+
     /// A thread another client moved to another Space comes in a project
     /// other than the one it is in here. It keeps what only this device
     /// knows of it (its stored layout), and it shows once: the copy in its
@@ -20250,30 +20304,7 @@ mod tests {
             strict_cwd_spawns: true,
         };
         store.projects[0].threads[1].layout = Some(layout.clone());
-        let mut server = codec::ThinkTermTree::default();
-        for op in store.reconcile_ops_for_scope(PublishScope::Host, &server) {
-            codec::apply_op(&mut server, &op);
-        }
-        server.revision = 1;
-
-        // The other client's move, said as this desktop says one.
-        let name = server.thread(&mover).unwrap().name.clone();
-        let mut moved = server.clone();
-        for op in [
-            codec::TreeOp::DeleteThread {
-                thread_id: mover.clone(),
-            },
-            codec::TreeOp::CreateThread {
-                thread_id: mover.clone(),
-                project_id: "proj-b".into(),
-                name,
-                workspace: Some(workspace_name_for_thread("proj-b", &mover)),
-                created_at: 1,
-            },
-        ] {
-            assert!(codec::apply_op(&mut moved, &op));
-        }
-        moved.revision = 2;
+        let (server, moved) = published_and_moved(&store, &mover);
 
         for known in [Some(&server), None] {
             let mut store = store.clone();
@@ -21218,7 +21249,7 @@ mod tests {
         // top of it, and both stay queued because it does not show them.
         let mut stale = sample_tree();
         assert!(stale.space("space-offline").is_none());
-        unacked.retain(|op| codec::apply_op(&mut stale, op));
+        unacked.retain(|batch| codec::apply_ops(&mut stale, batch));
         assert_eq!(stale.space("space-offline").unwrap().name, "Frontend");
         assert_eq!(unacked.len(), 2);
 
@@ -21226,7 +21257,7 @@ mod tests {
         // both: re-applying an op the server already has changes nothing, and
         // that is exactly what an acknowledgement looks like here.
         let mut acked = stale.clone();
-        unacked.retain(|op| codec::apply_op(&mut acked, op));
+        unacked.retain(|batch| codec::apply_ops(&mut acked, batch));
         assert!(unacked.is_empty());
         assert_eq!(acked, stale);
 
