@@ -177,8 +177,6 @@ struct Inbox {
 impl fmt::Debug for Relay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Relay")
-            .field("local", &self.local)
-            .field("only", &self.only)
             .field("over", &self.is_over())
             .finish()
     }
@@ -235,9 +233,9 @@ impl Relay {
         }
     }
 
-    fn end(&self, why: &dyn fmt::Display) {
+    fn end(&self, why: io::ErrorKind) {
         if !self.over.swap(true, Ordering::AcqRel) {
-            log::info!("QUIC: the relay from {} ended: {why}", self.local);
+            log::info!("QUIC: relay ended: {why}");
             let _ = self.io.get_ref().shutdown(std::net::Shutdown::Both);
             self.ended.notify(usize::MAX);
             self.room.notify(usize::MAX);
@@ -309,7 +307,7 @@ async fn write_out(relay: Weak<Relay>, io: Arc<Async<socket2::Socket>>) {
             match io.write_with(|socket| (&*socket).write(&frame[at..])).await {
                 Ok(0) => {
                     if let Some(relay) = relay.upgrade() {
-                        relay.end(&"the stream takes nothing more");
+                        relay.end(io::ErrorKind::WriteZero);
                     }
                     return;
                 }
@@ -317,7 +315,7 @@ async fn write_out(relay: Weak<Relay>, io: Arc<Async<socket2::Socket>>) {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => {
                     if let Some(relay) = relay.upgrade() {
-                        relay.end(&err);
+                        relay.end(err.kind());
                     }
                     return;
                 }
@@ -399,7 +397,7 @@ impl quinn::AsyncUdpSocket for Relay {
                     Ok(None) => break,
                     Err(err) => {
                         drop(inbox);
-                        self.end(&err);
+                        self.end(err.kind());
                         return Poll::Pending;
                     }
                 }
@@ -429,7 +427,7 @@ impl quinn::AsyncUdpSocket for Relay {
             match read {
                 Ok(0) => {
                     drop(inbox);
-                    self.end(&"the stream was closed");
+                    self.end(io::ErrorKind::UnexpectedEof);
                     return Poll::Pending;
                 }
                 Ok(_) => {}
@@ -439,7 +437,7 @@ impl quinn::AsyncUdpSocket for Relay {
                         Poll::Ready(Ok(())) => {}
                         Poll::Ready(Err(err)) => {
                             drop(inbox);
-                            self.end(&err);
+                            self.end(err.kind());
                             return Poll::Pending;
                         }
                         Poll::Pending => return Poll::Pending,
@@ -447,7 +445,7 @@ impl quinn::AsyncUdpSocket for Relay {
                 }
                 Err(err) => {
                     drop(inbox);
-                    self.end(&err);
+                    self.end(err.kind());
                     return Poll::Pending;
                 }
             }

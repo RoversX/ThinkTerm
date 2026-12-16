@@ -1,6 +1,6 @@
 //! The client keys a server lets in.
 
-use crate::identity::{is_public_key, key_tail};
+use crate::identity::is_public_key;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -52,10 +52,15 @@ pub const ADMITTED_MAX: usize = 64;
 ///
 /// A key stays admitted while a connection made with it is open, and for
 /// `idle_lifetime` after it was admitted or its last connection closed.
-#[derive(Debug)]
 pub struct Admitted {
     keys: Mutex<HashMap<Vec<u8>, Entry>>,
     idle_lifetime: Duration,
+}
+
+impl std::fmt::Debug for Admitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admitted").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,10 +115,7 @@ impl Admitted {
                 .map(|(key, _)| key.clone());
             match idlest {
                 Some(idlest) => {
-                    log::info!(
-                        "QUIC: forgetting client key …{} to admit another",
-                        key_tail(&idlest)
-                    );
+                    log::info!("QUIC: forgetting an idle client key to admit another");
                     keys.remove(&idlest);
                 }
                 None => anyhow::bail!(

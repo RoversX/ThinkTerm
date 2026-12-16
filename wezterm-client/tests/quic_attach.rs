@@ -16,6 +16,55 @@ use thinkterm_quic::{Admitted, Identity, QuicStream};
 use wezterm_client::domain::{ClientDomain, ClientDomainConfig};
 use wezterm_client::plugin_link::PluginWay;
 
+// Exercise the real sign-in, reconnect and fallback logs. From Info up
+// they must not name the connection; Debug and Trace, read only to look
+// into a problem, say what went wrong in full. Keep only the offending
+// call site if a fixture value escapes.
+struct CheckLogs;
+static LEAKS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+static SAW_RTT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl log::Log for CheckLogs {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        // russh is the fixture's SSH server, outside the client.
+        if record.target().starts_with("russh") {
+            return;
+        }
+        let line = record.args().to_string();
+        if line.starts_with("QUIC #") && line.contains("RTT") {
+            SAW_RTT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if record.level() > log::Level::Info {
+            return;
+        }
+        if [
+            "127.0.0.1",
+            "privacy-fixture-",
+            "fixture cli",
+            "--client-key",
+            "private-stderr",
+        ]
+        .iter()
+        .any(|value| line.contains(value))
+        {
+            let site = (
+                record.file_static().unwrap_or("?"),
+                record.line().unwrap_or(0),
+            );
+            let mut leaks = LEAKS.lock().unwrap();
+            if !leaks.contains(&site) {
+                leaks.push(site);
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 #[derive(Clone)]
 struct Host {
     user: String,
@@ -57,6 +106,7 @@ impl server::Handler for Host {
     ) -> anyhow::Result<()> {
         let cmd = std::str::from_utf8(data)?;
         session.channel_success(channel)?;
+        session.extended_data(channel, 1, &b"private-stderr\n"[..])?;
         if let Some(key) = cmd.strip_prefix("fixture cli --prefer-mux quic-creds --client-key ") {
             assert!(!self.proxy_only, "the replacement sign-in tried QUIC again");
             if self.stall_credentials {
@@ -169,7 +219,7 @@ async fn attach(
         port
     };
     // Each case has its own QUIC backoff key even if a port is reused.
-    let user = format!("test-{stop_at}-{fault:?}-{backend:?}").to_lowercase();
+    let user = format!("privacy-fixture-{stop_at}-{fault:?}-{backend:?}").to_lowercase();
     let (opens, opened) = smol::channel::bounded(1);
     let host = Host {
         user: user.clone(),
@@ -274,6 +324,7 @@ async fn attach(
             stored_password: Some("example".into()),
             ssh_option: std::collections::HashMap::from([
                 ("hostname".into(), ip.to_string()),
+                ("wezterm_ssh_verbose".into(), "true".into()),
                 (
                     "userknownhostsfile".into(),
                     known.path().display().to_string(),
@@ -424,6 +475,8 @@ async fn attach(
 
 #[test]
 fn quic_reuses_a_healthy_ssh_session_and_retires_a_stalled_one() {
+    log::set_logger(&CheckLogs).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
     // Debug builds of the mux and SSH tasks together exceed libtest's stack.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
@@ -438,6 +491,13 @@ fn quic_reuses_a_healthy_ssh_session_and_retires_a_stalled_one() {
         .unwrap()
         .join()
         .unwrap();
+    assert!(SAW_RTT.load(std::sync::atomic::Ordering::Relaxed));
+    let leaks = LEAKS.lock().unwrap();
+    assert!(
+        leaks.is_empty(),
+        "connection details logged at {:?}",
+        *leaks
+    );
 }
 
 async fn exercise() {

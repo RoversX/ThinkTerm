@@ -1,7 +1,7 @@
 //! The TLS each end runs inside QUIC: raw public keys, pinned both ways.
 
 use crate::admitted::Admitted;
-use crate::identity::{is_public_key, key_tail, Identity};
+use crate::identity::{is_public_key, Identity};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
 use rustls::crypto::{
@@ -55,10 +55,15 @@ fn verify_ed25519(
 }
 
 /// The client's side: the server is the one key it gave over SSH.
-#[derive(Debug)]
 struct PinnedServer {
     key: Vec<u8>,
     algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl std::fmt::Debug for PinnedServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedServer").finish_non_exhaustive()
+    }
 }
 
 impl PinnedServer {
@@ -80,11 +85,7 @@ impl ServerCertVerifier for PinnedServer {
             return Ok(ServerCertVerified::assertion());
         }
         // Most often a server that restarted since, with a new key.
-        log::info!(
-            "QUIC: the server presented key …{}, not the one it gave over SSH (…{})",
-            key_tail(end_entity.as_ref()),
-            key_tail(&self.key)
-        );
+        log::info!("QUIC: server key mismatch");
         Err(Error::InvalidCertificate(
             CertificateError::ApplicationVerificationFailure,
         ))
@@ -158,10 +159,7 @@ impl ClientCertVerifier for AdmittedClients {
         }
         // Not louder: anyone who can send the port a packet can make this
         // happen, as often as they like.
-        log::debug!(
-            "QUIC: refused client key …{}: not admitted, or no longer",
-            key_tail(end_entity.as_ref())
-        );
+        log::debug!("QUIC: refused client key: not admitted, or no longer");
         Err(Error::InvalidCertificate(
             CertificateError::ApplicationVerificationFailure,
         ))

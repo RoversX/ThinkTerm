@@ -1270,7 +1270,7 @@ pub struct GetTlsCredsResponse {
 ///
 /// Added without a new codec version: a server older than this answers it
 /// with an error, and the client goes on over SSH.
-#[derive(Deserialize, Serialize, PartialEq, Debug, Clone)]
+#[derive(Deserialize, Serialize, PartialEq, Clone)]
 pub struct GetQuicCreds {
     /// The client's public key, an Ed25519 SubjectPublicKeyInfo.
     pub client_key: Vec<u8>,
@@ -1284,7 +1284,7 @@ pub struct GetQuicCreds {
     pub ssh_from: String,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Debug, Clone)]
+#[derive(Deserialize, Serialize, PartialEq, Clone)]
 pub struct GetQuicCredsResponse {
     /// The server's public key, the one the client accepts and no other.
     pub server_key: Vec<u8>,
@@ -1293,6 +1293,20 @@ pub struct GetQuicCredsResponse {
     pub port: u16,
     /// How long the client's key stays admitted with no connection open.
     pub idle_lifetime_secs: u64,
+}
+
+// A debug dump of a PDU must not identify either end of a QUIC connection.
+impl std::fmt::Debug for GetQuicCreds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetQuicCreds").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for GetQuicCredsResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetQuicCredsResponse")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Mint a web token: the bearer credential a browser presents when it
@@ -3217,6 +3231,31 @@ mod golden {
 mod test {
     use super::*;
     use termwiz::cell::CellAttributes;
+
+    #[test]
+    fn quic_credentials_are_transmitted_but_omitted_from_diagnostics() {
+        let request = GetQuicCreds {
+            client_key: vec![17; 44],
+            address: "192.0.2.1".into(),
+            ssh_from: "192.0.2.2:2222".into(),
+        };
+        let response = GetQuicCredsResponse {
+            server_key: vec![33; 44],
+            address: request.address.clone(),
+            port: 60001,
+            idle_lifetime_secs: 900,
+        };
+        assert_eq!(format!("{request:?}"), "GetQuicCreds { .. }");
+        assert_eq!(format!("{response:?}"), "GetQuicCredsResponse { .. }");
+        for pdu in [
+            Pdu::GetQuicCreds(request),
+            Pdu::GetQuicCredsResponse(response),
+        ] {
+            let mut bytes = Vec::new();
+            pdu.encode(&mut bytes, 1).unwrap();
+            assert_eq!(Pdu::decode(bytes.as_slice()).unwrap().pdu, pdu);
+        }
+    }
 
     #[test]
     fn recursive_wire_layout_is_rejected_on_a_reader_sized_stack() {

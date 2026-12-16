@@ -159,7 +159,7 @@ impl Dialer {
         }
     }
 
-    /// `dial`, logging what it resolves and binds when `verbose`, and
+    /// `dial`, logging connection stages when `verbose`, and
     /// handing the socket to `before_connect` before the connect that can
     /// block: a session watches it there, to cut it short on shutdown. The
     /// selected network alone is asked, and the embedded tailnet gives up
@@ -175,7 +175,8 @@ impl Dialer {
         if self.network == Network::Tailnet {
             let sock = crate::through::dial(host, port, self.family, self.timeout, closed)?;
             if verbose {
-                log::info!("{host}:{port} reached through the embedded tailnet");
+                log::info!("SSH connected through the embedded tailnet");
+                log::debug!("{host}:{port} reached through the embedded tailnet");
             }
             return Ok(sock);
         }
@@ -190,7 +191,8 @@ impl Dialer {
                 closed,
             )?;
             if verbose {
-                log::info!("{host}:{port} reached through the WireGuard tunnel {tunnel}");
+                log::info!("SSH connected through WireGuard");
+                log::debug!("{host}:{port} reached through the WireGuard tunnel {tunnel}");
             }
             return Ok(sock);
         }
@@ -199,7 +201,8 @@ impl Dialer {
             .find(|addr| self.family_allows(addr))
             .with_context(|| format!("resolving address for {host}"))?;
         if verbose {
-            log::info!("resolved {host}:{port} -> {addr:?}");
+            log::info!("SSH host resolved");
+            log::debug!("resolved {host}:{port} -> {addr:?}");
         }
         let sock = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
         before_connect(&sock)?;
@@ -209,7 +212,8 @@ impl Dialer {
                 .find(|addr| self.family_allows(addr))
                 .with_context(|| format!("resolving bind address {bind_addr:?}"))?;
             if verbose {
-                log::info!("binding to {bind_addr:?}");
+                log::info!("binding SSH socket to configured address");
+                log::debug!("binding to {bind_addr:?}");
             }
             sock.bind(&bind_addr.into())
                 .with_context(|| format!("binding to {bind_addr:?}"))?;
@@ -232,7 +236,7 @@ impl Dialer {
         // writes: each goes out at once instead of waiting for the one
         // before it to be acknowledged (Nagle's algorithm).
         if let Err(err) = sock.set_nodelay(true) {
-            log::warn!("turning off Nagle's algorithm for {host}:{port}: {err:#}");
+            log::warn!("SSH: could not set TCP_NODELAY: {}", err.kind());
         }
         Ok(sock)
     }

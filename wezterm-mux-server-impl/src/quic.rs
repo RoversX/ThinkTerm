@@ -33,6 +33,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+use thinkterm_quic::diagnostics::{connection_failure, failure_kind, ConnectionLog};
 use thinkterm_quic::{Admitted, Connection, Endpoint, Identity, QuicStream, Relay};
 
 /// How long a client's key stays admitted with no connection open: a
@@ -92,11 +93,10 @@ impl Way {
         }
     }
 
-    /// The listener at `port`, as the log names it.
-    fn at(self, port: u16) -> String {
+    fn network(self) -> &'static str {
         match self {
-            Self::System(ip) => SocketAddr::new(ip, port).to_string(),
-            Self::Tailnet(ip) => format!("{} in the tailnet", SocketAddr::new(ip, port)),
+            Self::System(_) => "system network",
+            Self::Tailnet(_) => "tailnet",
         }
     }
 }
@@ -285,11 +285,7 @@ impl Drop for Opened {
         if self.relay.is_some() {
             self.endpoint
                 .close(thinkterm_quic::CLOSE_GOING_AWAY.into(), b"");
-            log::info!(
-                "QUIC: closed {} again: the settings or the listener changed while \
-                 the node opened it",
-                Way::Tailnet(self.at).at(self.port)
-            );
+            log::info!("QUIC: settings or listener changed while opening the tailnet port");
         }
     }
 }
@@ -386,7 +382,8 @@ fn admit_under_lock(
                     (endpoint, port, Some((id, kept)))
                 }
             };
-            log::info!("QUIC: listening at {}", way.at(port));
+            log::info!("QUIC: listening on the {}", way.network());
+            log::debug!("QUIC: listening at {}", SocketAddr::new(way.ip(), port));
             let used = Arc::new(Mutex::new(thinkterm_quic::idle_clock()));
             thinkterm_quic::spawn(accept(
                 endpoint.clone(),
@@ -409,11 +406,7 @@ fn admit_under_lock(
     // Opened for a way another admission has opened since.
     *opened = None;
     state.admitted.admit(client_key)?;
-    log::info!(
-        "QUIC: admitted client key …{} at {}",
-        thinkterm_quic::key_tail(client_key),
-        way.at(port)
-    );
+    log::info!("QUIC: admitted a client on the {}", way.network());
     Ok(Admit::Done(GetQuicCredsResponse {
         server_key: state.identity.public_key().to_vec(),
         address: way.ip().to_string(),
@@ -443,8 +436,8 @@ fn way_in(ip: IpAddr, ssh_from: &str, over_tailnet: bool) -> Way {
         IpAddr::V4(_) => from,
     };
     match wezterm_ssh::tailnet_arrivals().and_then(|arrivals| arrivals.arrival(from)) {
-        Some((at, client)) => {
-            log::info!("QUIC: the SSH connection from {from} came in from {client} in the tailnet");
+        Some((at, _)) => {
+            log::info!("QUIC: SSH connection arrived through the tailnet");
             Way::Tailnet(at.ip())
         }
         None => Way::System(ip),
@@ -511,10 +504,7 @@ async fn gone_with_relay(
         listener
             .endpoint
             .close(thinkterm_quic::CLOSE_GOING_AWAY.into(), b"");
-        log::info!(
-            "QUIC: stopped listening at {}: the tailnet's node went",
-            way.at(listener.port)
-        );
+        log::info!("QUIC: stopped listening on the tailnet: node gone");
     }
 }
 
@@ -539,10 +529,7 @@ fn make_way(listeners: &mut HashMap<Way, Listener>) -> anyhow::Result<()> {
         listener
             .endpoint
             .close(thinkterm_quic::CLOSE_GOING_AWAY.into(), b"");
-        log::info!(
-            "QUIC: stopped listening at {}, to listen at another address",
-            way.at(listener.port)
-        );
+        log::info!("QUIC: replacing an idle listener on the {}", way.network());
     }
     Ok(())
 }
@@ -619,10 +606,7 @@ fn close(taken: Option<Listening>, code: u32, why: &str) -> Vec<Endpoint> {
         .into_iter()
         .map(|(way, listener)| {
             listener.endpoint.close(code.into(), why.as_bytes());
-            log::info!(
-                "QUIC: stopped listening at {}: {why}",
-                way.at(listener.port)
-            );
+            log::info!("QUIC: stopped listening on the {}", way.network());
             listener.endpoint
         })
         .collect()
@@ -634,7 +618,7 @@ fn listen_address(address: &str) -> anyhow::Result<IpAddr> {
     let ip: IpAddr = address
         .trim()
         .parse()
-        .map_err(|_| anyhow::anyhow!("{address:?} is not an IP address to listen at"))?;
+        .map_err(|_| anyhow::anyhow!("invalid QUIC listener address"))?;
     // An IPv4 connection to a socket that takes both kinds.
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
@@ -643,7 +627,7 @@ fn listen_address(address: &str) -> anyhow::Result<IpAddr> {
     let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
     anyhow::ensure!(
         !ip.is_unspecified() && !ip.is_multicast() && !broadcast,
-        "{ip} is not one address of this machine's"
+        "QUIC requires a single unicast address"
     );
     Ok(ip)
 }
@@ -685,23 +669,16 @@ fn reloaded(settings: &config::QuicServer) {
             listener
                 .endpoint
                 .close(thinkterm_quic::CLOSE_TURNED_OFF.into(), why.as_bytes());
-            why.to_string()
+            why
         } else if !ports.contains(&listener.port) {
             listener
                 .endpoint
                 .close(thinkterm_quic::CLOSE_GOING_AWAY.into(), b"");
-            format!(
-                "quic_server's ports are {}-{} now",
-                ports.start(),
-                ports.end()
-            )
+            "configured port range changed"
         } else {
             return true;
         };
-        log::info!(
-            "QUIC: stopped listening at {}: {why}",
-            way.at(listener.port)
-        );
+        log::info!("QUIC: stopped listening on the {}: {why}", way.network());
         false
     });
 }
@@ -728,8 +705,8 @@ async fn sweep(generation: u64) {
                                     .endpoint
                                     .close(thinkterm_quic::CLOSE_GOING_AWAY.into(), b"");
                                 log::info!(
-                                    "QUIC: stopped listening at {}: unused for a day",
-                                    way.at(listener.port)
+                                    "QUIC: stopped listening on the {}: unused for a day",
+                                    way.network()
                                 );
                             }
                             !unused
@@ -866,31 +843,36 @@ async fn accept(endpoint: Endpoint, admitted: Arc<Admitted>, used: Arc<Mutex<Dur
         let admitted = Arc::clone(&admitted);
         let used = Arc::clone(&used);
         thinkterm_quic::spawn(async move {
+            let log = ConnectionLog::begin();
+            // Where it came from is said at Debug alone.
             let remote = incoming.remote_address();
             let connecting = match incoming.accept() {
                 Ok(connecting) => connecting,
                 Err(err) => {
-                    log::debug!("QUIC: could not take a connection from {remote}: {err}");
+                    log::debug!(
+                        "{log}: could not accept from {remote}: {}",
+                        connection_failure(&err)
+                    );
                     return;
                 }
             };
             let connection = smol::future::or(
-                async { connecting.await.map_err(anyhow::Error::from) },
+                async { connecting.await.map_err(|err| connection_failure(&err)) },
                 async {
                     smol::Timer::after(HANDSHAKE_TIMEOUT).await;
-                    Err(anyhow::anyhow!("no handshake within {HANDSHAKE_TIMEOUT:?}"))
+                    Err("handshake timed out")
                 },
             )
             .await;
             drop(handshake);
             match connection {
                 Ok(connection) => {
-                    serve(connection, &admitted).await;
+                    serve(connection, &admitted, log).await;
                     *lock(&used) = thinkterm_quic::idle_clock();
                 }
                 // A client whose key was not admitted, or anything else on
                 // the internet that sent a packet: neither is news.
-                Err(err) => log::debug!("QUIC: no connection from {remote}: {err:#}"),
+                Err(reason) => log::debug!("{log}: {reason} (from {remote})"),
             }
         })
         .detach();
@@ -920,8 +902,7 @@ impl Drop for OpenStream {
 
 /// Runs a client's connection: each stream it opens is a mux connection
 /// of its own.
-async fn serve(connection: Connection, admitted: &Admitted) {
-    let remote = connection.remote_address();
+async fn serve(connection: Connection, admitted: &Admitted, log: ConnectionLog) {
     let Some(key) = thinkterm_quic::peer_key(&connection) else {
         connection.close(thinkterm_quic::CLOSE_REFUSED.into(), b"");
         return;
@@ -935,8 +916,8 @@ async fn serve(connection: Connection, admitted: &Admitted) {
         admitted,
         key: &key,
     };
-    let tail = thinkterm_quic::key_tail(&key);
-    log::info!("QUIC: client …{tail} connected from {remote}");
+    log.connected("client connected", connection.rtt());
+    log::debug!("{log}: from {}", connection.remote_address());
 
     let open = Arc::new(AtomicUsize::new(0));
     let mut streamless_since = Some(Instant::now());
@@ -957,19 +938,19 @@ async fn serve(connection: Connection, admitted: &Admitted) {
                     if let Err(err) =
                         crate::dispatch::process_stream(stream, ConnectionPeer::Quic).await
                     {
-                        log::warn!("QUIC client from {remote}: {err:#}");
+                        log::warn!("{log}: mux stream failed: {}", failure_kind(&err));
                     }
                 });
             }
             Some(Err(err)) => {
-                log::info!("QUIC: client …{tail} from {remote} went: {err}");
+                log::info!("{log}: {}", connection_failure(&err));
                 return;
             }
             None if open.load(Ordering::Acquire) > 0 => streamless_since = None,
             None => {
                 let since = *streamless_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= STREAMLESS_LIMIT {
-                    log::info!("QUIC: client …{tail} from {remote} left nothing open; closing");
+                    log::info!("{log}: closing idle connection");
                     connection.close(thinkterm_quic::CLOSE_DONE.into(), b"");
                     return;
                 }

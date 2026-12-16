@@ -678,7 +678,8 @@ impl SessionInner {
         candidates.retain(|address| !not_this_host.contains(address));
         if candidates.len() > 1 {
             if verbose {
-                log::info!("trying {hostname}:{port} at {candidates:?}");
+                log::info!("SSH: trying {} addresses", candidates.len());
+                log::debug!("trying {hostname}:{port} at {candidates:?}");
             }
             let raced = crate::addresses::race(&candidates, dialer, || self.shutdown.check());
             let (sock, index) = match raced {
@@ -891,9 +892,8 @@ impl SessionInner {
     /// there: say so, and the caller tries the rest.
     fn pass_over_failed(&self, address: &(String, u16), err: &anyhow::Error) -> anyhow::Result<()> {
         let at = crate::addresses::shown(address);
-        log::warn!(
-            "{at} did not complete the ssh handshake ({err:#}); trying the host's other addresses"
-        );
+        log::warn!("SSH handshake failed; trying the host's other addresses");
+        log::debug!("{at} did not complete the ssh handshake: {err:#}");
         self.tx_event
             .try_send(SessionEvent::Banner(Some(format!(
                 "{at} did not complete the ssh handshake ({err:#}); trying the others"
@@ -905,7 +905,8 @@ impl SessionInner {
     /// caller tries the rest.
     fn pass_over(&self, hostname: &str, address: &(String, u16)) -> anyhow::Result<()> {
         let at = crate::addresses::shown(address);
-        log::warn!("{at} holds a different host key than {hostname}; trying its other addresses");
+        log::warn!("SSH host key mismatch; trying the host's other addresses");
+        log::debug!("{at} holds a different host key than {hostname}");
         self.tx_event
             .try_send(SessionEvent::Banner(Some(format!(
                 "{at} is not {hostname} (its host key differs); trying the others"

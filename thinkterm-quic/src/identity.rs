@@ -70,19 +70,11 @@ impl Identity {
     }
 }
 
-/// The public half only: the private one is never shown.
+/// Even a public key suffix can identify a returning peer.
 impl std::fmt::Debug for Identity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Identity")
-            .field("public_key", &key_tail(self.public_key()))
-            .finish()
+        f.debug_struct("Identity").finish_non_exhaustive()
     }
-}
-
-/// The last bytes of a key, enough to tell two apart in a log line.
-pub fn key_tail(key: &[u8]) -> String {
-    let tail = &key[key.len().saturating_sub(6)..];
-    tail.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -114,10 +106,8 @@ mod tests {
     }
 
     #[test]
-    fn the_private_key_is_not_shown() {
+    fn neither_half_of_a_key_identifies_it_in_debug_output() {
         let identity = Identity::generate().unwrap();
-        let shown = format!("{identity:?}");
-        assert!(shown.contains(&key_tail(identity.public_key())), "{shown}");
-        assert!(shown.len() < 64, "{shown}");
+        assert_eq!(format!("{identity:?}"), "Identity { .. }");
     }
 }

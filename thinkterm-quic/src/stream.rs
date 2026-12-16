@@ -232,7 +232,6 @@ impl std::fmt::Debug for QuicStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QuicStream")
             .field("id", &self.send.id())
-            .field("remote", &self.connection.remote_address())
             .finish()
     }
 }

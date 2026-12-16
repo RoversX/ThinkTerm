@@ -262,25 +262,18 @@ fn redacted(password: &Option<String>) -> Option<&'static str> {
 impl std::fmt::Debug for SshDomain {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("SshDomain")
-            .field("name", &self.name)
-            .field("remote_address", &self.remote_address)
             .field("no_agent_auth", &self.no_agent_auth)
-            .field("username", &self.username)
             .field("connect_automatically", &self.connect_automatically)
             .field("timeout", &self.timeout)
             .field("local_echo_threshold_ms", &self.local_echo_threshold_ms)
             .field("overlay_lag_indicator", &self.overlay_lag_indicator)
-            .field("remote_wezterm_path", &self.remote_wezterm_path)
-            .field("override_proxy_command", &self.override_proxy_command)
             .field("ssh_backend", &self.ssh_backend)
             .field("multiplexing", &self.multiplexing)
-            .field("ssh_option", &self.ssh_option)
             .field("stored_password", &redacted(&self.stored_password))
-            .field("jump_hosts", &self.jump_hosts)
-            .field("default_prog", &self.default_prog)
+            .field("jump_count", &self.jump_hosts.len())
             .field("assume_shell", &self.assume_shell)
             .field("quic", &self.quic)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -307,11 +300,8 @@ pub struct SshJumpHost {
 impl std::fmt::Debug for SshJumpHost {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("SshJumpHost")
-            .field("remote_address", &self.remote_address)
-            .field("username", &self.username)
-            .field("ssh_option", &self.ssh_option)
             .field("stored_password", &redacted(&self.stored_password))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -320,16 +310,22 @@ mod debug_tests {
     use super::*;
 
     #[test]
-    fn stored_passwords_never_show() {
+    fn credentials_and_ssh_routes_never_show() {
         let dom = SshDomain {
+            name: "secret alias".into(),
+            username: Some("secret user".into()),
+            remote_address: "secret.example:22".into(),
+            ssh_option: HashMap::from([("identityfile".into(), "secret key path".into())]),
+            override_proxy_command: Some("secret command".into()),
             stored_password: Some("host secret".to_string()),
             jump_hosts: vec![SshJumpHost {
+                remote_address: "secret.example:22".into(),
                 stored_password: Some("jump secret".to_string()),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        let shown = format!("{dom:?}");
+        let shown = format!("{dom:?} {:?}", dom.jump_hosts);
         assert!(!shown.contains("secret"), "{}", shown);
         assert!(shown.contains("<redacted>"), "{}", shown);
     }

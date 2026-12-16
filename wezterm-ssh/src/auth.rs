@@ -116,7 +116,7 @@ impl crate::sessioninner::SessionInner {
                 if crate::security_key::is_security_key_file(file) {
                     // libssh2 cannot have a security key sign: the
                     // libssh backend can.
-                    log::warn!("{}: security keys need the libssh backend", file.display());
+                    log::warn!("security keys need the libssh backend");
                     continue;
                 }
 
@@ -135,7 +135,7 @@ impl crate::sessioninner::SessionInner {
                 );
                 match result {
                     Ok(_) => {
-                        log::info!("pubkey_file immediately ok for {}", file.display());
+                        log::info!("SSH public key accepted without prompting");
                         self.key_step = Some(crate::login::KeyStep::Known(
                             crate::login::LoginKey::File(file.to_path_buf()),
                         ));
@@ -187,7 +187,8 @@ impl crate::sessioninner::SessionInner {
                                 return Ok(true);
                             }
                             Err(err) => {
-                                log::warn!("pubkey auth: {:#}", err);
+                                log::warn!("SSH public key authentication failed");
+                                log::debug!("SSH public key authentication: {err:#}");
                             }
                         }
                     }
@@ -288,9 +289,8 @@ impl crate::sessioninner::SessionInner {
                     // connection gone, by the server or the network, is the
                     // error it is.
                     Err(err) if sess.is_connected() => {
-                        log::warn!(
-                            "the key step ended in an error, going on to the other ways in: {err:#}"
-                        );
+                        log::warn!("SSH key step failed; trying other authentication methods");
+                        log::debug!("SSH key step: {err:#}");
                         key_step_error = Some(format!("{err:#}"));
                         AuthStatus::Denied
                     }
@@ -489,7 +489,8 @@ impl crate::sessioninner::SessionInner {
                     sess.authenticated(),
                 );
                 if let Err(err) = result {
-                    log::error!("while attempting password auth: {}", err);
+                    log::error!("SSH password authentication failed");
+                    log::debug!("SSH password authentication: {err}");
                 }
             }
 
@@ -549,7 +550,8 @@ impl crate::sessioninner::SessionInner {
                     sess.authenticated(),
                 );
                 if let Err(err) = result {
-                    log::error!("while attempting keyboard-interactive auth: {}", err);
+                    log::error!("SSH keyboard-interactive authentication failed");
+                    log::debug!("SSH keyboard-interactive authentication: {err}");
                 }
             }
         }

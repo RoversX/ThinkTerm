@@ -19,11 +19,17 @@ pub const DIAL_MAX_ADDRESSES: usize = 8;
 const CONFIRM_POLL: Duration = Duration::from_millis(5);
 
 /// A connection to a server, its key checked and the client's accepted.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Dialed {
     connection: quinn::Connection,
     /// When something last arrived on its streams, from when it was made.
     heard: Arc<Heard>,
+}
+
+impl std::fmt::Debug for Dialed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dialed").finish_non_exhaustive()
+    }
 }
 
 impl Dialed {
@@ -124,14 +130,14 @@ pub async fn dial(
                     async move {
                         accepted(connecting, &server_key)
                             .await
-                            .with_context(|| format!("QUIC to {address}"))
+                            .context("QUIC to server")
                     }
                     .boxed(),
                 );
             }
             Err(err) => {
                 log::debug!("QUIC: cannot try {address}: {err}");
-                last_error = Some(anyhow::Error::new(err).context(format!("QUIC to {address}")));
+                last_error = Some(anyhow::Error::new(err).context("QUIC to server"));
             }
         }
     }
@@ -151,7 +157,7 @@ pub async fn dial(
             smol::Timer::after(timeout).await;
             // Rounded: a caller's timeout is often what is left of its
             // deadline, to the nanosecond.
-            Err(anyhow::anyhow!("QUIC: no answer within {timeout:.1?}"))
+            Err(handshake_timeout(timeout))
         },
     )
     .await?;
@@ -174,19 +180,18 @@ pub async fn dial_through(
 ) -> anyhow::Result<Dialed> {
     let config = client_config(identity, server_key)?;
     let endpoint = client_endpoint_through(Arc::clone(&relay))?;
-    let through = relay.local();
     let connecting = endpoint
         .connect_with(config, server, SERVER_NAME)
-        .with_context(|| format!("QUIC to {server} from {through}"))?;
+        .context("QUIC to server through relay")?;
     let connection = smol::future::or(
         async {
             accepted(connecting, server_key)
                 .await
-                .with_context(|| format!("QUIC to {server} from {through}"))
+                .context("QUIC to server through relay")
         },
         async {
             smol::Timer::after(timeout).await;
-            Err(anyhow::anyhow!("QUIC: no answer within {timeout:.1?}"))
+            Err(handshake_timeout(timeout))
         },
     )
     .await?;
@@ -194,6 +199,14 @@ pub async fn dial_through(
     let heard = Arc::new(Heard::default());
     heard.now();
     Ok(Dialed { connection, heard })
+}
+
+fn handshake_timeout(timeout: Duration) -> anyhow::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("QUIC: no answer within {timeout:.1?}"),
+    )
+    .into()
 }
 
 /// Closes `connection` once `relay` ends, unless the connection ends
@@ -220,7 +233,7 @@ pub fn end_with(relay: Arc<Relay>, connection: quinn::Connection) {
 
 /// A server that answered with another key than the one it gave.
 #[derive(Debug)]
-struct OtherServer;
+pub(crate) struct OtherServer;
 
 impl std::fmt::Display for OtherServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -27,6 +27,7 @@ use codec::Pdu;
 use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
+use thinkterm_quic::diagnostics::{failure_kind, ConnectionLog};
 use thinkterm_quic::{Dialed, Identity, QuicStream};
 
 /// How long a connection may take after signing in over SSH, and from
@@ -103,8 +104,9 @@ const CLI_SERVER_UNREACHABLE: u32 = 4;
 
 /// Where QUIC may be tried for a host: who signs in where, which tells
 /// hosts apart, and the names it goes by.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Target {
+    pub(crate) log: ConnectionLog,
     /// `user@host:port`.
     id: String,
     /// The host's own name, then those of its other addresses.
@@ -128,6 +130,7 @@ pub(crate) fn target(params: &SshParams) -> Option<Target> {
         }
     }
     Some(Target {
+        log: ConnectionLog::begin(),
         id: format!("{}@{}:{}", params.user, host, params.port),
         hosts,
     })
@@ -139,10 +142,11 @@ pub(crate) fn target(params: &SshParams) -> Option<Target> {
 struct Retry {
     after: Instant,
     backoff: Duration,
+    failures: u32,
 }
 
 /// What a host's server said last time, for a reconnect without SSH.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Ticket {
     /// The host it was said for (`Target::id`).
     id: String,
@@ -196,19 +200,20 @@ fn may_try_at(hosts: &[(String, Retry)], id: &str, now: Instant) -> bool {
     hosts.iter().find(|(host, _)| host == id).is_none_or(|(_, retry)| now >= retry.after)
 }
 
-/// Notes that QUIC failed for host `id` at `now`, and says how long until
-/// it is tried again: the first wait, or twice the last once that is over.
+/// Returns the wait and the retry number for this host. The wait
+/// doubles once the previous one is over.
 /// A failure while it waits -- another connection's, that started before
 /// -- changes nothing. Past `HOSTS_KEPT` hosts, the one to be tried soonest
 /// is forgotten.
-fn note_failure(hosts: &mut Vec<(String, Retry)>, id: &str, now: Instant) -> Duration {
+fn note_failure(hosts: &mut Vec<(String, Retry)>, id: &str, now: Instant) -> (Duration, u32) {
     if let Some((_, retry)) = hosts.iter_mut().find(|(host, _)| host == id) {
         if now < retry.after {
-            return retry.after.saturating_duration_since(now);
+            return (retry.after.saturating_duration_since(now), retry.failures);
         }
         retry.backoff = retry.backoff.saturating_mul(2).min(BACKOFF_MOST);
         retry.after = now + retry.backoff;
-        return retry.backoff;
+        retry.failures = retry.failures.saturating_add(1);
+        return (retry.backoff, retry.failures);
     }
     if hosts.len() >= HOSTS_KEPT {
         if let Some(soonest) = hosts.iter().enumerate().min_by_key(|(_, (_, retry))| retry.after).map(|(at, _)| at) {
@@ -220,9 +225,10 @@ fn note_failure(hosts: &mut Vec<(String, Retry)>, id: &str, now: Instant) -> Dur
         Retry {
             after: now + BACKOFF_FIRST,
             backoff: BACKOFF_FIRST,
+            failures: 1,
         },
     ));
-    BACKOFF_FIRST
+    (BACKOFF_FIRST, 1)
 }
 
 impl Target {
@@ -234,11 +240,12 @@ impl Target {
 
     /// QUIC failed for this host: it waits a while, and what its server
     /// said is no good any more.
-    pub(crate) fn failed(&self, why: &anyhow::Error) {
+    pub(crate) fn failed(&self, why: &'static str) {
         let mut kept = kept();
         kept.tickets.retain(|ticket| ticket.id != self.id);
-        let wait = note_failure(&mut kept.retry, &self.id, Instant::now());
-        log::info!("QUIC to {}: {why:#}; staying on SSH, and trying QUIC again in {wait:?}", self.id);
+        let (wait, failures) = note_failure(&mut kept.retry, &self.id, Instant::now());
+        drop(kept);
+        self.log.failed(why, failures, wait);
     }
 
     /// A connection that worked: the failures before it are forgotten,
@@ -298,17 +305,21 @@ impl std::error::Error for NoMuxServer {}
 
 /// What a host's server said over SSH, checked: where to find it, the key
 /// it answers with, and how long it keeps the phone's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Asked {
     pub(crate) server_key: Vec<u8>,
     pub(crate) server: SocketAddr,
     pub(crate) idle_lifetime: Duration,
 }
 
-/// What `cli quic-creds` printed (`out`), said on its error output
-/// (`said`, its last line) and exited with: the server's answer, checked,
-/// or why there is none.
-pub(crate) fn read_creds(out: &[u8], said: &str, status: Option<u32>) -> Result<Asked> {
+impl std::fmt::Debug for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Asked").finish_non_exhaustive()
+    }
+}
+
+/// Only the protocol response and exit status tell us how to proceed.
+pub(crate) fn read_creds(out: &[u8], status: Option<u32>) -> Result<Asked> {
     let mut buffer = out.to_vec();
     if let Ok(Some(decoded)) = Pdu::stream_decode(&mut buffer) {
         return match decoded.pdu {
@@ -320,14 +331,9 @@ pub(crate) fn read_creds(out: &[u8], said: &str, status: Option<u32>) -> Result<
             other => Err(anyhow!("the host answered for QUIC with {}", other.pdu_name())),
         };
     }
-    let said = said.trim();
-    let why = match said.is_empty() {
-        true => "the host's ThinkTerm did not let QUIC in".to_string(),
-        false => format!("the host's ThinkTerm did not let QUIC in: {said}"),
-    };
     Err(match status {
-        Some(CLI_SERVER_UNREACHABLE) => anyhow::Error::new(NoMuxServer).context(why),
-        _ => anyhow!(why),
+        Some(CLI_SERVER_UNREACHABLE) => anyhow::Error::new(NoMuxServer),
+        _ => anyhow!("QUIC credentials unavailable"),
     })
 }
 
@@ -341,7 +347,7 @@ pub(crate) fn no_mux_server(err: &anyhow::Error) -> bool {
 /// all by `deadline`.
 async fn open(identity: &Identity, server_key: &[u8], addresses: &[SocketAddr], deadline: Instant) -> Result<(QuicStream, Dialed)> {
     let timeout = deadline.saturating_duration_since(Instant::now());
-    anyhow::ensure!(!timeout.is_zero(), "QUIC: the dial's time was up");
+    anyhow::ensure!(!timeout.is_zero(), std::io::Error::from(std::io::ErrorKind::TimedOut));
     let dialed = thinkterm_quic::dial(identity, server_key, addresses, timeout).await?;
     // A peer can finish the handshake and never let a stream open: that
     // shares the dial's time, so that SSH still carries it.
@@ -353,7 +359,7 @@ async fn open(identity: &Identity, server_key: &[u8], addresses: &[SocketAddr], 
         }
         Err(_) => {
             dialed.close();
-            Err(anyhow!("QUIC: no mux stream within {timeout:.1?}"))
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
         }
     }
 }
@@ -412,7 +418,7 @@ impl Redial {
         let deadline = Instant::now() + REDIAL_TIMEOUT;
         match open(&self.identity, &self.server_key, &self.addresses, deadline).await {
             Ok((stream, dialed)) => {
-                log::info!("QUIC: back at {} without asking over SSH", dialed.remote_address());
+                target.log.connected("reconnected without SSH", dialed.rtt());
                 connected(target, &dialed);
                 Ok(Carried {
                     stream,
@@ -422,11 +428,9 @@ impl Redial {
                 })
             }
             Err(err) => {
+                log::info!("{}: reconnect failed: {}; trying SSH", target.log, failure_kind(&err));
                 if thinkterm_quic::refused(&err) {
-                    log::info!("QUIC: turned away reconnecting without SSH: {err:#}");
                     kept().tickets.retain(|ticket| ticket.id != target.id);
-                } else {
-                    log::info!("QUIC: no answer reconnecting without SSH: {err:#}");
                 }
                 Err(err)
             }
@@ -466,7 +470,7 @@ pub(crate) async fn dial(identity: Identity, asked: Asked, target: Target, cli: 
         },
     )
     .await?;
-    log::info!("QUIC: connected at {}", dialed.remote_address());
+    target.log.connected("connected", dialed.rtt());
     // The one that answered first, then the rest.
     let mut kept_addresses = vec![dialed.remote_address()];
     kept_addresses.extend(addresses.into_iter().filter(|a| *a != dialed.remote_address()));
@@ -565,7 +569,7 @@ pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: 
     };
     drop(kept);
     if let Some(why) = why {
-        target.failed(&anyhow!(why));
+        target.failed(why);
     }
 }
 
@@ -610,6 +614,18 @@ mod tests {
     }
 
     #[test]
+    fn connection_debug_output_omits_addresses_and_secrets() {
+        let mut host = params();
+        host.auth = Auth::KeyPem {
+            pem: "test private key".into(),
+            passphrase: Some("test passphrase".into()),
+        };
+        host.known_host = Some("test fingerprint".into());
+        assert_eq!(format!("{:?}", host.auth), "Auth(..)");
+        assert_eq!(format!("{host:?}"), "SshParams { quic: true, .. }");
+    }
+
+    #[test]
     fn a_host_is_tried_at_its_names_unless_something_keeps_it_on_ssh() {
         let target = target(&params()).unwrap();
         assert_eq!(target.id, "someone@box.example:22");
@@ -637,14 +653,14 @@ mod tests {
         let mut hosts = Vec::new();
         let start = Instant::now();
         assert!(may_try_at(&hosts, "a", start));
-        assert_eq!(note_failure(&mut hosts, "a", start), BACKOFF_FIRST);
+        assert_eq!(note_failure(&mut hosts, "a", start), (BACKOFF_FIRST, 1));
         assert!(!may_try_at(&hosts, "a", start + BACKOFF_FIRST / 2));
         assert!(may_try_at(&hosts, "b", start));
         // Another connection's failure while it waits changes nothing.
-        assert_eq!(note_failure(&mut hosts, "a", start + BACKOFF_FIRST / 2), BACKOFF_FIRST / 2);
+        assert_eq!(note_failure(&mut hosts, "a", start + BACKOFF_FIRST / 2), (BACKOFF_FIRST / 2, 1));
         let later = start + BACKOFF_FIRST;
         assert!(may_try_at(&hosts, "a", later));
-        assert_eq!(note_failure(&mut hosts, "a", later), BACKOFF_FIRST * 2);
+        assert_eq!(note_failure(&mut hosts, "a", later), (BACKOFF_FIRST * 2, 2));
         let mut at = later;
         for _ in 0..12 {
             at += BACKOFF_MOST;
@@ -682,20 +698,20 @@ mod tests {
     #[test]
     fn what_the_server_says_is_read_and_checked() {
         let key = Identity::generate().unwrap().public_key().to_vec();
-        let asked = read_creds(&creds_pdu(key.clone(), "192.0.2.7", 60001), "", Some(0)).unwrap();
+        let asked = read_creds(&creds_pdu(key.clone(), "192.0.2.7", 60001), Some(0)).unwrap();
         assert_eq!(asked.server, "192.0.2.7:60001".parse().unwrap());
         assert_eq!(asked.server_key, key);
         // Counted on no longer than a week, whatever the server says.
         assert_eq!(asked.idle_lifetime, TICKET_MOST);
-        assert!(read_creds(&creds_pdu(vec![1, 2, 3], "192.0.2.7", 60001), "", None).is_err());
-        assert!(read_creds(&creds_pdu(key.clone(), "192.0.2.7", 0), "", None).is_err());
-        assert!(read_creds(&creds_pdu(key, "box.example", 60001), "", None).is_err());
-        // No answer: what the CLI said is the reason, and a missing server
-        // is told apart.
-        let err = read_creds(b"", "error: unrecognized subcommand 'quic-creds'\n", Some(2)).unwrap_err();
-        assert!(format!("{err:#}").contains("unrecognized subcommand"), "{err:#}");
+        assert_eq!(format!("{asked:?}"), "Asked { .. }");
+        assert!(read_creds(&creds_pdu(vec![1, 2, 3], "192.0.2.7", 60001), None).is_err());
+        assert!(read_creds(&creds_pdu(key.clone(), "192.0.2.7", 0), None).is_err());
+        assert!(read_creds(&creds_pdu(key, "box.example", 60001), None).is_err());
+        // A missing server is told apart without quoting the host.
+        let err = read_creds(b"alice@box.example", Some(2)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "QUIC credentials unavailable");
         assert!(!no_mux_server(&err));
-        let err = read_creds(b"", "", Some(CLI_SERVER_UNREACHABLE)).unwrap_err();
+        let err = read_creds(b"", Some(CLI_SERVER_UNREACHABLE)).unwrap_err();
         assert!(no_mux_server(&err));
     }
 

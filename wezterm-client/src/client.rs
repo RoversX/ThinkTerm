@@ -590,7 +590,10 @@ async fn process_unilateral_inner_async(
             ) {
                 return Ok(());
             }
-            log::debug!("got {decoded:?}, pane not found locally, resync");
+            log::debug!(
+                "got {}, pane not found locally, resync",
+                decoded.pdu.pdu_name()
+            );
             client_domain.resync_for_remote_pane(pane_id).await?;
             if client_domain.connection_generation() != Some(connection_generation) {
                 return Ok(());
@@ -608,7 +611,10 @@ async fn process_unilateral_inner_async(
         // A program's end can be told after its mirror was dropped.
         None if matches!(decoded.pdu, Pdu::PaneExited(_) | Pdu::PaneAdded(_)) => return Ok(()),
         None => {
-            log::debug!("got {decoded:?}, but local pane {local_pane_id} no longer exists; resync");
+            log::debug!(
+                "got {}, but local pane {local_pane_id} no longer exists; resync",
+                decoded.pdu.pdu_name()
+            );
             client_domain.resync_for_remote_pane(pane_id).await?;
             if client_domain.connection_generation() != Some(connection_generation) {
                 return Ok(());
@@ -628,15 +634,15 @@ async fn process_unilateral_inner_async(
     let client_pane = pane.downcast_ref::<ClientPane>().ok_or_else(|| {
         log::error!(
             "received unilateral PDU for pane {} which is \
-                     not an instance of ClientPane: {:?}",
+                     not an instance of ClientPane: {}",
             local_pane_id,
-            decoded.pdu
+            decoded.pdu.pdu_name()
         );
         anyhow!(
             "received unilateral PDU for pane {} which is \
-                     not an instance of ClientPane: {:?}",
+                     not an instance of ClientPane: {}",
             local_pane_id,
-            decoded.pdu
+            decoded.pdu.pdu_name()
         )
     })?;
     client_pane.process_unilateral(decoded.pdu).await
@@ -1029,7 +1035,7 @@ fn process_unilateral(
             return Ok(());
         }
         Pdu::TabResized(_) | Pdu::TabAddedToWindow(_) => {
-            log::trace!("resync due to {:?}", decoded.pdu);
+            log::trace!("resync due to {}", decoded.pdu.pdu_name());
             promise::spawn::spawn_into_main_thread(async move {
                 let mux = Mux::try_get().ok_or_else(|| anyhow!("no more mux"))?;
                 let client_domain = mux
@@ -1423,7 +1429,7 @@ async fn client_thread_registered(
                                 )
                                 .context("processing unilateral PDU from server")
                                 .map_err(|e| {
-                                    log::error!("process_unilateral: {:?}", e);
+                                    log::error!("processing a server notification failed");
                                     e
                                 })?;
                             }
@@ -1443,15 +1449,18 @@ async fn client_thread_registered(
                                 );
                             }
                         } else {
-                            let reason =
-                                format!("got serial {:?} without a corresponding promise", decoded);
+                            let reason = format!(
+                                "got {} serial {} without a corresponding promise",
+                                decoded.pdu.pdu_name(),
+                                decoded.serial
+                            );
                             promises.fail_all(&reason);
                             anyhow::bail!("{}", reason);
                         }
                     }
                     Err(err) => {
                         let reason = format!("Error while decoding response pdu: {:#}", err);
-                        log::error!("{}", reason);
+                        log::error!("error decoding a server response");
                         promises.fail_all(&reason);
                         return Err(err).context("Error while decoding response pdu");
                     }
@@ -1723,7 +1732,7 @@ impl SshFallback {
         if err.is::<VersionHandshakeStalled>() || err.is::<crate::domain::AttachTimeout>() {
             // On a timeout the reader may still be running. Closing the
             // client looks intentional to it, so record the failure here.
-            self.target.failed(err);
+            self.target.failed("mux attach timed out");
             true
         } else {
             err.is::<BootstrapTransportError>() || err.is::<ChannelSendError>()
@@ -1752,7 +1761,11 @@ impl SshFallback {
             if ui.abandoned() {
                 return Err(err);
             }
-            log::info!("cannot reuse the QUIC sign-in: {err:#}; signing in again");
+            log::info!(
+                "{}: cannot reuse SSH sign-in: {}; signing in again",
+                self.target.log,
+                thinkterm_quic::diagnostics::failure_kind(&err)
+            );
             connection.ssh_connect(ssh, true, ui, true, config::SshQuic::Off)?;
         }
         Ok(Client::new(Some(domain_id), connection))
@@ -2225,7 +2238,10 @@ impl Reconnectable {
         let exec = match smol::block_on(sess.exec(&probe, None)) {
             Ok(exec) => exec,
             Err(err) => {
-                log::warn!("could not ask the host for its mux binary: {err:#}");
+                log::warn!(
+                    "could not ask the host for its mux binary: {}",
+                    thinkterm_quic::diagnostics::failure_kind(&err)
+                );
                 return false;
             }
         };
@@ -2280,6 +2296,9 @@ impl Reconnectable {
             &ssh_config,
         );
         if quic_target.is_some() {
+            // Native SSH packet traces can dump the quic-creds command,
+            // its key and the reply before we can redact them.
+            ssh_config.remove("wezterm_ssh_verbose");
             // Its session may be kept beside QUIC, with nothing else on it.
             crate::quic_way::keep_alive(&mut ssh_config);
         }
@@ -2409,7 +2428,7 @@ impl Reconnectable {
                     // connection's.
                     drop(events);
                     ui.output_str(&format!("Running: {}\n", proxy));
-                    self.proxy_over(ssh_dom, sess, reverse_source, proxy, exec)?;
+                    self.proxy_over(ssh_dom, sess, reverse_source, exec)?;
                     return Ok(None);
                 }
                 Ok(OverSsh::Neither) => {}
@@ -2461,7 +2480,7 @@ impl Reconnectable {
     ) -> anyhow::Result<()> {
         let cmd = Self::proxy_command(ssh_dom, &start);
         ui.output_str(&format!("Running: {}\n", cmd));
-        log::debug!("going to run {}", cmd);
+        log::debug!("starting the SSH proxy");
 
         let exec = smol::block_on(open_proxy_until(
             &sess,
@@ -2469,30 +2488,32 @@ impl Reconnectable {
             std::time::Instant::now() + PROXY_OPEN_TIMEOUT,
         ))
         .context("opening the SSH proxy channel")?;
-        self.proxy_over(ssh_dom, sess, reverse_source, cmd, exec)
+        self.proxy_over(ssh_dom, sess, reverse_source, exec)
     }
 
-    /// Carries the mux connection over `exec`, the proxy command `cmd`
-    /// running on `sess`.
+    /// Carries the mux connection over `exec`, the proxy running on `sess`.
     fn proxy_over(
         &mut self,
         ssh_dom: &SshDomain,
         sess: Arc<wezterm_ssh::Session>,
         reverse_source: Option<String>,
-        cmd: String,
         exec: wezterm_ssh::ExecResult,
     ) -> anyhow::Result<()> {
         let password_only = self.quic.signed_in(&sess);
         let mut stderr = exec.stderr;
         std::thread::spawn(move || {
+            // The fallback may run a user-supplied command. Its diagnostics
+            // can include the command itself, paths and login information:
+            // only at Debug.
             let mut buf = [0u8; 1024];
             while let Ok(len) = stderr.read(&mut buf) {
                 if len == 0 {
                     break;
-                } else {
-                    let stderr = &buf[0..len];
-                    log::error!("ssh stderr: {}", String::from_utf8_lossy(stderr));
                 }
+                log::debug!(
+                    "SSH proxy stderr: {:?}",
+                    String::from_utf8_lossy(&buf[..len])
+                );
             }
         });
 
@@ -2501,8 +2522,8 @@ impl Reconnectable {
         // has died
         let mut child = exec.child;
         std::thread::spawn(move || match child.wait() {
-            Err(err) => log::error!("waiting on {} failed: {:#}", cmd, err),
-            Ok(status) if !status.success() => log::error!("{}: {}", cmd, status),
+            Err(_) => log::error!("waiting for SSH proxy failed"),
+            Ok(status) if !status.success() => log::error!("SSH proxy exited with status {}", status.exit_code()),
             _ => {}
         });
 
@@ -3029,7 +3050,7 @@ impl Client {
                                 crate::domain::wake_thinkterm_frontend();
                             }
                             Err(err) => {
-                                log::error!("reattach failed for generation {generation}: {err:#}");
+                                log::error!("reattach failed for generation {generation}: {}", thinkterm_quic::diagnostics::failure_kind(&err));
                                 let retry = ClientDomain::get_client_inner_for_domain(local_domain_id)
                                     .is_ok_and(|inner| inner.client.client_id == original_client_id
                                         && inner.client.connection_generation() == generation);
@@ -3089,17 +3110,22 @@ impl Client {
                         } else {
                             log::Level::Warn
                         },
-                        "mux connection generation {generation} ended in {:?}: {e:#}",
+                        "mux connection generation {generation} ended in {:?}: {}",
                         ClientConnectionPhase::from_u8(
                             reader_connection_phase.load(Ordering::Acquire)
-                        )
+                        ),
+                        if ended_on_purpose {
+                            "closed locally"
+                        } else {
+                            thinkterm_quic::diagnostics::failure_kind(&e)
+                        }
                     );
                     if !reconnectable.reconnectable()
                         || local_domain_id.is_none()
                         || !reader_attached.load(Ordering::Acquire)
                         || shutdown_rx.is_closed()
                     {
-                        log::debug!("client thread ended: {}", e);
+                        log::debug!("client thread ended");
                         break;
                     }
 
@@ -3109,14 +3135,14 @@ impl Client {
                         if let std::io::ErrorKind::UnexpectedEof = ioerr.kind() {
                             if !reconnectable.reconnect_on_eof() {
                                 // Don't reconnect for a simple EOF
-                                log::error!("server closed connection ({})", e);
+                                log::error!("server closed connection");
                                 break;
                             }
                         }
                     }
 
-                    if let Some(err) = e.root_cause().downcast_ref::<NotReconnectableError>() {
-                        log::error!("{}; won't try to reconnect", err);
+                    if e.root_cause().is::<NotReconnectableError>() {
+                        log::debug!("client no longer attached; won't try to reconnect");
                         break;
                     }
 
@@ -3126,7 +3152,8 @@ impl Client {
                     // error visible only to a headless UI; show it in a
                     // window of its own and stop.
                     if let Some(reason) = reader_fatal_connection_error.lock().unwrap().take() {
-                        log::error!("{reason}; won't try to reconnect");
+                        log::error!("fatal attach error; won't try to reconnect");
+                        log::debug!("fatal attach error: {reason}");
                         let ui = ConnectionUI::new_with_no_close_delay();
                         ui.title("ThinkTerm: connection failed");
                         ui.output_str(&format!("{reason}\n"));

@@ -258,9 +258,9 @@ impl HeadlessImpl {
         loop {
             match self.rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(UIRequest::Close) => break,
-                Ok(UIRequest::Output(changes)) => {
-                    log::trace!("Output: {:?}", changes);
-                }
+                // This transcript is for the person signing in. Banners
+                // and prompts can contain user names, addresses and keys.
+                Ok(UIRequest::Output(_)) => {}
                 Ok(UIRequest::Input { mut respond, .. }) => {
                     respond.result(Err(anyhow!("Input requested from headless context")));
                 }
@@ -270,7 +270,7 @@ impl HeadlessImpl {
                     duration,
                     cut_short,
                 }) => {
-                    log::error!("{} (sleeping for {:?})", reason, duration);
+                    log::debug!("headless connection: {reason}; waiting {duration:?} before retry");
                     sleep_unless_cut_short(duration, cut_short.as_deref());
                     respond.result(Ok(()));
                 }
@@ -513,7 +513,7 @@ impl LazyImpl {
         else {
             unreachable!("on_sleep called with {:?}", std::mem::discriminant(&req));
         };
-        log::debug!("lazy connui: staying silent; {reason} (sleeping for {duration:?})");
+        log::debug!("lazy connui: staying silent; {reason} (waiting {duration:?} before retry)");
 
         // Not `thread::sleep`: a `Close` from the reattach task runs
         // concurrently with this thread and must not sit behind up to the full
@@ -620,10 +620,7 @@ impl LazyImpl {
         // the user is now.
         if let (Some((_, hosted)), Some(p)) = (&self.real, &placement) {
             if !p.workspace.is_empty() && &p.workspace != hosted {
-                log::info!(
-                    "lazy connui: workspace changed {hosted:?} -> {:?}; rebuilding window",
-                    p.workspace
-                );
+                log::info!("lazy connui: workspace changed; rebuilding window");
                 if let Some((ui, _)) = self.real.take() {
                     ui.close();
                 }
@@ -645,8 +642,7 @@ impl LazyImpl {
         };
 
         log::warn!(
-            "lazy connui: becoming visible in window {window_id:?} of workspace \
-             {workspace:?}, replaying {} buffered changes",
+            "lazy connui: becoming visible in window {window_id:?}, replaying {} buffered changes",
             self.backlog.changes.len()
         );
         let ui = ConnectionUI::with_params(ConnectionUIParams {
@@ -822,7 +818,8 @@ impl ConnectionUI {
         match f() {
             Err(e) => {
                 let what = format!("\r\nFailed: {:?}\r\n", e);
-                log::error!("{}", what);
+                log::error!("connection attempt failed");
+                log::debug!("connection attempt failed: {e:#}");
                 self.output_str(&what);
                 Err(e)
             }

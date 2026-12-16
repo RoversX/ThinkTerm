@@ -18,7 +18,7 @@ pub fn server_address(server_key: &[u8], address: &str, port: u16) -> anyhow::Re
     anyhow::ensure!(port != 0, "the host gave no QUIC port");
     let ip: IpAddr = address
         .parse()
-        .map_err(|_| anyhow::anyhow!("the host gave {address:?} as its QUIC address"))?;
+        .map_err(|_| anyhow::anyhow!("the host gave an invalid QUIC address"))?;
     Ok(SocketAddr::new(ip, port))
 }
 

@@ -160,11 +160,13 @@ fn connect(way: PluginWay) -> anyhow::Result<(Box<dyn AsyncReadAndWrite>, HangUp
             let exec = smol::block_on(session.exec(&command, None))?;
             let mut stderr = exec.stderr;
             std::thread::spawn(move || {
+                // It can name the command, paths and login details: only at
+                // Debug.
                 let mut said = String::new();
                 let _ = stderr.read_to_string(&mut said);
                 let said = said.trim();
                 if !said.is_empty() {
-                    log::warn!("plugin link: {said}");
+                    log::debug!("plugin link: SSH proxy stderr: {said:?}");
                 }
             });
             let mut child = exec.child;

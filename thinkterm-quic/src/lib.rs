@@ -36,6 +36,7 @@
 //! at all is the client's (`wezterm-client`).
 
 mod admitted;
+pub mod diagnostics;
 mod dial;
 mod identity;
 pub mod relay;
@@ -47,7 +48,7 @@ mod transport;
 
 pub use admitted::{idle_clock, Admitted, ADMITTED_MAX};
 pub use dial::{dial, dial_through, end_with, refused, Dialed, DIAL_MAX_ADDRESSES};
-pub use identity::{is_public_key, key_tail, Identity, PUBLIC_KEY_LEN};
+pub use identity::{is_public_key, Identity, PUBLIC_KEY_LEN};
 pub use relay::{Carrier, Relay};
 pub use resolve::{candidates, dial_as_resolved, server_address};
 pub use runtime::spawn;

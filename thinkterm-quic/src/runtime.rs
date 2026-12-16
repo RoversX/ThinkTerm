@@ -40,12 +40,14 @@ where
 {
     EXECUTOR.spawn(async move {
         if let Err(payload) = AssertUnwindSafe(future).catch_unwind().await {
+            log::error!("a QUIC task panicked");
+            // What it said can quote a peer's data: only at Debug.
             let message = payload
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("(no message)");
-            log::error!("a QUIC task panicked: {message}");
+            log::debug!("the QUIC task's panic: {message:?}");
         }
     })
 }

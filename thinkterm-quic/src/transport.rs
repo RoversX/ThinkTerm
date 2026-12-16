@@ -118,19 +118,13 @@ pub fn bind_server(
                 last_error = Some(err)
             }
             Err(err) => {
-                return Err(
-                    anyhow::Error::new(err).context(format!("opening a UDP port for QUIC on {ip}"))
-                );
+                return Err(anyhow::Error::new(err).context("opening a UDP port for QUIC"));
             }
         }
     }
     let Some((socket, port)) = bound else {
         return Err(match last_error {
-            Some(err) => anyhow::Error::new(err).context(format!(
-                "no UDP port free for QUIC on {ip} in {}-{}",
-                ports.start(),
-                ports.end()
-            )),
+            Some(err) => anyhow::Error::new(err).context("no UDP port free for QUIC"),
             None => anyhow::anyhow!("no UDP ports to open for QUIC"),
         });
     };

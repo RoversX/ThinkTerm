@@ -92,7 +92,13 @@ struct StdoutLogger;
 
 impl log::Log for StdoutLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
+        // The transport libraries can quote peer messages, commands and
+        // handshake data. Only emit our own summaries for these transports.
         metadata.level() <= log::Level::Info
+            && !matches!(
+                metadata.target().split("::").next(),
+                Some("russh" | "quinn" | "quinn_proto" | "quinn_udp" | "rustls")
+            )
     }
     fn log(&self, record: &log::Record) {
         if !self.enabled(record.metadata()) {
@@ -112,12 +118,23 @@ impl log::Log for StdoutLogger {
                     ndk_sys::__android_log_write(prio.0 as std::ffi::c_int, c"thinkterm".as_ptr(), c.as_ptr());
                 }
             }
-            return;
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(target_os = "android"))]
         println!("{line}");
     }
     fn flush(&self) {}
+}
+
+#[test]
+fn quic_and_ssh_library_messages_do_not_reach_device_logs() {
+    use log::Log;
+    let enabled = |target: &str| {
+        StdoutLogger.enabled(&log::Metadata::builder().target(target).level(log::Level::Info).build())
+    };
+    for target in ["russh::client::encrypted", "quinn", "quinn_proto::connection", "quinn_udp::unix", "rustls::client"] {
+        assert!(!enabled(target));
+    }
+    assert!(enabled("thinkterm_quic::diagnostics"));
 }
 
 /// The Android shell cannot reach an `ANativeWindow*` from Kotlin: these
@@ -156,7 +173,15 @@ fn install_logger() {
         log::set_max_level(log::LevelFilter::Info);
         // A panic on the core thread ends it silently otherwise: stderr
         // goes nowhere on a phone.
-        std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
+        // The hook runs before catch_unwind. A panic payload may quote
+        // peer data and the source path may contain the builder's home.
+        std::panic::set_hook(Box::new(|info| match info.location() {
+            Some(at) => {
+                let file = at.file().rsplit(['/', '\\']).next().unwrap_or("?");
+                log::error!("panic at {file}:{}:{}", at.line(), at.column());
+            }
+            None => log::error!("panic in mobile core"),
+        }));
     });
 }
 

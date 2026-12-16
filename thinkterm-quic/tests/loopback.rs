@@ -99,6 +99,10 @@ fn an_admitted_client_gets_through_and_its_bytes_come_back() {
         assert_eq!(&back, b"hello over quic");
         assert_eq!(server.seen.recv().await.unwrap(), client.public_key());
         assert_eq!(dialed.remote_address(), server.address);
+        // The endpoint is available to the client but stays out of logs.
+        assert_eq!(format!("{dialed:?}"), "Dialed { .. }");
+        assert!(!format!("{stream:?}").contains(&server.address.ip().to_string()));
+        assert_eq!(format!("{:?}", server.admitted), "Admitted { .. }");
     });
 }
 
@@ -117,6 +121,7 @@ fn a_client_refuses_a_server_with_another_key() {
         .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("QUIC to"), "{err:#}");
+        assert!(!format!("{err:#}").contains(&server.address.to_string()));
         // Heard back from, and not the server it was told of.
         assert!(thinkterm_quic::refused(&err), "{err:#}");
         assert!(server.seen.is_empty());
@@ -230,6 +235,7 @@ fn nothing_answering_gives_up_in_time() {
         // Not turned away: maybe only not there yet.
         assert!(!thinkterm_quic::refused(&err), "{err:#}");
         assert_eq!(format!("{err:#}"), "QUIC: no answer within 300.0ms");
+        assert_eq!(thinkterm_quic::diagnostics::failure_kind(&err), "timed out");
     });
 }
 

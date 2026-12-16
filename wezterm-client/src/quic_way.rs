@@ -41,6 +41,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
+use thinkterm_quic::diagnostics::{failure_kind, ConnectionLog};
 use thinkterm_quic::{Dialed, Identity, QuicStream};
 use wezterm_ssh::{AuthenticationMethod, ConfigMap, Network, SessionEvent};
 
@@ -95,8 +96,9 @@ const KEEP_ALIVE_SECS: &str = "30";
 /// Where QUIC would go for a host: who signs in where, which tells hosts
 /// apart; its names, as the SSH config has them; which kinds of address it
 /// may use; and the network it goes over.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Target {
+    pub(crate) log: ConnectionLog,
     /// `user@hostname:port`, after `tailnet:` through the tailnet.
     id: String,
     hosts: Vec<String>,
@@ -209,6 +211,7 @@ pub(crate) fn target(
         _ => Family::Any,
     };
     Some(Target {
+        log: ConnectionLog::begin(),
         id,
         hosts,
         family,
@@ -269,6 +272,7 @@ fn host_of(address: &str) -> Option<String> {
 struct Retry {
     after: Instant,
     backoff: Duration,
+    failures: u32,
 }
 
 /// The hosts QUIC failed for lately, by [`Target::id`]: one list for every
@@ -289,19 +293,20 @@ fn may_try_at(hosts: &[(String, Retry)], id: &str, now: Instant) -> bool {
         .map_or(true, |(_, retry)| now >= retry.after)
 }
 
-/// Notes that QUIC failed for host `id` at `now`, and says how long until
-/// it is tried again: the first wait, or twice the last once that is
+/// Returns the wait and the retry number for this host. The wait
+/// is the first wait, or twice the last once that is
 /// over. A failure while it waits -- another connection's, that started
 /// before -- changes nothing. Past [`RETRY_HOSTS`] hosts, the one to be
 /// tried soonest is forgotten.
-fn note_failure(hosts: &mut Vec<(String, Retry)>, id: &str, now: Instant) -> Duration {
+fn note_failure(hosts: &mut Vec<(String, Retry)>, id: &str, now: Instant) -> (Duration, u32) {
     if let Some((_, retry)) = hosts.iter_mut().find(|(host, _)| host == id) {
         if now < retry.after {
-            return retry.after.saturating_duration_since(now);
+            return (retry.after.saturating_duration_since(now), retry.failures);
         }
         retry.backoff = retry.backoff.saturating_mul(2).min(BACKOFF_MOST);
         retry.after = now + retry.backoff;
-        return retry.backoff;
+        retry.failures = retry.failures.saturating_add(1);
+        return (retry.backoff, retry.failures);
     }
     if hosts.len() >= RETRY_HOSTS {
         if let Some(soonest) = hosts
@@ -318,24 +323,30 @@ fn note_failure(hosts: &mut Vec<(String, Retry)>, id: &str, now: Instant) -> Dur
         Retry {
             after: now + BACKOFF_FIRST,
             backoff: BACKOFF_FIRST,
+            failures: 1,
         },
     ));
-    BACKOFF_FIRST
+    (BACKOFF_FIRST, 1)
 }
 
 impl Target {
+    // A reconnect gets a new log number even when it can reuse the ticket.
+    fn same_host_as(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.hosts == other.hosts
+            && self.family == other.family
+            && self.network == other.network
+    }
+
     /// Whether QUIC may be tried for this host now: not while it waits
     /// after failing.
     pub(crate) fn may_try(&self) -> bool {
         may_try_at(&lock(&RETRY), &self.id, Instant::now())
     }
 
-    pub(crate) fn failed(&self, why: &anyhow::Error) {
-        let wait = note_failure(&mut lock(&RETRY), &self.id, Instant::now());
-        log::info!(
-            "QUIC to {}: {why:#}; staying on SSH, and trying QUIC again in {wait:?}",
-            self.id
-        );
+    pub(crate) fn failed(&self, why: &'static str) {
+        let (wait, failures) = note_failure(&mut lock(&RETRY), &self.id, Instant::now());
+        self.log.failed(why, failures, wait);
     }
 
     fn succeeded(&self, started: Instant) {
@@ -370,7 +381,6 @@ enum Route<'a> {
 }
 
 /// What the server said last time, kept for reconnecting without SSH.
-#[derive(Debug)]
 struct Ticket {
     /// The host it was said for.
     target: Target,
@@ -398,7 +408,7 @@ impl Ticket {
 }
 
 /// One host's QUIC, as its connection's reconnects see it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct QuicClient {
     /// The key this client connects with, made the first time it is.
     identity: Option<Identity>,
@@ -413,6 +423,14 @@ pub(crate) struct QuicClient {
     /// The connection the last connect made, while it lasts, and the host
     /// it went to.
     dialed: Option<(Dialed, Target)>,
+}
+
+impl std::fmt::Debug for QuicClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicClient")
+            .field("connected", &self.dialed.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) enum Redial<S> {
@@ -498,16 +516,14 @@ impl QuicClient {
         match closed_with {
             Some(thinkterm_quic::CLOSE_TURNED_OFF) => {
                 self.ticket = None;
-                target.failed(&anyhow::anyhow!("the host stopped taking QUIC"));
+                target.failed("server stopped accepting QUIC");
             }
             Some(thinkterm_quic::CLOSE_GOING_AWAY | thinkterm_quic::CLOSE_REFUSED) => {
                 self.ticket = None;
             }
             _ if matches!(session, MuxSession::Failed) => {
                 self.ticket = None;
-                target.failed(&anyhow::anyhow!(
-                    "the mux session over it ended before it got going"
-                ));
+                target.failed("mux session failed to start");
             }
             _ => {
                 if let Some(ticket) = &mut self.ticket {
@@ -549,7 +565,7 @@ impl QuicClient {
         };
         // Said for another host, or past the time the server keeps the
         // key: no good.
-        if ticket.target != *target
+        if !ticket.target.same_host_as(target)
             || ticket
                 .good_until
                 .is_some_and(|until| SystemTime::now() >= until)
@@ -558,6 +574,7 @@ impl QuicClient {
             return Redial::AskOverSsh;
         }
         let head_start = ticket.head_start();
+        let log = target.log;
         let dialing = {
             let identity = identity.clone();
             let server_key = ticket.server_key.clone();
@@ -570,17 +587,13 @@ impl QuicClient {
                     let route = target.route(&addresses)?;
                     smol::block_on(open(&identity, &server_key, route, deadline))
                 },
-                |late| match late {
+                move |late| match late {
                     Ok((_, dialed)) => {
-                        log::info!(
-                            "QUIC: back at {} without SSH only once signed in over SSH; \
-                             closing it",
-                            dialed.remote_address()
-                        );
+                        log::info!("{log}: closing late reconnect after SSH sign-in");
                         dialed.close();
                     }
                     Err(err) => {
-                        log::info!("QUIC: no answer reconnecting without SSH: {err:#}")
+                        log::info!("{log}: late reconnect failed: {}", failure_kind(&err))
                     }
                 },
             )
@@ -588,39 +601,31 @@ impl QuicClient {
         let sign_in = self.unattended.then_some(sign_in);
         match smol::block_on(race(&dialing, head_start, sign_in)) {
             Raced::Quic((stream, dialed)) => {
-                log::info!("QUIC: back at {} without SSH", dialed.remote_address());
+                log.connected("reconnected without SSH", dialed.rtt());
                 self.connected(target, &dialed);
                 Redial::Connected(stream, dialed)
             }
             Raced::Other(signed_in, failed) => {
                 match failed {
-                    Some(err) => self.redial_failed(&err),
+                    Some(err) => self.redial_failed(log, &err),
                     None => log::info!(
-                        "QUIC: signed in over SSH beside a reconnect without it, which had not \
-                         connected {head_start:?} after setting out"
+                        "{log}: SSH signed in first after a {head_start:?} head start"
                     ),
                 }
                 Redial::SignedIn(signed_in)
             }
             Raced::Neither(err, _) => {
-                self.redial_failed(&err);
+                self.redial_failed(log, &err);
                 Redial::AskOverSsh
             }
         }
     }
 
-    fn redial_failed(&mut self, err: &anyhow::Error) {
+    fn redial_failed(&mut self, log: ConnectionLog, err: &anyhow::Error) {
+        log::info!("{log}: reconnect failed: {}; trying SSH", failure_kind(err));
         if thinkterm_quic::refused(err) {
             // Restarted, or forgot the key: SSH asks again.
-            log::info!("QUIC: turned away reconnecting without SSH: {err:#}");
             self.ticket = None;
-        } else {
-            // Nothing answered: the network may not be up yet, the server
-            // may have gone away without a word, or UDP may not get
-            // through. Signed in over SSH, the server is asked again, and
-            // whatever it says is dialed (`over_ssh`). Kept meanwhile, for
-            // a sign-in that does not get through either.
-            log::info!("QUIC: no answer reconnecting without SSH: {err:#}");
         }
     }
 
@@ -653,18 +658,19 @@ impl QuicClient {
     {
         // Whatever the server said before, it is asked again.
         self.ticket = None;
+        let log = target.log;
         let asked = match self.ask(sess, command) {
             Ok(asked) => asked,
             Err(err) => {
                 if err.chain().any(|cause| cause.is::<NoMuxServer>()) {
                     // A reconnect after the server stopped: SSH finds the
                     // same, starts one in the end, and QUIC is asked of it.
-                    log::info!("QUIC: {err:#}; staying on SSH");
-                } else {
-                    target.failed(&err);
-                }
-                if err.is::<ExecTimedOut>() {
+                    log::info!("{log}: mux server unavailable; staying on SSH");
+                } else if err.is::<ExecTimedOut>() {
+                    target.failed("SSH channel timed out");
                     return Err(ExecTimedOut);
+                } else {
+                    target.failed("QUIC credentials unavailable");
                 }
                 return Ok(OverSsh::Neither);
             }
@@ -689,19 +695,16 @@ impl QuicClient {
                 },
                 move |late| match late {
                     Ok(((_, dialed), _)) => {
-                        log::info!(
-                            "QUIC: connected at {} only once SSH had; closing it",
-                            dialed.remote_address()
-                        );
+                        log::info!("{log}: closing late connection after SSH proxy started");
                         dialed.close();
                     }
-                    Err(err) => left.failed(&err),
+                    Err(err) => left.failed(failure_kind(&err)),
                 },
             )
         };
         match smol::block_on(race(&dialing, HEAD_START, Some(ssh_way))) {
             Raced::Quic(((stream, dialed), addresses)) => {
-                log::info!("QUIC: connected at {}", dialed.remote_address());
+                log.connected("connected", dialed.rtt());
                 // The one that answered first, then the rest.
                 let mut kept = vec![dialed.remote_address()];
                 kept.extend(
@@ -722,16 +725,15 @@ impl QuicClient {
             }
             Raced::Other(way, failed) => {
                 match failed {
-                    Some(err) => target.failed(&err),
+                    Some(err) => target.failed(failure_kind(&err)),
                     None => log::info!(
-                        "QUIC: not connected {HEAD_START:?} after setting out, and the SSH \
-                         proxy started first; staying on SSH"
+                        "{log}: SSH proxy started first after a {HEAD_START:?} head start"
                     ),
                 }
                 Ok(OverSsh::Ssh(way))
             }
             Raced::Neither(err, proxy_error) => {
-                target.failed(&err);
+                target.failed(failure_kind(&err));
                 if proxy_error.is_some_and(|why| why.is::<ExecTimedOut>()) {
                     return Err(ExecTimedOut);
                 }
@@ -837,7 +839,7 @@ impl<Q: Send + 'static> Dialing<Q> {
             });
         if let Err(err) = started {
             // The channel closed with it: `ended` says so.
-            log::warn!("QUIC: could not start {name}: {err:#}");
+            log::warn!("QUIC: could not start dial worker: {}", err.kind());
         }
         Self {
             deadline,
@@ -858,7 +860,7 @@ impl<Q: Send + 'static> Dialing<Q> {
             Either::Left((Err(_), _)) => Err(anyhow::anyhow!("QUIC: the dial did not run")),
             Either::Right(_) => {
                 self.timed_out.store(true, Ordering::Release);
-                anyhow::bail!("QUIC: no answer before the dial deadline")
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
             }
         }
     }
@@ -918,13 +920,19 @@ where
         Either::Left((Err(err), other)) => match other.await {
             Ok(there) => Raced::Other(there, Some(err)),
             Err(why) => {
-                log::info!("QUIC failed, and so did the way over SSH beside it: {why:#}");
+                log::info!(
+                    "QUIC and parallel SSH connection failed: {}",
+                    failure_kind(&why)
+                );
                 Raced::Neither(err, Some(why))
             }
         },
         Either::Right((Ok(there), _)) => Raced::Other(there, None),
         Either::Right((Err(why), dial)) => {
-            log::info!("the way over SSH beside QUIC failed: {why:#}");
+            log::info!(
+                "QUIC: parallel SSH connection failed: {}",
+                failure_kind(&why)
+            );
             match dial.await {
                 Ok(connected) => Raced::Quic(connected),
                 Err(err) => Raced::Neither(err, Some(why)),
@@ -974,7 +982,10 @@ async fn open(
     deadline: Instant,
 ) -> anyhow::Result<(QuicStream, Dialed)> {
     let timeout = deadline.saturating_duration_since(Instant::now());
-    anyhow::ensure!(!timeout.is_zero(), "QUIC: dial deadline expired");
+    anyhow::ensure!(
+        !timeout.is_zero(),
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    );
     let dialed = match route {
         Route::System(addresses) => {
             thinkterm_quic::dial(identity, server_key, addresses, timeout).await?
@@ -986,7 +997,7 @@ async fn open(
                 })?;
             anyhow::ensure!(
                 Instant::now() < deadline,
-                "QUIC: tailnet dial deadline expired"
+                std::io::Error::from(std::io::ErrorKind::TimedOut)
             );
             let relay = thinkterm_quic::Relay::start(carrier.into(), local, Some(at))
                 .context("relaying QUIC through the tailnet")?;
@@ -1005,7 +1016,7 @@ async fn open(
     let stream = smol::future::or(dialed.open_stream(), async {
         smol::Timer::at(deadline).await;
         dialed.close();
-        anyhow::bail!("QUIC: no mux stream within {timeout:.1?}")
+        Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
     })
     .await?;
     Ok((stream, dialed))
@@ -1098,10 +1109,9 @@ async fn kept_session_failed(
 
 /// Runs `command` over `sess` and reads the answer it prints.
 ///
-/// Nothing here waits on the host past [`CREDS_TIMEOUT`]: the answer is
-/// what it printed; how it exited and its error output are only looked at
-/// for saying why there is none. Our ends of the channel close as this
-/// returns, which ends it if the command has not.
+/// Nothing here waits on the host past [`CREDS_TIMEOUT`]. Only the
+/// response and exit status matter. Drain stderr without keeping text
+/// that could include commands or paths on the host.
 fn fetch_creds(
     sess: &wezterm_ssh::Session,
     command: &str,
@@ -1122,12 +1132,9 @@ fn fetch_creds(
     let _stdin = exec.stdin;
     let mut child = exec.child;
     let mut stdout = exec.stdout;
-    let mut stderr = exec.stderr;
-    let (said_tx, said_rx) = std::sync::mpsc::channel();
+    let mut stderr = exec.stderr.take(CREDS_MAX as u64);
     std::thread::spawn(move || {
-        let mut said = Vec::new();
-        let _ = (&mut stderr).take(CREDS_MAX as u64).read_to_end(&mut said);
-        let _ = said_tx.send(String::from_utf8_lossy(&said).trim().to_string());
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
     });
     let output = match read_bytes_until_closed_by(&mut stdout, deadline, CREDS_MAX) {
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => return Err(timed_out().into()),
@@ -1139,13 +1146,6 @@ fn fetch_creds(
             other => anyhow::bail!("the host answered for QUIC with {}", other.pdu_name()),
         },
         Err(_) => {
-            let said = match said_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(said) => said,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out().into()),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => String::new(),
-            };
             // Its output has ended, so it has too, or is about to: the
             // status comes with the channel's end.
             let status = smol::block_on(smol::future::or(
@@ -1155,21 +1155,10 @@ fn fetch_creds(
                     Err(timed_out())
                 },
             ))?;
-            let why = format!(
-                "the host's ThinkTerm did not let QUIC in{}",
-                if said.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {said}")
-                }
-            );
-            Err(
-                if status.is_some_and(|status| status.exit_code() == CLI_SERVER_UNREACHABLE) {
-                    anyhow::Error::new(NoMuxServer).context(why)
-                } else {
-                    anyhow::anyhow!(why)
-                },
-            )
+            if status.is_some_and(|status| status.exit_code() == CLI_SERVER_UNREACHABLE) {
+                return Err(NoMuxServer.into());
+            }
+            anyhow::bail!("QUIC credentials unavailable")
         }
     }
 }
@@ -1234,6 +1223,7 @@ mod tests {
     /// the whole process.
     fn target_for(test: &str) -> Target {
         Target {
+            log: ConnectionLog::begin(),
             id: format!("{test}@box.example:22"),
             hosts: vec!["box.example".into()],
             family: Family::Any,
@@ -1323,9 +1313,12 @@ mod tests {
     #[test]
     fn the_tailnet_and_the_systems_network_wait_and_keep_tickets_apart() {
         let straight = target_for("apart");
+        let again = target_for("apart");
+        assert_ne!(straight.log.to_string(), again.log.to_string());
+        assert!(straight.same_host_as(&again));
         let through = tailnet_target_for("apart");
-        assert_ne!(straight, through);
-        through.failed(&anyhow::anyhow!("no"));
+        assert!(!straight.same_host_as(&through));
+        through.failed("no");
         assert!(!through.may_try());
         assert!(straight.may_try());
         through.succeeded(Instant::now() + BACKOFF_FIRST);
@@ -1663,7 +1656,7 @@ mod tests {
         let mut hosts = Vec::new();
         let start = Instant::now();
         assert!(may_try_at(&hosts, "a", start));
-        assert_eq!(note_failure(&mut hosts, "a", start), BACKOFF_FIRST);
+        assert_eq!(note_failure(&mut hosts, "a", start), (BACKOFF_FIRST, 1));
         assert!(!may_try_at(&hosts, "a", start));
         // Another host is not held up.
         assert!(may_try_at(&hosts, "b", start));
@@ -1671,12 +1664,12 @@ mod tests {
         let minute = Duration::from_secs(60);
         assert_eq!(
             note_failure(&mut hosts, "a", start + minute),
-            BACKOFF_FIRST - minute
+            (BACKOFF_FIRST - minute, 1)
         );
         // Once the wait is over, the next failure waits twice as long ...
         let mut now = start + BACKOFF_FIRST;
         assert!(may_try_at(&hosts, "a", now));
-        assert_eq!(note_failure(&mut hosts, "a", now), BACKOFF_FIRST * 2);
+        assert_eq!(note_failure(&mut hosts, "a", now), (BACKOFF_FIRST * 2, 2));
         // ... up to the most.
         for _ in 0..16 {
             now += BACKOFF_MOST;
@@ -1707,7 +1700,7 @@ mod tests {
     fn every_connection_to_a_host_waits_once_quic_failed_for_it() {
         let target = target_for("shared-wait");
         assert!(target.may_try());
-        target.failed(&anyhow::anyhow!("no"));
+        target.failed("no");
         // Another connection's own, made from the same host's config.
         assert!(!target.clone().may_try());
         assert!(target_for("shared-wait-elsewhere").may_try());
@@ -2407,7 +2400,7 @@ mod tests {
             let Redial::Connected(_stream, _dialed) = redial(&mut quic, &target) else {
                 panic!("expected to open a QUIC stream");
             };
-            target.failed(&anyhow::anyhow!("attach timed out"));
+            target.failed("attach timed out");
             quic.connection_ended(outcome);
             assert!(!target.may_try());
             target.succeeded(Instant::now() + BACKOFF_FIRST);

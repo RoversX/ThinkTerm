@@ -208,8 +208,8 @@ that one, it cannot open a listener that the rest of the network can reach.
 
 ## What it keeps
 
-Everything is in memory, on both ends. Neither private key is written
-anywhere.
+Both ends keep their QUIC keys and reconnect state in memory. Neither
+private key is written anywhere.
 
 The host's mux server keeps each key it let in while a connection made with
 it is open, and for 24 hours after the last one closed, at most 64 keys.
@@ -253,6 +253,22 @@ backend sends none: that backend has no keepalive.
 A mux server that stops, or hands its sessions to a newer one when ThinkTerm
 is updated, tells its QUIC desktops so. They come back through SSH at once,
 to whichever server is there then.
+
+## Connection logs
+
+Each connection attempt has a temporary number such as `QUIC #3`. The
+client and server assign their own numbers independently. A reconnect
+gets a new one, and the count starts over when the process restarts.
+
+QUIC diagnostics keep timings, round-trip estimates, failure categories,
+retry counts, backoff and SSH fallback events. They omit login names,
+addresses, ports, keys, command lines and remote error output. To look
+into a problem, set `WEZTERM_LOG=debug` where ThinkTerm and its mux server
+start: the debug lines then say what went wrong in full, addresses and
+remote error output included. A phone never keeps debug lines. The SSH
+session used to request QUIC credentials skips native packet tracing. The
+connection window can still show the host and the key it asks you to
+verify.
 
 ## On the phone
 

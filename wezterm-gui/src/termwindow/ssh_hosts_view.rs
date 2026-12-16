@@ -1952,8 +1952,8 @@ impl SshHostsView {
                 // From what it shows, which the configuration decides while
                 // the switch is untouched.
                 let on = !wezterm_client::quic_way::over_tailnet();
-                if let Err(err) = crate::native_settings::save_quic_over_tailnet(on) {
-                    log::warn!("failed to save the switch for QUIC through the tailnet: {err:#}");
+                if crate::native_settings::save_quic_over_tailnet(on).is_err() {
+                    log::warn!("failed to save the switch for QUIC through the tailnet");
                 }
                 ContentViewResponse::Redraw
             }

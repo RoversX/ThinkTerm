@@ -246,16 +246,8 @@ impl std::fmt::Debug for StoredPasswords {
         let redacted = |password: &Option<String>| password.as_ref().map(|_| "<redacted>");
         f.debug_struct("StoredPasswords")
             .field("host", &redacted(&self.host))
-            .field("way", &self.way)
-            .field(
-                "jumps",
-                &self
-                    .jumps
-                    .iter()
-                    .map(|jump| (jump.route.as_str(), redacted(&jump.password)))
-                    .collect::<Vec<_>>(),
-            )
-            .finish()
+            .field("jump_count", &self.jumps.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -316,11 +308,7 @@ impl StoredPasswords {
             return self;
         }
         if self.host.is_some() || self.jumps.iter().any(|jump| jump.password.is_some()) {
-            log::warn!(
-                "not answering any prompt with a stored password: {} is reached \
-                 another way than when they were given",
-                resolved_endpoint(config)
-            );
+            log::warn!("SSH route changed; not answering prompts with stored passwords");
         }
         Self::default()
     }
@@ -751,7 +739,7 @@ pub fn ssh_domain_to_ssh_config(ssh_dom: &SshDomain) -> anyhow::Result<ConfigMap
     };
     let config = dialing_config(ssh_dom, backend)?;
     if let Some("true") = config.get("wezterm_ssh_verbose").map(|s| s.as_str()) {
-        log::info!("Using ssh config: {config:#?}");
+        log::info!("using SSH backend {backend}");
     }
     Ok(config)
 }

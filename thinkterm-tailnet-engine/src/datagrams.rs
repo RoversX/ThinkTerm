@@ -186,8 +186,8 @@ pub async fn carry(
                 let (to, datagram, used) = match decode_frame(&buf[start..]) {
                     Ok(Some(frame)) => frame,
                     Ok(None) => break,
-                    Err(err) => {
-                        log::warn!("tailnet: datagrams from another process: {err}");
+                    Err(_) => {
+                        log::warn!("tailnet: invalid datagram frame from another process");
                         return;
                     }
                 };
@@ -197,8 +197,8 @@ pub async fn carry(
                         // That one could not go -- to an address of the
                         // other family, say -- as on any network.
                         Err(tailscale::netstack::Error::BadRequest(_)) => {}
-                        Err(err) => {
-                            log::debug!("tailnet: sending a datagram to {to}: {err}");
+                        Err(_) => {
+                            log::debug!("tailnet: datagram send failed");
                             return;
                         }
                     }
@@ -213,8 +213,8 @@ pub async fn carry(
         loop {
             let (from, datagram) = match socket.recv_from_bytes().await {
                 Ok(received) => received,
-                Err(err) => {
-                    log::debug!("tailnet: receiving datagrams: {err}");
+                Err(_) => {
+                    log::debug!("tailnet: datagram receive failed");
                     return;
                 }
             };

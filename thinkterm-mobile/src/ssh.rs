@@ -23,10 +23,11 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use thinkterm_quic::diagnostics::failure_kind;
 use thinkterm_tab_icons::WireCatalog;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Auth {
     /// An OpenSSH private key file on disk (the probe's throwaway key).
     KeyPath(String),
@@ -38,7 +39,7 @@ pub enum Auth {
     Password(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SshParams {
     pub request_id: String,
     pub host: String,
@@ -66,7 +67,7 @@ pub struct SshParams {
 /// is signed in to with its own login, its key held to its own pin, and
 /// the session to the host runs end to end through a channel on it. It
 /// passes the host's bytes along, encrypted, and sees none of them.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JumpParams {
     pub host: String,
     pub port: u16,
@@ -76,6 +77,26 @@ pub struct JumpParams {
     pub auth: Auth,
     /// Its key's fingerprint seen last time (`SHA256:...`), if any.
     pub known_host: Option<String>,
+}
+
+// Connection setup can run alongside a QUIC reconnect. No credentials,
+// commands, key fingerprints or host names in a debug dump of either.
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Auth(..)")
+    }
+}
+
+impl std::fmt::Debug for SshParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshParams").field("quic", &self.quic).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for JumpParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JumpParams").finish_non_exhaustive()
+    }
 }
 
 pub enum Out {
@@ -1460,7 +1481,7 @@ async fn tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
             // small writes: each goes out at once instead of waiting for the
             // one before it to be acknowledged (Nagle's algorithm).
             if let Err(err) = stream.set_nodelay(true) {
-                log::warn!("turning off Nagle's algorithm for {host}:{port}: {err}");
+                log::warn!("SSH: could not set TCP_NODELAY: {}", err.kind());
             }
             Ok(stream)
         }
@@ -1990,7 +2011,7 @@ async fn run(
                     // stays on SSH, as on a first connection: the tailnet
                     // may have come up since QUIC last carried it.
                     Ok(done) if done.way != Way::System => {
-                        log::info!("QUIC: signed in through the app's tailnet; staying on SSH");
+                        log::info!("{}: signed in through the app's tailnet; staying on SSH", target.log);
                         target.asked_again();
                         signed = Some(Ok(done));
                         break None;
@@ -1998,7 +2019,7 @@ async fn run(
                     done => signed = Some(done),
                 },
                 () = &mut head_start, if matches!(signed, Some(Ok(_))) => {
-                    log::info!("QUIC: signed in over SSH beside a reconnect without it, which had not connected {wait:?} after setting out");
+                    log::info!("{}: SSH signed in first after a {wait:?} head start", target.log);
                     break None;
                 }
             }
@@ -2105,9 +2126,11 @@ async fn over_ssh(
         Ok(asked) => asked,
         Err(err) => {
             if crate::quic::no_mux_server(&err) {
-                log::info!("QUIC: {err:#}; staying on SSH");
+                log::info!("{}: mux server unavailable; staying on SSH", target.log);
+            } else if timed_out(&err) {
+                target.failed("SSH channel timed out");
             } else {
-                target.failed(&err);
+                target.failed("QUIC credentials unavailable");
             }
             return Ok(Took::Proxy(start_proxy(channel, command).await?));
         }
@@ -2131,7 +2154,7 @@ async fn over_ssh(
         dialed = &mut dial => match dialed {
             Ok(Ok(carried)) => Raced::Quic(carried),
             Ok(Err(err)) => Raced::QuicFailed(err),
-            Err(err) => Raced::QuicFailed(anyhow!("the QUIC dial ended: {err}")),
+            Err(_) => Raced::QuicFailed(anyhow!("the QUIC dial ended")),
         },
         started = &mut proxy => Raced::Proxy(started),
     };
@@ -2139,19 +2162,23 @@ async fn over_ssh(
         Raced::Quic(carried) => Ok(Took::Quic(carried)),
         // SSH carries it, at once.
         Raced::QuicFailed(err) => {
-            target.failed(&err);
+            target.failed(failure_kind(&err));
             now.notify_one();
             Ok(Took::Proxy(proxy.await?))
         }
         Raced::Proxy(Ok(first)) => {
-            log::info!("QUIC: not connected {:?} after setting out, and the SSH proxy started first; staying on SSH", crate::quic::HEAD_START);
+            log::info!(
+                "{}: SSH proxy started first after a {:?} head start",
+                target.log,
+                crate::quic::HEAD_START
+            );
             tokio::spawn(async move {
                 match dial.await {
                     Ok(Ok(carried)) => {
-                        log::info!("QUIC: connected at {} only once SSH had; closing it", carried.dialed.remote_address());
+                        log::info!("{}: closing late connection after SSH proxy started", target.log);
                         crate::quic::let_go(&carried);
                     }
-                    Ok(Err(err)) => target.failed(&err),
+                    Ok(Err(err)) => target.failed(failure_kind(&err)),
                     Err(_) => {}
                 }
             });
@@ -2161,7 +2188,7 @@ async fn over_ssh(
         Raced::Proxy(Err(why)) => match dial.await {
             Ok(Ok(carried)) => Ok(Took::Quic(carried)),
             Ok(Err(err)) => {
-                target.failed(&err);
+                target.failed(failure_kind(&err));
                 Err(why)
             }
             Err(_) => Err(why),
@@ -2171,8 +2198,7 @@ async fn over_ssh(
 
 /// Asks the host's mux server, through its CLI at `cli` over `session`, to
 /// let `identity` in over QUIC, within `CREDS_TIMEOUT`: what it answered,
-/// checked. Its error output and how it exited are looked at only for
-/// saying why there is no answer.
+/// checked. Discard stderr: it can contain user names, paths and commands.
 async fn quic_creds(
     session: &client::Handle<HostKeyCheck>,
     cli: &str,
@@ -2182,34 +2208,23 @@ async fn quic_creds(
     let mut channel = bounded("opening a channel for QUIC", session.channel_open_session()).await?;
     let read = async {
         bounded("asking for QUIC", channel.exec(true, command)).await?;
-        let (mut out, mut err, mut status) = (Vec::new(), String::new(), None);
+        let (mut out, mut status) = (Vec::new(), None);
         loop {
             match channel.wait().await {
                 Some(ChannelMsg::Data { data }) => {
                     out.extend_from_slice(&data);
                     anyhow::ensure!(out.len() <= crate::quic::CREDS_MAX, "the host said more than a QUIC answer");
                 }
-                Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    err.push_str(&String::from_utf8_lossy(&data));
-                    if err.len() > crate::quic::CREDS_MAX {
-                        let mut cut = err.len() - crate::quic::CREDS_MAX;
-                        while !err.is_char_boundary(cut) {
-                            cut += 1;
-                        }
-                        err.drain(..cut);
-                    }
-                }
                 Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
                 Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             }
         }
-        let said = err.lines().map(str::trim).filter(|line| !line.is_empty()).last().unwrap_or("");
-        crate::quic::read_creds(&out, said, status)
+        crate::quic::read_creds(&out, status)
     };
     let asked = match tokio::time::timeout(crate::quic::CREDS_TIMEOUT, read).await {
         Ok(asked) => asked,
-        Err(_) => Err(anyhow!("asking for QUIC timed out")),
+        Err(_) => Err(anyhow::Error::new(TimedOut("asking for QUIC"))),
     };
     // Its end, whether it ended by itself or not.
     let _ = channel.close().await;
@@ -2273,6 +2288,27 @@ async fn carry<'a>(
 ) -> Result<String> {
     // The SSH session beside the protocol, as the channels see it, and
     // the sign-in under way for it.
+    let quic_log = match &carrier {
+        Carrier::Quic(carried) => Some(carried.target.log),
+        Carrier::Ssh(..) => None,
+    };
+    let side_failure = |err: &anyhow::Error| {
+        let permanent = fails_again(err);
+        if let Some(log) = quic_log {
+            let reason = if permanent {
+                "authentication failed"
+            } else if timed_out(err) {
+                "timed out"
+            } else {
+                failure_kind(err)
+            };
+            log::info!("{log}: parallel SSH sign-in failed: {reason}");
+        }
+        Beside::Down {
+            why: format!("the SSH session beside QUIC: {err:#}"),
+            on_demand: !permanent,
+        }
+    };
     let mut signing: Option<SigningIn<'a>> = None;
     let start = match side {
         SideStart::Up(session) => Beside::Up(Rc::new(session)),
@@ -2280,13 +2316,7 @@ async fn carry<'a>(
             signing = Some(sign_in);
             Beside::Coming
         }
-        SideStart::Failed(err) => {
-            log::info!("QUIC: signing in over SSH beside it failed: {err:#}");
-            Beside::Down {
-                why: format!("the SSH session beside QUIC: {err:#}"),
-                on_demand: !fails_again(&err),
-            }
-        }
+        SideStart::Failed(err) => side_failure(&err),
     };
     // When the session beside it last came up.
     let mut side_up_at = matches!(start, Beside::Up(_)).then(tokio::time::Instant::now);
@@ -2492,8 +2522,13 @@ async fn carry<'a>(
     // lost soon after they came up, as on a host that drops each new one:
     // after the second such loss in a row, once a channel asks for it.
     let mut quick_losses = 0u32;
-    let mut lose_side = |why: &str, up_at: Option<tokio::time::Instant>, signing: &mut Option<SigningIn<'a>>, signed_in_at: &mut tokio::time::Instant| {
-        log::info!("QUIC: {why}");
+    let mut lose_side = |why: &'static str,
+                         up_at: Option<tokio::time::Instant>,
+                         signing: &mut Option<SigningIn<'a>>,
+                         signed_in_at: &mut tokio::time::Instant| {
+        if let Some(log) = quic_log {
+            log::info!("{log}: {why}");
+        }
         quick_losses = match up_at.is_some_and(|at| at.elapsed() >= SIDE_RETRY) {
             true => 0,
             false => quick_losses.saturating_add(1),
@@ -2611,7 +2646,9 @@ async fn carry<'a>(
                 signing = None;
                 match done {
                     Ok(done) => {
-                        log::info!("QUIC: signed in over SSH beside it");
+                        if let Some(log) = quic_log {
+                            log::info!("{log}: parallel SSH signed in");
+                        }
                         // Through the app's tailnet now: the host's next
                         // connection stays on SSH, as a first one would.
                         if done.way != Way::System {
@@ -2634,7 +2671,9 @@ async fn carry<'a>(
                     // back without SSH either, so the next connection signs
                     // in first and stops at the key, as one over SSH does.
                     Err(err) if key_refused(&err) => {
-                        log::info!("QUIC: signing in over SSH beside it failed over the host's key: {err:#}");
+                        if let Some(log) = quic_log {
+                            log::info!("{log}: SSH host key rejected");
+                        }
                         if let Some((_, target, _)) = quic.as_ref() {
                             target.asked_again();
                         }
@@ -2642,11 +2681,7 @@ async fn carry<'a>(
                         break Err(err);
                     }
                     Err(err) => {
-                        log::info!("QUIC: signing in over SSH beside it failed: {err:#}");
-                        side_tx.send_replace(Beside::Down {
-                            why: format!("the SSH session beside QUIC: {err:#}"),
-                            on_demand: !fails_again(&err),
-                        });
+                        side_tx.send_replace(side_failure(&err));
                     }
                 }
             }

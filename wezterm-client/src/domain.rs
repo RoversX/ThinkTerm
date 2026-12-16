@@ -113,6 +113,16 @@ impl<T: Clone> RemoteMirror<T> {
 #[error("mux attachment request did not complete within {0:?}")]
 pub(crate) struct AttachTimeout(Duration);
 
+// Attach errors may include a domain name or the server's own text.
+// Show those to the connection UI only.
+fn attach_failure(err: &anyhow::Error) -> &'static str {
+    if err.is::<AttachTimeout>() {
+        "request timed out"
+    } else {
+        thinkterm_quic::diagnostics::failure_kind(err)
+    }
+}
+
 async fn with_attach_timeout<T>(
     operation: impl Future<Output = anyhow::Result<T>>,
     timeout: Duration,
@@ -3296,13 +3306,11 @@ impl ClientDomain {
 
     pub fn process_remote_access_state(&self, state: codec::FrontendAccessState) {
         log::debug!(
-            "frontend access from {}: mode={:?} owner={:?} generation={} (this client: {:?})",
-            self.config.name(),
+            "domain {}: frontend access mode={:?} owned={} generation={}",
+            self.local_domain_id,
             state.mode,
-            state.owner.as_ref().map(|owner| (owner.hostname.as_str(), owner.pid, owner.id)),
+            state.owner.is_some(),
             state.generation,
-            self.inner()
-                .map(|inner| (inner.client.client_id.pid, inner.client.client_id.id))
         );
         let Some(inner) = self.inner() else {
             self.early_remote_state.lock().unwrap().access = Some(state);
@@ -3477,11 +3485,8 @@ impl ClientDomain {
         let host_replaced = server_replaced && client.is_local_session_host();
         if host_replaced {
             log::warn!(
-                "session server {} was replaced ({:?} -> {}); its terminals are gone, \
+                "session server for domain {domain_id} was replaced; its terminals are gone, \
                  the visible Space is rebuilt from the local layout store",
-                client.config.name(),
-                prior_server_id,
-                server.server_id
             );
             inner.forget_dead_runtime_bindings();
         }
@@ -3489,9 +3494,7 @@ impl ClientDomain {
         if server_replaced && !host_replaced {
             inner.remember_recovery_targets(&recovery_targets);
             log::info!(
-                "mux runtime changed from {:?} to {}; restoring {} visible workspaces",
-                prior_server_id,
-                server.server_id,
+                "domain {domain_id}: mux runtime changed; restoring {} visible workspaces",
                 recovery_targets.len()
             );
             let mut used_fallback = false;
@@ -3756,9 +3759,8 @@ impl ClientDomain {
         // we were offline, it remains the owner.
         let reported = inner.reported_viewports_for_live_tabs();
         log::debug!(
-            "re-reporting {} viewports after reconnecting to {} (live tabs {})",
+            "re-reporting {} viewports after reconnecting to domain {domain_id} (live tabs {})",
             reported.len(),
-            client.config.name(),
             inner.remote_to_local_tab.lock().unwrap().len()
         );
         // A recorded viewport can be out of date: a pane it names may
@@ -3991,8 +3993,9 @@ impl ClientDomain {
             if mux::agent_status::detection_enabled() {
                 if let Err(err) = self.fetch_agent_statuses().await {
                     log::warn!(
-                        "failed to refresh agent statuses from {}: {err:#}",
-                        self.config.name()
+                        "domain {}: agent status refresh failed: {}",
+                        self.local_domain_id,
+                        attach_failure(&err)
                     );
                 }
             }
@@ -4000,8 +4003,9 @@ impl ClientDomain {
             if mux::foreground_program::enabled() {
                 if let Err(err) = self.fetch_foreground_programs().await {
                     log::warn!(
-                        "failed to refresh foreground programs from {}: {err:#}",
-                        self.config.name()
+                        "domain {}: foreground program refresh failed: {}",
+                        self.local_domain_id,
+                        attach_failure(&err)
                     );
                 }
             }
@@ -4639,9 +4643,9 @@ impl ClientDomain {
         // them below.
         inner.expire_stale_mappings();
         log::debug!(
-            "domain {}: ListPanes result {:#?}",
+            "domain {}: ListPanes returned {} tabs",
             inner.local_domain_id,
-            panes
+            panes.tabs.len()
         );
 
         // "Mark" the current set of known remote ids, so that we can "Sweep"
@@ -4768,7 +4772,6 @@ impl ClientDomain {
 
                 tab.set_title(tab_title);
 
-                log::debug!("domain: {} tree: {:#?}", inner.local_domain_id, tabroot);
                 let mut workspace = None;
                 // The local window is the geometry authority only while
                 // this client holds the tab; a follower draws whatever
@@ -4831,9 +4834,9 @@ impl ClientDomain {
                             entry.alt_screen,
                         ));
                         log::debug!(
-                            "domain: {} attaching to remote pane {:?} -> local pane_id {}",
+                            "domain: {} attaching to remote pane {} -> local pane_id {}",
                             inner.local_domain_id,
-                            entry,
+                            entry.pane_id,
                             pane.pane_id()
                         );
                         mux.add_pane(&pane).expect("failed to add pane to mux");
@@ -4886,10 +4889,9 @@ impl ClientDomain {
                     {
                         if mux.get_window(local_window_id).is_some() {
                             log::info!(
-                                "rebinding fresh remote window {} into local window {} for {}",
+                                "rebinding fresh remote window {} into local window {}",
                                 remote_window_id,
-                                local_window_id,
-                                workspace_name
+                                local_window_id
                             );
                             inner.record_remote_to_local_window_mapping(
                                 remote_window_id,
@@ -4934,11 +4936,7 @@ impl ClientDomain {
                         continue;
                     }
                 }
-                log::info!(
-                    "making new local window for remote {} in workspace {:?}",
-                    remote_window_id,
-                    workspace
-                );
+                log::info!("making new local window for remote {remote_window_id}");
                 let position = None;
                 let local_window_id = mux.new_empty_window_for_domain(
                     workspace.take(),
@@ -7181,8 +7179,8 @@ impl ClientDomain {
             // closing its progress tab. Keep the transport from outliving
             // the UI that was supposed to host it.
             log::info!(
-                "detaching {} because its connection UI was abandoned",
-                self.domain_name()
+                "detaching domain {} because its connection UI was abandoned",
+                self.local_domain_id
             );
             self.perform_detach();
         }
@@ -7566,8 +7564,9 @@ impl ClientDomain {
             with_attach_timeout(self.fetch_thinkterm_tree(), Duration::from_secs(30)).await
         {
             log::warn!(
-                "failed to fetch the ThinkTerm tree from {}: {err:#}",
-                self.config.name()
+                "domain {}: failed to fetch the ThinkTerm tree: {}",
+                self.local_domain_id,
+                attach_failure(&err)
             );
         }
         // Before the attach returns, so a window opened on these mirrors
@@ -7579,8 +7578,9 @@ impl ClientDomain {
         .await
         {
             log::warn!(
-                "failed to select the active tabs of {}: {err:#}",
-                self.config.name()
+                "domain {}: failed to select the active tabs: {}",
+                self.local_domain_id,
+                attach_failure(&err)
             );
         }
 
@@ -7591,16 +7591,18 @@ impl ClientDomain {
             with_attach_timeout(self.fetch_agent_statuses(), Duration::from_secs(30)).await
         {
             log::warn!(
-                "failed to fetch agent statuses from {}: {err:#}",
-                self.config.name()
+                "domain {}: failed to fetch agent statuses: {}",
+                self.local_domain_id,
+                attach_failure(&err)
             );
         }
         if let Err(err) =
             with_attach_timeout(self.fetch_foreground_programs(), Duration::from_secs(30)).await
         {
             log::warn!(
-                "failed to fetch foreground programs from {}: {err:#}",
-                self.config.name()
+                "domain {}: failed to fetch foreground programs: {}",
+                self.local_domain_id,
+                attach_failure(&err)
             );
         }
 
