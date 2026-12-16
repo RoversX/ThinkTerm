@@ -102,7 +102,7 @@ for line in sys.stdin:
     if kind == "call":
         op = message["body"].get("op")
         if op == "boom":
-            nope()
+            raise RuntimeError("nope")
         if op == "version":
             body = list(sys.version_info[:2])
         elif op == "env":
@@ -165,8 +165,10 @@ fn a_python_script_runs_on_the_python_found_here() {
     assert_eq!(given["utf8"], "1");
     assert_eq!(given["bytecode"], "1", "no compiled files beside its own");
     assert_eq!(given["id"], "script");
+    // Both as the file system resolves them: Windows' canonical form has
+    // the \\?\ prefix, which Python's getcwd() leaves off.
     assert_eq!(
-        PathBuf::from(given["cwd"].as_str().unwrap()),
+        std::fs::canonicalize(given["cwd"].as_str().unwrap()).unwrap(),
         std::fs::canonicalize(&plugin).unwrap()
     );
     assert_eq!(info(&session, "script").state, State::Running);
@@ -222,10 +224,12 @@ fn what_a_script_raised_is_why_it_stopped_and_is_in_its_logs() {
     let (session, _notices) = session(&host);
     let line = MAIN
         .lines()
-        .position(|line| line.contains("nope()"))
+        .position(|line| line.contains("raise RuntimeError"))
         .unwrap()
         + 1;
-    let raised = format!("NameError: name 'nope' is not defined (main.py, line {line})");
+    // A message of the script's own: what Python adds to its own errors
+    // varies (3.10 and later suggest names, as in ". Did you mean: 'None'?").
+    let raised = format!("RuntimeError: nope (main.py, line {line})");
 
     let why = call(&session, "script", json!({"op": "boom"})).unwrap_err();
     assert!(why.contains(&raised), "{why}");
@@ -246,7 +250,7 @@ fn what_a_script_raised_is_why_it_stopped_and_is_in_its_logs() {
         .iter()
         .any(|line| line == "Traceback (most recent call last):"));
     assert!(
-        logs.lines.last().unwrap().contains("NameError"),
+        logs.lines.last().unwrap().contains("RuntimeError: nope"),
         "{:?}",
         logs.lines
     );

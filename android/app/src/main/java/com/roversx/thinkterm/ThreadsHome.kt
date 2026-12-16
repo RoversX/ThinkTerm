@@ -103,6 +103,8 @@ fun ThreadsHome(
     onOpen: (Host) -> Unit,
     onHosts: () -> Unit,
     onSettings: () -> Unit,
+    /// A connected computer's Server Status, from its menu.
+    onServerStatus: (Host) -> Unit = {},
 ) {
     val context = LocalContext.current
     val entries = listedHosts(context, store)
@@ -123,6 +125,7 @@ fun ThreadsHome(
             onOpen = onOpen,
             onSettings = onSettings,
             onHosts = onHosts,
+            onServerStatus = onServerStatus,
         )
     }
 }

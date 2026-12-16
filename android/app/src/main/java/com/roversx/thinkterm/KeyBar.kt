@@ -89,11 +89,13 @@ fun KeyBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (hardKeyboard) Spacer(Modifier.weight(1f))
+            // Alone, the panel's button is as round as the paperclip's.
             Row(
-                (if (hardKeyboard) Modifier else Modifier.weight(1f))
+                (if (hardKeyboard) Modifier.width(BUTTON_WIDTH) else Modifier.weight(1f))
                     .height(BAR_HEIGHT)
                     .glass(glass, chrome.dark, CircleShape),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = if (hardKeyboard) Arrangement.Center else Arrangement.Start,
             ) {
                 if (!hardKeyboard) Row(
                     Modifier
@@ -111,7 +113,7 @@ fun KeyBar(
                         }
                     }
                 }
-                MoreButton(open = model.panelOpen) {
+                MoreButton(open = model.panelOpen, alone = hardKeyboard) {
                     // Opening the panel puts the keyboard away: the panel is
                     // its stand-in, not a shelf on top of it.
                     if (!model.panelOpen) model.onHideKeyboard?.invoke()
@@ -242,10 +244,11 @@ private fun arrowIcon(label: String): ImageVector? = when (label) {
 }
 
 @Composable
-private fun MoreButton(open: Boolean, onClick: () -> Unit) {
+private fun MoreButton(open: Boolean, alone: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
-            .padding(start = 2.dp, end = 5.dp)
+            // At the keys' end, a little in from it; alone, in the middle.
+            .then(if (alone) Modifier else Modifier.padding(start = 2.dp, end = 5.dp))
             .size(34.dp)
             .clip(CircleShape)
             .background(if (open) LeadBlue else ink.copy(alpha = 0.12f))

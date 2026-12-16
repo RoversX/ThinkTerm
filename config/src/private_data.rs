@@ -25,7 +25,15 @@ pub fn migrate_private_files(from: &Path, to: &Path, files: &[&str]) -> Result<(
             if source.try_exists()? {
                 let target = staging.path().join(name);
                 fs::copy(&source, &target).with_context(|| format!("copy private file {name}"))?;
-                fs::File::open(&target)?.sync_all()?;
+                // Windows flushes a file only through a handle that may write
+                // to it (FlushFileBuffers); unix syncs a read-only one, which
+                // also works where the copy kept a read-only source's mode.
+                #[cfg(windows)]
+                let copy = fs::OpenOptions::new().write(true).open(&target);
+                #[cfg(not(windows))]
+                let copy = fs::File::open(&target);
+                copy.with_context(|| format!("open the copy of {name}"))?
+                    .sync_all()?;
             }
         }
         fs::rename(staging.path(), to).context("publish migrated private data")?;

@@ -8,14 +8,20 @@
 //! accepted and documented. So is a smaller one: advances here are the
 //! font's design units scaled linearly, where the desktop reads
 //! FreeType-hinted advances, so a cell may differ by a fraction of a pixel.
+//!
+//! Bold and italic text is drawn in a face's own bold and italic files where
+//! the page has them (`FontSet::with_styles`), and otherwise made from its
+//! regular outlines, thickened and slanted, as FreeType synthesises them on
+//! the desktop for a family without them.
 
 use anyhow::{anyhow, Context, Result};
 use finl_unicode::grapheme_clusters::Graphemes;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use swash::scale::{image::Content, Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::Format;
+use swash::zeno::{Angle, Format, Transform};
 use swash::FontRef;
 use termwiz::cell::{unicode_column_width, Presentation};
 use thinkterm_font_core::units::PixelLength;
@@ -24,12 +30,61 @@ use thinkterm_font_core::{
     PresentationWidth, RasterizedGlyph,
 };
 
-/// One font file the page shipped.
+/// The weight and slant a run of text is drawn in (`FontSet::shape_web`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Style {
+    #[default]
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl Style {
+    pub fn of(bold: bool, italic: bool) -> Self {
+        match (bold, italic) {
+            (false, false) => Self::Regular,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+
+    fn bold(self) -> bool {
+        matches!(self, Self::Bold | Self::BoldItalic)
+    }
+
+    fn italic(self) -> bool {
+        matches!(self, Self::Italic | Self::BoldItalic)
+    }
+
+    /// Where a regular face keeps its face of this style (`FontSet::styled`).
+    fn slot(self) -> Option<usize> {
+        match self {
+            Self::Regular => None,
+            Self::Bold => Some(0),
+            Self::Italic => Some(1),
+            Self::BoldItalic => Some(2),
+        }
+    }
+
+    const STYLED: [Self; 3] = [Self::Bold, Self::Italic, Self::BoldItalic];
+}
+
+/// How far a face made italic leans: a typical italic's slant.
+const SLANT_DEGREES: f32 = 12.0;
+
+/// One font file the page shipped, or a bold or italic made from one.
 pub struct Face {
     name: String,
-    data: Vec<u8>,
+    /// Shared with the faces made from it (`synthesized`).
+    data: Rc<[u8]>,
     index: u32,
     presentation: Presentation,
+    /// Drawn thicker, and leaning, than the file's outlines: what is left
+    /// of `Style` for a face whose file is not of it.
+    embolden: bool,
+    slant: bool,
     scaler: RefCell<ScaleContext>,
     /// What the cmap said about a character, once asked.
     ///
@@ -39,8 +94,9 @@ pub struct Face {
     /// breaks on attribute changes and whitespace, and Chinese prose has no
     /// whitespace -- so its `ShapeKey` differs on every row and the shape
     /// cache misses on every frame of a scroll. This is what keeps that
-    /// miss cheap.
-    coverage: RefCell<HashMap<char, bool>>,
+    /// miss cheap. Shared with the faces made from it: theirs are its
+    /// characters.
+    coverage: Rc<RefCell<HashMap<char, bool>>>,
 }
 
 impl std::fmt::Debug for Face {
@@ -86,12 +142,29 @@ impl Face {
             .ok_or_else(|| anyhow!("{name}: not a font swash can read"))?;
         Ok(Self {
             name: name.to_string(),
-            data,
+            data: data.into(),
             index,
             presentation,
+            embolden: false,
+            slant: false,
             scaler: RefCell::new(ScaleContext::new()),
-            coverage: RefCell::new(HashMap::new()),
+            coverage: Rc::new(RefCell::new(HashMap::new())),
         })
+    }
+
+    /// This face drawn in `style` from its own outlines, on top of what
+    /// it already is: a bold file made to lean is bold italic.
+    fn synthesized(&self, style: Style) -> Self {
+        Self {
+            name: format!("{} ({style:?})", self.name),
+            data: Rc::clone(&self.data),
+            index: self.index,
+            presentation: self.presentation,
+            embolden: self.embolden || style.bold(),
+            slant: self.slant || style.italic(),
+            scaler: RefCell::new(ScaleContext::new()),
+            coverage: Rc::clone(&self.coverage),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -165,15 +238,24 @@ impl FontRasterizer for Face {
         let px = Self::pixels(size, dpi);
         let font = self.swash();
         let mut ctx = self.scaler.borrow_mut();
-        let mut scaler = ctx.builder(font).size(px).hint(true).build();
-        let image = Render::new(&[
+        // Hinting would snap a slanted outline's stems back upright.
+        let mut scaler = ctx.builder(font).size(px).hint(!self.slant).build();
+        let mut render = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
-        ])
-        .format(Format::Alpha)
-        .render(&mut scaler, glyph_pos as u16)
-        .with_context(|| format!("{}: glyph {glyph_pos} did not render", self.name))?;
+        ]);
+        render.format(Format::Alpha);
+        if self.embolden {
+            // FreeType's synthetic bold: a 24th of the size.
+            render.embolden(px / 24.0);
+        }
+        if self.slant {
+            render.transform(Some(Transform::skew(Angle::from_degrees(SLANT_DEGREES), Angle::ZERO)));
+        }
+        let image = render
+            .render(&mut scaler, glyph_pos as u16)
+            .with_context(|| format!("{}: glyph {glyph_pos} did not render", self.name))?;
 
         let (width, height) = (image.placement.width as usize, image.placement.height as usize);
         let has_color = matches!(image.content, Content::Color);
@@ -220,19 +302,106 @@ impl FontRasterizer for Face {
 /// The fallback list, in order. Face 0 is the base font whose metrics
 /// define the cell.
 pub struct FontSet {
+    /// The fallback list's faces first, `regular` of them; then every
+    /// bold and italic face, a file's or one made from the regular one.
     faces: Vec<Face>,
+    regular: usize,
+    /// For each face of the fallback list, by `Style::slot`, the face its
+    /// bold, italic and bold italic text is drawn in.
+    styled: Vec<[usize; 3]>,
     metrics: RefCell<HashMap<(usize, u64, u32), FontMetrics>>,
 }
 
 impl FontSet {
+    /// `faces`, each drawn bold and italic from its own outlines.
     pub fn new(faces: Vec<Face>) -> Result<Self> {
+        Self::with_styles(faces, Vec::new())
+    }
+
+    /// `faces`, the fallback list, with the bold, italic and bold italic
+    /// files some of them have: `(i, style, face)` is `faces[i]` in
+    /// `style`. A style with no file of its own is made from the nearest
+    /// one there is -- bold italic from the bold, or the italic -- and
+    /// that from the regular face; a colour face's emoji stay as they are.
+    pub fn with_styles(faces: Vec<Face>, styles: Vec<(usize, Style, Face)>) -> Result<Self> {
         if faces.is_empty() {
             anyhow::bail!("a font set needs at least one face");
         }
+        let regular = faces.len();
+        let mut files: HashMap<(usize, Style), Face> = HashMap::new();
+        for (i, style, face) in styles {
+            anyhow::ensure!(i < regular, "a style for face {i} of {regular}");
+            if style != Style::Regular {
+                files.insert((i, style), face);
+            }
+        }
+        let mut all = faces;
+        let mut styled = Vec::with_capacity(regular);
+        for i in 0..regular {
+            let mut slots = [i; 3];
+            if all[i].presentation == Presentation::Emoji {
+                styled.push(slots);
+                continue;
+            }
+            // The slots a file of its own filled, rather than a made face.
+            let mut file_at = [false; 3];
+            for style in Style::STYLED {
+                let slot = style.slot().expect("styled");
+                let made = match files.remove(&(i, style)) {
+                    Some(file) => {
+                        file_at[slot] = true;
+                        file
+                    }
+                    None => {
+                        // Bold italic from a bold file, slanted, or else an
+                        // italic one, thickened: a file already has the
+                        // half of the style it is named for.
+                        let (from, add) = match style {
+                            Style::BoldItalic if file_at[0] => (slots[0], Style::Italic),
+                            Style::BoldItalic if file_at[1] => (slots[1], Style::Bold),
+                            _ => (i, style),
+                        };
+                        all[from].synthesized(add)
+                    }
+                };
+                slots[slot] = all.len();
+                all.push(made);
+            }
+            styled.push(slots);
+        }
         Ok(Self {
-            faces,
+            faces: all,
+            regular,
+            styled,
             metrics: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// The face `style`'s text is drawn in where face `idx` of the fallback
+    /// list takes it.
+    fn styled(&self, idx: usize, style: Style) -> usize {
+        match (style.slot(), self.styled.get(idx)) {
+            (Some(slot), Some(slots)) => slots[slot],
+            _ => idx,
+        }
+    }
+
+    /// `styled`, unless that face is a file of its own without `cluster`:
+    /// then the regular face draws it, upright and thin, rather than a
+    /// fallback drawing it in some other font.
+    fn styled_for(&self, idx: usize, style: Style, cluster: &str) -> usize {
+        let styled = self.styled(idx, style);
+        if styled == idx || self.faces[styled].covers(cluster) {
+            styled
+        } else {
+            idx
+        }
+    }
+
+    /// Whether face `idx` is face 0 or one of its bold and italic faces:
+    /// the faces that define the cell rather than fit into it.
+    pub fn is_base(&self, idx: usize) -> bool {
+        idx == 0 || self.styled.first().is_some_and(|slots| slots.contains(&idx))
     }
 
     pub fn faces(&self) -> &[Face] {
@@ -248,16 +417,16 @@ impl FontSet {
     /// The face to shape `cluster` with: one matching the wanted
     /// presentation first, then any that covers it.
     fn face_for(&self, cluster: &str, presentation: Option<Presentation>) -> Option<usize> {
+        let list = &self.faces[..self.regular];
         if let Some(wanted) = presentation {
-            if let Some(idx) = self
-                .faces
+            if let Some(idx) = list
                 .iter()
                 .position(|f| f.presentation == wanted && f.covers(cluster))
             {
                 return Some(idx);
             }
         }
-        self.faces.iter().position(|f| f.covers(cluster))
+        list.iter().position(|f| f.covers(cluster))
     }
 
     fn shape_run(
@@ -533,12 +702,16 @@ impl FontSet {
     /// rather than applied to the result because a screenful of them would
     /// otherwise allocate a `String` per cell. The desktop filters at the
     /// same point, before it goes looking for a fallback font.
+    ///
+    /// `style`: each grapheme is drawn in the bold or italic face of the
+    /// face of the list that has it.
     #[allow(clippy::too_many_arguments)]
     pub fn shape_web(
         &self,
         text: &str,
         size: f64,
         dpi: u32,
+        style: Style,
         presentation: Option<Presentation>,
         direction: Direction,
         range: Option<Range<usize>>,
@@ -555,7 +728,9 @@ impl FontSet {
         let mut byte = range.start;
         for grapheme in Graphemes::new(&text[range.clone()]) {
             let end = byte + grapheme.len();
-            let taken = self.face_for(grapheme, presentation);
+            let taken = self
+                .face_for(grapheme, presentation)
+                .map(|idx| self.styled_for(idx, style, grapheme));
             candidates.push((byte..end, taken));
             // A grapheme no face covers is still shaped with the base face:
             // its `.notdef` holds the run's positions together, and `roles`
@@ -715,6 +890,7 @@ impl FontShaper for FontSet {
             text,
             size,
             dpi,
+            Style::Regular,
             presentation,
             direction,
             range,
@@ -804,6 +980,7 @@ mod tests {
             text,
             12.0,
             96,
+            Style::Regular,
             presentation,
             Direction::LeftToRight,
             None,
@@ -811,6 +988,123 @@ mod tests {
             &|_| false,
         )
         .unwrap()
+    }
+
+    fn font(name: &str) -> Face {
+        let path = format!("{}/../assets/fonts/{name}.ttf", env!("CARGO_MANIFEST_DIR"));
+        Face::new(name, std::fs::read(path).unwrap(), 0).unwrap()
+    }
+
+    fn shape_in(set: &FontSet, text: &str, style: Style) -> WebShaped {
+        set.shape_web(text, 12.0, 96, style, None, Direction::LeftToRight, None, None, &|_| false)
+            .unwrap()
+    }
+
+    /// How much a glyph covers: a heavier outline covers more.
+    fn ink(set: &FontSet, idx: usize, glyph: u32) -> u64 {
+        let raster = set.face(idx).unwrap().rasterize_glyph(glyph, 24.0, 96).unwrap();
+        raster.data.iter().map(|&b| b as u64).sum()
+    }
+
+    #[test]
+    fn a_style_with_a_file_is_drawn_from_it_and_the_rest_are_made() {
+        let set = FontSet::with_styles(
+            vec![font("JetBrainsMono-Regular"), font("SymbolsNerdFontMono-Regular")],
+            vec![(0, Style::Bold, font("JetBrainsMono-Bold"))],
+        )
+        .unwrap();
+        assert_eq!(set.styled(0, Style::Regular), 0);
+        let bold = set.face(set.styled(0, Style::Bold)).unwrap();
+        assert_eq!(bold.name(), "JetBrainsMono-Bold");
+        assert!(!bold.embolden && !bold.slant, "a bold file is not thickened again");
+        let italic = set.face(set.styled(0, Style::Italic)).unwrap();
+        assert!(italic.slant && !italic.embolden);
+        let both = set.face(set.styled(0, Style::BoldItalic)).unwrap();
+        assert!(both.name().starts_with("JetBrainsMono-Bold"), "{}", both.name());
+        assert!(both.slant && !both.embolden, "the bold file, only slanted");
+        // The symbols have no files of their own.
+        let symbols = set.face(set.styled(1, Style::Bold)).unwrap();
+        assert!(symbols.embolden && !symbols.slant);
+        assert_eq!(set.faces().len(), 2 + 2 * 3);
+    }
+
+    #[test]
+    fn bold_italic_from_an_italic_file_is_thickened_not_slanted_again() {
+        let set = FontSet::with_styles(
+            vec![font("JetBrainsMono-Regular")],
+            vec![(0, Style::Italic, font("JetBrainsMono-Italic"))],
+        )
+        .unwrap();
+        let both = set.face(set.styled(0, Style::BoldItalic)).unwrap();
+        assert!(both.name().starts_with("JetBrainsMono-Italic"), "{}", both.name());
+        assert!(both.embolden && !both.slant);
+    }
+
+    #[test]
+    fn bold_text_shapes_in_the_bold_face_which_counts_as_the_base() {
+        let set = FontSet::with_styles(
+            vec![font("JetBrainsMono-Regular")],
+            vec![(0, Style::Bold, font("JetBrainsMono-Bold"))],
+        )
+        .unwrap();
+        let regular = shape_in(&set, "abc", Style::Regular);
+        let bold = shape_in(&set, "abc", Style::Bold);
+        let idx = set.styled(0, Style::Bold);
+        assert_ne!(idx, 0);
+        assert!(regular.infos.iter().all(|g| g.font_idx == 0));
+        assert!(bold.infos.iter().all(|g| g.font_idx == idx));
+        assert!(bold.gaps.is_empty());
+        assert!(set.is_base(0) && set.is_base(idx));
+        // The same columns: a bold file of a monospace family keeps the
+        // advance, or a bold word would push the rest of the row along.
+        let advance = |s: &WebShaped| s.infos.iter().map(|g| g.x_advance.get()).sum::<f64>();
+        assert!((advance(&regular) - advance(&bold)).abs() < 0.01);
+        let a = |s: &WebShaped| s.infos[0].glyph_pos;
+        assert!(ink(&set, idx, a(&bold)) > ink(&set, 0, a(&regular)), "heavier");
+    }
+
+    #[test]
+    fn a_made_bold_is_heavier_and_a_made_italic_leans() {
+        let set = jetbrains();
+        let glyph = shape(&set, "|", None).infos[0].glyph_pos;
+        let regular = set.face(0).unwrap().rasterize_glyph(glyph, 24.0, 96).unwrap();
+        let bold = set.styled(0, Style::Bold);
+        assert!(ink(&set, bold, glyph) > ink(&set, 0, glyph));
+        let italic = set.face(set.styled(0, Style::Italic)).unwrap();
+        let leaning = italic.rasterize_glyph(glyph, 24.0, 96).unwrap();
+        // An upright bar is narrow; leaning, the same bar spans more
+        // columns from its foot to its top.
+        assert!(leaning.width > regular.width, "{} > {}", leaning.width, regular.width);
+        // Forwards, as italics lean: its top to the right of its foot.
+        let first_ink = |row: usize| {
+            let line = &leaning.data[row * leaning.width * 4..(row + 1) * leaning.width * 4];
+            line.chunks(4).position(|px| px.iter().any(|&b| b > 128)).unwrap()
+        };
+        assert!(first_ink(0) > first_ink(leaning.height - 1));
+        assert!(!set.is_base(set.faces().len()), "past the end");
+    }
+
+    #[test]
+    fn a_style_file_without_the_character_leaves_it_to_the_regular_face() {
+        // A file named as the bold that has none of the letters.
+        let set = FontSet::with_styles(
+            vec![font("JetBrainsMono-Regular")],
+            vec![(0, Style::Bold, font("SymbolsNerdFontMono-Regular"))],
+        )
+        .unwrap();
+        assert!(!set.face(set.styled(0, Style::Bold)).unwrap().has('a'), "premise");
+        let shaped = shape_in(&set, "a", Style::Bold);
+        assert!(shaped.infos.iter().all(|g| g.font_idx == 0));
+        assert!(shaped.gaps.is_empty(), "drawn, not a fallback");
+    }
+
+    #[test]
+    fn a_style_for_a_face_not_in_the_list_is_refused() {
+        let made = FontSet::with_styles(
+            vec![font("JetBrainsMono-Regular")],
+            vec![(1, Style::Bold, font("JetBrainsMono-Bold"))],
+        );
+        assert!(made.is_err());
     }
 
     /// One glyph, placed by hand, for the tests that exercise `WebShaped`
@@ -1078,7 +1372,7 @@ mod tests {
         for direction in [Direction::LeftToRight, Direction::RightToLeft] {
             let shaped = set
                 .shape_web(
-                    &text, 12.0, 96, None, direction, Some(start..end), None, &|_| false,
+                    &text, 12.0, 96, Style::Regular, None, direction, Some(start..end), None, &|_| false,
                 )
                 .unwrap();
             assert_eq!(shaped.gaps.len(), 2, "{direction:?}: {:?}", shaped.gaps);

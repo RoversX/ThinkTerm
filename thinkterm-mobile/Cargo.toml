@@ -30,6 +30,12 @@ rand_core = "0.10"
 ring = "0.17"
 # The tab icon cards' glyphs, drawn into masks the shell tints.
 resvg.workspace = true
+# A host's install from the app (`install`): release versions read as the
+# desktop reads them, and the release information and installer fetched
+# over the HTTPS client the tailnet's node already brings.
+semver.workspace = true
+ts_http_util = "0.7.1"
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The path of an uploaded file, quoted for a shell as the desktop quotes it.
@@ -69,5 +75,7 @@ raw-window-handle.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The desktop's install and update, which `install` is held to.
+thinkterm-update.workspace = true
 thinkterm-security-key = { path = "../thinkterm-security-key", features = ["soft"] }
 tokio = { workspace = true, features = ["test-util"] }

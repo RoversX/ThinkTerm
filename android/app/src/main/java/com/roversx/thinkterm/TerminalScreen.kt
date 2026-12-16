@@ -19,6 +19,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -37,6 +40,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationSource
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
@@ -61,8 +66,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.PowerOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -84,19 +87,28 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -112,13 +124,17 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.flow.drop
@@ -165,13 +181,10 @@ fun TerminalScreen(
     LaunchedEffect(host.id) { AppSettings.get(context).spaceHost = host.id }
     /// The right sidebar is out from under the screen (`RightPanel`).
     var showRight by remember { mutableStateOf(false) }
-    // How far the screen has slid off each sidebar, 0 to 1: they lie under
-    // it, as on iOS, the right one the left one's mirror.
-    val leftSlide = remember { Animatable(0f) }
-    val rightSlide = remember { Animatable(0f) }
-    LaunchedEffect(showTree) { leftSlide.animateTo(if (showTree) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
-    LaunchedEffect(showRight) { rightSlide.animateTo(if (showRight) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
     var showSettings by remember { mutableStateOf(false) }
+    // A computer's Server Status, from the sidebar's row: a page over the
+    // whole display, as the settings are.
+    var serverHost by remember { mutableStateOf<Host?>(null) }
     val showLog = remember { mutableStateOf(false) }
     var editingHost by remember { mutableStateOf<Host?>(null) }
     var hostView by remember { mutableStateOf<TerminalHostView?>(null) }
@@ -193,6 +206,31 @@ fun TerminalScreen(
         // Wide, the sidebar is a column: the drawer has no place.
         if (wide) showTree = false
     }
+    // On a phone held upright the sidebar covers the whole screen
+    // (`AppSettings.sidebarCover`), as on iOS: the screen blurs away under
+    // it, and a swipe to the left, or back, takes it back. A tablet keeps
+    // the drawer.
+    val cover = !wide && settings.sidebarCover && configuration.smallestScreenWidthDp < PHONE_WIDTH_DP
+    // How far the screen has slid off each sidebar, 0 to 1: they lie under
+    // it, as on iOS, the right one the left one's mirror. Over the screen,
+    // how far the sidebar has come in: all the way at once when it came
+    // with the screen.
+    val leftSlide = remember { Animatable(if (panelOut && cover) 1f else 0f) }
+    val rightSlide = remember { Animatable(0f) }
+    LaunchedEffect(showTree) {
+        leftSlide.animateTo(if (showTree) 1f else 0f, if (cover) COVER_SPRING else spring(dampingRatio = 0.86f, stiffness = 420f))
+    }
+    LaunchedEffect(showRight) { rightSlide.animateTo(if (showRight) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
+    // Settled over the screen, the sidebar holds the terminal under it to
+    // a frame a second, as the chat does: blurred away, it shows nothing a
+    // frame at the display's rate would add. Pushed by a finger, springing
+    // back, or going, the terminal draws at once again.
+    LaunchedEffect(model, cover) {
+        snapshotFlow { cover && showTree && !leftSlide.isRunning && leftSlide.value >= 1f }
+            .collect { model.holdUnderCover(it) }
+    }
+    DisposableEffect(model) { onDispose { model.holdUnderCover(false) } }
+    val coverReveal = remember { { leftSlide.value } }
     val pinned = wide && settings.sidebarPinned
     // The terminal's scheme follows the phone's side when none is picked.
     val systemDark = isSystemInDarkTheme()
@@ -218,6 +256,14 @@ fun TerminalScreen(
     var heroThread by remember { mutableStateOf<ThreadView?>(null) }
 
     val keyboardUp = WindowInsets.ime.getBottom(density) > 0
+    // The keyboard as it is, and where its slide began and ends (the
+    // same, at rest): the terminal is sized once a slide.
+    val keyboardNow = WindowInsets.ime
+    @OptIn(ExperimentalLayoutApi::class)
+    val keyboardFrom = WindowInsets.imeAnimationSource
+    @OptIn(ExperimentalLayoutApi::class)
+    val keyboardTo = WindowInsets.imeAnimationTarget
+    val keyboardHold = remember { KeyboardHold() }
     val currentThread = model.threads?.current
 
     // The connection does not wait for the surface: the core attaches to
@@ -272,6 +318,20 @@ fun TerminalScreen(
         }
     }
 
+    // A banner's agent shown: whatever covers the terminal goes -- the
+    // sidebars and the map, as a tap on one of their rows puts them away,
+    // and the overview.
+    var agentShows by remember { mutableIntStateOf(model.agentShows) }
+    LaunchedEffect(model.agentShows) {
+        if (model.agentShows == agentShows) return@LaunchedEffect
+        agentShows = model.agentShows
+        showTree = false
+        showRight = false
+        showPanes = false
+        serverHost = null
+        closeOverview()
+    }
+
     fun openOverview() {
         if (overviewShown) return
         model.refreshViews()
@@ -285,6 +345,26 @@ fun TerminalScreen(
         // terminal only fades.
         if (currentThread == null) {
             scope.launch { zoom.animateTo(1f, tween(250)) }
+        }
+    }
+
+    /// A computer's Server Status over the terminal, the keyboard put away.
+    fun openServerStatus(to: Host) {
+        model.onHideKeyboard?.invoke()
+        serverHost = to
+    }
+    // Under Server Status the terminal is out of sight a while: once the
+    // page has slid over it its frame loop rests, as on the way back to
+    // Threads, and it runs again as the page goes.
+    var resting by remember { mutableStateOf(false) }
+    LaunchedEffect(serverHost != null) {
+        if (serverHost != null && !resting) {
+            delay(400)
+            model.leaveScreen()
+            resting = true
+        } else if (serverHost == null && resting) {
+            model.enterScreen()
+            resting = false
         }
     }
 
@@ -310,7 +390,8 @@ fun TerminalScreen(
     BackHandler {
         when {
             // What is over everything goes first: the sidebar waits under
-            // the settings and the host's editor.
+            // the settings, the host's editor and Server Status.
+            serverHost != null -> serverHost = null
             showSettings -> showSettings = false
             editingHost != null -> editingHost = null
             // Brought out over a chat, back goes on up from the sidebar to
@@ -320,6 +401,9 @@ fun TerminalScreen(
             showRight -> showRight = false
             showPanes -> showPanes = false
             overviewShown -> closeOverview()
+            // The find bar goes before the page it is on, but only once
+            // nothing covers it: a page over it takes the back first.
+            model.finding && model.chatWith == null -> model.endFind()
             // The chat is the thread's view as the terminal is: back from it
             // is its sidebar, from which Threads is a tap away. Wide, the
             // sidebar is a column: brought back, or, there already, Threads.
@@ -340,7 +424,7 @@ fun TerminalScreen(
     // The pages over the terminal (settings, the host's editor) are the
     // app's, in the system's lightness; the rest takes the terminal's.
     val appScheme = MaterialTheme.colorScheme
-    val pageOpen = showSettings || editingHost != null
+    val pageOpen = showSettings || editingHost != null || serverHost != null
     SystemBars(
         dark = when {
             pageOpen -> isSystemInDarkTheme()
@@ -354,8 +438,80 @@ fun TerminalScreen(
         BoxWithConstraints(Modifier.fillMaxSize().background(listBackdrop(chrome.dark))) {
             val drawerWidth = minOf(320.dp, maxWidth * 0.84f)
             val drawerPx = with(density) { drawerWidth.toPx() }
-            if (showTree || leftSlide.value > 0f) {
-                Box(Modifier.width(drawerWidth).fillMaxHeight().align(Alignment.TopStart)) {
+            // How far a swipe pushes the sidebar over the screen back before
+            // it goes, as on iOS.
+            val span = drawerPx * 0.7f
+            val pushCover = Modifier.pointerInput(span) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var moved = Offset.Zero
+                    // Plainly to the left as it sets off, so a scroll of the
+                    // list stays a scroll, and a row's tap a tap.
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                        if (!change.pressed || change.isConsumed) return@awaitEachGesture
+                        moved += change.positionChange()
+                        if (moved.getDistance() >= viewConfiguration.touchSlop * 2) {
+                            if (-moved.x < abs(moved.y) * 1.5f) return@awaitEachGesture
+                            change.consume()
+                            break
+                        }
+                    }
+                    // Followed to its end by hand, as the Space swipe is.
+                    val velocity = VelocityTracker()
+                    velocity.addPosition(down.uptimeMillis, down.position)
+                    var dx = moved.x
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        velocity.addPosition(change.uptimeMillis, change.position)
+                        if (!change.pressed) break
+                        dx += change.positionChangeIgnoreConsumed().x
+                        change.consume()
+                        val shown = 1f - (-dx / span).coerceIn(0f, 1f)
+                        scope.launch { leftSlide.snapTo(shown) }
+                    }
+                    // Far enough, or flung far enough, and not flung back;
+                    // short of that, it comes back.
+                    val fling = velocity.calculateVelocity().x
+                    val far = -dx > span / 3 || -(dx + fling * 0.2f) > span / 2
+                    if (far && fling < 200.dp.toPx()) showTree = false
+                    else scope.launch { leftSlide.animateTo(1f, COVER_SPRING) }
+                }
+            }
+            // Going, it keeps the touches that land on it: one meant for the
+            // terminal coming back opens no row of the sidebar going.
+            val keepsTouches = Modifier.pointerInput(Unit) {
+                awaitEachGesture {
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            // Over the screen, gone once it can no longer be seen.
+            if (showTree || leftSlide.value > if (cover) COVER_GONE else 0f) {
+                Box(
+                    if (cover) {
+                        // The sidebar over the whole screen, as on iOS: out of
+                        // a blur, from a little to the left, once the screen
+                        // under it has blurred; its bars a moment after it.
+                        Modifier
+                            .zIndex(2.5f)
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val shown = leftSlide.value
+                                val seen = coverStep(shown, COVER_GONE, 0.85f)
+                                alpha = seen
+                                // A finger pushing it back moves it a quarter as far.
+                                translationX = -(1f - shown.coerceIn(0f, 1f)) * 56.dp.toPx()
+                                val blur = (1f - seen) * 10.dp.toPx()
+                                if (blur > 0.1f) renderEffect = BlurEffect(blur, blur, TileMode.Decal)
+                            }
+                            .then(if (showTree) pushCover else keepsTouches)
+                    } else {
+                        Modifier.width(drawerWidth).fillMaxHeight().align(Alignment.TopStart)
+                    }
+                ) {
                     SidebarPanel(
                         model = model,
                         store = store,
@@ -366,11 +522,14 @@ fun TerminalScreen(
                         onSettings = { showSettings = true },
                         // Under no chat: the overview is the terminal's.
                         onOverview = { showTree = false; model.closeChat(); if (overviewShown) closeOverview() else openOverview() },
+                        onServerStatus = { showTree = false; openServerStatus(it) },
                         // The whole page goes, the sidebar with it: one move.
                         onLeave = { onBack() },
                         onHost = onHost,
                         overviewOn = overviewShown,
                         drawerOpen = showTree,
+                        cover = cover,
+                        reveal = if (cover) coverReveal else null,
                     )
                 }
             }
@@ -379,18 +538,27 @@ fun TerminalScreen(
                     RightPanel(model) { showRight = false }
                 }
             }
-            val moved = leftSlide.value > 0f || rightSlide.value > 0f
+            val moved = (!cover && leftSlide.value > 0f) || rightSlide.value > 0f
             // The screen, the whole height of the display: it slides off a
             // sidebar with its corners rounded and a shadow under it.
             Box(
                 Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        translationX = (leftSlide.value - rightSlide.value) * drawerPx
-                        if (leftSlide.value > 0f || rightSlide.value > 0f) {
+                        // The sidebar over it does not move it.
+                        val left = if (cover) 0f else leftSlide.value
+                        translationX = (left - rightSlide.value) * drawerPx
+                        if (left > 0f || rightSlide.value > 0f) {
                             shape = RoundedCornerShape(28.dp)
                             clip = true
                             shadowElevation = 24.dp.toPx()
+                        }
+                        if (cover) {
+                            // Under the sidebar over it: blurred all the way
+                            // by halfway, so the two are never both sharp,
+                            // and frosted through it once it is there.
+                            val blur = coverStep(leftSlide.value.coerceIn(0f, 1f), 0f, 0.5f) * 24.dp.toPx()
+                            if (blur > 0.1f) renderEffect = BlurEffect(blur, blur, TileMode.Clamp)
                         }
                     }
             ) {
@@ -407,6 +575,7 @@ fun TerminalScreen(
                                 onEditHost = { editingHost = model.host },
                                 onSettings = { showSettings = true },
                                 onOverview = { model.closeChat(); if (overviewShown) closeOverview() else openOverview() },
+                                onServerStatus = { openServerStatus(it) },
                                 onLeave = { onBack() },
                                 onHost = onHost,
                                 overviewOn = overviewShown,
@@ -526,7 +695,10 @@ fun TerminalScreen(
                             ) {
                                 AndroidView(
                                     factory = { TerminalHostView(it, model).also { v -> hostView = v } },
-                                    modifier = Modifier.fillMaxSize().layerBackdrop(glass),
+                                    modifier = Modifier
+                                        .holdThroughKeyboard(keyboardHold, keyboardNow, keyboardFrom, keyboardTo) { model.panelOpen }
+                                        .fillMaxSize()
+                                        .layerBackdrop(glass),
                                 )
                                 if (!overviewOpen) {
                                     CompositionLocalProvider(LocalGlass provides glass) {
@@ -561,7 +733,7 @@ fun TerminalScreen(
                                         Modifier
                                             .fillMaxWidth()
                                             .graphicsLayer { alpha = keysAlpha }
-                                            .padding(top = 6.dp, bottom = if (keyboardUp) 6.dp else 20.dp),
+                                            .keysPadding(keyboardNow),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         UploadStrip(model, pageGlass)
@@ -706,6 +878,16 @@ fun TerminalScreen(
                             }
                     )
                 }
+                if (cover && leftSlide.value > 0f) {
+                    // Dimmed a little as the sidebar comes over it: little
+                    // enough that it still shows through the sidebar.
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .graphicsLayer { alpha = leftSlide.value.coerceIn(0f, 1f) }
+                            .background(Color.Black.copy(alpha = if (chrome.dark) 0.15f else 0.05f))
+                    )
+                }
             }
             // Over the whole display, not the screen that slides off the
             // sidebar: the settings pushed in from the right, the host's
@@ -720,6 +902,20 @@ fun TerminalScreen(
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         SettingsScreen(model = model, showLog = showLog, onDone = { showSettings = false })
                     }
+                }
+            }
+            // The computer shown while its page slides away.
+            var lastServer by remember { mutableStateOf<Host?>(null) }
+            serverHost?.let { lastServer = it }
+            AnimatedVisibility(
+                serverHost != null,
+                enter = slideInHorizontally(tween(380, easing = FastOutSlowInEasing)) { it },
+                exit = slideOutHorizontally(tween(340, easing = FastOutSlowInEasing)) { it },
+                modifier = Modifier.zIndex(3f),
+            ) {
+                val h = lastServer ?: return@AnimatedVisibility
+                MaterialTheme(colorScheme = appScheme) {
+                    ServerStatusScreen(h) { serverHost = null }
                 }
             }
             // The host shown while the editor slides away.
@@ -755,8 +951,94 @@ fun TerminalScreen(
     }
 }
 
+/// The terminal's heights a keyboard slide goes by: the one it had at
+/// rest last, and the one it had with the keyboard down, at that width.
+private class KeyboardHold {
+    var last = 0
+    var down = 0
+    var downWidth = 0
+}
+
+/// The terminal's size while the keyboard slides. The keyboard moves a
+/// frame at a time; a terminal sized every frame is resized every frame,
+/// the program told each time and the picture stretched until the next
+/// comes, and it twitches. Sized once a slide instead, as on iOS: coming
+/// up, it keeps the size it had, the keyboard covering its foot as it
+/// rises, and takes the new one once the keyboard is up; going down, it
+/// takes the size it will have at once, drawn ahead and uncovered as the
+/// keyboard goes. Not when the key panel takes the keyboard's place: then
+/// the size it ends at is the panel's, and it waits for the end. Laid out
+/// at the top of the place it is given, which clips what overhangs.
+private fun Modifier.holdThroughKeyboard(
+    hold: KeyboardHold,
+    now: WindowInsets,
+    from: WindowInsets,
+    to: WindowInsets,
+    panelOpen: () -> Boolean,
+): Modifier = layout { measurable, constraints ->
+    if (!constraints.hasBoundedHeight || !constraints.hasBoundedWidth) {
+        val free = measurable.measure(constraints)
+        return@layout layout(free.width, free.height) { free.place(0, 0) }
+    }
+    val slot = constraints.maxHeight
+    val at = now.getBottom(this)
+    val start = from.getBottom(this)
+    val end = to.getBottom(this)
+    val sliding = start != end || at != end
+    // Which way, by the slide's ends while it has them: its last frame
+    // may be at its end already.
+    val goingDown = if (start != end) end < start else end < at
+    if (!sliding) {
+        hold.last = slot
+        if (end == 0) {
+            hold.down = slot
+            hold.downWidth = constraints.maxWidth
+        }
+    }
+    val height = when {
+        !sliding || hold.last == 0 -> slot
+        goingDown && !panelOpen() && hold.down > 0 && hold.downWidth == constraints.maxWidth -> hold.down
+        else -> hold.last
+    }
+    val terminal = measurable.measure(Constraints.fixed(constraints.maxWidth, height))
+    layout(constraints.maxWidth, slot) { terminal.place(0, 0) }
+}
+
+/// The keys' room over and under them: under them 6 dp on the keyboard,
+/// 20 dp clear of the screen's edge without it. Read as they are laid
+/// out, as the keyboard's inset is, so both change in one frame: the
+/// keyboard's slide ends in the middle of one, and the terminal over the
+/// keys would be sized again a frame after it settled.
+private fun Modifier.keysPadding(keyboard: WindowInsets): Modifier = layout { measurable, constraints ->
+    val top = 6.dp.roundToPx()
+    val bottom = (if (keyboard.getBottom(this) > 0) 6.dp else 20.dp).roundToPx()
+    val keys = measurable.measure(constraints.offset(vertical = -(top + bottom)))
+    val height = (keys.height + top + bottom).coerceIn(constraints.minHeight, constraints.maxHeight)
+    layout(keys.width, height) { keys.place(0, top) }
+}
+
 /// The sidebar's width as a column beside the terminal, as iOS's.
 private val SIDEBAR_COLUMN = 280.dp
+
+/// Narrower than this at its narrowest, the device is a phone: its sidebar
+/// may cover the screen (`AppSettings.sidebarCover`). A tablet keeps the
+/// drawer.
+internal const val PHONE_WIDTH_DP = 600
+
+/// The sidebar over the screen coming and going: as iOS's, a touch longer
+/// than the drawer's slide, for its parts to come one after another.
+private val COVER_SPRING = spring<Float>(dampingRatio = 0.9f, stiffness = 305f)
+
+/// How far in the sidebar over the screen is when it is first seen, and
+/// last.
+private const val COVER_GONE = 0.15f
+
+/// The share of the way from `from` to `to` that `x` has come, eased at
+/// both ends: 0 before it, 1 after.
+internal fun coverStep(x: Float, from: Float, to: Float): Float {
+    val t = ((x - from) / (to - from)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
 
 // MARK: the bar
 
@@ -853,9 +1135,9 @@ private fun SplitCircle(model: TerminalModel, glass: com.kyant.backdrop.Backdrop
         ) {
             DesktopIcon("square-split-horizontal", size = 20.dp, tint = ink)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(tr("split.right")) }, onClick = { model.chromeClick("split-right"); menu = false })
-            DropdownMenuItem(text = { Text(tr("split.below")) }, onClick = { model.chromeClick("split-below"); menu = false })
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            AppMenuItem(text = { Text(tr("split.right")) }, leadingIcon = { MenuIcon("square-split-horizontal") }, onClick = { model.chromeClick("split-right"); menu = false })
+            AppMenuItem(text = { Text(tr("split.below")) }, leadingIcon = { MenuIcon("square-split-vertical") }, onClick = { model.chromeClick("split-below"); menu = false })
         }
     }
 }
@@ -956,10 +1238,10 @@ private fun NewTabCircle(model: TerminalModel, glass: com.kyant.backdrop.Backdro
         ) {
             DesktopIcon("plus", size = 20.dp, tint = ink)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(tr("newtab")) }, onClick = { model.chromeClick("new-tab"); menu = false })
-            DropdownMenuItem(text = { Text(tr("split.right")) }, onClick = { model.chromeClick("split-right"); menu = false })
-            DropdownMenuItem(text = { Text(tr("split.below")) }, onClick = { model.chromeClick("split-below"); menu = false })
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            AppMenuItem(text = { Text(tr("newtab")) }, leadingIcon = { MenuIcon("square-terminal") }, onClick = { model.chromeClick("new-tab"); menu = false })
+            AppMenuItem(text = { Text(tr("split.right")) }, leadingIcon = { MenuIcon("square-split-horizontal") }, onClick = { model.chromeClick("split-right"); menu = false })
+            AppMenuItem(text = { Text(tr("split.below")) }, leadingIcon = { MenuIcon("square-split-vertical") }, onClick = { model.chromeClick("split-below"); menu = false })
         }
     }
 }
@@ -976,20 +1258,21 @@ private fun CloseX(onClick: () -> Unit) {
 /// and the host's editor.
 @Composable
 fun ConnectionMenu(model: TerminalModel, expanded: Boolean, onDismiss: () -> Unit, onEditHost: () -> Unit) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    AppMenu(expanded = expanded, onDismissRequest = onDismiss) {
         val connected = model.isConnected
         Text(
             model.host.display,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
         )
-        DropdownMenuItem(
+        AppMenuItem(
             text = { Text(if (connected) tr("disconnect") else tr("reconnect")) },
+            leadingIcon = { MenuIcon(if (connected) "power" else "rotate-ccw") },
             onClick = { if (connected) model.disconnect() else model.connect(); onDismiss() },
         )
         if (model.host.id != Host.PROBE_ID) {
-            DropdownMenuItem(text = { Text(tr("edithost")) }, onClick = { onDismiss(); onEditHost() })
+            AppMenuItem(text = { Text(tr("edithost")) }, leadingIcon = { MenuIcon("pencil") }, onClick = { onDismiss(); onEditHost() })
         }
     }
 }
@@ -1027,6 +1310,74 @@ private fun ClipChoice(icon: String, label: String, enabled: Boolean = true, onC
     ) {
         DesktopIcon(icon, size = 15.dp, tint = tint)
         Text(label, color = tint, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+    }
+}
+
+/// The search bar: what to look for in the scrollback of the pane in
+/// front, how many matches there are and which is in hand, and the way to
+/// the one above it and the one below, as the desktop's bar has them. Its
+/// keyboard's Search goes up, as the desktop's Enter does.
+@Composable
+private fun BoxScope.FindBar(model: TerminalModel) {
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    // Back ends it from the screen's own handler, after what covers it.
+    Row(
+        Modifier
+            .align(Alignment.BottomCenter)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .widthIn(max = 520.dp)
+            .fillMaxWidth()
+            .height(44.dp)
+            .glass(LocalGlass.current, LocalChrome.current.dark, CircleShape)
+            .padding(start = 14.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DesktopIcon("search", size = 17.dp, tint = ink.copy(alpha = 0.6f))
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.weight(1f)) {
+            if (model.findText.isEmpty()) {
+                Text(tr("term.find"), color = ink.copy(alpha = 0.45f), fontSize = 16.sp, maxLines = 1)
+            }
+            androidx.compose.foundation.text.BasicTextField(
+                value = model.findText,
+                onValueChange = { model.find(it.replace("\n", " ")) },
+                singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(color = ink, fontSize = 16.sp),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(ink),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None,
+                    autoCorrectEnabled = false,
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+                ),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { model.findSubmit() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            )
+        }
+        val said = when {
+            model.findText.isEmpty() -> ""
+            model.findCount == 0 && model.findSearching -> "…"
+            model.findCount == 0 -> tr("term.find.none")
+            else -> "${model.findCurrent}/${model.findCount}" + if (model.findSearching) "+" else ""
+        }
+        Text(said, color = ink.copy(alpha = 0.6f), fontSize = 13.sp, maxLines = 1, modifier = Modifier.padding(horizontal = 6.dp))
+        FindButton("arrow-up", tr("term.find.older"), enabled = model.findCount > 0) { model.findStep(older = true) }
+        FindButton("arrow-down", tr("term.find.newer"), enabled = model.findCount > 0) { model.findStep(older = false) }
+        FindButton("x", tr("close")) { model.endFind() }
+    }
+}
+
+@Composable
+private fun FindButton(icon: String, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        DesktopIcon(icon, size = 17.dp, tint = if (enabled) ink else ink.copy(alpha = 0.3f))
     }
 }
 
@@ -1092,13 +1443,19 @@ private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean) {
                         chip.place(x.dp.roundToPx().coerceIn(0, most), top.dp.roundToPx())
                     }
                 }
-                .glass(LocalGlass.current, LocalChrome.current.dark, RoundedCornerShape(8.dp)),
+                // A capsule, its ends half circles, as iOS's edit menu.
+                .glass(LocalGlass.current, LocalChrome.current.dark, CircleShape),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ClipChoice("copy", tr("copy"), enabled = model.selectionMenuCopies) { model.copyFromMenu() }
             ClipChoice("clipboard-paste", tr("paste")) { model.pasteFromMenu() }
+            if (model.selectionMenuLink != null) {
+                ClipChoice("arrow-up-right", tr("term.open")) { model.openLinkFromMenu() }
+            }
+            ClipChoice("search", tr("term.find")) { model.findFromMenu() }
         }
     }
+    if (model.finding) FindBar(model)
     model.status?.card?.let { card ->
         TakeOverBanner(model, card, Modifier.align(Alignment.BottomCenter))
     }
@@ -1471,7 +1828,7 @@ sealed class ConnectionPhase {
     }
 }
 
-enum class CardAction { Retry, ForgetKeyAndRetry, Edit, Back }
+enum class CardAction { Retry, ForgetKeyAndRetry, Edit, Back, Install, Update }
 
 /// The connection page, over the whole screen, the bars included: the star
 /// sky, and on it how the connection is going (`ConnectionCard`).
@@ -1507,10 +1864,25 @@ private fun BoxScope.ConnectionPage(model: TerminalModel, overviewOpen: Boolean,
             skyUp = false
         }
     }
+    // The sky's recording, for the glass of the page's buttons
+    // (`pageGlass`): the terminal's, the glass's ground elsewhere on this
+    // screen, lies hidden under the sky. A new sky, a new recording.
+    val sky = key(skyKey) { rememberLayerBackdrop() }
     AnimatedVisibility(skyUp, enter = EnterTransition.None, exit = fadeOut(tween(250))) {
-        key(skyKey) { ConnectionSky(rushing = skyRushing) }
+        key(skyKey) { ConnectionSky(rushing = skyRushing, glass = sky) }
     }
-    if (covered && phase == null) {
+    CompositionLocalProvider(LocalGlass provides sky) { ConnectionCards(model, phase, covered, onEditHost, onBack) }
+}
+
+/// What the connection page says over its sky: the install's card, or the
+/// connection's.
+@Composable
+private fun BoxScope.ConnectionCards(model: TerminalModel, phase: ConnectionPhase?, covered: Boolean, onEditHost: () -> Unit, onBack: () -> Unit) {
+    val install = model.install
+    if (covered && install != null) {
+        // ThinkTerm going onto the host from here, in the card's place.
+        InstallCard(model, install, model.host.display, endpointOf(model.host))
+    } else if (covered && phase == null) {
         // Asked not to redial: the card offers it instead.
         ConnectionCard(
             ConnectionPhase.Disconnected, model.host.display, endpointOf(model.host),
@@ -1522,7 +1894,7 @@ private fun BoxScope.ConnectionPage(model: TerminalModel, overviewOpen: Boolean,
             }
         }
     }
-    if (covered && phase != null) {
+    if (covered && phase != null && install == null) {
         ConnectionCard(
             phase, model.host.display, endpointOf(model.host),
             canEdit = model.host.id != Host.PROBE_ID,
@@ -1532,6 +1904,8 @@ private fun BoxScope.ConnectionPage(model: TerminalModel, overviewOpen: Boolean,
                 CardAction.ForgetKeyAndRetry -> model.forgetKeyAndRetry((phase as? ConnectionPhase.Failed)?.reason.orEmpty())
                 CardAction.Edit -> onEditHost()
                 CardAction.Back -> onBack()
+                CardAction.Install -> model.installStart(update = false)
+                CardAction.Update -> model.installStart(update = true)
             }
         }
     }
@@ -1662,10 +2036,19 @@ private fun BoxScope.ConnectionCard(
             ) {
                 when (phase) {
                     is ConnectionPhase.Failed -> {
+                        // A host with no ThinkTerm, or an older one: put
+                        // this app's release there, as the desktop offers to.
+                        val offer = HostInstall.offerFor(phase.reason)
+                        if (offer != null) {
+                            val update = offer == "update"
+                            PageButton(tr(if (update) "install.offer.update" else "install.offer"), lead = true) {
+                                act(if (update) CardAction.Update else CardAction.Install)
+                            }
+                        }
                         if (phase.reason.contains("key changed") && canEdit) {
                             PageButton(tr("forgetretry"), lead = true) { act(CardAction.ForgetKeyAndRetry) }
                         } else {
-                            PageButton(tr("retry"), lead = true) { act(CardAction.Retry) }
+                            PageButton(tr("retry"), lead = offer == null) { act(CardAction.Retry) }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             if (canEdit) PageButton(tr("edithost"), lead = false, Modifier.weight(1f)) { act(CardAction.Edit) }
@@ -1714,16 +2097,20 @@ private fun ConnectionStep(label: String, state: Int) {
     }
 }
 
-/// A button at the page's foot: the lead one in the desktop's blue, the
-/// rest a frosted white over the sky.
+/// Glass over the connection page's sky (`LocalGlass` there): clear, so
+/// the stars bend at its rim, as on the launch's pages; the lead one
+/// washed in the desktop's blue. iOS's are glass too.
+private fun Modifier.pageGlass(sky: Backdrop?, lead: Boolean): Modifier =
+    if (lead) glass(sky, dark = true, CircleShape, tint = LeadBlue)
+    else glassOf(GlassLooks.sky, sky, dark = true, CircleShape)
+
+/// A button at the page's foot (`pageGlass`).
 @Composable
 private fun PageButton(label: String, lead: Boolean, modifier: Modifier = Modifier.fillMaxWidth(), onClick: () -> Unit) {
     Box(
         modifier
             .height(if (lead) 54.dp else 50.dp)
-            .clip(CircleShape)
-            .background(if (lead) LeadBlue else Color.White.copy(alpha = 0.14f))
-            .border(1.dp, Color.White.copy(alpha = if (lead) 0.18f else 0.12f), CircleShape)
+            .pageGlass(LocalGlass.current, lead)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1768,8 +2155,249 @@ private fun hintFor(reason: String): String? {
         r.contains("refused the login") || r.contains("auth") -> tr("hint.auth")
         r.contains("key changed") -> tr("hint.keychanged")
         r.contains("timed out") || r.contains("connection refused") || r.contains("unreachable") || r.contains("no route") -> tr("hint.unreachable")
-        r.contains("not found") || r.contains("exit 127") || r.contains("no such file") -> tr("hint.notfound")
+        r.contains("not found") || r.contains("exit 127") || r.contains("no such file") || r.contains("no thinkterm") -> tr("hint.notfound")
+        r.contains("older thinkterm") || r.contains("newer thinkterm") -> tr("hint.version")
         r.contains("codec") || r.contains("version") -> tr("hint.version")
         else -> null
+    }
+}
+
+// MARK: ThinkTerm onto the host
+
+/// ThinkTerm's install on the host, or its update to this app's release,
+/// over the star sky in the connection card's place: the desktop's
+/// question first -- what goes where, from which download source, the
+/// sessions kept -- then what the host prints as it goes, and how it
+/// ended. The iOS app draws the same.
+@Composable
+private fun BoxScope.InstallCard(model: TerminalModel, install: HostInstall, hostName: String, endpoint: String) {
+    val settings = model.settings
+    val clear = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.6f), blurRadius = 16f))
+    // Back closes it while that stops it; once the host is being changed,
+    // it goes on to its end.
+    BackHandler { if (install.mayStop) model.installClose() }
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                }
+            }
+            .safeDrawingPadding()
+            .padding(horizontal = 28.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = maxHeight),
+        ) {
+            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.weight(1f))
+            Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                when {
+                    install.stopped -> Icon(Icons.Default.Warning, contentDescription = null, tint = Amber, modifier = Modifier.size(40.dp))
+                    install.reconnects -> Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF30D158), modifier = Modifier.size(40.dp))
+                    else -> {}
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        tr(if (install.update) "install.title.update" else "install.title", install.version),
+                        color = if (install.stopped) Amber else Color.White.copy(alpha = 0.7f),
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = clear,
+                    )
+                    BasicText(
+                        hostName,
+                        style = clear.copy(color = Color.White, fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        autoSize = TextAutoSize.StepBased(minFontSize = 18.sp, maxFontSize = 34.sp),
+                    )
+                    if (endpoint.isNotEmpty()) {
+                        Text(endpoint, color = Color.White.copy(alpha = 0.55f), fontSize = 15.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = clear)
+                    }
+                }
+                val said = Color.White.copy(alpha = 0.85f)
+                when {
+                    install.phase == "asking" -> {
+                        Text(tr(if (install.update) "install.body.update" else "install.body"), color = said, fontSize = 16.sp, lineHeight = 22.sp, style = clear)
+                        when (install.packageNote) {
+                            "updated" -> Text(tr("install.package.updated"), color = said, fontSize = 15.sp, lineHeight = 21.sp, style = clear)
+                            "left_behind" -> Text(tr("install.package.left", install.packageReason), color = Amber, fontSize = 15.sp, lineHeight = 21.sp, style = clear)
+                        }
+                        val chosen = install.chosenSource(settings.downloadSource)
+                        InstallSources(install, chosen) { settings.downloadSource = it }
+                        if (install.update) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(tr("install.keep"), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                                    Text(tr("install.keep.note"), color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp, lineHeight = 18.sp)
+                                }
+                                IosSwitch(settings.keepSessionsOnUpdate) { settings.keepSessionsOnUpdate = it }
+                            }
+                        }
+                        install.commands[chosen]?.let { command ->
+                            InstallCommand(command) { model.copyQuietly(command) }
+                        }
+                    }
+                    install.phase == "asking_restart" -> {
+                        Text(tr("install.restart.title"), color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, style = clear)
+                        Text(tr("install.restart.body"), color = said, fontSize = 16.sp, lineHeight = 22.sp, style = clear)
+                    }
+                    install.outcome != null -> Text(install.outcome!!, color = said, fontSize = 17.sp, lineHeight = 23.sp, style = clear)
+                    else -> install.working?.let { working ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                            Text(working, color = said, fontSize = 17.sp, style = clear)
+                        }
+                    }
+                }
+                if (install.lines.isNotEmpty()) InstallLog(install.lines)
+            }
+            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.weight(2f))
+            Column(
+                Modifier.fillMaxWidth().padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when {
+                    install.phase == "asking" -> {
+                        PageButton(tr(if (install.update) "install.go.update" else "install.go"), lead = true) { model.installAnswer(go = true) }
+                        PageButton(tr("cancel"), lead = false) { model.installClose() }
+                    }
+                    install.phase == "asking_restart" -> {
+                        PageButton(tr("install.leave"), lead = true) { model.installRestart(false) }
+                        PageButton(tr("install.restart"), lead = false) { model.installRestart(true) }
+                    }
+                    install.done.isNotEmpty() && !install.reconnects -> {
+                        if (install.retries) {
+                            PageButton(tr("retry"), lead = true) { model.installStart(install.update) }
+                        }
+                        PageButton(tr("close"), lead = !install.retries) { model.installClose() }
+                    }
+                    install.done.isEmpty() && install.mayStop -> PageButton(tr("cancel"), lead = false) { model.installClose() }
+                }
+            }
+        }
+    }
+}
+
+/// Where the host downloads the release from, as the desktop's Settings
+/// has it: one row with the choice, a menu of the others (the chosen one
+/// kept for next time), and what the choice does in plain words.
+@Composable
+private fun InstallSources(install: HostInstall, chosen: String, choose: (String) -> Unit) {
+    var picking by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(tr("install.source"), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Box {
+                Row(
+                    Modifier
+                        .pageGlass(LocalGlass.current, lead = false)
+                        .clickable { picking = true }
+                        .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(HostInstall.sourceLabel(chosen), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    DesktopIcon("chevrons-up-down", size = 16.dp, tint = Color.White.copy(alpha = 0.7f))
+                }
+                AppMenu(expanded = picking, onDismissRequest = { picking = false }) {
+                    val (mirrors, others) = install.sources.partition(HostInstall::isMirror)
+                    val row: @Composable (String) -> Unit = { source ->
+                        AppMenuItem(
+                            text = { Text(HostInstall.sourceLabel(source)) },
+                            selected = source == chosen,
+                            onClick = {
+                                picking = false
+                                choose(source)
+                            },
+                        )
+                    }
+                    others.forEach { row(it) }
+                    if (mirrors.isNotEmpty()) {
+                        AppMenuDivider()
+                        Text(
+                            tr("install.source.mirrors"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+                        )
+                        mirrors.forEach { row(it) }
+                    }
+                }
+            }
+        }
+        Text(
+            HostInstall.sourceNote(chosen) + "\n" + tr("install.source.check"),
+            color = Color.White.copy(alpha = 0.6f),
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+        )
+    }
+}
+
+/// The command that does the same by hand, on the host; a tap copies it.
+@Composable
+private fun InstallCommand(command: String, copy: () -> Unit) {
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("install.manual"), color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Text(tr(if (copied) "copied" else "copy"), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Text(
+            command,
+            color = Color.White.copy(alpha = 0.75f),
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.White.copy(alpha = 0.08f))
+                .clickable {
+                    copy()
+                    copied = true
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+    }
+}
+
+/// What the install has said, and the host's output, the newest in view.
+@Composable
+private fun InstallLog(lines: List<String>) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(lines.size, lines.lastOrNull()) { scroll.animateScrollTo(scroll.maxValue) }
+    androidx.compose.foundation.text.selection.SelectionContainer {
+        Text(
+            lines.joinToString("\n"),
+            color = Color.White.copy(alpha = 0.7f),
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 240.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black.copy(alpha = 0.35f))
+                .verticalScroll(scroll)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        )
     }
 }

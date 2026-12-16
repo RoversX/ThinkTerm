@@ -280,6 +280,18 @@ impl TreeModel {
         (String::new(), None, None)
     }
 
+    /// The title of the tab `pane` is in, as the session view last had it.
+    pub fn tab_title_of_pane(&self, pane: PaneId) -> Option<&str> {
+        let session = self.session.as_ref()?;
+        session
+            .projects
+            .iter()
+            .flat_map(|project| &project.threads)
+            .flat_map(|thread| &thread.tabs)
+            .find(|tab| tab.pane_ids.contains(&pane))
+            .map(|tab| tab.title.as_str())
+    }
+
     /// The title the server reported with an agent's status, when it did.
     pub fn record_agent_details(&mut self, pane_id: PaneId, agent_id: &str, title: &str) {
         self.agent_details.insert(pane_id, (agent_id.to_string(), title.to_string()));

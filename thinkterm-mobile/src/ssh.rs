@@ -13,6 +13,7 @@
 //! A remembered key that changes is always rejected.
 
 use crate::{addresses, icons};
+use crate::monitor::{SampleKind, MAX_PROCESS_ROWS};
 use anyhow::{anyhow, Context, Result};
 use russh::client::{self, Handler};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -97,6 +98,12 @@ pub enum Out {
     ChatLine { generation: u64, line: String },
     /// Close the channel of opening `generation`.
     ChatClose(u64),
+    /// Run `command` on a channel of its own for the server status page,
+    /// as `generation`, and again each time it ends by itself
+    /// (`monitor`).
+    MonitorOpen { generation: u64, kind: SampleKind, command: String },
+    /// Close the server status channel `generation`.
+    MonitorClose(u64),
     Close,
 }
 
@@ -143,6 +150,14 @@ pub enum Net {
         missing: bool,
         reason: String,
     },
+    /// A server status channel opened (again), the host answering in
+    /// `latency_ms`.
+    MonitorOpened { generation: u64, latency_ms: u32 },
+    /// Whole lines a server status channel printed.
+    MonitorLines { generation: u64, lines: Vec<String> },
+    /// A server status channel ended other than by itself, or never
+    /// opened.
+    MonitorEnded { generation: u64, reason: String },
     Closed(String),
 }
 
@@ -185,7 +200,7 @@ const PROBE: &str = "for b in thinkterm wezterm; do \
     [ -x \"$p\" ] && { printf %s\\\\n \"$p\"; exit 0; }; done; exit 127";
 
 /// A word for the remote shell, whatever is in it.
-fn shell_quote(word: &str) -> String {
+pub(crate) fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
@@ -212,7 +227,7 @@ struct Chat {
 }
 
 /// Longest line taken from the bridge; a longer one is dropped whole.
-const CHAT_LINE: usize = 8 << 20;
+const CHAT_LINE: usize = thinkterm_agent_chat::CHAT_LINE_BYTES;
 /// Of the bridge's stderr this much of the end is kept: enough for clap's
 /// "unrecognized subcommand" over the usage and help lines it prints after.
 const CHAT_ERR_KEPT: usize = 4 << 10;
@@ -406,6 +421,318 @@ async fn run_chat(
     }
     for chat in chats {
         chat.close().await;
+    }
+}
+
+/// What the network thread is asked of the server status page's channels
+/// (`Out::Monitor*`).
+enum MonitorAsk {
+    Open { generation: u64, kind: SampleKind, command: String },
+    Close(u64),
+}
+
+/// Bound the frame before allocating parsed rows or queueing data to the
+/// core. Only complete samples (or the script's unsupported reply) cross.
+struct MonitorFrame {
+    kind: SampleKind,
+    partial: Vec<u8>,
+    lines: Vec<String>,
+    bytes: usize,
+    rows: Option<usize>,
+    last_sample: Option<tokio::time::Instant>,
+}
+
+impl MonitorFrame {
+    fn new(kind: SampleKind) -> Self {
+        Self { kind, partial: Vec::new(), lines: Vec::new(), bytes: 0, rows: None, last_sample: None }
+    }
+
+    fn deadline(&self, started: tokio::time::Instant) -> tokio::time::Instant {
+        self.last_sample.unwrap_or(started) + MONITOR_STALL
+    }
+
+    fn push(&mut self, data: &[u8], mut deliver: impl FnMut(Vec<String>)) -> Result<(), String> {
+        for piece in data.split_inclusive(|b| *b == b'\n') {
+            self.bytes += piece.len();
+            if self.bytes > MONITOR_SAMPLE_BYTES
+                || self.lines.len() >= MONITOR_SAMPLE_LINES
+                || self.partial.len() + piece.len() > MONITOR_LINE
+            {
+                return Err("the host's monitor sample is too large".into());
+            }
+            self.partial.extend_from_slice(piece);
+            if piece.last() != Some(&b'\n') {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&self.partial).trim_end().to_string();
+            self.partial.clear();
+            let start = match self.kind {
+                SampleKind::Stats => line == "@t",
+                SampleKind::Processes => line.starts_with("@p "),
+            };
+            let complete = (line == "@e" && self.rows.is_some()) || line.starts_with("@unsupported ");
+            if start {
+                self.rows = Some(0);
+            } else if !complete && self.kind == SampleKind::Processes {
+                if let Some(rows) = &mut self.rows {
+                    *rows += 1;
+                    if *rows > MAX_PROCESS_ROWS {
+                        return Err("the host returned too many monitor process rows".into());
+                    }
+                }
+            }
+            self.lines.push(line);
+            if complete {
+                self.last_sample = Some(tokio::time::Instant::now());
+                deliver(std::mem::take(&mut self.lines));
+                self.rows = None;
+                self.bytes = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod monitor_frame_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_requires_a_complete_sample_of_the_requested_kind() {
+        let mut frame = MonitorFrame::new(SampleKind::Stats);
+        let mut samples = Vec::new();
+        let opened = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for part in [b"banner\n@linux\n".as_slice(), b"@p 0 0\n@e\n", b"@t\n@f /proc/up", b"time\n100 0\n"] {
+            frame.push(part, |s| samples.push(s)).unwrap();
+            assert!(samples.is_empty());
+            assert_eq!(frame.deadline(opened), opened + MONITOR_STALL);
+        }
+        frame.push(b"@e\n@t\n@e\n", |s| samples.push(s)).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(samples[0].iter().any(|s| s == "@f /proc/uptime"));
+        assert_eq!(samples[1], ["@t", "@e"]);
+        let next = frame.deadline(opened);
+        assert_eq!(next, tokio::time::Instant::now() + MONITOR_STALL);
+        tokio::time::advance(MONITOR_STALL).await;
+        frame.push(b"@t\n", |_| panic!("incomplete")).unwrap();
+        assert!(frame.deadline(opened) <= tokio::time::Instant::now());
+    }
+
+    #[test]
+    fn the_process_budget_includes_exactly_the_two_top_lists() {
+        let row = "123 1.0 8 user example\n";
+        let mut frame = MonitorFrame::new(SampleKind::Processes);
+        let sample = format!("@p 200 200\n{}", row.repeat(MAX_PROCESS_ROWS));
+        frame.push(sample.as_bytes(), |_| panic!("incomplete")).unwrap();
+        frame.push(b"@e\n", |s| assert_eq!(s.len(), MAX_PROCESS_ROWS + 2)).unwrap();
+        frame.push(sample.as_bytes(), |_| panic!("incomplete")).unwrap();
+        assert!(frame.push(row.as_bytes(), |_| panic!("oversized")).is_err());
+    }
+
+    #[test]
+    fn a_stats_sample_has_a_byte_limit_across_short_lines() {
+        let mut frame = MonitorFrame::new(SampleKind::Stats);
+        frame.push(b"@t\n", |_| panic!("incomplete")).unwrap();
+        let line = format!("{}\n", "x".repeat(1023));
+        for _ in 0..(MONITOR_SAMPLE_BYTES / line.len() - 1) {
+            frame.push(line.as_bytes(), |_| panic!("incomplete")).unwrap();
+        }
+        assert!(frame.push(line.as_bytes(), |_| panic!("oversized")).is_err());
+    }
+}
+
+/// A server status channel: a read-only script that prints what the host
+/// is doing a line at a time, and ends by itself after a while
+/// (`monitor`).
+struct Watched {
+    generation: u64,
+    command: String,
+    reader: russh::ChannelReadHalf,
+    writer: russh::ChannelWriteHalf<client::Msg>,
+    frame: MonitorFrame,
+    err: String,
+    exit: Option<u32>,
+    started: tokio::time::Instant,
+}
+
+/// Allows for the slowest refresh (7 s) and slow host tools.
+const MONITOR_STALL: Duration = Duration::from_secs(30);
+/// A run that ended by itself sooner than this is not started again: one
+/// that keeps ending at once would start for ever.
+const MONITOR_RUN_MIN: Duration = Duration::from_secs(20);
+/// A sample with an overlong line is rejected before reaching the core.
+const MONITOR_LINE: usize = 64 << 10;
+// Leave room for per-core counters and mount lists on large hosts.
+const MONITOR_SAMPLE_BYTES: usize = 4 << 20;
+const MONITOR_SAMPLE_LINES: usize = 32_768;
+/// How much of its stderr's end is kept, for the reason it failed.
+const MONITOR_ERR_KEPT: usize = 2 << 10;
+
+impl Watched {
+    /// Opens its channel and starts it; also how long the host took to
+    /// grant the channel, a round trip.
+    async fn open(
+        session: &client::Handle<HostKeyCheck>,
+        generation: u64,
+        kind: SampleKind,
+        command: String,
+    ) -> Result<(Self, u32)> {
+        let asked = std::time::Instant::now();
+        let channel = bounded("opening the server status channel", session.channel_open_session()).await?;
+        let latency = asked.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        bounded("starting the server status", channel.exec(true, command.clone())).await?;
+        let (reader, writer) = channel.split();
+        let watched = Self {
+            generation,
+            command,
+            reader,
+            writer,
+            frame: MonitorFrame::new(kind),
+            err: String::new(),
+            exit: None,
+            started: tokio::time::Instant::now(),
+        };
+        Ok((watched, latency))
+    }
+
+    async fn close(self) {
+        let _ = self.writer.eof().await;
+        let _ = self.writer.close().await;
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.frame.deadline(self.started)
+    }
+
+    /// Takes in what the channel said, its whole lines on to the core; at
+    /// its end, whether it ended by itself, and why not.
+    fn take(&mut self, msg: Option<ChannelMsg>, deliver: &dyn Fn(Net)) -> Option<Result<(), String>> {
+        match msg {
+            Some(ChannelMsg::Data { data }) => {
+                let result = self.frame.push(&data, |lines| {
+                    deliver(Net::MonitorLines { generation: self.generation, lines });
+                });
+                result.err().map(Err)
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                self.err.push_str(&String::from_utf8_lossy(&data));
+                if self.err.len() > MONITOR_ERR_KEPT {
+                    let mut cut = self.err.len() - MONITOR_ERR_KEPT;
+                    while !self.err.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    self.err.drain(..cut);
+                }
+                None
+            }
+            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                self.exit = Some(exit_status);
+                None
+            }
+            Some(ChannelMsg::Close) | None => Some(match self.exit {
+                Some(0) if self.frame.last_sample.is_some() => Ok(()),
+                exit => {
+                    let said = self.err.lines().map(str::trim).filter(|l| !l.is_empty()).last();
+                    Err(match (exit, said) {
+                        (_, Some(said)) => said.to_string(),
+                        (Some(code), None) => format!("the host's script ended with status {code}"),
+                        (None, None) => "the host ended the server status".to_string(),
+                    })
+                }
+            }),
+            Some(_) => None,
+        }
+    }
+}
+
+/// The next message of any server status channel, and which one it is;
+/// never while none is open.
+async fn monitor_wait(watched: &mut [Watched]) -> (usize, Option<ChannelMsg>) {
+    if watched.is_empty() {
+        return std::future::pending().await;
+    }
+    let waits = watched.iter_mut().map(|w| Box::pin(w.reader.wait()));
+    let (msg, at, _) = futures::future::select_all(waits).await;
+    (at, msg)
+}
+
+/// The server status page's channels, run beside the protocol's and
+/// polled with it, as the chats' are: every one is read to its end, a
+/// channel nobody reads stalling the session's every channel. A run that
+/// ends by itself, as each does after about a minute, starts again at
+/// once while it is wanted; one that fails is said, and left.
+async fn run_monitor(
+    session: &client::Handle<HostKeyCheck>,
+    mut asks: UnboundedReceiver<MonitorAsk>,
+    deliver: &dyn Fn(Net),
+) {
+    let mut watched: Vec<Watched> = Vec::new();
+    let open = |generation: u64, kind: SampleKind, command: String| async move {
+        match Watched::open(session, generation, kind, command).await {
+            Ok((opened, latency_ms)) => {
+                deliver(Net::MonitorOpened { generation, latency_ms });
+                Some(opened)
+            }
+            Err(err) => {
+                deliver(Net::MonitorEnded { generation, reason: format!("{err:#}") });
+                None
+            }
+        }
+    };
+    loop {
+        let silent = watched.iter().map(Watched::deadline).min();
+        tokio::select! {
+            ask = asks.recv() => match ask {
+                None => break,
+                Some(MonitorAsk::Open { generation, kind, command }) => {
+                    if let Some(at) = watched.iter().position(|w| w.generation == generation) {
+                        watched.remove(at).close().await;
+                    }
+                    if let Some(opened) = open(generation, kind, command).await {
+                        watched.push(opened);
+                    }
+                }
+                Some(MonitorAsk::Close(generation)) => {
+                    if let Some(at) = watched.iter().position(|w| w.generation == generation) {
+                        watched.remove(at).close().await;
+                    }
+                }
+            },
+            (at, msg) = monitor_wait(&mut watched) => {
+                if let Some(ended) = watched[at].take(msg, deliver) {
+                    let done = watched.remove(at);
+                    match ended {
+                        Ok(()) if done.started.elapsed() >= MONITOR_RUN_MIN => {
+                            if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
+                                watched.push(opened);
+                            }
+                        }
+                        Ok(()) => deliver(Net::MonitorEnded {
+                            generation: done.generation,
+                            reason: "the host's script ended at once".into(),
+                        }),
+                        Err(reason) => {
+                            let generation = done.generation;
+                            done.close().await;
+                            deliver(Net::MonitorEnded { generation, reason });
+                        }
+                    }
+                }
+            }
+            () = tokio::time::sleep_until(silent.unwrap_or_else(tokio::time::Instant::now)), if silent.is_some() => {
+                let now = tokio::time::Instant::now();
+                while let Some(at) = watched.iter().position(|w| w.deadline() <= now) {
+                    let quiet = watched.remove(at);
+                    let generation = quiet.generation;
+                    quiet.close().await;
+                    deliver(Net::MonitorEnded { generation, reason: "the host did not finish a monitor sample in time".into() });
+                }
+            }
+        }
+    }
+    for w in watched {
+        w.close().await;
     }
 }
 
@@ -748,6 +1075,140 @@ pub fn spawn(params: SshParams, deliver: Box<dyn Fn(Net) + Send>) -> UnboundedSe
     out_tx
 }
 
+/// Install ThinkTerm on the host, or bring its own to the app's release
+/// (`install`), on a session of its own, on a thread of its own, as the
+/// desktop opens one for it: what the job says goes to `tell`, the
+/// person's answers come through the sender returned. Dropping it ends
+/// the job where it may still be stopped.
+pub fn spawn_install(
+    params: SshParams,
+    job: crate::install::Job,
+    tell: Box<dyn Fn(crate::install::Event) + Send>,
+) -> UnboundedSender<crate::install::Reply> {
+    let (reply_tx, mut replies) = unbounded_channel();
+    std::thread::Builder::new()
+        .name("thinkterm-install".into())
+        .spawn(move || {
+            let done = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime.block_on(async {
+                    // A key to approve, or any other question of the
+                    // connection's, ends it: the host was reached before.
+                    let connect = async { signed_in(&params, &|_: Net| {}).await.map(Remote) };
+                    crate::install::run(job, &crate::install::Https, connect, &mut replies, &*tell).await
+                }),
+                Err(err) => {
+                    tell(crate::install::Event::Line(format!("tokio runtime: {err}")));
+                    crate::install::Done::Failed(crate::install::Why::Error)
+                }
+            };
+            tell(crate::install::Event::Done(done));
+        })
+        .expect("spawning the install thread");
+    reply_tx
+}
+
+/// The host, signed in to, for the install's commands.
+struct Remote(SignedIn);
+
+/// The longest the host's installer may say nothing: it prints its
+/// download's progress every two seconds, and unpacking is quick.
+const INSTALL_QUIET: Duration = Duration::from_secs(10 * 60);
+
+/// After the exit status, the rest of the output is waited for this long.
+const AFTER_EXIT: Duration = Duration::from_secs(5);
+
+/// A line of the host's longer than this is given in pieces.
+const INSTALL_LINE: usize = 16 * 1024;
+
+/// The whole lines in `pending`, each without its newline, given to
+/// `line`; a line too long for `INSTALL_LINE` in pieces. What is left is
+/// the start of the next.
+fn take_lines(pending: &mut Vec<u8>, line: &mut dyn FnMut(String)) {
+    while let Some(end) = pending
+        .iter()
+        .take(INSTALL_LINE)
+        .position(|&b| b == b'\n')
+        .or((pending.len() >= INSTALL_LINE).then_some(INSTALL_LINE - 1))
+    {
+        let rest = pending.split_off(end + 1);
+        let whole = pending.strip_suffix(b"\n").unwrap_or(pending);
+        line(String::from_utf8_lossy(whole).into_owned());
+        *pending = rest;
+    }
+}
+
+impl crate::install::Host for Remote {
+    async fn capture(&self, command: &str) -> Result<String> {
+        let out = output(&self.0.session, command.to_string(), 64 << 10).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    async fn relay(&self, command: &str, input: Vec<u8>, line: &mut dyn FnMut(String)) -> Result<Option<u32>> {
+        let channel = bounded("opening a channel", self.0.session.channel_open_session()).await?;
+        bounded("exec", channel.exec(true, command)).await?;
+        let (mut reader, writer) = channel.split();
+        // The input goes while the output is read; it stays open until the
+        // command has ended, which reads it by exact lengths.
+        let send = async {
+            if !input.is_empty() {
+                writer.data(&input[..]).await.context("sending the installer over SSH")?;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        let read = async {
+            let (mut out, mut err, mut status) = (Vec::new(), Vec::new(), None);
+            loop {
+                let wait = if status.is_some() { AFTER_EXIT } else { INSTALL_QUIET };
+                match tokio::time::timeout(wait, reader.wait()).await {
+                    Ok(Some(ChannelMsg::Data { data })) => {
+                        out.extend_from_slice(&data);
+                        take_lines(&mut out, line);
+                    }
+                    Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                        err.extend_from_slice(&data);
+                        take_lines(&mut err, line);
+                    }
+                    Ok(Some(ChannelMsg::ExitStatus { exit_status })) => status = Some(exit_status),
+                    Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
+                    Ok(Some(_)) => {}
+                    Err(_) if status.is_some() => break,
+                    Err(_) => anyhow::bail!("the host said nothing for {} minutes", INSTALL_QUIET.as_secs() / 60),
+                }
+            }
+            for rest in [out, err] {
+                if !rest.is_empty() {
+                    line(String::from_utf8_lossy(&rest).into_owned());
+                }
+            }
+            Ok(status)
+        };
+        // Done once the reading is: input the command never took leaves the
+        // sending parked on a window that does not open again (it stopped
+        // reading, or the link died), and nothing else wakes it.
+        let (sent, read) = {
+            tokio::pin!(send, read);
+            let mut sent = None;
+            loop {
+                tokio::select! {
+                    result = &mut send, if sent.is_none() => sent = Some(result),
+                    result = &mut read => break (sent, result),
+                }
+            }
+        };
+        let _ = writer.close().await;
+        // Ended with a status, that is what it says, all of its input taken
+        // in or not: a command that stops early (a host it does not run on)
+        // reads no more, and the input's failing to go is no news.
+        match read? {
+            Some(status) => Ok(Some(status)),
+            None => match sent {
+                Some(sent) => sent.map(|()| None),
+                None => Err(anyhow!("the host stopped taking the installer")),
+            },
+        }
+    }
+}
+
 /// How long any one step of the handshake may take. The transport's
 /// own keepalive only starts once the login is through, so until then
 /// this is the only thing that ends a server that stops answering.
@@ -1054,11 +1515,20 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
     Ok(session)
 }
 
-async fn run(
-    params: SshParams,
-    mut out_rx: UnboundedReceiver<Out>,
-    deliver: &dyn Fn(Net),
-) -> Result<String> {
+/// A session signed in to the host, and what it took to reach it.
+struct SignedIn {
+    session: client::Handle<HostKeyCheck>,
+    /// The jump host's session it runs through, held as long as it.
+    _through: Option<Arc<client::Handle<HostKeyCheck>>>,
+    /// The other address of the host's it went through, as a person
+    /// writes it (`addresses`).
+    via: Option<String>,
+}
+
+/// Reach the host and sign in, as every connection to it is made: through
+/// the app's tailnet, its jump host or the system's network, each of its
+/// addresses raced, its key held to the one seen before.
+async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn> {
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: (params.keepalive_secs > 0).then(|| Duration::from_secs(params.keepalive_secs)),
@@ -1163,6 +1633,15 @@ async fn run(
         addresses::remember_reached(&own.0, own.1, &way, &address);
     }
     let via = (address != own).then(|| addresses::shown(&address, params.port));
+    Ok(SignedIn { session, _through, via })
+}
+
+async fn run(
+    params: SshParams,
+    mut out_rx: UnboundedReceiver<Out>,
+    deliver: &dyn Fn(Net),
+) -> Result<String> {
+    let SignedIn { session, _through, via } = signed_in(&params, deliver).await?;
 
     let mut channel = bounded("opening a session channel", session.channel_open_session()).await?;
     // The CLI's path, when found, runs the chat's bridge too.
@@ -1199,7 +1678,9 @@ async fn run(
                 | Out::Probe
                 | Out::ChatOpen { .. }
                 | Out::ChatLine { .. }
-                | Out::ChatClose(_)) => {
+                | Out::ChatClose(_)
+                | Out::MonitorOpen { .. }
+                | Out::MonitorClose(_)) => {
                     let _ = upload_tx.send(beside);
                 }
                 Out::Close => break,
@@ -1236,6 +1717,11 @@ async fn run(
     let chats = run_chat(&session, cli.clone(), params.remote_command.clone(), chat_rx, deliver);
     tokio::pin!(chats);
     let mut chats_done = false;
+    // The server status page's channels, likewise.
+    let (monitor_tx, monitor_rx) = unbounded_channel::<MonitorAsk>();
+    let monitors = run_monitor(&session, monitor_rx, deliver);
+    tokio::pin!(monitors);
+    let mut monitors_done = false;
     let start = |id: u64, name: String, path: String, cancels: &mut std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>| {
         let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
         cancels.insert(id, cancel_tx);
@@ -1317,9 +1803,16 @@ async fn run(
                 Out::ChatClose(generation) => {
                     let _ = chat_tx.send(ChatAsk::Close(generation));
                 }
+                Out::MonitorOpen { generation, kind, command } => {
+                    let _ = monitor_tx.send(MonitorAsk::Open { generation, kind, command });
+                }
+                Out::MonitorClose(generation) => {
+                    let _ = monitor_tx.send(MonitorAsk::Close(generation));
+                }
                 _ => {}
             },
             () = &mut chats, if !chats_done => chats_done = true,
+            () = &mut monitors, if !monitors_done => monitors_done = true,
             Some(alive) = futures::StreamExt::next(&mut probes), if !probes.is_empty() => {
                 if !alive {
                     // Gone without a word, as a connection is that a
@@ -2074,6 +2567,20 @@ mod upload_tests {
     }
 }
 
+/// A test's sshd, ended along with the test. `Child` has no `Drop` that ends
+/// the process, so a test that panicked after starting one would leave it
+/// running, listening on its port.
+#[cfg(test)]
+struct TestSshd(std::process::Child);
+
+#[cfg(test)]
+impl Drop for TestSshd {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Sign-in with a security key, end to end: the phone's signer, the key
 /// held to the phone (a key in software, behind NFC's framing, as the
 /// shell would pass its APDUs), and a real sshd checking the signature.
@@ -2208,16 +2715,18 @@ mod security_key_tests {
             ),
         )
         .unwrap();
-        let mut server = Command::new(sshd)
-            .arg("-D")
-            .arg("-e")
-            .arg("-p")
-            .arg(port.to_string())
-            .arg("-f")
-            .arg(path("sshd_config"))
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let server = TestSshd(
+            Command::new(sshd)
+                .arg("-D")
+                .arg("-e")
+                .arg("-p")
+                .arg(port.to_string())
+                .arg("-f")
+                .arg(path("sshd_config"))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         for _ in 0..50 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 break;
@@ -2259,8 +2768,7 @@ mod security_key_tests {
             run(params, receiver, &|event| events.borrow_mut().push(event)),
         )
         .await;
-        let _ = server.kill();
-        let _ = server.wait();
+        drop(server);
         let events = events.into_inner();
         let output: Vec<u8> = events
             .iter()
@@ -2296,3 +2804,256 @@ mod tcp_tests {
     }
 }
 
+/// Sign-in against an sshd that offers no key exchange but the post-quantum
+/// mlkem768x25519-sha256, OpenSSH's default from 10.0: russh has to agree on
+/// it with ml-kem, or there is no session. Needs an sshd from OpenSSH 9.9 or
+/// newer that runs as this user, named by THINKTERM_TEST_PQ_SSHD; without one
+/// the test passes untried. Worth a run whenever russh or ml-kem moves.
+#[cfg(test)]
+mod post_quantum_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[tokio::test]
+    async fn the_post_quantum_key_exchange_signs_in() {
+        let Some(sshd) = std::env::var_os("THINKTERM_TEST_PQ_SSHD") else {
+            eprintln!("untried: THINKTERM_TEST_PQ_SSHD names no sshd");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for key in ["host_key", "client_key"] {
+            let made = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(path(key))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let listed = Command::new("ssh-keygen")
+            .args(["-l", "-E", "sha256", "-f"])
+            .arg(path("host_key.pub"))
+            .output()
+            .unwrap();
+        let fingerprint = String::from_utf8(listed.stdout)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string();
+        std::fs::copy(path("client_key.pub"), path("authorized_keys")).unwrap();
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        std::fs::write(
+            path("sshd_config"),
+            format!(
+                "ListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\n\
+                 KexAlgorithms mlkem768x25519-sha256\nAuthenticationMethods publickey\n\
+                 StrictModes no\nPrintMotd no\nLogLevel DEBUG1\n",
+                path("host_key").display(),
+                path("authorized_keys").display(),
+                path("sshd.pid").display(),
+            ),
+        )
+        .unwrap();
+        let server = TestSshd(
+            Command::new(sshd)
+                .arg("-D")
+                .arg("-e")
+                .arg("-p")
+                .arg(port.to_string())
+                .arg("-f")
+                .arg(path("sshd_config"))
+                .stderr(std::fs::File::create(path("sshd.log")).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let params = SshParams {
+            request_id: "post-quantum".into(),
+            host: "127.0.0.1".into(),
+            port,
+            other_addresses: Vec::new(),
+            user,
+            auth: Auth::KeyPem {
+                pem: std::fs::read_to_string(path("client_key")).unwrap(),
+                passphrase: None,
+            },
+            known_host: Some(fingerprint),
+            remote_command: "echo signed-in-after-ml-kem".into(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let (_sender, receiver) = unbounded_channel();
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            run(params, receiver, &|event| events.borrow_mut().push(event)),
+        )
+        .await;
+        drop(server);
+        let log = std::fs::read_to_string(path("sshd.log")).unwrap_or_default();
+        let events = events.into_inner();
+        let output: Vec<u8> = events
+            .iter()
+            .filter_map(|event| match event {
+                Net::Data(data) => Some(data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Net::Connected { .. })),
+            "not signed in: {result:?}\n{log}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output).contains("signed-in-after-ml-kem"),
+            "{result:?}"
+        );
+        assert!(
+            log.contains("kex: algorithm: mlkem768x25519-sha256"),
+            "{log}"
+        );
+    }
+}
+
+/// The install's commands on a real sshd: what they print, line by line,
+/// and how they end, their input held open as the installer's is. Only
+/// harmless commands run; the installer itself never does here.
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use crate::install::Host;
+    use std::process::Command;
+
+    fn sshd_binary() -> Option<&'static str> {
+        ["/usr/sbin/sshd", "/usr/bin/sshd"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+    }
+
+    /// A signed-in session to a test sshd of this user's, and the sshd.
+    async fn reached(dir: &std::path::Path) -> Option<(Remote, TestSshd)> {
+        let sshd = sshd_binary()?;
+        let path = |name: &str| dir.join(name);
+        for key in ["host_key", "user_key"] {
+            let made = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(path(key)).status().unwrap();
+            assert!(made.success());
+        }
+        let listed = Command::new("ssh-keygen").args(["-l", "-E", "sha256", "-f"]).arg(path("host_key.pub")).output().unwrap();
+        let fingerprint = String::from_utf8(listed.stdout).unwrap().split_whitespace().nth(1).unwrap().to_string();
+        std::fs::copy(path("user_key.pub"), path("authorized_keys")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(
+            path("sshd_config"),
+            format!(
+                "ListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\n\
+                 AuthenticationMethods publickey\nUsePAM no\nStrictModes no\nPrintMotd no\n",
+                path("host_key").display(),
+                path("authorized_keys").display(),
+                path("sshd.pid").display(),
+            ),
+        )
+        .unwrap();
+        let server = TestSshd(
+            Command::new(sshd)
+                .args(["-D", "-e", "-p", &port.to_string(), "-f"])
+                .arg(path("sshd_config"))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap().trim().to_string();
+        let params = SshParams {
+            request_id: "install".into(),
+            host: "127.0.0.1".into(),
+            port,
+            other_addresses: Vec::new(),
+            user,
+            auth: Auth::KeyPem { pem: std::fs::read_to_string(path("user_key")).unwrap(), passphrase: None },
+            known_host: Some(fingerprint),
+            remote_command: String::new(),
+            keepalive_secs: 0,
+            jump: None,
+        };
+        let signed = signed_in(&params, &|_: Net| {}).await.expect("signed in");
+        Some((Remote(signed), server))
+    }
+
+    #[tokio::test]
+    async fn the_install_reads_the_hosts_answers_and_lines_and_how_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((remote, _server)) = reached(dir.path()).await else {
+            return;
+        };
+        // A probe's answer is what it printed on stdout.
+        let said = remote.capture("{ echo one; echo two >&2; printf three; }").await.unwrap();
+        assert_eq!(said, "one\nthree");
+
+        // The input is read by its exact length while ours stays open, as
+        // the installer's payload is; lines come whole whatever the reads,
+        // from either stream, and the last without its newline too.
+        let payload = vec![b'x'; 200_000];
+        let command = "head -c 200000 > /dev/null && echo got-it; printf 'part'; sleep 0.2; printf 'ial\\n'; \
+                       echo on-stderr >&2; printf 'no newline'; exit 7";
+        let mut lines = Vec::new();
+        let status = tokio::time::timeout(Duration::from_secs(20), remote.relay(command, payload, &mut |line| lines.push(line)))
+            .await
+            .expect("the command ended without our input ending")
+            .unwrap();
+        assert_eq!(status, Some(7));
+        assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
+        assert!(lines.contains(&"got-it".to_string()), "{lines:?}");
+        assert!(lines.contains(&"partial".to_string()), "{lines:?}");
+        assert!(lines.contains(&"on-stderr".to_string()), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("no newline"), "{lines:?}");
+
+        // A command with nothing to read, and a clean exit.
+        let mut lines = Vec::new();
+        let status = remote.relay("{ echo done; } </dev/null", Vec::new(), &mut |line| lines.push(line)).await.unwrap();
+        assert_eq!((status, lines), (Some(0), vec!["done".to_string()]));
+    }
+
+    #[test]
+    fn lines_come_without_their_newline() {
+        // Each line once, with no blank one after it, so a download's
+        // progress lines can take each other's place in the log.
+        let mut pending = b"one\n    1.0 MB 2% of 40.0 MB\r\n\nthr".to_vec();
+        let mut lines = Vec::new();
+        take_lines(&mut pending, &mut |line| lines.push(line));
+        assert_eq!(lines, ["one", "    1.0 MB 2% of 40.0 MB\r", ""]);
+        assert_eq!(pending, b"thr");
+    }
+
+    #[test]
+    fn a_long_line_comes_in_pieces() {
+        let mut pending = vec![b'a'; INSTALL_LINE + 10];
+        pending.extend_from_slice(b"\nrest");
+        let mut lines = Vec::new();
+        take_lines(&mut pending, &mut |line| lines.push(line));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), INSTALL_LINE);
+        assert_eq!(lines[1], "a".repeat(10));
+        assert_eq!(pending, b"rest");
+    }
+}

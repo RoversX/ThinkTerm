@@ -471,6 +471,16 @@ fn write_key(
     key: &thinkterm_security_key::SkKey,
     cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
+    write_key_files(path, &key.private_file(), &key.public_line(), cancelled)
+}
+
+/// [`write_key`] for any key: its private file's text and its public line.
+fn write_key_files(
+    path: &Path,
+    private_file: &str,
+    public_line: &str,
+    cancelled: impl Fn() -> bool,
+) -> anyhow::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         let mut builder = std::fs::DirBuilder::new();
@@ -485,19 +495,24 @@ fn write_key(
     // Publish a complete, owner-only private file. Staging in a subdirectory
     // keeps its temporary name out of concurrent identity scans.
     let staging = tempfile::tempdir_in(path.parent().context("no key directory")?)?;
+    #[cfg(windows)]
+    let mut private =
+        tempfile::Builder::new().make_in(staging.path(), filedescriptor::create_private_file)?;
+    #[cfg(not(windows))]
     let mut private = tempfile::NamedTempFile::new_in(staging.path())?;
-    private.write_all(key.private_file().as_bytes())?;
+    private.write_all(private_file.as_bytes())?;
     if cancelled() {
         return Err(SecurityKeyError::Cancelled.into());
     }
-    private.persist_noclobber(path)?;
+    // Windows requires the exclusive creation handle to be closed before the rename.
+    private.into_temp_path().persist_noclobber(path)?;
     let mut public = path.as_os_str().to_owned();
     public.push(".pub");
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(public)
-        .and_then(|mut f| writeln!(f, "{}", key.public_line()))
+        .and_then(|mut f| writeln!(f, "{public_line}"))
         .with_context(|| {
             format!(
                 "saved {}, but could not write its .pub file",
@@ -513,6 +528,66 @@ pub(crate) fn display_path(path: &std::path::Path) -> String {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
+}
+
+/// The comment a new key carries, as ssh-keygen's: `user@computer`.
+fn key_comment() -> String {
+    format!(
+        "{}@{}",
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "thinkterm".into()),
+        gethostname::gethostname().to_string_lossy()
+    )
+}
+
+/// Make a new ed25519 key pair with `comment` and keep it at `path`, as
+/// ssh-keygen writes one without a passphrase: its public line.
+fn write_new_ed25519_key(path: &Path, comment: &str) -> anyhow::Result<String> {
+    use ssh_key::private::{Ed25519Keypair, KeypairData};
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|err| anyhow::anyhow!("no randomness for a key: {err}"))?;
+    let keypair = Ed25519Keypair::from_seed(&seed);
+    seed.fill(0);
+    let key = ssh_key::PrivateKey::new(KeypairData::from(keypair), comment)?;
+    // Zeroed when dropped, like the key itself.
+    let private = key.to_openssh(ssh_key::LineEnding::LF)?;
+    let public = key.public_key().to_openssh()?;
+    write_key_files(path, &private, &public, || false)?;
+    Ok(public)
+}
+
+/// Make a new key file on this computer for the host form: an ed25519
+/// key in `~/.ssh`, as `ssh-keygen -t ed25519` with no passphrase makes
+/// one. The card shows its public key to put on the server.
+pub(crate) fn create_file_key(host: String, selected: SelectedKey) {
+    let _ = std::thread::Builder::new()
+        .name("new SSH key file".into())
+        .spawn(move || {
+            let prompt = CardPrompt::begin(
+                &SecurityKeyUse {
+                    host,
+                    key: String::new(),
+                },
+                Purpose::Create,
+            );
+            let Some(path) = new_key_path("id_ed25519") else {
+                prompt
+                    .show_until_dismissed(Stage::Failed(crate::i18n::tr("sk-error-no-file-name")));
+                return;
+            };
+            prompt.about_key(file_name(&path));
+            match write_new_ed25519_key(&path, &key_comment()) {
+                Ok(public_line) => {
+                    *selected.lock() = Some(path.clone());
+                    prompt.show_until_dismissed(Stage::Created {
+                        file: display_path(&path),
+                        public_line,
+                    });
+                }
+                Err(err) => prompt.show_until_dismissed(Stage::Failed(format!("{err:#}"))),
+            }
+        });
 }
 
 /// Make a new SSH key on the plugged-in security key for the host form.
@@ -545,13 +620,7 @@ pub(crate) fn create_key(host: String, selected: SelectedKey) {
                 return;
             };
             prompt.about_key(file_name(&path));
-            let comment = format!(
-                "{}@{}",
-                std::env::var("USER")
-                    .or_else(|_| std::env::var("USERNAME"))
-                    .unwrap_or_else(|_| "thinkterm".into()),
-                gethostname::gethostname().to_string_lossy()
-            );
+            let comment = key_comment();
             let request = thinkterm_security_key::EnrollRequest {
                 algorithm: if options.ed25519 {
                     thinkterm_security_key::SkAlgorithm::Ed25519
@@ -913,6 +982,64 @@ mod tests {
             key_handle: vec![tag; 16],
             comment: String::new(),
         }
+    }
+
+    #[test]
+    fn a_new_key_file_opens_as_its_public_line_says_and_takes_the_next_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        let first = new_key_path_in(&ssh, "id_ed25519").unwrap();
+        let public = write_new_ed25519_key(&first, "me@here").unwrap();
+        assert!(public.starts_with("ssh-ed25519 "), "{}", public);
+        assert!(public.ends_with(" me@here"), "{}", public);
+        let text = std::fs::read_to_string(&first).unwrap();
+        let key = ssh_key::PrivateKey::from_openssh(&text).unwrap();
+        assert!(!key.is_encrypted());
+        assert_eq!(key.public_key().to_openssh().unwrap(), public);
+        assert_eq!(
+            std::fs::read_to_string(ssh.join("id_ed25519.pub")).unwrap(),
+            format!("{public}\n")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only its owner reads it");
+        }
+        #[cfg(windows)]
+        {
+            let acl = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    r#"
+                    $ErrorActionPreference = 'Stop'
+                    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                    $acl = Get-Acl -LiteralPath $env:THINKTERM_TEST_PRIVATE_KEY
+                    $rules = @($acl.GetAccessRules($true, $true, $sid.GetType()))
+                    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sid.GetType()) -ne $sid -or
+                        $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
+                        $rules[0].AccessControlType -ne 'Allow' -or $rules[0].IsInherited -or
+                        $rules[0].FileSystemRights -ne 'FullControl') {
+                        throw "Unexpected private key ACL: $($acl.Sddl)"
+                    }
+                "#,
+                ])
+                .env("THINKTERM_TEST_PRIVATE_KEY", &first)
+                .output()
+                .unwrap();
+            assert!(
+                acl.status.success(),
+                "{}",
+                String::from_utf8_lossy(&acl.stderr)
+            );
+        }
+        // A second key never writes over the first, and is not the same.
+        let second = new_key_path_in(&ssh, "id_ed25519").unwrap();
+        assert_eq!(second, ssh.join("id_ed25519_2"));
+        assert_ne!(write_new_ed25519_key(&second, "me@here").unwrap(), public);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), text);
     }
 
     #[test]

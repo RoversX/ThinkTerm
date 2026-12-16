@@ -2,7 +2,6 @@ use crate::line::cellref::CellRef;
 use alloc::sync::Arc;
 #[cfg(feature = "use_serde")]
 use serde::{Deserialize, Serialize};
-use unicode_segmentation::UnicodeSegmentation;
 use wezterm_cell::{Cell, CellAttributes};
 
 extern crate alloc;
@@ -84,18 +83,18 @@ impl VecStorage {
 
     pub(crate) fn scan_and_create_hyperlinks(
         &mut self,
-        line: &str,
         matches: Vec<crate::hyperlink::RuleMatch>,
     ) -> bool {
-        // The capture range is measured in bytes but we need to translate
-        // that to the index of the column.  This is complicated a bit further
-        // because double wide sequences have a blank column cell after them
-        // in the cells array, but the string we match against excludes that
-        // string.
+        // The capture ranges are bytes of the line's text: the visible
+        // cells' text one after another (`Line::as_str`), which leaves out
+        // the blank cell after a double wide one. So walk the cells as that
+        // does and count their bytes. Splitting the text into graphemes
+        // again would put a match on the wrong cells, or past the last one,
+        // wherever the splitter groups it otherwise than the cells do.
+        let mut byte_idx = 0;
         let mut cell_idx = 0;
         let mut has_implicit_hyperlinks = false;
-        for (byte_idx, _grapheme) in line.grapheme_indices(true) {
-            let cell = &mut self.cells[cell_idx];
+        while let Some(cell) = self.cells.get_mut(cell_idx) {
             let mut matched = false;
             for m in &matches {
                 if m.range.contains(&byte_idx) {
@@ -107,7 +106,9 @@ impl VecStorage {
                     }
                 }
             }
-            cell_idx += cell.width();
+            byte_idx += cell.str().len();
+            // As `VecStorageIter` steps: a cell of no width still takes one.
+            cell_idx += cell.width().max(1);
             if matched {
                 has_implicit_hyperlinks = true;
             }

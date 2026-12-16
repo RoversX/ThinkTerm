@@ -29,7 +29,7 @@
       flake = false;
     };
     libpng = {
-      url = "github:pnggroup/libpng/v1.6.44";
+      url = "github:pnggroup/libpng/v1.6.59";
       flake = false;
     };
     zlib = {

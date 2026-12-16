@@ -18,14 +18,14 @@ use crate::{Notify, Published, ViewSet};
 use anyhow::{anyhow, Context, Result};
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thinkterm_font_core::FontShaper as _;
-use thinkterm_font_web::{Face, FontSet};
+use thinkterm_font_web::{Face, FontSet, Style};
 use thinkterm_agent_chat::view::{Chat as ChatModel, PendingSends, ViewChange};
 use thinkterm_agent_chat::{Choice as ChatChoice, Op as ChatOp};
 use thinkterm_render::pipeline::GpuTexture;
@@ -92,11 +92,127 @@ const CHAT_STEADY: Duration = Duration::from_secs(30);
 /// shows what it held at once, until its bridge has sent it anew.
 const CHAT_KEPT_FOR: Duration = Duration::from_secs(30 * 60);
 const CHATS_KEPT: usize = 4;
+
+/// An agent that stops working is told as finished once it has stayed
+/// stopped this long: a moment's pause between two steps is no end. The
+/// desktop's thread status holds Running as long
+/// (`WORK_RUNNING_FALL_DEBOUNCE`).
+const AGENT_STOP_SETTLE: Duration = Duration::from_millis(800);
+/// Work this short is no news when it ends: an answer at once, a command
+/// run. The desktop's "done" sound keeps the same floor.
+const AGENT_RUN_NEWS: Duration = Duration::from_secs(5);
+
+/// An Agents row's state (`AgentRow::state`) that ends a run of work: it
+/// went idle, finished with a result, or failed.
+fn agent_ended(state: &str) -> bool {
+    matches!(state, "idle" | "done" | "error")
+}
+
+/// Each agent's run of work, as last looked at: whose ended, and when its
+/// end is news (`State::report_agents`).
+#[derive(Default)]
+struct AgentRuns {
+    /// The panes whose agent works, and since when.
+    working: std::collections::HashMap<u32, Instant>,
+    /// The panes whose agent stopped mid-run to wait on the person, and
+    /// since when that run went: it goes on once the agent works again.
+    paused: std::collections::HashMap<u32, Instant>,
+    /// The panes whose agent stopped working: when it stopped, and since
+    /// when it had worked.
+    stopped: std::collections::HashMap<u32, (Instant, Instant)>,
+}
+
+impl AgentRuns {
+    /// The agents as they are now: each pane's `AgentRow::state`.
+    fn note(&mut self, rows: &[(u32, &str)], now: Instant) {
+        let states: std::collections::HashMap<u32, &str> = rows.iter().copied().collect();
+        let mut working = std::collections::HashMap::new();
+        for (&pane, &state) in &states {
+            if state != "working" {
+                continue;
+            }
+            // Back at work after a pause too short to be an end, or after
+            // waiting on the person: the same run.
+            let since = self
+                .working
+                .get(&pane)
+                .copied()
+                .or_else(|| self.paused.remove(&pane))
+                .or_else(|| self.stopped.remove(&pane).map(|(_, since)| since))
+                .unwrap_or(now);
+            working.insert(pane, since);
+        }
+        // Idle, done or failed now: stopped. One that waits on the person
+        // is told as waiting, its run kept; one gone, as nothing.
+        for (pane, since) in std::mem::take(&mut self.working) {
+            match states.get(&pane) {
+                Some(&"working") => {}
+                Some(&"blocked") => {
+                    self.paused.insert(pane, since);
+                }
+                Some(state) if agent_ended(state) => {
+                    self.stopped.insert(pane, (now, since));
+                }
+                _ => {}
+            }
+        }
+        self.paused.retain(|pane, _| states.get(pane) == Some(&"blocked"));
+        self.stopped.retain(|pane, _| states.get(pane).is_some_and(|state| agent_ended(state)));
+        self.working = working;
+    }
+
+    /// The agents that stopped and stayed stopped (`AGENT_STOP_SETTLE`),
+    /// after work long enough for its end to be news (`AGENT_RUN_NEWS`):
+    /// their panes, each once.
+    fn finished(&mut self, now: Instant) -> Vec<u32> {
+        let mut due = Vec::new();
+        self.stopped.retain(|pane, (stopped, since)| {
+            if now.saturating_duration_since(*stopped) < AGENT_STOP_SETTLE {
+                return true;
+            }
+            if stopped.saturating_duration_since(*since) >= AGENT_RUN_NEWS {
+                due.push(*pane);
+            }
+            false
+        });
+        due
+    }
+
+    /// When the next stopped agent has stayed stopped long enough.
+    fn next_due(&self) -> Option<Instant> {
+        self.stopped.values().map(|(stopped, _)| *stopped + AGENT_STOP_SETTLE).min()
+    }
+
+    /// The agents can no longer be watched (the connection went): the
+    /// runs under way are let go, so that one found stopped once they can
+    /// be again is not taken as one that just ended. Those seen stop are
+    /// still told.
+    fn lost_sight(&mut self) {
+        self.working.clear();
+        self.paused.clear();
+    }
+
+    fn clear(&mut self) {
+        self.working.clear();
+        self.paused.clear();
+        self.stopped.clear();
+    }
+}
+
 /// A chat left keeps its channel open this long, so many at most: opened
 /// again in that time, it is there at once, with no bridge to start anew.
 /// Then the channel closes, and the host's bridge with it.
 const CHANNEL_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 const CHANNELS_KEPT: usize = 4;
+
+/// An install of ThinkTerm on the host (`Core::install_start`).
+struct Installing {
+    sheet: crate::install::Sheet,
+    /// The job's ear while it runs.
+    replies: Option<tokio::sync::mpsc::UnboundedSender<crate::install::Reply>>,
+    /// The sheet was closed while the job went on.
+    closed: bool,
+}
 
 pub struct ConnectParams {
     pub ssh: SshParams,
@@ -171,6 +287,12 @@ pub enum Cmd {
     UploadUnpasted(u64),
     /// `Core::check_connection`.
     CheckConnection,
+    /// `Core::monitor_start`.
+    MonitorStart(u32),
+    /// `Core::monitor_stop`.
+    MonitorStop,
+    /// `Core::monitor_processes`.
+    MonitorProcesses { on: bool, query: String },
     /// `Core::forget_host_key`.
     ForgetHostKey,
     /// `Core::forget_jump_host_key`.
@@ -246,6 +368,35 @@ pub enum Cmd {
         x: f64,
         y: f64,
         reply: Sender<bool>,
+    },
+    LinkAt {
+        x: f64,
+        y: f64,
+        tap: bool,
+        reply: Sender<Option<String>>,
+    },
+    /// Search the pane in front's scrollback; empty ends the search.
+    Search {
+        text: String,
+        case_sensitive: bool,
+    },
+    SearchStep {
+        older: bool,
+    },
+    /// Install ThinkTerm on the host last dialled, which has none, or
+    /// bring the older one there to `version`, the app's (`install`).
+    InstallStart {
+        update: bool,
+        version: String,
+    },
+    /// The person's answer to the install's question.
+    InstallReply(crate::install::Reply),
+    /// The install's sheet was closed.
+    InstallClose,
+    /// What install `id` says of its way.
+    InstallEvent {
+        id: u64,
+        event: crate::install::Event,
     },
     FocusedPane {
         reply: Sender<Option<u32>>,
@@ -484,6 +635,8 @@ struct State {
     published: Arc<Mutex<Published>>,
     /// The shell reads the views there; until it does, none are made.
     views_read: Arc<AtomicBool>,
+    /// The size of the frame last drawn, for the shell (`Core::drawn_size`).
+    drawn: Arc<AtomicU64>,
     /// Something the views show changed since they were last made.
     views_dirty: Rc<Cell<bool>>,
     /// The chat on show, if any (`Cmd::Chat`).
@@ -518,13 +671,37 @@ struct State {
     chat_owed: Option<ViewChange>,
     chat_made: Instant,
     /// The panes whose agent waits on the person, as last told the shell
-    /// (`report_agents`).
-    agents_waiting: std::collections::HashSet<u32>,
+    /// (`report_agents`), with what it was told the agent waits for.
+    agents_waiting: std::collections::HashMap<u32, String>,
+    /// Those told as waiting before the shell let the connection go: told
+    /// again on the next, as told already ("again"), while they wait for
+    /// the same.
+    agents_waited: std::collections::HashMap<u32, String>,
+    /// The agents' runs of work, for "agent_finished".
+    agent_runs: AgentRuns,
     /// The server those panes are of (`App::server_id`): another's, or one
     /// started anew, has panes of the same numbers that are other agents.
     agents_server: Option<String>,
     /// The App's views changed since the agents were last looked at.
     agents_dirty: Rc<Cell<bool>>,
+    /// The notifications programs asked for since they were last told
+    /// (`report_notices`): by pane, the title and what was said.
+    notices: Rc<RefCell<Vec<(usize, Option<String>, String)>>>,
+    /// What each pane's program said last, and when (`report_notices`).
+    notices_said: std::collections::HashMap<usize, (String, Instant)>,
+    /// The search as the shell was last told of it (`report_search`).
+    search_told: Option<thinkterm_web::search::SearchStatus>,
+    /// What the search bar looks for while it is open (`Cmd::Search`):
+    /// run again on the pane in front when it has no search of its own.
+    search_wanted: Option<(String, bool)>,
+    /// ThinkTerm's install on the host, or its update, under way or just
+    /// done (`install`): its sheet, the way to answer it while it runs,
+    /// and whether the sheet was closed meanwhile.
+    install: Option<Installing>,
+    /// The last install's number.
+    install_serial: u64,
+    /// The install's sheet changed since the shell was told.
+    install_dirty: bool,
     /// The shell's text input reads the rows: keep them current.
     screen_wanted: bool,
     terminal_covered: bool,
@@ -545,6 +722,8 @@ struct State {
     /// The shell just asked for the rows: the next made go out as new.
     screen_fresh: bool,
     views_made: Instant,
+    /// The server status page's channels (`monitor`).
+    monitor: crate::monitor::Monitor,
 }
 
 /// The core is a Rust thread, so UIKit does not drain autoreleased Metal
@@ -567,8 +746,9 @@ pub fn run(
     published: Arc<Mutex<Published>>,
     views_read: Arc<AtomicBool>,
     icons: Arc<icons::Shown>,
+    drawn: Arc<AtomicU64>,
 ) {
-    let mut state = State::new(cmd_tx, notify, published, views_read, icons);
+    let mut state = State::new(cmd_tx, notify, published, views_read, icons, drawn);
     state.notify.on_log("core thread up".into());
     state.set_status("idle");
 
@@ -591,6 +771,9 @@ pub fn run(
             state.pool.run_until_stalled();
             state.report_link();
             state.report_agents();
+            state.report_notices();
+            state.report_search();
+            state.report_install();
             state.publish_chat_owed();
             state.redial_if_due();
             state.chat_redial_if_due();
@@ -609,6 +792,7 @@ impl State {
         published: Arc<Mutex<Published>>,
         views_read: Arc<AtomicBool>,
         icons: Arc<icons::Shown>,
+        drawn: Arc<AtomicU64>,
     ) -> Self {
         let pool = LocalPool::new();
         let notify: Arc<dyn Notify> = Arc::from(notify);
@@ -649,6 +833,7 @@ impl State {
             palette_untold: false,
             published,
             views_read,
+            drawn,
             views_dirty: Rc::new(Cell::new(true)),
             chat: None,
             chat_openings: 0,
@@ -667,8 +852,17 @@ impl State {
             redial_wait: REDIAL_FIRST,
             redial_tries: 0,
             agents_waiting: Default::default(),
+            agent_runs: AgentRuns::default(),
+            agents_waited: std::collections::HashMap::new(),
             agents_server: None,
             agents_dirty: Rc::new(Cell::new(false)),
+            notices: Rc::new(RefCell::new(Vec::new())),
+            notices_said: std::collections::HashMap::new(),
+            search_told: None,
+            search_wanted: None,
+            install: None,
+            install_serial: 0,
+            install_dirty: false,
             screen_wanted: false,
             terminal_covered: false,
             views_listed: false,
@@ -679,6 +873,7 @@ impl State {
             screen_dirty: false,
             screen_fresh: false,
             views_made: Instant::now(),
+            monitor: Default::default(),
         }
     }
 
@@ -711,6 +906,13 @@ impl State {
         }
         if let Some(at) = self.chat_redial_at {
             wait = wait.min(at.saturating_duration_since(now));
+        }
+        // Only while the agents can be looked at (`report_agents`): until
+        // then a run that ended waits with them.
+        if self.app.as_ref().is_some_and(|app| app.agents_known()) {
+            if let Some(due) = self.agent_runs.next_due() {
+                wait = wait.min(due.saturating_duration_since(now));
+            }
         }
         let owed = self.views_dirty.get() || (self.screen_dirty && self.screen_wanted);
         if owed && (self.platform.shown() || (self.views_listed && self.views_dirty.get())) {
@@ -811,6 +1013,11 @@ impl State {
         let down = self.app.as_ref().is_some_and(|app| !app.connected());
         if down != self.link_down {
             self.link_down = down;
+            // What the agents do meanwhile is not seen: one found stopped
+            // after is no news of a run whose end nobody saw.
+            if down {
+                self.agent_runs.lost_sight();
+            }
             // The reattach handshake retrieves the current layout itself.
             self.layout_polled = Instant::now();
             let said = if down { "down" } else { "up" };
@@ -821,10 +1028,11 @@ impl State {
         }
     }
 
-    /// An agent that has begun to wait on the person, and one that no
-    /// longer does: told the shell on screen or off (`Notify::on_published`,
-    /// "agent_waiting" and "agent_resumed"), for a notification while the
-    /// app is away (Android's).
+    /// An agent that has begun to wait on the person, one that no longer
+    /// does, and one that finished its work: told the shell on screen or
+    /// off (`Notify::on_published`, "agent_waiting", "agent_resumed" and
+    /// "agent_finished"), for a notification while the app is away
+    /// (Android's) and a banner in it while it is not.
     fn report_agents(&mut self) {
         let Some(app) = self.app.clone() else {
             return;
@@ -835,9 +1043,13 @@ impl State {
         if !app.agents_known() {
             return;
         }
-        if !self.agents_dirty.replace(false) {
-            return;
+        if self.agents_dirty.replace(false) {
+            self.note_agents(&app);
         }
+        self.report_finished(&app);
+    }
+
+    fn note_agents(&mut self, app: &MobileApp) {
         if let Some(server) = app.server_id() {
             if self.agents_server.as_ref() != Some(&server) {
                 self.forget_agents();
@@ -845,44 +1057,261 @@ impl State {
             }
         }
         let view = app.agents_view();
-        let mut waiting = std::collections::HashSet::new();
+        let states: Vec<(u32, &str)> = view.rows.iter().map(|row| (row.pane as u32, row.state)).collect();
+        self.agent_runs.note(&states, Instant::now());
+        let mut waiting = std::collections::HashMap::new();
         for row in &view.rows {
+            let pane = row.pane as u32;
             if row.state != "blocked" {
                 continue;
             }
-            let pane = row.pane as u32;
-            waiting.insert(pane);
-            if self.agents_waiting.contains(&pane) {
+            if let Some(told) = self.agents_waiting.remove(&pane) {
+                waiting.insert(pane, told);
                 continue;
             }
-            let said: Vec<&str> = [row.kind.as_deref(), row.said.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect();
-            let detail = if said.is_empty() { row.title.clone() } else { said.join(" · ") };
-            let told = serde_json::json!({
-                "pane": pane,
-                "agent": row.agent_id,
-                "name": row.name,
-                "place": row.place,
-                "detail": detail,
-                "chat": row.chat,
-            });
+            let mut told = self.agent_told(app, row);
+            let detail = told["detail"].as_str().unwrap_or_default().to_string();
+            // Told before the connection was let go, waiting for the same:
+            // a notification again, but no news for a banner.
+            if self.agents_waited.get(&pane) == Some(&detail) {
+                told["again"] = true.into();
+            }
             self.notify.on_published("agent_waiting".into(), told.to_string());
+            waiting.insert(pane, detail);
         }
-        for pane in self.agents_waiting.difference(&waiting) {
+        for pane in std::mem::replace(&mut self.agents_waiting, waiting).into_keys() {
             self.notify.on_published("agent_resumed".into(), pane.to_string());
         }
-        self.agents_waiting = waiting;
+        self.agents_waited.clear();
+    }
+
+    /// The agents that stopped working and stayed stopped: told as
+    /// finished, when they had worked long enough for that to be news.
+    fn report_finished(&mut self, app: &MobileApp) {
+        let due = self.agent_runs.finished(Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        let view = app.agents_view();
+        for pane in due {
+            let Some(row) = view.rows.iter().find(|row| row.pane as u32 == pane && agent_ended(row.state)) else {
+                continue;
+            };
+            let mut told = self.agent_told(app, row);
+            told["state"] = row.state.into();
+            self.notify.on_published("agent_finished".into(), told.to_string());
+        }
+    }
+
+    /// How a search of the scrollback stands, told the shell's search bar
+    /// as it changes (`Notify::on_published`, "search": `{"count", "current",
+    /// "searching"}`, or empty once there is none).
+    fn report_search(&mut self) {
+        // The bar still open over a pane with no search: another pane came
+        // to the front, or the connection came back as a new App.
+        if let (Some(app), Some((text, case_sensitive))) = (self.app.as_ref(), self.search_wanted.as_ref()) {
+            if app.search_status().is_none() {
+                app.search(text, *case_sensitive);
+            }
+        }
+        let status = self.app.as_ref().and_then(|app| app.search_status());
+        if status == self.search_told {
+            return;
+        }
+        let said = status.as_ref().map(json).unwrap_or_default();
+        self.search_told = status;
+        self.notify.on_published("search".into(), said);
+    }
+
+    /// The install's sheet, told the shell as it changes
+    /// (`Notify::on_published`, "host_install": `install::Sheet::json`, or
+    /// empty once there is none).
+    fn report_install(&mut self) {
+        if !std::mem::take(&mut self.install_dirty) {
+            return;
+        }
+        let said = self
+            .install
+            .as_ref()
+            .filter(|install| !install.closed)
+            .map(|install| install.sheet.json().to_string())
+            .unwrap_or_default();
+        self.notify.on_published("host_install".into(), said);
+    }
+
+    fn install_start(&mut self, update: bool, version: String) {
+        self.install_dirty = true;
+        // The one under way is shown again rather than a second begun.
+        if let Some(install) = self.install.as_mut().filter(|install| install.sheet.done().is_none()) {
+            install.closed = false;
+            return;
+        }
+        self.install_serial += 1;
+        let id = self.install_serial;
+        let mut sheet = crate::install::Sheet::new(id, update, version.clone());
+        let Some(params) = self.ssh.clone() else {
+            sheet.event(crate::install::Event::Line("No host has been dialled.".into()));
+            sheet.event(crate::install::Event::Done(crate::install::Done::Failed(crate::install::Why::Error)));
+            self.install = Some(Installing { sheet, replies: None, closed: false });
+            return;
+        };
+        let job = crate::install::Job {
+            update,
+            version,
+            host: params.host.clone(),
+            remote_command: !params.remote_command.trim().is_empty(),
+        };
+        let tx = self.cmd_tx.clone();
+        let replies = crate::ssh::spawn_install(
+            params,
+            job,
+            Box::new(move |event| {
+                let _ = tx.send(Cmd::InstallEvent { id, event });
+            }),
+        );
+        self.install = Some(Installing { sheet, replies: Some(replies), closed: false });
+    }
+
+    fn install_event(&mut self, id: u64, event: crate::install::Event) {
+        let Some(install) = self.install.as_mut().filter(|install| install.sheet.id == id) else {
+            return;
+        };
+        let finished = matches!(event, crate::install::Event::Done(_));
+        if let crate::install::Event::Done(done) = &event {
+            self.notify.on_log(format!("host install {id}: {done:?}"));
+        }
+        // Out of sight, a question has no one to answer it: no (an old
+        // server left running).
+        if install.closed && matches!(event, crate::install::Event::Ask { .. } | crate::install::Event::AskRestart) {
+            if let Some(replies) = &install.replies {
+                let _ = replies.send(crate::install::Reply::No);
+            }
+        }
+        install.sheet.event(event);
+        if finished {
+            install.replies = None;
+            // Closed while it could not stop: gone now it has.
+            if install.closed {
+                self.install = None;
+            }
+        }
+        self.install_dirty = true;
+    }
+
+    /// The sheet closed. A job still running is kept, out of sight, to
+    /// its end: told no while it may still stop, its questions answered
+    /// no, an old server left running; opened again before then, it shows
+    /// again, and no second job starts beside it. One that has ended goes.
+    fn install_close(&mut self) {
+        self.install_dirty = true;
+        let Some(install) = self.install.as_mut() else {
+            return;
+        };
+        let Some(replies) = &install.replies else {
+            self.install = None;
+            return;
+        };
+        // The job may be past stopping already, the sheet not yet told;
+        // it does not take this no for its last question
+        // (`install::run`).
+        if install.sheet.may_stop() {
+            let _ = replies.send(crate::install::Reply::No);
+        }
+        install.closed = true;
+    }
+
+    /// The notifications programs asked for (OSC 9, OSC 777), told the
+    /// shell as an agent's word is (`Notify::on_published`,
+    /// "program_notice", the same fields): a banner while the app is in
+    /// front, a notification while it is away (Android's). The newest of
+    /// a pane's alone, and none from a pane an agent runs in: the agent's
+    /// own word says it (`report_agents`), and twice would be noise.
+    fn report_notices(&mut self) {
+        let queued = std::mem::take(&mut *self.notices.borrow_mut());
+        let Some(app) = self.app.clone() else {
+            return;
+        };
+        let mut newest: Vec<(usize, Option<String>, String)> = Vec::new();
+        for notice in queued.into_iter().rev() {
+            if !newest.iter().any(|(pane, ..)| *pane == notice.0) {
+                newest.insert(0, notice);
+            }
+        }
+        for (pane, title, body) in newest {
+            let named = app.pane_named(pane);
+            if named.agent {
+                continue;
+            }
+            let title = title.map(|title| notice_text(&title)).filter(|title| !title.is_empty());
+            let body = notice_text(&body);
+            if title.is_none() && body.is_empty() {
+                continue;
+            }
+            let said = format!("{}\n{body}", title.as_deref().unwrap_or_default());
+            if notice_repeats(&mut self.notices_said, pane, said, Instant::now()) {
+                continue;
+            }
+            let pane = pane as u32;
+            let told = serde_json::json!({
+                "pane": pane,
+                "agent": "",
+                "name": title.unwrap_or_else(|| notice_text(&named.title)),
+                "place": named.place,
+                "thread": named.thread,
+                "detail": body,
+                "chat": false,
+                "card": null,
+                "seen": self.agent_seen(&app, pane),
+            });
+            self.notify.on_published("program_notice".into(), told.to_string());
+        }
+    }
+
+    /// What the shell is told of the agent in `row`: who and where it is,
+    /// what it said, and whether the person is looking at it already (its
+    /// pane in front on this screen, or its chat).
+    fn agent_told(&self, app: &MobileApp, row: &thinkterm_web::agents::AgentRow) -> serde_json::Value {
+        let pane = row.pane as u32;
+        let said: Vec<&str> = [row.kind.as_deref(), row.said.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let detail = if said.is_empty() { row.title.clone() } else { said.join(" · ") };
+        let seen = self.agent_seen(app, pane);
+        serde_json::json!({
+            "pane": pane,
+            "agent": row.agent_id,
+            "name": row.name,
+            "place": row.place,
+            "thread": row.thread,
+            "detail": detail,
+            "chat": row.chat,
+            // The card its tab shows (its maker's logo, or its own card),
+            // which the phone draws as the Agents panel's row does.
+            "card": row.pane_card,
+            "seen": seen,
+        })
+    }
+
+    /// Whether the person is looking at the agent in `pane` already: its
+    /// pane in front on this screen, or its chat.
+    fn agent_seen(&self, app: &MobileApp, pane: u32) -> bool {
+        self.platform.shown()
+            && match &self.chat {
+                Some(chat) => chat.pane == pane,
+                None => !self.terminal_covered && app.focused_pane() as u32 == pane,
+            }
     }
 
     /// Every agent told as waiting is told as no longer: its notification
-    /// goes.
+    /// goes. What the others were doing is of the server left.
     fn forget_agents(&mut self) {
-        for pane in std::mem::take(&mut self.agents_waiting) {
+        for pane in std::mem::take(&mut self.agents_waiting).into_keys() {
             self.notify.on_published("agent_resumed".into(), pane.to_string());
         }
+        self.agents_waited.clear();
+        self.agent_runs.clear();
     }
 
     fn publish_submission(&self, request: &str, accepted: bool) {
@@ -1586,8 +2015,13 @@ impl State {
                 self.disconnect();
                 self.set_status("disconnected");
                 // Asked for (not a redial, which `connect` makes): no word
-                // will come of the agents now, so none is left waiting.
+                // will come of the agents now, so none is left waiting. The
+                // next connection tells them again, as told already -- those
+                // of a let-go before it too, if it never got to tell them.
+                let mut waited = std::mem::take(&mut self.agents_waited);
+                waited.extend(self.agents_waiting.iter().map(|(pane, told)| (*pane, told.clone())));
                 self.forget_agents();
+                self.agents_waited = waited;
             }
             Cmd::Net { serial, dial, net } => self.on_net(serial, dial, net),
             Cmd::Dialed { serial, outcome } => self.on_dialed(serial, outcome),
@@ -1704,6 +2138,18 @@ impl State {
                 if let Some(jump) = self.ssh.as_mut().and_then(|ssh| ssh.jump.as_mut()) {
                     jump.known_host = None;
                 }
+            }
+            Cmd::MonitorStart(interval) => {
+                let link = self.link.clone();
+                self.monitor.start(interval, link.as_ref(), &*self.notify);
+            }
+            Cmd::MonitorStop => {
+                let link = self.link.clone();
+                self.monitor.stop(link.as_ref());
+            }
+            Cmd::MonitorProcesses { on, query } => {
+                let link = self.link.clone();
+                self.monitor.processes(on, &query, link.as_ref(), &*self.notify);
             }
             Cmd::CheckConnection => {
                 // A dial that failed is made again now, its waits forgiven:
@@ -1875,6 +2321,28 @@ impl State {
             Cmd::MouseGrabbedAt { x, y, reply } => {
                 let _ = reply.send(self.app.as_ref().is_some_and(|app| app.mouse_grabbed_at(x, y)));
             }
+            Cmd::LinkAt { x, y, tap, reply } => {
+                let _ = reply.send(self.app.as_ref().and_then(|app| app.link_at(x, y, tap)));
+            }
+            Cmd::Search { text, case_sensitive } => {
+                if let Some(app) = self.app.clone() {
+                    app.search(&text, case_sensitive);
+                }
+                self.search_wanted = (!text.is_empty()).then_some((text, case_sensitive));
+            }
+            Cmd::SearchStep { older } => {
+                if let Some(app) = self.app.clone() {
+                    app.search_step(older);
+                }
+            }
+            Cmd::InstallStart { update, version } => self.install_start(update, version),
+            Cmd::InstallReply(reply) => {
+                if let Some(replies) = self.install.as_ref().and_then(|install| install.replies.as_ref()) {
+                    let _ = replies.send(reply);
+                }
+            }
+            Cmd::InstallClose => self.install_close(),
+            Cmd::InstallEvent { id, event } => self.install_event(id, event),
             Cmd::TextBetween { anchor, head, reply } => {
                 let _ = reply.send(self.app.as_ref().and_then(|app| app.text_between(anchor, head)));
             }
@@ -2115,6 +2583,16 @@ impl State {
     }
 
     fn view(&self, name: &str) -> String {
+        if name == "tasks" {
+            return self.chat.as_ref().map_or_else(|| "null".into(), |chat| json(&chat.model.tasks_view()));
+        }
+        if let Some(rest) = name.strip_prefix("task_agent:") {
+            let page = rest
+                .split_once(':')
+                .and_then(|(index, run)| Some((index.parse::<usize>().ok()?, run)))
+                .and_then(|(index, run)| self.chat.as_ref()?.model.task_agent_page(run, index));
+            return page.map_or_else(|| "null".into(), |page| json(&page));
+        }
         let Some(app) = &self.app else {
             return "null".into();
         };
@@ -2212,18 +2690,7 @@ impl State {
             self.pending_sends.clear();
         }
         self.device_id = params.device_id.clone();
-        let mut faces = Vec::new();
-        for path in &params.font_paths {
-            let bytes = std::fs::read(path).with_context(|| format!("reading the font {path}"))?;
-            let name = std::path::Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("font")
-                .to_string();
-            faces.push(Face::new(&name, bytes, 0).with_context(|| name.clone())?);
-        }
-        anyhow::ensure!(!faces.is_empty(), "no fonts given");
-        self.fonts = Some(Rc::new(FontSet::new(faces)?));
+        self.fonts = Some(Rc::new(load_fonts(&params.font_paths)?));
         self.size_pt = params.size_pt;
         self.glyph_platform = Some(Rc::new(GlyphSeams::new(painter)));
         self.ssh = Some(params.ssh.clone());
@@ -2300,6 +2767,8 @@ impl State {
         if let Some(link) = self.link.take() {
             link.shutdown();
         }
+        self.monitor.disconnected(&*self.notify);
+        self.agent_runs.lost_sight();
         if let Some(app) = self.app.take() {
             self.observed_runs = app.take_observed_runs();
             // A tab it zoomed for want of room is the next App's to put
@@ -2513,6 +2982,10 @@ impl State {
             Net::Connected { .. } | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
             // A chat's channel of a dial before is no chat of this one's.
             Net::ChatLine { .. } | Net::ChatEnded { .. } if earlier => {}
+            Net::MonitorOpened { .. } | Net::MonitorLines { .. } | Net::MonitorEnded { .. } if earlier => {}
+            Net::MonitorOpened { generation, latency_ms } => self.monitor.opened(generation, latency_ms),
+            Net::MonitorLines { generation, lines } => self.monitor.lines(generation, lines, &*self.notify),
+            Net::MonitorEnded { generation, reason } => self.monitor.ended(generation, reason, &*self.notify),
             Net::Closed(reason) if earlier => {
                 self.end_unfinished_uploads(&reason);
                 self.notify.on_log(format!("an earlier dial ended: {reason}"));
@@ -2520,6 +2993,8 @@ impl State {
             Net::Connected { via } => {
                 self.set_via(via);
                 link.opened();
+                // The server status page's channels went with the last.
+                self.monitor.connected(&link, &*self.notify);
                 // A scheme still untold for want of a link goes now.
                 if let Some(app) = self.app.clone() {
                     self.tell_palette(&app);
@@ -2538,6 +3013,20 @@ impl State {
                         let rebound = matches!(&event, thinkterm_agent_chat::Ev::Binding { id, .. }
                             if chat.model.binding() != Some(id.as_str()));
                         let change = chat.model.event_change(event);
+                        if change == ViewChange::Tasks {
+                            // Only the background tasks changed: their line,
+                            // not the whole chat again (a run of many agents
+                            // changes every second).
+                            let line = serde_json::json!({
+                                "subscription": chat.subscription,
+                                "pane": chat.pane,
+                                "binding": chat.model.binding(),
+                                "revision": chat.model.tasks_revision(),
+                                "tasks": chat.model.tasks_line(),
+                            });
+                            self.notify.on_published("chat_tasks".into(), line.to_string());
+                            return;
+                        }
                         if rebound { self.end_submission_unanswered(); }
                         // What was said while it connected goes once it is.
                         self.chat_send_held();
@@ -2600,6 +3089,7 @@ impl State {
             Net::Uploaded { id, result } => self.upload_ended(id, result),
             Net::Closed(reason) => {
                 self.set_via(None);
+                self.monitor.disconnected(&*self.notify);
                 // What was on its way went with the connection, and the
                 // channels of the chats left with it.
                 self.end_unfinished_uploads(&reason);
@@ -2852,7 +3342,27 @@ impl State {
         host.events.set_wake(app.wake());
         {
             let platform = Rc::clone(&app.platform);
-            host.events.set_bell(Rc::new(move |_| platform.bell()));
+            let rang = Cell::new(None::<Instant>);
+            host.events.set_bell(Rc::new(move |_| {
+                let now = Instant::now();
+                if rang.get().is_some_and(|at| now.duration_since(at) < BELL_GAP) {
+                    return;
+                }
+                rang.set(Some(now));
+                platform.bell();
+            }));
+        }
+        {
+            // Inside the App's own call: queued, and told between commands.
+            let notices = Rc::clone(&self.notices);
+            host.events.set_notice(Rc::new(move |pane, title, body| {
+                let mut notices = notices.borrow_mut();
+                // A program saying it over and over fills nothing.
+                if notices.len() >= NOTICES_KEPT {
+                    notices.remove(0);
+                }
+                notices.push((pane, title, body));
+            }));
         }
         {
             let app = Rc::clone(&app);
@@ -3055,16 +3565,27 @@ impl State {
         self.stats.height = height;
         self.stats.scale = scale;
         if let Some(app) = self.app.clone() {
+            // The App paints at the new size before it returns.
             app.resize();
+            self.note_drawn();
         } else if let Some(gpu) = self.gpu.as_mut() {
             gpu.resize(width, height);
             self.request_frame();
         }
     }
 
+    /// A frame of the target's size was just handed to the surface.
+    fn note_drawn(&self) {
+        if let Some(target) = &self.target {
+            let size = u64::from(target.width) << 32 | u64::from(target.height);
+            self.drawn.store(size, Ordering::Release);
+        }
+    }
+
     fn detach(&mut self, generation: u64) {
         match self.target.take() {
             Some(target) if target.generation == generation => {
+                self.drawn.store(0, Ordering::Release);
                 if let Some(app) = &self.app {
                     app.detach_surface();
                 } else if let Some(gpu) = self.gpu.as_mut() {
@@ -3128,6 +3649,7 @@ impl State {
                 self.stats.last_frame_us = started.elapsed().as_micros();
                 // Output changes the rows without changing a view.
                 self.screen_dirty = true;
+                self.note_drawn();
             }
             return;
         }
@@ -3142,6 +3664,7 @@ impl State {
             self.fail(format!("render: {err:#}"));
             return;
         }
+        self.note_drawn();
         self.stats.frames += 1;
         #[cfg(target_os = "ios")]
         crate::performance::record(&crate::performance::FRAMES, 1);
@@ -3195,6 +3718,111 @@ impl State {
     }
 }
 
+/// The most notifications held between two looks (`report_notices`).
+const NOTICES_KEPT: usize = 16;
+
+/// How long a pane's program has to stay off saying the same words for
+/// them to be told again (`report_notices`).
+const NOTICE_REPEAT_QUIET: Duration = Duration::from_secs(60);
+
+/// The least time between two of the bell's rings: a binary `cat` carries
+/// thousands of bells, each a call to the shell and a buzz.
+const BELL_GAP: Duration = Duration::from_millis(500);
+
+/// Whether `pane`'s program said `said` already, with no more than
+/// `NOTICE_REPEAT_QUIET` between each time: a loop that says "still
+/// building" every few seconds is one banner, one buzz, until it has been
+/// quiet a while. Remembered either way.
+fn notice_repeats(
+    said_before: &mut std::collections::HashMap<usize, (String, Instant)>,
+    pane: usize,
+    said: String,
+    now: Instant,
+) -> bool {
+    let again = said_before
+        .get(&pane)
+        .is_some_and(|(before, at)| *before == said && now.duration_since(*at) < NOTICE_REPEAT_QUIET);
+    said_before.insert(pane, (said, now));
+    again
+}
+
+/// A program's words for a notification, as one line a banner can hold:
+/// its control characters spaces, its runs of space one, and no more than
+/// a few lines' worth.
+fn notice_text(text: &str) -> String {
+    const MOST: usize = 400;
+    let mut out = String::new();
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.chars().count() > MOST {
+            let cut: String = out.chars().take(MOST - 1).collect();
+            return cut + "…";
+        }
+    }
+    out
+}
+
+/// The fonts the terminal is drawn in, from their files: the fallback list
+/// in the order given, and each face's bold and italic files, known by
+/// their names -- `JetBrainsMono-Bold.ttf` is the bold of
+/// `JetBrainsMono-Regular.ttf`. A style whose family has no regular face
+/// here is left out; a style missing is made from the regular face.
+fn load_fonts(paths: &[String]) -> Result<FontSet> {
+    let mut faces = Vec::new();
+    let mut families = Vec::new();
+    let mut styled = Vec::new();
+    for path in paths {
+        let bytes = std::fs::read(path).with_context(|| format!("reading the font {path}"))?;
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("font")
+            .to_string();
+        let face = Face::new(&name, bytes, 0).with_context(|| name.clone())?;
+        let (family, style) = font_style(&name);
+        let family = family.to_string();
+        if style == Style::Regular {
+            families.push(family);
+            faces.push(face);
+        } else {
+            styled.push((family, style, face));
+        }
+    }
+    anyhow::ensure!(!faces.is_empty(), "no fonts given");
+    let styles = styled
+        .into_iter()
+        .filter_map(|(family, style, face)| {
+            let at = families.iter().position(|f| *f == family);
+            if at.is_none() {
+                log::warn!("font {}: no regular face of its family", face.name());
+            }
+            Some((at?, style, face))
+        })
+        .collect();
+    FontSet::with_styles(faces, styles)
+}
+
+/// A font file's family and style, from its name.
+fn font_style(stem: &str) -> (&str, Style) {
+    for (suffix, style) in [
+        ("-BoldItalic", Style::BoldItalic),
+        ("-Bold", Style::Bold),
+        ("-Italic", Style::Italic),
+        ("-Regular", Style::Regular),
+    ] {
+        if let Some(family) = stem.strip_suffix(suffix) {
+            return (family, style);
+        }
+    }
+    (stem, Style::Regular)
+}
+
 fn json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value)
         .unwrap_or_else(|err| format!("{{\"error\":{:?}}}", err.to_string()))
@@ -3242,6 +3870,42 @@ fn stable_identity(device_id: &str) -> (u64, usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_notice_is_one_line_of_reasonable_length() {
+        assert_eq!(notice_text("  Build\tdone\r\n in 3 s \u{7}"), "Build done in 3 s");
+        assert_eq!(notice_text("\u{1b}[31m"), "[31m", "escapes are not run, only said");
+        let long = notice_text(&"word ".repeat(200));
+        assert_eq!(long.chars().count(), 400);
+        assert!(long.ends_with('…'));
+        assert_eq!(notice_text(""), "");
+    }
+
+    #[test]
+    fn font_files_are_sorted_into_faces_and_their_styles() {
+        assert_eq!(font_style("JetBrainsMono-BoldItalic"), ("JetBrainsMono", Style::BoldItalic));
+        assert_eq!(font_style("JetBrainsMono-Bold"), ("JetBrainsMono", Style::Bold));
+        assert_eq!(font_style("JetBrainsMono-Italic"), ("JetBrainsMono", Style::Italic));
+        assert_eq!(font_style("FiraCode-Regular"), ("FiraCode", Style::Regular));
+        assert_eq!(font_style("mono"), ("mono", Style::Regular));
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/fonts/");
+        let names = [
+            "JetBrainsMono-Regular",
+            "SymbolsNerdFontMono-Regular",
+            "JetBrainsMono-Bold",
+            "JetBrainsMono-Italic",
+            "JetBrainsMono-BoldItalic",
+        ];
+        let set = load_fonts(&names.map(|name| format!("{dir}{name}.ttf"))).unwrap();
+        let loaded: Vec<_> = set.faces().iter().map(|f| f.name().to_string()).collect();
+        // The list as given, then each face's three styles in turn: the
+        // files where there are some, made ones for the symbols.
+        assert_eq!(&loaded[..5], &names);
+        assert_eq!(loaded.len(), 2 + 2 * 3);
+        assert!(loaded[5..].iter().all(|n| n.starts_with("SymbolsNerdFontMono-Regular (")));
+        // A style alone is not a face.
+        assert!(load_fonts(&[format!("{dir}JetBrainsMono-Bold.ttf")]).is_err());
+    }
+
     /// Says nothing, and counts `on_change`.
     struct QuietNotify {
         changes: Arc<std::sync::atomic::AtomicUsize>,
@@ -3288,6 +3952,7 @@ mod tests {
             Arc::new(Mutex::new(Published::default())),
             Arc::new(AtomicBool::new(views_read)),
             Arc::new(icons::Shown::new(icons::catalog())),
+            Arc::new(AtomicU64::new(0)),
         )
     }
 
@@ -4174,6 +4839,7 @@ mod tests {
             Arc::new(Mutex::new(Published::default())),
             Arc::new(AtomicBool::new(true)),
             Arc::new(icons::Shown::new(icons::catalog())),
+            Arc::new(AtomicU64::new(0)),
         );
         let serial = state.link_serial;
         let link = crate::link::test_link();
@@ -4214,5 +4880,202 @@ mod tests {
         // Its own close still ends it.
         state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("refused".into()) });
         assert!(matches!(answer.try_recv(), Ok(Some(Err(_)))));
+    }
+
+    /// Seconds after `t0`.
+    fn at(t0: Instant, secs: f64) -> Instant {
+        t0 + Duration::from_secs_f64(secs)
+    }
+
+    #[test]
+    fn an_agent_that_worked_and_stayed_stopped_is_finished_once() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working")], t0);
+        runs.note(&[(1, "done")], at(t0, 10.0));
+        assert_eq!(runs.next_due(), Some(at(t0, 10.0) + AGENT_STOP_SETTLE));
+        assert!(runs.finished(at(t0, 10.5)).is_empty(), "not settled yet");
+        assert_eq!(runs.finished(at(t0, 11.0)), vec![1]);
+        assert!(runs.finished(at(t0, 20.0)).is_empty(), "told once");
+        assert_eq!(runs.next_due(), None);
+    }
+
+    #[test]
+    fn a_short_pause_is_the_same_run_and_its_start_counts() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working")], t0);
+        runs.note(&[(1, "idle")], at(t0, 3.0));
+        runs.note(&[(1, "working")], at(t0, 3.3));
+        assert!(runs.finished(at(t0, 4.0)).is_empty(), "back at work: no end");
+        // Three seconds, then three more: one run of six, which is news.
+        runs.note(&[(1, "idle")], at(t0, 6.0));
+        assert_eq!(runs.finished(at(t0, 7.0)), vec![1]);
+    }
+
+    #[test]
+    fn short_work_waiting_and_going_away_are_no_finish() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working"), (2, "working"), (3, "working"), (4, "working")], t0);
+        // 1 answered at once; 2 asks the person; 3's pane closed; 4 failed.
+        runs.note(&[(1, "idle"), (2, "blocked")], at(t0, 2.0));
+        assert!(runs.finished(at(t0, 5.0)).is_empty());
+        runs.note(&[(1, "working"), (2, "blocked"), (4, "working")], at(t0, 6.0));
+        runs.note(&[(1, "working"), (2, "blocked"), (4, "error")], at(t0, 20.0));
+        assert_eq!(runs.finished(at(t0, 21.0)), vec![4], "a failure ends a run too");
+    }
+
+    #[test]
+    fn a_stopped_agent_gone_before_it_settled_is_not_told() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working")], t0);
+        runs.note(&[(1, "idle")], at(t0, 10.0));
+        runs.note(&[], at(t0, 10.2));
+        assert!(runs.finished(at(t0, 11.0)).is_empty());
+        runs.note(&[(1, "working")], at(t0, 12.0));
+        runs.clear();
+        runs.note(&[(1, "idle")], at(t0, 30.0));
+        assert!(runs.finished(at(t0, 31.0)).is_empty(), "another server's pane 1");
+    }
+
+    #[test]
+    fn a_run_that_waited_on_the_person_keeps_its_start() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        // Twenty seconds of work, a question, three seconds more: one run.
+        runs.note(&[(1, "working"), (2, "working")], t0);
+        runs.note(&[(1, "blocked"), (2, "blocked")], at(t0, 20.0));
+        runs.note(&[(1, "working"), (2, "idle")], at(t0, 60.0));
+        runs.note(&[(1, "idle"), (2, "idle")], at(t0, 63.0));
+        assert_eq!(runs.finished(at(t0, 64.0)), vec![1], "a wait that ends in rest is no finish");
+        runs.note(&[(1, "working")], at(t0, 70.0));
+        runs.note(&[(1, "blocked")], at(t0, 71.0));
+        runs.note(&[], at(t0, 72.0));
+        runs.note(&[(1, "working")], at(t0, 73.0));
+        runs.note(&[(1, "idle")], at(t0, 75.0));
+        assert!(runs.finished(at(t0, 76.0)).is_empty(), "its pane gone meanwhile: a new run");
+    }
+
+    #[test]
+    fn a_run_whose_end_nobody_saw_is_no_finish() {
+        let t0 = Instant::now();
+        let mut runs = AgentRuns::default();
+        runs.note(&[(1, "working"), (2, "working")], t0);
+        runs.note(&[(1, "idle"), (2, "working")], at(t0, 10.0));
+        // The connection goes; when it is back, 2 is found at rest.
+        runs.lost_sight();
+        runs.note(&[(1, "idle"), (2, "idle")], at(t0, 130.0));
+        assert_eq!(runs.finished(at(t0, 131.0)), vec![1], "1 was seen to stop: told");
+        runs.note(&[(2, "working")], at(t0, 140.0));
+        runs.note(&[(2, "idle")], at(t0, 146.0));
+        assert_eq!(runs.finished(at(t0, 147.0)), vec![2], "a run seen whole after it is");
+    }
+
+    #[test]
+    fn a_run_due_while_the_agents_cannot_be_looked_at_wakes_nothing() {
+        let mut state = state();
+        let now = Instant::now();
+        let before = state.wait(now);
+        let t0 = now.checked_sub(Duration::from_secs(30)).unwrap();
+        state.agent_runs.note(&[(1, "working")], t0);
+        state.agent_runs.note(&[(1, "idle")], at(t0, 10.0));
+        assert!(state.agent_runs.next_due().is_some_and(|due| due < now));
+        assert_eq!(state.wait(now), before, "no App: the loop does not spin on it");
+    }
+
+    #[test]
+    fn agents_waiting_when_the_connection_is_let_go_are_told_again_as_such() {
+        let mut state = state();
+        state.agents_waiting.insert(3, "Permission · Bash".into());
+        state.handle(Cmd::Disconnect);
+        assert!(state.agents_waiting.is_empty());
+        let told = |panes: &[u32]| panes.iter().map(|&p| (p, "Permission · Bash".to_string())).collect();
+        assert_eq!(state.agents_waited, told(&[3]));
+        // Let go again before the next connection told them: still told.
+        state.agents_waiting.insert(4, "Permission · Bash".into());
+        state.handle(Cmd::Disconnect);
+        assert_eq!(state.agents_waited, told(&[3, 4]));
+        state.forget_agents();
+        assert!(state.agents_waited.is_empty(), "another server's are no such");
+    }
+
+    #[test]
+    fn a_programs_notification_said_over_and_over_is_told_once_until_it_is_quiet() {
+        let mut said = std::collections::HashMap::new();
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert!(!notice_repeats(&mut said, 1, "\nstill building".into(), at(0)));
+        assert!(notice_repeats(&mut said, 1, "\nstill building".into(), at(2)));
+        // Said every few seconds, it stays quiet however long it goes on.
+        assert!(notice_repeats(&mut said, 1, "\nstill building".into(), at(50)));
+        assert!(notice_repeats(&mut said, 1, "\nstill building".into(), at(100)));
+        // Other words, or another pane's, are told; so are the same words
+        // after a quiet minute.
+        assert!(!notice_repeats(&mut said, 2, "\nstill building".into(), at(100)));
+        assert!(!notice_repeats(&mut said, 1, "Build\ndone".into(), at(101)));
+        assert!(!notice_repeats(&mut said, 1, "Build\ndone".into(), at(101 + NOTICE_REPEAT_QUIET.as_secs())));
+    }
+
+    #[test]
+    fn an_install_closed_past_stopping_goes_on_out_of_sight_and_shows_again() {
+        use crate::install::{Done, Event, Reply, Sheet, Step};
+        let mut state = state();
+        let (published, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(published) });
+        let said = |publications: &std::sync::mpsc::Receiver<(String, String)>| {
+            let mut last = None;
+            while let Ok((key, value)) = publications.try_recv() {
+                if key == "host_install" {
+                    last = Some(value);
+                }
+            }
+            last
+        };
+        let (replies, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let mut sheet = Sheet::new(7, true, "9.9.9".into());
+        sheet.event(Event::Step(Step::Installing));
+        state.install = Some(Installing { sheet, replies: Some(replies), closed: false });
+
+        // Closed while the host is being changed: hidden, not stopped.
+        state.install_close();
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
+        assert!(asked.try_recv().is_err(), "no answer sent to a question not asked");
+        // Its question then has no one to answer it: no.
+        state.install_event(7, Event::AskRestart);
+        assert_eq!(asked.try_recv().ok(), Some(Reply::No));
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
+        // Opened again: shown, as it is, and kept to its end.
+        state.install_start(true, "9.9.9".into());
+        state.report_install();
+        let shown: serde_json::Value = serde_json::from_str(&said(&publications).unwrap()).unwrap();
+        assert_eq!(shown["id"], 7);
+        assert_eq!(shown["phase"], "asking_restart");
+        state.install_event(7, Event::Done(Done::LeftRunning));
+        state.report_install();
+        let shown: serde_json::Value = serde_json::from_str(&said(&publications).unwrap()).unwrap();
+        assert_eq!(shown["done"], "left_running");
+
+        // Closed while it may still stop: told to, out of sight, and gone
+        // once it has. Until then an install asked for is this one, not a
+        // second beside it (the job may have gone past stopping unheard).
+        let (replies, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let mut sheet = Sheet::new(8, false, "9.9.9".into());
+        sheet.event(Event::Step(Step::LookingUp));
+        state.install = Some(Installing { sheet, replies: Some(replies), closed: false });
+        state.install_close();
+        assert_eq!(asked.try_recv().ok(), Some(Reply::No));
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
+        state.install_start(false, "9.9.9".into());
+        assert_eq!(state.install.as_ref().map(|install| (install.sheet.id, install.closed)), Some((8, false)));
+        state.install_close();
+        state.install_event(8, Event::Done(Done::Declined));
+        assert!(state.install.is_none());
+        state.report_install();
+        assert_eq!(said(&publications).as_deref(), Some(""));
     }
 }

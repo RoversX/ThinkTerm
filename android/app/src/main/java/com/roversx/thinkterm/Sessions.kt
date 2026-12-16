@@ -66,6 +66,20 @@ object Sessions {
     /// notification (`AgentAlerts`).
     val away: Boolean get() = leftAt != null
 
+    /// Copies of the app's screen started now. Android can put a second
+    /// over the first, whose stop then comes after the second's start: the
+    /// app has left the screen when the last one stops, not the first.
+    private var screensStarted = 0
+
+    fun screenStarted() {
+        if (screensStarted++ == 0) enteredForeground()
+    }
+
+    fun screenStopped() {
+        if (screensStarted == 0) return
+        if (--screensStarted == 0) enteredBackground()
+    }
+
     /// The app left the screen or came back: every connection hears.
     fun enteredBackground() {
         leftAt = SystemClock.elapsedRealtime()

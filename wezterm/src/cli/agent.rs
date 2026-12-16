@@ -416,6 +416,9 @@ fn session_context(pane_id: mux::pane::PaneId, panes: &[ContextPane]) -> Option<
     text.push_str(
         "Read a pane's screen with `thinkterm cli get-text --pane <id or label> --trim`; \
          `thinkterm cli list` shows every pane and `thinkterm cli --help` every command. \
+         When the user names a machine or thread as ThinkTerm's sidebar shows it, first run \
+         `thinkterm cli --no-auto-start list --json` and find its panes by their `machine` \
+         (null on this machine) and `thread`; a server's pane is named `--pane MACHINE/ID`. \
          If `thinkterm` is not on PATH, it is in $WEZTERM_EXECUTABLE_DIR.\n",
     );
     Some(text)

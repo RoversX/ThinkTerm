@@ -504,7 +504,7 @@ async fn async_run(
     mux::foreground_program::initialize_mux(&mux);
     update_mux_domains_for_server(&config)?;
     mux::spawn_idle_image_sweeper();
-    put_chat_plugin_in_place();
+    refresh_agent_files();
 
     if let Some(mut takeover) = takeover {
         // The pid file outlives the takeover handle: it stays open, locked,
@@ -762,13 +762,16 @@ fn adopt_pid_file(fd: std::os::unix::io::OwnedFd) {
     }
 }
 
-/// The phone chat's plugin in Claude Code brought up to date, as this
-/// server -- installed, upgraded, or just started -- begins, where a phone's
-/// chat or `thinkterm skill setup` put it: Claude takes the edited mod in by
-/// itself, with no reload. None is put where there is none, or where the
-/// person took it out. By the `thinkterm` beside this program, in the
-/// background; nothing to do where there is no Claude Code.
-fn put_chat_plugin_in_place() {
+/// ThinkTerm's skill in the coding agents, and the phone chat's plugin in
+/// Claude Code, brought up to date as this server -- installed, upgraded,
+/// or just started -- begins, where `thinkterm skill setup` (or a phone's
+/// chat, for the plugin) put them: an agent reads the new skill in its next
+/// session, and Claude takes the edited mod in by itself, with no reload.
+/// None is put where there is none, or where the person took it out or
+/// changed it. By the `thinkterm` beside this program, in the background;
+/// nothing to do where there is no agent. Not on Windows yet: there the
+/// skill stays as `thinkterm skill setup` last wrote it.
+fn refresh_agent_files() {
     // Not from a build under test or in development, which may run with
     // the developer's own home: their Claude Code keeps the mod it has.
     if cfg!(debug_assertions) {
@@ -784,7 +787,7 @@ fn put_chat_plugin_in_place() {
             return;
         };
         let spawned = std::process::Command::new(cli)
-            .args(["skill", "chat-mod"])
+            .args(["skill", "refresh"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -794,7 +797,7 @@ fn put_chat_plugin_in_place() {
             Ok(mut child) => {
                 thread::spawn(move || child.wait());
             }
-            Err(err) => log::debug!("bringing the chat plugin in Claude Code up to date: {err:#}"),
+            Err(err) => log::debug!("bringing ThinkTerm's files in the agents up to date: {err:#}"),
         }
     }
 }

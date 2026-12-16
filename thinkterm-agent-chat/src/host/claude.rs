@@ -1270,6 +1270,7 @@ impl Chat {
             Op::Older => self.older()?,
             // Open is answered where ops are read (`read_ops`).
             Op::Install | Op::Reload | Op::Open { .. } => {}
+            Op::Task { .. } => self.out.refused("Claude Code tells of no workflow runs here")?,
         }
         Ok(())
     }

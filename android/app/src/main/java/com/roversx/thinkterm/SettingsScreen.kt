@@ -72,6 +72,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -398,6 +399,17 @@ private fun SettingsSection(
                 PushRow(tr("resize.mode"), label(resizes(), settings.resizeMode)) { onPush("resize.mode") }
             }
             "interface" -> {
+                // A phone's sidebar over the terminal: over the whole screen,
+                // or a drawer the screen slides off. A tablet keeps the drawer.
+                if (LocalConfiguration.current.smallestScreenWidthDp < PHONE_WIDTH_DP) {
+                    Group(footer = tr("i.sidebar.note")) {
+                        SegmentRow(
+                            tr("i.sidebar"),
+                            listOf(tr("i.sidebar.drawer"), tr("i.sidebar.cover")),
+                            if (settings.sidebarCover) 1 else 0,
+                        ) { settings.sidebarCover = it == 1 }
+                    }
+                }
                 Group {
                     SwitchRow(tr("i.panebars"), settings.paneBars) { settings.paneBars = it }
                     SwitchRow(tr("sky.haptics"), settings.skyHaptics) { settings.skyHaptics = it }
@@ -440,16 +452,21 @@ private fun SettingsSection(
                 SwitchRow(tr("g.twofinger"), settings.twoFingerHidesKeyboard) { settings.twoFingerHidesKeyboard = it }
                 SwitchRow(tr("g.longpress"), settings.longPressSelects) { settings.longPressSelects = it }
             }
-            "connection" -> Group {
-                SwitchRow(tr("c.autoreconnect"), settings.autoReconnect) { settings.autoReconnect = it }
-                val keepAlive = settings.keepAliveSeconds
-                StepperRow(
-                    tr("c.keepalive"),
-                    if (keepAlive == 0) tr("off") else "$keepAlive s",
-                    onMinus = { settings.keepAliveSeconds = (settings.keepAliveSeconds - 15).coerceIn(0, 300) },
-                    onPlus = { settings.keepAliveSeconds = (settings.keepAliveSeconds + 15).coerceIn(0, 300) },
-                )
-                SwitchRow(tr("c.background"), settings.keepSessionInBackground) { settings.keepSessionInBackground = it }
+            "connection" -> {
+                Group {
+                    SwitchRow(tr("c.autoreconnect"), settings.autoReconnect) { settings.autoReconnect = it }
+                    val keepAlive = settings.keepAliveSeconds
+                    StepperRow(
+                        tr("c.keepalive"),
+                        if (keepAlive == 0) tr("off") else "$keepAlive s",
+                        onMinus = { settings.keepAliveSeconds = (settings.keepAliveSeconds - 15).coerceIn(0, 300) },
+                        onPlus = { settings.keepAliveSeconds = (settings.keepAliveSeconds + 15).coerceIn(0, 300) },
+                    )
+                    SwitchRow(tr("c.background"), settings.keepSessionInBackground) { settings.keepSessionInBackground = it }
+                }
+                Group(footer = tr("monitor.setting.foot")) {
+                    SwitchRow(tr("monitor.setting"), settings.serverStatus) { settings.serverStatus = it }
+                }
             }
             "diagnostics" -> if (showLog != null) {
                 Group(footer = tr("showlog.foot")) {

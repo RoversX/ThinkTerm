@@ -100,9 +100,13 @@ mod unix;
 pub use crate::unix::*;
 
 #[cfg(windows)]
+mod private_file;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use crate::windows::*;
+#[cfg(windows)]
+pub use private_file::create_private_file;
 
 use thiserror::Error;
 #[derive(Error, Debug)]

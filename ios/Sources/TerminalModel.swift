@@ -74,6 +74,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published var confirming: String?
     /// Counts the sidebar's "+": the screen asks for the folder.
     @Published private(set) var nameAsks = 0
+    /// Counts the agents a banner's tap went to (`AgentBanners`): the
+    /// screen puts its sidebars away, as a tap on one of their rows does.
+    @Published private(set) var agentShows = 0
     @Published var tree: TreeView?
     @Published var navs: [NavView] = []
     /// The panes of the tab on show, for the switcher under the terminal.
@@ -243,13 +246,20 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     var cursorRect = CGRect(x: 8, y: 8, width: 2, height: 20)
 
     private let frameNeeded = AtomicFlag()
-    /// Up while a chat covers the terminal: a frame the core asks for
-    /// waits, unseen, for the chat to go (`closeChat` draws it). An agent
-    /// at work changes its terminal many times a second, and drawing every
-    /// one under the chat kept the phone warm for nothing.
+    /// Up while a chat covers the terminal, or the full-screen sidebar lies
+    /// settled over it: a frame the core asks for waits for them to go
+    /// (`closeChat`, `holdUnderCover` draw it), but for one a second
+    /// (`heldFrames`). An agent at work changes its terminal many times a
+    /// second, and drawing every one under the chat kept the phone warm
+    /// for nothing.
     private let drawingHeld = AtomicFlag()
+    /// What holds it, main thread only: the chat (`openChat`), and the
+    /// sidebar over the screen (`holdUnderCover`).
+    private var chatHolds = false
+    private var coverHolds = false
     /// Service titles and stalled row requests once a second under the chat.
     /// The core skips paint and GPU uploads until the terminal is visible.
+    /// Under the sidebar, it paints what shows through its blur.
     private var heldFrames: Timer?
     private var displayLink: CADisplayLink?
     /// The display link rests while there is nothing to draw or read: up
@@ -355,6 +365,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The sidebar's "+": the screen asks for the folder.
     func askName() { nameAsks += 1 }
 
+    /// A banner's tap went to one of this host's agents.
+    func agentShown() { agentShows += 1 }
+
     /// The screen went away but the connection stays: the frame loop
     /// rests until the screen is back. The surface goes with the view.
     func leaveScreen() {
@@ -432,17 +445,24 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             try? FileManager.default.removeItem(at: upload.file.deletingLastPathComponent())
         }
         detach()
+        installAwake(false)
         core.disconnect()
         core.shutdown()
     }
 
     // MARK: connection
 
-    /// The chosen face first, the symbols fallback after it.
+    /// The chosen face first, the symbols fallback after it, then the
+    /// chosen face's bold and italic files where it has them: the core
+    /// knows them by name, and makes its own for a face without. Fewer
+    /// than two paths means a needed file is missing from the bundle.
     var fontPaths: [String] {
-        [terminalFace, "SymbolsNerdFontMono-Regular"].compactMap {
-            Bundle.main.path(forResource: $0, ofType: "ttf")
-        }
+        let family = terminalFace.replacingOccurrences(of: "-Regular", with: "")
+        let styles = ["Bold", "Italic", "BoldItalic"].map { "\(family)-\($0)" }
+        let find = { (name: String) in Bundle.main.path(forResource: name, ofType: "ttf") }
+        let needed = [terminalFace, "SymbolsNerdFontMono-Regular"].compactMap(find)
+        guard needed.count == 2 else { return needed }
+        return needed + styles.compactMap(find)
     }
 
     /// This install's name to the servers, made once: the tab this phone
@@ -558,7 +578,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             )
         }
         let paths = fontPaths
-        guard paths.count == 2 else {
+        guard paths.count >= 2 else {
             log("shell: fonts missing from the bundle (\(paths))")
             return
         }
@@ -701,6 +721,157 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     func pointer(_ kind: String, at point: CGPoint) {
         core.pointer(kind: kind, x: point.x, y: point.y)
+    }
+
+    /// The link under `point` that a tap opens: a web page's, or an
+    /// address to mail a program wrote as a link; nil for none, and for a
+    /// `tap` where the program there has the mouse (the tap is its).
+    func link(at point: CGPoint, tap: Bool = false) -> String? {
+        let link = core.linkAt(x: point.x, y: point.y, tap: tap)
+        return link.isEmpty ? nil : link
+    }
+
+    /// A link from the terminal, in the app that opens it: the browser, or
+    /// Mail for an address to mail.
+    func open(link: String) {
+        guard let url = URL(string: link) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    // MARK: search
+
+    /// How a search of the scrollback stands (`onPublished`'s "search"):
+    /// how many matches, which is in hand (1, the newest), and whether
+    /// more are being looked for.
+    struct FindStatus: Decodable, Equatable {
+        var count = 0
+        var current = 0
+        var searching = false
+    }
+
+    /// The search bar over the terminal is up (`FindBar`), and what it
+    /// looks for in the scrollback of the pane in front.
+    @Published var finding = false
+    @Published var findText = ""
+    @Published var findStatus = FindStatus()
+    private var findLater: DispatchWorkItem?
+
+    /// The bar up, looking for `text` (the first line of a selection).
+    func beginFind(_ text: String = "") {
+        finding = true
+        find(String(text.split(whereSeparator: \.isNewline).first ?? "").trimmingCharacters(in: .whitespaces).prefix(200).description)
+    }
+
+    /// Typing waits a moment before it asks, as the desktop's bar does: a
+    /// word typed is one search, not one a letter.
+    /// What the bar says meanwhile is the new text's: nothing found yet,
+    /// being looked for -- not the old search's count and arrows.
+    func find(_ text: String) {
+        findText = text
+        findLater?.cancel()
+        findLater = nil
+        guard !text.isEmpty else {
+            core.search(text: "", caseSensitive: false)
+            return
+        }
+        findStatus = FindStatus(count: 0, current: 0, searching: true)
+        let later = DispatchWorkItem { [weak self] in
+            guard let self, self.finding else { return }
+            self.findLater = nil
+            self.core.search(text: self.findText, caseSensitive: false)
+        }
+        findLater = later
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: later)
+    }
+
+    /// The next match up the scrollback (`older`) or down it.
+    func findStep(older: Bool) {
+        guard findStatus.count > 0 else { return }
+        core.searchStep(older: older)
+    }
+
+    /// Return in the bar: a search still waiting to ask is asked now;
+    /// else on to the next match up.
+    func findSubmit() {
+        if let later = findLater {
+            later.cancel()
+            findLater = nil
+            if finding && !findText.isEmpty { core.search(text: findText, caseSensitive: false) }
+            return
+        }
+        findStep(older: true)
+    }
+
+    func endFind() {
+        findLater?.cancel()
+        findLater = nil
+        finding = false
+        findText = ""
+        core.search(text: "", caseSensitive: false)
+    }
+
+    // MARK: ThinkTerm on the host
+
+    /// ThinkTerm's install on the host from here, or its update to this
+    /// app's release, as the core tells it (`onPublished`'s
+    /// "host_install"): the connection page shows it (`InstallCard`) in
+    /// place of its card. Nil when there is none.
+    @Published private(set) var install: HostInstall?
+    /// The job whose end has already dialled again.
+    private var installDialled: UInt64 = 0
+    /// While one runs, the app keeps running a while in the background: a
+    /// host left half changed is worse than a phone that stayed awake.
+    private var installTask: UIBackgroundTaskIdentifier = .invalid
+
+    /// Install ThinkTerm on the host, which has none, or (`update`) bring
+    /// its older one to this app's release. A build with no release of
+    /// its own (Xcode's, 0.0.0) is told so by the core.
+    func installStart(update: Bool) {
+        core.hostInstall(update: update, version: About.version)
+    }
+
+    func installAnswer(go: Bool) {
+        let source = install?.chosenSource(settings.downloadSource) ?? "auto"
+        core.hostInstallAnswer(go: go, source: source, keepSessions: settings.keepSessionsOnUpdate)
+    }
+
+    func installRestart(_ restart: Bool) {
+        core.hostInstallRestart(restart: restart)
+    }
+
+    func installClose() {
+        install = nil
+        installAwake(false)
+        core.hostInstallClose()
+    }
+
+    private func installIs(_ told: HostInstall?) {
+        if install != told { install = told }
+        installAwake(told != nil && told?.done == nil)
+        // Done, and the host now answers with this release: connect, once.
+        guard let told, told.reconnects, installDialled != told.id else { return }
+        installDialled = told.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.install?.id == told.id else { return }
+            self.installClose()
+            self.connect()
+        }
+    }
+
+    private func installAwake(_ awake: Bool) {
+        if awake, installTask == .invalid {
+            // Its time up, the task ends whether or not this model is still
+            // here to end it: one left open, iOS ends the app.
+            var task = UIBackgroundTaskIdentifier.invalid
+            task = UIApplication.shared.beginBackgroundTask(withName: "thinkterm-install") { [weak self] in
+                UIApplication.shared.endBackgroundTask(task)
+                if self?.installTask == task { self?.installTask = .invalid }
+            }
+            installTask = task
+        } else if !awake, installTask != .invalid {
+            UIApplication.shared.endBackgroundTask(installTask)
+            installTask = .invalid
+        }
     }
 
     func wheel(at point: CGPoint, lines: Double) {
@@ -1017,6 +1188,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 self.chatFeed.snapshot = snapshot
                 PerformanceHistory.shared.chatApplied(previous: previous, next: snapshot.value, reply: false)
             }
+        case "chat_tasks":
+            guard let pushed = ViewJSON.decode(ChatTasksPublished.self, value) else { return }
+            DispatchQueue.main.async {
+                guard pushed.subscription == self.chatSubscription, self.chatWith?.pane == pushed.pane else { return }
+                self.chatFeed.pushedTasks = pushed
+            }
         case "chat_reply":
             let update = ViewJSON.decode(ChatPublication<ChatReplyUpdate>.self, value)
             DispatchQueue.main.async {
@@ -1031,11 +1208,37 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 self.chatFeed.snapshot = next
                 PerformanceHistory.shared.chatApplied(previous: previous, next: next.value, reply: true)
             }
+        case "monitor":
+            // Decoded here, off the main thread; the page alone watches it.
+            guard let snapshot = ViewJSON.decode(MonitorSnapshot.self, value) else { return }
+            DispatchQueue.main.async { self.serverMonitor.take(snapshot) }
+        case "monitor_processes":
+            guard let list = ViewJSON.decode(MonitorProcesses.self, value) else { return }
+            DispatchQueue.main.async { self.serverProcesses.take(list) }
         case "via":
             let via = value.isEmpty ? nil : value
             DispatchQueue.main.async {
                 if self.reachedVia != via { self.reachedVia = via }
             }
+        case "agent_finished", "agent_waiting":
+            // A banner in the app while it is in front (`AgentBanners`).
+            guard let told = ViewJSON.decode(AgentTold.self, value) else { return }
+            let kind: AgentNotice.Kind = key == "agent_waiting" ? .waiting : told.state == "error" ? .failed : .finished
+            DispatchQueue.main.async { AgentBanners.shared.post(told, kind: kind, from: self) }
+        case "agent_resumed":
+            guard let pane = Int(value) else { return }
+            DispatchQueue.main.async { AgentBanners.shared.resumed(pane: pane, from: self) }
+        case "search":
+            let status = value.isEmpty ? FindStatus() : (ViewJSON.decode(FindStatus.self, value) ?? FindStatus())
+            DispatchQueue.main.async { if self.findStatus != status { self.findStatus = status } }
+        case "program_notice":
+            // A program asked for a notification (OSC 9, OSC 777): a banner
+            // while the app is in front. Away, the app hears nothing.
+            guard let told = ViewJSON.decode(AgentTold.self, value) else { return }
+            DispatchQueue.main.async { AgentBanners.shared.post(told, kind: .notice, from: self) }
+        case "host_install":
+            let told = value.isEmpty ? nil : ViewJSON.decode(HostInstall.self, value)
+            DispatchQueue.main.async { self.installIs(told) }
         default:
             return
         }
@@ -1214,6 +1417,32 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         ViewJSON.decode([MenuItem].self, core.contextMenu(kind: kind, id: id)) ?? []
     }
 
+    /// The Server Status page's numbers and its process list, apart from
+    /// the model's own and from each other: each sample redraws the page
+    /// or the list and nothing else.
+    let serverMonitor = ServerMonitorFeed()
+    let serverProcesses = ServerProcessFeed()
+
+    /// The Server Status page is on show: the host's numbers every
+    /// `interval` seconds until `monitorStop`.
+    func monitorStart(interval: Int) {
+        serverMonitor.resume()
+        core.monitorStart(interval: UInt32(clamping: interval))
+    }
+
+    /// The page is gone, or the app left the screen.
+    func monitorStop() {
+        core.monitorStop()
+        serverMonitor.stop()
+        serverProcesses.stop()
+    }
+
+    /// The process list is on show, searched for `query`; or it is not.
+    func monitorProcesses(_ on: Bool, query: String) {
+        if on { serverProcesses.resume() } else { serverProcesses.stop() }
+        core.monitorProcesses(on: on, query: query)
+    }
+
     /// Run a menu row. Copy and paste are the shell's to do.
     func menuAction(_ id: String) {
         guard let outcome = ViewJSON.decode(MenuOutcome.self, core.menuAction(id: id)) else { return }
@@ -1260,7 +1489,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// only when the chat changes.
     final class ChatFeed: ObservableObject {
         @Published fileprivate(set) var with: ChatTarget?
-        @Published fileprivate(set) var snapshot: ChatPublication<ChatState>?
+        @Published fileprivate(set) var snapshot: ChatPublication<ChatState>? {
+            didSet { noteTasks() }
+        }
         var chat: ChatState? { snapshot?.value }
         @Published fileprivate(set) var submitting = false
         @Published fileprivate(set) var files: [ChatFile] = []
@@ -1275,6 +1506,40 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         @Published fileprivate(set) var shownLate: Set<String> = []
         /// The file in the sheet over the chat.
         @Published var fileOpen: ChatFileOpen?
+        /// The background tasks' line as last published alone
+        /// ("chat_tasks"), between the chat's snapshots. Not watched as it
+        /// is: while a run works it changes every second.
+        fileprivate(set) var pushedTasks: ChatTasksPublished? {
+            didSet { noteTasks() }
+        }
+        /// The background tasks' line: the snapshot's, or the one published
+        /// since when it is newer.
+        var tasks: ChatTasksLine? {
+            let shown = chat?.tasks
+            guard let pushed = pushedTasks, pushed.subscription == snapshot?.subscription,
+                  pushed.binding == chat?.binding, pushed.revision >= (shown?.revision ?? 0) else { return shown }
+            return pushed.tasks
+        }
+        /// What the line says: published only when that changes, so the
+        /// chat page is not drawn again for each change of the tasks.
+        @Published private(set) var tasksShown: TasksLineShown?
+        /// The tasks' revision, for their sheet alone to watch.
+        let tasksRevision = TasksRevision()
+
+        private func noteTasks() {
+            let line = tasks
+            let shown = line.map { TasksLineShown(label: $0.label, running: $0.running) }
+            if shown != tasksShown { tasksShown = shown }
+            let revision = line?.revision ?? 0
+            if revision != tasksRevision.value { tasksRevision.value = revision }
+        }
+    }
+
+    /// The background tasks' revision (`ChatTasksLine.revision`), apart
+    /// from the chat: their sheet is read again as it changes, and nothing
+    /// else is drawn again for it.
+    final class TasksRevision: ObservableObject {
+        @Published fileprivate(set) var value: UInt64 = 0
     }
 
     /// The file the sheet over the chat shows, by its path.
@@ -1299,7 +1564,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if let shown = chatWith, shown.pane != pane || shown.agent != agent || agent == "soul" {
             parkChatFiles(chatFeed.chat)
         }
-        drawingHeld.set()
+        chatHolds = true
+        applyHold()
         core.setTerminalCovered(covered: true)
         chromeClick("pane", pane: pane)
         chatSubscription += 1
@@ -1314,12 +1580,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatShownKept = []
         chatWith = ChatTarget(pane: pane, agent: agent, place: place, thread: thread)
         core.chatSubscribe(pane: UInt32(pane), agent: agent, subscription: chatSubscription)
-        if heldFrames == nil {
-            heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
-                self.core.render()
-            }
-        }
         // Its rows go unread under the chat (`applyScreenWanted`). It
         // keeps the keyboard: giving it up would resize the terminal (and
         // redraw the agent in it), and taking it back would raise it over
@@ -1337,11 +1597,43 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // What the terminal came to meanwhile, drawn as the chat goes.
         applyVisibleFontSize(settings.fontSize)
         core.setTerminalCovered(covered: false)
-        _ = drawingHeld.take()
-        heldFrames?.invalidate()
-        heldFrames = nil
+        chatHolds = false
+        applyHold()
+        // With the next held frame, under the sidebar still.
         requestOneFrame()
         applyScreenWanted()
+    }
+
+    /// Held while the chat or the full-screen sidebar covers the terminal,
+    /// drawing once a second at most; let go when neither does.
+    private func applyHold() {
+        guard chatHolds || coverHolds else {
+            _ = drawingHeld.take()
+            heldFrames?.invalidate()
+            heldFrames = nil
+            return
+        }
+        drawingHeld.set()
+        if heldFrames == nil {
+            heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
+                self.core.render()
+                // As `tick`: unwanted rows are not kept current.
+                if !self.screenWanted { self.inputView?.dropScreen() }
+            }
+        }
+    }
+
+    /// The full-screen sidebar has settled over the terminal (`true`), or
+    /// moves, or is gone. Blurred away under it, the terminal need not
+    /// draw at the display's rate: it draws once a second, as under the
+    /// chat, and at once again the moment the sidebar moves.
+    func holdUnderCover(_ hold: Bool) {
+        guard hold != coverHolds else { return }
+        coverHolds = hold
+        applyHold()
+        // What it came to meanwhile, drawn as the sidebar goes.
+        if !hold { requestOneFrame() }
     }
 
     // MARK: files sent in the chat
@@ -1616,6 +1908,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Send again what was said as the user row `id` and did not go.
     func chatResend(_ id: String) { core.chatResendBound(id: id, binding: chatFeed.chat?.binding) }
     func chatOlder() { core.chatOlder() }
+    /// The chat's background tasks, as their sheet shows them now.
+    func tasksPage() -> TasksPage? { ViewJSON.decode(TasksPage.self, core.view(name: "tasks")) }
+    /// One agent of run `run`, as its own page shows it; nil when it is gone.
+    func taskAgentPage(run: String, index: Int) -> TaskAgentDetail? {
+        ViewJSON.decode(TaskAgentDetail.self, core.view(name: "task_agent:\(index):\(run)"))
+    }
     /// The chat's problem's action. Try again with the connection down
     /// dials it again, as the terminal's own Retry does: the chat says it
     /// is reconnecting meanwhile and opens again once it is up. Its channel

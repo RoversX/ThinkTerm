@@ -55,16 +55,16 @@
     "libpng": {
       "flake": false,
       "locked": {
-        "lastModified": 1726173884,
-        "narHash": "sha256-gBfHgGaqVYdmhWXoNKZzPyGzyw2rr3zp+DjWmfC41jk=",
+        "lastModified": 1790629090,
+        "narHash": "sha256-3+wFnGvQxPbK5DepBu0EWqnjEy1UBOUtEsq6+jphHKk=",
         "owner": "pnggroup",
         "repo": "libpng",
-        "rev": "f5e92d76973a7a53f517579bc95d61483bf108c0",
+        "rev": "cd952f49f95bb27154ae77dbb103032d95f6e580",
         "type": "github"
       },
       "original": {
         "owner": "pnggroup",
-        "ref": "v1.6.44",
+        "ref": "v1.6.59",
         "repo": "libpng",
         "type": "github"
       }

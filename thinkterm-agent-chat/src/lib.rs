@@ -56,10 +56,15 @@ pub fn chat_agent(agent_id: &str) -> bool {
 /// bump (an older side lets them go): the pictures a call looked at
 /// ([`Item::Command`], [`Item::Tool`]), a file shown on the client's
 /// asking ([`Op::Open`], [`Ev::File`]), what a model is for
-/// ([`ModelChoice::description`]).
+/// ([`ModelChoice::description`]), the work the agent runs beside the
+/// conversation ([`Ev::Tasks`], [`Op::Task`]).
 pub const PROTOCOL: u32 = 3;
 /// The longest line either side takes in.
 pub const MAX_LINE: usize = 8 << 20;
+
+/// Sent to clients that still request a workflow mutation.
+pub const WORKFLOW_CONTROLS_UNAVAILABLE: &str =
+    "Use the Soul terminal to control workflows. Its gateway cannot verify the active conversation for this action.";
 
 /// What a client asks of the bridge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,6 +114,14 @@ pub enum Op {
     /// changed, a picture it looked at): absolute, or from where the agent
     /// was started. Answered by [`Ev::File`], by the bridge itself.
     Open { path: String },
+    /// Legacy workflow control. Bridges refuse it until the gateway can
+    /// validate the terminal binding when executing the action.
+    Task {
+        run: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<usize>,
+    },
 }
 
 /// What the bridge says.
@@ -243,6 +256,243 @@ pub enum Ev {
     },
     /// A file, as [`Op::Open`] asked for it.
     File { file: FileShown },
+    /// Work the agent runs beside the conversation: its workflow runs,
+    /// each with its agents. With `reset` they are all it runs or ran;
+    /// without, each is new or taken in over the run of its id
+    /// ([`TaskRun::merge`]): after the first time, a run is sent as what
+    /// changed ([`TaskRun::partial`]). A line of its own, as [`Ev::Worked`]
+    /// is.
+    Tasks {
+        runs: Vec<TaskRun>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reset: bool,
+    },
+}
+
+/// The most runs either side keeps of a conversation: the newest, a live
+/// one always ([`TaskRun::is_final`]).
+pub const TASKS_KEPT: usize = 50;
+/// Maximum encoded size of one chat event on the mobile SSH transport.
+pub const CHAT_LINE_BYTES: usize = 8 << 20;
+
+/// Keep every live run, then fill the remaining places with recent history.
+#[cfg(any(feature = "view", all(feature = "host", unix)))]
+pub(crate) fn retain_recent_tasks(runs: &mut Vec<TaskRun>) {
+    runs.sort_by_key(|run| run.started_at_ms);
+    let mut over = runs.len().saturating_sub(TASKS_KEPT);
+    runs.retain(|run| {
+        let drop = over > 0 && run.is_final();
+        over -= usize::from(drop);
+        !drop
+    });
+}
+
+/// A run of work beside the conversation (Soul's workflow run), as the
+/// agent tells it. Its fields and words are the agent's own, so that what
+/// a client shows and asks of it ([`Op::Task`]) means what it does there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRun {
+    pub run_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// `running`, `paused`, `completed`, `failed` or `stopped`.
+    pub status: String,
+    #[serde(default)]
+    pub phases: Vec<TaskPhase>,
+    #[serde(default)]
+    pub agents: Vec<TaskAgent>,
+    /// Unix milliseconds.
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Only what changed since the run was last sent on this line
+    /// ([`TaskRun::changes_since`]): the agents that changed, its
+    /// description and phases only when they did -- left empty when not --
+    /// and the rest as it is now. Taken in by [`TaskRun::merge`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
+    /// Continuation of a phase list too large for one line. Ordinary
+    /// updates still replace the phase list when they supply one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub append_phases: bool,
+}
+
+/// A step of a run that its agents are filed under ([`TaskAgent::phase`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPhase {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One agent of a run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskAgent {
+    /// What [`Op::Task`] names it by.
+    pub index: usize,
+    pub label: String,
+    /// The title of its [`TaskPhase`], when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// `waiting` (for a free slot), `running`, `completed`, `failed`,
+    /// `skipped` (stopped alone; the run goes on) or `stopped` (with the
+    /// run).
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Its try: past 1 when it started over.
+    #[serde(default)]
+    pub attempt: u32,
+    /// Tokens its requests took, in and out, so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// Tool calls it finished, so far.
+    #[serde(default)]
+    pub tool_calls: u32,
+    /// Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Its result is an earlier run's: it did not run in this one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached: bool,
+}
+
+impl TaskRun {
+    /// It ended, or says what this side does not know (a status a later
+    /// agent adds) and is shown as ended: only `running` and `paused` are
+    /// live, and change again.
+    pub fn is_final(&self) -> bool {
+        !matches!(self.status.as_str(), "running" | "paused")
+    }
+
+    /// It works now: neither paused nor ended.
+    pub fn is_running(&self) -> bool {
+        self.status == "running"
+    }
+
+    /// What changed since `before`, this run as last sent: a
+    /// [`partial`](TaskRun::partial) run with the agents that differ, and
+    /// the description and phases only when they changed. None when nothing
+    /// did. A run of a hundred agents then sends the few whose counts
+    /// moved, not all hundred every second. A description or phase list
+    /// that became empty cannot go that way, where empty means unchanged:
+    /// the whole run goes then.
+    pub fn changes_since(&self, before: &TaskRun) -> Option<TaskRun> {
+        if self == before {
+            return None;
+        }
+        if (self.description.is_empty() && !before.description.is_empty())
+            || (self.phases.is_empty() && !before.phases.is_empty())
+        {
+            return Some(TaskRun {
+                partial: false,
+                append_phases: false,
+                ..self.clone()
+            });
+        }
+        let agents = self
+            .agents
+            .iter()
+            .filter(|agent| before.agent_at(agent.index).map(|at| &before.agents[at]) != Some(*agent))
+            .cloned()
+            .collect();
+        let changed = |now: &String, was: &String| if now == was { String::new() } else { now.clone() };
+        Some(TaskRun {
+            run_id: self.run_id.clone(),
+            name: self.name.clone(),
+            description: changed(&self.description, &before.description),
+            status: self.status.clone(),
+            phases: if self.phases == before.phases { Vec::new() } else { self.phases.clone() },
+            agents,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms: self.finished_at_ms,
+            result_preview: self.result_preview.clone(),
+            error: self.error.clone(),
+            partial: true,
+            append_phases: false,
+        })
+    }
+
+    /// `update` of this run taken in: in its place when whole; when
+    /// [`partial`](TaskRun::partial), over it -- each of its agents in place
+    /// of the one of that index, or added, and the description and phases
+    /// kept where it left them empty.
+    pub fn merge(&mut self, update: TaskRun) {
+        if !update.partial {
+            *self = update;
+            return;
+        }
+        let TaskRun {
+            run_id,
+            name,
+            description,
+            status,
+            phases,
+            agents,
+            started_at_ms,
+            finished_at_ms,
+            result_preview,
+            error,
+            partial: _,
+            append_phases,
+        } = update;
+        self.run_id = run_id;
+        self.name = name;
+        if !description.is_empty() {
+            self.description = description;
+        }
+        self.status = status;
+        if append_phases {
+            self.phases.extend(phases);
+        } else if !phases.is_empty() {
+            self.phases = phases;
+        }
+        let mut added = false;
+        for agent in agents {
+            match self.agent_at(agent.index) {
+                Some(at) => self.agents[at] = agent,
+                None => {
+                    self.agents.push(agent);
+                    added = true;
+                }
+            }
+        }
+        if added {
+            self.agents.sort_by_key(|agent| agent.index);
+        }
+        self.started_at_ms = started_at_ms;
+        self.finished_at_ms = finished_at_ms;
+        self.result_preview = result_preview;
+        self.error = error;
+    }
+
+    /// Where the agent of `index` is in [`TaskRun::agents`]. Soul numbers
+    /// them from 0 in order, so that place is looked at first.
+    fn agent_at(&self, index: usize) -> Option<usize> {
+        if self.agents.get(index).is_some_and(|agent| agent.index == index) {
+            return Some(index);
+        }
+        self.agents.iter().position(|agent| agent.index == index)
+    }
+}
+
+impl TaskAgent {
+    /// Still to do or doing: what may be stopped or started over.
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "waiting" | "running")
+    }
 }
 
 /// A file as a client shows it: its text (a code file's colours told),
@@ -771,6 +1021,91 @@ mod tests {
                 selections: Vec::new(),
             }
         );
+    }
+
+    fn task_agent(index: usize, status: &str, tokens: u64) -> TaskAgent {
+        TaskAgent {
+            index,
+            label: format!("agent {index}"),
+            status: status.into(),
+            tokens: Some(tokens),
+            result_preview: Some("x".repeat(600)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_run_is_sent_again_as_what_changed_and_comes_out_whole() {
+        let before = TaskRun {
+            run_id: "wf".into(),
+            name: "review".into(),
+            description: "d".repeat(2000),
+            status: "running".into(),
+            phases: vec![TaskPhase { title: "Review".into(), detail: None }],
+            agents: (0..100).map(|i| task_agent(i, "running", 10)).collect(),
+            started_at_ms: 1,
+            ..Default::default()
+        };
+        assert_eq!(before.changes_since(&before), None, "nothing changed: nothing sent");
+
+        // Two agents' counts moved, one ended, and a new one began.
+        let mut now = before.clone();
+        now.agents[3].tokens = Some(20);
+        now.agents[57].status = "completed".into();
+        now.agents.push(task_agent(100, "waiting", 0));
+        let update = now.changes_since(&before).unwrap();
+        assert!(update.partial);
+        assert_eq!(
+            update.agents.iter().map(|agent| agent.index).collect::<Vec<_>>(),
+            [3, 57, 100]
+        );
+        assert!(update.description.is_empty() && update.phases.is_empty());
+        let line = serde_json::to_string(&Ev::Tasks { runs: vec![update.clone()], reset: false }).unwrap();
+        let whole = serde_json::to_string(&Ev::Tasks { runs: vec![now.clone()], reset: false }).unwrap();
+        assert!(line.len() * 20 < whole.len(), "{} of {}", line.len(), whole.len());
+
+        let mut client = before.clone();
+        client.merge(serde_json::from_str::<Ev>(&line).map(|ev| match ev {
+            Ev::Tasks { mut runs, .. } => runs.remove(0),
+            _ => unreachable!(),
+        }).unwrap());
+        assert_eq!(client, now);
+
+        // The run ends: its new state and result come with the change.
+        let mut ended = now.clone();
+        ended.status = "completed".into();
+        ended.finished_at_ms = Some(9);
+        ended.result_preview = Some("done".into());
+        client.merge(ended.changes_since(&now).unwrap());
+        assert_eq!(client, ended);
+        // A whole run is taken as it is.
+        client.merge(before.clone());
+        assert_eq!(client, before);
+
+        // A description or phase list that became empty goes whole, where
+        // empty would mean unchanged.
+        for clear in [
+            (|run: &mut TaskRun| run.description.clear()) as fn(&mut TaskRun),
+            |run: &mut TaskRun| run.phases.clear(),
+        ] {
+            let mut cleared = before.clone();
+            clear(&mut cleared);
+            let update = cleared.changes_since(&before).unwrap();
+            assert!(!update.partial && !update.append_phases);
+            let mut client = before.clone();
+            client.merge(update);
+            assert_eq!(client, cleared);
+        }
+    }
+
+    #[test]
+    fn only_running_and_paused_runs_are_live() {
+        let run = |status: &str| TaskRun { status: status.into(), ..Default::default() };
+        assert!(!run("running").is_final() && run("running").is_running());
+        assert!(!run("paused").is_final() && !run("paused").is_running());
+        for over in ["completed", "failed", "stopped", "cancelled", ""] {
+            assert!(run(over).is_final(), "{over}");
+        }
     }
 
     #[test]

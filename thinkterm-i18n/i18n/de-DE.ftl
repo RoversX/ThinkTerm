@@ -137,13 +137,9 @@ settings-mac-glass-blur = Unschärfe
 settings-mac-glass-frosted = Milchglas
 settings-mac-glass-regular = Liquid Glass
 settings-mac-glass-clear = Klares Glas
-settings-shades = Farbtöne
-settings-shades-description = Wie dunkel Seitenleisten und Terminal in einem durchscheinenden Fenster sind; helles und dunkles Erscheinungsbild haben je eigene.
-settings-shades-sidebar = Seitenleisten
-settings-shades-terminal = Terminal
-settings-shade-appearance-light = Hell
-settings-shade-appearance-dark = Dunkel
-settings-sidebar-shade = Farbe der Seitenleisten
+settings-sidebar-shade = Ton der Seitenleisten
+settings-sidebar-shade-description-dark = Wie dunkel die Seitenleisten in einem durchscheinenden Fenster sind, im dunklen Modus. Der helle Modus hat einen eigenen.
+settings-sidebar-shade-description-light = Wie dunkel die Seitenleisten in einem durchscheinenden Fenster sind, im hellen Modus. Der dunkle Modus hat einen eigenen.
 settings-appearance-sidebar-heading = Symbole und Status
 settings-thread-icons = Thread-Symbole
 settings-thread-icons-description = Wie ein Thread die Programme seiner Panes zeigt, in der Seitenleiste und in „Thread finden“.
@@ -175,7 +171,9 @@ settings-server-terminals-description = Lässt Programme in den Terminals dieses
 settings-server-terminals-off = Aus
 settings-server-terminals-read = Lesen
 settings-server-terminals-type = Lesen & Tippen
-settings-terminal-shade = Farbe des Terminals
+settings-terminal-shade = Ton des Terminals
+settings-terminal-shade-description-dark = Wie dunkel das Terminal in einem durchscheinenden Fenster ist, im dunklen Modus. Der helle Modus hat einen eigenen.
+settings-terminal-shade-description-light = Wie dunkel das Terminal in einem durchscheinenden Fenster ist, im hellen Modus. Der dunkle Modus hat einen eigenen.
 settings-area-shade-dark = Dunkel
 settings-area-shade-mid = Mittel
 settings-area-shade-light = Hell
@@ -822,6 +820,7 @@ ssh-load-security-keys = Schlüssel von einem Sicherheitsschlüssel laden…
 sk-card-for-host = Anmeldung bei { $host } · { $key }
 sk-card-cancel = Abbrechen
 sk-card-ok = OK
+ssh-create-key-file = Neue Schlüsseldatei
 ssh-create-security-key = Neuer Schlüssel auf einem Sicherheitsschlüssel…
 sk-card-create-insert-detail = Den, auf dem der neue SSH-Schlüssel entstehen soll
 sk-card-create-touch-detail = Berühre { $device }, um einen neuen SSH-Schlüssel zu erstellen
@@ -1308,15 +1307,12 @@ settings-update-manual-note = ThinkTerm installiert ein Update niemals von selbs
 settings-about-version-line = Version { $version }
 settings-about-copy = Infos kopieren
 settings-about-copied = Kopiert
+settings-about-report-problem = Problem melden
 settings-about-version = Version
 settings-about-build = Build
 settings-about-platform = Plattform
 settings-about-source = Quellcode
-settings-about-release-notes = Release-Notes
 settings-about-license = Lizenz
-settings-about-notices = Hinweise
-settings-about-privacy = Datenschutz
-settings-about-config-file = Konfigurationsdatei
 settings-about-data-folder = Datenordner
 # --- Seitenleiste ----------------------------------------------------------
 settings-section-sidebar = Seitenleiste & Plugins
@@ -2344,3 +2340,44 @@ chat-reloaded = { $agent } hat Erweiterungen, Skills und Prompts neu geladen.
 chat-edit-failed = { $file } konnte nicht bearbeitet werden
 chat-edit-failed-files = { $count } Dateien konnten nicht bearbeitet werden
 chat-open-terminal = Terminal öffnen
+tasks-title = Hintergrundaufgaben
+tasks-line-running = { $count ->
+        [one] 1 Hintergrundaufgabe läuft
+       *[other] { $count } Hintergrundaufgaben laufen
+    }
+tasks-line-finished = { $count ->
+        [one] 1 Hintergrundaufgabe beendet
+       *[other] { $count } Hintergrundaufgaben beendet
+    }
+tasks-line-paused = { $count ->
+        [one] 1 Hintergrundaufgabe pausiert
+       *[other] { $count } Hintergrundaufgaben pausiert
+    }
+tasks-running = Aktiv
+tasks-finished = Beendet { $count }
+tasks-empty = Im Hintergrund läuft nichts.
+tasks-kind-workflow = Workflow
+tasks-agents = { $count ->
+        [one] 1 Agent
+       *[other] { $count } Agenten
+    }
+tasks-tokens = { $tokens } Tokens
+tasks-phases = Phasen
+tasks-agent = Agent
+tasks-tokens-heading = Tokens
+tasks-time = Zeit
+tasks-agents-heading = Agenten
+tasks-other-agents = Weitere Agenten
+tasks-state-waiting = Wartet
+tasks-state-running = Läuft
+tasks-state-paused = Pausiert
+tasks-state-completed = Fertig
+tasks-state-failed = Fehlgeschlagen
+tasks-state-skipped = Übersprungen
+tasks-state-stopped = Gestoppt
+tasks-model = Modell
+tasks-try = Versuch
+tasks-tool-calls = Tool-Aufrufe
+tasks-cached = Ergebnis aus einem früheren Lauf
+tasks-result = Ergebnis
+tasks-error = Fehler

@@ -14,6 +14,8 @@ import kotlin.reflect.KProperty
 /// (ios/Sources/AppSettings.swift), so the two stay one design.
 class AppSettings private constructor(private val prefs: SharedPreferences) {
     companion object {
+        const val DEFAULT_MONITOR_INTERVAL = 5
+        val MONITOR_INTERVALS = listOf(3, DEFAULT_MONITOR_INTERVAL, 7)
         @Volatile private var instance: AppSettings? = null
 
         fun get(context: Context): AppSettings = instance ?: synchronized(this) {
@@ -67,6 +69,11 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
 
     /// The bars over split panes; off, the rows go to the terminal.
     var paneBars by pref("ui.panebars", true)
+    /// On a phone held upright, the terminal's sidebar covers the whole
+    /// screen, coming in over it as the screen blurs away, and goes with a
+    /// swipe to the left, or back; off, it is the drawer the screen slides
+    /// off. A wide screen keeps its column either way, a tablet its drawer.
+    var sidebarCover by pref("ui.sidebar.cover", true)
     /// How the sidebar shows the Spaces: "list", every Space a row that
     /// folds, or "menu", the Space on show with the others in its menu, as
     /// the desktop's sidebar has them.
@@ -129,9 +136,28 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     /// Hold the connection when the app goes to the background; off,
     /// drop it at once and redial on return.
     var keepSessionInBackground by pref("conn.background", true) { Sessions.connectionsChanged() }
+    /// A connected computer's menu offers its Server Status page.
+    var serverStatus by pref("monitor.enabled", true)
+    /// The Server Status page's seconds between samples (3, 5 or 7), and
+    /// how its process list is sorted ("cpu" or "memory").
+    var monitorInterval by pref("monitor.interval", DEFAULT_MONITOR_INTERVAL)
+    init {
+        if (monitorInterval !in MONITOR_INTERVALS) monitorInterval = DEFAULT_MONITOR_INTERVAL
+    }
+    var monitorSort by pref("monitor.sort", "cpu")
+    /// The Server Status cards folded to their heads, by name, comma
+    /// between ("cpu,processes"); the process table's, at first.
+    var monitorFolded by pref("monitor.folded", "processes")
     /// The notification that keeps connections up (`ConnectionService`) was
     /// asked leave to show once already.
     var notificationsAsked by pref("conn.notificationsasked", false)
+    /// Where a host's install of ThinkTerm from here downloads the release
+    /// from: "auto", "direct" or a mirror's host, as the desktop's setting
+    /// of the same name (`InstallCard`).
+    var downloadSource by pref("install.source", "auto")
+    /// A host's update from here hands the running server's sessions to
+    /// the new version rather than ask to stop it, as on the desktop.
+    var keepSessionsOnUpdate by pref("install.keepsessions", true)
 
     // MARK: diagnostics
 

@@ -1,10 +1,15 @@
 package com.roversx.thinkterm
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.util.Log
 import android.view.inputmethod.EditorInfo
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -29,10 +34,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
@@ -47,7 +51,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -72,11 +75,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.PlatformTextInputMethodRequest
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -86,11 +91,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.roversx.thinkterm.applock.AppLock
+import com.roversx.thinkterm.core.KeyExport
 import com.roversx.thinkterm.core.SecurityKeyOptions
 import com.roversx.thinkterm.core.KeptSecurityKey
 import com.roversx.thinkterm.core.createSecurityKey
 import com.roversx.thinkterm.core.loadSecurityKeys
+import com.roversx.thinkterm.core.exportSshKey
 import com.roversx.thinkterm.core.generateSshKey
+import com.roversx.thinkterm.core.keyExport
 import com.roversx.thinkterm.core.sshPublicLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -145,6 +154,15 @@ fun HostEditScreen(
     var skOptions by remember { mutableStateOf<SecurityKeyOptions?>(null) }
     // The keys a security key keeps, read, while one is to be picked.
     var skLoaded by remember { mutableStateOf<List<KeptSecurityKey>>(emptyList()) }
+    val activity = LocalActivity.current
+    // The key on its way out, once the phone's own check passed: while
+    // the file's passphrase is asked, then its text, made, while the
+    // system's save dialog is up. Kept in memory alone, never with the
+    // screen's saved state, which goes to disk.
+    var exporting by remember { mutableStateOf<KeyOut?>(null) }
+    var exportText by remember { mutableStateOf<String?>(null) }
+    var exported by remember { mutableStateOf(false) }
+    var exportError by remember { mutableStateOf<String?>(null) }
 
     val keyComment = "${draft.user}@thinkterm-android"
 
@@ -179,6 +197,37 @@ fun HostEditScreen(
         if (copied) {
             delay(1600)
             copied = false
+        }
+    }
+
+    // The file is written where it was asked to go, straight from memory,
+    // so no other copy of the key is left anywhere. An app made again
+    // while the dialog was up has lost the text: the empty file it asked
+    // for goes, as does one that could not be written.
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val text = exportText
+        exportText = null
+        if (uri != null) {
+            scope.launch {
+                val written = withContext(Dispatchers.IO) {
+                    val ok = text != null && try {
+                        openEmptied(context.contentResolver, uri)?.use { it.write(text.toByteArray()) } != null
+                    } catch (e: Throwable) {
+                        Log.w("thinkterm", "key export failed: $e")
+                        false
+                    }
+                    if (!ok) runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                    ok
+                }
+                if (written) exported = true else exportError = tr("key.export.unwritten")
+            }
+        }
+    }
+
+    LaunchedEffect(exported) {
+        if (exported) {
+            delay(2400)
+            exported = false
         }
     }
 
@@ -374,6 +423,33 @@ fun HostEditScreen(
                         }
                     }
                 }
+                // The key handed out as a file, for another device or a
+                // copy kept: the one in the field, else the stored one,
+                // and only after the phone's own check.
+                if (secret.isNotEmpty() || hasStoredSecret) {
+                    ActionRow(if (exported) "check" else "share", if (exported) tr("key.exported") else tr("key.export")) {
+                        val at = activity ?: return@ActionRow
+                        AppLock.confirm(at, tr("key.export.check")) { ok ->
+                            if (ok) {
+                                val pem = secret.ifEmpty { store.secret(draft.id) }
+                                // The passphrase in the field, else the stored key's own.
+                                val own = passphrase.ifEmpty { if (secret.isEmpty()) store.passphrase(draft.id).orEmpty() else "" }.ifEmpty { null }
+                                val name = draft.name.ifEmpty { draft.hostname }
+                                scope.launch {
+                                    val facts = withContext(Dispatchers.Default) {
+                                        try {
+                                            keyExport(pem, own, name)
+                                        } catch (e: Throwable) {
+                                            Log.w("thinkterm", "key export failed: $e")
+                                            null
+                                        }
+                                    }
+                                    if (facts == null) exportError = tr("key.export.unreadable") else exporting = KeyOut(pem, own, facts)
+                                }
+                            }
+                        }
+                    }
+                }
                 draft.publicKey?.takeIf { it.isNotEmpty() }?.let { publicKey ->
                     PublicKeyBlock(publicKey, copied) {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -527,6 +603,132 @@ fun HostEditScreen(
             confirmButton = { TextButton(onClick = { importError = null }) { Text(tr("ok")) } },
         )
     }
+
+    exporting?.let { out ->
+        KeyExportDialog(out.facts, onDismiss = { exporting = null }) { lockWith ->
+            exporting = null
+            // Locking takes a moment (bcrypt, as ssh-keygen's): off the
+            // main thread.
+            scope.launch {
+                val text = withContext(Dispatchers.Default) {
+                    try {
+                        exportSshKey(out.pem, out.passphrase, lockWith)
+                    } catch (e: Throwable) {
+                        Log.w("thinkterm", "key export failed: $e")
+                        null
+                    }
+                }
+                if (text == null) {
+                    exportError = tr("key.export.unreadable")
+                } else {
+                    exportText = text
+                    // A phone may have no app to save files with (a
+                    // pared-down build of the system): said, not a crash.
+                    try {
+                        saver.launch(out.facts.fileName)
+                    } catch (e: ActivityNotFoundException) {
+                        exportText = null
+                        exportError = tr("key.export.nopicker")
+                    }
+                }
+            }
+        }
+    }
+
+    exportError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { exportError = null },
+            title = { Text(tr("key.export.failed")) },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { exportError = null }) { Text(tr("ok")) } },
+        )
+    }
+}
+
+/// A host's key on its way out: its text and its own passphrase, as the
+/// host signs in with them, and what the core says of it.
+private class KeyOut(val pem: String, val passphrase: String?, val facts: KeyExport)
+
+/// The picked file, opened to be written from its start. A file the picker
+/// hands back to be replaced keeps its old end past what "w" writes; "wt"
+/// empties it first. A provider that knows only "w" gets "w".
+private fun openEmptied(resolver: ContentResolver, uri: Uri) =
+    try {
+        resolver.openOutputStream(uri, "wt")
+    } catch (e: Exception) {
+        null
+    } ?: resolver.openOutputStream(uri, "w")
+
+/// What exporting a key asks before its file is saved: a passphrase to
+/// lock an open key with, typed twice; for a key locked already, or a
+/// security key's, what the file is. Then where ssh wants it kept.
+@Composable
+private fun KeyExportDialog(facts: KeyExport, onDismiss: () -> Unit, onSave: (String?) -> Unit) {
+    val colors = groupedColors()
+    var lock by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    val canLock = !facts.locked && !facts.securityKey
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("key.export.title")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    when {
+                        facts.securityKey -> tr("key.export.sk")
+                        facts.locked -> tr("key.export.locked")
+                        else -> tr("key.export.body")
+                    },
+                    fontSize = 15.sp,
+                )
+                if (canLock) {
+                    IncognitoKeyboard {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SecretDialogField(lock, { lock = it }, tr("key.export.passphrase"))
+                            SecretDialogField(again, { again = it }, tr("key.export.repeat"))
+                        }
+                    }
+                    when {
+                        again.isNotEmpty() && again != lock -> Text(tr("key.export.differ"), color = colors.destructive, fontSize = 13.sp)
+                        lock.isEmpty() && again.isEmpty() -> Text(tr("key.export.open"), color = colors.secondary, fontSize = 13.sp)
+                    }
+                }
+                Text(tr("key.export.chmod"), color = colors.secondary, fontSize = 13.sp)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(if (canLock) lock.ifEmpty { null } else null) }, enabled = !canLock || lock == again) {
+                Text(tr("key.export.save"))
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("cancel")) } },
+    )
+}
+
+/// `DialogField` for a secret: dots for what is typed, and the keyboard
+/// for passwords.
+@Composable
+private fun SecretDialogField(value: String, onChange: (String) -> Unit, placeholder: String) {
+    val colors = groupedColors()
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.fill)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        if (value.isEmpty()) Text(placeholder, color = colors.tertiary, fontSize = 15.sp, maxLines = 1)
+        BasicTextField(
+            value = value,
+            onValueChange = onChange,
+            singleLine = true,
+            textStyle = TextStyle(color = colors.primary, fontSize = 15.sp),
+            cursorBrush = SolidColor(colors.accent),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
 
 /// Nothing here is prose: no capitals of its own, no autocorrect.
@@ -657,14 +859,14 @@ private fun JumpHostGroup(store: HostStore, draft: Host, pick: (String?) -> Unit
                     DesktopIcon("chevrons-up-down", size = 16.dp, tint = colors.tertiary)
                 }
             }
-            androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                androidx.compose.material3.DropdownMenuItem(
+            AppMenu(expanded = open, onDismissRequest = { open = false }) {
+                AppMenuItem(
                     text = { Text(tr("f.jump.none")) },
                     onClick = { open = false; pick(null) },
-                    trailingIcon = if (draft.jumpHost == null) ({ Icon(Icons.Filled.Check, null) }) else null,
+                    selected = draft.jumpHost == null,
                 )
                 for (host in candidates) {
-                    androidx.compose.material3.DropdownMenuItem(
+                    AppMenuItem(
                         text = {
                             Column {
                                 Text(host.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -672,7 +874,7 @@ private fun JumpHostGroup(store: HostStore, draft: Host, pick: (String?) -> Unit
                             }
                         },
                         onClick = { open = false; pick(host.id) },
-                        trailingIcon = if (draft.jumpHost == host.id) ({ Icon(Icons.Filled.Check, null) }) else null,
+                        selected = draft.jumpHost == host.id,
                     )
                 }
             }

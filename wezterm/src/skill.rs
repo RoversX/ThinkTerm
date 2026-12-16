@@ -15,6 +15,22 @@ const SKILL: &str = include_str!("../../skills/thinkterm/SKILL.md");
 const PLUGINS: &str = include_str!("../../skills/thinkterm/plugins.md");
 /// The files beside SKILL.md, by name, written and removed with it.
 const BESIDE: [(&str, &str); 1] = [("plugins.md", PLUGINS)];
+/// What earlier ThinkTerms put in the agents -- each SKILL.md and
+/// plugins.md that was ever in the repository -- by the SHA-256 of its
+/// text ([`digest`]). A refresh replaces only these, so a skill the person
+/// changed, or a newer ThinkTerm wrote, stays as it is. Changing either
+/// file? Move its old hash here; `the_skill_texts_are_known` says which.
+const SHIPPED: [&str; 7] = [
+    // SKILL.md, newest first.
+    "517548e0db5a41736694e2e468eb8cdc2dcac40c729217a2d8d4a15a0d506747",
+    "c006ef840358482fcb7909fb0a590a6d13ac93b1c79863731c6663eefdd4d208",
+    "efaa17946bf3e413085c0210b7a6bb6efb62358953ae49aa40f0ea2dda820142",
+    "64f58c03f31f51d6ba1da2c5b548ea429f594952e5f4ca07d02fb3945a59618b",
+    "4f525f660d94b2aaf7b7b2e69487c50665c56cce5e1b00432ffbe6051301ee76",
+    "76e80d6b967565748fc75a03b2007e7130d7b99fc89e9be0563411732dac561d",
+    // plugins.md.
+    "c7398579f668df73dfb68eb06b0f2f32a958310cf9c630d43657e45ef514e02c",
+];
 /// How each of [`BESIDE`] begins, of whatever version: one that does not is
 /// someone else's, and left alone.
 fn is_beside_ours(text: &str) -> bool {
@@ -59,12 +75,16 @@ enum SkillSubCommand {
     #[command(name = "show")]
     Show,
 
-    /// Bring the phone chat's plugin in Claude Code up to date where it is
-    /// in place, and nothing else: what the session server does as it
-    /// starts. None is put where there is none: a phone's first chat with
-    /// Claude, or `setup`, puts it in.
-    #[command(name = "chat-mod", hide = true)]
-    ChatMod,
+    /// Bring what ThinkTerm put into the agents up to date where it is in
+    /// place, and nothing else: a skill an earlier ThinkTerm wrote and
+    /// nobody changed since, and the phone chat's plugin in Claude Code. What the session server does as it
+    /// starts, so an update reaches them without `setup` run again. None is
+    /// put where there is none: `setup`, or for the plugin a phone's first
+    /// chat with Claude, puts it in. The hooks are left as they are: they
+    /// are lines in the agents' own settings, and Codex asks again for one
+    /// that changed.
+    #[command(name = "refresh", alias = "chat-mod", hide = true)]
+    Refresh,
 }
 
 #[derive(Debug, Parser, Clone)]
@@ -171,8 +191,9 @@ impl SkillCommand {
             SkillSubCommand::Setup(args) => setup(&args.agents.agents(), args.dry_run),
             SkillSubCommand::Status(args) => status(&args.agents()),
             SkillSubCommand::Remove(args) => remove(&args.agents()),
-            SkillSubCommand::ChatMod => {
-                // Quietly: a machine without it has nothing to do.
+            SkillSubCommand::Refresh => {
+                // Quietly: a machine without them has nothing to do.
+                refresh_skills();
                 #[cfg(unix)]
                 {
                     if let Err(err) = thinkterm_agent_chat::host::refresh_claude_mod(&Agent::Claude.home()) {
@@ -193,6 +214,110 @@ impl SkillCommand {
             }
         }
     }
+}
+
+/// Each agent's ThinkTerm skill brought up to date where one is in place.
+fn refresh_skills() {
+    refresh_agent_skills(&Agent::ALL.map(Agent::skill_file), &SHIPPED);
+}
+
+fn refresh_agent_skills(paths: &[PathBuf; 2], shipped: &[&str]) {
+    // A skills manager can link one agent's installation to the other's.
+    // Inspect both names before updating the files through either of them.
+    let [first, second] = paths;
+    let same_file = |a: &Path, b: &Path| {
+        a != b
+            && a.canonicalize()
+                .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+    };
+    if same_file(first, second)
+        || BESIDE
+            .iter()
+            .any(|(name, _)| same_file(&first.with_file_name(name), &second.with_file_name(name)))
+    {
+        return;
+    }
+    for (agent, path) in Agent::ALL.iter().zip(paths) {
+        if let Err(err) = refresh_skill_from(path, shipped) {
+            log::debug!("bringing the skill in {} up to date: {err:#}", agent.name());
+        }
+    }
+}
+
+/// The skill at `path` rewritten when an earlier ThinkTerm wrote it and
+/// nobody changed it since: true then. One that is missing, changed,
+/// someone else's, newer or unreadable stays as it is.
+fn refresh_skill_from(path: &Path, shipped: &[&str]) -> Result<bool> {
+    let dir = path.parent().context("skill file has no directory")?;
+    for entry in path
+        .ancestors()
+        .take_while(|p| *p != config::HOME_DIR.as_path())
+    {
+        if is_link(entry)? {
+            return Ok(false);
+        }
+    }
+    for (name, _) in BESIDE {
+        if is_link(&dir.join(name))? {
+            return Ok(false);
+        }
+    }
+    if skill_state(path) != State::Outdated || !written_by_thinkterm(path, shipped) {
+        return Ok(false);
+    }
+    write_skill(path)?;
+    Ok(true)
+}
+
+fn is_link(path: &Path) -> std::io::Result<bool> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+        Ok(metadata.is_file() && winapi_util::file::information(std::fs::File::open(path)?)?.number_of_links() > 1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(metadata.is_symlink() || (metadata.is_file() && metadata.nlink() > 1))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Ok(metadata.file_type().is_symlink())
+}
+
+/// Whether the skill at `path` holds only what a ThinkTerm wrote: its
+/// SKILL.md, and each file beside it that is there, this one's text or one
+/// of `shipped`.
+fn written_by_thinkterm(path: &Path, shipped: &[&str]) -> bool {
+    let ours = |text: &str, now: &str| text == now || shipped.contains(&digest(text).as_str());
+    let Ok(skill) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let dir = path.parent().unwrap_or(path);
+    ours(&skill, SKILL)
+        && BESIDE.iter().all(
+            |(name, text)| match std::fs::read_to_string(dir.join(name)) {
+                Ok(have) => ours(&have, text),
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            },
+        )
+}
+
+/// The SHA-256 of `text`, in hex, its CRLF read as LF: the same whatever
+/// line ends a checkout gave it.
+fn digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.replace("\r\n", "\n").as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn no_agents(agents: &[Agent]) -> bool {
@@ -760,6 +885,131 @@ mod tests {
             with_top_level("{}\n", "hooks", Some(&json!({}))).unwrap(),
             "{\n  \"hooks\": {}\n}\n"
         );
+    }
+
+    #[test]
+    fn a_refresh_rewrites_only_a_skill_an_earlier_thinkterm_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("thinkterm")
+            .join("SKILL.md");
+        let old = "---\nname: thinkterm\ndescription: old\n---\n\nOld text.\n";
+        let shipped = digest(old);
+        let refresh = |path: &Path| refresh_skill_from(path, &[shipped.as_str()]).unwrap();
+        // None in place: none put in.
+        assert!(!refresh(&path));
+        assert!(!path.exists());
+        // One an earlier ThinkTerm wrote: brought up to date, with what
+        // goes beside it.
+        write_file(&path, old).unwrap();
+        assert!(refresh(&path));
+        assert_eq!(skill_state(&path), State::Current);
+        assert!(!refresh(&path), "already current");
+        // One the person changed, or a newer ThinkTerm wrote: left as it is.
+        let edited = format!("{old}\nMy own note.\n");
+        write_file(&path, &edited).unwrap();
+        assert_eq!(skill_state(&path), State::Outdated);
+        assert!(!refresh(&path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        // Nor with a plugins.md beside it that someone changed.
+        write_file(&path, old).unwrap();
+        write_file(
+            &path.with_file_name("plugins.md"),
+            "# Making a ThinkTerm plugin\nmine\n",
+        )
+        .unwrap();
+        assert!(!refresh(&path));
+        // Someone else's by the name: left as it is.
+        let theirs = "---\nname: other\n---\n";
+        write_file(&path, theirs).unwrap();
+        assert!(!refresh(&path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        // Line ends a checkout turned do not tell texts apart.
+        assert_eq!(digest("a\r\nb\n"), digest("a\nb\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_preserves_link_managed_installations() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        let old = "---\nname: thinkterm\n---\n\nEarlier skill.\n";
+        write_file(&checkout.join("SKILL.md"), old).unwrap();
+        let hash = digest(old);
+        let shipped = &[hash.as_str()];
+        let refresh = |path: &Path| refresh_skill_from(path, shipped).unwrap();
+
+        let installed = root.join("skills/thinkterm");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        symlink(&checkout, &installed).unwrap();
+        assert!(!refresh(&installed.join("SKILL.md")));
+        refresh_agent_skills(
+            &[installed.join("SKILL.md"), checkout.join("SKILL.md")],
+            shipped,
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("SKILL.md")).unwrap(),
+            old
+        );
+        assert!(!checkout.join("plugins.md").exists());
+
+        let local = root.join("local/SKILL.md");
+        std::fs::create_dir(local.parent().unwrap()).unwrap();
+        symlink(checkout.join("SKILL.md"), &local).unwrap();
+        assert!(!refresh(&local));
+        assert!(local.is_symlink());
+
+        std::fs::remove_file(&local).unwrap();
+        write_file(&local, old).unwrap();
+        let companion = local.with_file_name("plugins.md");
+        symlink(checkout.join("missing"), &companion).unwrap();
+        assert!(!refresh(&local));
+        assert!(companion.is_symlink());
+        assert_eq!(std::fs::read_to_string(local).unwrap(), old);
+    }
+
+    #[test]
+    fn refresh_leaves_hard_linked_skills_and_companions_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let old = "---\nname: thinkterm\n---\n\nEarlier skill.\n";
+        let hash = digest(old);
+        let path = dir.join("SKILL.md");
+        write_file(&path, old).unwrap();
+        for file in [&path, &dir.join(BESIDE[0].0)] {
+            if file != &path {
+                write_file(file, BESIDE[0].1).unwrap();
+            }
+            let alias = dir.join("managed");
+            std::fs::hard_link(file, &alias).unwrap();
+            assert!(!refresh_skill_from(&path, &[&hash]).unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+            assert!(is_link(file).unwrap());
+            std::fs::remove_file(alias).unwrap();
+        }
+        assert!(refresh_skill_from(&path, &[&hash]).unwrap());
+    }
+
+    #[test]
+    fn the_skill_texts_are_known() {
+        // Changed SKILL.md or plugins.md? Move the hash this test expected
+        // into SHIPPED -- what earlier ThinkTerms wrote, which a refresh
+        // replaces -- and put the new text's here.
+        assert_eq!(
+            digest(SKILL),
+            "d192992f40756332b67c7663171d6eef429b4d088e3b9def9bfe09a1faa1fbf2"
+        );
+        assert_eq!(
+            digest(PLUGINS),
+            "518576b1ec9db7063f38914a446203d1c4cb7af791042c79e7c0b9fdd6266648"
+        );
+        assert!(!SHIPPED.contains(&digest(SKILL).as_str()));
     }
 
     #[test]

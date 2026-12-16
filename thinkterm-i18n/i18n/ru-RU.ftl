@@ -134,13 +134,9 @@ settings-mac-glass-blur = Размытие
 settings-mac-glass-frosted = Матовое стекло
 settings-mac-glass-regular = Liquid Glass
 settings-mac-glass-clear = Прозрачное стекло
-settings-shades = Оттенки
-settings-shades-description = Насколько тёмными будут боковые панели и терминал в прозрачном окне; у светлого и тёмного оформления свои.
-settings-shades-sidebar = Боковые панели
-settings-shades-terminal = Терминал
-settings-shade-appearance-light = Светлое
-settings-shade-appearance-dark = Тёмное
-settings-sidebar-shade = Цвет боковых панелей
+settings-sidebar-shade = Оттенок боковых панелей
+settings-sidebar-shade-description-dark = Насколько тёмными будут боковые панели в прозрачном окне, в тёмном режиме. У светлого режима своё значение.
+settings-sidebar-shade-description-light = Насколько тёмными будут боковые панели в прозрачном окне, в светлом режиме. У тёмного режима своё значение.
 settings-appearance-sidebar-heading = Значки и состояние
 settings-thread-icons = Значки веток
 settings-thread-icons-description = Как в боковой панели и поиске веток показываются программы, работающие в панелях ветки.
@@ -172,7 +168,9 @@ settings-server-terminals-description = Позволяет программам 
 settings-server-terminals-off = Выкл.
 settings-server-terminals-read = Чтение
 settings-server-terminals-type = Чтение и ввод
-settings-terminal-shade = Цвет терминала
+settings-terminal-shade = Оттенок терминала
+settings-terminal-shade-description-dark = Насколько тёмным будет терминал в прозрачном окне, в тёмном режиме. У светлого режима своё значение.
+settings-terminal-shade-description-light = Насколько тёмным будет терминал в прозрачном окне, в светлом режиме. У тёмного режима своё значение.
 settings-area-shade-dark = Тёмный
 settings-area-shade-mid = Средний
 settings-area-shade-light = Светлый
@@ -808,6 +806,7 @@ ssh-load-security-keys = Загрузить ключи с ключа безоп�
 sk-card-for-host = Вход на { $host } · { $key }
 sk-card-cancel = Отмена
 sk-card-ok = OK
+ssh-create-key-file = Новый файл ключа
 ssh-create-security-key = Новый ключ на ключе безопасности…
 sk-card-create-insert-detail = Тот, на котором создать новый SSH-ключ
 sk-card-create-touch-detail = Коснитесь { $device }, чтобы создать новый SSH-ключ
@@ -1280,15 +1279,12 @@ settings-update-manual-note = ThinkTerm никогда не устанавлив
 settings-about-version-line = Версия { $version }
 settings-about-copy = Копировать сведения
 settings-about-copied = Скопировано
+settings-about-report-problem = Сообщить о проблеме
 settings-about-version = Версия
 settings-about-build = Сборка
 settings-about-platform = Платформа
 settings-about-source = Исходный код
-settings-about-release-notes = Примечания к выпуску
 settings-about-license = Лицензия
-settings-about-notices = Уведомления
-settings-about-privacy = Конфиденциальность
-settings-about-config-file = Файл конфигурации
 settings-about-data-folder = Папка данных
 settings-section-sidebar = Боковая панель и плагины
 settings-sidebar-description = Выберите разделы правой панели. Если выключить все, панель исчезнет.
@@ -2236,3 +2232,52 @@ chat-reloaded = { $agent } перезагрузил расширения, нав
 chat-edit-failed = Не удалось изменить { $file }
 chat-edit-failed-files = Не удалось изменить файлов: { $count }
 chat-open-terminal = Открыть терминал
+tasks-title = Фоновые задачи
+tasks-line-running = { $count ->
+    [one] { $count } фоновая задача выполняется
+    [few] { $count } фоновые задачи выполняются
+    [many] { $count } фоновых задач выполняются
+   *[other] { $count } фоновых задач выполняются
+}
+tasks-line-finished = { $count ->
+    [one] { $count } фоновая задача завершена
+    [few] { $count } фоновые задачи завершены
+    [many] { $count } фоновых задач завершены
+   *[other] { $count } фоновых задач завершены
+}
+tasks-line-paused = { $count ->
+    [one] { $count } фоновая задача приостановлена
+    [few] { $count } фоновые задачи приостановлены
+    [many] { $count } фоновых задач приостановлены
+   *[other] { $count } фоновых задач приостановлены
+}
+tasks-running = Активные
+tasks-finished = Завершены: { $count }
+tasks-empty = В фоне ничего не выполняется.
+tasks-kind-workflow = Рабочий процесс
+tasks-agents = { $count ->
+    [one] { $count } агент
+    [few] { $count } агента
+    [many] { $count } агентов
+   *[other] { $count } агентов
+}
+tasks-tokens = { $tokens } токенов
+tasks-phases = Этапы
+tasks-agent = Агент
+tasks-tokens-heading = Токены
+tasks-time = Время
+tasks-agents-heading = Агенты
+tasks-other-agents = Другие агенты
+tasks-state-waiting = Ожидает
+tasks-state-running = Выполняется
+tasks-state-paused = Приостановлен
+tasks-state-completed = Готово
+tasks-state-failed = Ошибка
+tasks-state-skipped = Пропущен
+tasks-state-stopped = Остановлен
+tasks-model = Модель
+tasks-try = Попытка
+tasks-tool-calls = Вызовы инструментов
+tasks-cached = Результат прошлого запуска
+tasks-result = Результат
+tasks-error = Ошибка

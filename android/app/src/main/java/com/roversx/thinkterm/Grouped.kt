@@ -76,6 +76,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -93,8 +94,8 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 /// ground is the threads list's (`listBackdrop`), so going from there to
 /// a page keeps the colour behind it; the cards stay a step lighter.
 @Immutable
-class GroupedColors(val dark: Boolean) {
-    val ground = listBackdrop(dark)
+class GroupedColors(val dark: Boolean, ground: Color? = null) {
+    val ground = ground ?: listBackdrop(dark)
     val card = if (dark) Color(0xFF1C1C1E) else Color.White
     val hairline = if (dark) Color(0xFF38383A) else Color(0xFFC6C6C8)
     val primary = if (dark) Color.White else Color.Black
@@ -130,7 +131,10 @@ val CARD_RADIUS = 24.dp
 /// title at its head; once the title has scrolled under the bar, the bar
 /// carries it small, as iOS's navigation bar does. `scroll` false leaves
 /// the scrolling to the content (a lazy list), which then starts under the
-/// title.
+/// title. `largeTitle` false has the bar carry the title from the start,
+/// for a page whose content heads itself; `ground` is another colour under
+/// the page's cards; `readableWidth` the widest its content runs, for a
+/// page whose cards go side by side on a wide screen.
 @Composable
 fun GroupedPage(
     title: String,
@@ -139,9 +143,12 @@ fun GroupedPage(
     leading: (@Composable RowScope.() -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
     scroll: Boolean = true,
+    largeTitle: Boolean = true,
+    ground: Color? = null,
+    readableWidth: Dp = READABLE_WIDTH,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = GroupedColors(MaterialTheme.colorScheme.surface.luminance() < 0.5f)
+    val colors = GroupedColors(MaterialTheme.colorScheme.surface.luminance() < 0.5f, ground)
     val glass = rememberLayerBackdrop()
     val groundGlass = rememberLayerBackdrop()
     val bars = WindowInsets.statusBars.asPaddingValues()
@@ -149,13 +156,13 @@ fun GroupedPage(
     val scrollState = rememberScrollState()
     val density = LocalDensity.current
     // The large title is under the bar: the bar says it.
-    val titled = scroll && scrollState.value > with(density) { 40.dp.toPx() }
+    val titled = !largeTitle || scroll && scrollState.value > with(density) { 40.dp.toPx() }
     val barHeight = 56.dp
     CompositionLocalProvider(LocalGrouped provides colors, LocalPageGlass provides glass, LocalGroundGlass provides groundGlass) {
         BoxWithConstraints(Modifier.fillMaxSize().background(colors.ground).imePadding()) {
             // On a wide screen the cards keep to a readable width, in the
             // middle, as iOS's grouped lists on an iPad.
-            val extra = ((maxWidth - READABLE_WIDTH) / 2).coerceAtLeast(0.dp)
+            val extra = ((maxWidth - readableWidth) / 2).coerceAtLeast(0.dp)
             Box(Modifier.matchParentSize().layerBackdrop(groundGlass).background(colors.ground))
             Column(
                 Modifier
@@ -166,15 +173,17 @@ fun GroupedPage(
                     .padding(top = bars.calculateTopPadding() + barHeight, bottom = if (scroll) 24.dp + foot.calculateBottomPadding() else 0.dp)
                     .padding(horizontal = extra),
             ) {
-                Text(
-                    title,
-                    color = colors.primary,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp),
-                )
+                if (largeTitle) {
+                    Text(
+                        title,
+                        color = colors.primary,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp),
+                    )
+                }
                 if (scroll) {
                     content()
                 } else {

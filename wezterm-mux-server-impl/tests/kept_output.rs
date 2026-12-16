@@ -114,6 +114,10 @@ async fn scenario() -> Result<()> {
     let pane = panes_in(&mux, &workspace)
         .pop()
         .context("the Thread opened with a shell")?;
+    // Typed once the shell shows its prompt: typed sooner, the terminal
+    // echoes the line before the prompt, which then lands in front of the
+    // first output ("$ kept-marker").
+    until(&pane, |rows| rows.iter().any(|row| !row.is_empty())).await?;
     pane.writer()
         .write_all(b"echo kept-marker; echo API_TOKEN=abcdefgh12345678\n")?;
     until(&pane, |rows| {

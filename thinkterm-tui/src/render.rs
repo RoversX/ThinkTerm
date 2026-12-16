@@ -4,12 +4,14 @@ use crate::state::{AppMode, ConnectionStatus, SelectionPoint, TextSelection, UiS
 use crate::view::{PaneNav, PaneView, SplitView, ViewLayout};
 use mux::pane::{Pane, PaneId, SearchResult};
 use mux::tab::{SplitDirection, Tab, TabId};
+use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as TextLine, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use termwiz::cell::{unicode_column_width, Blink, CellAttributes, Intensity, Underline};
 use termwiz::color::ColorAttribute;
@@ -300,7 +302,19 @@ fn render_tabs(frame: &mut Frame<'_>, view: &ViewLayout) {
             chrome_dim()
         };
         fill(frame, tab.rect, " ", style);
-        draw_text(frame, tab.rect, &tab.label, style);
+        // One column short of the close button, as a pane's tab is. Drawn on
+        // under the button, a long title ran on past the ✕, and a two-column
+        // grapheme whose second column fell on it hid it: the diff skips a
+        // column a wide cell covers.
+        let label = Rect::new(
+            tab.rect.x,
+            tab.rect.y,
+            tab.close.map_or(tab.rect.width, |close| {
+                close.x.saturating_sub(tab.rect.x).saturating_sub(1)
+            }),
+            tab.rect.height,
+        );
+        draw_text(frame, label, &tab.label, style);
         if let Some(close) = tab.close {
             draw_text(frame, close, "✕", style);
         }
@@ -972,7 +986,14 @@ fn paint_pane(frame: &mut Frame<'_>, pane: &Arc<dyn Pane>, area: Rect, ui: &UiSt
             }
             let x = area.x + cell.cell_index() as u16;
             let remaining = area.right().saturating_sub(x) as usize;
-            buffer.set_stringn(x, y, cell.str(), remaining, cell_style(cell.attrs()));
+            put_cell(
+                buffer,
+                (x, y),
+                cell.str(),
+                cell.width(),
+                remaining,
+                cell_style(cell.attrs()),
+            );
         }
     }
 
@@ -1570,16 +1591,35 @@ fn fill(frame: &mut Frame<'_>, area: Rect, symbol: &str, style: Style) {
 }
 
 fn draw_text(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
-    if area.is_empty() {
+    put_text(frame.buffer_mut(), area, text, style);
+}
+
+/// Puts as much of `text` as fits on `area`'s first row, each grapheme as
+/// wide as Termwiz measures it: `fit_text` chose them by that measure, and
+/// the backend's Termwiz draws them by it. `set_stringn` would place them by
+/// Ratatui's instead, and leave out what it counts wider: ﾃﾞ, two columns to
+/// Termwiz and three to ratatui-core 0.1.2, did not show in two columns.
+fn put_text(buffer: &mut Buffer, area: Rect, text: &str, style: Style) {
+    use finl_unicode::grapheme_clusters::Graphemes;
+    use termwiz::cell::grapheme_column_width;
+    let right = area.right().min(buffer.area.right());
+    if area.is_empty() || area.y >= buffer.area.bottom() {
         return;
     }
-    frame.buffer_mut().set_stringn(
-        area.x,
-        area.y,
-        fit_text(text, area.width as usize),
-        area.width as usize,
-        style,
-    );
+    let mut x = area.x;
+    for grapheme in Graphemes::new(&fit_text(text, area.width as usize)) {
+        let width = grapheme_column_width(grapheme, None);
+        // `set_stringn` leaves these out as well.
+        if width == 0 || grapheme.contains(char::is_control) {
+            continue;
+        }
+        let room = right.saturating_sub(x) as usize;
+        if width > room {
+            break;
+        }
+        put_cell(buffer, (x, area.y), grapheme, width, room, style);
+        x += width as u16;
+    }
 }
 
 fn fit_text(text: &str, width: usize) -> String {
@@ -1706,6 +1746,52 @@ fn chrome_bold_selected() -> Style {
     chrome_selected().add_modifier(Modifier::BOLD)
 }
 
+/// Puts `text`, one cell's worth, at `at` and gives it `width` columns (a
+/// pane's measure for a pane's cell), if that fits in `room`. `set_stringn`
+/// would split the text into graphemes and measure each by Ratatui's rules,
+/// and where those disagree the next cell lands in the wrong column.
+///
+/// The backend hands the text to Termwiz, which draws it as wide as Termwiz
+/// measures it, while Ratatui's diff skips the columns it counts the cell as
+/// covering. Skip one too many and that column keeps its old text; one too
+/// few and a blank is sent over what was drawn. So where Ratatui's measure
+/// is not Termwiz's, the cell carries Termwiz's, at most `width`, for the
+/// diff, and the columns past it are blank cells the diff sends like any
+/// other. ﾃﾞ (halfwidth katakana with a sound mark) is three columns to
+/// ratatui-core 0.1.2 and two to Termwiz; `·` is one to both, but two to a
+/// pane that counts East Asian ambiguous widths as wide.
+fn put_cell(
+    buffer: &mut Buffer,
+    at: (u16, u16),
+    text: &str,
+    width: usize,
+    room: usize,
+    style: Style,
+) {
+    use finl_unicode::grapheme_clusters::Graphemes;
+    use termwiz::cell::grapheme_column_width;
+    if width == 0 || width > room || text.contains(char::is_control) {
+        return;
+    }
+    let (x, y) = at;
+    // Termwiz's measure, as its Surface prints: a column at least for each.
+    let drawn = Graphemes::new(text)
+        .map(|grapheme| grapheme_column_width(grapheme, None).max(1))
+        .sum::<usize>()
+        .min(width);
+    let cell = &mut buffer[at];
+    cell.set_symbol(text).set_style(style);
+    if usize::from(text.cell_width()) != drawn {
+        if let Some(forced) = u16::try_from(drawn).ok().and_then(NonZeroU16::new) {
+            cell.set_diff_option(CellDiffOption::ForcedWidth(forced));
+        }
+    }
+    // The cell's other columns, blank as `set_stringn` leaves them.
+    for dx in 1..width as u16 {
+        buffer[(x + dx, y)].reset();
+    }
+}
+
 fn cell_style(attrs: &CellAttributes) -> Style {
     let mut modifiers = Modifier::empty();
     match attrs.intensity() {
@@ -1766,6 +1852,137 @@ mod tests {
     use super::*;
 
     static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The cells a frame sends after `prev`: their column and text.
+    fn sent(prev: &Buffer, next: &Buffer) -> Vec<(u16, String)> {
+        prev.diff(next)
+            .into_iter()
+            .map(|(x, _, cell)| (x, cell.symbol().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_pane_cell_keeps_the_width_the_pane_gave_it() {
+        // ﾃﾞｰﾀ as a pane holds it: ﾃﾞ two columns wide, then ｰ and ﾀ one
+        // each. ratatui-core 0.1.2 counts ﾃﾞ as three, and the diff would skip
+        // ｰ as covered by it.
+        let area = Rect::new(0, 0, 4, 1);
+        let mut next = Buffer::empty(area);
+        for (x, text, width) in [(0, "ﾃﾞ", 2), (2, "ｰ", 1), (3, "ﾀ", 1)] {
+            put_cell(
+                &mut next,
+                (x, 0),
+                text,
+                width,
+                4 - x as usize,
+                Style::reset(),
+            );
+        }
+        assert_eq!(
+            sent(&Buffer::empty(area), &next),
+            vec![
+                (0, "ﾃﾞ".to_string()),
+                (2, "ｰ".to_string()),
+                (3, "ﾀ".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wide_pane_cell_covers_the_column_after_it() {
+        let area = Rect::new(0, 0, 3, 1);
+        let mut next = Buffer::empty(area);
+        put_cell(&mut next, (0, 0), "日", 2, 3, Style::reset());
+        put_cell(&mut next, (2, 0), "a", 1, 1, Style::reset());
+        assert_eq!(
+            sent(&Buffer::empty(area), &next),
+            vec![(0, "日".to_string()), (2, "a".to_string())]
+        );
+
+        // One that does not fit where it starts is left out.
+        let mut edge = Buffer::empty(area);
+        put_cell(&mut edge, (2, 0), "日", 2, 1, Style::reset());
+        assert_eq!(edge[(2, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn a_cell_drawn_narrower_than_its_columns_clears_the_rest() {
+        // `·` in a pane that counts East Asian ambiguous widths as wide: two
+        // columns there, one as Termwiz draws it. The second column's old
+        // text has to be sent over, not skipped as covered.
+        let area = Rect::new(0, 0, 4, 1);
+        let mut before = Buffer::empty(area);
+        before.set_stringn(0, 0, "XY", 4, Style::reset());
+        let mut next = Buffer::empty(area);
+        put_cell(&mut next, (0, 0), "·", 2, 4, Style::reset());
+        assert_eq!(
+            sent(&before, &next),
+            vec![(0, "·".to_string()), (1, " ".to_string())]
+        );
+    }
+
+    #[test]
+    fn chrome_text_takes_the_columns_termwiz_gives_it() {
+        // ﾃﾞ is two columns to Termwiz and three to ratatui-core 0.1.2: two
+        // columns hold it, and what follows starts right after it.
+        let two = Rect::new(0, 0, 2, 1);
+        let mut label = Buffer::empty(two);
+        put_text(&mut label, two, "ﾃﾞ", Style::reset());
+        assert_eq!(
+            sent(&Buffer::empty(two), &label),
+            vec![(0, "ﾃﾞ".to_string())]
+        );
+
+        let four = Rect::new(0, 0, 4, 1);
+        let mut label = Buffer::empty(four);
+        put_text(&mut label, four, "ﾃﾞab", Style::reset());
+        assert_eq!(
+            sent(&Buffer::empty(four), &label),
+            vec![
+                (0, "ﾃﾞ".to_string()),
+                (2, "a".to_string()),
+                (3, "b".to_string())
+            ]
+        );
+
+        // Cut where the next grapheme no longer fits, as before.
+        let three = Rect::new(0, 0, 3, 1);
+        let mut label = Buffer::empty(three);
+        put_text(&mut label, three, "日本", Style::reset());
+        assert_eq!(
+            sent(&Buffer::empty(three), &label),
+            vec![(0, "日".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_long_tab_title_stops_short_of_its_close_button() {
+        use crate::view::TabLine;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        // A two-column grapheme just before the ✕: drawn on under the button,
+        // its second column would be the ✕'s, which the diff skips as covered.
+        for wide in ["ﾃﾞ", "日"] {
+            let row = Rect::new(0, 0, 12, 1);
+            let view = ViewLayout {
+                tab_bar: row,
+                tabs: vec![TabLine {
+                    rect: row,
+                    label: format!(" 1:aaaaa{wide}xyz "),
+                    selected: false,
+                    close: Some(Rect::new(9, 0, 3, 1)),
+                }],
+                ..ViewLayout::default()
+            };
+            let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
+            terminal.draw(|frame| render_tabs(frame, &view)).unwrap();
+            let shown: String = (0..12)
+                .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+                .collect();
+            assert_eq!(shown, " 1:aaaaa ✕  ", "{wide}");
+        }
+    }
 
     fn divider_test_pane(pane_id: PaneId, border: Option<Rect>) -> PaneView {
         PaneView {

@@ -101,6 +101,9 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     private let press = UILongPressGestureRecognizer()
     /// What the press first selected, while the finger is still down.
     private var pressAnchor: (a: Int, b: Int)?
+    /// The link the press began on, which its menu offers to open: the way
+    /// to one in a program that takes taps itself.
+    private var pressLink: String?
     /// The finger is down in a press: the selection is the press's, and
     /// the caret the system's own long press goes on placing is not taken.
     private var pressing = false
@@ -290,6 +293,13 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
             return
         }
         let p = point(of: g)
+        // A link opens, unless the program under it has the mouse: the tap
+        // is its, as a click is on the desktop. A long press on it still
+        // offers it (the menu's Open).
+        if let model, let link = model.link(at: p, tap: true) {
+            model.open(link: link)
+            return
+        }
         lineDisturbed()
         // A press and release at the point: the App focuses the pane.
         model?.pointer("down", at: p)
@@ -306,6 +316,7 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
             // a composition has the document to itself.
             guard AppSettings.shared.longPressSelects, marked == nil else { return }
             pressing = true
+            pressLink = model?.link(at: point(of: g))
             // The system draws a selection, and fills a menu, for the
             // first responder only.
             holdQuietly()
@@ -385,6 +396,34 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
             return first.rect
         }
         return CGRect(origin: configuration.sourcePoint, size: .zero)
+    }
+
+    /// The system's choices, Open when the press began on a link, and Find:
+    /// the search bar, looking for what is selected.
+    func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration, suggestedActions: [UIMenuElement]) -> UIMenu? {
+        var mine: [UIMenuElement] = []
+        if let link = pressLink {
+            mine.append(UIAction(title: tr("term.open"), image: UIImage(systemName: "arrow.up.right")) { [weak self] _ in
+                guard let self else { return }
+                self.putSelectionAway()
+                self.model?.open(link: link)
+            })
+        }
+        mine.append(UIAction(title: tr("term.find"), image: UIImage(systemName: "magnifyingglass")) { [weak self] _ in
+            guard let self else { return }
+            let text = self.selectedText() ?? ""
+            self.putSelectionAway()
+            self.model?.beginFind(text)
+        })
+        return UIMenu(children: suggestedActions + mine)
+    }
+
+    /// The selection gone, and the hold kept for it alone with it.
+    private func putSelectionAway() {
+        selected = nil
+        tintColor = .clear
+        inputDelegate?.selectionDidChange(self)
+        if quiet { resignFirstResponder() }
     }
 
     func editMenuInteraction(_ interaction: UIEditMenuInteraction, willPresentMenuFor configuration: UIEditMenuConfiguration, animator: any UIEditMenuInteractionAnimating) {
@@ -1105,6 +1144,8 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
 
     override func selectAll(_ sender: Any?) {
         guard let s = currentScreen() else { return }
+        // The whole screen is no one link to open.
+        pressLink = nil
         holdQuietly()
         select((0, index(row: s.rows - 1, col: s.cols - 1) + 1))
         menuAgain = pressMenuUp

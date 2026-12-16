@@ -1,0 +1,28 @@
+# Vendored from crates.io libssh-rs-sys 0.2.8 (Wez Furlong, MIT) so that the
+# libssh it builds is the newest release, 0.12.2, rather than the 0.11.4 the
+# crate carries: 0.12 adds hybrid post-quantum key exchange
+# (mlkem768x25519-sha256, sntrup761x25519-sha512), and 0.11.4 lacks security
+# fixes made since. libssh itself is unmodified (LGPL-2.1, vendored/COPYING);
+# what changed around it, and how to redo it for a newer release, is in
+# PATCHES.txt.
+[package]
+name = "libssh-rs-sys"
+version = "0.2.8"
+authors = ["Wez Furlong"]
+edition = "2018"
+links = "libssh"
+repository = "https://github.com/wez/libssh-rs"
+description = "Native bindings to the libssh library"
+license = "MIT"
+
+[build-dependencies]
+pkg-config = "0.3"
+cc = "1.0"
+
+[dependencies]
+libz-sys = { optional=true, version = "1.1", default-features = false, features = ["libc"] }
+openssl-sys = "0.9.105"
+
+[features]
+vendored = ["libz-sys"]
+vendored-openssl = ["openssl-sys/vendored"]

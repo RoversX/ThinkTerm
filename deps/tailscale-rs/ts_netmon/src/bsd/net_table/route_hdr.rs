@@ -9,12 +9,15 @@ use zerocopy::{
 };
 
 use crate::bsd::net_table::{CInt, CUint, CUshort, Flags, FlagsAddrs, Header, PadUshort};
+// ThinkTerm (ios libc): the route socket's RTA_/RTF_/RTM_ values and structs come from route_sys,
+// which is libc on macOS; libc no longer has them for iOS.
+use crate::bsd::net_table::route_sys;
 
 /// Encodes information about a route.
 ///
 /// macOS-specific extension of [`Route`] with some additional information.
 ///
-/// [`rt_msghdr2`][libc::rt_msghdr2] in libc.
+/// `rt_msghdr2` in libc.
 #[cfg(target_vendor = "apple")]
 #[derive(
     Copy,
@@ -57,7 +60,7 @@ pub struct Route2 {
 }
 
 #[cfg(target_vendor = "apple")]
-static_assertions::assert_eq_size!(Route2, libc::rt_msghdr2);
+static_assertions::assert_eq_size!(Route2, route_sys::rt_msghdr2);
 
 #[cfg(target_vendor = "apple")]
 impl Debug for Route2 {
@@ -85,7 +88,7 @@ impl Route2 {
 
 /// Message header encoding information about a route.
 ///
-/// [`rt_msghdr`][libc::rt_msghdr] in libc.
+/// `rt_msghdr` in libc.
 #[derive(
     Copy,
     Clone,
@@ -124,7 +127,7 @@ pub struct Route {
     pub metrics: Metrics,
 }
 
-static_assertions::assert_eq_size!(Route, libc::rt_msghdr);
+static_assertions::assert_eq_size!(Route, route_sys::rt_msghdr);
 
 impl PartialEq for Route {
     fn eq(&self, other: &Self) -> bool {
@@ -160,7 +163,7 @@ impl Debug for Route {
 
 /// Metrics for a given route, embedded in [`Route`] (and `Route2` on macOS).
 ///
-/// [`rt_metrics`][libc::rt_metrics] in libc.
+/// `rt_metrics` in libc.
 #[derive(
     Debug,
     Copy,
@@ -200,4 +203,4 @@ pub struct Metrics {
     pub _reserved: [U32; 4],
 }
 
-static_assertions::assert_eq_size!(Metrics, libc::rt_metrics);
+static_assertions::assert_eq_size!(Metrics, route_sys::rt_metrics);

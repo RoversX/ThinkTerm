@@ -9,7 +9,7 @@
 // turns all of it into the chat.
 import type { Register } from 'claude-code'
 
-const MOD_VERSION = 4
+const MOD_VERSION = 5
 
 /** ThinkTerm's chat folder, under the home folder. */
 const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
@@ -26,6 +26,12 @@ const HISTORY_KEPT = 4 << 10
 /** How long one ask for the phone's answer waits, in seconds: short, so a
  * prompt answered in the terminal, or a turn stopped, lets go soon. */
 const ANSWER_WAIT = 3
+/** How long a prompt with no bridge to put it to waits at a time, in
+ * seconds, before it looks whether Claude still waits on one: a bridge that
+ * links, or an answer in the terminal, ends the wait at once. */
+const LINK_WAIT = 60
+/** A hold lets go with this much of its hook's own time left, in ms. */
+const HOLD_SPARE = 2000
 /** The most rows of history one ask reads. */
 const ROWS_MOST = 4096
 /** The rows the bridge is told of as they are kept. */
@@ -47,6 +53,8 @@ type Link = {
   sending: boolean
   alive: boolean
   acked: number
+  /** The bridge took something: it is there, not a socket left behind. */
+  heard: boolean
 }
 
 type Ask = {
@@ -88,6 +96,8 @@ const checks: { id: string; tool: string; input: unknown; agent?: string; claime
 const asks = new Map<string, Ask>()
 /** Asks answered or dropped, which a hook still holding one lets go of. */
 const settled = new Set<string>()
+/** The holds waiting for a bridge, by key: each ends its own wait. */
+const wakers = new Map<string, () => void>()
 /** Files the phone sent, which Claude reads without asking. */
 const sent = new Set<string>()
 /** The commands the session takes, by name, as last listed. */
@@ -213,6 +223,11 @@ async function flush($: any, link: Link) {
       // Too much for one request (one event alone, at most): left out,
       // the link kept; anything else wrong ends the link.
       if (!answer.ok && answer.status !== 413) throw new Error(`the bridge answered ${answer.status}`)
+      // Holds that had no bridge to ask now have this one, told of them.
+      if (!link.heard) {
+        link.heard = true
+        for (const wake of [...wakers.values()]) wake()
+      }
     }
   } catch (err) {
     drop(link)
@@ -287,7 +302,7 @@ async function look($: any) {
 }
 
 async function link($: any, path: string) {
-  const link: Link = { path, queue: [], sending: false, alive: true, acked: 0 }
+  const link: Link = { path, queue: [], sending: false, alive: true, acked: 0, heard: false }
   links.set(path, link)
   failed.delete(path)
   try {
@@ -635,23 +650,58 @@ function callOf(e: any): string | undefined {
 
 let asked = 0
 
-/** A permission prompt or a question, put to the phone while a chat is open. */
-async function hold($: any, e: any, signal: AbortSignal | undefined) {
+/**
+ * Waits, with no bridge to ask, until one links, `key` is answered or
+ * `signal` aborts: whether to hold on. The wait is a child's `sleep`, a `$`
+ * call, as a hook's own time is ten seconds and a `$.clock` wait spends it.
+ * False with no `sleep` to run (Windows): the terminal alone answers.
+ */
+async function untilLinked($: any, key: string, signal: AbortSignal | undefined): Promise<boolean> {
+  try {
+    const child = $.process.spawn({ argv: ['sleep', String(LINK_WAIT)] })
+    wakers.set(key, () => void child.return?.(undefined))
+    for await (const _ of child) {
+      // `sleep` says nothing.
+    }
+  } catch (err) {
+    return false
+  } finally {
+    wakers.delete(key)
+  }
+  if (settled.has(key) || signal?.aborted) return false
+  if (links.size) return true
+  // Slept the whole wait: on while Claude still waits on a person, which
+  // a prompt answered by a hook copy since reloaded leaves it not.
+  return (await busyNow($)) === 'waiting'
+}
+
+/**
+ * A permission prompt or a question, put to the phone as well as the
+ * terminal: held, whether a chat is open now or not, so a phone that opens
+ * one later can still answer. The terminal's answer ends the hold.
+ */
+async function hold($: any, e: any, next: any) {
+  const signal: AbortSignal | undefined = next.signal
   const tool = String(e.tool_name ?? '')
   const key = callOf(e) ?? `ask-${Date.now().toString(36)}-${++asked}`
   const remember = Array.isArray(e.permission_suggestions) && e.permission_suggestions.length > 0
   const ask: Ask = { t: 'ask', key, tool, input: slim(e.tool_input, 0), mode: e.permission_mode, remember, held: true }
   noteMode($, e.permission_mode)
   asks.set(key, ask)
-  if (!links.size) {
+  // Not in a ThinkTerm pane: no bridge will come.
+  if (!me) {
     ask.held = false
     return undefined
   }
   push($, ask)
   let turn = 0
   while (!settled.has(key) && !signal?.aborted) {
+    if ((next.budget?.remainingMs ?? Infinity) < HOLD_SPARE) break
     const live = [...links.values()].filter((l) => l.alive)
-    if (!live.length) break
+    if (!live.length) {
+      if (await untilLinked($, key, signal)) continue
+      break
+    }
     const link = live[turn++ % live.length]
     if (!link) break
     let got: any
@@ -691,6 +741,7 @@ async function hold($: any, e: any, signal: AbortSignal | undefined) {
 
 function settle($: any, key: string) {
   settled.add(key)
+  wakers.get(key)?.()
   if (asks.delete(key)) push($, { t: 'resolved', key })
 }
 
@@ -823,7 +874,7 @@ export const register: Register = (on) => {
   on('classic.PermissionRequest', async ($, e, next) => {
     let held: any
     try {
-      held = await hold($, e, next.signal)
+      held = await hold($, e, next)
     } catch (err) {
       held = undefined
     }

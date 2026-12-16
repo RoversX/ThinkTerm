@@ -1,9 +1,11 @@
+import AppLockKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// Add or edit one host. The private key never travels back out of the
 /// Keychain into a field: the editor only reports whether one is stored,
-/// and hands a new secret to `save` when the user supplies one.
+/// and hands a new secret to `save` when the user supplies one. It goes
+/// out only as a file, exported after the phone's own check.
 ///
 /// As a sheet it adds or edits and goes. As a host's own page (`page`),
 /// pushed from the list, it shows the host and its session first, with the
@@ -23,6 +25,11 @@ struct HostEditView: View {
     @State private var importing = false
     @State private var importError: String?
     @State private var copiedPublicKey = false
+    /// The key on its way out, once the phone's own check passed, while
+    /// its file's passphrase is asked; then the row says it went.
+    @State private var exporting: KeyOut?
+    @State private var exported = false
+    @State private var exportError: String?
     /// The page's host as last kept, and the secrets as they were then:
     /// what Save compares the fields with.
     @State private var kept: Host?
@@ -123,6 +130,22 @@ struct HostEditView: View {
             Button(tr("ok"), role: .cancel) { importError = nil }
         } message: {
             Text(importError ?? "")
+        }
+        .sheet(item: $exporting) { out in
+            KeyExportSheet(out: out) { exported = true }
+        }
+        .alert(
+            tr("key.export.failed"),
+            isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })
+        ) {
+            Button(tr("ok"), role: .cancel) { exportError = nil }
+        } message: {
+            Text(exportError ?? "")
+        }
+        .task(id: exported) {
+            guard exported else { return }
+            try? await Task.sleep(for: .seconds(2.4))
+            exported = false
         }
     }
 
@@ -343,6 +366,14 @@ struct HostEditView: View {
                 Button { pasteKey() } label: { Label(tr("key.paste"), systemImage: "doc.on.clipboard") }
                 Button { importing = true } label: { Label(tr("key.import"), systemImage: "folder") }
                 Button { generateKey() } label: { Label(tr("key.generate"), systemImage: "key.fill") }
+                if !secret.isEmpty || hasStoredSecret {
+                    Button { exportKey() } label: {
+                        Label(
+                            exported ? tr("key.exported") : tr("key.export"),
+                            systemImage: exported ? "checkmark" : "square.and.arrow.up"
+                        )
+                    }
+                }
                 if let publicKey = host.publicKey, !publicKey.isEmpty {
                     publicKeyRow(publicKey)
                 }
@@ -502,6 +533,155 @@ struct HostEditView: View {
     private func refreshPublicKey() {
         host.publicKey = SSHKey.publicLine(ofPrivate: secret, comment: keyComment)
         copiedPublicKey = false
+    }
+
+    /// The key handed out as a file, for another device or a copy kept:
+    /// the one in the field, else the one in the Keychain, and only after
+    /// the phone's own check.
+    private func exportKey() {
+        Task {
+            guard await AppLock.shared.confirm(reason: tr("key.export.check")) else { return }
+            let account = host.id.uuidString
+            let pem = secret.isEmpty ? Keychain.load(account: account) ?? "" : secret
+            // The passphrase in the field, else the stored key's own.
+            let own = !passphrase.isEmpty ? passphrase
+                : secret.isEmpty ? Keychain.load(account: account + ".passphrase") : nil
+            guard let facts = keyExport(pem: pem, passphrase: own, host: host.name.isEmpty ? host.hostname : host.name) else {
+                exportError = tr("key.export.unreadable")
+                return
+            }
+            exporting = KeyOut(pem: pem, passphrase: own, facts: facts)
+        }
+    }
+}
+
+/// A host's key on its way out: its text and its own passphrase, as the
+/// host signs in with them, and what the core says of it.
+private struct KeyOut: Identifiable {
+    let id = UUID()
+    let pem: String
+    let passphrase: String?
+    let facts: KeyExport
+}
+
+/// What exporting a key asks before its file is saved: a passphrase to
+/// lock an open key with, typed twice; for a key locked already, or a
+/// security key's, what the file is. Then where ssh wants it kept, and
+/// the system's save sheet, which writes the file where it is told.
+private struct KeyExportSheet: View {
+    let out: KeyOut
+    var saved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var lock = ""
+    @State private var again = ""
+    @State private var making = false
+    @State private var file: KeyFile?
+    @State private var saving = false
+    @State private var failed: String?
+
+    private var canLock: Bool { !out.facts.locked && !out.facts.securityKey }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(out.facts.securityKey ? tr("key.export.sk") : out.facts.locked ? tr("key.export.locked") : tr("key.export.body"))
+                        .font(.subheadline)
+                        .padding(.vertical, 2)
+                }
+                if canLock {
+                    Section {
+                        SecureField(tr("key.export.passphrase"), text: $lock)
+                        SecureField(tr("key.export.repeat"), text: $again)
+                    } footer: {
+                        if !again.isEmpty && again != lock {
+                            Text(tr("key.export.differ")).foregroundStyle(.red)
+                        } else if lock.isEmpty && again.isEmpty {
+                            Text(tr("key.export.open"))
+                        }
+                    }
+                }
+                Section {
+                } footer: {
+                    Text(tr("key.export.chmod"))
+                }
+            }
+            .navigationTitle(tr("key.export.title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(tr("cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if making {
+                        ProgressView()
+                    } else {
+                        Button(tr("key.export.save")) { make() }
+                            .fontWeight(.semibold)
+                            .disabled(canLock && lock != again)
+                    }
+                }
+            }
+            .fileExporter(isPresented: $saving, document: file, contentTypes: [.data], defaultFilename: out.facts.fileName) { result in
+                file = nil
+                switch result {
+                case .success:
+                    saved()
+                    dismiss()
+                case .failure(let error):
+                    failed = error.localizedDescription
+                }
+            } onCancellation: {
+                file = nil
+            }
+            .alert(
+                tr("key.export.failed"),
+                isPresented: Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
+            ) {
+                Button(tr("ok"), role: .cancel) { failed = nil }
+            } message: {
+                Text(failed ?? "")
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    /// The file's text, locked with the passphrase if one was given: that
+    /// takes a moment (bcrypt, as ssh-keygen's), so off the main thread.
+    private func make() {
+        making = true
+        let pem = out.pem
+        let own = out.passphrase
+        let lockWith = canLock && !lock.isEmpty ? lock : nil
+        Task {
+            let text = await Task.detached { exportSshKey(pem: pem, passphrase: own, lockWith: lockWith) }.value
+            making = false
+            guard let text else {
+                failed = tr("key.export.unreadable")
+                return
+            }
+            file = KeyFile(text: text)
+            saving = true
+        }
+    }
+}
+
+/// A private key's file as the save sheet writes it: no extension of its
+/// own, and readable by its owner alone where the place it goes keeps that.
+private struct KeyFile: FileDocument {
+    static var readableContentTypes: [UTType] { [.data] }
+    let text: String
+
+    init(text: String) {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        throw CocoaError(.featureUnsupported)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        let wrapper = FileWrapper(regularFileWithContents: Data(text.utf8))
+        wrapper.fileAttributes[FileAttributeKey.posixPermissions.rawValue] = 0o600
+        return wrapper
     }
 }
 

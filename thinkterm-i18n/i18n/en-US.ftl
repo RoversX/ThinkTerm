@@ -137,13 +137,9 @@ settings-mac-glass-blur = Blur
 settings-mac-glass-frosted = Frosted
 settings-mac-glass-regular = Liquid Glass
 settings-mac-glass-clear = Clear glass
-settings-shades = Shades
-settings-shades-description = How dark the sidebars and the terminal are in a see-through window; light and dark appearance each keep their own.
-settings-shades-sidebar = Sidebars
-settings-shades-terminal = Terminal
-settings-shade-appearance-light = Light
-settings-shade-appearance-dark = Dark
-settings-sidebar-shade = Sidebar color
+settings-sidebar-shade = Sidebar shade
+settings-sidebar-shade-description-dark = How dark the sidebars are in a see-through window, in dark mode. Light mode keeps its own.
+settings-sidebar-shade-description-light = How dark the sidebars are in a see-through window, in light mode. Dark mode keeps its own.
 settings-appearance-sidebar-heading = Icons and status
 settings-thread-icons = Thread icons
 settings-thread-icons-description = How a thread shows the programs its panes run, in the sidebar and in Find Thread.
@@ -175,7 +171,9 @@ settings-server-terminals-description = Let programs in this machine's terminals
 settings-server-terminals-off = Off
 settings-server-terminals-read = Read
 settings-server-terminals-type = Read & Type
-settings-terminal-shade = Terminal color
+settings-terminal-shade = Terminal shade
+settings-terminal-shade-description-dark = How dark the terminal is in a see-through window, in dark mode. Light mode keeps its own.
+settings-terminal-shade-description-light = How dark the terminal is in a see-through window, in light mode. Dark mode keeps its own.
 settings-area-shade-dark = Dark
 settings-area-shade-mid = Mid
 settings-area-shade-light = Light
@@ -822,6 +820,7 @@ ssh-load-security-keys = Load keys from a security key…
 sk-card-for-host = Signing in to { $host } · { $key }
 sk-card-cancel = Cancel
 sk-card-ok = OK
+ssh-create-key-file = New key file
 ssh-create-security-key = New key on a security key…
 sk-card-create-insert-detail = The one to make the new SSH key on
 sk-card-create-touch-detail = Touch { $device } to make a new SSH key
@@ -1308,15 +1307,12 @@ settings-update-manual-note = ThinkTerm never installs an update on its own.
 settings-about-version-line = Version { $version }
 settings-about-copy = Copy Info
 settings-about-copied = Copied
+settings-about-report-problem = Report a Problem
 settings-about-version = Version
 settings-about-build = Build
 settings-about-platform = Platform
 settings-about-source = Source Code
-settings-about-release-notes = Release Notes
 settings-about-license = License
-settings-about-notices = Notices
-settings-about-privacy = Privacy
-settings-about-config-file = Config File
 settings-about-data-folder = Data Folder
 # --- Sidebar ---------------------------------------------------------------
 settings-section-sidebar = Sidebar & Plugins
@@ -2350,3 +2346,44 @@ chat-reloaded = { $agent } reloaded its extensions, skills and prompts.
 chat-edit-failed = Couldn't edit { $file }
 chat-edit-failed-files = Couldn't edit { $count } files
 chat-open-terminal = Open the terminal
+tasks-title = Background tasks
+tasks-line-running = { $count ->
+        [one] 1 background task running
+       *[other] { $count } background tasks running
+    }
+tasks-line-finished = { $count ->
+        [one] 1 background task finished
+       *[other] { $count } background tasks finished
+    }
+tasks-line-paused = { $count ->
+        [one] 1 background task paused
+       *[other] { $count } background tasks paused
+    }
+tasks-running = In progress
+tasks-finished = Finished { $count }
+tasks-empty = Nothing is running in the background.
+tasks-kind-workflow = Workflow
+tasks-agents = { $count ->
+        [one] 1 agent
+       *[other] { $count } agents
+    }
+tasks-tokens = { $tokens } tokens
+tasks-phases = Phases
+tasks-agent = Agent
+tasks-tokens-heading = Tokens
+tasks-time = Time
+tasks-agents-heading = Agents
+tasks-other-agents = Other agents
+tasks-state-waiting = Waiting
+tasks-state-running = Running
+tasks-state-paused = Paused
+tasks-state-completed = Done
+tasks-state-failed = Failed
+tasks-state-skipped = Skipped
+tasks-state-stopped = Stopped
+tasks-model = Model
+tasks-try = Try
+tasks-tool-calls = Tool calls
+tasks-cached = Result from an earlier run
+tasks-result = Result
+tasks-error = Error

@@ -286,6 +286,7 @@ pub fn emit_line(
         let widths = PresentationWidth::with_cluster(cluster);
         let run = cache.shape(
             &cluster.text,
+            thinkterm_font_web::Style::of(attrs.intensity() == Intensity::Bold, attrs.italic()),
             Some(cluster.presentation),
             Some(&widths),
             cluster.width,

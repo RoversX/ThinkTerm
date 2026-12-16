@@ -109,14 +109,20 @@ impl OpenSSLNetListener {
             .ssl()
             .peer_certificate()
             .ok_or_else(|| anyhow!("no peer cert"))?;
-        let subject = cert.subject_name();
+        Self::verify_peer_name(cert.subject_name(), &config::username_from_env()?)
+    }
+
+    fn verify_peer_name(
+        subject: &openssl::x509::X509NameRef,
+        wanted_unix_name: &str,
+    ) -> anyhow::Result<()> {
         let cn = subject
             .entries_by_nid(openssl::nid::Nid::COMMONNAME)
             .next()
             .ok_or_else(|| anyhow!("cert has no CN"))?;
-        let cn_str = cn.data().as_utf8()?.to_string();
-
-        let wanted_unix_name = std::env::var("USER")?;
+        // All of it: as_utf8 stopped at the first NUL byte, so a CN of
+        // "name\0anything" compared as "name".
+        let cn_str = cn.data().to_string()?;
 
         if wanted_unix_name == cn_str {
             log::trace!(
@@ -297,6 +303,27 @@ pub(crate) mod deadline_tests {
         acceptor.set_private_key(&key).unwrap();
         acceptor.set_certificate(&cert.build()).unwrap();
         acceptor.build()
+    }
+
+    #[test]
+    fn client_certificate_names_are_compared_in_full() {
+        use openssl::{nid::Nid, x509::X509Name};
+
+        for (cn, accepted) in [
+            ("alice", true),
+            ("user:alice/device", true),
+            ("alice\0other", false),
+            ("user:alice\0/device", false),
+            ("user:alice2/device", false),
+        ] {
+            let mut name = X509Name::builder().unwrap();
+            name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+            assert_eq!(
+                OpenSSLNetListener::verify_peer_name(&name.build(), "alice").is_ok(),
+                accepted,
+                "{cn:?}"
+            );
+        }
     }
 
     #[test]

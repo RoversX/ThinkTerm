@@ -3,7 +3,9 @@ package com.roversx.thinkterm
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +16,7 @@ import android.os.VibratorManager
 import android.util.Log
 import android.view.Choreographer
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -218,6 +221,11 @@ class TerminalModel(
             if (value != 0uL) wakeForFrame()
         }
 
+    /// Which view lent that surface (`TerminalHostView`): Android can put a
+    /// second copy of the app's screen over the first, each with a view of
+    /// this terminal, and only the lender gives it back.
+    var surfaceLender = 0
+
     /// The view sets these so the core can ask for the keyboard and the
     /// selection can be redrawn when the screen changes.
     var onFocusRequested: (() -> Unit)? = null
@@ -255,6 +263,9 @@ class TerminalModel(
     /// Whether the chip has something to copy: a right click with nothing
     /// selected offers its Paste alone, its Copy greyed.
     var selectionMenuCopies by mutableStateOf(true)
+    /// The link where the chip was opened, which its Open opens: the way to
+    /// one in a program that takes taps itself (`linkAt`).
+    var selectionMenuLink by mutableStateOf<String?>(null)
     /// The pane the chip was opened over, the focused one then
     /// (`openClipChip`).
     private var selectionMenuPane: UInt? = null
@@ -273,6 +284,9 @@ class TerminalModel(
     private var onScreen = false
     private var inFront = true
     private fun updateShown() = core.setShown(onScreen && inFront)
+
+    /// This host's terminal is the screen up.
+    val isOnScreen: Boolean get() = onScreen
 
     /// A list shows this host's threads while its terminal is off screen
     /// (`setViewsListed`): the views are read for it, a few times a second
@@ -296,10 +310,18 @@ class TerminalModel(
     private var connectionBefore = 0uL
 
     private val frameNeeded = AtomicBoolean(false)
+    /// Up while the chat covers the terminal, or the full-screen sidebar
+    /// lies settled over it: a frame the core asks for is drawn once a
+    /// second at most (`heldFrame`), and at once when neither covers it.
     private val drawingHeld = AtomicBoolean(false)
+    /// What holds it, main thread only: the chat (`openChat`), and the
+    /// sidebar over the screen (`holdUnderCover`).
+    private var chatHolds = false
+    private var coverHolds = false
     private val heldFrameQueued = AtomicBoolean(false)
-    // The core still services stalled requests and completed uploads under chat.
-    // Coalesce those requests, and let an idle chat sleep.
+    // The core still services stalled requests and completed uploads under chat;
+    // under the sidebar it paints what shows through the blur. Coalesce those
+    // requests, and let an idle chat sleep.
     private val heldFrame = Runnable {
         heldFrameQueued.set(false)
         if (drawingHeld.get() && running && generation != 0uL && frameNeeded.getAndSet(false)) core.render()
@@ -311,6 +333,29 @@ class TerminalModel(
         } else if (frameNeeded.get() && heldFrameQueued.compareAndSet(false, true)) {
             main.postDelayed(heldFrame, HELD_FRAME_MS)
         }
+    }
+
+    /// Held while the chat or the full-screen sidebar covers the terminal;
+    /// let go, it draws at once what it came to meanwhile.
+    private fun applyHold() {
+        val hold = chatHolds || coverHolds
+        drawingHeld.set(hold)
+        if (hold) {
+            wakeForFrame()
+        } else {
+            frameNeeded.set(true)
+            wakeLoop()
+        }
+    }
+
+    /// The full-screen sidebar has settled over the terminal (`true`), or
+    /// moves, or is gone. Blurred away under it, the terminal need not draw
+    /// at the display's rate: it draws once a second, as under the chat,
+    /// and at once again the moment the sidebar moves.
+    fun holdUnderCover(hold: Boolean) {
+        if (hold == coverHolds) return
+        coverHolds = hold
+        applyHold()
     }
 
     private val changePending = AtomicBoolean(false)
@@ -689,8 +734,11 @@ class TerminalModel(
         connect()
     }
 
+    /// "idle" is a core that has not dialled yet: a terminal page opened on
+    /// it must dial, as iOS's does, not wait on a connection never asked for.
     val isConnected: Boolean
-        get() = connection.isNotEmpty() && !connection.startsWith("disconnected") && !connection.startsWith("failed")
+        get() = connection.isNotEmpty() && !connection.startsWith("disconnected") &&
+            !connection.startsWith("failed") && !connection.startsWith("idle")
 
     /// What keeps connections up while the app is away is for this one
     /// (`Sessions.connectionsChanged`): attached, or redialing by itself
@@ -708,6 +756,8 @@ class TerminalModel(
         // Their copies, which nothing reads once the core is down.
         for (upload in uploads) if (upload.ended == null) upload.file.parentFile?.deleteRecursively()
         copier.shutdown()
+        chatHolds = false
+        coverHolds = false
         drawingHeld.set(false)
         main.removeCallbacks(heldFrame)
         running = false
@@ -825,7 +875,151 @@ class TerminalModel(
     fun openClipChip(x: Double, y: Double, copies: Boolean) {
         selectionMenuCopies = copies
         selectionMenuPane = core.focusedPane()
+        selectionMenuLink = linkAt(x, y)
         selectionMenuAt = Pair(x, y)
+    }
+
+    /// The link under `x`, `y` in dp from the terminal's origin that a tap
+    /// opens: a web page's, or an address to mail a program wrote as a
+    /// link; null for none, and for a `tap` where the program there has
+    /// the mouse (the tap is its).
+    fun linkAt(x: Double, y: Double, tap: Boolean = false): String? = core.linkAt(x, y, tap).ifEmpty { null }
+
+    // MARK: search
+
+    /// The search bar over the terminal is up (`FindBar`): what it looks
+    /// for in the scrollback of the pane in front, and how the search
+    /// stands -- how many matches, which is in hand (1, the newest), and
+    /// whether more are being looked for (`onPublished`'s "search").
+    var finding by mutableStateOf(false)
+        private set
+    var findText by mutableStateOf("")
+        private set
+    var findCount by mutableIntStateOf(0)
+        private set
+    var findCurrent by mutableIntStateOf(0)
+        private set
+    var findSearching by mutableStateOf(false)
+        private set
+    /// Typing waits a moment before it asks, as the desktop's bar does: a
+    /// word typed is one search, not one a letter.
+    private val findLater = Runnable {
+        findWaiting = false
+        core.search(findText, false)
+    }
+    /// `findLater` is on its way.
+    private var findWaiting = false
+
+    /// The chip's Find: the bar up, looking for the first line of what is
+    /// selected, if anything is.
+    fun findFromMenu() {
+        val selected = if (selectionMenuCopies) core.selectedText().orEmpty() else ""
+        clearSelection()
+        finding = true
+        find(selected.lineSequence().firstOrNull().orEmpty().trim().take(200))
+    }
+
+    /// What the bar says meanwhile is the new text's: nothing found yet,
+    /// being looked for -- not the old search's count and arrows.
+    fun find(text: String) {
+        findText = text
+        main.removeCallbacks(findLater)
+        findWaiting = text.isNotEmpty()
+        if (text.isEmpty()) {
+            core.search("", false)
+            return
+        }
+        findCount = 0
+        findCurrent = 0
+        findSearching = true
+        main.postDelayed(findLater, 250)
+    }
+
+    /// The next match up the scrollback (`older`) or down it.
+    fun findStep(older: Boolean) {
+        if (findCount > 0) core.searchStep(older)
+    }
+
+    /// Return in the bar: a search still waiting to ask is asked now;
+    /// else on to the next match up.
+    fun findSubmit() {
+        if (findWaiting) {
+            main.removeCallbacks(findLater)
+            findLater.run()
+            return
+        }
+        findStep(older = true)
+    }
+
+    fun endFind() {
+        main.removeCallbacks(findLater)
+        findWaiting = false
+        finding = false
+        findText = ""
+        core.search("", false)
+    }
+
+    private fun searchIs(json: String) {
+        val told = if (json.isEmpty()) null else runCatching { org.json.JSONObject(json) }.getOrNull()
+        findCount = told?.optInt("count") ?: 0
+        findCurrent = told?.optInt("current") ?: 0
+        findSearching = told?.optBoolean("searching") ?: false
+    }
+
+    // MARK: ThinkTerm on the host
+
+    /// ThinkTerm's install on the host from here, or its update to this
+    /// app's release, as the core tells it (`onPublished`'s
+    /// "host_install"): the connection page shows it (`InstallCard`) in
+    /// place of its card. Null when there is none.
+    var install by mutableStateOf<HostInstall?>(null)
+        private set
+    /// The job whose end has already dialled again.
+    private var installDialled = 0L
+
+    /// This app's version: the release the host is brought to.
+    private val appVersion: String by lazy {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "dev"
+    }
+
+    /// Install ThinkTerm on the host, which has none, or (`update`) bring
+    /// its older one to this app's release.
+    fun installStart(update: Boolean) = core.hostInstall(update, appVersion)
+
+    fun installAnswer(go: Boolean) {
+        val source = install?.chosenSource(settings.downloadSource) ?: "auto"
+        core.hostInstallAnswer(go, source, settings.keepSessionsOnUpdate)
+    }
+
+    fun installRestart(restart: Boolean) = core.hostInstallRestart(restart)
+
+    fun installClose() {
+        install = null
+        core.hostInstallClose()
+    }
+
+    private fun installIs(json: String) {
+        val told = HostInstall.of(json)
+        install = told
+        // Done, and the host now answers with this release: connect, once.
+        if (told != null && told.reconnects && installDialled != told.id) {
+            installDialled = told.id
+            main.postDelayed({
+                if (install?.id == told.id) {
+                    installClose()
+                    connect()
+                }
+            }, 1200)
+        }
+    }
+
+    /// The chip's Open: its link, and the chip put away with any selection
+    /// it stood over.
+    fun openLinkFromMenu() {
+        val link = selectionMenuLink ?: return
+        selectionMenuAt = null
+        clearSelection()
+        openLink(context, link)
     }
 
     /// Whether the chip still stands over the focused pane. Another one
@@ -937,6 +1131,29 @@ class TerminalModel(
 
     fun contextMenu(kind: String, id: String): List<MenuItem> = Views.menu(core.contextMenu(kind, id))
 
+    /// The Server Status page's numbers, apart from the model's own state:
+    /// each sample redraws that page and nothing else.
+    val serverMonitor = ServerMonitorFeed()
+
+    /// The Server Status page is on show: the host's numbers every
+    /// `interval` seconds until `monitorStop`.
+    fun monitorStart(interval: Int) {
+        serverMonitor.resume()
+        core.monitorStart(interval.coerceIn(1, 60).toUInt())
+    }
+
+    /// The page is gone, or the app left the screen.
+    fun monitorStop() {
+        core.monitorStop()
+        serverMonitor.stop()
+    }
+
+    /// The process list is on show, searched for `query`; or it is not.
+    fun monitorProcesses(on: Boolean, query: String) {
+        if (on) serverMonitor.resumeProcesses() else serverMonitor.stopProcesses()
+        core.monitorProcesses(on, query)
+    }
+
     /// Run a menu row. Copy and paste are the shell's to do.
     fun menuAction(id: String) {
         val outcome = Views.menuOutcome(core.menuAction(id)) ?: return
@@ -961,6 +1178,19 @@ class TerminalModel(
         private set
     var chat by mutableStateOf<ChatView?>(null)
         private set
+    /// The background tasks' line as last published alone ("chat_tasks"),
+    /// between the chat's snapshots.
+    private var pushedTasks by mutableStateOf<ChatTasksPublished?>(null)
+    /// The background tasks' line: the snapshot's, or the one published
+    /// since when it is newer.
+    val chatTasks: ChatTasksLine?
+        get() {
+            val shown = chat?.tasks
+            val pushed = pushedTasks ?: return shown
+            if (pushed.subscription != chatSubscription || pushed.binding != chat?.binding ||
+                pushed.revision < (shown?.revision ?: 0)) return shown
+            return pushed.tasks
+        }
 
 
     private var chatSubscription = 0L
@@ -984,10 +1214,11 @@ class TerminalModel(
         if (chatWith?.let { it.pane != pane || it.agent != agent || agent == "soul" } == true) {
             parkChatFiles(chat)
         }
-        if (!drawingHeld.getAndSet(true)) {
+        if (!chatHolds) {
+            chatHolds = true
+            applyHold()
             main.removeCallbacks(statsTick)
             core.setTerminalCovered(true)
-            wakeForFrame()
         }
         chromeClick("pane", pane = pane)
         chat = null
@@ -1009,12 +1240,18 @@ class TerminalModel(
     /// its pane.
     fun showAgent(link: AgentLink) {
         if (link.chat) {
-            openChat(link.pane, link.agent, link.place)
+            openChat(link.pane, link.agent, link.place, link.thread)
         } else {
             closeChat()
             chromeClick("pane", pane = link.pane)
         }
+        agentShows++
     }
+
+    /// Counts the agents a notification's or a banner's tap went to: the
+    /// screen puts its sidebars away, as a tap on one of their rows does.
+    var agentShows by mutableIntStateOf(0)
+        private set
 
     /// The chat ends, and the terminal under it shows.
     fun closeChat() {
@@ -1024,11 +1261,12 @@ class TerminalModel(
         chat = null
         core.chatClose()
         updateStatsPolling()
-        // What the terminal came to meanwhile, drawn as the chat goes.
+        // What the terminal came to meanwhile, drawn as the chat goes (with
+        // the next held frame, under the sidebar still).
         core.setTerminalCovered(false)
-        drawingHeld.set(false)
+        chatHolds = false
         frameNeeded.set(true)
-        wakeLoop()
+        applyHold()
     }
 
     // MARK: files sent in the chat
@@ -1278,6 +1516,10 @@ class TerminalModel(
     fun chatInterrupt(binding: String?) = core.chatInterruptBound(binding)
     /// Send again what was said as the user row `id` and did not go.
     fun chatResend(id: String) = core.chatResendBound(id, chat?.binding)
+    /// The chat's background tasks, as their sheet shows them now.
+    fun tasksPage(): TasksPage? = ChatTasks.page(core.view("tasks"))
+    /// One agent of run `run`, as its own page shows it; null when it is gone.
+    fun taskAgentPage(run: String, index: Int): TaskAgentDetail? = ChatTasks.agentPage(core.view("task_agent:$index:$run"))
     fun chatOlder() = core.chatOlder()
     /// The chat's problem's action. Try again with the connection down
     /// dials it again, as the terminal's own Retry does: the chat says it
@@ -1687,6 +1929,9 @@ class TerminalModel(
                 "link" -> main.post { linkIs(down = value == "down") }
                 "chat_closed" -> main.post { if (chatSubscription == value.toLongOrNull()) closeChat() }
                 "via" -> main.post { reachedVia = value.ifEmpty { null } }
+                // Read here, off the screen's thread; the page alone watches it.
+                "monitor" -> MonitorViews.snapshot(value)?.let { main.post { serverMonitor.take(it) } }
+                "monitor_processes" -> MonitorViews.processes(value)?.let { main.post { serverMonitor.take(it) } }
                 "chat_picture" -> {
                     // Each small picture once, decoded here, off the screen's thread.
                     val picture = runCatching {
@@ -1745,6 +1990,12 @@ class TerminalModel(
                         chatRevision = snapshot.revision
                     }
                 }
+                "chat_tasks" -> {
+                    val pushed = ChatTasks.published(value)
+                    if (pushed != null) main.post {
+                        if (pushed.subscription == chatSubscription && chatWith?.pane == pushed.pane) pushedTasks = pushed
+                    }
+                }
                 "chat_reply" -> {
                     val reply = ChatViews.reply(value)
                     main.post {
@@ -1763,8 +2014,23 @@ class TerminalModel(
                         }
                     }
                 }
-                "agent_waiting" -> main.post { AgentAlerts.waiting(context, host, value) }
-                "agent_resumed" -> main.post { AgentAlerts.resumed(context, host, value) }
+                "agent_waiting" -> main.post {
+                    AgentAlerts.waiting(context, host, value)
+                    AgentBanners.post(this@TerminalModel, value, waiting = true)
+                }
+                "agent_finished" -> main.post { AgentBanners.post(this@TerminalModel, value, waiting = false) }
+                "agent_resumed" -> main.post {
+                    AgentAlerts.resumed(context, host, value)
+                    AgentBanners.resumed(host, value)
+                }
+                "search" -> main.post { searchIs(value) }
+                "host_install" -> main.post { installIs(value) }
+                // A program asked for a notification (OSC 9, OSC 777): one
+                // while the app is away, a banner while it is in front.
+                "program_notice" -> main.post {
+                    AgentAlerts.notice(context, host, value)
+                    AgentBanners.post(this@TerminalModel, value, waiting = false, notice = true)
+                }
             }
         }
 
@@ -1796,7 +2062,10 @@ class TerminalModel(
 /// The fonts the core shapes with: copied out of the APK once, because
 /// the core opens them as files.
 object Assets {
-    private val faces = listOf("JetBrainsMono-Regular.ttf", "SymbolsNerdFontMono-Regular.ttf", "FiraCode-Regular.ttf")
+    private val faces = listOf(
+        "JetBrainsMono-Regular.ttf", "JetBrainsMono-Bold.ttf", "JetBrainsMono-Italic.ttf",
+        "JetBrainsMono-BoldItalic.ttf", "SymbolsNerdFontMono-Regular.ttf", "FiraCode-Regular.ttf",
+    )
 
     fun install(context: Context) {
         for (name in faces) {
@@ -1824,11 +2093,16 @@ object Assets {
         }
     }
 
-    /// The chosen face first, the symbols fallback after it.
-    fun fontPaths(context: Context, face: String = "JetBrainsMono-Regular.ttf"): List<String> =
-        listOf(face, "SymbolsNerdFontMono-Regular.ttf")
+    /// The chosen face first, the symbols fallback after it, then the
+    /// chosen face's bold and italic files where it has them: the core
+    /// knows them by name, and makes its own for a face without.
+    fun fontPaths(context: Context, face: String = "JetBrainsMono-Regular.ttf"): List<String> {
+        val family = face.removeSuffix("-Regular.ttf")
+        val styles = listOf("Bold", "Italic", "BoldItalic").map { "$family-$it.ttf" }
+        return (listOf(face, "SymbolsNerdFontMono-Regular.ttf") + styles)
             .map { java.io.File(context.filesDir, it).absolutePath }
             .filter { java.io.File(it).exists() }
+    }
 }
 
 /// The uploads folder as a process finds it holds only what one before it
@@ -1856,4 +2130,12 @@ private object UploadsFolder {
         File(cache, "uploads").deleteRecursively()
         cleared = true
     }
+}
+
+/// A link from the terminal, in the app that opens it: the browser, or the
+/// mail app for an address to mail. Nothing happens where none does.
+fun openLink(context: Context, link: String) {
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure { Log.i("thinkterm", "no app opens the link: ${it.javaClass.simpleName}") }
 }

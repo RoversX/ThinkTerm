@@ -47,6 +47,8 @@ struct ChatState: Decodable {
     var times: [String: Int64]?
     /// The replies still being written, by row id.
     var writing: [String]?
+    /// The line that opens the background tasks; nil while there are none.
+    var tasks: ChatTasksLine?
 }
 
 /// The subscription changes on every open, including a return to the same pane.
@@ -734,6 +736,8 @@ struct ChatPage: View {
     @State private var subtasks = ""
     /// Every sub-task, risen from the bottom; shut when they run out.
     @State private var showSubtasks = false
+    /// Every background task, risen from the bottom.
+    @State private var showTasks = false
     /// The chat's text size is one of its settings.
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var scheme
@@ -744,6 +748,13 @@ struct ChatPage: View {
     /// Global touch position while a right swipe in the transcript holds the times open.
     @State private var timeSwipeY: CGFloat?
     @State private var chatGestures = ChatGestureState()
+    /// The field out over the page, for a long message: up to just under
+    /// the bar, what stands over it in the foot away meanwhile.
+    @State private var fieldOut = false
+    /// Where the bar ends and where the field's card ends, down the screen:
+    /// the room the field comes out into.
+    @State private var headerBottom: CGFloat = 0
+    @State private var footBottom: CGFloat = 0
 
     var body: some View {
         let chat = feed.chat
@@ -786,8 +797,16 @@ struct ChatPage: View {
                     .presentationDragIndicator(.visible)
             }
         }
+        .sheet(isPresented: $showTasks) {
+            TasksSheet(model: model, revision: feed.tasksRevision)
+                .performancePage(.subtasks)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onReceive(model.$agents) { agents in noteSubtasks(agents, pane: feed.chat?.pane) }
         .onChange(of: chat?.pane) { _, pane in noteSubtasks(model.agents, pane: pane) }
+        // Another pane's chat: its field in, as it was left.
+        .onChange(of: feed.with?.pane) { _, _ in fieldOut = false }
         .onChange(of: chat?.notice) { _, new in
             guard let new, new.seq > noticeSeen else { return }
             noticeSeen = new.seq
@@ -935,6 +954,9 @@ struct ChatPage: View {
                 if !subtasks.isEmpty {
                     SubtasksLine(summary: subtasks) { showSubtasks = true }
                 }
+                if let tasks = feed.tasksShown {
+                    TasksLineView(line: tasks) { showTasks = true }
+                }
                 Color.clear.frame(height: 1)
             }
             .scrollTargetLayout()
@@ -989,7 +1011,7 @@ struct ChatPage: View {
         // out of the foot's bar, it was drawn but not tapped.
         .overlay(alignment: .bottom) {
             ZStack {
-                if !atEnd && position.edge != .bottom && chat?.rows.isEmpty == false {
+                if !fieldOut && !atEnd && position.edge != .bottom && chat?.rows.isEmpty == false {
                     Button {
                         withAnimation(.smooth(duration: 0.3)) { followLatest() }
                     } label: {
@@ -1194,6 +1216,7 @@ struct ChatPage: View {
         }
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { headerBottom = $0 }
     }
 
     /// Whom the chat is with: the thread, then the agent and how it is.
@@ -1392,26 +1415,29 @@ struct ChatPage: View {
         // commands over the field are two pieces, not one blob.
         GlassGroup(spacing: 2) {
             VStack(spacing: 10) {
-                if let notice {
-                    Text(notice.text)
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassBackground(in: .capsule, lifted: true)
-                        .transition(.opacity)
-                }
-                // Cards over the field rise in and drop away.
-                if let outdated = chat?.outdated {
-                    outdatedCard(outdated)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-                if let problem = chat?.problem {
-                    problemCard(problem)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if let ask = chat?.ask {
-                    askCard(ask)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                // Out over the page, the field is all there is down here.
+                if !fieldOut {
+                    if let notice {
+                        Text(notice.text)
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .glassBackground(in: .capsule, lifted: true)
+                            .transition(.opacity)
+                    }
+                    // Cards over the field rise in and drop away.
+                    if let outdated = chat?.outdated {
+                        outdatedCard(outdated)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    if let problem = chat?.problem {
+                        problemCard(problem)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if let ask = chat?.ask {
+                        askCard(ask)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
                 // Drawn again only when what it shows changes: not as rows
                 // come, nor as the list scrolls.
@@ -1431,11 +1457,16 @@ struct ChatPage: View {
                     commands: chat?.commands ?? [],
                     files: feed.files,
                     notice: chat?.notice,
+                    // Up to just under the bar, the foot's top margin kept.
+                    out: fieldOut,
+                    room: max(0, footBottom - headerBottom - 8),
+                    setOut: setFieldOut,
                     onSent: followLatest
                 )
                 .equatable()
                 .id("\(feed.with?.pane ?? -1)/\(chat?.session_key ?? chat?.binding ?? "")")
             }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { footBottom = $0 }
             .animation(.snappy(duration: 0.24), value: chat?.ask?.id)
             .animation(.snappy(duration: 0.24), value: chat?.problem?.text)
             .animation(.snappy(duration: 0.24), value: chat?.outdated != nil)
@@ -1445,6 +1476,23 @@ struct ChatPage: View {
         .padding(.bottom, 6)
         .frame(maxWidth: ThreadsHome.readableWidth)
         .frame(maxWidth: .infinity)
+        // Out, the field takes the page's ground with it: nothing of the
+        // chat shows beside it.
+        .background(alignment: .bottom) {
+            Color.chromeBackdrop
+                .opacity(fieldOut ? 1 : 0)
+                .ignoresSafeArea(edges: .bottom)
+        }
+    }
+
+    /// The field out over the page and back: going out it springs a little
+    /// past and back, coming in it settles without passing.
+    private func setFieldOut(_ out: Bool) {
+        guard out != fieldOut else { return }
+        let motion: Animation = still
+            ? .easeInOut(duration: 0.2)
+            : out ? .spring(response: 0.42, dampingFraction: 0.82) : .spring(response: 0.34, dampingFraction: 1)
+        withAnimation(motion) { fieldOut = out }
     }
 
     private func askCard(_ ask: ChatAsk) -> some View {
@@ -1805,7 +1853,9 @@ private struct ContextSheet: View {
 /// agent works and nothing is typed; with something typed, both. Over it,
 /// as a `/` is typed, the commands the agent takes. Its draft is its own:
 /// typing redraws the field, not the chat; and what is typed and not sent
-/// is kept for the pane's chat, as it comes and goes.
+/// is kept for the pane's chat, as it comes and goes. Grown to a few
+/// lines, it offers to come out over the page (`out`), for a long
+/// message, and back.
 private struct ChatComposer: View, Equatable {
     let model: TerminalModel
     let pane: Int
@@ -1822,6 +1872,12 @@ private struct ChatComposer: View, Equatable {
     /// What the core did not send (a command only the terminal takes) comes
     /// back with its notice, to be put right or sent again as words.
     let notice: ChatNotice?
+    /// Out over the page; the height there is for the card out there; and
+    /// the way out and back (the page's, which hides what stands over the
+    /// field meanwhile).
+    let out: Bool
+    let room: CGFloat
+    let setOut: (Bool) -> Void
     /// Something was said: the chat follows what comes of it.
     let onSent: () -> Void
 
@@ -1839,11 +1895,40 @@ private struct ChatComposer: View, Equatable {
     @State private var sent = 0
     @FocusState private var typing: Bool
     @Environment(\.chatTextScale) private var scale
+    /// The field's height with its margins, and the card's, in: the lines
+    /// it holds, and what of the card is not the field.
+    @State private var fieldHeight: CGFloat = 0
+    @State private var cardHeight: CGFloat = 0
+    /// What of the card is not the field, as it was in: out, the field
+    /// grows into the frame and the two heights no longer tell it.
+    @State private var restHeight: CGFloat = 0
 
     static func == (a: ChatComposer, b: ChatComposer) -> Bool {
         a.model === b.model && a.pane == b.pane && a.binding == b.binding && a.sessionKey == b.sessionKey && a.placeholder == b.placeholder && a.canSend == b.canSend && a.canStop == b.canStop
             && a.canAttach == b.canAttach && a.menu == b.menu && a.commands == b.commands && a.files == b.files
-            && a.notice == b.notice
+            && a.notice == b.notice && a.out == b.out && a.room == b.room
+    }
+
+    /// The field's margins over and under its lines, and a line's height.
+    private static let fieldMargins: CGFloat = 13 + 3
+    private var lineHeight: CGFloat { UIFont.systemFont(ofSize: 16 * scale).lineHeight }
+
+    /// Lines as laid out, wrapped ones counted (six at most, in).
+    private var lines: Int {
+        max(1, Int(((fieldHeight - Self.fieldMargins) / lineHeight).rounded()))
+    }
+
+    /// What of the card is not the field: its other rows and margins.
+    private var rest: CGFloat { restHeight }
+
+    /// Room enough over it to come out into, and lines enough in it: three.
+    private var offersOut: Bool {
+        out || (lines >= 3 && room > cardHeight + 4 * lineHeight)
+    }
+
+    /// The lines the field holds out over the page: what the room takes.
+    private var outLines: Int {
+        max(3, Int(((room - rest - Self.fieldMargins) / lineHeight).rounded(.down)))
     }
 
     var body: some View {
@@ -1896,8 +1981,12 @@ private struct ChatComposer: View, Equatable {
         let stop = canStop && blank && files.isEmpty
         let offer = commandOffer(commands, text: text)
         let card = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let offersOut = self.offersOut
+        // Opaque out over the page, as a sheet is: a raised ground.
+        let raised = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.11, green: 0.11, blue: 0.118, alpha: 1) : .white })
         return VStack(spacing: 8) {
-            if let offer {
+            // Over the field come out, they would stand over the bar.
+            if let offer, !out {
                 // `/model` raises the composer's own sheet: the palette goes
                 // as the field is cleared, the sheet stays for how hard.
                 CommandPalette(commands: offer.commands, menu: menu, pick: { pick($0, from: offer.from) }) {
@@ -1929,12 +2018,48 @@ private struct ChatComposer: View, Equatable {
                         .transition(.opacity)
                 }
                 TextField(placeholder, text: $text, axis: .vertical)
-                    .lineLimit(1...6)
+                    .lineLimit(out ? outLines...outLines : 1...6)
                     .font(.system(size: 16 * scale))
                     .focused($typing)
-                    .padding(.horizontal, 14)
+                    .padding(.leading, 14)
+                    // Clear of the button to take it out, where that is.
+                    .padding(.trailing, offersOut ? 44 : 14)
                     .padding(.top, 13)
                     .padding(.bottom, 3)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        fieldHeight = height
+                        if !out { restHeight = max(0, cardHeight - height) }
+                    }
+                    // Out over the page and back, beside the first line.
+                    .overlay(alignment: .topTrailing) {
+                        if offersOut {
+                            Button {
+                                setOut(!out)
+                                // Out to write more in: the keyboard comes with it.
+                                if !out { typing = true }
+                            } label: {
+                                Image(systemName: out ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .contentTransition(.symbolEffect(.replace))
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(tr(out ? "chat.field.collapse" : "chat.field.expand"))
+                            .padding(.top, 5)
+                            .padding(.trailing, 6)
+                            .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.spring(response: 0.3, dampingFraction: 0.6), value: offersOut)
+                if out {
+                    // The room under the lines is the field's too.
+                    Color.clear
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { typing = true }
+                }
                 HStack(spacing: 0) {
                     if canAttach {
                         attachMenu
@@ -1954,6 +2079,16 @@ private struct ChatComposer: View, Equatable {
                 .padding(.horizontal, 4)
                 .padding(.bottom, 2)
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if !out {
+                    cardHeight = height
+                    restHeight = max(0, height - fieldHeight)
+                }
+            }
+            // Out, as tall as the room over it, following the keyboard.
+            .frame(height: out ? max(room, cardHeight) : nil, alignment: .top)
+            .animation(out ? .smooth(duration: 0.25) : nil, value: room)
+            .background { card.fill(raised).opacity(out ? 1 : 0) }
             // Glass, floating over the chat: what passes under it is blurred
             // and faded by the scroll edge.
             .glassBackground(in: card, lifted: true)
@@ -1977,6 +2112,8 @@ private struct ChatComposer: View, Equatable {
     /// in, is not drawn again until the keyboard goes, and the words stood
     /// there as if not sent. What does not go comes back (`putBack`).
     private func send(_ said: String) {
+        // Said: the field goes back under the chat, to see what comes of it.
+        setOut(false)
         let original = text
         model.chatUnsent[draftKey] = original
         // Sent again knowingly.
@@ -2066,6 +2203,7 @@ private struct ChatComposer: View, Equatable {
             // Not while something said is on its way: it would be refused
             // at once, and the field put back over the one on its way.
             guard canSend else { return }
+            setOut(false)
             let original = text
             model.chatUnsent[draftKey] = original
             text = ""

@@ -2464,8 +2464,7 @@ enum SettingsAction {
     OpenLatestRelease,
     OpenReleasesIndex,
     OpenSourceRepository,
-    OpenThirdPartyNotices,
-    OpenPrivacyPolicy,
+    ReportProblem,
     OpenDataFolder,
     ExportBackup,
     ImportBackup,
@@ -3817,6 +3816,44 @@ fn parse_vmmap_size(token: &str) -> Option<u64> {
         .parse::<f64>()
         .ok()
         .map(|value| (value * multiplier).round() as u64)
+}
+
+/// The repository's bug form, `version` in its "ThinkTerm version" field
+/// (the form's `version` id, `.github/ISSUE_TEMPLATE/bug.yml`).
+fn problem_report_url_for(version: &str) -> String {
+    let mut url = url::Url::parse(&format!("{}/issues/new", crate::update::REPO_URL))
+        .expect("the repository URL is a URL");
+    url.query_pairs_mut()
+        .append_pair("template", "bug.yml")
+        .append_pair("version", version);
+    url.to_string()
+}
+
+#[cfg(test)]
+mod problem_report_tests {
+    use super::problem_report_url_for;
+
+    #[test]
+    fn the_report_opens_the_bug_form_with_the_version_filled_in() {
+        let url = url::Url::parse(&problem_report_url_for(
+            "ThinkTerm 1.2.3\nBuild: 1.2.3\nTarget: x86_64-unknown-linux-gnu\nOS: linux",
+        ))
+        .unwrap();
+        assert!(url.as_str().starts_with(crate::update::REPO_URL));
+        assert_eq!(url.path().rsplit('/').next(), Some("new"));
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("template".to_string(), "bug.yml".to_string()),
+                (
+                    "version".to_string(),
+                    "ThinkTerm 1.2.3\nBuild: 1.2.3\nTarget: x86_64-unknown-linux-gnu\nOS: linux"
+                        .to_string()
+                ),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7009,9 +7046,15 @@ impl SettingsWindow {
         y + (cell_height + self.ui_px(8.0)).max(self.ui_px(34.0))
     }
 
+    /// The air between two cards, or above a card's heading. Its bounds are
+    /// design pixels like every other measure here: as raw pixels they were
+    /// right only where a design pixel is one (a Retina Mac, a 2x screen),
+    /// and twice the air the page was drawn with on a 1x screen.
     fn settings_section_card_gap(&self) -> f32 {
         let cell_height = self.metrics.cell_size.height as f32;
-        (cell_height * 1.45).clamp(52.0, 72.0).ceil()
+        (cell_height * 1.45)
+            .clamp(self.ui_px(52.0), self.ui_px(72.0))
+            .ceil()
     }
 
     fn settings_card_height(&self, row_count: usize) -> f32 {
@@ -8603,19 +8646,9 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 wezterm_open_url::open_url(crate::update::REPO_URL);
             }
-            SettingsAction::OpenThirdPartyNotices => {
+            SettingsAction::ReportProblem => {
                 self.ui.open_dropdown = None;
-                wezterm_open_url::open_url(&format!(
-                    "{}/blob/main/NOTICE",
-                    crate::update::REPO_URL
-                ));
-            }
-            SettingsAction::OpenPrivacyPolicy => {
-                self.ui.open_dropdown = None;
-                wezterm_open_url::open_url(&format!(
-                    "{}/blob/main/PRIVACY.md",
-                    crate::update::REPO_URL
-                ));
+                wezterm_open_url::open_url(&self.problem_report_url());
             }
             SettingsAction::OpenDataFolder => {
                 self.ui.open_dropdown = None;
@@ -9948,7 +9981,7 @@ impl SettingsWindow {
             palette.muted_text,
             width,
         )?;
-        Ok(heading_y + self.settings_section_card_gap().min(54.0))
+        Ok(heading_y + self.settings_section_card_gap().min(self.ui_px(54.0)))
     }
 
     /// The square heading a one-line row whose label sits in the middle of
@@ -10322,15 +10355,69 @@ impl SettingsWindow {
                         current,
                     )?);
                 }
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Contrast,
-                    TileColor::Teal,
-                )?;
-                rows.add(this.paint_shades_row(layers, tx, rows.y, tw, rows.rule())?);
+                // How dark each area is, for the appearance in force: the
+                // one the window shows. The other keeps its own, set while
+                // it is the one in force.
+                let light = !this.palette().is_dark;
+                let appearance = this.native_settings.appearance.clone();
+                for sidebar in [true, false] {
+                    let (tx, tw) = this.paint_row_tile(
+                        layers,
+                        row_x,
+                        rows.y,
+                        row_width,
+                        if sidebar {
+                            SvgIcon::PanelLeft
+                        } else {
+                            SvgIcon::SquareTerminal
+                        },
+                        TileColor::Teal,
+                    )?;
+                    let current = if sidebar {
+                        appearance.sidebar_shade_in(light)
+                    } else {
+                        appearance.terminal_shade_in(light)
+                    };
+                    let options: Vec<(String, SettingsAction)> =
+                        crate::native_settings::NativeShade::ALL
+                            .iter()
+                            .map(|shade| {
+                                (
+                                    localized_shade_label(*shade),
+                                    if sidebar {
+                                        SettingsAction::SetSidebarShade(*shade, light)
+                                    } else {
+                                        SettingsAction::SetTerminalShade(*shade, light)
+                                    },
+                                )
+                            })
+                            .collect();
+                    let selected = crate::native_settings::NativeShade::ALL
+                        .iter()
+                        .position(|shade| *shade == current)
+                        .unwrap_or(0);
+                    let description = crate::i18n::tr(match (sidebar, light) {
+                        (true, true) => "settings-sidebar-shade-description-light",
+                        (true, false) => "settings-sidebar-shade-description-dark",
+                        (false, true) => "settings-terminal-shade-description-light",
+                        (false, false) => "settings-terminal-shade-description-dark",
+                    });
+                    rows.add(this.paint_segmented_setting_row(
+                        layers,
+                        tx,
+                        rows.y,
+                        tw,
+                        &crate::i18n::tr(if sidebar {
+                            "settings-sidebar-shade"
+                        } else {
+                            "settings-terminal-shade"
+                        }),
+                        &description,
+                        &options,
+                        selected,
+                        rows.rule(),
+                    )?);
+                }
             }
             let (tx, tw) = this.paint_row_tile(
                 layers,
@@ -18379,7 +18466,7 @@ impl SettingsWindow {
             max_width,
         )?;
 
-        let card_y = title_y + self.settings_section_card_gap().min(54.0);
+        let card_y = title_y + self.settings_section_card_gap().min(self.ui_px(54.0));
         let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
             let mut rows = RowCursor::new(top, this);
             let (tx, tw) = this.paint_row_tile(
@@ -19215,33 +19302,20 @@ impl SettingsWindow {
             self.paint_compact_row(layers, tx, row_y, tw, label, value, index > 0)?;
         }
 
-        // Everything outbound sits in one wrapping row along the bottom
-        // rather than as a button per row, which is five cards' worth of
-        // chrome for five links.
+        // What leads out, in one row along the bottom. Release notes are the
+        // Updates page's.
         let buttons = [
             (
                 crate::i18n::tr("settings-about-source"),
                 SettingsAction::OpenSourceRepository,
             ),
             (
-                crate::i18n::tr("settings-about-release-notes"),
-                SettingsAction::OpenReleasesIndex,
-            ),
-            (
-                crate::i18n::tr("settings-about-config-file"),
-                SettingsAction::OpenThinkTermConfigFile,
-            ),
-            (
                 crate::i18n::tr("settings-about-data-folder"),
                 SettingsAction::OpenDataFolder,
             ),
             (
-                crate::i18n::tr("settings-about-notices"),
-                SettingsAction::OpenThirdPartyNotices,
-            ),
-            (
-                crate::i18n::tr("settings-about-privacy"),
-                SettingsAction::OpenPrivacyPolicy,
+                crate::i18n::tr("settings-about-report-problem"),
+                SettingsAction::ReportProblem,
             ),
         ];
         let button_y = card_y + card_height + gap;
@@ -19286,6 +19360,21 @@ impl SettingsWindow {
             (logo_top + logo_height + logo_margin).max(self.content_bottom()),
         );
         Ok(())
+    }
+
+    /// The repository's bug form with its version field filled in: the
+    /// version, build and platform, and nothing that names the user or
+    /// their folders, which Copy Info does. The form opens in the browser,
+    /// so nothing goes anywhere until the user sends it.
+    fn problem_report_url(&self) -> String {
+        let version = [
+            format!("ThinkTerm {}", self.running_version_label()),
+            format!("Build: {}", config::wezterm_version()),
+            format!("Target: {}", config::wezterm_target_triple()),
+            format!("OS: {}", std::env::consts::OS),
+        ]
+        .join("\n");
+        problem_report_url_for(&version)
     }
 
     /// The block the About page's Copy button puts on the clipboard: what a
@@ -20492,143 +20581,6 @@ impl SettingsWindow {
             segment_x += segment_width + gap;
         }
         Ok(())
-    }
-
-    /// The sidebars' and the terminal's shade on a see-through window, for
-    /// the light interface and the dark one: a small table on the right --
-    /// a column each, captioned, the one on show in the text's colour --
-    /// beside the row's name and explanation, as the other rows have them.
-    /// Returns how much taller than a row it is.
-    fn paint_shades_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        use crate::native_settings::NativeShade;
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-        let cell_height = self.metrics.cell_size.height as f32;
-        let control_height = self.ui_px(CONTROL_HEIGHT);
-        let rows = [
-            ("settings-shades-sidebar", true),
-            ("settings-shades-terminal", false),
-        ];
-        let labels: Vec<String> = rows.iter().map(|(key, _)| crate::i18n::tr(key)).collect();
-        let options_for = |light: bool, sidebar: bool| -> Vec<(String, SettingsAction)> {
-            NativeShade::ALL
-                .iter()
-                .map(|shade| {
-                    (
-                        localized_shade_label(*shade),
-                        if sidebar {
-                            SettingsAction::SetSidebarShade(*shade, light)
-                        } else {
-                            SettingsAction::SetTerminalShade(*shade, light)
-                        },
-                    )
-                })
-                .collect()
-        };
-
-        // The table: the rows' names, then two columns of controls.
-        let label_width = labels
-            .iter()
-            .map(|label| self.measure_text_width(&ui_font, label))
-            .fold(0.0, f32::max)
-            + self.ui_px(16.0);
-        let gap = self.ui_px(12.0);
-        let natural = self.segmented_control_natural_width(&options_for(true, true));
-        let column = natural
-            .min(((width * 0.62 - label_width - gap) / 2.0).max(self.ui_px(120.0)))
-            .floor();
-        let table_width = label_width + column * 2.0 + gap;
-        let table_x = x + width - table_width;
-        let columns_x = table_x + label_width;
-
-        // The row's name and explanation, left of it.
-        let text_width = (table_x - x - self.ui_px(24.0)).max(width * 0.3);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-shades"),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-shades-description"),
-            text_width,
-        )?;
-        let text_bottom = self.settings_row_description_y(y) + cell_height + extra;
-
-        let on_show_light = !palette.is_dark;
-        for (index, light) in [true, false].iter().copied().enumerate() {
-            let caption = crate::i18n::tr(if light {
-                "settings-shade-appearance-light"
-            } else {
-                "settings-shade-appearance-dark"
-            });
-            let caption_width = self.measure_text_width(&body_font, &caption).min(column);
-            self.draw_text(
-                layers,
-                &body_font,
-                columns_x + (column + gap) * index as f32 + (column - caption_width) / 2.0,
-                y,
-                &caption,
-                if light == on_show_light {
-                    palette.text
-                } else {
-                    palette.muted_text
-                },
-                column,
-            )?;
-        }
-        let mut row_y = y + cell_height + self.ui_px(10.0);
-        let appearance = self.native_settings.appearance.clone();
-        for ((_, sidebar), label) in rows.iter().zip(labels.iter()) {
-            self.draw_text(
-                layers,
-                &ui_font,
-                table_x,
-                self.control_text_y(row_y, control_height),
-                label,
-                palette.secondary_text,
-                label_width,
-            )?;
-            for (index, light) in [true, false].iter().copied().enumerate() {
-                let current = if *sidebar {
-                    appearance.sidebar_shade_in(light)
-                } else {
-                    appearance.terminal_shade_in(light)
-                };
-                let selected = NativeShade::ALL
-                    .iter()
-                    .position(|shade| *shade == current)
-                    .unwrap_or(0);
-                self.paint_segmented_control(
-                    layers,
-                    columns_x + (column + gap) * index as f32,
-                    row_y,
-                    column,
-                    &options_for(light, *sidebar),
-                    selected,
-                )?;
-            }
-            row_y += control_height + self.ui_px(8.0);
-        }
-        let bottom = text_bottom.max(row_y - self.ui_px(8.0));
-        Ok((bottom + self.ui_px(6.0) - (y + self.settings_row_visual_height())).max(0.0))
     }
 
     /// The window's opacity: a slider from `WINDOW_OPACITY_LEAST` to opaque

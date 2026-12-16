@@ -52,6 +52,8 @@ mod interface_hdr;
 mod message_header;
 mod message_type;
 mod route_hdr;
+// ThinkTerm (ios libc): see the module.
+mod route_sys;
 
 pub use addr::{
     Address, LinkAddr, PrefixLen, netmask_to_prefix, partial_in6addr, partial_inaddr,

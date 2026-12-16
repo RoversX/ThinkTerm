@@ -2949,7 +2949,19 @@ impl super::TermWindow {
             // time goes to decides where the fast-path cut lands.
             let event_started = crate::perf::now();
             let split_started = crate::perf::now();
-            tab.resize_split_by(split.index, delta);
+            if self.collapsed_pane_layouts.is_empty() {
+                tab.resize_split_by(split.index, delta);
+            } else {
+                // A pull past the squeeze threshold opens the strip at the
+                // divider; anything less snaps back on the next reapply.
+                let min_cells = self.collapsed_pane_min_cells();
+                tab.resize_split_by_with_collapsed(
+                    &mut self.collapsed_pane_layouts,
+                    split.index,
+                    delta,
+                    min_cells,
+                );
+            }
             crate::perf::log_duration("drag_resize_split_by", split_started);
             let preview_started = crate::perf::now();
             self.preview_active_tab_geometry_now();
@@ -9061,9 +9073,13 @@ impl super::TermWindow {
                         context.invalidate();
                         return;
                     };
-                    if let Some(layout) = self.collapsed_pane_layouts.remove(&stack_id) {
-                        if !tab.restore_collapsed_pane(layout) {
-                            self.collapsed_pane_layouts.insert(stack_id, layout);
+                    let min_cells = self.collapsed_pane_min_cells();
+                    if self.collapsed_pane_layouts.contains_key(&stack_id) {
+                        if !tab.expand_collapsed_pane(
+                            &mut self.collapsed_pane_layouts,
+                            stack_id,
+                            min_cells,
+                        ) {
                             context.invalidate();
                             return;
                         }
@@ -9082,12 +9098,11 @@ impl super::TermWindow {
                                 panes.into_iter().any(|pane| pane.pane_stack_id != stack_id);
                             if !has_collapsed_stack && has_another_visible_stack {
                                 if let Some(layout) = tab.collapse_pane_by_index(
+                                    &mut self.collapsed_pane_layouts,
                                     pane_index,
-                                    self.collapsed_pane_min_cells(),
+                                    min_cells,
                                 ) {
                                     let collapsed_stack_id = layout.pane_stack_id;
-                                    self.collapsed_pane_layouts
-                                        .insert(collapsed_stack_id, layout);
                                     if let Some(visible_pane) =
                                         tab.iter_panes_ignoring_zoom().into_iter().find(|pane| {
                                             pane.pane_stack_id != collapsed_stack_id

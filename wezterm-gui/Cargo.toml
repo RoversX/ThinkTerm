@@ -66,6 +66,8 @@ config.workspace = true
 dhat = {workspace=true, optional=true}
 dirs-next.workspace = true
 gethostname.workspace = true
+# A generated password, and the seed of a generated SSH key.
+getrandom.workspace = true
 downcast-rs.workspace = true
 emojis.workspace = true
 env-bootstrap.workspace = true
@@ -118,6 +120,8 @@ serde_json.workspace = true
 sha2.workspace = true
 shlex.workspace = true
 smol.workspace = true
+# Writing a new ed25519 key file for a remote host, as ssh-keygen would.
+ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["std", "ed25519"] }
 tabout.workspace = true
 tempfile.workspace = true
 terminfo.workspace = true

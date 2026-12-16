@@ -5,6 +5,38 @@ use std::path::{Path, PathBuf};
 
 pub type ConfigMap = BTreeMap<String, String>;
 
+const DEFAULT_BACKEND: &str = if cfg!(feature = "libssh-rs") {
+    "libssh"
+} else {
+    "ssh2"
+};
+
+pub(crate) fn ssh_backend(config: &ConfigMap) -> &str {
+    config
+        .get("wezterm_ssh_backend")
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_BACKEND)
+}
+
+/// ThinkTerm: set to "no", a session's libssh does not read the ssh config
+/// files itself (wezterm-ssh's own reading of them still stands). For tests,
+/// which would otherwise see the machine's own config.
+pub const LIBSSH_READS_CONFIG: &str = "wezterm_ssh_libssh_reads_config";
+
+/// ThinkTerm: this machine's ProgramData folder on Windows: %ProgramData%,
+/// else %SystemDrive%\ProgramData. None where neither is set, as on unix.
+pub(crate) fn program_data() -> Option<PathBuf> {
+    std::env::var_os("ProgramData")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("SystemDrive")
+                .ok()
+                .filter(|drive| !drive.is_empty())
+                .map(|drive| PathBuf::from(format!("{}\\ProgramData", drive)))
+        })
+}
+
 /// ThinkTerm: the options whose value is a list of files, apart by white space.
 const FILE_LISTS: &[&str] = &[
     "certificatefile",
@@ -162,12 +194,16 @@ impl Pattern {
         }
     }
 
-    fn new(text: &str, negated: bool) -> Self {
-        let (pattern, is_literal) = wildcard_to_pattern(text);
+    fn new(token: &str, hostname: bool) -> Self {
+        let text = token.strip_prefix('!').unwrap_or(token);
+        let (mut pattern, is_literal) = wildcard_to_pattern(text);
+        if hostname {
+            pattern.make_ascii_lowercase();
+        }
         Self {
             pattern,
             is_literal,
-            negated,
+            negated: text != token,
             original: text.to_string(),
         }
     }
@@ -194,7 +230,8 @@ impl Pattern {
 #[derive(Clone, Eq, PartialEq, Debug)]
 enum Criteria {
     Host(Vec<Pattern>),
-    Exec(String),
+    Unsupported,
+    Not(Box<Criteria>),
     OriginalHost(Vec<Pattern>),
     User(Vec<Pattern>),
     LocalUser(Vec<Pattern>),
@@ -217,42 +254,28 @@ struct MatchGroup {
     options: ConfigMap,
 }
 
+impl Criteria {
+    fn matches(&self, hostname: &str, user: &str, local_user: &str) -> bool {
+        match self {
+            Self::Host(patterns) | Self::OriginalHost(patterns) => {
+                Pattern::match_group(&hostname.to_ascii_lowercase(), patterns)
+            }
+            Self::User(patterns) => Pattern::match_group(user, patterns),
+            Self::LocalUser(patterns) => Pattern::match_group(local_user, patterns),
+            Self::All => true,
+            Self::Not(inner) => !inner.matches(hostname, user, local_user),
+            Self::Unsupported => false,
+        }
+    }
+}
+
 impl MatchGroup {
     fn is_match(&self, hostname: &str, user: &str, local_user: &str, context: Context) -> bool {
-        if self.context != context {
-            return false;
-        }
-        for c in &self.criteria {
-            match c {
-                Criteria::Host(patterns) => {
-                    if !Pattern::match_group(hostname, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::Exec(_) => {
-                    log::warn!("Match Exec is not implemented");
-                }
-                Criteria::OriginalHost(patterns) => {
-                    if !Pattern::match_group(hostname, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::User(patterns) => {
-                    if !Pattern::match_group(user, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::LocalUser(patterns) => {
-                    if !Pattern::match_group(local_user, patterns) {
-                        return false;
-                    }
-                }
-                Criteria::All => {
-                    // Always matches
-                }
-            }
-        }
-        true
+        self.context == context
+            && self
+                .criteria
+                .iter()
+                .all(|c| c.matches(hostname, user, local_user))
     }
 }
 
@@ -382,35 +405,18 @@ impl ParsedConfigFile {
                 let v = if FILE_LISTS.contains(&k.as_str()) {
                     file_list = join_file_list(&split_file_list(v));
                     file_list.as_str()
-                } else if v.starts_with('"') && v.ends_with('"') {
-                    &v[1..v.len() - 1]
+                } else if !matches!(k.as_str(), "host" | "match") {
+                    v.strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(v)
                 } else {
                     v
                 };
 
-                fn parse_pattern_list(v: &str) -> Vec<Pattern> {
-                    let mut patterns = vec![];
-                    for p in v.split(',') {
-                        let p = p.trim();
-                        if p.starts_with('!') {
-                            patterns.push(Pattern::new(&p[1..], true));
-                        } else {
-                            patterns.push(Pattern::new(p, false));
-                        }
-                    }
-                    patterns
-                }
-                fn parse_whitespace_pattern_list(v: &str) -> Vec<Pattern> {
-                    let mut patterns = vec![];
-                    for p in v.split_ascii_whitespace() {
-                        let p = p.trim();
-                        if p.starts_with('!') {
-                            patterns.push(Pattern::new(&p[1..], true));
-                        } else {
-                            patterns.push(Pattern::new(p, false));
-                        }
-                    }
-                    patterns
+                fn parse_pattern_list(v: &str, hostname: bool) -> Vec<Pattern> {
+                    v.split(',')
+                        .map(|p| Pattern::new(p.trim(), hostname))
+                        .collect()
                 }
 
                 if k == "include" {
@@ -419,7 +425,11 @@ impl ParsedConfigFile {
                 }
 
                 if k == "host" {
-                    let patterns = parse_whitespace_pattern_list(v);
+                    let patterns = split_file_list(v)
+                        .into_iter()
+                        .take_while(|p| !p.starts_with('#'))
+                        .map(|p| Pattern::new(&p, true))
+                        .collect();
                     groups.push(MatchGroup {
                         criteria: vec![Criteria::Host(patterns)],
                         options: ConfigMap::new(),
@@ -432,46 +442,53 @@ impl ParsedConfigFile {
                     let mut criteria = vec![];
                     let mut context = Context::FirstPass;
 
-                    let mut tokens = v.split_ascii_whitespace();
+                    let words = split_file_list(v);
+                    let mut tokens = words.iter().map(String::as_str);
 
                     while let Some(cname) = tokens.next() {
-                        match cname.to_lowercase().as_str() {
-                            "all" => {
-                                criteria.push(Criteria::All);
-                            }
-                            "canonical" => {
-                                context = Context::Canonical;
-                            }
-                            "final" => {
-                                context = Context::Final;
-                            }
-                            "exec" => {
-                                criteria.push(Criteria::Exec(
-                                    tokens.next().unwrap_or("false").to_string(),
-                                ));
-                            }
-                            "host" => {
-                                criteria.push(Criteria::Host(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            "originalhost" => {
-                                criteria.push(Criteria::OriginalHost(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            "user" => {
-                                criteria.push(Criteria::User(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            "localuser" => {
-                                criteria.push(Criteria::LocalUser(parse_pattern_list(
-                                    tokens.next().unwrap_or(""),
-                                )));
-                            }
-                            _ => break,
+                        if cname.starts_with('#') {
+                            break;
                         }
+                        let name = cname.strip_prefix('!').unwrap_or(cname);
+                        let negated = name != cname;
+                        let criterion = match name.to_ascii_lowercase().as_str() {
+                            "all" => Criteria::All,
+                            "canonical" if !negated => {
+                                context = Context::Canonical;
+                                continue;
+                            }
+                            "final" if !negated => {
+                                context = Context::Final;
+                                continue;
+                            }
+                            "host" => Criteria::Host(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                true,
+                            )),
+                            "originalhost" => Criteria::OriginalHost(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                true,
+                            )),
+                            "user" => Criteria::User(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                false,
+                            )),
+                            "localuser" => Criteria::LocalUser(parse_pattern_list(
+                                tokens.next().unwrap_or(""),
+                                false,
+                            )),
+                            // An unevaluated condition cannot select a trust file.
+                            // This parser does not execute Match exec commands.
+                            _ => {
+                                criteria.push(Criteria::Unsupported);
+                                break;
+                            }
+                        };
+                        criteria.push(if negated {
+                            Criteria::Not(Box::new(criterion))
+                        } else {
+                            criterion
+                        });
                     }
 
                     groups.push(MatchGroup {
@@ -537,7 +554,8 @@ impl ParsedConfigFile {
             if group.context != Context::FirstPass {
                 needs_reparse = true;
             }
-            if group.is_match(hostname, user, local_user, context) {
+            let remote_user = target.get("user").map(String::as_str).unwrap_or(user);
+            if group.is_match(hostname, remote_user, local_user, context) {
                 for (k, v) in &group.options {
                     insert_obtained(target, k, v);
                 }
@@ -630,8 +648,6 @@ impl Config {
         }
     }
 
-    /// Convenience method for adding the ~/.ssh/config and system-wide
-    /// `/etc/ssh/config` files to the list of configs
     /// This context for another host than the one its options were set for:
     /// the same files and environment, none of the overrides (see
     /// [`Config::set_option`]), which, as on ssh's command line, were for
@@ -642,13 +658,23 @@ impl Config {
         config
     }
 
+    /// Add `~/.ssh/config` and the system-wide file to the list of configs:
+    /// `/etc/ssh/ssh_config`, or on Windows `ssh\ssh_config` in this
+    /// machine's ProgramData ([`program_data`]).
     pub fn add_default_config_files(&mut self) {
         if let Some(home) = dirs_next::home_dir() {
             self.add_config_file(home.join(".ssh").join("config"));
         }
-        self.add_config_file("/etc/ssh/ssh_config");
-        if let Ok(sysdrive) = std::env::var("SystemDrive") {
-            self.add_config_file(format!("{}/ProgramData/ssh/ssh_config", sysdrive));
+        if cfg!(windows) {
+            // Not "/etc/ssh/ssh_config": on Windows that is \etc\ssh on the
+            // current drive, a folder any local user may create, and the
+            // file can name a ProxyCommand (libssh's CVE-2025-14821 is the
+            // same mistake).
+            if let Some(dir) = program_data() {
+                self.add_config_file(dir.join("ssh").join("ssh_config"));
+            }
+        } else {
+            self.add_config_file("/etc/ssh/ssh_config");
         }
     }
 
@@ -690,7 +716,15 @@ impl Config {
     /// the config parsed a second time in order for value expansion
     /// to have the same results as `ssh`.
     pub fn for_host<H: AsRef<str>>(&self, host: H) -> ConfigMap {
-        let host = host.as_ref();
+        self.for_host_with_default_backend(host.as_ref(), DEFAULT_BACKEND)
+    }
+
+    /// A jump host may inherit its backend from the destination.
+    pub(crate) fn for_host_with_default_backend(
+        &self,
+        host: &str,
+        default_backend: &str,
+    ) -> ConfigMap {
         let local_user = self.resolve_local_user();
         // The user signed in as, where it was given ahead of the files, as
         // `ssh -l` gives it: `Match user` is about that one.
@@ -792,15 +826,18 @@ impl Config {
 
         if !result.contains_key("identityfile") {
             if let Some(home) = self.resolve_home() {
-                result.insert(
-                    "identityfile".to_string(),
-                    join_file_list(&[
-                        format!("{home}/.ssh/id_dsa"),
-                        format!("{home}/.ssh/id_ecdsa"),
-                        format!("{home}/.ssh/id_ed25519"),
-                        format!("{home}/.ssh/id_rsa"),
-                    ]),
-                );
+                let backend = result
+                    .get("wezterm_ssh_backend")
+                    .map_or(default_backend, String::as_str);
+                let mut files = Vec::new();
+                // libssh ends public-key authentication if it encounters a DSA key.
+                if backend == "ssh2" {
+                    files.push(format!("{home}/.ssh/id_dsa"));
+                }
+                for name in ["id_ecdsa", "id_ed25519", "id_rsa"] {
+                    files.push(format!("{home}/.ssh/{name}"));
+                }
+                result.insert("identityfile".to_string(), join_file_list(&files));
             }
         }
 
@@ -1024,7 +1061,7 @@ mod test {
         fake_env.insert("USER".to_string(), "me".to_string());
         config.assign_environment(fake_env);
 
-        let opts = config.for_host("foo");
+        let opts = config.for_host_with_default_backend("foo", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1081,7 +1118,7 @@ mod test {
         fake_env.insert("USER".to_string(), "ada".to_string());
         config.assign_environment(fake_env);
 
-        let defaults = config.for_host("other");
+        let defaults = config.for_host_with_default_backend("other", "libssh");
         assert_eq!(
             split_file_list(&defaults["userknownhostsfile"]),
             [
@@ -1089,7 +1126,7 @@ mod test {
                 "/home/Ada Lovelace/.ssh/known_hosts2"
             ]
         );
-        assert_eq!(split_file_list(&defaults["identityfile"]).len(), 4);
+        assert_eq!(split_file_list(&defaults["identityfile"]).len(), 3);
         assert!(split_file_list(&defaults["identityfile"])
             .iter()
             .all(|file| file.starts_with("/home/Ada Lovelace/.ssh/id_")));
@@ -1105,6 +1142,99 @@ mod test {
         assert_eq!(
             split_file_list(&listed["identityfile"]),
             ["/keys/a key", "/home/Ada Lovelace/.ssh/id_work"]
+        );
+    }
+
+    #[test]
+    fn global_known_hosts_accepts_openssh_option_separators() {
+        for separator in [" ", "=", "= ", " =", " = ", "\t=\t"] {
+            let mut config = Config::new();
+            config.add_config_string(&format!(
+                "GlobalKnownHostsFile{separator}\"C:/Corp SSH/hosts=prod\" C:/Corp/backup"
+            ));
+            let host = config.for_host("example");
+            assert_eq!(
+                split_file_list(&host["globalknownhostsfile"]),
+                ["C:/Corp SSH/hosts=prod", "C:/Corp/backup"],
+                "separator {:?}",
+                separator
+            );
+        }
+    }
+
+    #[test]
+    fn trust_files_follow_match_conditions() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+            Host work
+                User alice
+            Match !user alice
+                GlobalKnownHostsFile = C:/Corp/other
+            Match !exec "ignored command"
+                GlobalKnownHostsFile = C:/Corp/exec
+            Match user alice unknown-condition argument
+                GlobalKnownHostsFile = C:/Corp/unknown
+            Match all
+                GlobalKnownHostsFile = C:/Corp/hosts
+        "#,
+        );
+        assert_eq!(
+            config.for_host("work")["globalknownhostsfile"],
+            "C:/Corp/hosts"
+        );
+        config.set_option("user", "bob");
+        assert_eq!(
+            config.for_host("work")["globalknownhostsfile"],
+            "C:/Corp/other"
+        );
+    }
+
+    #[test]
+    fn quoted_hosts_select_pins_without_folding_usernames() {
+        let mut config = Config::new();
+        config.add_config_string(
+            r#"
+            Host "BUILD" "staging"
+                User Alice
+            Match host "BUILD,STAGING" user alice
+                GlobalKnownHostsFile = C:/Corp/lowercase-user
+            Match host "BUILD,STAGING" user Alice
+                GlobalKnownHostsFile = C:/Corp/hosts
+        "#,
+        );
+        for host in ["build", "STAGING"] {
+            assert_eq!(
+                config.for_host(host)["globalknownhostsfile"],
+                "C:/Corp/hosts"
+            );
+        }
+    }
+
+    #[test]
+    fn libssh_omits_dsa_only_from_its_default_identities() {
+        let mut config = Config::new();
+        config.assign_environment(ConfigMap::from([("HOME".into(), "/home/me".into())]));
+        config.add_config_string(
+            "Host listed\n IdentityFile ~/.ssh/id_dsa\n IdentityFile ~/.ssh/id_work",
+        );
+        config.set_option("wezterm_ssh_backend", "libssh");
+        assert_eq!(
+            split_file_list(&config.for_host("defaults")["identityfile"]),
+            [
+                "/home/me/.ssh/id_ecdsa",
+                "/home/me/.ssh/id_ed25519",
+                "/home/me/.ssh/id_rsa"
+            ]
+        );
+        assert_eq!(
+            split_file_list(&config.for_host("listed")["identityfile"]),
+            ["/home/me/.ssh/id_dsa", "/home/me/.ssh/id_work"]
+        );
+        config.set_option("wezterm_ssh_backend", "ssh2");
+        assert_eq!(
+            split_file_list(&config.for_host("defaults")["identityfile"])[0],
+            "/home/me/.ssh/id_dsa"
         );
     }
 
@@ -1134,7 +1264,7 @@ mod test {
         fake_env.insert("USER".to_string(), "me".to_string());
         config.assign_environment(fake_env);
 
-        let opts = config.for_host("foo");
+        let opts = config.for_host_with_default_backend("foo", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1215,7 +1345,7 @@ Config {
             "#,
         );
 
-        let opts = config.for_host("target-host");
+        let opts = config.for_host_with_default_backend("target-host", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1324,7 +1454,7 @@ Config {
             "#,
         );
 
-        let opts = config.for_host("foo0");
+        let opts = config.for_host_with_default_backend("foo0", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1338,7 +1468,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("foo1");
+        let opts = config.for_host_with_default_backend("foo1", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1352,7 +1482,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("foo2");
+        let opts = config.for_host_with_default_backend("foo2", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1384,7 +1514,7 @@ Config {
             "#,
         );
 
-        let opts = config.for_host("foo");
+        let opts = config.for_host_with_default_backend("foo", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1648,7 +1778,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("random");
+        let opts = config.for_host_with_default_backend("random", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1679,7 +1809,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("a.b");
+        let opts = config.for_host_with_default_backend("a.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1694,7 +1824,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("b.b");
+        let opts = config.for_host_with_default_backend("b.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1716,7 +1846,7 @@ Config {
         fake_env.insert("USER".to_string(), "fred".to_string());
         config.assign_environment(fake_env);
 
-        let opts = config.for_host("b.b");
+        let opts = config.for_host_with_default_backend("b.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1856,7 +1986,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("random");
+        let opts = config.for_host_with_default_backend("random", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1887,7 +2017,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("a.b");
+        let opts = config.for_host_with_default_backend("a.b", "ssh2");
         snapshot!(
             opts,
             r#"
@@ -1902,7 +2032,7 @@ Config {
 "#
         );
 
-        let opts = config.for_host("b.b");
+        let opts = config.for_host_with_default_backend("b.b", "ssh2");
         snapshot!(
             opts,
             r#"

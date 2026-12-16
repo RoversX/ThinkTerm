@@ -243,6 +243,19 @@ fn plugins_come_and_go_with_their_directories() {
         json!({"op": "list", "query": ""}),
     )
     .unwrap();
+    // Windows does not remove a folder that a running program has as its
+    // working directory, and a plugin runs in its own: there it is turned
+    // off first, and the folder goes once its program has ended.
+    #[cfg(windows)]
+    {
+        set_enabled(&session, "snippets-copy", false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Err(err) = std::fs::remove_dir_all(&installed) {
+            assert!(std::time::Instant::now() < deadline, "{err}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(windows))]
     std::fs::remove_dir_all(&installed).unwrap();
     assert_eq!(ids(&list(&session)), ["snippets"]);
     let why = call(

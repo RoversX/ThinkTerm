@@ -86,9 +86,9 @@ import gitCompare from '../../../third_party/lucide/icons/git-compare.svg?raw';
 import listTodo from '../../../third_party/lucide/icons/list-todo.svg?raw';
 import puzzle from '../../../third_party/lucide/icons/puzzle.svg?raw';
 // The Agents panel's marks, the desktop's (lobe-icons, as
-// `agent_status::brand_icon` picks them): Claude, Copilot and Kimi in their
-// own colours, the others single-colour (`fill="currentColor"`), as their
-// makers publish them.
+// `agent_status::brand_icon` picks them): Claude, Copilot, Kimi and Soul in
+// their own colours, the others single-colour (`fill="currentColor"`), as
+// their makers publish them.
 import brandClaude from '../../../third_party/lobe-icons/claude-color.svg?raw';
 import brandCodeBuddy from '../../../third_party/lobe-icons/codebuddy.svg?raw';
 import brandCopilot from '../../../third_party/lobe-icons/copilot-color.svg?raw';
@@ -100,7 +100,7 @@ import brandDevin from '../../../third_party/lobe-icons/devin.svg?raw';
 import brandGrok from '../../../third_party/lobe-icons/grok.svg?raw';
 import brandOpenCode from '../../../third_party/lobe-icons/opencode.svg?raw';
 import brandPi from '../../../third_party/lobe-icons/pi.svg?raw';
-import brandSoul from '../../../thinkterm-tab-icons/glyphs/soul.svg?raw';
+import brandSoul from '../../../thinkterm-tab-icons/glyphs/soul-mark.svg?raw';
 
 export {
   archive,

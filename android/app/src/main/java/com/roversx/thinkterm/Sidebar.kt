@@ -79,6 +79,9 @@ fun SidebarPanel(
     onEditHost: () -> Unit,
     onSettings: () -> Unit,
     onOverview: () -> Unit,
+    /// The Server Status of the computer whose Space is on show: its row is
+    /// under the overview's.
+    onServerStatus: (Host) -> Unit,
     /// Back to Threads home.
     onLeave: () -> Unit,
     /// Another host's terminal, for a thread or (with the sidebar out) a
@@ -87,6 +90,12 @@ fun SidebarPanel(
     /// The overview is up: its row is lit.
     overviewOn: Boolean,
     drawerOpen: Boolean = false,
+    /// It covers the whole screen (`AppSettings.sidebarCover`): a swipe to
+    /// the left takes it back, not to another Space.
+    cover: Boolean = false,
+    /// Over the whole screen, how far it has come in, 0 to 1: its bars
+    /// come a moment after it.
+    reveal: (() -> Float)? = null,
 ) {
     SpaceList(
         place = ListPlace.PANEL,
@@ -99,8 +108,11 @@ fun SidebarPanel(
         overview = overviewOn to onOverview,
         done = done,
         inFront = model,
+        onServerStatus = onServerStatus,
         drawerOpen = drawerOpen,
         onSwitch = { onHost(it, true) },
+        cover = cover,
+        reveal = reveal,
     )
 }
 

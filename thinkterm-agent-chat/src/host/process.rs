@@ -337,7 +337,7 @@ fn tcp_sockets(pid: u32) -> Vec<TcpSocket> {
     let pid = pid.to_string();
     for lsof in ["/usr/sbin/lsof", "lsof"] {
         let out = std::process::Command::new(lsof)
-            .args(["-w", "-nP", "-a", "-p", &pid, "-iTCP", "-FnT"])
+            .args(["-w", "-nP", "-a", "-p", &pid, "-iTCP", "-FfnT"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output();
@@ -353,7 +353,8 @@ fn tcp_sockets(_pid: u32) -> Vec<TcpSocket> {
     Vec::new()
 }
 
-/// TCP sockets out of `lsof -F nT`: for each descriptor (`f…`) its
+/// TCP sockets out of `lsof -F fnT`: for each descriptor (`f…`, which lsof
+/// 4.95 and later print only when asked for) its
 /// addresses (`n127.0.0.1:5000`, `n127.0.0.1:5000->127.0.0.1:6000` once
 /// connected) and its state (`TST=LISTEN`).
 #[cfg(any(target_os = "macos", test))]
@@ -471,7 +472,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let pid = std::process::id().to_string();
         let Ok(out) = std::process::Command::new("lsof")
-            .args(["-w", "-nP", "-a", "-p", &pid, "-iTCP", "-FnT"])
+            .args(["-w", "-nP", "-a", "-p", &pid, "-iTCP", "-FfnT"])
             .stderr(std::process::Stdio::null())
             .output()
         else {

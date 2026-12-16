@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.SurfaceTexture
@@ -46,18 +47,23 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
     private var window: Long = 0
     private var lastSize = Triple(0, 0, 0.0)
 
+    /// The frame on show is not the view's size (it was just resized): it
+    /// is shown at its own scale, from the top left, as iOS's layer shows
+    /// it, until the core draws one of the view's size. A TextureView would
+    /// stretch it to the view meanwhile, and the text would jump.
+    private var frameScaled = false
+    private val frameScale = Matrix()
+
+    /// This view as the model's `surfaceLender`.
+    private val lender = ++lenders
+
     init {
         // Not opaque: the overview fades the terminal, and an opaque texture
         // ignores its layer's alpha when it repaints itself.
         texture.isOpaque = false
         addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(input, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        // The App asks for focus after a press, a finished rename and
-        // every answered request; on a phone that must not raise the
-        // keyboard (a tap does that itself), only keep it where it is.
-        model.onFocusRequested = { if (input.keyboardShown()) input.requestFocus() }
-        model.onHideKeyboard = { input.hideKeyboard() }
-        model.onShowKeyboard = { input.focusAndShowKeyboard() }
+        takeCalls()
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                 val s = Surface(st)
@@ -73,8 +79,9 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                 // The handshake: detach must return before the surface is
-                // released, or the core would draw into freed memory.
-                if (model.generation != 0uL) {
+                // released, or the core would draw into freed memory. One
+                // another view took since was given back when it did.
+                if (lends()) {
                     model.core.detachSurface(model.generation)
                     model.generation = 0uL
                 }
@@ -85,10 +92,14 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
                 surface?.release()
                 surface = null
                 lastSize = Triple(0, 0, 0.0)
+                unscaleFrame()
                 return true
             }
 
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            // Called as a frame is taken to be shown: its scale with it.
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                if (frameScaled) fitFrame()
+            }
         }
     }
 
@@ -98,13 +109,51 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
         texture.visibility = if (shown) View.VISIBLE else View.INVISIBLE
     }
 
+    /// The model's calls to the terminal's view come here: on making, and
+    /// again on coming back into sight after another view of it had them.
+    private fun takeCalls() {
+        // The App asks for focus after a press, a finished rename and
+        // every answered request; on a phone that must not raise the
+        // keyboard (a tap does that itself), only keep it where it is.
+        model.onFocusRequested = { if (input.keyboardShown()) input.requestFocus() }
+        model.onHideKeyboard = { input.hideKeyboard() }
+        model.onShowKeyboard = { input.focusAndShowKeyboard() }
+        input.takeCalls()
+    }
+
+    /// Whether the core draws on this view's surface.
+    private fun lends() = model.generation != 0uL && model.surfaceLender == lender
+
+    /// Android can put a second copy of the app's screen over the first,
+    /// each with a view of this terminal. The one in sight draws it: back
+    /// in sight, this one takes the surface back.
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == View.VISIBLE && !lends() && window != 0L) {
+            takeCalls()
+            // The other's terminal, put away, told the model the screen went.
+            model.enterScreen()
+            attachOrResize(texture.width, texture.height)
+        }
+    }
+
     private fun attachOrResize(width: Int, height: Int) {
         if (window == 0L || width <= 0 || height <= 0) return
         val density = resources.displayMetrics.density.toDouble()
-        if (model.generation == 0uL) {
+        if (!lends()) {
+            // A view out of sight does not take it from one in sight.
+            if (windowVisibility != View.VISIBLE) return
+            // The core takes one surface at a time: another view's, if it
+            // still has one, is given back first.
+            if (model.generation != 0uL) {
+                model.core.detachSurface(model.generation)
+                model.generation = 0uL
+            }
             val gen = model.core.attachSurface(window.toULong(), width.toUInt(), height.toUInt(), density)
+            model.surfaceLender = lender
             model.generation = gen
             lastSize = Triple(width, height, density)
+            unscaleFrame()
             Log.i("thinkterm", "shell: attached generation $gen (${width}x$height @$density)")
             if (gen == 0uL) Log.w("thinkterm", "shell: the core could not take the surface")
             // Keys go to the terminal from the start; the keyboard waits
@@ -113,7 +162,37 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
         } else if (lastSize != Triple(width, height, density)) {
             lastSize = Triple(width, height, density)
             model.core.resize(model.generation, width.toUInt(), height.toUInt(), density)
+            fitFrame()
         }
+    }
+
+    /// The frame the core drew last, at its own scale in the view: as is
+    /// once it is the view's size.
+    private fun fitFrame() {
+        val drawn = model.core.drawnSize()
+        val width = (drawn shr 32).toInt()
+        val height = (drawn and 0xffffffffuL).toInt()
+        val (viewWidth, viewHeight) = texture.width to texture.height
+        if (width <= 0 || height <= 0 || viewWidth <= 0 || viewHeight <= 0 ||
+            (width == viewWidth && height == viewHeight)
+        ) {
+            unscaleFrame()
+            return
+        }
+        frameScale.setScale(width.toFloat() / viewWidth, height.toFloat() / viewHeight)
+        texture.setTransform(frameScale)
+        frameScaled = true
+    }
+
+    private fun unscaleFrame() {
+        if (!frameScaled) return
+        texture.setTransform(null)
+        frameScaled = false
+    }
+
+    private companion object {
+        /// The terminal views made so far, on the main thread.
+        var lenders = 0
     }
 }
 
@@ -237,6 +316,11 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_TEXT)
         // The view draws the selection's handles over the terminal.
         setWillNotDraw(false)
+        takeCalls()
+    }
+
+    /// The model's calls to the input come here (`TerminalHostView.takeCalls`).
+    fun takeCalls() {
         model.onScreenChanged = { if (anchor != null) followScreen() }
         model.onDropComposition = { dropComposition() }
         model.onImeOptionsChanged = {
@@ -422,6 +506,13 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         model.selectionMenuAt = null
         val x = (downX / density).toDouble()
         val y = (downY / density).toDouble()
+        // A link opens, unless the program under it has the mouse: the tap
+        // is its, as a click is on the desktop. A long press on it still
+        // offers it (the chip's Open).
+        model.linkAt(x, y, tap = true)?.let { link ->
+            openLink(context, link)
+            return
+        }
         // The tap may give another pane the focus.
         lineDisturbed()
         model.pointer("down", x, y)

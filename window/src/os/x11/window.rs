@@ -1351,15 +1351,28 @@ impl XWindowInner {
                 // whatever STRING represents; let's just assume that
                 // the other end is going to handle it correctly.
                 if let Some(text) = self.copy_and_paste.clipboard(clipboard) {
-                    conn.send_request_no_reply(&xcb::x::ChangeProperty {
+                    // The generic request context includes the property
+                    // bytes. Keep clipboard contents out of errors too.
+                    match conn.conn.send_and_check_request(&xcb::x::ChangeProperty {
                         mode: PropMode::Replace,
                         window: request.requestor(),
                         property: request.property(),
                         r#type: request.target(),
                         data: text.as_bytes(),
-                    })?;
-                    // let the requestor know that we set their property
-                    request.property()
+                    }) {
+                        // let the requestor know that we set their property
+                        Ok(()) => request.property(),
+                        // Refused (too big for one request, or the requestor
+                        // gone): the requestor is still told, with no
+                        // property, rather than left waiting for an answer.
+                        Err(err) => {
+                            log::warn!(
+                                "SEL: window_id={window_id:?} could not send clipboard \
+                                 text to the X11 requestor: {err}"
+                            );
+                            xcb::x::ATOM_NONE
+                        }
+                    }
                 } else {
                     // We have no clipboard so there is nothing to report
                     xcb::x::ATOM_NONE
@@ -2927,7 +2940,7 @@ impl WindowOps for XWindow {
         XConnection::with_window_inner(window_id, move |inner| {
             log::trace!(
                 "SEL: window_id={window_id:?} now owns selection \
-                for {clipboard:?} {text:?}"
+                for {clipboard:?}"
             );
             inner
                 .copy_and_paste

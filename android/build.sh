@@ -88,7 +88,9 @@ for name in app-window archive bot check hand laptop-minimal monitor-smartphone 
   settings square-pen x cloud laptop hard-drive monitor cpu package square-terminal power \
   palette panels-top-left wifi info stethoscope git-branch scale arrow-up-right \
   message-circle arrow-up lightbulb file-text terminal pencil wrench image square-slash sparkles arrow-down eye \
-  scroll-text share-2 rotate-cw message-circle-question-mark ellipsis trash-2 square-split-horizontal; do
+  scroll-text share-2 share rotate-cw message-circle-question-mark ellipsis trash-2 square-split-horizontal \
+  activity memory-stick network thermometer sliders-vertical circle-arrow-up circle-arrow-down cable chevron-down timer \
+  hard-drive-upload hard-drive-download square-split-vertical pin pin-off mail maximize-2 minimize-2 archive-restore; do
   [ -f "third_party/lucide/icons/$name.svg" ] && cp "third_party/lucide/icons/$name.svg" android/app/src/main/assets/lucide/
 done
 # The desktop's own "new project", which is not one of Lucide's.
@@ -98,7 +100,8 @@ cp assets/ui/project-add.svg android/app/src/main/assets/lucide/
 # leaves out Apple's, which iOS has as a symbol of its own.
 rm -rf android/app/src/main/assets/brands
 mkdir -p android/app/src/main/assets/brands
-for name in apple android linux ubuntu debian raspberrypi fedora archlinux alpinelinux redhat centos nixos proxmox; do
+for name in apple android linux ubuntu debian raspberrypi fedora archlinux alpinelinux redhat centos nixos proxmox \
+  rockylinux almalinux linuxmint opensuse manjaro kalilinux popos gentoo; do
   cp "third_party/simple-icons/icons/$name.svg" android/app/src/main/assets/brands/
 done
 # About's own pictures, as the desktop's About page has them: the maker's
@@ -109,7 +112,9 @@ cp assets/icon/ThinkTerm.png android/app/src/main/assets/app_icon.png
 # the crates linked into the core for this target, the bundle's fonts and
 # icons, and the app's Java and Kotlin libraries (android/libraries.json).
 python3 ios/tools/gen-licenses.py android/app/src/main/assets/licenses.json "$TARGET" android/libraries.json
-cp assets/fonts/JetBrainsMono-Regular.ttf assets/fonts/FiraCode-Regular.ttf assets/fonts/SymbolsNerdFontMono-Regular.ttf android/app/src/main/assets/
+# The terminal's bold and italic text is drawn in these; Fira Code has
+# none, and the core makes its own from the regular face.
+cp assets/fonts/JetBrainsMono-Regular.ttf assets/fonts/JetBrainsMono-Bold.ttf assets/fonts/JetBrainsMono-Italic.ttf assets/fonts/JetBrainsMono-BoldItalic.ttf assets/fonts/FiraCode-Regular.ttf assets/fonts/SymbolsNerdFontMono-Regular.ttf android/app/src/main/assets/
 cp thinkterm-web/www/schemes.json ios/Resources/strings.json android/app/src/main/assets/
 # The probe sshd's throwaway key, for the emulator's "This Mac" entry:
 # a debug asset, so no release build carries it.

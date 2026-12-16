@@ -31,6 +31,7 @@ pub mod plugin_list;
 pub mod plugin_panel;
 pub mod plugins;
 pub mod raster;
+pub mod search;
 pub mod settings;
 pub mod sidebar;
 pub mod snippets;

@@ -3,8 +3,9 @@ import SwiftUI
 /// A terminal's sidebar: the same list Threads home is (`SpaceList`) --
 /// one Space, of any host, picked at its head or swiped to -- with the
 /// overview's row and the way back to Threads. On a phone held upright it
-/// is the drawer the screen slides off; on a wide screen it stays at the
-/// left. A thread or a Space of another host takes the terminal there.
+/// covers the screen, or is the drawer the screen slides off; on a wide
+/// screen it stays at the left. A thread or a Space of another host takes
+/// the terminal there.
 struct SidebarPanel: View {
     /// The terminal's session, whose Space the sidebar shows.
     let model: TerminalModel
@@ -13,6 +14,9 @@ struct SidebarPanel: View {
     var onEditHost: () -> Void
     var onSettings: () -> Void
     var onOverview: () -> Void
+    /// The Server Status of the computer whose Space is on show, by its
+    /// id and name: its row is under the overview's.
+    var onServerStatus: ((UUID, String) -> Void)? = nil
     /// Back to Threads.
     var onLeave: () -> Void
     /// Another host's terminal, for a thread or a Space of it picked here;
@@ -24,6 +28,9 @@ struct SidebarPanel: View {
     /// Someone sees it: a drawer shut under the screen makes no rows, and
     /// keeps its folds and search for when it opens.
     var live = true
+    /// It covers the whole screen (`TerminalScreen.covers`): a swipe to
+    /// the left takes it back, not to another Space.
+    var cover = false
 
     var body: some View {
         let own = model.host?.id ?? Sessions.probeId
@@ -37,10 +44,12 @@ struct SidebarPanel: View {
             onBack: onLeave,
             onEditHost: onEditHost,
             overview: (on: overviewOn, tap: onOverview),
+            serverStatus: onServerStatus,
             done: done,
             inFront: model,
             drawerOpen: drawerOpen,
-            live: live
+            live: live,
+            cover: cover
         )
     }
 }

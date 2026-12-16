@@ -18,7 +18,10 @@
 mod addresses;
 mod core;
 mod icons;
+mod install;
+mod key_export;
 mod link;
+mod monitor;
 pub mod painter;
 #[cfg(any(target_os = "ios", test))]
 mod performance;
@@ -29,7 +32,7 @@ mod security_key;
 mod ssh;
 mod tailnet;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -420,7 +423,7 @@ impl Default for Published {
 }
 
 /// The system's randomness, as ssh-key's generator wants it.
-struct SysRng(ring::rand::SystemRandom);
+pub(crate) struct SysRng(pub(crate) ring::rand::SystemRandom);
 
 impl rand_core::TryRng for SysRng {
     type Error = std::convert::Infallible;
@@ -491,6 +494,8 @@ pub struct Core {
     /// The cards the App puts on tabs and capsules: the built-in ones,
     /// then the connected host's.
     icons: std::sync::Arc<icons::Shown>,
+    /// The size of the frame last drawn on the surface (`drawn_size`).
+    drawn: std::sync::Arc<AtomicU64>,
 }
 
 fn chat_attachments(attachments: Vec<ChatAttachment>) -> Vec<thinkterm_agent_chat::Attachment> {
@@ -514,6 +519,7 @@ impl Core {
         let published = std::sync::Arc::new(Mutex::new(Published::default()));
         let views_read = std::sync::Arc::new(AtomicBool::new(false));
         let icons = std::sync::Arc::new(icons::Shown::new(icons::catalog()));
+        let drawn = std::sync::Arc::new(AtomicU64::new(0));
         let thread = std::thread::Builder::new()
             .name("thinkterm-core".into())
             .spawn({
@@ -521,7 +527,8 @@ impl Core {
                 let published = std::sync::Arc::clone(&published);
                 let views_read = std::sync::Arc::clone(&views_read);
                 let icons = std::sync::Arc::clone(&icons);
-                move || core::with_autorelease_pool(|| core::run(tx, rx, notify, published, views_read, icons))
+                let drawn = std::sync::Arc::clone(&drawn);
+                move || core::with_autorelease_pool(|| core::run(tx, rx, notify, published, views_read, icons, drawn))
             })
             .expect("spawning the core thread");
         std::sync::Arc::new(Self {
@@ -530,7 +537,19 @@ impl Core {
             published,
             views_read,
             icons,
+            drawn,
         })
+    }
+
+    /// The size of the frame last drawn on the surface, in pixels, as
+    /// `width << 32 | height`; 0 with none drawn since the surface came.
+    /// A view just resized holds the last frame until one of its new size
+    /// is drawn: an Android TextureView stretches it to the view meanwhile,
+    /// so the shell shows it at its own scale instead until this matches
+    /// the view. Stored once that frame is handed to the surface, so a
+    /// match means it is there to be shown. An atomic read, nothing more.
+    pub fn drawn_size(&self) -> u64 {
+        self.drawn.load(Ordering::Acquire)
     }
 
     /// Give the core a CAMetalLayer (`layer` is the unretained pointer) to
@@ -827,6 +846,28 @@ impl Core {
         let _ = self.tx.send(core::Cmd::CheckConnection);
     }
 
+    /// The server status page is on show: the host says what it is doing
+    /// every `interval` seconds (3, 5 or 7), published as "monitor"
+    /// (`monitor::Snapshot`), until `monitor_stop`. Read-only commands on
+    /// a channel beside the terminal's; nothing is installed on the host.
+    /// Asked again with another interval, the charts are kept.
+    pub fn monitor_start(&self, interval: u32) {
+        let _ = self.tx.send(core::Cmd::MonitorStart(interval));
+    }
+
+    /// The server status page is gone (or the app left the screen): its
+    /// channels close and nothing of what they said is kept.
+    pub fn monitor_stop(&self) {
+        let _ = self.tx.send(core::Cmd::MonitorStop);
+    }
+
+    /// The page's process list is on show (`on`), its busiest programs
+    /// whose names hold `query` (none: all), published as
+    /// "monitor_processes" (`monitor::Processes`); or it is not.
+    pub fn monitor_processes(&self, on: bool, query: String) {
+        let _ = self.tx.send(core::Cmd::MonitorProcesses { on, query });
+    }
+
     /// The host's key, pinned as `connect`'s `known_host`, was forgotten:
     /// the connection up now stays, and the dials it makes again by itself
     /// ask for the key the host has now (`on_host_key_required`) rather
@@ -885,8 +926,11 @@ impl Core {
     }
 
     /// One of the App's views as JSON: "tabs", "threads", "tree",
-    /// "sidebar", "navs", "status", "layout", "strings", or
-    /// "subtasks:<pane>" (every sub-task of the program in that pane),
+    /// "sidebar", "navs", "status", "layout", "strings",
+    /// "subtasks:<pane>" (every sub-task of the program in that pane), or
+    /// "tasks" (the background tasks of the chat on show, as its sheet
+    /// shows them; "null" without a chat), "task_agent:<index>:<run>" (one
+    /// agent of a run, as its own page shows it; "null" without it),
     /// made while the caller waits; "null" while there is no App. `views`
     /// does not wait.
     pub fn view(&self, name: String) -> String {
@@ -1139,6 +1183,66 @@ impl Core {
             return false;
         }
         ack.recv().unwrap_or(false)
+    }
+
+    /// Search the scrollback of the pane in front for `text`, in any case
+    /// unless `case_sensitive`: every match marked, the newest in view.
+    /// How it stands comes back as `on_published("search", ...)`. Empty
+    /// ends the search, its marks with it.
+    pub fn search(&self, text: String, case_sensitive: bool) {
+        let _ = self.tx.send(core::Cmd::Search { text, case_sensitive });
+    }
+
+    /// The next match up the scrollback (`older`) or down it, in view.
+    pub fn search_step(&self, older: bool) {
+        let _ = self.tx.send(core::Cmd::SearchStep { older });
+    }
+
+    /// Install ThinkTerm on the host last dialled, which has none
+    /// (`update` false), or bring the older one there to `version`, this
+    /// app's release: as the desktop does, asked first, the host checked,
+    /// the release's signed information and installer sent over a session
+    /// of its own, the running server handed over. How it goes comes back
+    /// as `on_published("host_install", ...)`: JSON (`install::Sheet`), or
+    /// empty once the sheet is closed. One under way is shown again.
+    pub fn host_install(&self, update: bool, version: String) {
+        let _ = self.tx.send(core::Cmd::InstallStart { update, version });
+    }
+
+    /// The answer to the install's question: go ahead (`go`), the release
+    /// fetched from `source` ("auto", "direct" or a mirror's host, as the
+    /// sheet lists them), an update handing the running server's sessions
+    /// over when `keep_sessions`; or not.
+    pub fn host_install_answer(&self, go: bool, source: String, keep_sessions: bool) {
+        let reply = if go {
+            install::Reply::Go { source: install::Source::from_name(&source), keep_sessions }
+        } else {
+            install::Reply::No
+        };
+        let _ = self.tx.send(core::Cmd::InstallReply(reply));
+    }
+
+    /// Installed, the old server still running: stop it, ending every
+    /// session in it (`restart`), or leave it.
+    pub fn host_install_restart(&self, restart: bool) {
+        let _ = self.tx.send(core::Cmd::InstallReply(install::Reply::Restart(restart)));
+    }
+
+    /// The install's sheet closed: a job that may still be stopped is.
+    pub fn host_install_close(&self) {
+        let _ = self.tx.send(core::Cmd::InstallClose);
+    }
+
+    /// The link under a point, in points, that a tap opens: a web page's
+    /// address, or one to mail a program wrote as a link, read across the
+    /// rows a wrap split it onto. Empty where there is none, and for a
+    /// `tap` where the program there has the mouse: the tap is its.
+    pub fn link_at(&self, x: f64, y: f64, tap: bool) -> String {
+        let (reply, ack) = mpsc::channel();
+        if self.tx.send(core::Cmd::LinkAt { x, y, tap, reply }).is_err() {
+            return String::new();
+        }
+        ack.recv().ok().flatten().unwrap_or_default()
     }
 
     /// Scroll at a point by `lines`; positive is back into history.

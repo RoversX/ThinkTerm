@@ -20,9 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -308,18 +305,19 @@ private fun HostListRow(
             }
             RowChevron()
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(tr("connect")) }, onClick = { menu = false; onOpen() })
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            AppMenuItem(text = { Text(tr("connect")) }, leadingIcon = { MenuIcon("link-2") }, onClick = { menu = false; onOpen() })
             if (session?.isConnected == true) {
-                DropdownMenuItem(text = { Text(tr("disconnect")) }, onClick = { menu = false; onDisconnect() })
+                AppMenuItem(text = { Text(tr("disconnect")) }, leadingIcon = { MenuIcon("power") }, onClick = { menu = false; onDisconnect() })
             }
-            DropdownMenuItem(text = { Text(tr("duplicate")) }, onClick = { menu = false; onDuplicate() })
+            AppMenuItem(text = { Text(tr("duplicate")) }, leadingIcon = { MenuIcon("copy") }, onClick = { menu = false; onDuplicate() })
             if (host.knownHost != null) {
-                DropdownMenuItem(text = { Text(tr("forgetkey")) }, onClick = { menu = false; onForgetKey() })
+                AppMenuItem(text = { Text(tr("forgetkey")) }, leadingIcon = { MenuIcon("key-round") }, onClick = { menu = false; onForgetKey() })
             }
-            HorizontalDivider()
-            DropdownMenuItem(
+            AppMenuDivider()
+            AppMenuItem(
                 text = { Text(tr("delete"), color = colors.destructive) },
+                leadingIcon = { MenuIcon("trash-2", tint = colors.destructive) },
                 onClick = { menu = false; onDelete() },
             )
         }
