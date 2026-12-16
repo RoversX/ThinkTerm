@@ -464,6 +464,9 @@ private fun SettingsSection(
                     )
                     SwitchRow(tr("c.background"), settings.keepSessionInBackground) { settings.keepSessionInBackground = it }
                 }
+                Group(footer = tr("c.quic.foot")) {
+                    SwitchRow(tr("c.quic"), settings.quic) { settings.quic = it }
+                }
                 Group(footer = tr("monitor.setting.foot")) {
                     SwitchRow(tr("monitor.setting"), settings.serverStatus) { settings.serverStatus = it }
                 }

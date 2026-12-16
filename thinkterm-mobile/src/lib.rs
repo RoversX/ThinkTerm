@@ -27,6 +27,7 @@ pub mod painter;
 mod performance;
 mod platform;
 mod qr;
+mod quic;
 mod repos;
 mod security_key;
 mod ssh;
@@ -658,6 +659,9 @@ impl Core {
                     remote_command,
                     keepalive_secs: keepalive_secs as u64,
                     jump,
+                    // As the app's setting says, once the core has it
+                    // (`core::State::connect`).
+                    quic: true,
                 },
                 font_paths,
                 size_pt,

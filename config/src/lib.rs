@@ -378,6 +378,15 @@ pub fn subscribe_to_config_reload<F>(subscriber: F) -> ConfigSubscription
 where
     F: Fn() -> bool + 'static + Send,
 {
+    subscribe_to_config_reload_with_config(move |_| subscriber())
+}
+
+/// Delivers the effective configuration for this specific reload, in order.
+/// The callback runs under the configuration lock and must not reacquire it.
+pub fn subscribe_to_config_reload_with_config<F>(subscriber: F) -> ConfigSubscription
+where
+    F: Fn(&Config) -> bool + 'static + Send,
+{
     ConfigSubscription(CONFIG.subscribe(subscriber))
 }
 
@@ -627,7 +636,7 @@ struct ConfigInner {
     warnings: Vec<String>,
     generation: usize,
     watcher: Option<notify::RecommendedWatcher>,
-    subscribers: HashMap<usize, Box<dyn Fn() -> bool + Send>>,
+    subscribers: HashMap<usize, Box<dyn Fn(&Config) -> bool + Send>>,
 }
 
 impl ConfigInner {
@@ -645,7 +654,7 @@ impl ConfigInner {
 
     fn subscribe<F>(&mut self, subscriber: F) -> usize
     where
-        F: Fn() -> bool + 'static + Send,
+        F: Fn(&Config) -> bool + 'static + Send,
     {
         static SUB_ID: AtomicUsize = AtomicUsize::new(0);
         let sub_id = SUB_ID.fetch_add(1, Ordering::Relaxed);
@@ -658,7 +667,8 @@ impl ConfigInner {
     }
 
     fn notify(&mut self) {
-        self.subscribers.retain(|_, notify| notify());
+        let config = &self.config;
+        self.subscribers.retain(|_, notify| notify(config));
     }
 
     fn watch_path(&mut self, path: PathBuf) {
@@ -888,7 +898,7 @@ impl Configuration {
     /// Subscribe to config reload events
     fn subscribe<F>(&self, subscriber: F) -> usize
     where
-        F: Fn() -> bool + 'static + Send,
+        F: Fn(&Config) -> bool + 'static + Send,
     {
         let mut inner = self.inner.lock().unwrap();
         inner.subscribe(subscriber)

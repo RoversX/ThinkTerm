@@ -34,3 +34,8 @@ ts_control = { version = "0.7.1", optional = true }
 
 [dev-dependencies]
 ts_netstack_smoltcp = { version = "0.7.1", features = ["tokio"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
+# QUIC as ThinkTerm sets it up, on two stacks' UDP and tokio's clock
+# (tests/quic_echo.rs).
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+thinkterm-quic.workspace = true

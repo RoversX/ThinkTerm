@@ -16,6 +16,7 @@ codec.workspace = true
 config.workspace = true
 filedescriptor.workspace = true
 futures.workspace = true
+hex = { workspace = true, features = ["alloc"] }
 lazy_static.workspace = true
 libc.workspace = true
 log.workspace = true
@@ -29,6 +30,7 @@ rangeset.workspace = true
 smol.workspace = true
 termwiz.workspace = true
 thinkterm-proto.workspace = true
+thinkterm-quic.workspace = true
 thinkterm-reverse-access = { path = "../thinkterm-reverse-access" }
 thinkterm-session.workspace = true
 thinkterm-update.workspace = true
@@ -41,7 +43,11 @@ wezterm-term = { workspace=true, features=["use_serde"] }
 wezterm-uds.workspace = true
 
 [dev-dependencies]
+# A stand-in for the tailnet node's datagrams (quic_way.rs).
+socket2.workspace = true
 tempfile.workspace = true
+russh = { version = "0.63.3", default-features = false, features = ["ring"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
 
 [target."cfg(unix)".dependencies]
 nix = { workspace = true, features = ["user"] }

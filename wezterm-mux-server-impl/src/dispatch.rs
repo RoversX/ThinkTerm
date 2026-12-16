@@ -76,6 +76,14 @@ where
     }
 }
 
+/// A stream of a client's QUIC connection (`crate::quic`): its wait keeps
+/// what it takes off the stream for the read that follows.
+impl ConnectionStream for thinkterm_quic::QuicStream {
+    fn wait_for_readable(&self) -> impl Future<Output = std::io::Result<()>> + Send + '_ {
+        self.readable()
+    }
+}
+
 /// Noticing a client that died without closing its socket.
 ///
 /// A socket only reports a peer that went away cleanly. A machine that
@@ -194,7 +202,10 @@ where
 {
     let local = match peer {
         ConnectionPeer::Local => LocalSocket::of(&stream),
-        ConnectionPeer::Tls | ConnectionPeer::Web(_) | ConnectionPeer::Share(_) => None,
+        ConnectionPeer::Tls
+        | ConnectionPeer::Quic
+        | ConnectionPeer::Web(_)
+        | ConnectionPeer::Share(_) => None,
     };
     let stream = smol::Async::new(stream)?;
     process_stream_on(stream, peer, local).await
@@ -323,7 +334,7 @@ async fn process_async_with_peer<S: ConnectionStream>(
     let revoked = match &peer {
         ConnectionPeer::Web(web) => Some(web.revoked.clone()),
         ConnectionPeer::Share(share) => Some(share.dropped.clone()),
-        ConnectionPeer::Local | ConnectionPeer::Tls => None,
+        ConnectionPeer::Local | ConnectionPeer::Tls | ConnectionPeer::Quic => None,
     };
     let withdrawn = match &peer {
         ConnectionPeer::Share(_) => "the viewer's share ended, or the viewer was removed",

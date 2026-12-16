@@ -72,6 +72,54 @@ fn running(pid: i32) -> bool {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
 }
 
+/// The log of the program that ran as `pid` in `home`, wherever in it the
+/// runtime folder is.
+fn log_of(home: &Path, pid: u32) -> String {
+    let name = format!("thinkterm-tailnet-log-{pid}.txt");
+    let mut dirs = vec![home.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|file| *file == *name) {
+                return std::fs::read_to_string(path).unwrap();
+            }
+        }
+    }
+    panic!("no {name} in {}", home.display());
+}
+
+/// Runs the program with the tailnet off, `log` in `THINKTERM_TAILNET_LOG`,
+/// and gives its log once it has ended.
+fn logged_while_off(log: Option<&str>) -> String {
+    let home = home();
+    let mut command = command(PROGRAM, home.path());
+    match log {
+        Some(log) => command.env("THINKTERM_TAILNET_LOG", log),
+        None => command.env_remove("THINKTERM_TAILNET_LOG"),
+    };
+    let mut program = command.spawn().unwrap();
+    let ended = ended_within(&mut program, Duration::from_secs(10));
+    assert!(ended.is_some_and(|status| status.success()), "{ended:?}");
+    log_of(home.path(), program.id())
+}
+
+#[test]
+fn its_log_keeps_its_own_info() {
+    let log = logged_while_off(None);
+    assert!(
+        log.contains("[INFO] thinkterm_tailnet: holding the tailnet's node"),
+        "{log}"
+    );
+}
+
+#[test]
+fn its_log_keeps_what_the_variable_says() {
+    let log = logged_while_off(Some("warn"));
+    assert!(!log.contains("[INFO]"), "{log}");
+}
+
 #[test]
 fn it_ends_while_the_tailnet_is_off() {
     let home = home();

@@ -4,6 +4,7 @@
 use crate::status::{Family, Peer, Status};
 use anyhow::{anyhow, bail, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -130,10 +131,59 @@ pub struct Shared {
     /// again by itself (its sign-in retry): the status says it is still
     /// getting in, this says why it is taking a while.
     problem: Mutex<Option<String>>,
+    /// The node's own addresses in the tailnet, as of its last netmap.
+    addresses: Mutex<Vec<IpAddr>>,
+    /// The SSH connections the node is handing to this machine's sshd, by
+    /// the loopback address each reaches sshd from, while sshd has it (see
+    /// `Shared::ssh_arrival`).
+    ssh_arrivals: Mutex<std::collections::HashMap<SocketAddr, SshArrival>>,
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
+/// Where one of the SSH connections the node hands to this machine's sshd
+/// came in: the node's own address it came to, and the peer's it came from.
+/// sshd sees a loopback client in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SshArrival {
+    pub at: SocketAddr,
+    pub from: SocketAddr,
+}
+
+/// An SSH connection handed to sshd, in `Shared::ssh_arrivals` while sshd
+/// has it.
+struct Arrived {
+    shared: Arc<Shared>,
+    here: SocketAddr,
+}
+
+impl Drop for Arrived {
+    fn drop(&mut self) {
+        self.shared.ssh_arrivals.lock().unwrap().remove(&self.here);
+    }
+}
+
+/// The ports a UDP socket bound through the node takes when any will do:
+/// the dynamic range, as the netstack's own connections take theirs.
+pub const DYNAMIC_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
+
 impl Shared {
+    fn new(changed: Box<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            state: Mutex::new((Status::Starting, vec![])),
+            device: Mutex::new(None),
+            domain: Mutex::new(None),
+            membership: Mutex::new(None),
+            listening: Mutex::new(std::collections::BTreeSet::new()),
+            stopped: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+            was_in: AtomicBool::new(false),
+            problem: Mutex::new(None),
+            addresses: Mutex::new(Vec::new()),
+            ssh_arrivals: Mutex::new(std::collections::HashMap::new()),
+            changed,
+        }
+    }
+
     /// Gives the node up, to be started anew in its place, and says so.
     fn give_up(&self, status: Status) {
         self.broken.store(true, Ordering::SeqCst);
@@ -336,7 +386,63 @@ impl Shared {
                 }
                 Err(anyhow!(err))
             }
-            Err(_) => bail!("no answer within {timeout:?}"),
+            // Rounded: `timeout` is often what is left of the asker's.
+            Err(_) => bail!("no answer within {timeout:.1?}"),
+        }
+    }
+
+    /// Which of the SSH connections the node hands to this machine's sshd
+    /// reaches sshd from `here`, the loopback address sshd sees as its
+    /// client's: where it came in. None for any other -- one that did not
+    /// come through the node, or has ended.
+    pub fn ssh_arrival(&self, here: SocketAddr) -> Option<SshArrival> {
+        self.ssh_arrivals.lock().unwrap().get(&here).copied()
+    }
+
+    /// Whether the node takes SSH in at `ip`, one of its own addresses
+    /// (`--serve-ssh`), its listener there bound.
+    pub fn serves_ssh_at(&self, ip: IpAddr) -> bool {
+        self.listening
+            .lock()
+            .unwrap()
+            .contains(&SocketAddr::new(ip, SSH_PORT))
+    }
+
+    /// The node's own address of the family `like` is of, once it knows it.
+    pub fn own_address_like(&self, like: IpAddr) -> Option<IpAddr> {
+        self.addresses
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv4() == like.is_ipv4())
+    }
+
+    /// Bind through the node. The stack keeps the port reserved until
+    /// it has reclaimed the underlying socket, even on cancellation.
+    /// Only an outgoing connection has a peer to expect replies from.
+    pub async fn udp_bind(
+        &self,
+        ip: IpAddr,
+        ports: RangeInclusive<u16>,
+        remote: Option<SocketAddr>,
+    ) -> Result<tailscale::netstack::UdpSocket> {
+        anyhow::ensure!(
+            self.addresses.lock().unwrap().contains(&ip),
+            "{ip} is not this machine's address in the tailnet"
+        );
+        let device = self
+            .device
+            .lock()
+            .unwrap()
+            .clone()
+            .context("the tailnet is not connected yet")?;
+        match device.udp_bind_in(ip, ports, remote).await {
+            Ok(socket) => Ok(socket),
+            Err(err) if err == tailscale::netstack::Error::no_local_port() => {
+                bail!("every UDP port asked for at {ip} is taken")
+            }
+            Err(err) => Err(self.library_failed(err.into())),
         }
     }
 }
@@ -479,18 +585,7 @@ impl Node {
             .enable_all()
             .build()
             .context("starting the tailnet's runtime")?;
-        let shared = Arc::new(Shared {
-            state: Mutex::new((Status::Starting, vec![])),
-            device: Mutex::new(None),
-            domain: Mutex::new(None),
-            membership: Mutex::new(None),
-            listening: Mutex::new(std::collections::BTreeSet::new()),
-            stopped: AtomicBool::new(false),
-            broken: AtomicBool::new(false),
-            was_in: AtomicBool::new(false),
-            problem: Mutex::new(None),
-            changed,
-        });
+        let shared = Arc::new(Shared::new(changed));
         watched(
             runtime.handle(),
             &shared,
@@ -752,6 +847,7 @@ async fn run(
                 }
                 *shared.domain.lock().unwrap() = this.tailnet.clone();
                 *shared.membership.lock().unwrap() = Some(membership);
+                *shared.addresses.lock().unwrap() = addresses.clone();
                 let mut peers: Vec<Peer> = nodes.iter().map(peer).collect();
                 peers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.fqdn.cmp(&b.fqdn)));
                 shared.set_peers(peers);
@@ -984,7 +1080,7 @@ async fn forward_to_this_machine(device: Arc<Device>, shared: Arc<Shared>, on: S
     loop {
         match listener.accept().await {
             Ok(stream) => {
-                tokio::spawn(hand_to_this_machine(stream, on.port()));
+                tokio::spawn(hand_in(Arc::clone(&shared), stream, on.port()));
             }
             // The netstack gone, nothing comes in again: the node is given
             // up rather than asked every second.
@@ -1036,7 +1132,32 @@ const ANSWER_IDLE: Duration = Duration::from_secs(60);
 /// Carries a connection that came in from the tailnet on `port` to the same
 /// port here, over loopback: IPv4's first, then IPv6's, so that a server
 /// listening on either one alone takes it. SSH's goes as it always went
-/// (see `bridge`), the others as `bridge_to_local` carries them.
+/// (see `bridge`), the others as `bridge_to_local` carries them. One to
+/// SSH's port is noted, while sshd has it, by the loopback address it
+/// reaches sshd from -- what sshd tells its session of the client -- for
+/// this machine's mux server to ask where it came in
+/// (`Shared::ssh_arrival`).
+async fn hand_in(shared: Arc<Shared>, stream: TcpStream, port: u16) {
+    let arrival = SshArrival {
+        at: stream.local_addr(),
+        from: stream.remote_addr(),
+    };
+    let here = connect_here(port, |addr| tokio::net::TcpStream::connect(addr)).await;
+    let _arrived = match &here {
+        Ok(local) if port == SSH_PORT => local.local_addr().ok().map(|here| {
+            shared.ssh_arrivals.lock().unwrap().insert(here, arrival);
+            Arrived {
+                shared: Arc::clone(&shared),
+                here,
+            }
+        }),
+        _ => None,
+    };
+    hand_over(stream, port, here).await
+}
+
+/// `hand_in` for a stream that is not the netstack's, noted nowhere.
+#[cfg(test)]
 async fn hand_to_this_machine(stream: impl AsyncRead + AsyncWrite, port: u16) {
     let here = connect_here(port, |addr| tokio::net::TcpStream::connect(addr)).await;
     hand_over(stream, port, here).await
@@ -1966,26 +2087,49 @@ mod tests {
         assert!(here.nodelay().unwrap());
     }
 
+    #[tokio::test]
+    async fn a_udp_port_is_one_no_socket_of_the_nodes_holds() {
+        use ts_netstack_smoltcp::{CreateSocket, HasChannel};
+
+        let (stack, _pipe) = ts_netstack_smoltcp::piped(Default::default());
+        let channel = stack.command_channel();
+        let task = stack.spawn_tokio();
+        let ip: IpAddr = "100.64.0.1".parse().unwrap();
+        let other: IpAddr = "100.64.0.2".parse().unwrap();
+        let bind = |ip, ports, offset| channel.udp_bind_in(ip, ports, offset, None);
+        let first = bind(ip, 60000..=60002, 0).await.unwrap();
+        assert_eq!(first.local_addr().port(), 60000);
+        let _other = bind(other, 60001..=60001, 0).await.unwrap();
+        let second = bind(ip, 60000..=60002, 0).await.unwrap();
+        assert_eq!(second.local_addr().port(), 60001);
+        let last = bind(ip, 60000..=60002, 0).await.unwrap();
+        assert_eq!(last.local_addr().port(), 60002);
+        assert!(bind(ip, 60000..=60002, 0).await.is_err());
+        assert!(bind(ip, 60000..=60002, u32::MAX).await.is_err());
+        drop(first);
+        // Start at the last port and wrap past the sockets still in use.
+        let reused = bind(ip, 60000..=60002, 2).await.unwrap();
+        assert_eq!(reused.local_addr().port(), 60000);
+        let low = bind(ip, 0..=65535, 0).await.unwrap();
+        assert_eq!(low.local_addr().port(), 1);
+        assert!(bind(ip, 0..=0, 0).await.is_err());
+        let high = bind(ip, 65535..=65535, u32::MAX).await.unwrap();
+        assert_eq!(high.local_addr().port(), 65535);
+        #[allow(clippy::reversed_empty_ranges)]
+        let none = 5..=4;
+        assert!(bind(ip, none, 0).await.is_err());
+        task.abort();
+    }
+
     /// Shared state with nothing running, and how often it said it changed.
     fn shared_counting() -> (Arc<Shared>, Arc<std::sync::atomic::AtomicUsize>) {
         let said = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let shared = Arc::new(Shared {
-            state: Mutex::new((Status::Starting, vec![])),
-            device: Mutex::new(None),
-            domain: Mutex::new(None),
-            membership: Mutex::new(None),
-            listening: Mutex::new(std::collections::BTreeSet::new()),
-            stopped: AtomicBool::new(false),
-            broken: AtomicBool::new(false),
-            was_in: AtomicBool::new(false),
-            problem: Mutex::new(None),
-            changed: Box::new({
-                let said = Arc::clone(&said);
-                move || {
-                    said.fetch_add(1, Ordering::SeqCst);
-                }
-            }),
-        });
+        let shared = Arc::new(Shared::new(Box::new({
+            let said = Arc::clone(&said);
+            move || {
+                said.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
         (shared, said)
     }
 

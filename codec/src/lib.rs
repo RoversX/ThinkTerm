@@ -1056,6 +1056,8 @@ pdu! {
     OpenFromStart: 150,
     ReadPaneFile: 151,
     ReadPaneFileResponse: 152,
+    GetQuicCreds: 153,
+    GetQuicCredsResponse: 154,
 }
 
 /// A folder to open and a program to run, as `thinkterm start` names them,
@@ -1259,6 +1261,38 @@ pub struct GetTlsCredsResponse {
     /// A client authentication certificate and private
     /// key, PEM encoded
     pub client_cert_pem: String,
+}
+
+/// Lets a QUIC client in: sent by `thinkterm cli quic-creds`, which a
+/// client runs over its SSH session, so only from this machine's own
+/// socket. Nothing in it or in the answer is secret: the client keeps its
+/// private key, the server its own.
+///
+/// Added without a new codec version: a server older than this answers it
+/// with an error, and the client goes on over SSH.
+#[derive(Deserialize, Serialize, PartialEq, Debug, Clone)]
+pub struct GetQuicCreds {
+    /// The client's public key, an Ed25519 SubjectPublicKeyInfo.
+    pub client_key: Vec<u8>,
+    /// The address on this machine the SSH connection arrived at: the
+    /// server listens for QUIC there, the client having reached it once.
+    pub address: String,
+    /// Where the SSH connection came from, as `ip:port`, as the SSH server
+    /// names it. One handed to sshd on loopback by the built-in tailnet's
+    /// node is listened for through the node, which says where it came in
+    /// (see the mux server's quic.rs). Empty when not known.
+    pub ssh_from: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug, Clone)]
+pub struct GetQuicCredsResponse {
+    /// The server's public key, the one the client accepts and no other.
+    pub server_key: Vec<u8>,
+    /// Where the server listens: a UDP port on `address`.
+    pub address: String,
+    pub port: u16,
+    /// How long the client's key stays admitted with no connection open.
+    pub idle_lifetime_secs: u64,
 }
 
 /// Mint a web token: the bearer credential a browser presents when it

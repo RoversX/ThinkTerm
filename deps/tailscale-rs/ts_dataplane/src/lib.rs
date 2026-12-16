@@ -20,6 +20,8 @@ pub mod async_tokio;
 pub mod overlay_router;
 mod packet_ident;
 mod tcp_pins;
+// ThinkTerm (udp replies)
+mod udp_flows;
 pub mod underlay_router;
 
 pub use packet_ident::{PacketIdent, PacketType};
@@ -39,6 +41,8 @@ pub enum Subsystem {
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     tcp_pins: tcp_pins::TcpPins,
+    // ThinkTerm (udp replies)
+    udp_flows: udp_flows::UdpFlows,
     /// Wireguard encryption/decryption.
     pub wireguard: Endpoint,
 
@@ -48,12 +52,12 @@ pub struct DataPlane {
     pub ur_out: underlay_router::outbound::Router,
 
     /// Inbound source filter.
-    pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
+    src_filter_in: Arc<ts_bart::Table<PeerId>>,
     /// Inbound overlay router.
     pub or_in: overlay_router::inbound::Router,
 
     /// The packet filter.
-    pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
+    packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
     /// Per-peer timestamps of last outgoing data packets.
     ///
@@ -75,6 +79,7 @@ impl DataPlane {
     pub fn new(my_key: NodeKeyPair) -> Self {
         DataPlane {
             tcp_pins: Default::default(),
+            udp_flows: Default::default(),
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
             ur_out: Default::default(),
@@ -88,6 +93,20 @@ impl DataPlane {
         }
     }
 
+    /// ThinkTerm (udp replies): after a policy change only a fresh send
+    /// from a live client socket can authorize replies under the new rules.
+    pub fn set_packet_filter(&mut self, filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>) {
+        self.udp_flows.invalidate();
+        self.packet_filter = filter;
+    }
+
+    /// ThinkTerm (udp replies): peer status updates rebuild this table
+    /// even if none of the addresses in use changed hands.
+    pub fn set_source_filter(&mut self, filter: Arc<ts_bart::Table<PeerId>>) {
+        self.udp_flows.retain_sources(&filter);
+        self.src_filter_in = filter;
+    }
+
     /// A tracker restart may reuse numeric peer IDs. Retire the old crypto
     /// state (including queued plaintext) before installing any replacements.
     pub fn retain_tcp_peers(
@@ -99,6 +118,7 @@ impl DataPlane {
             if keep(*id, &owner.stable_id, self.wireguard.peer_key(id_wg)) {
                 return true;
             }
+            self.udp_flows.forget_peer(*id);
             self.wireguard.remove_peer(id_wg);
             false
         });
@@ -112,6 +132,14 @@ impl DataPlane {
         stable_id: String,
         addresses: [std::net::IpAddr; 2],
     ) {
+        if self
+            .tcp_pins
+            .owners
+            .get(&peer)
+            .is_some_and(|old| old.stable_id != stable_id || old.addresses != addresses)
+        {
+            self.udp_flows.forget_peer(peer);
+        }
         self.tcp_pins.owners.insert(
             peer,
             tcp_pins::Owner {
@@ -168,6 +196,10 @@ impl DataPlane {
                 if packets.is_empty() {
                     return None;
                 }
+                // ThinkTerm (udp replies)
+                for packet in &packets {
+                    self.udp_flows.note_sent(packet.as_ref(), id, now);
+                }
                 self.active_peers.insert(id, now);
                 Self::pad_packets(&mut packets);
                 Some((ts_tunnel::PeerId(id.0), packets))
@@ -214,6 +246,7 @@ impl DataPlane {
         let ts_tunnel::RecvResult { to_local, to_peers } =
             self.wireguard.recv(Instant::now(), wireguard);
 
+        let now = Instant::now();
         let to_local = to_local
             .into_iter()
             .filter_map(
@@ -226,7 +259,7 @@ impl DataPlane {
                     }
                 },
             )
-            .map(|(peer_id, mut packets)| -> Vec<PacketMut> {
+            .map(|(peer_id, mut packets)| {
                 let _span = tracing::trace_span!(
                     "src_filter_inbound",
                     peer_id = ?peer_id,
@@ -249,18 +282,20 @@ impl DataPlane {
                     verdict && self.tcp_pins.allows(packet, Some(PeerId(peer_id.0)), false)
                 });
 
-                packets
+                (PeerId(peer_id.0), packets)
             })
-            .map(|mut v| {
+            .map(|(peer, mut v)| {
                 let _span =
                     tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
 
-                v.retain(|pkt| inbound_allowed(pkt.as_ref(), self.packet_filter.as_ref()));
+                v.retain(|pkt| {
+                    inbound_allowed(pkt.as_ref(), self.packet_filter.as_ref())
+                        // ThinkTerm (udp replies)
+                        || self.udp_flows.answers(pkt.as_ref(), peer, now)
+                });
 
                 v
             });
-
-        let now = Instant::now();
 
         let to_peers = to_peers
             .into_iter()

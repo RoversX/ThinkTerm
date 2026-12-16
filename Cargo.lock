@@ -5144,6 +5144,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru-slab"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
+
+[[package]]
 name = "lua-src"
 version = "547.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5600,6 +5606,7 @@ dependencies = [
  "thinkterm-agent-chat",
  "thinkterm-proto",
  "thinkterm-reverse-access",
+ "thinkterm-security-key",
  "thiserror 1.0.69",
  "toml 0.8.23",
  "url",
@@ -7257,6 +7264,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "quinn"
+version = "0.11.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
+dependencies = [
+ "async-io",
+ "bytes",
+ "cfg_aliases",
+ "futures-io",
+ "pin-project-lite",
+ "quinn-proto",
+ "quinn-udp",
+ "rustc-hash 2.1.4",
+ "rustls",
+ "smol",
+ "socket2 0.6.5",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "quinn-proto"
+version = "0.11.19"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "getrandom 0.4.4",
+ "lru-slab",
+ "rand 0.10.4",
+ "rand_pcg",
+ "ring",
+ "rustc-hash 2.1.4",
+ "rustls",
+ "rustls-pki-types",
+ "slab",
+ "thiserror 2.0.21",
+ "tinyvec",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "quinn-udp"
+version = "0.5.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
+dependencies = [
+ "cfg_aliases",
+ "libc",
+ "once_cell",
+ "socket2 0.6.5",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7364,6 +7429,15 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_pcg"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
+dependencies = [
+ "rand_core 0.10.1",
+]
 
 [[package]]
 name = "range-alloc"
@@ -8046,6 +8120,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -8059,6 +8134,7 @@ version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 dependencies = [
+ "web-time",
  "zeroize",
 ]
 
@@ -8831,8 +8907,6 @@ dependencies = [
 [[package]]
 name = "smoltcp"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",
@@ -9736,6 +9810,7 @@ dependencies = [
  "thinkterm-font-core",
  "thinkterm-font-web",
  "thinkterm-proto",
+ "thinkterm-quic",
  "thinkterm-render",
  "thinkterm-security-key",
  "thinkterm-session",
@@ -9855,6 +9930,22 @@ dependencies = [
  "url",
  "wezterm-dynamic 0.2.1",
  "wezterm-term",
+]
+
+[[package]]
+name = "thinkterm-quic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "event-listener",
+ "futures",
+ "log",
+ "quinn",
+ "rustix 1.1.6",
+ "rustls",
+ "smol",
+ "socket2 0.6.5",
 ]
 
 [[package]]
@@ -10027,9 +10118,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
+ "quinn",
  "serde",
  "serde_json",
  "tailscale",
+ "thinkterm-quic",
  "tokio",
  "ts_control",
  "ts_netstack_smoltcp",
@@ -10041,6 +10134,7 @@ name = "thinkterm-tailnet-node"
 version = "0.1.0"
 dependencies = [
  "config",
+ "env_filter",
  "libc",
  "log",
  "nix 0.29.0",
@@ -10563,6 +10657,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
@@ -12108,6 +12203,7 @@ dependencies = [
  "env-bootstrap",
  "filedescriptor 0.8.3",
  "futures",
+ "hex",
  "hostname",
  "humantime",
  "image",
@@ -12233,6 +12329,7 @@ dependencies = [
  "config",
  "filedescriptor 0.8.3",
  "futures",
+ "hex",
  "lazy_static",
  "libc",
  "log",
@@ -12244,14 +12341,18 @@ dependencies = [
  "portable-pty",
  "promise",
  "rangeset",
+ "russh",
  "smol",
+ "socket2 0.5.10",
  "tempfile",
  "termwiz 0.24.0",
  "thinkterm-proto",
+ "thinkterm-quic",
  "thinkterm-reverse-access",
  "thinkterm-session",
  "thinkterm-update",
  "thiserror 1.0.69",
+ "tokio",
  "umask",
  "url",
  "wezterm-dynamic 0.2.1",
@@ -12645,6 +12746,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "smol",
+ "socket2 0.5.10",
  "soketto",
  "tempfile",
  "termwiz 0.24.0",
@@ -12653,6 +12755,7 @@ dependencies = [
  "thinkterm-import",
  "thinkterm-plugin-channel",
  "thinkterm-proto",
+ "thinkterm-quic",
  "thinkterm-tab-icons",
  "thinkterm-update",
  "url",
@@ -12698,6 +12801,7 @@ dependencies = [
  "libc",
  "libssh-rs",
  "log",
+ "mio 0.8.11",
  "passfd",
  "portable-pty",
  "predicates",

@@ -17,6 +17,7 @@ use crate::status::Family;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr};
 #[cfg(all(feature = "node", unix))]
 use std::os::unix::net::UnixListener;
 #[cfg(unix)]
@@ -29,8 +30,8 @@ use wezterm_uds::UnixListener;
 use wezterm_uds::UnixStream;
 #[cfg(feature = "node")]
 use {
+    crate::datagrams,
     crate::node::{self, Shared},
-    std::net::SocketAddr,
     std::path::PathBuf,
     std::sync::Arc,
     tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -66,6 +67,51 @@ struct Request {
     timeout_ms: u64,
 }
 
+/// Asked of the node beside connections: the ways QUIC goes through it,
+/// each a line of JSON too. None is shaped as a `Request` is, so that a
+/// holder older than these turns one away -- it closes the socket without
+/// a word -- rather than take it for a connection to make.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Ask {
+    /// Datagrams between a port of this machine's own in the tailnet and
+    /// `ip:port`, which is to be the address, of its family, of the machine
+    /// `host` names there: a QUIC client's, to a server it signed in to
+    /// over SSH through the tailnet. Answered "datagrams" and the node's
+    /// address they go from, then carried as `thinkterm_quic::relay`
+    /// frames them; or "none" when the tailnet has no such machine at that
+    /// address.
+    DatagramsTo {
+        host: String,
+        ip: IpAddr,
+        port: u16,
+        timeout_ms: u64,
+    },
+    /// Datagrams to and from this machine's address `ip` in the tailnet,
+    /// at the first port free from `min_port` to `max_port`: a QUIC
+    /// server's, for clients that came in to this machine's sshd through
+    /// the node -- so only at an address it takes SSH in at. Answered as
+    /// `DatagramsTo` is.
+    DatagramsAt {
+        ip: IpAddr,
+        min_port: u16,
+        max_port: u16,
+    },
+    /// Where the SSH connection that reaches this machine's sshd from
+    /// `from` -- the loopback address sshd names as its client's -- came in
+    /// from the tailnet: "arrival", the node's address it came to and the
+    /// peer's it came from; or "none" for one that did not come through
+    /// the node.
+    SshArrival { from: SocketAddr },
+}
+
+/// What a line asked of the node asks for.
+#[cfg(feature = "node")]
+enum Wanted {
+    Connection(Request),
+    Other(Ask),
+}
+
 /// Gives a local socket the room SOCKET_BUFFER says. Best effort: one
 /// that keeps the system's default still works, only slower.
 #[cfg(unix)]
@@ -83,7 +129,7 @@ pub fn widen(socket: &impl std::os::windows::io::AsSocket) {
 }
 
 /// What asking the holder of the node came to.
-pub enum Asked {
+pub enum Asked<T = socket2::Socket> {
     /// Nobody listens at `path`: no process here holds a node.
     Nobody,
     /// The holder went without answering, as one does whose node is on its
@@ -91,7 +137,7 @@ pub enum Asked {
     Gone,
     /// A connection, why there is none, or None when `host` is none of its
     /// machines or the holder kept its answer past any wait it could have.
-    Answered(Option<Result<socket2::Socket>>),
+    Answered(Option<Result<T>>),
 }
 
 /// What reading the holder's answer came to.
@@ -132,23 +178,14 @@ pub fn ask_with(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Asked {
-    let Some(mut stream) = connect_within(path, CONNECT_WAIT) else {
-        return Asked::Nobody;
-    };
-    let Ok(mut line) = serde_json::to_vec(request) else {
-        return Asked::Answered(None);
-    };
-    line.push(b'\n');
-    // Closed before it read the request: it went without answering.
-    if stream.write_all(&line).is_err() {
-        return Asked::Gone;
-    }
-    let answer = match read_answer(&mut stream, timeout, cancelled) {
-        Ok(Answer::Line(answer)) => answer,
-        Ok(Answer::Gone) => return Asked::Gone,
-        // The selected network cannot connect.
-        Ok(Answer::Late) => return Asked::Answered(None),
-        Err(err) => return Asked::Answered(Some(Err(err))),
+    let (answer, stream) = match answer_to(
+        path,
+        request,
+        timeout.saturating_add(ANSWER_SLACK),
+        cancelled,
+    ) {
+        Ok(answered) => answered,
+        Err(asked) => return asked,
     };
     Asked::Answered(match answer.as_str() {
         "none" => None,
@@ -156,11 +193,121 @@ pub fn ask_with(
             widen(&stream);
             Some(into_socket(stream).context("taking over the connection"))
         }
-        answer => Some(Err(anyhow!(
-            "{}",
-            answer.strip_prefix("error: ").unwrap_or(answer)
-        ))),
+        answer => Some(Err(refusal(answer))),
     })
+}
+
+/// Datagrams through the node of the process listening at `path`, as `ask`
+/// says (`Ask::DatagramsTo` or `Ask::DatagramsAt`), with `timeout` for the
+/// node to find the machine: the stream that carries them and the node's
+/// address they go from.
+pub(crate) fn ask_datagrams(
+    path: &Path,
+    ask: &Ask,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Asked<(socket2::Socket, SocketAddr)> {
+    let (answer, stream) = match answer_to(path, ask, timeout, cancelled) {
+        Ok(answered) => answered,
+        Err(asked) => return asked,
+    };
+    Asked::Answered(match answer.as_str() {
+        "none" => None,
+        answer => Some(match answer.strip_prefix("datagrams ") {
+            Some(at) => match at.parse::<SocketAddr>() {
+                Ok(at) => {
+                    widen(&stream);
+                    into_socket(stream)
+                        .map(|socket| (socket, at))
+                        .context("taking over the datagrams")
+                }
+                Err(_) => Err(anyhow!("the tailnet's node gave no answer it could read")),
+            },
+            None => Err(refusal(answer)),
+        }),
+    })
+}
+
+/// Where the SSH connection that reaches this machine's sshd from `from`
+/// came in from the tailnet, as the node of the process listening at
+/// `path` says (`Ask::SshArrival`): the node's address it came to and the
+/// peer's it came from.
+pub(crate) fn ask_ssh_arrival(
+    path: &Path,
+    from: SocketAddr,
+    timeout: Duration,
+) -> Asked<(SocketAddr, SocketAddr)> {
+    let ask = Ask::SshArrival { from };
+    let (answer, _stream) =
+        match answer_to(path, &ask, timeout.saturating_add(ANSWER_SLACK), &|| false) {
+            Ok(answered) => answered,
+            Err(asked) => return asked,
+        };
+    Asked::Answered(match answer.as_str() {
+        "none" => None,
+        answer => Some(arrival_of(answer)),
+    })
+}
+
+/// An "arrival" answer's two addresses.
+fn arrival_of(answer: &str) -> Result<(SocketAddr, SocketAddr)> {
+    let Some(addresses) = answer.strip_prefix("arrival ") else {
+        return Err(refusal(answer));
+    };
+    match addresses.split(' ').collect::<Vec<_>>()[..] {
+        [at, from] => Ok((at.parse()?, from.parse()?)),
+        _ => bail!("the tailnet's node gave no answer it could read"),
+    }
+}
+
+/// Why the holder said there is none, as it said it.
+fn refusal(answer: &str) -> anyhow::Error {
+    anyhow!("{}", answer.strip_prefix("error: ").unwrap_or(answer))
+}
+
+/// The holder's answer to `request`, and the stream it came on, unless it
+/// gave none: then what that came to (see `Asked`).
+fn answer_to<T>(
+    path: &Path,
+    request: &impl Serialize,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<(String, UnixStream), Asked<T>> {
+    // Datagrams share one dial budget with QUIC. Never restart it after
+    // connecting, writing the request or receiving part of a reply.
+    let deadline = Instant::now().checked_add(timeout);
+    if timeout.is_zero() || cancelled() {
+        return Err(Asked::Answered(None));
+    }
+    let Some(mut stream) = connect_within(path, timeout.min(CONNECT_WAIT)) else {
+        return Err(Asked::Nobody);
+    };
+    let Ok(mut line) = serde_json::to_vec(request) else {
+        return Err(Asked::Answered(None));
+    };
+    line.push(b'\n');
+    let socket = socket2::SockRef::from(&stream);
+    if let Some(deadline) = deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || socket.set_write_timeout(Some(left)).is_err() {
+            return Err(Asked::Answered(None));
+        }
+    }
+    // Closed before it read the request: it went without answering.
+    if stream.write_all(&line).is_err()
+        || socket2::SockRef::from(&stream)
+            .set_write_timeout(None)
+            .is_err()
+    {
+        return Err(Asked::Gone);
+    }
+    match read_answer(&mut stream, deadline, cancelled) {
+        Ok(Answer::Line(answer)) => Ok((answer, stream)),
+        Ok(Answer::Gone) => Err(Asked::Gone),
+        // The selected network cannot connect.
+        Ok(Answer::Late) => Err(Asked::Answered(None)),
+        Err(err) => Err(Asked::Answered(Some(Err(err)))),
+    }
 }
 
 /// A stream to the socket at `path`, if something listens there and takes
@@ -203,19 +350,25 @@ fn into_socket(stream: UnixStream) -> std::io::Result<socket2::Socket> {
 /// connection's own.
 fn read_answer(
     stream: &mut UnixStream,
-    timeout: Duration,
+    deadline: Option<Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Answer> {
-    if !look_while_reading(stream) {
-        return Ok(Answer::Gone);
-    }
-    // The holder waits for its node to get in and for the other machine
-    // within `timeout`.
-    let deadline = Instant::now().checked_add(timeout.saturating_add(ANSWER_SLACK));
     let mut line = Vec::new();
+    let mut previous_wait = None;
     loop {
+        let wait = deadline.map_or(LOOK, |end| {
+            end.saturating_duration_since(Instant::now()).min(LOOK)
+        });
+        if wait.is_zero() {
+            log::warn!("tailnet: the process holding the node did not answer");
+            return Ok(Answer::Late);
+        }
+        if previous_wait != Some(wait) && !look_while_reading(stream, wait) {
+            return Ok(Answer::Gone);
+        }
+        previous_wait = Some(wait);
         let mut byte = [0u8; 1];
-        match read_byte(stream, &mut byte) {
+        match read_byte(stream, &mut byte, wait) {
             Ok(0) => return Ok(Answer::Gone),
             Ok(_) if byte[0] == b'\n' => {
                 return Ok(Answer::Line(String::from_utf8_lossy(&line).into_owned()))
@@ -231,11 +384,6 @@ fn read_answer(
                 if cancelled() {
                     bail!("the session was closed while connecting");
                 }
-                // The caller turns an unanswered request into a failure.
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    log::warn!("tailnet: the process holding the node did not answer");
-                    return Ok(Answer::Late);
-                }
             }
             Err(_) => return Ok(Answer::Gone),
         }
@@ -246,20 +394,23 @@ fn read_answer(
 /// whether its session was closed. False when the connection has already
 /// gone: macOS sets no timeout on a connection whose other end has closed.
 #[cfg(unix)]
-fn look_while_reading(stream: &UnixStream) -> bool {
-    stream.set_read_timeout(Some(LOOK)).is_ok()
+fn look_while_reading(stream: &UnixStream, wait: Duration) -> bool {
+    stream.set_read_timeout(Some(wait)).is_ok()
 }
 
 /// On Windows the wait is the one in `read_byte`.
 #[cfg(windows)]
-fn look_while_reading(stream: &UnixStream) -> bool {
-    let _ = stream;
+fn look_while_reading(_stream: &UnixStream, _wait: Duration) -> bool {
     true
 }
 
 /// A byte of the answer, or TimedOut once LOOK has passed without one.
 #[cfg(unix)]
-fn read_byte(stream: &mut UnixStream, byte: &mut [u8; 1]) -> std::io::Result<usize> {
+fn read_byte(
+    stream: &mut UnixStream,
+    byte: &mut [u8; 1],
+    _wait: Duration,
+) -> std::io::Result<usize> {
     stream.read(byte)
 }
 
@@ -267,14 +418,18 @@ fn read_byte(stream: &mut UnixStream, byte: &mut [u8; 1]) -> std::io::Result<usi
 /// indeterminate state", and this one carries on after it; so the wait is
 /// for something to read, and the read only comes after that.
 #[cfg(windows)]
-fn read_byte(stream: &mut UnixStream, byte: &mut [u8; 1]) -> std::io::Result<usize> {
+fn read_byte(
+    stream: &mut UnixStream,
+    byte: &mut [u8; 1],
+    wait: Duration,
+) -> std::io::Result<usize> {
     use std::os::windows::io::AsRawSocket;
     let mut wanted = [filedescriptor::pollfd {
         fd: stream.as_raw_socket() as _,
         events: filedescriptor::POLLIN,
         revents: 0,
     }];
-    match filedescriptor::poll(&mut wanted, Some(LOOK)) {
+    match filedescriptor::poll(&mut wanted, Some(wait)) {
         Ok(0) => Err(ErrorKind::TimedOut.into()),
         // Something to read, the end of the connection or an error: the
         // read says which.
@@ -408,11 +563,110 @@ impl Local for tokio_util::compat::Compat<async_io::Async<wezterm_uds::UnixStrea
 
 #[cfg(feature = "node")]
 async fn answer(shared: Arc<Shared>, mut stream: impl Local) {
-    let Ok(Ok(request)) =
+    let Ok(Ok(wanted)) =
         tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream)).await
     else {
         return;
     };
+    match wanted {
+        Wanted::Connection(request) => connect(shared, stream, request).await,
+        Wanted::Other(Ask::SshArrival { from }) => {
+            // On its way out, it answers nothing: the node in its place
+            // may know.
+            if shared.is_going() {
+                return;
+            }
+            let line = match shared.ssh_arrival(from) {
+                Some(arrival) => format!("arrival {} {}\n", arrival.at, arrival.from),
+                None => "none\n".to_string(),
+            };
+            let _ = stream.write_all(line.as_bytes()).await;
+        }
+        Wanted::Other(Ask::DatagramsTo {
+            host,
+            ip,
+            port,
+            timeout_ms,
+        }) => {
+            let to = SocketAddr::new(ip, port);
+            let timeout = Duration::from_millis(timeout_ms);
+            // The machine `host` names, at its address of the family `ip`
+            // is of: `ip` itself, or nothing goes.
+            let family = if ip.is_ipv4() { Family::V4 } else { Family::V6 };
+            let resolved = {
+                let shared = Arc::clone(&shared);
+                tokio::task::spawn_blocking(move || {
+                    shared.resolve(&host, family, node::starting_wait(timeout), &|| false)
+                })
+                .await
+            };
+            match resolved {
+                Ok(Some(found)) if found == ip => {}
+                Ok(_) if shared.is_going() => return,
+                Ok(_) => {
+                    let _ = stream.write_all(b"none\n").await;
+                    return;
+                }
+                Err(_) => return,
+            }
+            let bound = match shared.own_address_like(ip) {
+                Some(own) => shared.udp_bind(own, node::DYNAMIC_PORTS, Some(to)).await,
+                None => Err(anyhow!(
+                    "this machine has no IPv{} address in the tailnet",
+                    if ip.is_ipv4() { 4 } else { 6 }
+                )),
+            };
+            carry_datagrams(&shared, stream, bound, Some(to)).await;
+        }
+        Wanted::Other(Ask::DatagramsAt {
+            ip,
+            min_port,
+            max_port,
+        }) => {
+            // For the clients that came in to sshd through the node: only
+            // at an address it takes SSH in at.
+            let bound = if shared.serves_ssh_at(ip) {
+                shared.udp_bind(ip, min_port..=max_port, None).await
+            } else {
+                Err(anyhow!(
+                    "this machine takes no SSH in at {ip} through the tailnet"
+                ))
+            };
+            carry_datagrams(&shared, stream, bound, None).await;
+        }
+    }
+}
+
+/// Says where the datagrams of `bound` go from, then carries them (see
+/// `datagrams::carry`), to and from `only` when it is given; or says why
+/// there are none.
+#[cfg(feature = "node")]
+async fn carry_datagrams(
+    shared: &Shared,
+    mut stream: impl Local,
+    bound: Result<datagrams::UdpSocket>,
+    only: Option<SocketAddr>,
+) {
+    match bound {
+        Ok(socket) => {
+            let line = format!("datagrams {}\n", socket.local_addr());
+            if stream.write_all(line.as_bytes()).await.is_ok() {
+                stream.make_room();
+                datagrams::carry(socket, stream, only).await;
+            }
+        }
+        Err(_) if shared.is_going() => {}
+        Err(err) => {
+            let line = format!("error: {}\n", format!("{err:#}").replace('\n', " "));
+            let _ = stream.write_all(line.as_bytes()).await;
+        }
+    }
+}
+
+/// Answers a connection asked for: through the node, then carried until
+/// either end closes.
+#[cfg(feature = "node")]
+async fn connect(shared: Arc<Shared>, mut stream: impl Local, request: Request) {
     let timeout = Duration::from_millis(request.timeout_ms);
     let started = std::time::Instant::now();
     let resolved = {
@@ -476,7 +730,7 @@ async fn refuse(mut stream: impl Local) {
 }
 
 #[cfg(feature = "node")]
-async fn read_request(stream: &mut impl Local) -> Result<Request> {
+async fn read_request(stream: &mut impl Local) -> Result<Wanted> {
     let mut line = Vec::new();
     loop {
         match stream.read_u8().await? {
@@ -485,7 +739,17 @@ async fn read_request(stream: &mut impl Local) -> Result<Request> {
             byte => line.push(byte),
         }
     }
-    Ok(serde_json::from_slice(&line)?)
+    wanted(&line)
+}
+
+/// What a line asked of the node asks for: a connection, as every process
+/// asked before there was anything else, or one of the others.
+#[cfg(feature = "node")]
+fn wanted(line: &[u8]) -> Result<Wanted> {
+    if let Ok(request) = serde_json::from_slice(line) {
+        return Ok(Wanted::Connection(request));
+    }
+    Ok(Wanted::Other(serde_json::from_slice(line)?))
 }
 
 #[cfg(test)]
@@ -621,6 +885,157 @@ mod tests {
             ),
             Asked::Nobody
         ));
+    }
+
+    /// A holder that answers the one request it gets with `answer`, then
+    /// echoes whatever comes after; and the line it was asked.
+    fn holder_of_asks(
+        answer: &'static str,
+    ) -> (tempfile::TempDir, PathBuf, std::thread::JoinHandle<Vec<u8>>) {
+        let dir = socket_dir();
+        let path = dir.path().join("tailnet.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+                line.push(byte[0]);
+            }
+            stream.write_all(answer.as_bytes()).unwrap();
+            let mut rest = [0u8; 4];
+            if stream.read_exact(&mut rest).is_ok() {
+                stream.write_all(&rest).unwrap();
+            }
+            line
+        });
+        (dir, path, served)
+    }
+
+    fn datagrams_to() -> Ask {
+        Ask::DatagramsTo {
+            host: "server-a".into(),
+            ip: "100.64.0.2".parse().unwrap(),
+            port: 60000,
+            timeout_ms: 4000,
+        }
+    }
+
+    /// A holder from before there were datagrams reads every line as a
+    /// connection to make: it is to find none in one of these.
+    #[test]
+    fn what_else_is_asked_is_never_taken_for_a_connection() {
+        for ask in [
+            datagrams_to(),
+            Ask::DatagramsAt {
+                ip: "100.64.0.2".parse().unwrap(),
+                min_port: 60000,
+                max_port: 61000,
+            },
+            Ask::SshArrival {
+                from: "127.0.0.1:40000".parse().unwrap(),
+            },
+        ] {
+            let line = serde_json::to_vec(&ask).unwrap();
+            assert!(serde_json::from_slice::<Request>(&line).is_err());
+            assert_eq!(serde_json::from_slice::<Ask>(&line).unwrap(), ask);
+        }
+    }
+
+    #[cfg(feature = "node")]
+    #[test]
+    fn a_line_asks_for_a_connection_as_it_always_did_or_for_one_of_the_others() {
+        let connection = br#"{"host":"server-a","port":22,"timeout_ms":5000}"#;
+        assert!(matches!(wanted(connection), Ok(Wanted::Connection(_))));
+        let ask = serde_json::to_vec(&datagrams_to()).unwrap();
+        assert!(matches!(
+            wanted(&ask),
+            Ok(Wanted::Other(Ask::DatagramsTo { .. }))
+        ));
+        assert!(wanted(br#"{"datagrams_to":{}}"#).is_err());
+        assert!(wanted(b"hello").is_err());
+    }
+
+    #[test]
+    fn a_silent_datagram_holder_cannot_extend_the_dial_deadline() {
+        let (_dir, path, served) = holder_of_asks("");
+        let start = Instant::now();
+        let timeout = Duration::from_millis(125);
+        let reply = ask_datagrams(&path, &datagrams_to(), timeout, &|| false);
+        let elapsed = start.elapsed();
+        assert!(matches!(reply, Asked::Answered(None)));
+        served.join().unwrap();
+        assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
+    }
+
+    #[test]
+    fn datagrams_come_with_the_address_they_go_from() {
+        let (_dir, path, served) = holder_of_asks("datagrams 100.64.0.1:50123\n");
+        let (socket, at) =
+            match ask_datagrams(&path, &datagrams_to(), Duration::from_secs(5), &|| false) {
+                Asked::Answered(Some(Ok(answered))) => answered,
+                Asked::Answered(Some(Err(err))) => panic!("no datagrams: {err:#}"),
+                _ => panic!("no answer"),
+            };
+        assert_eq!(at, "100.64.0.1:50123".parse::<SocketAddr>().unwrap());
+        // The stream carries on after the answer.
+        let mut stream = stream_of(socket);
+        stream.write_all(b"ping").unwrap();
+        let mut echoed = [0u8; 4];
+        stream.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"ping");
+        let asked: Ask = serde_json::from_slice(&served.join().unwrap()).unwrap();
+        assert_eq!(asked, datagrams_to());
+    }
+
+    #[test]
+    fn datagrams_the_node_cannot_give_are_none_or_say_why() {
+        let (_dir, path, served) = holder_of_asks("none\n");
+        assert!(matches!(
+            ask_datagrams(&path, &datagrams_to(), Duration::from_secs(5), &|| false),
+            Asked::Answered(None)
+        ));
+        served.join().unwrap();
+        let (_dir, path, served) =
+            holder_of_asks("error: every UDP port asked for at 100.64.0.2 is taken\n");
+        match ask_datagrams(&path, &datagrams_to(), Duration::from_secs(5), &|| false) {
+            Asked::Answered(Some(Err(err))) => assert_eq!(
+                err.to_string(),
+                "every UDP port asked for at 100.64.0.2 is taken"
+            ),
+            _ => panic!("no reason given"),
+        }
+        served.join().unwrap();
+        let (_dir, path, served) = holder_of_asks("datagrams somewhere\n");
+        assert!(matches!(
+            ask_datagrams(&path, &datagrams_to(), Duration::from_secs(5), &|| false),
+            Asked::Answered(Some(Err(_)))
+        ));
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn an_ssh_arrival_is_where_it_came_to_and_from() {
+        let from: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let (_dir, path, served) = holder_of_asks("arrival 100.64.0.2:22 100.64.0.1:51234\n");
+        match ask_ssh_arrival(&path, from, Duration::from_secs(5)) {
+            Asked::Answered(Some(Ok((at, came_from)))) => {
+                assert_eq!(at, "100.64.0.2:22".parse().unwrap());
+                assert_eq!(came_from, "100.64.0.1:51234".parse().unwrap());
+            }
+            _ => panic!("no arrival"),
+        }
+        let asked: Ask = serde_json::from_slice(&served.join().unwrap()).unwrap();
+        assert_eq!(asked, Ask::SshArrival { from });
+
+        let (_dir, path, served) = holder_of_asks("none\n");
+        assert!(matches!(
+            ask_ssh_arrival(&path, from, Duration::from_secs(5)),
+            Asked::Answered(None)
+        ));
+        served.join().unwrap();
+        assert!(arrival_of("arrival 100.64.0.2:22").is_err());
+        assert!(arrival_of("arrival 100.64.0.2:22 here").is_err());
     }
 
     /// An answer slower than a look still arrives whole: on Windows the

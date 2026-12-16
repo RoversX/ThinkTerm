@@ -1,7 +1,7 @@
 //! Shared SSH host catalog and mux-domain translation.
 
 use anyhow::{Context, Result};
-use config::{SshDomain, SshJumpHost, SshMultiplexing};
+use config::{SshDomain, SshJumpHost, SshMultiplexing, SshQuic};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -167,6 +167,11 @@ pub struct SshHostSpec {
     /// Connect.
     #[serde(default)]
     pub files_auto_connect: bool,
+    /// Whether a ThinkTerm Connect host's connection moves to QUIC once
+    /// signed in over SSH, when the host offers it
+    /// (`config::SshQuic::Auto`); off, it stays on SSH.
+    #[serde(default = "default_true")]
+    pub quic: bool,
     /// The kind of machine it is, as picked; none shows the plain server.
     #[serde(
         default,
@@ -327,6 +332,7 @@ pub fn parse_system_ssh_config(content: &str) -> Vec<SshHostEntry> {
                     shell_integration_unsupported: None,
                     shell_integration_failure: None,
                     files_auto_connect: false,
+                    quic: true,
                     icon: None,
                     jump_host: None,
                     from_ssh_config: true,
@@ -531,6 +537,11 @@ pub fn build_ssh_domain(spec: &SshHostSpec) -> SshDomain {
         ssh_option,
         local_echo_threshold_ms: config::default_local_echo_threshold_ms(),
         timeout: config::default_read_timeout(),
+        quic: if spec.quic {
+            SshQuic::Auto
+        } else {
+            SshQuic::Off
+        },
         ..Default::default()
     }
 }
@@ -970,6 +981,7 @@ mod tests {
             shell_integration_unsupported: None,
             shell_integration_failure: None,
             files_auto_connect: false,
+            quic: true,
             icon: None,
             jump_host: None,
             from_ssh_config: false,

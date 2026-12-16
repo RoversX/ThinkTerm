@@ -18,6 +18,7 @@ pub mod open_from_start;
 pub mod pki;
 mod plugin_relay;
 pub mod privacy;
+pub mod quic;
 mod private_file;
 mod project_repos;
 mod sent_images;

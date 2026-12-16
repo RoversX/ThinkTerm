@@ -1660,6 +1660,24 @@ impl Monitor {
         }
     }
 
+    /// The SSH session beside QUIC was signed in to again: a run that
+    /// failed, as one does that went quiet with the session before, opens
+    /// on it. The rest go on as they are.
+    pub fn side_back(&mut self, link: &SshLink, notify: &dyn Notify) {
+        if self.stats.as_ref().is_some_and(|run| run.state == "failed") {
+            let generation = self.next_generation();
+            if let Some(run) = self.stats.as_mut() {
+                run.generation = generation;
+                run.stats.restarted();
+            }
+            self.open_stats(Some(link));
+            self.publish(notify);
+        }
+        if let Some(query) = self.processes.as_ref().filter(|run| run.state == "failed").map(|run| run.query.clone()) {
+            self.processes(true, &query, Some(link), notify);
+        }
+    }
+
     /// The connection went: the page says so, and keeps what it shows.
     pub fn disconnected(&mut self, notify: &dyn Notify) {
         if let Some(run) = self.stats.as_mut().filter(|run| run.state != "unsupported") {
@@ -2268,6 +2286,44 @@ mod tests {
         // Gone with the page.
         monitor.stop(Some(&link));
         assert!(monitor.processes.is_none());
+    }
+
+    #[test]
+    fn a_run_that_failed_opens_again_once_the_session_beside_quic_is_back() {
+        let told = Arc::new(Told::default());
+        let (link, mut rx) = crate::link::test_link_open();
+        let mut monitor = Monitor::default();
+        monitor.start(5, Some(&link), &told);
+        monitor.processes(true, "sshd", Some(&link), &told);
+        let asked = opened(&mut rx);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        let (stats, processes) = (asked[0].0, asked[1].0);
+        monitor.lines(stats, LINUX_INFO.lines().map(str::to_string).collect(), &told);
+        monitor.lines(stats, linux_sample(1.0, 1, 1, 1, 1, 1, false).lines().map(str::to_string).collect(), &told);
+        assert_eq!(told.last("monitor")["state"], "live");
+
+        // The process list went quiet with the session before: it opens
+        // again on the next, and the stats that go on are left alone.
+        monitor.ended(processes, "the host did not finish a monitor sample in time".into(), &told);
+        assert_eq!(told.last("monitor_processes")["state"], "failed");
+        monitor.side_back(&link, &told);
+        let again: Vec<_> = opened(&mut rx).into_iter().filter(|(_, c)| c != "close").collect();
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert!(again[0].1.ends_with(" sh 5 12 'sshd'"), "{again:?}");
+        assert_eq!(told.last("monitor_processes")["state"], "starting");
+        assert_eq!(told.last("monitor")["state"], "live");
+
+        // The stats too, once they failed.
+        monitor.ended(stats, "the host ended the server status".into(), &told);
+        monitor.side_back(&link, &told);
+        let again: Vec<_> = opened(&mut rx).into_iter().filter(|(_, c)| c != "close").collect();
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert!(again[0].1.ends_with(" sh 5 12"), "{again:?}");
+        assert_eq!(told.last("monitor")["state"], "starting");
+
+        // Nothing failed: nothing opens.
+        monitor.side_back(&link, &told);
+        assert!(opened(&mut rx).is_empty());
     }
 
     /// The scripts themselves, on this machine.

@@ -121,8 +121,137 @@ pub struct SshDomain {
 
     #[dynamic(default)]
     pub assume_shell: Shell,
+
+    /// Whether the mux connection may move to QUIC once signed in over
+    /// SSH. See [`SshQuic`].
+    #[dynamic(default)]
+    pub quic: SshQuic,
 }
 impl_lua_conversion_dynamic!(SshDomain);
+
+/// How an SSH domain's mux connection travels.
+///
+/// QUIC carries the same connection over UDP: a lost packet holds up less,
+/// a network that changes under the laptop does not end it, and coming
+/// back after a drop takes a couple of round trips rather than a new SSH
+/// sign-in. SSH still decides who gets in; see `docs/thinkterm/quic.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromDynamic, ToDynamic)]
+pub enum SshQuic {
+    /// Signed in over SSH, the connection moves to QUIC when the host's
+    /// ThinkTerm offers it and the host is reached directly (no proxy or
+    /// jump host on the way). When QUIC does not get through, it stays on
+    /// SSH, and QUIC is not tried again for a while.
+    Auto,
+    /// SSH only.
+    Off,
+}
+
+impl Default for SshQuic {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// QUIC for clients that reach this machine over SSH: a client signed in
+/// over SSH asks the mux server, through `thinkterm cli quic-creds`, to let
+/// it in, and the server then listens on a UDP port at the address the SSH
+/// connection arrived at. Read again on every config reload: turned off,
+/// QUIC stops; with other ports, a listener on a port outside them closes,
+/// and its clients come back through SSH to one inside them.
+#[derive(Debug, Clone, PartialEq, Eq, FromDynamic, ToDynamic)]
+pub struct QuicServer {
+    /// Off, no client is let in, and turning it off closes the QUIC
+    /// connections already open; their clients go back to SSH.
+    #[dynamic(default = "default_true")]
+    pub enabled: bool,
+
+    /// The UDP ports to listen on: the first one free.
+    #[dynamic(default = "default_quic_min_port")]
+    pub min_port: u16,
+    #[dynamic(default = "default_quic_max_port")]
+    pub max_port: u16,
+
+    /// Whether the server also listens through the built-in tailnet's
+    /// node, for the clients whose SSH connection came in through it
+    /// (`thinkterm tailnet up --serve-ssh`), at this machine's address in
+    /// the tailnet. Turned off, what listens there closes, and its clients
+    /// go back to SSH, through the tailnet as before.
+    #[dynamic(default = "default_true")]
+    pub over_tailnet: bool,
+}
+impl_lua_conversion_dynamic!(QuicServer);
+
+impl QuicServer {
+    pub fn validate_ports(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.min_port != 0 && self.min_port <= self.max_port,
+            "quic_server ports must satisfy 1 <= min_port <= max_port (got {}..={})",
+            self.min_port,
+            self.max_port
+        );
+        Ok(())
+    }
+}
+
+impl Default for QuicServer {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_port: default_quic_min_port(),
+            max_port: default_quic_max_port(),
+            over_tailnet: true,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn configured_quic_ports_must_be_nonzero_and_ordered() {
+    for (min_port, max_port, valid) in [
+        (0, 0, false),
+        (0, 100, false),
+        (2, 1, false),
+        (1, 1, true),
+        (1, u16::MAX, true),
+    ] {
+        assert_eq!(
+            QuicServer {
+                min_port,
+                max_port,
+                ..Default::default()
+            }
+            .validate_ports()
+            .is_ok(),
+            valid
+        );
+    }
+}
+
+/// A host on the built-in tailnet takes QUIC in through it unless told
+/// not to: a `quic_server` table without the key leaves it on.
+#[cfg(test)]
+#[test]
+fn quic_through_the_tailnet_is_on_unless_turned_off() {
+    use wezterm_dynamic::FromDynamic;
+    let read = |json: serde_json::Value| {
+        QuicServer::from_dynamic(&crate::json_to_dynamic(&json), Default::default()).unwrap()
+    };
+    assert!(QuicServer::default().over_tailnet);
+    assert!(crate::Config::default().quic_server.over_tailnet);
+    assert!(!crate::Config::default().quic_over_tailnet);
+    assert!(read(serde_json::json!({ "min_port": 50000 })).over_tailnet);
+    let off = read(serde_json::json!({ "over_tailnet": false }));
+    assert!(!off.over_tailnet);
+    assert!(off.enabled);
+}
+
+fn default_quic_min_port() -> u16 {
+    60000
+}
+
+fn default_quic_max_port() -> u16 {
+    61000
+}
 
 /// A stored password as configuration is shown, in logs among other
 /// places: whether there is one, never what it is.
@@ -150,6 +279,7 @@ impl std::fmt::Debug for SshDomain {
             .field("jump_hosts", &self.jump_hosts)
             .field("default_prog", &self.default_prog)
             .field("assume_shell", &self.assume_shell)
+            .field("quic", &self.quic)
             .finish()
     }
 }
@@ -203,9 +333,59 @@ mod debug_tests {
         assert!(!shown.contains("secret"), "{}", shown);
         assert!(shown.contains("<redacted>"), "{}", shown);
     }
+
+    #[test]
+    fn ssh_option_names_are_read_in_lower_case() {
+        let dom = SshDomain {
+            ssh_option: HashMap::from([
+                ("ForwardAgent".to_string(), "yes".to_string()),
+                ("proxyjump".to_string(), "me@gateway".to_string()),
+            ]),
+            jump_hosts: vec![SshJumpHost {
+                ssh_option: HashMap::from([("ProxyCommand".to_string(), "nc %h %p".to_string())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let config = crate::Config {
+            ssh_domains: Some(vec![dom]),
+            ..crate::Config::default()
+        };
+        let dom = config.ssh_domains().remove(0);
+        assert_eq!(
+            dom.ssh_option,
+            HashMap::from([
+                ("forwardagent".to_string(), "yes".to_string()),
+                ("proxyjump".to_string(), "me@gateway".to_string()),
+            ])
+        );
+        assert_eq!(
+            dom.jump_hosts[0].ssh_option,
+            HashMap::from([("proxycommand".to_string(), "nc %h %p".to_string())])
+        );
+    }
+}
+
+/// ThinkTerm: `options` with their names in lower case.
+fn in_lower_case(options: HashMap<String, String>) -> HashMap<String, String> {
+    options
+        .into_iter()
+        .map(|(name, value)| (name.to_lowercase(), value))
+        .collect()
 }
 
 impl SshDomain {
+    /// ThinkTerm: with its ssh options, and its jump hosts', named in lower
+    /// case: so they are looked up, as the ssh config files' are, and lua
+    /// may write them as ssh_config does (`ForwardAgent`).
+    pub fn with_option_names_in_lower_case(mut self) -> Self {
+        self.ssh_option = in_lower_case(std::mem::take(&mut self.ssh_option));
+        for jump in &mut self.jump_hosts {
+            jump.ssh_option = in_lower_case(std::mem::take(&mut jump.ssh_option));
+        }
+        self
+    }
+
     pub fn default_domains() -> Vec<Self> {
         let mut config = wezterm_ssh::Config::new();
         config.add_default_config_files();

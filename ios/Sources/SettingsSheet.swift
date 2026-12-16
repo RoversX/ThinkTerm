@@ -337,6 +337,11 @@ struct SettingsPageView: View {
                 Toggle(tr("c.background"), isOn: $settings.keepSessionInBackground)
             }
             Section {
+                Toggle(tr("c.quic"), isOn: $settings.quic)
+            } footer: {
+                Text(tr("c.quic.foot"))
+            }
+            Section {
                 Toggle(tr("monitor.setting"), isOn: $settings.serverStatus)
             } footer: {
                 Text(tr("monitor.setting.foot"))

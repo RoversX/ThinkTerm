@@ -255,10 +255,16 @@ mod held {
             }
             None => None,
         };
-        {
+        let other = {
             let mut state = STATE.lock().unwrap();
+            let other = state.wanted != wanted;
             state.wanted = wanted;
             state.error = None;
+            other
+        };
+        // The machines reached through the node may be others now.
+        if other {
+            crate::quic::tailnet_changed();
         }
         changed();
         Ok(())

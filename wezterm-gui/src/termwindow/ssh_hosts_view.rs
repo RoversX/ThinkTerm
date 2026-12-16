@@ -307,6 +307,8 @@ enum SshViewAction {
     ToggleShellIntegration,
     /// The Files panel connects to the host by itself.
     ToggleFilesAutoConnect,
+    /// The connection moves to QUIC when the host offers it.
+    ToggleQuic,
     RevealPassword,
     /// Fill the password field with a new random password, shown: for a
     /// server being set up, whose console asks for one. The person copies
@@ -342,6 +344,9 @@ enum SshViewAction {
     OpenTailnetSettings,
     /// The switch in the Tailscale panel's header.
     ToggleTailnet,
+    /// The Tailscale panel's QUIC switch: hosts signed in to through the
+    /// tailnet move to QUIC through it.
+    ToggleTailnetQuic,
     OpenTailnetLogin,
     CopyTailnetLogin,
     FocusTailnetField(usize),
@@ -409,6 +414,7 @@ enum HostChoice {
     DetectOs(bool),
     ShellIntegration(bool),
     FilesAutoConnect(bool),
+    Quic(bool),
     /// The host it is reached through, by id; none to connect directly.
     JumpHost(Option<String>),
 }
@@ -434,6 +440,7 @@ impl HostChoice {
             Self::DetectOs(on) => spec.detect_os = on,
             Self::ShellIntegration(on) => spec.shell_integration = on,
             Self::FilesAutoConnect(on) => spec.files_auto_connect = on,
+            Self::Quic(on) => spec.quic = on,
             Self::JumpHost(ref jump_host) => spec.jump_host = jump_host.clone(),
         }
     }
@@ -454,6 +461,7 @@ impl HostChoice {
             Self::DetectOs(_) => form.detect_os = saved.detect_os,
             Self::ShellIntegration(_) => form.shell_integration = saved.shell_integration,
             Self::FilesAutoConnect(_) => form.files_auto_connect = saved.files_auto_connect,
+            Self::Quic(_) => form.quic = saved.quic,
             Self::JumpHost(_) => form.jump_host = saved.jump_host.clone(),
         }
     }
@@ -687,6 +695,8 @@ struct HostForm {
     multiplexing: bool,
     shell_integration: bool,
     files_auto_connect: bool,
+    /// See `SshHostSpec::quic`.
+    quic: bool,
     /// The host it is reached through, by id (see `SshHostSpec::jump_host`).
     jump_host: Option<String>,
     error: Option<String>,
@@ -702,6 +712,16 @@ struct HostForm {
 }
 
 impl HostForm {
+    fn offers_quic(&self, over_tailnet: bool) -> bool {
+        self.multiplexing
+            && self.jump_host.is_none()
+            && match self.network {
+                SshNetwork::System => true,
+                SshNetwork::Tailnet => over_tailnet,
+                SshNetwork::WireGuard => false,
+            }
+    }
+
     /// Whether the password generator is offered: over an empty field, or
     /// one that holds what it made.
     fn may_generate_password(&self) -> bool {
@@ -840,6 +860,10 @@ pub(crate) struct SshHostsView {
     /// What the empty Identity file field says the connection does
     /// instead, as last worked out, with what it was worked out from.
     identity_hint: Option<(String, String)>,
+    /// What in the host's SSH config keeps its connection off QUIC
+    /// (`wezterm_client::quic_way::kept_on_ssh_by`), as last worked out,
+    /// with what it was worked out from.
+    quic_kept_by: Option<(String, Option<&'static str>)>,
 }
 
 impl SshHostsView {
@@ -888,6 +912,7 @@ impl SshHostsView {
             ground_opacity: 1.0,
             terminal_ground: None,
             identity_hint: None,
+            quic_kept_by: None,
         };
         view.refresh();
         view
@@ -982,6 +1007,7 @@ impl SshHostsView {
         // on unless turned off.
         form.files_auto_connect = true;
         form.shell_integration = true;
+        form.quic = true;
         // ThinkTerm Connect unless the person picks otherwise: it is the way
         // the host keeps its sessions, and the one people miss when the
         // choice starts on plain ssh.
@@ -1080,6 +1106,7 @@ impl SshHostsView {
         let multiplexing = spec.multiplexing;
         let shell_integration = spec.shell_integration;
         let files_auto_connect = spec.files_auto_connect;
+        let quic = spec.quic;
         let jump_host = spec.jump_host.clone();
         // Sorted so the rows keep a stable order between opens.
         let mut option_pairs: Vec<(String, String)> = spec
@@ -1109,6 +1136,7 @@ impl SshHostsView {
             multiplexing,
             shell_integration,
             files_auto_connect,
+            quic,
             jump_host,
             error: None,
             route_error: None,
@@ -1213,6 +1241,7 @@ impl SshHostsView {
             shell_integration_unsupported: None,
             shell_integration_failure: None,
             files_auto_connect: false,
+            quic: true,
             icon: None,
             jump_host: None,
             from_ssh_config: false,
@@ -1259,6 +1288,7 @@ impl SshHostsView {
         spec.multiplexing = form.multiplexing;
         spec.shell_integration = form.shell_integration;
         spec.files_auto_connect = form.files_auto_connect;
+        spec.quic = form.quic;
         spec.jump_host = form.jump_host.clone();
         // Saved here now, even when copied from a host in ~/.ssh/config.
         spec.from_ssh_config = false;
@@ -1859,6 +1889,14 @@ impl SshHostsView {
                 }
                 ContentViewResponse::Redraw
             }
+            SshViewAction::ToggleQuic => {
+                if let Some(form) = self.form.as_mut() {
+                    form.quic = !form.quic;
+                    let choice = HostChoice::Quic(form.quic);
+                    self.save_choice(choice);
+                }
+                ContentViewResponse::Redraw
+            }
             SshViewAction::Save => {
                 self.persist_form();
                 ContentViewResponse::Redraw
@@ -1908,6 +1946,15 @@ impl SshHostsView {
             SshViewAction::ToggleTailnet => {
                 self.commit_tailnet_fields(None);
                 crate::tailnet::toggle();
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::ToggleTailnetQuic => {
+                // From what it shows, which the configuration decides while
+                // the switch is untouched.
+                let on = !wezterm_client::quic_way::over_tailnet();
+                if let Err(err) = crate::native_settings::save_quic_over_tailnet(on) {
+                    log::warn!("failed to save the switch for QUIC through the tailnet: {err:#}");
+                }
                 ContentViewResponse::Redraw
             }
             SshViewAction::OpenTailnetLogin => {
@@ -2211,6 +2258,7 @@ impl SshHostsView {
             form.multiplexing = spec.multiplexing;
             form.shell_integration = spec.shell_integration;
             form.files_auto_connect = spec.files_auto_connect;
+            form.quic = spec.quic;
             form.icon = spec.icon;
             form.jump_host = spec.jump_host.clone();
             // The same way there: a copy on another address of the same
@@ -4527,6 +4575,30 @@ impl SshHostsView {
         hint
     }
 
+    /// What in the SSH config of the host the form has now keeps its
+    /// connection off QUIC: worked out again only once what it depends on
+    /// changes.
+    fn quic_kept_by(
+        &mut self,
+        fields: &[TextInputState],
+        options: &[(TextInputState, TextInputState)],
+    ) -> Option<&'static str> {
+        let host = fields[FIELD_HOST].text().trim().to_string();
+        let port = fields[FIELD_PORT].text().trim().to_string();
+        let user = fields[FIELD_USER].text().trim().to_string();
+        let mut rows: Vec<(String, String)> = ssh_options_from_rows(options).into_iter().collect();
+        rows.sort();
+        let key = format!("{host}\n{port}\n{user}\n{rows:?}");
+        if let Some((worked_out_for, kept_by)) = &self.quic_kept_by {
+            if *worked_out_for == key {
+                return *kept_by;
+            }
+        }
+        let kept_by = quic_kept_by_for(&host, &port, &user, rows.into_iter().collect());
+        self.quic_kept_by = Some((key, kept_by));
+        kept_by
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_field(
         &mut self,
@@ -4909,6 +4981,27 @@ impl SshHostsView {
         .collect()
     }
 
+    /// The note under the QUIC toggle, wrapped to `width`: what it does,
+    /// or the option in the host's SSH config that keeps it from doing it
+    /// (`kept_by`).
+    fn quic_note(
+        ctx: &DrawContext,
+        font: &Rc<LoadedFont>,
+        kept_by: Option<&str>,
+        width: f32,
+    ) -> Vec<String> {
+        if width <= 0.0 {
+            return Vec::new();
+        }
+        let note = match kept_by {
+            Some(option) => tr_named("ssh-quic-kept-off", &[("option", option.to_string())]),
+            None => crate::i18n::tr("ssh-quic-note"),
+        };
+        wrap_snippet_text_for_width(&note, 5, false, |segment| {
+            ctx.measure_text_width(font, segment) / width
+        })
+    }
+
     /// The line under the note: what the next connection will do about the
     /// setting, what the last one found, or why it failed.
     fn shell_integration_status(on: bool, record: ssh_hosts::ShellIntegrationRecord) -> String {
@@ -4988,6 +5081,8 @@ impl SshHostsView {
         let multiplexing = form.multiplexing;
         let shell_integration = form.shell_integration;
         let files_auto_connect = form.files_auto_connect;
+        let quic = form.quic;
+        let quic_offered = form.offers_quic(wezterm_client::quic_way::over_tailnet());
         let jump_host = form.jump_host.as_deref().map(|id| self.jump_host_label(id));
         let advanced_open = form.advanced_open;
         let error = form.error.clone();
@@ -5648,7 +5743,18 @@ impl SshHostsView {
                     inner,
                 )
             });
+            // For a supported route, explain any SSH option that still
+            // prevents this particular host from using QUIC.
+            let quic_kept_by = if quic_offered {
+                self.quic_kept_by(&fields, &options)
+            } else {
+                None
+            };
+            let quic_note = quic_offered.then(|| Self::quic_note(ctx, font, quic_kept_by, inner));
             let mut session_rows = vec![field_h, toggle_h, toggle_h];
+            if let Some(lines) = &quic_note {
+                session_rows.push(toggle_h + lines.len() as f32 * line_h);
+            }
             if use_mosh {
                 session_rows.push(field_h);
             }
@@ -5705,6 +5811,33 @@ impl SshHostsView {
                 fy,
                 inner,
             )? + gap;
+            if let Some(lines) = &quic_note {
+                fy = self.paint_toggle_row(
+                    ctx,
+                    &mut body_layers,
+                    font,
+                    palette,
+                    &crate::i18n::tr("ssh-quic"),
+                    quic,
+                    SshViewAction::ToggleQuic,
+                    x + pad,
+                    fy,
+                    inner,
+                )?;
+                for line in lines {
+                    ctx.draw_text(
+                        &mut body_layers,
+                        font,
+                        x + pad,
+                        fy,
+                        line,
+                        palette.muted_text,
+                        inner,
+                    )?;
+                    fy += line_h;
+                }
+                fy += gap;
+            }
             if let Some(lines) = &integration_note {
                 fy = self.paint_toggle_row(
                     ctx,
@@ -7519,6 +7652,58 @@ impl SshHostsView {
             )?;
             y += connection_h + card_gap;
 
+            // ---- QUIC: this computer's own choice, not the node's, and
+            // why a host may stay on SSH all the same: all of it, the
+            // panel narrowed as it may be (seven lines in English at its
+            // usual width).
+            let quic_lines = if inner > 0.0 {
+                wrap_snippet_text_for_width(&tr("ssh-tailscale-quic-note"), 14, false, |segment| {
+                    ctx.measure_text_width(font, segment) / inner
+                })
+            } else {
+                Vec::new()
+            };
+            let quic_h = Self::inspector_card_height(
+                ctx,
+                section_h,
+                &[Self::toggle_row_height(ctx) + quic_lines.len() as f32 * line_h],
+            );
+            let mut fy = Self::paint_inspector_card(
+                ctx,
+                section_ctx,
+                &mut body_layers,
+                section_font,
+                palette,
+                tokens,
+                &tr("ssh-tailscale-quic-section"),
+                rect(x, y, w, quic_h),
+            )?;
+            fy = self.paint_toggle_row(
+                ctx,
+                &mut body_layers,
+                font,
+                palette,
+                &tr("ssh-tailscale-quic"),
+                wezterm_client::quic_way::over_tailnet(),
+                SshViewAction::ToggleTailnetQuic,
+                x + pad,
+                fy,
+                inner,
+            )?;
+            for line in &quic_lines {
+                ctx.draw_text(
+                    &mut body_layers,
+                    font,
+                    x + pad,
+                    fy,
+                    line,
+                    palette.muted_text,
+                    inner,
+                )?;
+                fy += line_h;
+            }
+            y += quic_h + card_gap;
+
             // ---- Log out
             if logout {
                 let label = tr("ssh-tailscale-logout");
@@ -8472,6 +8657,27 @@ fn login_caption(login: &crate::ssh_host_logins::LastLogin) -> String {
     caption
 }
 
+/// What in the SSH config of the host the form describes -- its options,
+/// and what ~/.ssh/config says for it -- keeps its connection off QUIC,
+/// by the rules the connection goes by.
+fn quic_kept_by_for(
+    host: &str,
+    port: &str,
+    user: &str,
+    options: std::collections::HashMap<String, String>,
+) -> Option<&'static str> {
+    let host = if host.is_empty() { "*" } else { host };
+    let mut spec =
+        serde_json::from_value::<SshHostSpec>(serde_json::json!({"label": host, "host": host}))
+            .ok()?;
+    spec.port = port.parse().ok();
+    spec.username = (!user.is_empty()).then(|| user.to_string());
+    spec.ssh_options = options;
+    let domain = thinkterm_core::ssh_hosts::build_ssh_domain(&spec);
+    let config = mux::ssh::ssh_domain_to_ssh_config(&domain).ok()?;
+    wezterm_client::quic_way::kept_on_ssh_by(&config)
+}
+
 /// What a host with no identity file of its own signs in with, as the
 /// field says it: the SSH agent, where there is one, then the key files
 /// tried, in order -- "Empty: tries ssh-agent, then id_rsa → id_ed25519".
@@ -8647,6 +8853,60 @@ mod tests {
         assert!(!owner.apply_selected_key());
     }
 
+    #[test]
+    fn the_quic_switch_follows_the_route_and_can_disable_one_tailnet_host() {
+        let mut form = HostForm {
+            multiplexing: true,
+            ..Default::default()
+        };
+        assert!(form.offers_quic(false));
+        assert!(form.offers_quic(true));
+        form.network = SshNetwork::Tailnet;
+        assert!(!form.offers_quic(false));
+        assert!(form.offers_quic(true));
+        let mut saved = spec("work", "work.example");
+        saved.network = SshNetwork::Tailnet;
+        saved.multiplexing = true;
+        super::HostChoice::Quic(false).apply_to(&mut saved);
+        assert_eq!(
+            thinkterm_core::ssh_hosts::build_ssh_domain(&saved).quic,
+            config::SshQuic::Off
+        );
+        assert_eq!(saved.network, SshNetwork::Tailnet);
+        form.network = SshNetwork::WireGuard;
+        assert!(!form.offers_quic(true));
+        form.network = SshNetwork::System;
+        form.jump_host = Some("hop".into());
+        assert!(!form.offers_quic(true));
+        form.jump_host = None;
+        form.multiplexing = false;
+        assert!(!form.offers_quic(true));
+    }
+
+    /// The note under the QUIC switch names what in the form keeps the host
+    /// on SSH as the connection itself finds it: an option named in any
+    /// case, and `none` or `no` keeping nothing.
+    #[test]
+    fn what_keeps_a_host_on_ssh_is_found_from_the_form() {
+        let kept_by = |key: &str, value: &str| {
+            let rows = [(text_input_with(key.into()), text_input_with(value.into()))];
+            super::quic_kept_by_for(
+                "quic-note.invalid",
+                "2222",
+                "someone",
+                ssh_options_from_rows(&rows),
+            )
+        };
+        assert_eq!(kept_by("ProxyJump", "relay.invalid"), Some("ProxyJump"));
+        assert_eq!(kept_by("proxycommand", "nc %h %p"), Some("ProxyCommand"));
+        assert_eq!(kept_by("ForwardAgent", "yes"), Some("ForwardAgent"));
+        assert_eq!(kept_by("BindAddress", "192.0.2.1"), Some("BindAddress"));
+        assert_eq!(kept_by("BINDINTERFACE", "eth9"), Some("BindInterface"));
+        assert_eq!(kept_by("ProxyCommand", "none"), None);
+        assert_eq!(kept_by("ForwardAgent", "no"), None);
+        assert_eq!(kept_by("Compression", "yes"), None);
+    }
+
     fn spec(label: &str, host: &str) -> SshHostSpec {
         SshHostSpec {
             label: label.to_string(),
@@ -8670,6 +8930,7 @@ mod tests {
             shell_integration_unsupported: None,
             shell_integration_failure: None,
             files_auto_connect: false,
+            quic: true,
             icon: None,
             jump_host: None,
             from_ssh_config: false,

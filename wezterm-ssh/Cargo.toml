@@ -46,6 +46,12 @@ async_ossl.workspace = true
 [target.'cfg(unix)'.dependencies]
 passfd.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mio = { workspace = true, features = ["os-ext"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+mio = { workspace = true, features = ["os-ext"] }
+
 [dev-dependencies]
 thinkterm-security-key = { path = "../thinkterm-security-key", features = ["soft"] }
 tempfile.workspace = true

@@ -70,6 +70,21 @@ logging out stops the rules and keeps their definitions. If the local port is
 already in use, the rule is saved in the stopped state. Free the port and
 start the rule when ready.
 
+## Its log
+
+`thinkterm-tailnet` writes `thinkterm-tailnet-log-PID.txt` in the folder of
+the mux server's log. It keeps ThinkTerm's own messages, and the warnings and
+errors of the libraries it uses. To see more while looking into a problem, set
+`THINKTERM_TAILNET_LOG` where the mux server starts, which passes it on, in the
+form of `WEZTERM_LOG`: `debug` for everything, or
+`warn,thinkterm=info,ts_control=debug` to look into one library. The log then
+grows fast: at `info`, by several times the data that goes through the
+tailnet, and by kilobytes a second while nothing goes.
+
+When the system refuses to send the tailnet's UDP, as a firewall may, the
+error is logged the first time. After that it is logged at most once a
+minute for each kind of error, with the number not logged since.
+
 ## Where it differs from Tailscale's client
 
 - **Tailnet Lock.** The node does not check the signatures Tailnet Lock puts on

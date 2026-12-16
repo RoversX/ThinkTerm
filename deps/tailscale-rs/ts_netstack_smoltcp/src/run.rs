@@ -58,16 +58,21 @@ pub async fn run(
     use futures_util::FutureExt;
 
     loop {
-        let now = now();
-
-        let delay = netstack.poll_delay(now);
-        let span = tracing::trace_span!("loop", %now, ?delay);
+        let before_wait = now();
+        let delay = netstack.poll_delay(before_wait);
+        let span = tracing::trace_span!("loop", now = %before_wait, ?delay);
         let cmd_fut = netstack.wait_for_cmd();
 
         tracing::trace!(parent: &span, "select");
 
         futures_util::select_biased![
-            _ = netstack.wait_io_async(now, dev)
+            // ThinkTerm (TCP recovery): time an ACK when it arrives. The
+            // poller uses a fixed timestamp and can spend an entire RTT
+            // pending. Reusing the start of the wait underestimates RTTs
+            // and can make the next probe fire on a lossless connection.
+            _ = core::future::poll_fn(|cx| {
+                core::pin::pin!(netstack.wait_io_async(now(), dev)).poll(cx)
+            })
                 .instrument(span.clone())
                 .fuse() =>
             {

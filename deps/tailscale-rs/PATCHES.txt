@@ -308,6 +308,17 @@ no delay (ts_netstack_smoltcp, ts_derp)
     dials (thinkterm-wireguard), and every peer reached through DERP.
     Drop when: upstream turns Nagle's algorithm off on these sockets, or lets the caller.
 
+TCP recovery (ts_netstack_smoltcp)
+    configure_socket enables interactive recovery on outgoing connections, listeners and
+    replacement listeners. The built-in tailnet and WireGuard both use this default.
+    Config::tcp_interactive_recovery can turn it off for comparison. The timer changes
+    live in the workspace's copy of smoltcp, documented in deps/smoltcp/PATCHES.txt.
+
+    run samples the clock each time it polls the device. A timestamp taken before the
+    wait could predate the arriving ACK by a full round trip. Underestimating the RTT
+    that way caused retransmissions on lossless links with the shorter timers.
+    Drop when: upstream timestamps arrivals at poll time and offers equivalent recovery.
+
 handshake replay (ts_tunnel)
     Handshake::respond takes an initiation only if its timestamp is newer than that of the
     last one taken from the peer, and only if it comes more than HANDSHAKE_INITIATION_RATE
@@ -319,6 +330,24 @@ handshake replay (ts_tunnel)
     ts_runtime); restart_peer by thinkterm-wireguard's engine (Wire::renew: `thinkterm
     wireguard up`, and a server that has stopped answering).
     Drop when: upstream records the timestamp, and keeps it when a peer's sessions are reset.
+
+no answer (ts_tunnel)
+    Data sent to a peer, and nothing authenticated back from it for 15 s (KEEPALIVE_TIMEOUT
+    plus REKEY_TIMEOUT), starts a new handshake, as the kernel's wg_expired_new_handshake and
+    wireguard-go's expiredNewHandshake do. Upstream started one only on a send with no
+    session, or for the 120 s rotation, which only the initiator makes: a peer that restarted
+    forgets the session, drops what comes on it, and the other side sent into it until the
+    rotation, or the 180 s expiry when it had been the responder. Peer::send, and the queue
+    flushed once a handshake completes, arm the deadline (Event::NoAnswer) once, for data
+    and not keepalives; any authenticated packet from the peer -- data, a keepalive, a
+    handshake answered or taken -- clears it, and so do shutdown and restart_peer. Due with
+    a handshake of ours already in flight, it starts nothing: that one retries every 5 s
+    until it is answered or times out, so a peer gone for good is asked no more often.
+    Endpoint::set_no_answer_handshake turns it off; thinkterm-wireguard's engine does, as it
+    sees to a server that stops answering itself (NO_ANSWER in engine.rs: the session
+    forgotten, other addresses tried, the name looked up again).
+    Used by: the tailnet's node (through ts_dataplane), for every peer.
+    Drop when: upstream has the rule.
 
 return traffic (ts_dataplane)
     The inbound packet filter lets in a TCP segment that is not a bare SYN (SYN without ACK)
@@ -333,6 +362,49 @@ return traffic (ts_dataplane)
     Used by: every connection the tailnet's node makes (SSH to a machine of the tailnet, the
     desktop's and the phone's).
     Drop when: upstream tracks connections, or lets return traffic in.
+
+UDP lifetime (ts_netstack_smoltcp, tailscale)
+    Device::udp_bind_in lets the stack pick and bind a port in one command. It checks the
+    actual socket set before binding. A Binding owns cleanup from the moment the bind
+    succeeds, including while the reply is in flight. Dropping it returns its handle on
+    a dedicated queue with at most one entry per socket. The ordinary bounded queue only
+    carries a wakeup. The stack drains closes after commands and before each bind, even
+    if the wakeup did not fit. Upstream can lose a close when that queue fills, leaving
+    an old socket to take the next socket's traffic.
+    Used by: the holder's datagrams_to and datagrams_at requests in thinkterm-tailnet.
+    Drop when: upstream can bind a free port and reliably reclaim cancelled or closed sockets.
+
+udp replies (ts_netstack_smoltcp, ts_runtime, ts_dataplane)
+    The holder names the one remote endpoint of an outbound client socket. The netstack
+    sends its registration and weak lifetime to the dataplane in packet order. A reply
+    must match both endpoints, the sending peer and a live socket. Only an actual send
+    grants up to 30 seconds for replies. At most 512 recent sends are remembered.
+    A listener's responses never grant this exception. Closing the socket revokes it,
+    including when another socket binds the same port. Packet policy updates clear all
+    remembered sends. Rebuilding the source table drops only replies whose address no
+    longer maps to the original peer. Replacing a peer or changing its addresses
+    retires its bindings. Restarting the netstack invalidates all earlier registrations.
+    Used by: QUIC through the tailnet when rules allow the desktop to initiate an
+    exchange and the host to reply. A host still checks incoming UDP against its ACL.
+    Drop when: upstream tracks replies with equivalent socket and policy lifetimes.
+
+udp buffers (ts_runtime)
+    The netstack's UDP sockets get 256 KiB and 256 datagrams of room each way (Config's
+    udp_buffer_size and udp_message_count) instead of ts_netstack_smoltcp's 4 KiB and 32: a
+    QUIC packet through the tailnet is 1200 bytes, so 4 KiB held three, and a burst of them
+    was dropped before the holder read it. The room is taken when a socket is made, half a
+    MiB a socket; only the holder's QUIC ports make any.
+    Used by: QUIC through the tailnet (as udp replies).
+    Drop when: upstream's defaults hold a burst of full-size datagrams, or the caller sizes
+    each socket.
+
+send errors (ts_runtime)
+    DirectActor logs a failed send of a packet (an error) or of a disco message (a warning)
+    the first time it fails a way, and then once a minute at most, saying how many failed
+    that way unlogged meanwhile (SendErrors). Where the system refuses to send UDP at all, a
+    firewall rule that rejects it, every packet fails alike, and each was a line of its own:
+    the node's log grew by tens of lines a second while a connection retried through DERP.
+    Drop when: upstream logs failed sends less often.
 
 build (all eight)
     #![doc = include_str!("../README.md")] became a one-line //! doc in the lib.rs of
@@ -381,11 +453,25 @@ build. The changes in behaviour have tests:
                     going round the range, another endpoint keeping the port)
     no delay        netcore::socket_impl::tcp::tests (a connect's, a listener's and its
                     replacement's sockets); dial::tests in ts_derp (both ways of dialing)
+    TCP recovery    cargo test -p thinkterm-tailnet-engine --test tcp_echo -- --nocapture
     handshake replay
                     handshake::tests (an older initiation, one too soon after the last);
                     endpoint::tests (a replayed initiation, one replayed after a restart)
+    no answer       endpoint::tests (data left unanswered by a restarted peer, and without the
+                    rule; one-way data answered by keepalives; an idle session; keepalives
+                    alone; a peer gone for good, asked no faster than a handshake retries;
+                    turned off while due)
     return traffic  return_traffic_tests in ts_dataplane (a SYN-ACK, a bare SYN, UDP, under
                     rules that let nothing in)
+    UDP lifetime    netcore::socket_impl::udp::tests in ts_netstack_smoltcp (a full queue,
+                    cancelled bind and delivery after rebinding with the tokio feature),
+                    a_udp_port_is_one_no_socket_of_the_nodes_holds in thinkterm-tailnet-engine
+    udp replies     udp_flows::tests in ts_dataplane (IPv4 and IPv6, listeners, expiry,
+                    policy and peer changes, socket lifetimes and the 512-flow limit)
+    udp buffers     cargo test -p thinkterm-tailnet-engine --test quic_echo -- --nocapture
+                    (a_burst_gets_through_whole_and_in_order: a burst through two netstacks
+                    given the same sizes, copied there rather than read from ts_runtime)
+    send errors     send_errors_tests in ts_runtime's direct.rs
     device info     node::tests
     sign-in state   control_runner::tests (the reason given, a machine not let in)
     no panic        env::tests

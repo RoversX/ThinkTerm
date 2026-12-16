@@ -1,0 +1,106 @@
+ThinkTerm changes to quinn-proto 0.11.19
+========================================
+
+Source and updates
+------------------
+This is the library from the quinn-proto 0.11.19 crates.io archive, under
+LICENSE-MIT and LICENSE-APACHE. The original Cargo.lock recorded the
+archive's SHA-256 as
+0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe.
+
+The root Cargo.toml's [patch.crates-io] puts this directory in place of the
+registry's crate, for quinn and so for thinkterm-quic, and the workspace
+excludes it. Cargo.toml, Cargo.toml.orig and the licenses are the archive's,
+unchanged. Only src/connection/spaces.rs and src/connection/mod.rs differ in
+the library sources, and src/tests/mod.rs in its tests. Search for
+"ThinkTerm (probe data)" or diff against the upstream release when
+upgrading. Upstream's main branch, checked on 2026-12-15, still sends no
+stream data in a probe. Drop the patch once it does.
+
+A build now shows one deprecation warning, for `read_hs` in
+src/crypto/rustls.rs. That is upstream's code, unchanged: Cargo hides the
+warnings of a registry crate, not those of a path dependency.
+
+probe data
+----------
+When the probe timeout (PTO) fires and nothing new is queued, quinn sends the
+oldest in-flight packet's frames again in the probe. Upstream only re-sends the
+frames kept in a sent packet's `retransmits`, which holds control frames
+alone. STREAM data is tracked apart (`stream_frames`), so a packet of stream
+data alone got a PING (or an IMMEDIATE_ACK) instead. A keystroke or a short
+reply is such a packet. The data went out again only once that probe's
+acknowledgement showed it lost, a round trip later.
+
+* `maybe_queue_probe` now queues that packet's stream data to go out again
+  in the probe as well. RFC 9002 section 6.2.4 allows this: "Previously sent
+  data MAY be sent if no new data can be sent." The data is taken from the old
+  packet, as upstream does with the packet's other frames. An acknowledgement
+  of the old copy then frees nothing that is still queued, and a loss of it
+  queues nothing twice.
+* Pending control frames and, in the data space, queued STREAM bytes have
+  priority over the oldest in-flight packet. Data of a stream
+  since reset or closed is skipped. When nothing is left, the PING remains.
+* Each PTO still sends two probes, and each takes the oldest in-flight data.
+  With a single packet in flight, both probes carry it, so one lost probe
+  costs nothing more. The price is a second copy of that packet. A lost
+  reply also carried the acknowledgement of the keystroke before it, so that
+  keystroke's own probes send it again too. A packet delayed past the probe
+  timeout is likewise sent again. These packets are a keystroke's or a
+  reply's size. In a burst the two probes carry different packets' data.
+* Probes stay no larger than the minimum MTU, as upstream sends them. Data
+  lost to a smaller path MTU therefore gets through in the probes, so each
+  payload is no longer lost again and again at full size. MTU black hole
+  detection still counts suspicious loss bursts, now one per lost
+  full-size packet. blackhole_after_mtu_change_repairs_itself was adapted
+  to this. It keeps sending until the black hole shows, then checks that
+  every payload arrived and the MTU came down. Over the built-in tailnet
+  ThinkTerm's QUIC keeps to 1200 bytes anyway.
+
+Tests
+-----
+    probe data      loss_probe_resends_lost_stream_data,
+                    loss_probe_after_a_late_packet_finishes_the_stream_once and
+                    blackhole_after_mtu_change_repairs_itself in src/tests/mod.rs;
+                    quic_echo.rs in thinkterm-tailnet-engine (below)
+
+The first two fail on upstream's code. The adapted third passes on both.
+The crate's own tests need its dev-dependencies, which are not in the
+workspace's lock. In a checkout whose parent directories hold no other
+workspace, run:
+
+    cargo test --manifest-path deps/quinn-proto/Cargo.toml --lib
+
+A git worktree nested inside another checkout finds that checkout's workspace
+instead. There, copy the directory elsewhere and run `cargo test --lib`. The
+copy needs network access once, to fetch the dev-dependencies.
+
+Measurements
+------------
+Run from the workspace root:
+
+    cargo test --locked -p thinkterm-tailnet-engine --test quic_echo -- --nocapture
+
+The test sends keystrokes and replies over QUIC between two of the built-in
+tailnet's network stacks, with a virtual clock. QUIC is set up as
+thinkterm-quic sets it up. Each case measures 1,000 echoes after warmup,
+with a 48-byte input, a 128-byte reply and 150 ms between echoes. The link
+drops the stated share of first transmissions in each direction, on
+different echoes.
+
+P99 time to receive the reply, in milliseconds, upstream against patched.
+The last column is the tailnet's tuned TCP (deps/smoltcp/PATCHES.txt).
+
+    RTT    upstream 1%   patched 1%   upstream 5%   patched 5%   TCP 1%/5%
+     20         86           66            91           71       120/120
+     80        266          186           287          207       280/300
+    200        626          426           680          480       600/610
+    400       1226          826          1334          934      1000/1010
+
+One loss now costs the probe timeout (RTT + 26 ms) and one round trip,
+where it cost one more round trip before. With no loss both take one RTT.
+
+Data packets sent again per 1,000 echoes: upstream sends 20 at 1% loss and
+100 at 5%. Patched sends 58 to 60 at 1% and 300 at 5%. These are
+keystroke- and reply-sized. Delay that varies by up to 45 ms on an 80 ms
+path sends data again once in each direction, two packets each way in
+100 echoes. Upstream sent PINGs there.

@@ -64,7 +64,7 @@ pub fn piped(config: netcore::Config) -> (Netstack<WakingPipeDev>, WakingPipe) {
 }
 
 /// ThinkTerm (peer pins): flow lifetime notifications and IP packets leave
-/// the single-threaded TCP stack through the same ordered output.
+/// the single-threaded netstack through the same ordered output.
 pub enum StackOutput {
     /// An IP packet to send.
     Packet(bytes::Bytes),
@@ -77,6 +77,13 @@ pub enum StackOutput {
     ),
     /// The socket of this pair was reclaimed.
     Release(core::net::SocketAddr, core::net::SocketAddr),
+    /// ThinkTerm (udp replies): only this outbound socket may create
+    /// return traffic state. Its weak lifetime ends even on cancellation.
+    UdpClient(
+        core::net::SocketAddr,
+        core::net::SocketAddr,
+        alloc::sync::Weak<()>,
+    ),
 }
 
 pub(crate) type OutputSink = alloc::sync::Arc<dyn Fn(StackOutput) + Send + Sync>;

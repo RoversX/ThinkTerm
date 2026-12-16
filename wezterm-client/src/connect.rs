@@ -1305,18 +1305,19 @@ mod tests {
             });
         }
 
+        fn block(offset: u32, text: &[u8]) -> Frame {
+            let body = [&offset.to_be_bytes()[..], text].concat();
+            Frame::new(Kind::TextBlock, SEQUENCE, &body).unwrap()
+        }
+
         #[test]
         fn a_reply_refused_partway_is_abandoned_between_blocks() {
             let (output, clock, status, grant) = fixture();
             output.update(clock.now().unwrap(), &status).unwrap();
             let mut ends = ends();
             let deadline = Deadline::request().unwrap();
-            // More than the sockets between host and router hold (about
-            // 200 KB each on Linux), within MAX_READ_BYTES: a smaller reply
-            // is all forwarded before the grant is revoked, leaving nothing
-            // to cancel.
-            let text = "example".repeat(140_000);
             smol::block_on(async {
+                let host = &mut ends.host;
                 let router = &mut ends.router;
                 let (forwarded, _) = smol::future::zip(
                     forward_request(
@@ -1328,25 +1329,28 @@ mod tests {
                         SEQUENCE,
                         &deadline,
                     ),
-                    smol::future::zip(
-                        serve_text(&mut ends.host, text.as_bytes(), &deadline),
-                        async {
-                            let frame = router.read(Some(&deadline)).await.unwrap();
-                            let reply: Reply = parse(&frame, Kind::Reply, SEQUENCE).unwrap();
-                            assert!(matches!(reply, Reply::Text { .. }));
-                            let frame = router.read(Some(&deadline)).await.unwrap();
-                            assert_eq!(frame.kind(), Kind::TextBlock);
-                            output.revoke(grant);
-                            loop {
-                                let frame = router.read(Some(&deadline)).await.unwrap();
-                                if frame.kind() == Kind::Cancel {
-                                    assert_eq!(frame.sequence(), SEQUENCE);
-                                    break;
-                                }
-                                assert_eq!(frame.kind(), Kind::TextBlock);
-                            }
-                        },
-                    ),
+                    async {
+                        // Revoke between blocks even when both sockets could
+                        // buffer the entire reply before the router runs.
+                        host.read(Some(&deadline)).await.unwrap();
+                        let reply = Reply::Text { bytes: 21 };
+                        host.write_json(Kind::Reply, SEQUENCE, &reply, &deadline)
+                            .await
+                            .unwrap();
+                        host.write(&block(0, b"example"), &deadline).await.unwrap();
+                        let frame = router.read(Some(&deadline)).await.unwrap();
+                        let reply: Reply = parse(&frame, Kind::Reply, SEQUENCE).unwrap();
+                        assert!(matches!(reply, Reply::Text { .. }));
+                        let frame = router.read(Some(&deadline)).await.unwrap();
+                        assert_eq!(frame.kind(), Kind::TextBlock);
+
+                        output.revoke(grant);
+                        host.write(&block(7, b"example"), &deadline).await.unwrap();
+                        host.write(&block(14, b"example"), &deadline).await.unwrap();
+                        let frame = router.read(Some(&deadline)).await.unwrap();
+                        assert_eq!(frame.kind(), Kind::Cancel);
+                        assert_eq!(frame.sequence(), SEQUENCE);
+                    },
                 )
                 .await;
                 forwarded.unwrap();
@@ -1361,10 +1365,6 @@ mod tests {
             let mut ends = ends();
             // The host stops starting blocks after the first 300 ms of these.
             let deadline = Deadline::after(2 * REPLY_MARGIN + Duration::from_millis(300)).unwrap();
-            let block = |offset: u32, text: &[u8]| {
-                let body = [&offset.to_be_bytes()[..], text].concat();
-                Frame::new(Kind::TextBlock, SEQUENCE, &body).unwrap()
-            };
             smol::block_on(async {
                 let host = &mut ends.host;
                 let (forwarded, _) = smol::future::zip(

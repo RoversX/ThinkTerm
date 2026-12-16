@@ -386,7 +386,109 @@ pub fn ssh_connect_with_ui_and_password(
     ui: &mut ConnectionUI,
     passwords: StoredPasswords,
 ) -> anyhow::Result<Session> {
+    ssh_connect_with_ui_and_password_and_events(ssh_config, ui, passwords)
+        .map(|signed_in| signed_in.session)
+}
+
+/// A session signed in, and what it says from then on: those events end
+/// when the session does, which is how one kept with no channel open on it
+/// is found to have ended. Whoever keeps them is to take each as it comes:
+/// the session waits on room for some.
+pub struct SignedIn {
+    pub session: Session,
+    pub events: AsyncReceiver<SessionEvent>,
+    /// Whether the sign-in asked anything: a host key to trust, or an
+    /// answer to one of the server's prompts -- a password, a passphrase, a
+    /// second factor -- whoever gave it, the user or a stored password.
+    pub asked: bool,
+}
+
+/// [`ssh_connect_with_ui_and_password`], and what the session says once
+/// signed in, as [`SignedIn`] has it.
+pub fn ssh_connect_with_ui_and_password_and_events(
+    ssh_config: wezterm_ssh::ConfigMap,
+    ui: &mut ConnectionUI,
+    passwords: StoredPasswords,
+) -> anyhow::Result<SignedIn> {
     ssh_connect_with_silence_limit(ssh_config, ui, passwords, SERVER_SILENCE_LIMIT)
+}
+
+/// A sign-in made with nobody to answer it asked something.
+#[derive(Debug, Error)]
+#[error("the SSH sign-in asked something, with nobody there to answer")]
+pub struct NobodyToAnswer;
+
+/// Signs in as [`ssh_connect_with_ui_and_password_and_events`] does, with
+/// nobody to answer: the first thing it would ask -- a host key to trust, a
+/// password, a passphrase, a second factor -- ends it with
+/// [`NobodyToAnswer`], and what is said meanwhile is shown nowhere. Dropped
+/// before it is through, it shuts its session down.
+pub async fn ssh_sign_in_unattended(
+    ssh_config: wezterm_ssh::ConfigMap,
+) -> anyhow::Result<SignedIn> {
+    ssh_sign_in_unattended_within(ssh_config, SERVER_SILENCE_LIMIT).await
+}
+
+async fn ssh_sign_in_unattended_within(
+    ssh_config: wezterm_ssh::ConfigMap,
+    silence_limit: Duration,
+) -> anyhow::Result<SignedIn> {
+    /// Shuts the session down when dropped, unless it was taken.
+    struct Unfinished(Option<Session>);
+    impl Drop for Unfinished {
+        fn drop(&mut self) {
+            if let Some(session) = self.0.take() {
+                session.shutdown();
+            }
+        }
+    }
+
+    // Both IdentityFile and the available files may have changed since
+    // the previous login. The security-key agent can ask the desktop for
+    // a touch or PIN without ever sending an Authenticate event.
+    let ssh_config = smol::unblock(move || {
+        wezterm_ssh::security_key_files(&ssh_config)
+            .is_empty()
+            .then_some(ssh_config)
+    })
+    .await
+    .ok_or(NobodyToAnswer)?;
+    let remote_address = ssh_config.get("hostname").cloned().unwrap_or_default();
+    let (session, events) = Session::connect(ssh_config)?;
+    let mut unfinished = Unfinished(Some(session));
+    loop {
+        let Some(event) = smol::future::or(async { Some(events.recv().await) }, async {
+            smol::Timer::after(silence_limit).await;
+            None
+        })
+        .await
+        else {
+            bail!("no answer from {remote_address} for {silence_limit:?} while connecting");
+        };
+        let Ok(event) = event else {
+            bail!("unable to authenticate session");
+        };
+        match event {
+            SessionEvent::Banner(_) => {}
+            // Left unanswered: the session stops waiting on it once it is
+            // shut down.
+            SessionEvent::HostVerify(_) | SessionEvent::Authenticate(_) => {
+                return Err(NobodyToAnswer.into());
+            }
+            SessionEvent::HostVerificationFailed(failed) => return Err(failed.into()),
+            SessionEvent::Error(err) | SessionEvent::AuthenticationRefused(err) => {
+                bail!("Error: {}", err)
+            }
+            SessionEvent::Authenticated => {
+                let session = unfinished.0.take().expect("taken only here");
+                return Ok(SignedIn {
+                    session,
+                    events,
+                    asked: false,
+                });
+            }
+        }
+    }
 }
 
 fn ssh_connect_with_silence_limit(
@@ -394,10 +496,12 @@ fn ssh_connect_with_silence_limit(
     ui: &mut ConnectionUI,
     passwords: StoredPasswords,
     silence_limit: Duration,
-) -> anyhow::Result<Session> {
+) -> anyhow::Result<SignedIn> {
     let passwords = passwords.for_attempt(&ssh_config);
     let cloned_ui = ui.clone();
     cloned_ui.run_and_log_error(move || {
+        // Whether anything was asked, of anyone.
+        let mut asked = false;
         // How many prompts each host's stored password has answered.
         let mut stored_answers: HashMap<Option<usize>, usize> = HashMap::new();
         // Whose answers each host has had: the stored password's, the
@@ -447,6 +551,7 @@ fn ssh_connect_with_silence_limit(
                     }
                 }
                 SessionEvent::HostVerify(verify) => {
+                    asked = true;
                     if let Some(hop) = &verify.jump {
                         ui.output_str(&format!(
                             "Jump host {hop}, on the way to {remote_address}:\n"
@@ -467,6 +572,7 @@ fn ssh_connect_with_silence_limit(
                     }
                 }
                 SessionEvent::Authenticate(auth) => {
+                    asked = true;
                     let who = asker(auth.jump.as_ref());
                     asking = who;
                     if let Some(hop) = &auth.jump {
@@ -535,7 +641,13 @@ fn ssh_connect_with_silence_limit(
                         user_was_asked.contains(&asking),
                     ));
                 }
-                SessionEvent::Authenticated => return Ok(session),
+                SessionEvent::Authenticated => {
+                    return Ok(SignedIn {
+                        session,
+                        events,
+                        asked,
+                    })
+                }
             }
         }
         bail!("unable to authenticate session");
@@ -1861,6 +1973,24 @@ impl std::io::Read for PtyReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unattended_login_checks_new_security_keys_before_connecting() {
+        use thinkterm_security_key::{soft::SoftKey, SkAlgorithm};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_ecdsa_sk");
+        let config = ConfigMap::from([
+            ("identityfile".into(), path.display().to_string()),
+            ("identitiesonly".into(), "yes".into()),
+        ]);
+        assert!(wezterm_ssh::security_key_files(&config).is_empty());
+        let key = SoftKey::new("test").credential(SkAlgorithm::EcdsaP256, 0);
+        std::fs::write(path, key.private_file()).unwrap();
+        let error = smol::block_on(ssh_sign_in_unattended(config))
+            .err()
+            .unwrap();
+        assert!(error.is::<NobodyToAnswer>(), "{:#}", error);
+    }
 
     #[test]
     fn prepare_connection_attempt_resets_failed_status() {

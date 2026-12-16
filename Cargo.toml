@@ -23,6 +23,7 @@ members = [
   "thinkterm-import",
   "thinkterm-import-herdr",
   "thinkterm-proto",
+  "thinkterm-quic",
   "thinkterm-render",
   "thinkterm-mobile",
   "thinkterm-plugin-channel",
@@ -57,6 +58,8 @@ exclude = [
   "termwiz/codegen",
   "wezterm-char-props/codegen",
   "deps/tailscale-rs",
+  "deps/smoltcp",
+  "deps/quinn-proto",
 ]
 
 [profile.release]
@@ -211,6 +214,7 @@ thinkterm-plugin-channel = { path = "thinkterm-plugin-channel", default-features
 thinkterm-plugin-panel = { path = "thinkterm-plugin-panel" }
 thinkterm-plugin-sdk = { path = "thinkterm-plugin-sdk" }
 thinkterm-proto = { path = "thinkterm-proto" }
+thinkterm-quic = { path = "thinkterm-quic" }
 thinkterm-render = { path = "thinkterm-render" }
 thinkterm-session = { path = "thinkterm-session" }
 thinkterm-tab-icons = { path = "thinkterm-tab-icons" }
@@ -235,6 +239,8 @@ emojis = "0.6"
 encoding_rs = "0.8"
 enum-display-derive = "0.1"
 env-bootstrap = { path = "env-bootstrap" }
+# Without regex: a filter's "/text" matches as a substring.
+env_filter = { version = "2.1", default-features = false, features = ["std"] }
 env_logger = "0.11"
 euclid = {version="0.22", default-features=false}
 fancy-regex = {version="0.14", default-features=false, features=[]}
@@ -489,6 +495,10 @@ libssh-rs-sys = {path="deps/libssh-rs-sys", version="0.2.8"}
 # line, where openssl-src stopped at 3.5.5: the OpenSSL Windows, macOS and the
 # old-glibc server carry. OpenSSL is unmodified; see deps/openssl-src/PATCHES.txt.
 openssl-src = {path="deps/openssl-src", version="300.5.10"}
+# Vendored so that QUIC's loss probe carries the stream data lost at the tail,
+# as a keystroke often is, rather than a PING that only finds it lost a round
+# trip later ("probe data" in deps/quinn-proto/PATCHES.txt).
+quinn-proto = {path="deps/quinn-proto", version="0.11.19"}
 # Vendored to list every peer in the tailnet (Device::peers), which upstream
 # only offers as lookups by name or address, so that a forward to an actor
 # that is gone is an error rather than a panic, so that a DERP region's
@@ -500,7 +510,7 @@ tailscale = {path="deps/tailscale-rs/tailscale", version="0.7.1"}
 ts_runtime = {path="deps/tailscale-rs/ts_runtime", version="0.7.1"}
 # Vendored so that a connection notices a peer gone without a word, and a
 # connect nobody waits for any more ends: upstream sets neither a timeout nor
-# keep-alives on its TCP sockets.
+# keep-alives on its TCP sockets. Its TCP recovery uses deps/smoltcp.
 ts_netstack_smoltcp = {path="deps/tailscale-rs/ts_netstack_smoltcp", version="0.7.1"}
 # Vendored so that a peer keeps what it says about its device -- its system,
 # distribution and model -- which upstream drops: Remote Hosts draws a machine

@@ -1,4 +1,7 @@
-use core::net::SocketAddr;
+use core::{
+    net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
+};
 
 use smoltcp::wire;
 
@@ -17,6 +20,16 @@ pub trait CreateSocket {
     fn udp_bind(
         &self,
         endpoint: SocketAddr,
+    ) -> impl Future<Output = Result<UdpSocket, netcore::Error>> + Send;
+
+    /// ThinkTerm (UDP lifetime): choose a free port in the stack. A client
+    /// supplies its single remote endpoint. Listeners supply none.
+    fn udp_bind_in(
+        &self,
+        ip: IpAddr,
+        ports: RangeInclusive<u16>,
+        offset: u32,
+        remote: Option<SocketAddr>,
     ) -> impl Future<Output = Result<UdpSocket, netcore::Error>> + Send;
 
     /// Create a new [`TcpListener`] on the given endpoint.
@@ -82,25 +95,34 @@ where
     fn udp_bind_blocking(&self, endpoint: SocketAddr) -> Result<UdpSocket, netcore::Error> {
         let resp = self.request_blocking(None, udp::Command::Bind { endpoint })?;
 
-        try_response_as!(resp, udp::Response::Bound { local, handle });
-
-        Ok(UdpSocket {
-            sender: self.command_channel(),
-            local,
-            handle,
-        })
+        UdpSocket::from_bind(resp)
     }
 
     async fn udp_bind(&self, endpoint: SocketAddr) -> Result<UdpSocket, netcore::Error> {
         let resp = self.request(None, udp::Command::Bind { endpoint }).await?;
 
-        try_response_as!(resp, udp::Response::Bound { local, handle });
+        UdpSocket::from_bind(resp)
+    }
 
-        Ok(UdpSocket {
-            sender: self.command_channel(),
-            local,
-            handle,
-        })
+    async fn udp_bind_in(
+        &self,
+        ip: IpAddr,
+        ports: RangeInclusive<u16>,
+        offset: u32,
+        remote: Option<SocketAddr>,
+    ) -> Result<UdpSocket, netcore::Error> {
+        let resp = self
+            .request(
+                None,
+                udp::Command::BindIn {
+                    ip,
+                    ports,
+                    offset,
+                    remote,
+                },
+            )
+            .await?;
+        UdpSocket::from_bind(resp)
     }
 
     fn tcp_listen_blocking(

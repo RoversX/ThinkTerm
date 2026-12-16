@@ -357,7 +357,7 @@ pub fn restart(window: Window, bind_address: String) {
 ///
 /// Off and on are two requests, and the second can be refused after the
 /// first has already succeeded: the server will not open a non-loopback
-/// listener for a client that reached it over TLS, and any address can fail
+/// listener for a client that reached it over TLS or QUIC, and any address can fail
 /// to bind. Either would leave the listener off with nothing to say so. So
 /// a refused "on" puts back what was listening (`before`) before the error
 /// is shown.

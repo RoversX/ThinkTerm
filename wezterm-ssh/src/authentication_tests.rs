@@ -545,3 +545,51 @@ async fn an_answer_the_server_refused_is_told_apart_from_other_failures() {
         SessionEvent::Error(_)
     ));
 }
+
+// ThinkTerm: `ForwardAgent` and `IdentityAgent` as ssh reads them (checked against OpenSSH
+// 10.2's `ssh -G`): yes or true in any case; the agent's socket itself, or `$NAME` of the
+// variable that holds it; and `IdentityAgent none` for no agent of one's own.
+#[test]
+fn the_agent_forwarded_is_the_one_ssh_would_forward() {
+    let (mut inner, _events) = test_inner(Path::new("/nonexistent"));
+    inner
+        .config
+        .insert("identityagent".into(), "/run/me/agent.sock".into());
+    fn forwarded(inner: &mut SessionInner, value: Option<&str>) -> (bool, Option<String>) {
+        match value {
+            Some(value) => inner.config.insert("forwardagent".into(), value.into()),
+            None => inner.config.remove("forwardagent"),
+        };
+        (inner.forwards_agent(), inner.agent_to_forward())
+    }
+    let mine = Some("/run/me/agent.sock".to_string());
+    let other = Some("/tmp/other.sock".to_string());
+    assert_eq!(forwarded(&mut inner, None), (false, None));
+    assert_eq!(forwarded(&mut inner, Some("no")), (false, None));
+    assert_eq!(forwarded(&mut inner, Some("False")), (false, None));
+    assert_eq!(forwarded(&mut inner, Some("")), (false, None));
+    assert_eq!(forwarded(&mut inner, Some("yes")), (true, mine.clone()));
+    assert_eq!(forwarded(&mut inner, Some("Yes")), (true, mine.clone()));
+    assert_eq!(forwarded(&mut inner, Some("TRUE")), (true, mine.clone()));
+    assert_eq!(
+        forwarded(&mut inner, Some("/tmp/other.sock")),
+        (true, other.clone())
+    );
+    // HOME stands in for a variable holding a socket: it is set wherever tests run.
+    let home = std::env::var("HOME").ok();
+    assert!(home.is_some());
+    assert_eq!(forwarded(&mut inner, Some("$HOME")), (true, home));
+    assert_eq!(
+        forwarded(&mut inner, Some("$THINKTERM_TEST_NOT_SET_ANYWHERE")),
+        (true, None)
+    );
+
+    // No agent of one's own: yes forwards nothing, a socket named still goes.
+    inner.config.insert("identityagent".into(), "None".into());
+    assert_eq!(inner.identity_agent(), None);
+    assert_eq!(forwarded(&mut inner, Some("yes")), (true, None));
+    assert_eq!(
+        forwarded(&mut inner, Some("/tmp/other.sock")),
+        (true, other)
+    );
+}

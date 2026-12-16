@@ -23,6 +23,18 @@ mod status;
 ))]
 pub mod node;
 
+#[cfg(all(
+    feature = "node",
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android"
+    )
+))]
+pub mod datagrams;
+
 pub use status::{Family, Peer, Status, NOT_LET_IN};
 
 use anyhow::{Context, Result};

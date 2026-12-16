@@ -45,22 +45,39 @@ impl crate::sessioninner::SessionInner {
         user: &str,
         progress: &mut AuthenticationProgress,
     ) -> anyhow::Result<bool> {
-        if let Some(only) = self.config.get("identitiesonly") {
-            if only == "yes" {
-                log::trace!("Skipping agent auth because identitiesonly=yes");
-                return Ok(false);
-            }
-        }
-
         let mut agent = sess.agent()?;
         if agent.connect().is_err() {
             // If the agent is around, we can proceed with other methods
             return Ok(false);
         }
 
+        // ThinkTerm: the listed key files, by their public keys. With
+        // IdentitiesOnly the agent's keys these hold are the only ones
+        // offered, as ssh does and the libssh path does (`identify_key`):
+        // a key that lives only in the agent, its IdentityFile its `.pub`,
+        // still signs in.
+        let identities_only = crate::config::option_is_yes(&self.config, "identitiesonly");
+        let listed: Vec<(std::path::PathBuf, Vec<u8>)> = self
+            .config
+            .get("identityfile")
+            .map(|files| crate::config::split_file_list(files))
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .filter_map(|file| crate::login::public_key_of(&file).map(|key| (file, key)))
+            .collect();
+
         agent.list_identities()?;
         let identities = agent.identities()?;
         for identity in identities {
+            let file = listed
+                .iter()
+                .find(|(_, key)| key.as_slice() == identity.blob())
+                .map(|(file, _)| file.clone());
+            if identities_only && file.is_none() {
+                log::trace!("Not offering an agent key no IdentityFile holds: IdentitiesOnly");
+                continue;
+            }
             let result = agent.userauth(user, &identity);
             progress.observe_ssh2(
                 AuthenticationMethod::PublicKey,
@@ -68,14 +85,6 @@ impl crate::sessioninner::SessionInner {
                 sess.authenticated(),
             );
             if result.is_ok() {
-                let file = self.config.get("identityfile").and_then(|files| {
-                    crate::config::split_file_list(files)
-                        .into_iter()
-                        .map(std::path::PathBuf::from)
-                        .find(|file| {
-                            crate::login::public_key_of(file).as_deref() == Some(identity.blob())
-                        })
-                });
                 self.key_step = Some(crate::login::KeyStep::Known(crate::login::LoginKey::Agent(
                     file,
                 )));

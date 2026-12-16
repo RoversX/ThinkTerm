@@ -17,7 +17,8 @@ use crate::sftpwrap::SftpWrap;
 use anyhow::{anyhow, Context};
 use camino::Utf8PathBuf;
 use filedescriptor::{
-    poll, pollfd, socketpair, AsRawSocketDescriptor, FileDescriptor, POLLIN, POLLOUT,
+    poll, pollfd, socketpair, AsRawSocketDescriptor, FileDescriptor, POLLERR, POLLHUP, POLLIN,
+    POLLOUT,
 };
 use portable_pty::ExitStatus;
 use smol::channel::{bounded, Receiver, Sender, TryRecvError};
@@ -37,6 +38,23 @@ pub(crate) struct DescriptorState {
 /// loop iteration moves at most this much per stream, so it bounds the
 /// throughput of a busy channel; 8 KiB made a mux client's output crawl.
 pub(crate) const CHANNEL_BUFFER: usize = 64 * 1024;
+
+// A peer's FIN can arrive behind unread SSH packets. Where available,
+// ask poll to report it separately from ordinary readable data.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "illumos"
+))]
+const READ_HANGUP: i16 = libc::POLLRDHUP;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "illumos"
+)))]
+const READ_HANGUP: i16 = 0;
 
 /// Whether `address` is the host's own, as opposed to one of its others.
 fn is_own(address: &(String, u16), hostname: &str, port: u16) -> bool {
@@ -294,11 +312,11 @@ impl SessionInner {
             .context("notifying user that session is authenticated")?;
         self.report_login();
 
-        if let Some("yes") = self.config.get("forwardagent").map(|s| s.as_str()) {
-            if self.forwarded_agent().is_some() {
+        if self.forwards_agent() {
+            if self.agent_to_forward().is_some() {
                 sess.enable_accept_agent_forward(true);
             } else {
-                log::error!("ForwardAgent is set to yes, but IdentityAgent is not set");
+                log::error!("ForwardAgent is set, but there is no agent to forward");
             }
         }
         sess.set_blocking(false);
@@ -386,10 +404,7 @@ impl SessionInner {
             // file among those lines ends the step before the defaults, as
             // OpenSSH, which tries no default key once one is named, would
             // not try them either.)
-            let identities_only = self
-                .config
-                .get("identitiesonly")
-                .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+            let identities_only = crate::config::option_is_yes(&self.config, "identitiesonly");
             let (security_keys, files): (Vec<_>, Vec<_>) = crate::config::split_file_list(files)
                 .into_iter()
                 .partition(|file| crate::security_key::is_security_key_identity(file));
@@ -639,9 +654,11 @@ impl SessionInner {
 
                 #[cfg(unix)]
                 {
-                    let sock = match self.config.get("proxyusefdpass").map(|s| s.as_str()) {
-                        Some("yes") => handed_over(&a)?,
-                        _ => into_socket(a),
+                    let fdpass = crate::config::option_is_yes(&self.config, "proxyusefdpass");
+                    let sock = if fdpass {
+                        handed_over(&a)?
+                    } else {
+                        into_socket(a)
                     };
                     return Ok((sock, Some(TransportGuard::ProxyCommand(child)), None));
                 }
@@ -928,6 +945,18 @@ impl SessionInner {
     }
 
     fn request_loop(&mut self, sess: &mut SessionWrap) -> anyhow::Result<()> {
+        // macOS select reports both buffered bytes and EOF as readable.
+        // libssh2 has no channel to drain while idle. Watch for EV_EOF
+        // independently, without consuming bytes belonging to the backend.
+        #[cfg(all(feature = "ssh2", unix, any(test, target_os = "macos")))]
+        let mut idle_watch = match sess {
+            SessionWrap::Ssh2(_) => Some(IdleWatch::new(
+                sess.as_socket_descriptor(),
+                self.sender_read.as_socket_descriptor(),
+            )?),
+            #[cfg(feature = "libssh-rs")]
+            _ => None,
+        };
         let mut sleep_delay = Duration::from_millis(100);
         let initial_sleep_delay = Duration::from_millis(100);
         let max_sleep_delay = Duration::from_secs(2);
@@ -953,11 +982,22 @@ impl SessionInner {
             made_progress |= self.dispatch_pending_requests(sess)?;
             made_progress |= self.connect_pending_agent_forward_channels(sess);
 
-            if self.channels.is_empty() && self.session_was_dropped {
+            let idle = self.channels.is_empty();
+            if idle && self.session_was_dropped {
                 log::trace!(
                     "Stopping session loop as there are no more channels and Session was dropped"
                 );
                 return Ok(());
+            }
+
+            #[cfg(all(feature = "ssh2", unix, any(test, target_os = "macos")))]
+            if idle {
+                if let Some(watch) = &mut idle_watch {
+                    if watch.disconnected(max_sleep_delay)? {
+                        anyhow::bail!("the connection to the server has ended");
+                    }
+                    continue;
+                }
             }
 
             // Reading from the session only pays off while some open stream
@@ -977,15 +1017,16 @@ impl SessionInner {
             // stops sending on that channel alone. Not reading would have
             // held every pane of an ssh domain behind its busiest one. With
             // no channel at all the socket is read as it always was.
-            let some_stream_has_room = self.channels.is_empty()
-                || self.channels.values().any(|info| {
-                    info.descriptors
-                        .iter()
-                        .skip(1)
-                        .filter(|state| state.fd.is_some())
-                        .any(|state| state.buf.len() < state.buf.capacity())
-                });
-            let session_events = if some_stream_has_room {
+            let some_stream_has_room = self.channels.values().any(|info| {
+                info.descriptors
+                    .iter()
+                    .skip(1)
+                    .filter(|state| state.fd.is_some())
+                    .any(|state| state.buf.len() < state.buf.capacity())
+            });
+            let session_events = if idle {
+                sess.get_poll_flags() | READ_HANGUP
+            } else if some_stream_has_room {
                 sess.get_poll_flags()
             } else {
                 sess.get_poll_flags() & !POLLIN
@@ -1036,6 +1077,13 @@ impl SessionInner {
 
             let poll_started = Instant::now();
             let _ready = poll(&mut poll_array, Some(sleep_delay)).context("poll")?;
+            // An idle password-only sign-in kept beside QUIC has no
+            // channel to read. In particular libssh2 cannot process a
+            // disconnect here. Report an actual hangup to the watcher,
+            // leaving active channels to drain their buffers as usual.
+            if idle && poll_array[1].revents & (POLLHUP | POLLERR | READ_HANGUP) != 0 {
+                anyhow::bail!("the connection to the server has ended");
+            }
             let poll_elapsed = poll_started.elapsed();
             sleep_delay = sleep_delay
                 .checked_mul(2)
@@ -1545,8 +1593,8 @@ impl SessionInner {
         let mut made_progress = false;
         fn process_one(sess: &mut SessionInner, channel: ChannelWrap) -> anyhow::Result<()> {
             let identity_agent = sess
-                .forwarded_agent()
-                .ok_or_else(|| anyhow!("no identity agent in config"))?;
+                .agent_to_forward()
+                .ok_or_else(|| anyhow!("no agent to forward"))?;
             let mut fd = {
                 use wezterm_uds::UnixStream;
                 #[cfg(unix)]
@@ -1614,11 +1662,9 @@ impl SessionInner {
     pub fn exec(&mut self, sess: &mut SessionWrap, exec: Exec) -> anyhow::Result<ExecResult> {
         let mut channel = sess.open_session()?;
 
-        if let Some("yes") = self.config.get("forwardagent").map(|s| s.as_str()) {
-            if self.forwarded_agent().is_some() {
-                if let Err(err) = channel.request_auth_agent_forwarding() {
-                    log::error!("Failed to request agent forwarding: {:#}", err);
-                }
+        if self.agent_to_forward().is_some() {
+            if let Err(err) = channel.request_auth_agent_forwarding() {
+                log::error!("Failed to request agent forwarding: {:#}", err);
             }
         }
 
@@ -1802,13 +1848,39 @@ impl SessionInner {
     }
 
     pub fn identity_agent(&self) -> Option<String> {
-        self.config
-            .get("identityagent")
-            .map(|s| s.to_owned())
-            .or_else(|| std::env::var("SSH_AUTH_SOCK").ok())
+        match self.config.get("identityagent") {
+            // ThinkTerm: `IdentityAgent none` is no agent at all, as ssh takes it.
+            Some(agent) if agent.eq_ignore_ascii_case("none") => None,
+            Some(agent) => Some(agent.to_owned()),
+            None => std::env::var("SSH_AUTH_SOCK").ok(),
+        }
     }
 
-    /// The agent `ForwardAgent` hands the host: the person's own, never the
+    /// ThinkTerm: whether `ForwardAgent` asks for an agent to be forwarded:
+    /// yes, or the agent itself (see [`Self::agent_to_forward`]).
+    pub(crate) fn forwards_agent(&self) -> bool {
+        crate::config::forwards_agent(&self.config)
+    }
+
+    /// ThinkTerm: the agent the host is handed, as ssh reads `ForwardAgent`:
+    /// for yes, the person's own ([`Self::forwarded_agent`]); for a path,
+    /// that socket; for `$NAME`, the socket that environment variable
+    /// names, and none if it is not set. None when nothing is forwarded.
+    pub(crate) fn agent_to_forward(&self) -> Option<String> {
+        if !self.forwards_agent() {
+            return None;
+        }
+        let value = self.config.get("forwardagent")?;
+        if crate::config::is_yes(value) {
+            return self.forwarded_agent();
+        }
+        match value.strip_prefix('$') {
+            Some(name) => std::env::var(name).ok().filter(|path| !path.is_empty()),
+            None => Some(value.clone()),
+        }
+    }
+
+    /// The agent `ForwardAgent yes` hands the host: the person's own, never the
     /// session's for its security keys. A key's card says it signs to sign
     /// in here, so the host must not be able to have it sign for anything
     /// else.
@@ -1821,6 +1893,66 @@ impl SessionInner {
             None => self.identity_agent(),
         }
     }
+}
+
+// kqueue on macOS. Keep the request pipe in the same wait so a new
+// channel or shutdown wakes an otherwise silent session immediately.
+#[cfg(all(feature = "ssh2", unix, any(test, target_os = "macos")))]
+struct IdleWatch {
+    poll: mio::Poll,
+    events: mio::Events,
+}
+
+#[cfg(all(feature = "ssh2", unix, any(test, target_os = "macos")))]
+impl IdleWatch {
+    const TRANSPORT: mio::Token = mio::Token(0);
+
+    fn new(socket: std::os::fd::RawFd, requests: std::os::fd::RawFd) -> std::io::Result<Self> {
+        let poll = mio::Poll::new()?;
+        for (fd, token) in [(socket, Self::TRANSPORT), (requests, mio::Token(1))] {
+            poll.registry().register(
+                &mut mio::unix::SourceFd(&fd),
+                token,
+                mio::Interest::READABLE,
+            )?;
+        }
+        Ok(Self {
+            poll,
+            events: mio::Events::with_capacity(4),
+        })
+    }
+
+    fn disconnected(&mut self, wait: Duration) -> std::io::Result<bool> {
+        match self.poll.poll(&mut self.events, Some(wait)) {
+            Ok(()) => Ok(self.events.iter().any(|event| {
+                event.token() == Self::TRANSPORT && (event.is_read_closed() || event.is_error())
+            })),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ssh2", unix))]
+#[test]
+fn idle_ssh2_notices_eof_behind_unread_data_and_wakes_for_requests() {
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut socket, _) = listener.accept().unwrap();
+    let (reader, mut writer) = socketpair().unwrap();
+    let mut watch = IdleWatch::new(socket.as_raw_fd(), reader.as_raw_fd()).unwrap();
+    let wait = Duration::from_secs(2);
+    peer.write_all(b"packet").unwrap();
+    assert!(!watch.disconnected(wait).unwrap());
+    writer.write_all(b"x").unwrap();
+    assert!(!watch.disconnected(wait).unwrap());
+    assert!(watch.events.iter().any(|e| e.token() == mio::Token(1)));
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(watch.disconnected(wait).unwrap());
+    let mut data = [0; 6];
+    socket.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"packet");
 }
 
 fn write_from_buf<W: Write>(w: &mut W, buf: &mut VecDeque<u8>) -> std::io::Result<bool> {
@@ -1878,8 +2010,12 @@ where
     F: FnOnce() -> T,
     T: Send + Sync + 'static,
 {
-    if let Err(err) = reply.try_send(f()) {
-        log::error!("{}: {:#}", what, err);
+    match reply.try_send(f()) {
+        Ok(()) => {}
+        // Whoever asked stopped waiting -- a race the request lost, say --
+        // and what was made for it goes: a channel closes with its ends.
+        Err(err) if err.is_closed() => log::debug!("{what}: nobody waits for it any more"),
+        Err(err) => log::error!("{}: {:#}", what, err),
     }
     Ok(true)
 }

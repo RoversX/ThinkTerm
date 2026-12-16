@@ -809,6 +809,7 @@ fn terminate_with_error(err: anyhow::Error) -> ! {
         log::error!("flushing ThinkTerm layouts before termination: {flush_err:#}");
     }
     wezterm_mux_server_impl::thinkterm_layout::keep_pane_output();
+    wezterm_mux_server_impl::quic::shut_down();
     std::process::exit(1);
 }
 
@@ -829,6 +830,7 @@ fn install_shutdown_signal_handler() -> anyhow::Result<()> {
                 }
                 wezterm_mux_server_impl::thinkterm_layout::keep_pane_output();
                 wezterm_mux_server_impl::share::shut_down();
+                wezterm_mux_server_impl::quic::shut_down();
                 std::process::exit(0);
             })
             .detach();
@@ -1190,6 +1192,7 @@ mod windows_daemon {
             }
             wezterm_mux_server_impl::thinkterm_layout::keep_pane_output();
             wezterm_mux_server_impl::share::shut_down();
+            wezterm_mux_server_impl::quic::shut_down();
             std::process::exit(0);
         })
         .detach();

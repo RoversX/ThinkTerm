@@ -51,6 +51,9 @@ thinkterm-agent-chat = { workspace = true, features = ["view"] }
 thinkterm-tailnet-engine = { workspace = true, features = ["node"] }
 thinkterm-font-web.workspace = true
 thinkterm-proto.workspace = true
+# The protocol over QUIC beside SSH, where the host's ThinkTerm offers it
+# (`quic`), as the desktop has it.
+thinkterm-quic.workspace = true
 thinkterm-render = { workspace = true, features = ["wgpu"] }
 # SSH sign-in with a FIDO2 security key: its CTAP over NFC or USB.
 thinkterm-security-key = { path = "../thinkterm-security-key" }

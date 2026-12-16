@@ -36,6 +36,11 @@ mod keeper;
     feature = "node",
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
+pub(crate) use thinkterm_tailnet_engine::datagrams;
+#[cfg(all(
+    feature = "node",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 pub(crate) use thinkterm_tailnet_engine::node;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod proxy;
@@ -115,6 +120,7 @@ pub fn keep_node_also_while(wanted: fn() -> bool) {
 pub fn will_hold() {}
 
 use anyhow::{Context, Result};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// Whether this build can join a tailnet: the library runs on macOS, Linux
@@ -291,11 +297,20 @@ pub fn use_for_ssh() {
             dial(host, port, status::family(family), timeout, cancelled)
         },
     )));
+    // QUIC to the hosts signed in to through it (wezterm-client's
+    // quic_way), where that is turned on.
+    wezterm_ssh::set_datagram_dialer(Some(std::sync::Arc::new(
+        |host: &str, to: SocketAddr, timeout: Duration, cancelled: &dyn Fn() -> bool| {
+            dial_datagrams(host, to, timeout, false, cancelled)
+        },
+    )));
 }
 
 /// [`use_for_ssh`] for the mux server: through whichever process holds the
 /// node, once the predecessor's node has gone after a takeover (see
-/// `server_dial`).
+/// `server_dial`). The server also takes QUIC in through the node, for the
+/// clients that came in to this machine's sshd through it
+/// (`wezterm_ssh::TailnetArrivals`).
 pub fn use_for_ssh_in_server() {
     if !SUPPORTED {
         return;
@@ -305,6 +320,127 @@ pub fn use_for_ssh_in_server() {
             server_dial(host, port, status::family(family), timeout, cancelled)
         },
     )));
+    wezterm_ssh::set_datagram_dialer(Some(std::sync::Arc::new(
+        |host: &str, to: SocketAddr, timeout: Duration, cancelled: &dyn Fn() -> bool| {
+            dial_datagrams(host, to, timeout, true, cancelled)
+        },
+    )));
+    wezterm_ssh::set_tailnet_arrivals(Some(std::sync::Arc::new(ThroughTheNode)));
+}
+
+/// Datagrams through the selected tailnet between a port of this machine's
+/// own there and `to`, the address of the machine `host` names in it (see
+/// `wezterm_ssh::DatagramDialer`), as `dial` and `server_dial` make
+/// connections (`in_server`). None means the node has no such machine at
+/// that address, or none answered in time.
+pub(crate) fn dial_datagrams(
+    host: &str,
+    to: SocketAddr,
+    timeout: Duration,
+    in_server: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Result<(socket2::Socket, SocketAddr)>> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        if !load_summary().is_ok_and(|settings| settings.enabled) {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        if in_server && !keeper::wait_out_takeover(timeout, cancelled) {
+            return None;
+        }
+        let left = timeout.saturating_sub(started.elapsed());
+        let path = settings::socket_path().ok()?;
+        datagrams_through_holder_at(&path, host, to, left, cancelled)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (host, to, timeout, in_server, cancelled);
+        None
+    }
+}
+
+/// `dial_datagrams`, with where the holder listens passed in.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn datagrams_through_holder_at(
+    path: &std::path::Path,
+    host: &str,
+    to: SocketAddr,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Result<(socket2::Socket, SocketAddr)>> {
+    of_holder_at(timeout, cancelled, |left| {
+        let ask = proxy::Ask::DatagramsTo {
+            host: host.to_string(),
+            ip: to.ip(),
+            port: to.port(),
+            timeout_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+        };
+        proxy::ask_datagrams(path, &ask, left, cancelled)
+    })
+}
+
+/// How long the mux server waits for the node to say where an SSH
+/// connection came in, or to open a port for QUIC: it answers at once.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const NODE_ANSWER_WAIT: Duration = Duration::from_secs(3);
+
+/// The mux server's way of taking QUIC in through the node: asking
+/// whichever process holds it.
+struct ThroughTheNode;
+
+impl wezterm_ssh::TailnetArrivals for ThroughTheNode {
+    fn arrival(&self, from: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            if !load_summary().is_ok_and(|settings| settings.enabled) {
+                return None;
+            }
+            let path = settings::socket_path().ok()?;
+            match proxy::ask_ssh_arrival(&path, from, NODE_ANSWER_WAIT) {
+                proxy::Asked::Answered(Some(Ok(arrival))) => Some(arrival),
+                proxy::Asked::Answered(Some(Err(err))) => {
+                    log::warn!("tailnet: asking where an SSH connection came in: {err:#}");
+                    None
+                }
+                _ => None,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = from;
+            None
+        }
+    }
+
+    fn listen(
+        &self,
+        ip: std::net::IpAddr,
+        ports: std::ops::RangeInclusive<u16>,
+    ) -> Result<(socket2::Socket, SocketAddr)> {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            let path = settings::socket_path()?;
+            let ask = proxy::Ask::DatagramsAt {
+                ip,
+                min_port: *ports.start(),
+                max_port: *ports.end(),
+            };
+            match proxy::ask_datagrams(&path, &ask, NODE_ANSWER_WAIT, &|| false) {
+                proxy::Asked::Answered(Some(listening)) => listening,
+                proxy::Asked::Answered(None) => {
+                    anyhow::bail!("the tailnet's node did not answer in time")
+                }
+                proxy::Asked::Nobody => anyhow::bail!("no process here holds the tailnet's node"),
+                proxy::Asked::Gone => anyhow::bail!("the tailnet's node is on its way out"),
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (ip, ports);
+            anyhow::bail!("joining a tailnet is not supported on this platform")
+        }
+    }
 }
 
 /// A connection to `host:port` through the selected tailnet. Its machine
@@ -393,21 +529,37 @@ fn through_holder_at(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Result<socket2::Socket>> {
+    of_holder_at(timeout, cancelled, |left| {
+        proxy::ask(path, host, port, family, left, cancelled)
+    })
+}
+
+/// What the process holding the selected node answers `ask`, given what
+/// is left of `timeout`. While nobody holds it, or the node it holds is on
+/// its way out, it is asked again, within its timeout and HOLDER_WAIT.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn of_holder_at<T>(
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    ask: impl Fn(Duration) -> proxy::Asked<T>,
+) -> Option<Result<T>> {
     // One time for all of it: waiting for a holder, and what the holder
     // does with what is left.
     let started = std::time::Instant::now();
     let deadline = started + timeout.min(HOLDER_WAIT);
     loop {
         let left = timeout.saturating_sub(started.elapsed());
-        if let proxy::Asked::Answered(dialed) =
-            proxy::ask(path, host, port, family, left, cancelled)
-        {
-            return dialed;
+        if let proxy::Asked::Answered(answered) = ask(left) {
+            return answered;
         }
         if cancelled() || std::time::Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_millis(200)),
+        );
     }
 }
 

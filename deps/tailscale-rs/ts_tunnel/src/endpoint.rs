@@ -8,7 +8,7 @@ use ts_time::{Handle, Scheduler, TimeRange};
 
 use crate::{
     config::{PeerConfig, PeerId},
-    handshake::{Handshake, ReceivedHandshake, TimeoutError},
+    handshake::{HANDSHAKE_RETRY_TIMEOUT, Handshake, ReceivedHandshake, TimeoutError},
     ids::IdMap,
     macs::MACReceiver,
     messages::{HandshakeResponse, Message, MessageMut, SessionId},
@@ -23,6 +23,18 @@ use crate::{
 /// See: WireGuard spec, section 6.5
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// ThinkTerm (no answer): once data has gone to a peer and nothing has come back from it for this
+/// long, its session is taken to be gone -- the peer restarted and forgot it, or the way to it
+/// went -- and a new handshake starts: KEEPALIVE_TIMEOUT plus REKEY_TIMEOUT, as WireGuard's own
+/// timer has it (the kernel's wg_expired_new_handshake, wireguard-go's expiredNewHandshake). A
+/// peer that is there answers sooner, with a keepalive when it has nothing else to send.
+pub(crate) const NO_ANSWER_TIMEOUT: Duration =
+    Duration::from_secs(KEEPALIVE_TIMEOUT.as_secs() + HANDSHAKE_RETRY_TIMEOUT.as_secs());
+
+/// ThinkTerm (no answer): how much later than NO_ANSWER_TIMEOUT the check may run, so that it
+/// can share a wakeup with another event.
+const NO_ANSWER_SLACK: Duration = Duration::from_millis(500);
+
 struct Peer {
     config: PeerConfig,
     session: Session,
@@ -30,6 +42,9 @@ struct Peer {
     queue: Queue,
     keepalive: Option<Handle<Event>>,
     send_another_keepalive: bool,
+    /// ThinkTerm (no answer): due NO_ANSWER_TIMEOUT after the first data sent since anything came
+    /// from the peer; dropped, which cancels it, as soon as something does.
+    no_answer: Option<Handle<Event>>,
 }
 
 impl From<PeerConfig> for Peer {
@@ -43,11 +58,53 @@ impl From<PeerConfig> for Peer {
             keepalive: None,
             queue: Default::default(),
             send_another_keepalive: false,
+            no_answer: None,
         }
     }
 }
 
+/// ThinkTerm (no answer): whether `packets`, not yet encrypted, carry data rather than only
+/// keepalives (empty packets), which wait for no answer.
+fn carry_data(packets: &[PacketMut]) -> bool {
+    packets.iter().any(|packet| !packet.is_empty())
+}
+
 impl Peer {
+    /// ThinkTerm (no answer): data went to the peer. Unless an answer is awaited already, one is
+    /// due within NO_ANSWER_TIMEOUT.
+    fn await_answer(&mut self, endpoint: &mut EndpointState, now: Instant) {
+        if !endpoint.no_answer_handshake || self.no_answer.is_some() {
+            return;
+        }
+        let due = now + NO_ANSWER_TIMEOUT;
+        let tr = TimeRange::new(due, due + NO_ANSWER_SLACK);
+        self.no_answer = Some(endpoint.scheduler.add(tr, Event::NoAnswer(self.config.id)));
+    }
+
+    /// ThinkTerm (no answer): an authenticated packet came from the peer -- transport data, a
+    /// keepalive, a handshake -- so it is there.
+    fn answered(&mut self) {
+        self.no_answer = None;
+    }
+
+    /// ThinkTerm (no answer): data went to the peer and nothing has come back from it for
+    /// NO_ANSWER_TIMEOUT: a new handshake, unless one of ours is in flight already, retrying by
+    /// itself. The session goes on meanwhile, both ways. Due again only after more data goes,
+    /// so a peer gone for good is asked no more often than a handshake retries.
+    fn no_answer(&mut self, endpoint: &mut EndpointState, now: Instant, out: &mut EventResult) {
+        self.no_answer = None;
+        if self.handshake.is_initiated() {
+            return;
+        }
+        tracing::warn!(
+            peer_id = ?self.config.id,
+            "nothing back from the peer for {}s after data: a new handshake",
+            NO_ANSWER_TIMEOUT.as_secs()
+        );
+        let packet = self.handshake.initiate(endpoint, &self.config, now);
+        out.queue_to_peer(self.config.id, [packet]);
+    }
+
     fn schedule_keepalive(&mut self, scheduler: &mut Scheduler<Event>, now: Instant) {
         if self.keepalive.is_some() {
             self.send_another_keepalive = true;
@@ -67,10 +124,14 @@ impl Peer {
     ) {
         self.check_invariants(now);
 
+        let data = carry_data(&packets);
         match self.session.send(&mut packets, now) {
             Ok(_) => {
                 tracing::trace!("enqueueing packets to peer");
                 out.queue_to_peer(self.config.id, packets);
+                if data {
+                    self.await_answer(endpoint, now);
+                }
             }
             Err(_) => {
                 self.queue.append(packets);
@@ -135,6 +196,7 @@ impl Peer {
             tracing::error!("handshake failed to complete");
             return;
         };
+        self.answered();
 
         self.session
             .activate(endpoint, self.config.id, session, now);
@@ -144,9 +206,13 @@ impl Peer {
             // send a keepalive.
             packets.push(PacketMut::new(0));
         }
+        let data = carry_data(&packets);
         // Session was just activated, so can always send.
         self.session.send(&mut packets, now).unwrap();
         out.queue_to_peer(self.config.id, packets);
+        if data {
+            self.await_answer(endpoint, now);
+        }
     }
 
     fn recv_transport_data(
@@ -160,6 +226,7 @@ impl Peer {
         if let Some(recv) = self.session.get_recv(session_id, now) {
             let packets = recv.decrypt(packets);
             if !packets.is_empty() {
+                self.answered();
                 out.queue_to_local(self.config.id, packets);
                 self.schedule_keepalive(&mut endpoint.scheduler, now);
                 self.maybe_start_handshake(endpoint, now, out);
@@ -176,6 +243,7 @@ impl Peer {
         let Some((session, packets)) = self.handshake.confirm(packets) else {
             return;
         };
+        self.answered();
 
         out.queue_to_local(self.config.id, packets);
         self.schedule_keepalive(&mut endpoint.scheduler, now);
@@ -184,9 +252,13 @@ impl Peer {
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
         if !packets.is_empty() {
+            let data = carry_data(&packets);
             // Session was just activated, so can always send.
             self.session.send(&mut packets, now).unwrap();
             out.queue_to_peer(self.config.id, packets);
+            if data {
+                self.await_answer(endpoint, now);
+            }
         }
     }
 
@@ -201,6 +273,8 @@ impl Peer {
             .handshake
             .respond(handshake, endpoint, &self.config, now);
         if let Some(packet) = packet {
+            // ThinkTerm (no answer): an initiation taken -- not a replay -- is the peer there.
+            self.answered();
             out.queue_to_peer(self.config.id, [packet]);
         }
     }
@@ -259,6 +333,7 @@ impl Peer {
         self.session.deactivate();
         self.handshake.abandon();
         self.keepalive = None;
+        self.no_answer = None;
     }
 
     #[tracing::instrument(skip_all, fields(now, peer_id = ?self.config.id))]
@@ -315,6 +390,9 @@ pub struct EndpointState {
     pub ids: IdMap,
     pub timestamps: TAI64NClock,
     pub scheduler: Scheduler<Event>,
+    /// ThinkTerm (no answer): whether data left unanswered starts a new handshake (see
+    /// [`Endpoint::set_no_answer_handshake`]).
+    pub no_answer_handshake: bool,
 }
 
 impl From<NodeKeyPair> for EndpointState {
@@ -326,6 +404,7 @@ impl From<NodeKeyPair> for EndpointState {
             ids: IdMap::default(),
             timestamps: TAI64NClock::default(),
             scheduler: Scheduler::default(),
+            no_answer_handshake: true,
         }
     }
 }
@@ -400,6 +479,19 @@ impl Endpoint {
         peer.queue.clear();
         peer.send_another_keepalive = false;
         true
+    }
+
+    /// ThinkTerm (no answer): whether data that goes to a peer and gets nothing back from it for
+    /// 15 seconds starts a new handshake, as in WireGuard: on unless turned off here, by a
+    /// caller that sees to that itself (thinkterm-wireguard's engine, which tries a server's
+    /// other addresses then too).
+    pub fn set_no_answer_handshake(&mut self, on: bool) {
+        self.state.no_answer_handshake = on;
+        if !on {
+            for peer in self.peers.values_mut() {
+                peer.no_answer = None;
+            }
+        }
     }
 
     /// Send packets to peers.
@@ -518,6 +610,12 @@ impl Endpoint {
                     };
                     peer.cleanup_expired(now);
                 }
+                Event::NoAnswer(peer_id) => {
+                    let Some(peer) = self.peers.get_mut(&peer_id) else {
+                        continue;
+                    };
+                    peer.no_answer(&mut self.state, now, &mut out);
+                }
             }
         }
         out
@@ -609,6 +707,8 @@ pub enum Event {
     MaybeSendKeepalive(PeerId),
     /// Clean up expired session state.
     ExpireSession(PeerId),
+    /// ThinkTerm (no answer): data went to the peer, and nothing has come back for 15 seconds.
+    NoAnswer(PeerId),
 }
 
 #[cfg(test)]
@@ -680,6 +780,11 @@ mod tests {
         pub fn at(&self, secs: u64) -> Instant {
             self.start + Duration::from_secs(secs)
         }
+
+        /// The same, in milliseconds.
+        pub fn at_ms(&self, ms: u64) -> Instant {
+            self.start + Duration::from_millis(ms)
+        }
     }
 
     /// Test helper for a pair of endpoints configured to talk to each other.
@@ -700,6 +805,11 @@ mod tests {
 
         received_at_a: Vec<PacketMut>,
         received_at_b: Vec<PacketMut>,
+
+        // ThinkTerm (no answer): what B is made anew from (restart_b).
+        key_a: NodeKeyPair,
+        key_b: NodeKeyPair,
+        psk: crate::Psk,
     }
 
     impl EndpointPair {
@@ -724,7 +834,23 @@ mod tests {
                 b_to_a: Vec::new(),
                 received_at_a: Vec::new(),
                 received_at_b: Vec::new(),
+                key_a,
+                key_b,
+                psk,
             }
+        }
+
+        /// ThinkTerm (no answer): B's process is made anew: its endpoint has the same key and
+        /// knows A, and nothing of their sessions. What was on the wire is gone.
+        pub fn restart_b(&mut self) {
+            let mut b = Endpoint::new(self.key_b.clone());
+            assert!(
+                b.upsert_peer(PeerConfig::new(PeerId(1), self.key_a.public, self.psk))
+                    .is_none()
+            );
+            self.b = b;
+            self.a_to_b.clear();
+            self.b_to_a.clear();
         }
 
         fn send(
@@ -1197,5 +1323,207 @@ mod tests {
         p.recv_at_b(clock.at(2));
         p.recv_at_a(clock.at(2));
         p.assert_received_at_a([packet(2)]);
+    }
+
+    /// ThinkTerm (no answer): the handshake initiations among `packets`.
+    fn initiations(packets: &[PacketMut]) -> usize {
+        packets
+            .iter()
+            .filter(|packet| HandshakeInitiation::try_ref_from_bytes(packet.as_ref()).is_ok())
+            .count()
+    }
+
+    /// ThinkTerm (no answer): a session B started -- so A, its responder, never rotates it by
+    /// itself -- and then B made anew, which knows nothing of it.
+    fn session_then_b_restarts(t: &TestClock) -> EndpointPair {
+        let mut p = EndpointPair::new();
+        p.send_from_b(t.at(0), [packet(1)]);
+        p.recv_at_a(t.at(0));
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.assert_received_at_a([packet(1)]);
+        p.restart_b();
+        p
+    }
+
+    // ThinkTerm (no answer): what the rule is for. Upstream's endpoint goes on sending into a
+    // session its peer forgot -- the peer restarted, and drops what comes on it without a word --
+    // until the session is rotated by its initiator (120 s) or, on the responder's side, until it
+    // expires (180 s).
+    #[test]
+    fn without_the_rule_unanswered_data_waits_for_the_session_to_expire() {
+        let t = TestClock::new();
+        let mut p = session_then_b_restarts(&t);
+        p.a.set_no_answer_handshake(false);
+        for s in 1..=SESSION_LIFETIME.as_secs() {
+            p.send_from_a(t.at(s), [packet(2)]);
+            p.event_a(t.at(s));
+            assert_eq!(initiations(&p.a_to_b), 0, "at {s}s");
+            p.drop_a_to_b();
+        }
+        // Only with the session gone does data ask for a new one.
+        let expired = t.at(SESSION_LIFETIME.as_secs() + 6);
+        p.event_a(expired);
+        p.drop_a_to_b();
+        p.send_from_a(expired, [packet(2)]);
+        p.assert_a_to_b([PacketMatcher::HandshakeInitiation]);
+    }
+
+    // ThinkTerm (no answer): with it, data sent there and nothing back for NO_ANSWER_TIMEOUT
+    // starts a new handshake; the peer answers it, and data goes through again.
+    #[test]
+    fn data_left_unanswered_starts_a_new_handshake() {
+        use PacketMatcher::*;
+        let t = TestClock::new();
+        let mut p = session_then_b_restarts(&t);
+        let sent = 1_000;
+        p.send_from_a(t.at_ms(sent), [packet(2)]);
+        p.assert_a_to_b([TransportData]);
+        // B, made anew, takes none of it and says nothing.
+        p.recv_at_b(t.at_ms(sent));
+        assert_no_packets(&p.b_to_a);
+        assert_no_packets(&p.received_at_b);
+
+        // Not before the time is up: what A sends till then is a keepalive at most.
+        let due = sent + NO_ANSWER_TIMEOUT.as_millis() as u64;
+        p.event_a(t.at_ms(due - 100));
+        assert_eq!(initiations(&p.a_to_b), 0);
+        p.drop_a_to_b();
+        p.event_a(t.at_ms(due + NO_ANSWER_SLACK.as_millis() as u64));
+        p.assert_a_to_b([HandshakeInitiation]);
+
+        // B answers it, and data goes through on the session that makes.
+        let at = t.at_ms(due + 1_000);
+        p.recv_at_b(at);
+        p.assert_b_to_a([HandshakeResponse]);
+        p.recv_at_a(at);
+        p.assert_a_to_b([TransportData]);
+        p.recv_at_b(at);
+        p.send_from_a(at, [packet(3)]);
+        p.recv_at_b(at);
+        p.assert_received_at_b([packet(3)]);
+    }
+
+    // ThinkTerm (no answer): a peer that is there but has nothing to send answers data with
+    // keepalives, sooner than the rule's time: data going one way starts no handshake.
+    #[test]
+    fn one_way_data_answered_by_keepalives_starts_no_handshake() {
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.recv_at_b(t.at(0));
+        // Short of the 120 s after which A, the initiator, rotates the session anyway.
+        for s in 1..=100 {
+            let now = t.at(s);
+            p.send_from_a(now, [packet(2)]);
+            p.event_a(now);
+            p.event_b(now);
+            assert_eq!(initiations(&p.a_to_b), 0, "A at {s}s");
+            assert_eq!(initiations(&p.b_to_a), 0, "B at {s}s");
+            p.recv_at_b(now);
+            p.recv_at_a(now);
+        }
+    }
+
+    // ThinkTerm (no answer): an idle session -- keepalives at most, either way -- starts no
+    // handshake; nor does one whose peer went while nothing was sent to it.
+    #[test]
+    fn an_idle_session_starts_no_handshake() {
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.recv_at_b(t.at(0));
+        for s in 1..=100 {
+            p.event_a(t.at(s));
+            p.event_b(t.at(s));
+            assert_eq!(
+                initiations(&p.a_to_b) + initiations(&p.b_to_a),
+                0,
+                "at {s}s"
+            );
+            p.recv_at_b(t.at(s));
+            p.recv_at_a(t.at(s));
+        }
+        p.restart_b();
+        for s in 101..=400 {
+            p.event_a(t.at(s));
+            assert_eq!(initiations(&p.a_to_b), 0, "at {s}s");
+            p.drop_a_to_b();
+        }
+    }
+
+    // ThinkTerm (no answer): keepalives -- empty packets, as a persistent keepalive sends -- wait
+    // for no answer.
+    #[test]
+    fn keepalives_alone_start_no_handshake() {
+        let t = TestClock::new();
+        let mut p = session_then_b_restarts(&t);
+        for s in 1..SESSION_LIFETIME.as_secs() {
+            p.send_from_a(t.at(s), [PacketMut::new(0)]);
+            p.event_a(t.at(s));
+            assert_eq!(initiations(&p.a_to_b), 0, "at {s}s");
+            p.drop_a_to_b();
+        }
+    }
+
+    // ThinkTerm (no answer): a peer gone for good, with data going to it all along: the first
+    // new handshake goes NO_ANSWER_TIMEOUT after the first data, the next ones no faster than a
+    // handshake retries -- never a storm -- and none once data has stopped and the last
+    // handshake has given up.
+    #[test]
+    fn a_peer_gone_for_good_is_asked_no_faster_than_a_handshake_retries() {
+        let t = TestClock::new();
+        let mut p = session_then_b_restarts(&t);
+        let mut asked = vec![];
+        let first_data = 1_000;
+        let last_data = 250_000;
+        for ms in (first_data..=last_data).step_by(100) {
+            let now = t.at_ms(ms);
+            p.send_from_a(now, [packet(2)]);
+            p.event_a(now);
+            asked.extend(std::iter::repeat_n(ms, initiations(&p.a_to_b)));
+            p.drop_a_to_b();
+        }
+        let due = first_data + NO_ANSWER_TIMEOUT.as_millis() as u64;
+        assert!(
+            (due..=due + NO_ANSWER_SLACK.as_millis() as u64).contains(&asked[0]),
+            "{asked:?}"
+        );
+        let retry = HANDSHAKE_RETRY_TIMEOUT.as_millis() as u64;
+        let closest = asked.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(closest >= retry - 500, "{asked:?}");
+        assert!(asked.len() as u64 <= (last_data - asked[0]) / (retry - 500) + 1);
+
+        // Data stopped: the last rule's check and the handshake it may start run out.
+        let quiet = last_data
+            + (NO_ANSWER_TIMEOUT + NO_ANSWER_SLACK + HANDSHAKE_FAILURE_TIMEOUT).as_millis() as u64
+            + 1_000;
+        for ms in (last_data + 100..=quiet + 300_000).step_by(100) {
+            p.event_a(t.at_ms(ms));
+            if ms > quiet {
+                assert_eq!(initiations(&p.a_to_b), 0, "at {ms}ms");
+            }
+            p.drop_a_to_b();
+        }
+    }
+
+    // ThinkTerm (no answer): turned off, the rule never runs, and the session's own timers are
+    // as upstream's (see without_the_rule_unanswered_data_waits_for_the_session_to_expire);
+    // turned off while a check is due, that check goes too.
+    #[test]
+    fn turned_off_while_due_the_check_goes() {
+        let t = TestClock::new();
+        let mut p = session_then_b_restarts(&t);
+        p.send_from_a(t.at(1), [packet(2)]);
+        p.a.set_no_answer_handshake(false);
+        for s in 2..60 {
+            p.event_a(t.at(s));
+            assert_eq!(initiations(&p.a_to_b), 0, "at {s}s");
+            p.drop_a_to_b();
+        }
     }
 }

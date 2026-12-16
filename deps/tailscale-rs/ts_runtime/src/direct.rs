@@ -25,6 +25,7 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use bytes::BytesMut;
@@ -69,6 +70,43 @@ pub struct DirectActor {
     reachable: ts_bart::Table<()>,
 
     env: Env,
+
+    // ThinkTerm (send errors): added.
+    send_errors: SendErrors,
+    disco_errors: SendErrors,
+}
+
+/// ThinkTerm (send errors): which failed sends are logged. Where the system refuses to send UDP
+/// at all -- a firewall rule that rejects it -- every packet fails alike, and each was a line of
+/// its own: tens a second while a connection retried. A kind of failure is logged the first
+/// time, and then once a [`SEND_ERRORS_EVERY`] at most, with how many went unlogged meanwhile.
+#[derive(Debug, Default)]
+struct SendErrors(Vec<(ErrorKind, Instant, u64)>);
+
+/// ThinkTerm (send errors): see [`SendErrors`].
+const SEND_ERRORS_EVERY: Duration = Duration::from_secs(60);
+
+impl SendErrors {
+    /// A send failed with `kind` at `now`: how many of its kind failed unlogged before it, if it
+    /// is to be logged.
+    fn failed(&mut self, kind: ErrorKind, now: Instant) -> Option<u64> {
+        match self.0.iter_mut().find(|(seen, ..)| *seen == kind) {
+            Some((_, logged, unlogged))
+                if now.saturating_duration_since(*logged) < SEND_ERRORS_EVERY =>
+            {
+                *unlogged += 1;
+                None
+            }
+            Some((_, logged, unlogged)) => {
+                *logged = now;
+                Some(std::mem::take(unlogged))
+            }
+            None => {
+                self.0.push((kind, now, 0));
+                Some(0)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +184,8 @@ impl kameo::Actor for DirectActor {
             addrs_v6: vec![],
             reachable: Default::default(),
             tx,
+            send_errors: Default::default(),
+            disco_errors: Default::default(),
         })
     }
 }
@@ -242,7 +282,11 @@ impl Message<SendDisco> for DirectActor {
         };
 
         if let Err(e) = sock.send_to(&buf, ep).await {
-            tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
+            // ThinkTerm (send errors): logged as SendErrors says, the socket no longer borrowed.
+            let sock = format!("{sock:?}");
+            if let Some(unlogged) = self.disco_errors.failed(e.kind(), Instant::now()) {
+                tracing::warn!(?ep, error = %e, %sock, unlogged, "sending disco msg");
+            }
         } else {
             tracing::trace!(?ep, "sent disco msg");
         }
@@ -383,9 +427,17 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
 
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
+        // ThinkTerm (send errors): the failures, logged as SendErrors says once the socket is no
+        // longer borrowed.
+        let mut failed = Vec::new();
         for pkt in pkts {
             if let Err(e) = sock.send_to(&pkt, addr).await {
-                tracing::error!(error = %e, "sending packet");
+                failed.push(e);
+            }
+        }
+        for e in failed {
+            if let Some(unlogged) = self.send_errors.failed(e.kind(), Instant::now()) {
+                tracing::error!(error = %e, unlogged, "sending packet");
             }
         }
     }
@@ -431,5 +483,40 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 panic!()
             }
         }
+    }
+}
+
+// ThinkTerm (send errors): added.
+#[cfg(test)]
+mod send_errors_tests {
+    use super::*;
+
+    #[test]
+    fn a_kind_of_failure_is_logged_at_first_then_once_a_while_with_the_count() {
+        let mut errors = SendErrors::default();
+        let start = Instant::now();
+        assert_eq!(errors.failed(ErrorKind::PermissionDenied, start), Some(0));
+        for _ in 0..97 {
+            assert_eq!(
+                errors.failed(ErrorKind::PermissionDenied, start + Duration::from_secs(1)),
+                None
+            );
+        }
+        // Another kind is its own.
+        let later = start + Duration::from_secs(2);
+        assert_eq!(errors.failed(ErrorKind::NetworkUnreachable, later), Some(0));
+        assert_eq!(errors.failed(ErrorKind::NetworkUnreachable, later), None);
+        // Once a while is over, with how many went unlogged.
+        let after = start + SEND_ERRORS_EVERY;
+        assert_eq!(errors.failed(ErrorKind::PermissionDenied, after), Some(97));
+        assert_eq!(errors.failed(ErrorKind::PermissionDenied, after), None);
+        assert_eq!(
+            errors.failed(ErrorKind::PermissionDenied, after + SEND_ERRORS_EVERY),
+            Some(1)
+        );
+        assert_eq!(
+            errors.failed(ErrorKind::NetworkUnreachable, after + SEND_ERRORS_EVERY),
+            Some(1)
+        );
     }
 }

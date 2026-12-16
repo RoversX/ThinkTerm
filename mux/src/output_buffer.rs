@@ -337,7 +337,7 @@ mod tests {
     fn a_wait_for_more_output_follows_a_flood() {
         let (mut tx, mut rx) = channel();
         tx.write_all_flooding(b"x").unwrap();
-        rx.read(&mut [0; 8]).unwrap();
+        assert_eq!(rx.read(&mut [0; 8]).unwrap(), 1);
         let writer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
             tx.write_all_flooding(b"y").unwrap();

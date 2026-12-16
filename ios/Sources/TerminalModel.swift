@@ -108,6 +108,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The host's other address the connection went through, when it went
     /// through one (`Notify.onPublished` "via"); none while it is down.
     @Published var reachedVia: String?
+    /// Whether QUIC carries the connection (`Notify.onPublished`
+    /// "transport"); false while it is down.
+    @Published var reachedQuic = false
     /// The key panel is up in the keyboard's place.
     #if DEBUG
     @Published var panelOpen = ProcessInfo.processInfo.arguments.contains("--keypanel")
@@ -332,6 +335,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         settings.$contrast.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$resizeMode.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$autoReconnect.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
+        settings.$quic.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$paneBars.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$language.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         // The server is asked which git repository each project is in only
@@ -1221,6 +1225,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async {
                 if self.reachedVia != via { self.reachedVia = via }
             }
+        case "transport":
+            let quic = value == "quic"
+            DispatchQueue.main.async {
+                if self.reachedQuic != quic { self.reachedQuic = quic }
+            }
         case "agent_finished", "agent_waiting":
             // A banner in the app while it is in front (`AgentBanners`).
             guard let told = ViewJSON.decode(AgentTold.self, value) else { return }
@@ -1258,6 +1267,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         core.setSetting(key: "min-contrast", value: String(contrast))
         core.setSetting(key: "resize-mode", value: settings.resizeMode == "release" ? "\"release\"" : "\"live\"")
         applyAutoReconnect()
+        // The next connections may move to QUIC; one up now stays as it is.
+        core.setSetting(key: "quic", value: settings.quic ? "true" : "false")
         core.setSetting(key: "pane-bars", value: settings.paneBars ? "true" : "false")
         // The core's own menus and messages follow the app's language.
         core.setSetting(key: "language", value: "\"\(L10n.currentTag)\"")

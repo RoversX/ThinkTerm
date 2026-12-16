@@ -736,7 +736,7 @@ private struct HostHeroSession: View {
 
     var body: some View {
         let state = SessionState(model, autoReconnect: model.autoReconnect)
-        HostStatusPill(state: state, via: model.reachedVia)
+        HostStatusPill(state: state, via: model.reachedVia, quic: model.reachedQuic)
         HostActions(host: host, state: state) { model.disconnect() }
     }
 }
@@ -745,10 +745,12 @@ private struct HostStatusPill: View {
     let state: SessionState
     /// The other address of the host's the session went through, if any.
     var via: String? = nil
+    /// Whether QUIC carries the session.
+    var quic = false
 
     private var look: (text: String, color: Color) {
         switch state {
-        case .connected: return (HostStore.withVia(tr("host.connected"), via), .green)
+        case .connected: return (HostStore.withVia(tr("host.connected"), via, quic), .green)
         case .connecting: return (tr("connecting"), .orange)
         case .lost: return (tr("conn.disconnected"), .red)
         case .none: return (tr("host.notconnected"), .secondary)

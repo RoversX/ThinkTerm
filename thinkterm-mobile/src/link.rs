@@ -43,6 +43,7 @@ pub(crate) fn test_link() -> SshLink {
             keepalive_secs: 0,
             jump: None,
             other_addresses: Vec::new(),
+            quic: false,
         },
         Box::new(|_| panic!("this test must not open a network connection")),
     )
@@ -139,6 +140,12 @@ impl SshLink {
     /// now stays.
     pub fn forget_host_key(&self) {
         self.0.params.borrow_mut().known_host = None;
+    }
+
+    /// Whether the dials after this one may move to QUIC (`quic`). The
+    /// connection up now stays as it is.
+    pub fn set_quic(&self, quic: bool) {
+        self.0.params.borrow_mut().quic = quic;
     }
 
     /// As `forget_host_key`, for the jump host the host is reached through.
@@ -286,6 +293,9 @@ impl SshLink {
                     Pdu::Ping(_) => {
                         let _ = self.send(&Pdu::Pong(codec::Pong {}), 0);
                     }
+                    // The answer to the network thread's own ping, which
+                    // looks whether QUIC still carries (`ssh::carry`).
+                    Pdu::Pong(_) => {}
                     Pdu::FrontendAccessState(access) => {
                         self.0.lease.borrow_mut().apply_access(&access);
                         self.push(Pdu::FrontendAccessState(access));

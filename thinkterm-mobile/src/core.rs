@@ -580,6 +580,9 @@ struct State {
     /// The other address of the host's the connection went through, as
     /// last told the shell (`set_via`).
     via: Option<String>,
+    /// Whether QUIC carries the connection, as last told the shell
+    /// (`set_quic`).
+    quic: bool,
     target: Option<Target>,
     next_generation: u64,
     /// One per link made; a network event from an older one is dropped.
@@ -805,6 +808,7 @@ impl State {
             app: None,
             link_down: false,
             via: None,
+            quic: false,
             target: None,
             next_generation: 1,
             link_serial: 0,
@@ -2394,6 +2398,19 @@ impl State {
             Cmd::SetSetting { key, value } => {
                 self.settings.retain(|(k, _)| k != &key);
                 self.settings.push((key.clone(), value.clone()));
+                // The core's own: the connection up now stays as it is, and
+                // its next dials follow the setting. The App has no such
+                // setting.
+                if key == "quic" {
+                    let quic = self.quic_allowed();
+                    if let Some(link) = &self.link {
+                        link.set_quic(quic);
+                    }
+                    if let Some(ssh) = self.ssh.as_mut() {
+                        ssh.quic = quic;
+                    }
+                    return;
+                }
                 // A dial waiting to be made again follows the setting.
                 if key == "auto-reconnect" && self.app.is_none() && self.ssh.is_some() {
                     self.redialing = self.auto_reconnect();
@@ -2662,6 +2679,27 @@ impl State {
         }
     }
 
+    /// Whether QUIC carries the connection (`quic`): told the shell as it
+    /// changes (`Notify::on_published`, "transport", "quic" or empty), as
+    /// "via" is.
+    fn set_quic(&mut self, quic: bool) {
+        if quic != self.quic {
+            let said = if quic { "quic" } else { "" };
+            self.notify.on_published("transport".into(), said.into());
+            self.quic = quic;
+        }
+    }
+
+    /// Whether a connection may move to QUIC: the shell's `quic` setting,
+    /// off unless it turns it on.
+    fn quic_allowed(&self) -> bool {
+        self.settings
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "quic")
+            .is_some_and(|(_, value)| value == "true")
+    }
+
     fn set_status(&mut self, status: &str) {
         if self.status != status {
             self.status = status.to_string();
@@ -2689,6 +2727,8 @@ impl State {
             self.chats_kept.clear();
             self.pending_sends.clear();
         }
+        let mut params = params;
+        params.ssh.quic = self.quic_allowed();
         self.device_id = params.device_id.clone();
         self.fonts = Some(Rc::new(load_fonts(&params.font_paths)?));
         self.size_pt = params.size_pt;
@@ -2721,6 +2761,7 @@ impl State {
         let dial = link.connect();
         self.link = Some(link);
         self.set_via(None);
+        self.set_quic(false);
         self.conn = Conn::Connecting;
         self.set_status(&format!("connecting to {}@{}:{}", ssh.user, ssh.host, ssh.port));
         let tx = self.cmd_tx.clone();
@@ -2762,8 +2803,9 @@ impl State {
         self.redial_at = None;
         self.ssh = None;
         // Its close is dropped as an earlier link's (the serial above): the
-        // address it went through goes now.
+        // address it went through goes now, and the way it went.
         self.set_via(None);
+        self.set_quic(false);
         if let Some(link) = self.link.take() {
             link.shutdown();
         }
@@ -2875,24 +2917,10 @@ impl State {
             return true;
         }
         let said = reason.to_ascii_lowercase();
-        let lasting = [
-            "refused the login",
-            "host key",
-            "key changed",
-            "authentication",
-            "permission denied",
-            "no thinkterm on the host",
-            "runs a newer thinkterm",
-            "runs an older thinkterm",
-            "private key",
-            "loading the key",
-            "passphrase",
-            // Cancelled, or no key came: dialling again would only put the
-            // sheet up again.
-            "security key",
-        ]
-        .iter()
-        .any(|word| said.contains(word));
+        let lasting = crate::ssh::SIGN_IN_LASTING
+            .iter()
+            .chain(&["no thinkterm on the host", "runs a newer thinkterm", "runs an older thinkterm"])
+            .any(|word| said.contains(word));
         if lasting {
             self.redial_lasting = true;
         }
@@ -2979,7 +3007,13 @@ impl State {
             // A dial of this link's since shut down or replaced: what it
             // says of its transport is not the current dial's, and its close
             // would fail the dial now on its way. Its uploads end with it.
-            Net::Connected { .. } | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
+            Net::Connected { .. } | Net::Via(_) | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
+            // The session beside QUIC signed in to again: the server status
+            // page's runs that failed with the one before open on it.
+            Net::Via(via) => {
+                self.set_via(via);
+                self.monitor.side_back(&link, &*self.notify);
+            }
             // A chat's channel of a dial before is no chat of this one's.
             Net::ChatLine { .. } | Net::ChatEnded { .. } if earlier => {}
             Net::MonitorOpened { .. } | Net::MonitorLines { .. } | Net::MonitorEnded { .. } if earlier => {}
@@ -2990,8 +3024,12 @@ impl State {
                 self.end_unfinished_uploads(&reason);
                 self.notify.on_log(format!("an earlier dial ended: {reason}"));
             }
-            Net::Connected { via } => {
+            Net::Connected { via, quic } => {
                 self.set_via(via);
+                self.set_quic(quic);
+                if quic {
+                    self.notify.on_log("connected over QUIC".into());
+                }
                 link.opened();
                 // The server status page's channels went with the last.
                 self.monitor.connected(&link, &*self.notify);
@@ -3089,6 +3127,7 @@ impl State {
             Net::Uploaded { id, result } => self.upload_ended(id, result),
             Net::Closed(reason) => {
                 self.set_via(None);
+                self.set_quic(false);
                 self.monitor.disconnected(&*self.notify);
                 // What was on its way went with the connection, and the
                 // channels of the chats left with it.
@@ -3388,7 +3427,9 @@ impl State {
             app.visibility_changed(false);
         }
         app.composing(self.composing);
-        for (key, value) in &self.settings {
+        // "quic" is the core's own (`Cmd::SetSetting`): the App has no such
+        // setting.
+        for (key, value) in self.settings.iter().filter(|(key, _)| key != "quic") {
             if let Err(err) = app.set_setting(key, value) {
                 self.notify.on_log(format!("setting {key}: {err}"));
             }
@@ -4340,7 +4381,7 @@ mod tests {
         assert_eq!(state.chat.as_ref().unwrap().server.as_deref(), Some("server-a"));
 
         state.conn = Conn::Attaching;
-        state.on_net(state.link_serial, 0, Net::Connected { via: None });
+        state.on_net(state.link_serial, 0, Net::Connected { via: None, quic: false });
         state.chat_cmd(ChatCmd::Retry);
         assert_eq!(state.chat.as_ref().unwrap().generation, original);
         state.conn = Conn::Ready;
@@ -4448,6 +4489,7 @@ mod tests {
             keepalive_secs: 0,
             jump: None,
             other_addresses: Vec::new(),
+            quic: false,
         });
         state.conn = Conn::Disconnected("connection refused".into());
         assert!(state.dial_failed("ssh transport: Connection refused (os error 111)"));
@@ -4506,6 +4548,17 @@ mod tests {
         assert!(state.redial_at.is_none() && !state.redialing);
         assert!(!state.dial_failed("timed out"));
         assert!(state.redial_at.is_none());
+    }
+
+    #[test]
+    fn quic_is_off_until_the_shell_turns_it_on() {
+        let mut state = state();
+        assert!(!state.quic_allowed(), "no setting given: off");
+        let set = |value: &str| Cmd::SetSetting { key: "quic".into(), value: value.into() };
+        state.handle(set("true"));
+        assert!(state.quic_allowed());
+        state.handle(set("false"));
+        assert!(!state.quic_allowed());
     }
 
     #[test]
@@ -4845,14 +4898,14 @@ mod tests {
         let link = crate::link::test_link();
         state.link = Some(link.clone());
         let (first, _) = link.begin_dial();
-        let lan = Net::Connected { via: Some("192.168.1.10".into()) };
+        let lan = Net::Connected { via: Some("192.168.1.10".into()), quic: false };
         state.handle(Cmd::Net { serial, dial: first, net: lan });
         // Down: none until it is back.
         state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("gone".into()) });
         // The App's own redial leaves the status as it was; through another
         // of the host's addresses, the shell hears of it all the same.
         let (second, _) = link.begin_dial();
-        let public = || Net::Connected { via: Some("203.0.113.7:2222".into()) };
+        let public = || Net::Connected { via: Some("203.0.113.7:2222".into()), quic: true };
         state.handle(Cmd::Net { serial, dial: second, net: public() });
         state.handle(Cmd::Net { serial, dial: second, net: public() });
         // Ended by the person: its close never comes through, the label goes.
@@ -4873,7 +4926,7 @@ mod tests {
         // before the first dial's thread has said goodbye.
         link.shutdown();
         let (second, mut answer) = link.begin_dial();
-        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected { via: None } });
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected { via: None, quic: false } });
         state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("let go".into()) });
         assert!(matches!(answer.try_recv(), Ok(None)), "the second dial still waits for its own");
         assert!(!link.is_open());

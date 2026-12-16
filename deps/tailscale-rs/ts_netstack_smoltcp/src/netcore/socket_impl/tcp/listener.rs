@@ -118,8 +118,7 @@ impl Netstack {
         match cmd {
             TcpListenCommand::Listen { local_endpoint } => {
                 let mut listener = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
-                super::notice_lost_peers(&mut listener); // ThinkTerm (lost peers)
-                super::send_at_once(&mut listener); // ThinkTerm (no delay)
+                super::configure_socket(&mut listener, &self.config); // ThinkTerm (TCP recovery)
 
                 if let Err(e) = listener.listen(local_endpoint) {
                     return Response::Error(e.into());
@@ -407,8 +406,7 @@ impl Netstack {
                 tcp::SocketBuffer::new(vec![0; self.config.tcp_buffer_size]),
                 tcp::SocketBuffer::new(vec![0; self.config.tcp_buffer_size]),
             );
-            super::notice_lost_peers(&mut new_listener); // ThinkTerm (lost peers)
-            super::send_at_once(&mut new_listener); // ThinkTerm (no delay)
+            super::configure_socket(&mut new_listener, &self.config); // ThinkTerm (TCP recovery)
 
             if let Err(e) = new_listener.listen(listener.local_endpoint) {
                 // invariant failure: the only variants for ListenError are
