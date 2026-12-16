@@ -452,17 +452,18 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     // MARK: connection
 
-    /// The chosen face first, the symbols fallback after it, then the
-    /// chosen face's bold and italic files where it has them: the core
-    /// knows them by name, and makes its own for a face without. Fewer
-    /// than two paths means a needed file is missing from the bundle.
+    /// The chosen face first, the icons' face after it, then the symbols
+    /// none of them has (such as U+23F5), then the chosen face's bold
+    /// and italic files where it has them: the core knows them by name, and
+    /// makes its own for a face without. Fewer than two paths means a needed
+    /// file is missing from the bundle.
     var fontPaths: [String] {
         let family = terminalFace.replacingOccurrences(of: "-Regular", with: "")
         let styles = ["Bold", "Italic", "BoldItalic"].map { "\(family)-\($0)" }
         let find = { (name: String) in Bundle.main.path(forResource: name, ofType: "ttf") }
         let needed = [terminalFace, "SymbolsNerdFontMono-Regular"].compactMap(find)
         guard needed.count == 2 else { return needed }
-        return needed + styles.compactMap(find)
+        return needed + [PhoneGlyphs.face].compactMap(find) + styles.compactMap(find)
     }
 
     /// This install's name to the servers, made once: the tab this phone

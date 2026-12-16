@@ -226,6 +226,9 @@ ASSETS = [
       "their own projects' licenses, listed at "
       "https://github.com/ryanoasis/nerd-fonts#glyph-sets.",
       read(os.path.join(ROOT, "assets", "fonts", "LICENSE_POWERLINE_EXTRA.txt"))]),
+    # ThinkTerm Symbols, cut from it by ci/make-symbols-font.py.
+    ("Noto Sans Symbols 2", "OFL-1.1", "https://github.com/notofonts/symbols",
+     ["Copyright 2022 The Noto Project Authors (https://github.com/notofonts/symbols)\n\n" + OFL]),
     ("Lucide", "ISC AND MIT", "https://lucide.dev",
      [read(os.path.join(ROOT, "third_party", "lucide", "LICENSE"))]),
     ("Lobe Icons", "MIT", "https://github.com/lobehub/lobe-icons",

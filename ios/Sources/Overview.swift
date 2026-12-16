@@ -426,8 +426,8 @@ enum ScreenPainter {
 }
 
 /// The terminal's faces, which the core reads from the app's files, made
-/// known to CoreText too, for the pictures of screens; the icons' face
-/// after either, as the core falls back to it.
+/// known to CoreText too, for the pictures of screens; the icons' face and
+/// the app's symbols face after either, as the core falls back to them.
 enum TerminalFaces {
     /// The system's faces with plain forms of the symbols that are text
     /// unless asked to be pictures, in the order tried: what the app's own
@@ -447,13 +447,17 @@ enum TerminalFaces {
                 CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
             }
         }
-        guard let url = Bundle.main.url(forResource: "SymbolsNerdFontMono-Regular", withExtension: "ttf") else { return [] }
-        return CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] ?? []
+        _ = PhoneGlyphs.registered
+        return ["SymbolsNerdFontMono-Regular", PhoneGlyphs.face].flatMap { name -> [CTFontDescriptor] in
+            guard let url = Bundle.main.url(forResource: name, withExtension: "ttf") else { return [] }
+            return CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] ?? []
+        }
     }()
 
     /// `face`, by its PostScript name, at `size`; what it lacks is looked
-    /// for in the icons' face, then in the plain faces, before the
-    /// system's -- so a screen's picture draws a symbol as the screen does.
+    /// for in the icons' face and the app's symbols face, then in the plain
+    /// faces, before the system's -- so a screen's picture draws a symbol
+    /// as the screen does.
     static func font(_ face: String, size: CGFloat) -> CTFont {
         let descriptor = CTFontDescriptorCreateWithAttributes([
             kCTFontNameAttribute: face,

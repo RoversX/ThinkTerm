@@ -1360,7 +1360,7 @@ private fun ChatRowView(row: ChatRow, model: TerminalModel, dark: Boolean, revea
             if (row.text.isNotEmpty()) {
                 SelectionContainer {
                     Text(
-                        row.text,
+                        symbolsFilled(row.text),
                         fontSize = 16.sp,
                         lineHeight = 23.sp,
                         color = ink,
@@ -1458,7 +1458,7 @@ private fun FoldView(row: ChatRow.Fold, model: TerminalModel, dark: Boolean, sec
             }
             DesktopIcon(foldIcon(row.icon), size = 15.dp, tint = secondary)
             Text(
-                row.label,
+                symbolsFilled(row.label),
                 fontSize = 14.sp,
                 color = secondary,
                 maxLines = 1,
@@ -1556,7 +1556,7 @@ private fun GroupView(row: ChatRow.Group, model: TerminalModel, dark: Boolean, s
             }
             DesktopIcon(foldIcon(row.icon), size = 15.dp, tint = secondary)
             Text(
-                row.label,
+                symbolsFilled(row.label),
                 fontSize = 14.sp,
                 color = secondary,
                 maxLines = 1,
@@ -1609,14 +1609,14 @@ private fun FoldBodyView(body: FoldBody, dark: Boolean, secondary: Color, onOpen
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            Text(body.text, fontFamily = mono, fontSize = 12.sp, lineHeight = 17.sp, color = secondary, softWrap = false)
+            Text(symbolsFilled(body.text), fontFamily = mono, fontSize = 12.sp, lineHeight = 17.sp, color = secondary, softWrap = false)
         }
         is FoldBody.Listing -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             for ((n, line) in body.lines.withIndex()) {
                 // A file read opens on a tap; a search or a folder does not.
                 val path = body.paths.getOrNull(n).orEmpty()
                 Text(
-                    line,
+                    symbolsFilled(line),
                     fontFamily = mono,
                     fontSize = 12.5.sp,
                     color = if (path.isEmpty()) secondary else LeadBlue,
@@ -1640,7 +1640,7 @@ private fun FoldBodyView(body: FoldBody, dark: Boolean, secondary: Color, onOpen
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(file.path, fontFamily = mono, fontSize = 11.5.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        Text(symbolsFilled(file.path), fontFamily = mono, fontSize = 11.5.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                         DesktopIcon("eye", size = 13.dp, tint = secondary.copy(alpha = 0.7f))
                     }
                     // As wide as its widest line, and the box at least: a
@@ -1656,7 +1656,7 @@ private fun FoldBodyView(body: FoldBody, dark: Boolean, secondary: Color, onOpen
                                     else -> Triple(Color.Transparent, secondary, " ")
                                 }
                                 Text(
-                                    if (line.t == "hunk") line.s else "$mark ${line.s}",
+                                    symbolsFilled(if (line.t == "hunk") line.s else "$mark ${line.s}"),
                                     fontFamily = mono,
                                     fontSize = 11.5.sp,
                                     lineHeight = 17.sp,
@@ -1685,12 +1685,12 @@ fun MdBlocks(blocks: List<MdBlock>, color: Color, dark: Boolean, onCopy: ((Strin
             when (block) {
                 is MdBlock.Para -> {
                     val mark = lineMark()
-                    Text(spans(block.spans, mono, inlineGround), fontSize = 16.sp, lineHeight = 24.sp, color = color, onTextLayout = mark.onLayout, modifier = mark.modifier)
+                    Text(symbolsFilled(spans(block.spans, mono, inlineGround)), fontSize = 16.sp, lineHeight = 24.sp, color = color, onTextLayout = mark.onLayout, modifier = mark.modifier)
                 }
                 is MdBlock.Heading -> {
                     val mark = lineMark()
                     Text(
-                        spans(block.spans, mono, inlineGround),
+                        symbolsFilled(spans(block.spans, mono, inlineGround)),
                         fontSize = when (block.level) { 1 -> 20.sp; 2 -> 18.sp; else -> 16.5.sp },
                         lineHeight = when (block.level) { 1 -> 27.sp; 2 -> 25.sp; else -> 23.sp },
                         fontWeight = FontWeight.SemiBold,
@@ -1702,13 +1702,13 @@ fun MdBlocks(blocks: List<MdBlock>, color: Color, dark: Boolean, onCopy: ((Strin
                 is MdBlock.Item -> Row(Modifier.padding(start = (block.depth * 18).dp)) {
                     val mark = lineMark()
                     Text(block.mark, fontSize = 16.sp, lineHeight = 24.sp, color = color.copy(alpha = 0.55f), modifier = Modifier.width(22.dp))
-                    Text(spans(block.spans, mono, inlineGround), fontSize = 16.sp, lineHeight = 24.sp, color = color, onTextLayout = mark.onLayout, modifier = mark.modifier)
+                    Text(symbolsFilled(spans(block.spans, mono, inlineGround)), fontSize = 16.sp, lineHeight = 24.sp, color = color, onTextLayout = mark.onLayout, modifier = mark.modifier)
                 }
                 is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
                     val mark = lineMark()
                     Box(Modifier.width(3.dp).fillMaxHeight().clip(CircleShape).background(color.copy(alpha = 0.25f)))
                     Text(
-                        spans(block.spans, mono, inlineGround),
+                        symbolsFilled(spans(block.spans, mono, inlineGround)),
                         fontSize = 16.sp,
                         lineHeight = 24.sp,
                         color = color.copy(alpha = 0.72f),
@@ -1740,7 +1740,7 @@ fun MdBlocks(blocks: List<MdBlock>, color: Color, dark: Boolean, onCopy: ((Strin
                             .padding(start = 12.dp, end = 12.dp, top = if (headed) 0.dp else 10.dp, bottom = 10.dp),
                     ) {
                         val mark = lineMark()
-                        Text(block.text, fontFamily = mono, fontSize = 13.sp, lineHeight = 19.sp, color = color, softWrap = false, onTextLayout = mark.onLayout, modifier = mark.modifier)
+                        Text(symbolsFilled(block.text), fontFamily = mono, fontSize = 13.sp, lineHeight = 19.sp, color = color, softWrap = false, onTextLayout = mark.onLayout, modifier = mark.modifier)
                     }
                 }
                 MdBlock.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(color.copy(alpha = 0.15f)))
@@ -1776,7 +1776,7 @@ private fun MdTable(table: MdBlock.Table, color: Color, mono: FontFamily, inline
                         }
                         val last = r == all.size - 1
                         Text(
-                            spans(row.getOrNull(c).orEmpty(), mono, inlineGround),
+                            symbolsFilled(spans(row.getOrNull(c).orEmpty(), mono, inlineGround)),
                             fontSize = 14.5.sp,
                             lineHeight = 21.sp,
                             fontWeight = if (r == 0) FontWeight.SemiBold else null,
@@ -2475,7 +2475,7 @@ private fun SubtasksSheet(model: TerminalModel, pane: Int, title: String, dark: 
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         ThreadMark(agentMark(sub.state), "Open", true, 9.dp, dark)
-                        Text(sub.label, fontSize = 15.sp, color = ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(symbolsFilled(sub.label), fontSize = 15.sp, color = ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -2531,7 +2531,7 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
             DesktopIcon(if (asking) "message-circle-question-mark" else "triangle-alert", size = 14.dp, tint = Waiting)
             Text(ask.label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Waiting)
         }
-        Text(ask.question, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = ink)
+        Text(symbolsFilled(ask.question), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = ink)
         // One question that takes one pick is answered by tapping it; else
         // the picks are sent with the lead button.
         val instant = ask.questions.size == 1 && !ask.questions[0].multi
@@ -2544,7 +2544,7 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
                 ask.questions.forEachIndexed { at, q ->
                     if (ask.questions.size > 1) {
                         if (q.header.isNotEmpty()) Text(q.header, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = secondary)
-                        Text(q.question, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
+                        Text(symbolsFilled(q.question), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
                     }
                     for (option in q.options) {
                         val picked = option.label in picks[at]
@@ -2572,9 +2572,9 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(option.label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                                Text(symbolsFilled(option.label), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = ink)
                                 if (option.description.isNotEmpty()) {
-                                    Text(option.description, fontSize = 13.sp, lineHeight = 18.sp, color = secondary)
+                                    Text(symbolsFilled(option.description), fontSize = 13.sp, lineHeight = 18.sp, color = secondary)
                                 }
                             }
                             if (picked) DesktopIcon("check", size = 16.dp, tint = LeadBlue)
@@ -2594,10 +2594,10 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
-                SelectionContainer { Text(ask.body, fontFamily = monoFamily(), fontSize = 13.sp, lineHeight = 19.sp, color = ink) }
+                SelectionContainer { Text(symbolsFilled(ask.body), fontFamily = monoFamily(), fontSize = 13.sp, lineHeight = 19.sp, color = ink) }
             }
         }
-        ask.reason?.let { Text(it, fontSize = 13.sp, lineHeight = 18.sp, color = secondary) }
+        ask.reason?.let { Text(symbolsFilled(it), fontSize = 13.sp, lineHeight = 18.sp, color = secondary) }
         ask.place?.let { Text(it, fontSize = 12.sp, color = secondary) }
         Spacer(Modifier.height(2.dp))
         // Answered only in the agent's terminal, which is under the chat.

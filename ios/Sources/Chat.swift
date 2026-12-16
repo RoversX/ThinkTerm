@@ -1327,7 +1327,7 @@ struct ChatPage: View {
                 if !text.isEmpty {
                     HStack {
                         Spacer(minLength: 48)
-                        Text(text)
+                        Text(filling: text, size: 16 * chatTextScale(settings.chatText, typeSize))
                             .font(.system(size: 16 * chatTextScale(settings.chatText, typeSize)))
                             .lineSpacing(3)
                             .textSelection(.enabled)
@@ -1501,11 +1501,11 @@ struct ChatPage: View {
             Label(ask.label, systemImage: questions.isEmpty ? "exclamationmark.triangle" : "questionmark.bubble")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(waiting)
-            Text(ask.question)
+            Text(filling: ask.question, style: .headline)
                 .font(.headline)
             if !ask.body.isEmpty {
                 ScrollView {
-                    Text(ask.body)
+                    Text(filling: ask.body, size: 13)
                         .font(.system(size: 13, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
@@ -1517,7 +1517,7 @@ struct ChatPage: View {
                 .background(Color.black.opacity(scheme == .dark ? 0.36 : 0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             if let reason = ask.reason {
-                Text(reason).font(.footnote).foregroundStyle(.secondary)
+                Text(filling: reason, style: .footnote).font(.footnote).foregroundStyle(.secondary)
             }
             if let place = ask.place {
                 Text(place).font(.caption).foregroundStyle(.secondary)
@@ -4087,7 +4087,7 @@ private struct SubtasksSheet: View {
                 ForEach(Array(subtasks.enumerated()), id: \.offset) { _, sub in
                     HStack(spacing: 10) {
                         ThreadMark(status: RightPanel.status(sub.state), dot: "Open", size: 9)
-                        Text(sub.label)
+                        Text(filling: sub.label, style: .body)
                             .lineLimit(2)
                     }
                 }
@@ -4139,7 +4139,7 @@ private struct FoldView: View {
                     }
                     Image(systemName: symbol)
                         .font(.system(size: 13))
-                    Text(fold.label)
+                    Text(filling: fold.label, style: .subheadline)
                         .font(.subheadline)
                         .lineLimit(1)
                     if let added = fold.added, added > 0 {
@@ -4224,7 +4224,7 @@ private struct GroupView: View {
                     }
                     Image(systemName: foldSymbol(group.icon))
                         .font(.system(size: 13))
-                    Text(group.label)
+                    Text(filling: group.label, style: .subheadline)
                         .font(.subheadline)
                         .lineLimit(1)
                     if let added = group.added, added > 0 {
@@ -4286,7 +4286,7 @@ private struct FoldBodyView: View {
             MarkdownBlocks(blocks: blocks, copies: false).foregroundStyle(.secondary)
         case let .output(text):
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(text)
+                Text(filling: text, size: 12 * scale)
                     .font(.system(size: 12 * scale, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -4302,13 +4302,13 @@ private struct FoldBodyView: View {
                     // A file read opens on a tap; a search or a folder does not.
                     let path = n < paths.count ? paths[n] : ""
                     if path.isEmpty {
-                        Text(line)
+                        Text(filling: line, size: 12.5 * scale)
                             .font(.system(size: 12.5 * scale, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else {
                         Button { open(path) } label: {
-                            Text(line)
+                            Text(filling: line, size: 12.5 * scale)
                                 .font(.system(size: 12.5 * scale, design: .monospaced))
                                 .foregroundStyle(.tint)
                                 .lineLimit(1)
@@ -4324,7 +4324,7 @@ private struct FoldBodyView: View {
                         // The file as it is now, on a tap.
                         Button { open(file.path) } label: {
                             HStack(spacing: 6) {
-                                Text(file.path)
+                                Text(filling: file.path, size: 11.5 * scale)
                                     .font(.system(size: 11.5 * scale, design: .monospaced))
                                     .lineLimit(1)
                                 Image(systemName: "eye")
@@ -4363,7 +4363,7 @@ private struct FoldBodyView: View {
         case "hunk": (.clear, Color(red: 0.5, green: 0.55, blue: 1.0), "")
         default: (.clear, .secondary, "  ")
         }
-        return Text(mark + line.s)
+        return Text(filling: mark + line.s, size: 11.5 * scale)
             .font(.system(size: 11.5 * scale, design: .monospaced))
             .foregroundStyle(ink)
             .fixedSize()
@@ -4530,7 +4530,9 @@ private struct SelectableListItem: UIViewRepresentable, Equatable {
             if span.code == true { attributes[.backgroundColor] = UIColor.label.withAlphaComponent(0.08) }
             if span.strike == true { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if let link = span.link, let url = URL(string: link) { attributes[.link] = url }
-            result.append(NSAttributedString(string: span.text, attributes: attributes))
+            let piece = NSMutableAttributedString(string: span.text, attributes: attributes)
+            piece.setSymbolsFont(size: font.pointSize, on: PhoneGlyphs.runs(in: span.text), of: span.text)
+            result.append(piece)
         }
         result.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: result.length))
         // Appending streamed words or changing the font must keep a selection
@@ -4623,7 +4625,7 @@ struct MarkdownBlocks: View, Equatable {
                     .padding(.top, copies ? 0 : 8)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Text(text)
+                    Text(filling: text, size: 13 * scale)
                         .font(.system(size: 13 * scale, design: .monospaced))
                         .lineSpacing(2)
                         .fixedSize()
@@ -4656,6 +4658,8 @@ struct MarkdownBlocks: View, Equatable {
             font = font.weight(span.bold == true ? .semibold : weight)
             if span.italic == true { font = font.italic() }
             piece.font = font
+            piece.setFont(PhoneGlyphs.font(size: span.code == true ? size - 2 : size),
+                          on: PhoneGlyphs.runs(in: span.text), of: span.text)
             if span.code == true { piece.backgroundColor = Color.primary.opacity(0.08) }
             if span.strike == true { piece.strikethroughStyle = .single }
             if let link = span.link, let url = URL(string: link) {
@@ -4696,7 +4700,7 @@ struct QuestionPicks: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                             }
-                            Text(question.question)
+                            Text(filling: question.question, style: .subheadline)
                                 .font(.subheadline.weight(.medium))
                         }
                         ForEach(question.options, id: \.label) { option in
@@ -4743,10 +4747,10 @@ struct QuestionPicks: View {
         } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(option.label)
+                    Text(filling: option.label, style: .body)
                         .font(.body.weight(.semibold))
                     if !option.description.isEmpty {
-                        Text(option.description)
+                        Text(filling: option.description, style: .footnote)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

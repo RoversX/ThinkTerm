@@ -1490,4 +1490,69 @@ mod tests {
         assert!(!glyph.has_color);
         assert_eq!(glyph.data.len(), glyph.width * glyph.height * 4);
     }
+
+    /// The phones' faces, in their order: the terminal's, the icons', then
+    /// ThinkTerm Symbols (ci/make-symbols-font.py).
+    fn phone_faces() -> FontSet {
+        let face = |name: &str, path: &str| {
+            let path = format!("{}/../assets/{path}", env!("CARGO_MANIFEST_DIR"));
+            Face::new(name, std::fs::read(path).unwrap(), 0).unwrap()
+        };
+        FontSet::new(vec![
+            face("JetBrains Mono", "fonts/JetBrainsMono-Regular.ttf"),
+            face("Symbols Nerd Font Mono", "fonts/SymbolsNerdFontMono-Regular.ttf"),
+            face("ThinkTerm Symbols", "phone-fonts/ThinkTermSymbols-Regular.ttf"),
+        ])
+        .unwrap()
+    }
+
+    /// An agent's mode line. Neither other face has U+23F5, and nor
+    /// does a stock Android: the phones drew it as an empty box.
+    #[test]
+    fn the_phones_draw_the_agent_mode_arrows_with_their_own_faces() {
+        let set = phone_faces();
+        let arrows = ['\u{23f4}', '\u{23f5}', '\u{23f6}', '\u{23f7}'];
+        for c in arrows {
+            assert_eq!(set.face(0).unwrap().glyph_index(c), None, "premise: {c:?}");
+            assert_eq!(set.face(1).unwrap().glyph_index(c), None, "premise: {c:?}");
+        }
+        let text = "\u{23f5}\u{23f5} auto mode on \u{23f4}\u{23f6}\u{23f7}";
+        let shaped = shape(&set, text, None);
+        assert!(shaped.gaps.is_empty(), "{:?}", shaped.gaps);
+        let drawn: Vec<_> = shaped
+            .infos
+            .iter()
+            .filter(|g| text[g.cluster as usize..].starts_with(&arrows[..]))
+            .collect();
+        assert_eq!(drawn.len(), 5, "{:?}", shaped.infos);
+        for glyph in drawn {
+            assert_eq!(glyph.font_idx, 2, "{glyph:?}");
+            assert_ne!(glyph.glyph_pos, 0, "a glyph, not .notdef: {glyph:?}");
+            assert_eq!(glyph.num_cells, 1, "{glyph:?}");
+        }
+    }
+
+    /// The face leaves out every emoji. A phone draws those itself, many in
+    /// colour, and a plain face ahead of its own would make them black and
+    /// white.
+    #[test]
+    fn the_phones_symbols_face_has_no_emoji() {
+        let set = phone_faces();
+        let face = set.face(2).unwrap();
+        for c in ['\u{2764}', '\u{2600}', '\u{23f8}', '\u{231a}', '\u{2705}', '\u{2194}'] {
+            assert_eq!(face.glyph_index(c), None, "{c:?}");
+        }
+    }
+
+    /// The terminal sizes a fallback face's glyphs by the face's line
+    /// height: with JetBrains Mono's, the arrows sit as the text beside
+    /// them does, neither smaller nor lower.
+    #[test]
+    fn the_phones_symbols_face_has_the_terminal_face_s_line() {
+        let set = phone_faces();
+        let text = set.metrics_for_idx(0, 12.0, 96).unwrap();
+        let symbols = set.metrics_for_idx(2, 12.0, 96).unwrap();
+        assert_eq!(symbols.cell_height, text.cell_height);
+        assert_eq!(symbols.descender, text.descender);
+    }
 }

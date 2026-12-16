@@ -2065,6 +2065,7 @@ object Assets {
     private val faces = listOf(
         "JetBrainsMono-Regular.ttf", "JetBrainsMono-Bold.ttf", "JetBrainsMono-Italic.ttf",
         "JetBrainsMono-BoldItalic.ttf", "SymbolsNerdFontMono-Regular.ttf", "FiraCode-Regular.ttf",
+        SYMBOLS_FACE,
     )
 
     fun install(context: Context) {
@@ -2093,13 +2094,14 @@ object Assets {
         }
     }
 
-    /// The chosen face first, the symbols fallback after it, then the
-    /// chosen face's bold and italic files where it has them: the core
-    /// knows them by name, and makes its own for a face without.
+    /// The chosen face first, the icons' face after it, then the symbols
+    /// none of them nor the phone has (such as U+23F5), then the chosen
+    /// face's bold and italic files where it has them: the core knows them
+    /// by name, and makes its own for a face without.
     fun fontPaths(context: Context, face: String = "JetBrainsMono-Regular.ttf"): List<String> {
         val family = face.removeSuffix("-Regular.ttf")
         val styles = listOf("Bold", "Italic", "BoldItalic").map { "$family-$it.ttf" }
-        return (listOf(face, "SymbolsNerdFontMono-Regular.ttf") + styles)
+        return (listOf(face, "SymbolsNerdFontMono-Regular.ttf", SYMBOLS_FACE) + styles)
             .map { java.io.File(context.filesDir, it).absolutePath }
             .filter { java.io.File(it).exists() }
     }

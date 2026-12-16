@@ -113,8 +113,10 @@ cp assets/icon/ThinkTerm.png android/app/src/main/assets/app_icon.png
 # icons, and the app's Java and Kotlin libraries (android/libraries.json).
 python3 ios/tools/gen-licenses.py android/app/src/main/assets/licenses.json "$TARGET" android/libraries.json
 # The terminal's bold and italic text is drawn in these; Fira Code has
-# none, and the core makes its own from the regular face.
-cp assets/fonts/JetBrainsMono-Regular.ttf assets/fonts/JetBrainsMono-Bold.ttf assets/fonts/JetBrainsMono-Italic.ttf assets/fonts/JetBrainsMono-BoldItalic.ttf assets/fonts/FiraCode-Regular.ttf assets/fonts/SymbolsNerdFontMono-Regular.ttf android/app/src/main/assets/
+# none, and the core makes its own from the regular face. ThinkTerm
+# Symbols, last, has the symbols neither they nor the phone have.
+cp assets/fonts/JetBrainsMono-Regular.ttf assets/fonts/JetBrainsMono-Bold.ttf assets/fonts/JetBrainsMono-Italic.ttf assets/fonts/JetBrainsMono-BoldItalic.ttf assets/fonts/FiraCode-Regular.ttf assets/fonts/SymbolsNerdFontMono-Regular.ttf \
+   assets/phone-fonts/ThinkTermSymbols-Regular.ttf android/app/src/main/assets/
 cp thinkterm-web/www/schemes.json ios/Resources/strings.json android/app/src/main/assets/
 # The probe sshd's throwaway key, for the emulator's "This Mac" entry:
 # a debug asset, so no release build carries it.
