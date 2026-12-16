@@ -20,6 +20,9 @@ config.workspace = true
 # Which records its log keeps (see main.rs).
 env_filter.workspace = true
 log = { workspace = true, features = ["std"] }
+# The libraries under the node log by tracing: main.rs passes their records
+# on to the log while debugging, and keeps them out otherwise (`library_log`).
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 thinkterm-tailnet = { workspace = true, features = ["node"] }
 # The machine's WireGuard tunnels, held here beside the node.
 thinkterm-wireguard = { workspace = true, features = ["engine"] }

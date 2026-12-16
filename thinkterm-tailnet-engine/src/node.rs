@@ -984,7 +984,17 @@ where
             stuck = Stuck::default();
             continue;
         }
-        log::warn!("tailnet: stuck for {broken_after:?} ({status:?}); starting the node anew");
+        // Its state's name alone: a sign-in link, this machine's name and
+        // address and the control server's words stay out of the log.
+        let state = match status {
+            Status::Off => "off",
+            Status::Starting => "starting",
+            Status::NeedsLogin { .. } => "waiting for a sign-in",
+            Status::Connected { .. } => "connected",
+            Status::Failed { .. } => "failed",
+            Status::HeldElsewhere => "held elsewhere",
+        };
+        log::warn!("tailnet: stuck for {broken_after:?} ({state}); starting the node anew");
         return;
     }
 }
@@ -1072,7 +1082,7 @@ async fn forward_to_this_machine(device: Arc<Device>, shared: Arc<Shared>, on: S
     let listener = match device.tcp_listen(on).await {
         Ok(listener) => listener,
         Err(err) => {
-            log::error!("tailnet: listening on {on}: {err}");
+            log::error!("tailnet: listening on port {}: {err}", on.port());
             return;
         }
     };
@@ -1093,7 +1103,10 @@ async fn forward_to_this_machine(device: Arc<Device>, shared: Arc<Shared>, on: S
                 return;
             }
             Err(err) => {
-                log::warn!("tailnet: accepting a connection on {on}: {err}");
+                log::warn!(
+                    "tailnet: accepting a connection on port {}: {err}",
+                    on.port()
+                );
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
