@@ -1,5 +1,5 @@
 //! Optional animation metadata for viewers behind a proxy mux. A desktop pane
-//! subscribes once it draws Kitty Unicode placeholders, whose virtual
+//! subscribes once it draws Unicode image placeholders, whose virtual
 //! placements come with this metadata, and lets go once its window has
 //! painted for a minute without drawing one.
 use crate::domain::ClientInner;

@@ -2836,7 +2836,7 @@ impl crate::TermWindow {
                 double_width_rows: Vec<StableRowIndex>,
                 /// The selection's corners are rounded (the setting).
                 selection_rounded: bool,
-                /// The images the drawn rows' Kitty Unicode placeholders
+                /// The images the drawn rows' Unicode image placeholders
                 /// name, repeats and all.
                 placeholder_images: Vec<u32>,
                 error: Option<anyhow::Error>,

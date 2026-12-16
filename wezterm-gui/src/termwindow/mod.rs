@@ -3537,7 +3537,7 @@ pub struct TermWindow {
     current_highlight: Option<Arc<Hyperlink>>,
 
     quad_generation: usize,
-    /// What the panes' Kitty Unicode placeholder rows are drawn from; empty
+    /// What the panes' Unicode image placeholder rows are drawn from; empty
     /// while no drawn row holds one.
     kitty_placeholders: kitty_placeholders::Placeholders,
     /// The chrome's colours, resolved once per configuration rather than once

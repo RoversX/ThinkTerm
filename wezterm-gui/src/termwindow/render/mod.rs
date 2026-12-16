@@ -65,7 +65,7 @@ pub struct CachedLineState {
     pub id: u64,
     pub seqno: SequenceNo,
     pub shape_hash: [u8; 16],
-    /// The images the line's Kitty Unicode placeholders name; None for
+    /// The images the line's Unicode image placeholders name; None for
     /// nearly every line.
     pub placeholder_images: Option<Arc<[u32]>>,
 }
@@ -102,7 +102,7 @@ pub struct LineQuadCacheKey {
     pub cursor: Option<CursorProperties>,
     pub reverse_video: bool,
     pub password_input: bool,
-    /// The pane's placeholder generation for a row with Kitty Unicode
+    /// The pane's placeholder generation for a row with Unicode image
     /// placeholders, which changes when what they draw could; 0 otherwise.
     pub placeholder_generation: u64,
 }
@@ -1472,7 +1472,7 @@ impl crate::TermWindow {
         Ok(())
     }
 
-    /// The line's shape hash, and the images its Kitty Unicode placeholders
+    /// The line's shape hash, and the images its Unicode image placeholders
     /// name: both worked out once per change of the line and kept with it.
     fn line_shape_state(&mut self, line: &Line) -> ([u8; 16], Option<Arc<[u32]>>) {
         let seqno = line.current_seqno();

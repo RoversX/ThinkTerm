@@ -1607,7 +1607,7 @@ impl Pane for CopyOverlay {
         self.delegate.get_dimensions()
     }
 
-    // The rows drawn are the delegate's, Kitty Unicode placeholders and
+    // The rows drawn are the delegate's, Unicode image placeholders and
     // all: so are the placements and pictures those name.
     fn kitty_frame_selections(
         &self,

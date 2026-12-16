@@ -1378,7 +1378,7 @@ impl GlyphCache {
         self.cached_image_with_frame(image_data, padding, allow_image, None)
     }
 
-    /// A virtual Kitty placement has its own playback clock. Only its
+    /// A virtual image placement has its own playback clock. Only its
     /// uploaded frame is cached: always read the supplied pixels, even
     /// when a previous copy with this hash survives in the decoder cache.
     pub fn cached_image_with_frame(

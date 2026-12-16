@@ -1,9 +1,9 @@
-//! Kitty Unicode placeholders on the desktop.
+//! Unicode image placeholders on the desktop.
 //!
 //! A program that places a picture virtually (`U=1`) prints cells of
 //! U+10EEEE whose colours and diacritics name the picture and the piece of
 //! it each cell shows. The terminal keeps those placements apart from its
-//! cells and publishes them with the pane's Kitty frame selections, so it
+//! cells and publishes them with the pane's image frame selections, so it
 //! is the renderer that blanks a drawn row's placeholder cells and gives
 //! each its slice of the picture.
 //!
@@ -142,7 +142,8 @@ pub(crate) fn drawn_shape_hash(
 }
 
 /// One placeholder cell's piece of the picture, fitted to the placement's
-/// grid as Kitty fits it, under the cell's text like the Web view draws it.
+/// grid as the image protocol fits it, under the cell's text like the Web
+/// view draws it.
 /// `cell` is the cell's size in pixels.
 fn slice_cell(
     placeholder: Placeholder,
@@ -600,7 +601,7 @@ impl PanePlaceholders {
                 return Arrival::Unchanged;
             }
             Err(err) => {
-                log::debug!("Kitty placeholder picture {id}: {err:#}");
+                log::debug!("Image placeholder picture {id}: {err:#}");
                 let failures = failures.saturating_add(1);
                 let retry = now + retry_after(failures);
                 self.asked.insert(
@@ -623,7 +624,7 @@ impl PanePlaceholders {
                 && (frames_from != 0 || frame_count(&pixels) != 0)
         };
         if !valid {
-            log::warn!("Kitty placeholder picture {id}: its pixels do not match its size");
+            log::warn!("Image placeholder picture {id}: its pixels do not match its size");
             self.asked.insert(id, Ask::Settled(want.hash));
             return Arrival::Unchanged;
         }
@@ -920,7 +921,7 @@ mod tests {
         PanePlaceholders::new(Some(Box::new(Subscription)), 1, now)
     }
 
-    // Row/column diacritics 0..=3 of the Kitty table.
+    // Row/column diacritics 0..=3 of the image protocol's table.
     const D: [char; 4] = ['\u{305}', '\u{30d}', '\u{30e}', '\u{310}'];
 
     fn image_color(image_id: u32) -> ColorAttribute {

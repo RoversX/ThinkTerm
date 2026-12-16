@@ -3703,7 +3703,7 @@ impl crate::TermWindow {
                 let hash_started = crate::perf::now();
                 let (shape_hash, placeholder_images) = self.line_shape_state(line);
                 crate::perf::accum("line_hash", hash_started);
-                // A card draws no pictures, so a row's Kitty Unicode
+                // A card draws no pictures, so a row's Unicode image
                 // placeholders are drawn blank rather than as text.
                 let blanked = placeholder_images.is_some().then(|| {
                     crate::termwindow::kitty_placeholders::resolve_line(line, (1., 1.), |_, _| None)
