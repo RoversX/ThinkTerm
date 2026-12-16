@@ -216,17 +216,20 @@ fn nothing_answering_gives_up_in_time() {
         let server = Identity::generate().unwrap();
         let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let started = std::time::Instant::now();
+        // As what is left of a deadline would be: not a round number.
+        let timeout = Duration::from_nanos(299_999_867);
         let err = dial(
             &client,
             server.public_key(),
             &[silent.local_addr().unwrap()],
-            Duration::from_millis(300),
+            timeout,
         )
         .await
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2), "{err:#}");
         // Not turned away: maybe only not there yet.
         assert!(!thinkterm_quic::refused(&err), "{err:#}");
+        assert_eq!(format!("{err:#}"), "QUIC: no answer within 300.0ms");
     });
 }
 

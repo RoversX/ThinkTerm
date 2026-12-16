@@ -386,7 +386,8 @@ impl Shared {
                 }
                 Err(anyhow!(err))
             }
-            Err(_) => bail!("no answer within {timeout:?}"),
+            // Rounded: `timeout` is often what is left of the asker's.
+            Err(_) => bail!("no answer within {timeout:.1?}"),
         }
     }
 

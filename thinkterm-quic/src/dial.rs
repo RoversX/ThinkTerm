@@ -142,7 +142,9 @@ pub async fn dial(
         },
         async {
             smol::Timer::after(timeout).await;
-            Err(anyhow::anyhow!("QUIC: no answer within {timeout:?}"))
+            // Rounded: a caller's timeout is often what is left of its
+            // deadline, to the nanosecond.
+            Err(anyhow::anyhow!("QUIC: no answer within {timeout:.1?}"))
         },
     )
     .await?;
@@ -177,7 +179,7 @@ pub async fn dial_through(
         },
         async {
             smol::Timer::after(timeout).await;
-            Err(anyhow::anyhow!("QUIC: no answer within {timeout:?}"))
+            Err(anyhow::anyhow!("QUIC: no answer within {timeout:.1?}"))
         },
     )
     .await?;

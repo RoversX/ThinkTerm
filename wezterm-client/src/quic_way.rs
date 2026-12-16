@@ -1005,7 +1005,7 @@ async fn open(
     let stream = smol::future::or(dialed.open_stream(), async {
         smol::Timer::at(deadline).await;
         dialed.close();
-        anyhow::bail!("QUIC: no mux stream within {timeout:?}")
+        anyhow::bail!("QUIC: no mux stream within {timeout:.1?}")
     })
     .await?;
     Ok((stream, dialed))
