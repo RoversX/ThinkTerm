@@ -264,7 +264,7 @@ impl Timeline {
             return;
         }
         self.easing = easing;
-        self.duration = self.unstretched.mul_f32(by);
+        self.duration = self.unstretched.mul_f64(f64::from(by));
     }
 
     /// Send the value somewhere else, departing from wherever it is right now.
