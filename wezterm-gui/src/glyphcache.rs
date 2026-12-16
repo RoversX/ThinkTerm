@@ -1153,6 +1153,7 @@ impl GlyphCache {
         atlas: &mut Atlas,
         image_alloc_log: &mut VecDeque<ImageAllocRecord>,
         decoded: &DecodedImage,
+        selected_frame: Option<usize>,
         padding: Option<usize>,
         min_frame_duration: Duration,
         allow_image: AllowImage,
@@ -1205,7 +1206,11 @@ impl GlyphCache {
                 let mut next = None;
                 let mut decoded_frame_start = decoded.frame_start.borrow_mut();
                 let mut decoded_current_frame = decoded.current_frame.borrow_mut();
-                if frames.len() > 1 {
+                if let Some(frame) = selected_frame {
+                    // The selection may already name a frame whose pixels
+                    // are still in flight. The next merge redraws the row.
+                    handle.current_frame = frame.min(frames.len() - 1);
+                } else if frames.len() > 1 {
                     let now = Instant::now();
 
                     // We round up the frame duration to at least the minimum
@@ -1239,7 +1244,7 @@ impl GlyphCache {
                     next.replace(next_due);
                 }
 
-                let hash = hashes[*decoded_current_frame];
+                let hash = hashes[handle.current_frame];
 
                 if let Some(sprite) = frame_cache.get(&hash) {
                     return Ok((sprite.clone(), next, LoadState::Loaded));
@@ -1261,14 +1266,7 @@ impl GlyphCache {
                     scaled_frames.insert(hash);
                 }
 
-                return Ok((
-                    sprite,
-                    Some(
-                        *decoded_frame_start
-                            + durations[*decoded_current_frame].max(min_frame_duration),
-                    ),
-                    LoadState::Loaded,
-                ));
+                return Ok((sprite, next, LoadState::Loaded));
             }
             ImageDataType::EncodedLease(_) | ImageDataType::EncodedFile(_) => {
                 let mut frames = decoded.frames.borrow_mut();
@@ -1377,6 +1375,19 @@ impl GlyphCache {
         padding: Option<usize>,
         allow_image: AllowImage,
     ) -> anyhow::Result<(Sprite, Option<Instant>, LoadState)> {
+        self.cached_image_with_frame(image_data, padding, allow_image, None)
+    }
+
+    /// A virtual Kitty placement has its own playback clock. Only its
+    /// uploaded frame is cached: always read the supplied pixels, even
+    /// when a previous copy with this hash survives in the decoder cache.
+    pub fn cached_image_with_frame(
+        &mut self,
+        image_data: &Arc<ImageData>,
+        padding: Option<usize>,
+        allow_image: AllowImage,
+        selected_frame: Option<usize>,
+    ) -> anyhow::Result<(Sprite, Option<Instant>, LoadState)> {
         let hash = image_data.hash();
 
         // A nonce key marks a one-shot streaming frame (video-like kitty
@@ -1391,8 +1402,9 @@ impl GlyphCache {
         // and recreating the DecodedImage every paint would reset the
         // animation clock so it never advances. Animations are single
         // persistent objects, so caching them cannot accumulate.
-        if ImageDataType::is_nonce_key(&hash)
-            && matches!(&*image_data.data(), ImageDataType::Rgba8 { .. })
+        if selected_frame.is_some()
+            || (ImageDataType::is_nonce_key(&hash)
+                && matches!(&*image_data.data(), ImageDataType::Rgba8 { .. }))
         {
             let decoded = DecodedImage::load(image_data);
             return Self::cached_image_impl(
@@ -1401,6 +1413,7 @@ impl GlyphCache {
                 &mut self.atlas,
                 &mut self.image_alloc_log,
                 &decoded,
+                selected_frame,
                 padding,
                 self.min_frame_duration,
                 allow_image,
@@ -1414,6 +1427,7 @@ impl GlyphCache {
                 &mut self.atlas,
                 &mut self.image_alloc_log,
                 decoded,
+                selected_frame,
                 padding,
                 self.min_frame_duration,
                 allow_image,
@@ -1426,6 +1440,7 @@ impl GlyphCache {
                 &mut self.atlas,
                 &mut self.image_alloc_log,
                 &decoded,
+                selected_frame,
                 padding,
                 self.min_frame_duration,
                 allow_image,
@@ -1950,6 +1965,45 @@ mod scaled_frame_tests {
                 vec![fill; (side * side * 4) as usize],
             ),
         ))
+    }
+
+    #[test]
+    fn selected_frames_use_the_current_copy_even_when_an_old_decoder_survives() {
+        let mut cache = glyph_cache();
+        let hash = ImageDataType::nonce_key();
+        let animation = |pixel: u8| {
+            Arc::new(ImageData::with_data_and_hash(
+                ImageDataType::AnimRgba8 {
+                    width: 1,
+                    height: 1,
+                    frames: vec![vec![pixel; 4], vec![2; 4]],
+                    hashes: vec![[pixel; 32], [2; 32]],
+                    durations: vec![Duration::ZERO, Duration::from_secs(60)],
+                },
+                hash,
+            ))
+        };
+        let old = animation(1);
+        cache.cached_image(&old, None, AllowImage::Yes).unwrap();
+        assert!(cache.frame_cache.contains_key(&[2; 32]));
+        let fresh = animation(3);
+        let (_, due, _) = cache
+            .cached_image_with_frame(&fresh, None, AllowImage::Yes, Some(0))
+            .unwrap();
+        assert_eq!(due, None);
+        assert!(cache.frame_cache.contains_key(&[3; 32]));
+        assert!(!cache.frame_cache.contains_key(&[1; 32]));
+
+        let edited = animation(4);
+        assert!(thinkterm_session::images::merge_into(&fresh, &edited, 0, 2));
+        cache
+            .cached_image_with_frame(&fresh, None, AllowImage::Yes, Some(0))
+            .unwrap();
+        assert!(cache.frame_cache.contains_key(&[4; 32]));
+        // A selection ahead of the pixels must stay within the held frames.
+        cache
+            .cached_image_with_frame(&fresh, None, AllowImage::Yes, Some(2))
+            .unwrap();
     }
 
     #[test]

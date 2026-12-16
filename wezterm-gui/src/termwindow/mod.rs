@@ -153,6 +153,7 @@ pub mod content_view;
 #[cfg(target_os = "linux")]
 mod display_gpu;
 pub mod keyevent;
+mod kitty_placeholders;
 mod link_open;
 pub(crate) mod live_overview;
 pub mod modal;
@@ -3536,6 +3537,9 @@ pub struct TermWindow {
     current_highlight: Option<Arc<Hyperlink>>,
 
     quad_generation: usize,
+    /// What the panes' Kitty Unicode placeholder rows are drawn from; empty
+    /// while no drawn row holds one.
+    kitty_placeholders: kitty_placeholders::Placeholders,
     /// The chrome's colours, resolved once per configuration rather than once
     /// per draw. Deriving them is cheap, but the appearance they are derived
     /// from was not: `native_settings::effective_appearance()` deep-clones the
@@ -5637,6 +5641,7 @@ impl TermWindow {
             last_mouse_click: None,
             current_highlight: None,
             quad_generation: 0,
+            kitty_placeholders: Default::default(),
             chrome_palette,
             terminal_shade,
             area_shades,
@@ -7231,6 +7236,7 @@ impl TermWindow {
                 MuxNotification::PaneExited { .. } => {}
                 MuxNotification::PaneRemoved(pane_id) => {
                     self.dynamic_status_pane_removed(pane_id);
+                    self.kitty_placeholders.forget(pane_id);
                     self.refresh_all_thread_work();
                     self.persist_workspace_layout_after_mutation("pane removed");
                     // A pane leaving a mirror tab (its process exited, a peer

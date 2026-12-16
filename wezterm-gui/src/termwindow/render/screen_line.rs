@@ -48,20 +48,9 @@ impl crate::TermWindow {
             Some(params.config.inactive_pane_hsb_for_background(params.palette.background))
         };
 
-        let width_scale = if !params.line.is_single_width() {
-            2.0
-        } else {
-            1.0
-        };
-
-        let height_scale = if params.line.is_double_height_top() {
-            2.0
-        } else {
-            1.0
-        };
-
-        let cell_width = params.render_metrics.cell_size.width as f32 * width_scale;
-        let cell_height = params.render_metrics.cell_size.height as f32 * height_scale;
+        let (width_scale, height_scale) = super::line_cell_scale(params.line);
+        let (cell_width, cell_height) =
+            super::line_cell_size(params.line, params.render_metrics.cell_size);
         let pos_y = (self.dimensions.pixel_height as f32 / -2.) + params.top_pixel_y;
         let gl_x = self.dimensions.pixel_width as f32 / -2.;
 

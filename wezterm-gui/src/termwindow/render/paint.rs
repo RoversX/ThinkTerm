@@ -1304,6 +1304,7 @@ impl crate::TermWindow {
             let painted = self.paint_pass();
             if painted.is_ok() {
                 self.window_tab_reveal.finish_paint();
+                self.sweep_kitty_placeholders();
             }
             match painted {
                 Ok(_) => match self.render_state.as_mut().unwrap().allocated_more_quads() {
@@ -3700,8 +3701,26 @@ impl crate::TermWindow {
                     return Ok(false);
                 }
                 let hash_started = crate::perf::now();
-                let shape_hash = self.shape_hash_for_line(line);
+                let (shape_hash, placeholder_images) = self.line_shape_state(line);
                 crate::perf::accum("line_hash", hash_started);
+                // A card draws no pictures, so a row's Kitty Unicode
+                // placeholders are drawn blank rather than as text.
+                let blanked = placeholder_images.is_some().then(|| {
+                    crate::termwindow::kitty_placeholders::resolve_line(line, (1., 1.), |_, _| None)
+                });
+                let (line, shape_hash) = match &blanked {
+                    Some(blanked) => (
+                        blanked,
+                        // Blank whatever the pictures: as a pane's rows are
+                        // drawn with none (generation 0).
+                        crate::termwindow::kitty_placeholders::drawn_shape_hash(
+                            shape_hash,
+                            0,
+                            (1., 1.),
+                        ),
+                    ),
+                    None => (line, shape_hash),
+                };
 
                 // Deliberately *not* going through `line_quad_cache` here, the
                 // way the real pane renderer does.

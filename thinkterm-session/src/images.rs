@@ -246,20 +246,35 @@ pub const IDLE_IMAGE_RELEASE: std::time::Duration = std::time::Duration::from_se
 
 /// The images fetched from remote panes, by connection and hash, with the
 /// size each was last measured at.
-pub struct ImageStore {
-    images: lru::LruCache<(crate::host::ImageDomainKey, [u8; 32]), (Arc<ImageData>, usize)>,
+pub type ImageStore = ImageCache<(crate::host::ImageDomainKey, [u8; 32]), Arc<ImageData>>;
+
+/// The same byte budget and eviction policy also apply to a single pane's
+/// pictures, where the key is just the hash and the value carries draw state.
+pub struct ImageCache<K, V> {
+    images: lru::LruCache<K, (V, usize)>,
     bytes: usize,
     max_bytes: usize,
     last_touch: crate::clock::Timestamp,
 }
 
-impl Default for ImageStore {
+impl<K: Copy + Eq + std::hash::Hash, V: AsRef<ImageData>> Default for ImageCache<K, V> {
     fn default() -> Self {
         Self::new(MAX_IMAGES, MAX_IMAGE_BYTES)
     }
 }
 
-impl ImageStore {
+impl<K: Copy + Eq + std::hash::Hash, V: AsRef<ImageData>> ImageCache<K, V> {
+    /// Shared local pixels are already budgeted by the owning terminal.
+    /// They leave the view when it drops their placements or sweeps them.
+    pub fn for_shared_images() -> Self {
+        Self {
+            images: lru::LruCache::unbounded(),
+            bytes: 0,
+            max_bytes: usize::MAX,
+            last_touch: crate::clock::Timestamp::ZERO,
+        }
+    }
+
     pub fn new(max_images: usize, max_bytes: usize) -> Self {
         Self {
             images: lru::LruCache::new(std::num::NonZeroUsize::new(max_images.max(1)).unwrap()),
@@ -294,18 +309,44 @@ impl ImageStore {
         released
     }
 
-    pub fn get(&mut self, key: &(crate::host::ImageDomainKey, [u8; 32])) -> Option<Arc<ImageData>> {
-        self.images.get(key).map(|(data, _)| Arc::clone(data))
+    pub fn get(&mut self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.images.get(key).map(|(data, _)| data.clone())
+    }
+
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        self.images.peek(key).map(|(data, _)| data)
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.images.get_mut(key).map(|(data, _)| data)
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let (data, size) = self.images.pop(key)?;
+        self.bytes -= size;
+        Some(data)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let stale: Vec<K> = self
+            .images
+            .iter()
+            .filter_map(|(key, (value, _))| (!keep(key, value)).then_some(*key))
+            .collect();
+        for key in stale {
+            self.remove(&key);
+        }
     }
 
     /// File `data` under `key`, measured now: the same Arc filed again
     /// after it grew is measured again. The least recently used go while
     /// the total is over budget, though never the one just filed.
-    pub fn put(&mut self, key: (crate::host::ImageDomainKey, [u8; 32]), data: Arc<ImageData>) {
-        if let Some((_, old)) = self.images.pop(&key) {
-            self.bytes = self.bytes.saturating_sub(old);
-        }
-        let size = data.len();
+    pub fn put(&mut self, key: K, data: V) {
+        self.remove(&key);
+        let size = data.as_ref().len();
         if let Some((_, (_, evicted))) = self.images.push(key, (data, size)) {
             self.bytes = self.bytes.saturating_sub(evicted);
         }
@@ -317,23 +358,15 @@ impl ImageStore {
         }
     }
 
-    pub fn forget_domain(&mut self, domain: crate::host::ImageDomainKey) {
-        let stale: Vec<(crate::host::ImageDomainKey, [u8; 32])> = self
-            .images
-            .iter()
-            .filter(|((held, _), _)| *held == domain)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in stale {
-            if let Some((_, size)) = self.images.pop(&key) {
-                self.bytes = self.bytes.saturating_sub(size);
-            }
-        }
-    }
-
     /// Images held and the bytes they were last measured at.
     pub fn footprint(&self) -> (usize, usize) {
         (self.images.len(), self.bytes)
+    }
+}
+
+impl ImageStore {
+    pub fn forget_domain(&mut self, domain: crate::host::ImageDomainKey) {
+        self.retain(|(held, _), _| *held != domain);
     }
 }
 

@@ -2836,6 +2836,9 @@ impl crate::TermWindow {
                 double_width_rows: Vec<StableRowIndex>,
                 /// The selection's corners are rounded (the setting).
                 selection_rounded: bool,
+                /// The images the drawn rows' Kitty Unicode placeholders
+                /// name, repeats and all.
+                placeholder_images: Vec<u32>,
                 error: Option<anyhow::Error>,
             }
 
@@ -2903,6 +2906,9 @@ impl crate::TermWindow {
                     .min(self.pane_area_bottom()),
                 &self.dimensions,
             );
+            // Before the rows are read: that holds a local pane's terminal,
+            // which the placements are read from too.
+            self.refresh_kitty_placeholders(&pos.pane);
             let mut render = LineRender {
                 scroll_px,
                 pane_clip,
@@ -2935,6 +2941,7 @@ impl crate::TermWindow {
                 layers,
                 double_width_rows: vec![],
                 selection_rounded: crate::native_settings::selection_rounded(),
+                placeholder_images: vec![],
                 error: None,
             };
 
@@ -3041,7 +3048,14 @@ impl crate::TermWindow {
                         (None, None, false)
                     };
 
-                    let shape_hash = self.term_window.shape_hash_for_line(line);
+                    let (shape_hash, placeholder_images) = self.term_window.line_shape_state(line);
+                    let placeholder_generation = match &placeholder_images {
+                        Some(images) => {
+                            self.placeholder_images.extend_from_slice(images);
+                            self.term_window.kitty_placeholder_generation(self.pane_id)
+                        }
+                        None => 0,
+                    };
 
                     let quad_key = LineQuadCacheKey {
                         pane_id: self.pane_id,
@@ -3065,6 +3079,7 @@ impl crate::TermWindow {
                         render_pixel_width: self.dims.pixel_width,
                         phys_line_idx: line_idx,
                         reverse_video: self.dims.reverse_video,
+                        placeholder_generation,
                     };
 
                     if let Some(cached_quad) =
@@ -3120,8 +3135,27 @@ impl crate::TermWindow {
                     let buf: &mut HeapQuadAllocator = &mut *scratch_exit.0;
                     let next_due = self.term_window.has_animation.borrow_mut().take();
 
+                    // A row with placeholders is drawn from a copy holding
+                    // its pictures instead, shaped under the copy's hash.
+                    let cell = super::line_cell_size(line, self.render_metrics.cell_size);
+                    let drawn = placeholder_images.is_some().then(|| {
+                        self.term_window
+                            .kitty_placeholder_line(self.pane_id, line, cell)
+                    });
+                    let line: &Line = match &drawn {
+                        Some(drawn) => drawn,
+                        None => line,
+                    };
+
                     let shape_key = LineToEleShapeCacheKey {
-                        shape_hash,
+                        shape_hash: match &drawn {
+                            Some(_) => crate::termwindow::kitty_placeholders::drawn_shape_hash(
+                                shape_hash,
+                                placeholder_generation,
+                                cell,
+                            ),
+                            None => shape_hash,
+                        },
                         shape_generation: quad_key.shape_generation,
                         font_identity: self.font_identity,
                         composing: if self.cursor.y == stable_row && self.pos.is_active {
@@ -3303,6 +3337,10 @@ impl crate::TermWindow {
             render.term_window.line_render_y_offset.set(-scroll_px);
             pos.pane.with_lines_mut(stable_range.clone(), &mut render);
             render.term_window.line_render_y_offset.set(0.0);
+            let placeholder_images = std::mem::take(&mut render.placeholder_images);
+            render
+                .term_window
+                .kitty_placeholders_drawn(&pos.pane, placeholder_images);
             if let Some(error) = render.error.take() {
                 return Err(error).context("error while calling with_lines_mut");
             }

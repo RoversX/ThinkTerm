@@ -12502,6 +12502,7 @@ dependencies = [
  "thinkterm-render",
  "thinkterm-reverse-access",
  "thinkterm-security-key",
+ "thinkterm-session",
  "thinkterm-snippets",
  "thinkterm-syntax",
  "thinkterm-tab-icons",

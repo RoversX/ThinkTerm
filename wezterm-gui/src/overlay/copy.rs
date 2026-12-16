@@ -1606,6 +1606,26 @@ impl Pane for CopyOverlay {
     fn get_dimensions(&self) -> RenderableDimensions {
         self.delegate.get_dimensions()
     }
+
+    // The rows drawn are the delegate's, Kitty Unicode placeholders and
+    // all: so are the placements and pictures those name.
+    fn kitty_frame_selections(
+        &self,
+        known: Option<u64>,
+    ) -> Option<(u64, u64, Vec<wezterm_term::KittyFrameSelection>)> {
+        self.delegate.kitty_frame_selections(known)
+    }
+
+    fn subscribe_kitty_frames(&self) -> Option<Box<dyn mux::pane::KittyFrameSubscription>> {
+        self.delegate.subscribe_kitty_frames()
+    }
+
+    fn get_kitty_image(
+        &self,
+        request: thinkterm_proto::image::GetKittyImage,
+    ) -> mux::pane::KittyImageFuture {
+        self.delegate.get_kitty_image(request)
+    }
 }
 
 pub struct SearchOverlayPatternWriter {

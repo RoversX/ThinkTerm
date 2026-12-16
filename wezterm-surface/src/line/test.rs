@@ -1506,3 +1506,31 @@ fn grapheme_runs_match_one_grapheme_at_a_time() {
         }
     }
 }
+
+#[test]
+fn shape_hash_and_find_hashes_as_shape_hash_does() {
+    let mut styled = Line::from_text("plain text", &CellAttributes::default(), SEQ_ZERO, None);
+    let mut bold = CellAttributes::default();
+    bold.set_intensity(wezterm_cell::Intensity::Bold);
+    styled.set_cell(2, Cell::new('a', bold), 1);
+    let mut wide = Line::from_text("wide", &CellAttributes::default(), SEQ_ZERO, None);
+    wide.set_double_width(1);
+    let mut compressed = styled.clone();
+    compressed.compress_for_scrollback();
+    for line in [Line::from("plain text"), styled, wide, compressed] {
+        let (hash, found) = line.compute_shape_hash_and_find('\u{10eeee}');
+        assert_eq!(hash, line.compute_shape_hash());
+        assert!(!found);
+    }
+
+    let mut marked = Line::from("ab");
+    let marker = Cell::new_grapheme_with_width("\u{10eeee}\u{305}", 1, CellAttributes::default());
+    marked.set_cell(1, marker, 1);
+    let mut compressed = marked.clone();
+    compressed.compress_for_scrollback();
+    for line in [marked, compressed] {
+        let (hash, found) = line.compute_shape_hash_and_find('\u{10eeee}');
+        assert_eq!(hash, line.compute_shape_hash());
+        assert!(found);
+    }
+}

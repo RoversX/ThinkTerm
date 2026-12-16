@@ -65,6 +65,9 @@ pub struct CachedLineState {
     pub id: u64,
     pub seqno: SequenceNo,
     pub shape_hash: [u8; 16],
+    /// The images the line's Kitty Unicode placeholders name; None for
+    /// nearly every line.
+    pub placeholder_images: Option<Arc<[u32]>>,
 }
 
 #[derive(Debug, Hash, Clone, PartialEq, Eq)]
@@ -99,6 +102,9 @@ pub struct LineQuadCacheKey {
     pub cursor: Option<CursorProperties>,
     pub reverse_video: bool,
     pub password_input: bool,
+    /// The pane's placeholder generation for a row with Kitty Unicode
+    /// placeholders, which changes when what they draw could; 0 otherwise.
+    pub placeholder_generation: u64,
 }
 
 pub struct LineQuadCacheValue {
@@ -210,6 +216,32 @@ pub fn estimate_line_to_ele_entry_bytes(
         .saturating_add(key_bytes)
         .saturating_add(std::mem::size_of::<LineToElementShapeItem>())
         .saturating_add(shaped_bytes)
+}
+
+/// DEC double-height rows draw both halves from the top row.
+fn line_cell_scale(line: &Line) -> (f32, f32) {
+    let width = if line.is_single_width() { 1. } else { 2. };
+    let height = if line.is_double_height_top() { 2. } else { 1. };
+    (width, height)
+}
+
+pub(crate) fn line_cell_size(line: &Line, size: ::window::Size) -> (f32, f32) {
+    let (width, height) = line_cell_scale(line);
+    (size.width as f32 * width, size.height as f32 * height)
+}
+
+/// Both texture paths position an image relative to the same scaled cell
+/// that the placeholder was fitted to.
+pub(super) fn image_cell_rect(
+    image: &termwiz::image::ImageCell,
+    cell_idx: usize,
+    cell: (f32, f32),
+) -> [f32; 4] {
+    let (width, height) = cell;
+    let (left, top, right, bottom) = image.padding();
+    let x = cell_idx as f32 * width + left as f32;
+    let y = top as f32;
+    [x, y, x + width - right as f32, y + height - bottom as f32]
 }
 
 pub struct RenderScreenLineParams<'a> {
@@ -610,11 +642,9 @@ impl crate::TermWindow {
             return Ok(());
         }
 
-        let padding = self
-            .render_metrics
-            .cell_size
-            .height
-            .max(params.render_metrics.cell_size.width) as usize;
+        let cell = line_cell_size(params.line, params.render_metrics.cell_size);
+        let rect = image_cell_rect(image, cell_idx, cell);
+        let padding = cell.0.max(cell.1) as usize;
         let padding = if padding.is_power_of_two() {
             padding
         } else {
@@ -687,6 +717,7 @@ impl crate::TermWindow {
                             &texture,
                             layer_num,
                             cell_idx,
+                            rect,
                             params,
                             hsv,
                             glyph_color,
@@ -697,12 +728,20 @@ impl crate::TermWindow {
             }
         }
 
+        let selected = params
+            .pane
+            .and_then(|pane| self.kitty_placeholder_frame(pane.pane_id(), image));
         let (sprite, next_due, _load_state) = gl_state
             .glyph_cache
             .borrow_mut()
-            .cached_image(image.image_data(), Some(padding), self.allow_images)
+            .cached_image_with_frame(
+                image.image_data(),
+                Some(padding),
+                self.allow_images,
+                selected.map(|(frame, _)| frame),
+            )
             .context("cached_image")?;
-        self.update_next_frame_time(next_due);
+        self.update_next_frame_time(selected.map_or(next_due, |(_, due)| due));
         let width = sprite.coords.size.width;
         let height = sprite.coords.size.height;
 
@@ -729,22 +768,9 @@ impl crate::TermWindow {
         let texture_rect = TextureRect::new(origin, size);
 
         let mut quad = layers.allocate(layer_num)?;
-        let cell_width = params.render_metrics.cell_size.width as f32;
-        let cell_height = params.render_metrics.cell_size.height as f32;
-        let pos_y = (self.dimensions.pixel_height as f32 / -2.) + params.top_pixel_y;
-
-        let pos_x = (self.dimensions.pixel_width as f32 / -2.)
-            + params.left_pixel_x
-            + (cell_idx as f32 * cell_width);
-
-        let (padding_left, padding_top, padding_right, padding_bottom) = image.padding();
-
-        quad.set_position(
-            pos_x + padding_left as f32,
-            pos_y + padding_top as f32,
-            pos_x + cell_width + padding_left as f32 - padding_right as f32,
-            pos_y + cell_height + padding_top as f32 - padding_bottom as f32,
-        );
+        let x = (self.dimensions.pixel_width as f32 / -2.) + params.left_pixel_x;
+        let y = (self.dimensions.pixel_height as f32 / -2.) + params.top_pixel_y;
+        quad.set_position(x + rect[0], y + rect[1], x + rect[2], y + rect[3]);
         quad.set_hsv(hsv);
         quad.set_fg_color(glyph_color);
         quad.set_texture(texture_rect);
@@ -763,6 +789,7 @@ impl crate::TermWindow {
         texture: &Rc<ImageTexture>,
         layer_num: usize,
         cell_idx: usize,
+        rect: [f32; 4],
         params: &RenderScreenLineParams,
         hsv: Option<config::HsbTransform>,
         glyph_color: LinearRgba,
@@ -776,23 +803,13 @@ impl crate::TermWindow {
 
         let mut vert: [Vertex; 4] = Default::default();
         let mut quad = Quad { vert: &mut vert };
-        let cell_width = params.render_metrics.cell_size.width as f32;
-        let cell_height = params.render_metrics.cell_size.height as f32;
         // Composites bypass the line's quad layers, so the smooth-scroll
         // shift the replay applies to those has to be applied here by hand.
-        let pos_y = (self.dimensions.pixel_height as f32 / -2.)
+        let x = (self.dimensions.pixel_width as f32 / -2.) + params.left_pixel_x;
+        let y = (self.dimensions.pixel_height as f32 / -2.)
             + params.top_pixel_y
             + self.line_render_y_offset.get();
-        let pos_x = (self.dimensions.pixel_width as f32 / -2.)
-            + params.left_pixel_x
-            + (cell_idx as f32 * cell_width);
-        let (padding_left, padding_top, padding_right, padding_bottom) = image.padding();
-        quad.set_position(
-            pos_x + padding_left as f32,
-            pos_y + padding_top as f32,
-            pos_x + cell_width + padding_left as f32 - padding_right as f32,
-            pos_y + cell_height + padding_top as f32 - padding_bottom as f32,
-        );
+        quad.set_position(x + rect[0], y + rect[1], x + rect[2], y + rect[3]);
         quad.set_hsv(hsv);
         quad.set_fg_color(glyph_color);
         quad.set_texture(texture_rect);
@@ -1455,7 +1472,9 @@ impl crate::TermWindow {
         Ok(())
     }
 
-    fn shape_hash_for_line(&mut self, line: &Line) -> [u8; 16] {
+    /// The line's shape hash, and the images its Kitty Unicode placeholders
+    /// name: both worked out once per change of the line and kept with it.
+    fn line_shape_state(&mut self, line: &Line) -> ([u8; 16], Option<Arc<[u32]>>) {
         let seqno = line.current_seqno();
         let mut id = None;
         if let Some(cached_arc) = line.get_appdata() {
@@ -1463,7 +1482,7 @@ impl crate::TermWindow {
                 if line_state.seqno == seqno {
                     // Touch the LRU
                     self.line_state_cache.borrow_mut().get(&line_state.id);
-                    return line_state.shape_hash;
+                    return (line_state.shape_hash, line_state.placeholder_images.clone());
                 }
                 id.replace(line_state.id);
             }
@@ -1475,12 +1494,19 @@ impl crate::TermWindow {
             id
         });
 
-        let shape_hash = line.compute_shape_hash();
+        // Whether the line holds a placeholder at all is found in the same
+        // pass over its cells as the hash; only one that does is decoded.
+        let (shape_hash, placeholders) =
+            line.compute_shape_hash_and_find(wezterm_term::kitty_placeholder::PLACEHOLDER);
+        let placeholder_images = placeholders
+            .then(|| crate::termwindow::kitty_placeholders::images_named(line))
+            .flatten();
 
         let state = Arc::new(CachedLineState {
             id,
             seqno,
             shape_hash,
+            placeholder_images: placeholder_images.clone(),
         });
 
         line.set_appdata(Arc::clone(&state));
@@ -1488,7 +1514,7 @@ impl crate::TermWindow {
         self.line_state_cache
             .borrow_mut()
             .put_weighted(id, state, LINE_STATE_ENTRY_BYTES);
-        shape_hash
+        (shape_hash, placeholder_images)
     }
 }
 
@@ -1631,6 +1657,7 @@ mod line_quad_cache_tests {
             cursor: None,
             reverse_video: false,
             password_input: false,
+            placeholder_generation: 0,
         }
     }
 

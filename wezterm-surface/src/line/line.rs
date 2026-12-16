@@ -211,10 +211,28 @@ impl Line {
     /// doesn't every possible bit of internal state, and we don't want to
     /// encourage using Line directly as a hash key.
     pub fn compute_shape_hash(&self) -> [u8; 16] {
+        self.shape_hash_seeing(|_| {})
+    }
+
+    /// `compute_shape_hash`, and whether the text of any visible cell
+    /// starts with `first`. One pass over the cells: a renderer looking for
+    /// a marker in every line it hashes would otherwise walk each line a
+    /// second time, and that walk alone costs about two thirds of the hash.
+    pub fn compute_shape_hash_and_find(&self, first: char) -> ([u8; 16], bool) {
+        let mut found = false;
+        let hash = self.shape_hash_seeing(|text| found |= text.starts_with(first));
+        (hash, found)
+    }
+
+    fn shape_hash_seeing(&self, mut see: impl FnMut(&str)) -> [u8; 16] {
         let mut hasher = SipHasher::new();
         self.bits.bits().hash(&mut hasher);
         for cell in self.visible_cells() {
-            cell.compute_shape_hash(&mut hasher);
+            let text = cell.str();
+            see(text);
+            // What `CellRef::compute_shape_hash` hashes, in its order.
+            text.hash(&mut hasher);
+            cell.attrs().compute_shape_hash(&mut hasher);
         }
         hasher.finish128().as_bytes()
     }

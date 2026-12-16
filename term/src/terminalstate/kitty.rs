@@ -737,8 +737,9 @@ impl TerminalState {
             return Ok(());
         }
         if placement.virtual_placement {
-            // Publish the grid to Web/mobile without changing the legacy
-            // cursor, cells, response or image eviction order.
+            // Publish the grid to the renderers (desktop, Web, mobile)
+            // without changing the legacy cursor, cells, response or image
+            // eviction order.
             if self.kitty_img.id_to_data.contains_key(&image_id)
                 && self.kitty_img.virtual_placements.insert(image_id, crate::kitty_virtual::VirtualPlacement {
                     placement_id: placement_id.unwrap_or(0),
