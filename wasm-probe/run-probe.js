@@ -6,18 +6,36 @@ const fs = require('fs');
 const path = process.argv[2];
 const buf = fs.readFileSync(path);
 
-let memory = null;
-const stubs = {
-  __wbindgen_placeholder__: {
-    __wbg_getRandomValues_38a1ff1ea09f6cc7: () => { throw new Error('getRandomValues stub called'); },
-    __wbindgen_object_drop_ref: () => {},
-    __wbindgen_describe: () => {},
-  },
-  __wbindgen_externref_xform__: {
-    __wbindgen_externref_table_set_null: () => {},
-    __wbindgen_externref_table_grow: (d) => 0,
-  },
+// wasm-bindgen ends an import's name in a hash that changes with the
+// versions of getrandom and wasm-bindgen, so getRandomValues is known by
+// its stem. Any other import is something new reaching out of the VM: it
+// fails the run, named.
+const known = {
+  __wbindgen_placeholder__: [
+    [/^__wbg_getRandomValues_[0-9a-f]+$/, () => { throw new Error('getRandomValues stub called'); }],
+    [/^__wbindgen_object_drop_ref$/, () => {}],
+    [/^__wbindgen_describe$/, () => {}],
+  ],
+  __wbindgen_externref_xform__: [
+    [/^__wbindgen_externref_table_set_null$/, () => {}],
+    [/^__wbindgen_externref_table_grow$/, (d) => 0],
+  ],
 };
+const wasm = new WebAssembly.Module(buf);
+const stubs = {};
+const unknown = [];
+for (const { module: from, name, kind } of WebAssembly.Module.imports(wasm)) {
+  const stub = kind === 'function' && (known[from] || []).find(([stem]) => stem.test(name));
+  if (stub) {
+    (stubs[from] = stubs[from] || {})[name] = stub[1];
+  } else {
+    unknown.push(`${from} ${name} (${kind})`);
+  }
+}
+if (unknown.length) {
+  console.error(`unexpected imports: ${unknown.join(', ')}`);
+  process.exit(2);
+}
 
 function readPanic(inst) {
   try {
@@ -31,7 +49,7 @@ function readPanic(inst) {
   return '(no panic message)';
 }
 
-WebAssembly.instantiate(buf, stubs).then(({ instance }) => {
+WebAssembly.instantiate(wasm, stubs).then((instance) => {
   instance.exports.install_panic_hook();
   const stages = [
     ['stage1_alloc', 64],
