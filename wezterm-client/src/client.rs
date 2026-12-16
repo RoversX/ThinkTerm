@@ -4102,8 +4102,16 @@ mod tests {
             assert!(notified.try_recv().is_ok());
             // The channel closes only when the SSH thread has exited, even
             // though this test deliberately retains the Session handle.
+            // On Windows a socket shut down does not wake a thread already
+            // waiting on it: the worker ends with libssh's own 10 s connect
+            // timeout, counted from the start, instead.
+            let ends_within = if cfg!(windows) {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(2)
+            };
             smol::future::or(async { while events.recv().await.is_ok() {} }, async {
-                smol::Timer::after(Duration::from_secs(2)).await;
+                smol::Timer::after(ends_within).await;
                 kept.session.shutdown();
                 panic!("the SSH worker is still blocked");
             })

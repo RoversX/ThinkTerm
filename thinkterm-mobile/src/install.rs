@@ -1371,6 +1371,8 @@ mod tests {
         assert_eq!(remote_variant("", "Darwin\narm64\n\n", "gui\n"), ("server", Package::Absent));
     }
 
+    // Parsed by the /bin/sh a host has, which Windows has not.
+    #[cfg(unix)]
     #[test]
     fn every_remote_command_still_parses_once_its_input_is_cut() {
         let release = release();

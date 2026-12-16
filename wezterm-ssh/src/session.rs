@@ -135,6 +135,9 @@ impl SessionShutdown {
         Ok(())
     }
 
+    /// Shutting the socket down wakes a worker blocked on it on unix. On
+    /// Windows it does not: a worker inside the backend's blocking call ends
+    /// when that call's own timeout does.
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         if let Some(socket) = self.socket.lock().unwrap_or_else(|e| e.into_inner()).take() {
