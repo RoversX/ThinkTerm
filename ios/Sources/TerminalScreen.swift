@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 /// One host: its terminal, the tab strip, the bars over the panes, the
@@ -11,6 +12,7 @@ struct TerminalScreen: View {
     @EnvironmentObject private var sessions: Sessions
     @Environment(\.scenePhase) private var phase
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.threadsPath) private var threadsPath
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var scheme
     private var showsDiagnostics: Bool {
@@ -33,6 +35,8 @@ struct TerminalScreen: View {
     @State private var skyStart: Date?
     @State private var skyRushAt: TimeInterval?
     @State private var showSettings = false
+    @State private var showHosts = false
+    @State private var opened = false
     /// A computer's Server Status, from the sidebar's row: a page pushed
     /// over the terminal.
     @State private var serverStatus: ServerStatusRoute?
@@ -49,17 +53,10 @@ struct TerminalScreen: View {
     /// How far a swipe from the left edge has pulled the screen off the
     /// drawer, as the Claude app's does; it springs back if let go short.
     @GestureState(resetTransaction: Transaction(animation: TerminalScreen.slide))
-    private var edgePull: CGFloat = 0
+    private var drawerPull: CGFloat = 0
+    @State private var chatPull: CGFloat = 0
     @State private var edgeDrag = EdgeDrag()
-    /// How far a swipe to the left has pushed back the sidebar that covers
-    /// the screen (`covers`), and that swipe: it follows the finger, and
-    /// springs back if let go short.
-    @GestureState(resetTransaction: Transaction(animation: TerminalScreen.coverMove))
-    private var coverPush: CGFloat = 0
-    @State private var coverDrag = EdgeDrag()
-    /// Counts the changes of the sidebar over the screen: a hold of the
-    /// terminal under it waiting for it to settle is the last one's only.
-    @State private var coverHold = 0
+    @State private var coverMotion = CoverMotion()
     @Environment(\.accessibilityReduceMotion) private var still
     /// Less transparency asked for: the sidebar over the screen is solid,
     /// not frosted.
@@ -136,21 +133,19 @@ struct TerminalScreen: View {
             let drawerOpen = showTree && !wide
             let drawerWidth = min(Self.columnWidth + 40, geo.size.width * 0.84)
             let cover = !wide && covers
-            // How far a finger draws the cover in, or pushes it back: less
-            // than the drawer's width, as nothing follows it across.
-            let span = cover ? drawerWidth * Self.coverSpan : drawerWidth
-            // How far the cover is in, 0 to 1: a finger's, or all the way.
-            let coverIn: CGFloat = !cover ? 0
-                : drawerOpen ? 1 - min(1, coverPush / span)
-                : min(1, edgePull / span)
-            let pulled = !cover && (drawerOpen || edgePull > 0)
+            let fromChat = model.chatWith != nil
+            let motion = cover ? coverMotion : nil
+            let coverVisible = cover && (drawerOpen || coverMotion.phase != .closed)
+            let pull = fromChat ? chatPull : drawerPull
+            let pulling = cover ? coverVisible : pull > 0
+            let pulled = !cover && (drawerOpen || pull > 0)
             // The right sidebar is the drawer's mirror: under the screen
             // at its other edge, the screen sliding off it the other way.
             let rightPulled = showRight || rightPull > 0
             // How far the screen has slid off a sidebar under it.
             let slid: CGFloat = drawerOpen ? (cover ? 0 : drawerWidth)
                 : showRight ? -drawerWidth
-                : (cover ? 0 : min(edgePull, drawerWidth)) - min(rightPull, drawerWidth)
+                : (cover ? 0 : min(pull, drawerWidth)) - min(rightPull, drawerWidth)
             // What shows of the screen beside a sidebar takes it back.
             let shows = (drawerOpen && !cover) || showRight
             ZStack(alignment: .topLeading) {
@@ -207,7 +202,7 @@ struct TerminalScreen: View {
                 // Under the sidebar that covers it: blurred and dimmed as it
                 // comes, frosted through it once it is there. Under a chat,
                 // which hides it, it is left be: one blur, not two.
-                .modifier(CoverOut(shown: model.chatWith == nil ? coverIn : 0, seeThrough: !solid, dark: scheme == .dark))
+                .modifier(CoverOut(motion: fromChat ? nil : motion, ground: screenGround, seeThrough: !solid, dark: scheme == .dark))
                 .accessibilityHidden(cover && drawerOpen)
                 if model.chatWith != nil {
                     // The chat with an agent, over its pane's terminal: the
@@ -216,7 +211,8 @@ struct TerminalScreen: View {
                     // sliding off it with the screen; a column stays beside
                     // it. Its own state for each chat: a notice count, a
                     // draft.
-                    ChatPage(model: model, feed: model.chatFeed, onSidebar: { toggleSidebar() }, onSwipeIn: { showSidebar() })
+                    ChatPage(model: model, feed: model.chatFeed, onSidebar: { toggleSidebar() },
+                             fullScreenSidebar: cover, onSwipeIn: pullFromChat)
                         .id(model.chatWith?.pane)
                         .mask {
                             RoundedRectangle(cornerRadius: pulled || rightPulled ? 28 : 0, style: .continuous)
@@ -236,35 +232,40 @@ struct TerminalScreen: View {
                         }
                         .padding(.leading, wide && sidebarPinned ? Self.columnWidth + 1 : 0)
                         .offset(x: slid)
-                        .modifier(CoverOut(shown: coverIn, seeThrough: !solid, dark: scheme == .dark))
+                        .modifier(CoverOut(motion: motion, ground: .chromeBackdrop, seeThrough: !solid, dark: scheme == .dark))
                         .accessibilityHidden(cover && drawerOpen)
                         // Opened or closed from the sidebar over it, under
                         // it: there, nothing would see it slide.
-                        .transition(cover && drawerShown ? .identity : .move(edge: .trailing))
+                        .transition(cover && (drawerShown || coverVisible) ? .identity : .move(edge: .trailing))
                         .zIndex(10)
                 }
                 if cover {
-                    // The sidebar over the whole screen: it comes out of a
-                    // blur, from a little to the left, its bars a moment
-                    // after it; a swipe to the left anywhere on it takes it
-                    // back, following the finger. Made while it shows.
-                    sidebar(live: coverIn > 0 || drawerShown, locateSelection: drawerOpen, cover: true)
-                        .environment(\.coverReveal, coverIn)
-                        .modifier(CoverIn(shown: coverIn, over: drawerOpen ? 0 : max(0, edgePull - span), still: still))
-                        .simultaneousGesture(coverPushGesture(span), including: drawerOpen ? .all : .subviews)
-                        .allowsHitTesting(drawerOpen)
-                        .accessibilityHidden(!drawerOpen)
-                        .accessibilityAction(.escape) { showTree = false }
-                        .zIndex(20)
+                    // While settling, keep the touch surface over the chat.
+                    // A new pan can take over, but taps cannot reach either page.
+                    ZStack {
+                        Color.clear
+                        sidebar(live: coverVisible || drawerShown, locateSelection: drawerOpen, cover: true)
+                            .environment(\.coverMotion, coverMotion)
+                            .allowsHitTesting(coverMotion.phase == .open && drawerOpen)
+                    }
+                    .contentShape(Rectangle())
+                    .allowsHitTesting(coverVisible)
+                    .accessibilityHidden(!drawerOpen)
+                    .accessibilityAction(.escape) { showTree = false }
+                    .zIndex(20)
                 }
             }
-            .animation(Self.slide, value: model.chatWith)
+            .gesture(CoverPan(motion: motion, acceptsEdge: { point in
+                !fromChat && !showRight && point.x < Self.edgeWidth
+                    && terminalSpan.contains(point.y) && model.inputView?.holdsSelection != true
+            }, finish: finishCover))
+            .animation(coverVisible ? nil : Self.slide, value: model.chatWith)
             .simultaneousGesture(
                 // A swipe right from the left edge opens the drawer, the
                 // screen following the finger; one from further in is the
                 // terminal's (a selection, a scroll).
                 DragGesture(minimumDistance: 10, coordinateSpace: .global)
-                    .updating($edgePull) { drag, pull, transaction in
+                    .updating($drawerPull) { drag, pull, transaction in
                         // Back once it is none: brought back past where it began.
                         let next = pullsDrawer(drag) ? max(0, drag.translation.width) : 0
                         if next == 0 && pull > 0 {
@@ -274,11 +275,12 @@ struct TerminalScreen: View {
                     }
                     .onEnded { drag in
                         // Far enough, or flung far enough, and not flung back.
-                        let far = drag.translation.width > span / 3 || drag.predictedEndTranslation.width > span / 2
-                        if far && drag.velocity.width > -200 && pullsDrawer(drag) { showSidebar() }
+                        let far = (drag.translation.width > drawerWidth / 3 || drag.predictedEndTranslation.width > drawerWidth / 2)
+                            && drag.velocity.width > -200
+                        if far && pullsDrawer(drag) { showSidebar() }
                         edgeDrag.start = nil
                     },
-                including: wide || drawerOpen || model.chatWith != nil ? .subviews : .all
+                including: cover || wide || drawerOpen || model.chatWith != nil ? .subviews : .all
             )
             .simultaneousGesture(
                 // The same from the right edge, for the right sidebar.
@@ -295,7 +297,7 @@ struct TerminalScreen: View {
                         if far && drag.velocity.width < 200 && pullsRight(drag, right: geo.frame(in: .global).maxX) { openRight() }
                         rightDrag.start = nil
                     },
-                including: drawerOpen || showRight || overviewOpen || model.chatWith != nil ? .subviews : .all
+                including: drawerOpen || coverVisible || showRight || overviewOpen || model.chatWith != nil ? .subviews : .all
             )
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24).onEnded { drag in
@@ -310,8 +312,36 @@ struct TerminalScreen: View {
                 including: (drawerOpen && !cover) || showRight ? .all : .subviews
             )
             .animation(Self.slide, value: showRight)
-            .animation(cover ? Self.coverMove : Self.slide, value: showTree)
+            .animation(cover ? nil : Self.slide, value: showTree)
             .animation(Self.slide, value: sidebarPinned)
+            .onChange(of: model.chatWith?.pane) { _, _ in
+                chatPull = 0
+                if coverMotion.phase == .dragging { coverMotion.settle(open: drawerOpen) }
+            }
+            .onChange(of: geo.size.width, initial: true) { _, width in
+                coverMotion.width = max(1, width)
+            }
+            .onChange(of: cover) { _, enabled in
+                coverMotion.reset(open: enabled && drawerOpen, chat: fromChat)
+            }
+            .onChange(of: phase) { _, phase in
+                if phase == .background {
+                    coverMotion.reset(open: cover && drawerOpen, chat: fromChat)
+                }
+            }
+            .onChange(of: drawerOpen) { _, open in
+                if cover { coverMotion.settle(open: open, chat: fromChat) }
+            }
+            // Keep the rows through a cancelled pull. A new gesture
+            // cancels cleanup before it can remove the list mid-swipe.
+            .onChange(of: drawerOpen || pulling, initial: true) { _, visible in
+                if visible { drawerShown = true }
+            }
+            .task(id: drawerShown && !drawerOpen && !pulling) {
+                guard drawerShown && !drawerOpen && !pulling else { return }
+                try? await Task.sleep(for: .seconds(Self.coverSettles))
+                if !Task.isCancelled { drawerShown = false }
+            }
             .onAppear {
                 self.wide = wide
                 // Wide, the sidebar is a column: the drawer has no place.
@@ -319,39 +349,31 @@ struct TerminalScreen: View {
                 model.edgePullsDrawer = !wide && !showTree
                 // No room for a split's panes side by side: one at a time.
                 model.setOnePane(!wide)
-                holdUnderCover(cover && drawerOpen && coverPush == 0)
+                coverMotion.reset(open: cover && drawerOpen, chat: fromChat)
+                model.holdUnderCover(cover && drawerOpen)
             }
             .onChange(of: wide) { _, wide in
                 self.wide = wide
+                chatPull = 0
                 if wide { showTree = false }
                 model.edgePullsDrawer = !wide && !showTree
                 model.setOnePane(!wide)
             }
-            // Settled over the screen, the sidebar holds the terminal under
-            // it to a frame a second, as a chat does: blurred away, it shows
-            // nothing a frame at the display's rate would add. Pushed by a
-            // finger, springing back, or going, it draws at once again.
-            .onChange(of: cover && drawerOpen && coverPush == 0) { _, settled in
-                holdUnderCover(settled)
+            .onChange(of: cover && coverMotion.phase == .open) { _, settled in
+                model.holdUnderCover(settled)
             }
         }
-        // Under the status bar: the terminal's colour, or the sidebar's
-        // beside an open drawer (the screen is clipped to its frame).
-        .background((drawerOpen || showRight ? Color.chromeBackdrop : cardsAlpha > 0 ? OverviewScreen.backdrop : model.background).ignoresSafeArea())
+        // Only a sliding drawer exposes the sidebar's ground beside the page.
+        .background(((drawerOpen && !covers) || showRight ? Color.chromeBackdrop : screenGround).ignoresSafeArea())
         // The terminal is as dark as its colour scheme, whatever the
         // system's appearance: the bars and the sidebar beside it follow
         // it, as does the status bar over it. The overview is dark.
         .preferredColorScheme(model.dark || cardsAlpha > 0 ? .dark : .light)
         .onChange(of: drawerOpen) { _, open in
             model.edgePullsDrawer = !wide && !open
-            if open {
-                drawerShown = true
-            } else {
+            if !open {
                 // The only field it can leave focused is its search.
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    if !drawerOpen { drawerShown = false }
-                }
             }
         }
         .onChange(of: showRight) { _, open in
@@ -366,6 +388,15 @@ struct TerminalScreen: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        .navigationDestination(isPresented: $showHosts) {
+            HostsView(onDeleted: { id in
+                guard id == model.host?.id else { return }
+                // The session under Hosts has been shut down. Remove its
+                // route too, even if the host's editor was pushed over it.
+                showHosts = false
+                threadsPath?.wrappedValue = NavigationPath()
+            })
+        }
         // A computer's Server Status, from the sidebar: the whole window's,
         // an iPad's too, with the way back to the terminal.
         .navigationDestination(item: $serverStatus) { route in
@@ -383,15 +414,7 @@ struct TerminalScreen: View {
     /// The screen sliding off the drawer and back, and the column coming
     /// and going.
     private static let slide = Animation.spring(response: 0.34, dampingFraction: 0.88)
-    /// The sidebar over the screen coming and going (`covers`): a touch
-    /// longer than the slide, for its parts to come one after another.
-    private static let coverMove = Animation.spring(response: 0.36, dampingFraction: 0.9)
-    /// A little past the time `coverMove` takes to come to rest (within a
-    /// thousandth of its way in about half a second).
     private static let coverSettles: TimeInterval = 0.6
-    /// How far a finger draws the sidebar over the screen, or pushes it
-    /// back, as a share of the drawer's width.
-    private static let coverSpan: CGFloat = 0.7
     private static let columnWidth: CGFloat = 280
     private static let barHeight: CGFloat = 54
     /// How far in from an end of the tab strip its tabs fade.
@@ -408,53 +431,13 @@ struct TerminalScreen: View {
     }
 
     private var drawerOpen: Bool { showTree && !wide }
+    private var screenGround: Color { cardsAlpha > 0 ? OverviewScreen.backdrop : model.background }
 
     /// A narrow screen's sidebar covers it rather than lying under it as
     /// a drawer: on a phone, as set (`AppSettings.sidebarCover`). An iPad's
     /// narrow window keeps the drawer.
     private var covers: Bool {
         settings.sidebarCover && UIDevice.current.userInterfaceIdiom == .phone
-    }
-
-    /// The terminal under the full-screen sidebar: held to a frame a second
-    /// (`TerminalModel.holdUnderCover`) once the sidebar has come to rest,
-    /// its spring and all; let go at once.
-    private func holdUnderCover(_ settled: Bool) {
-        coverHold &+= 1
-        guard settled else { return model.holdUnderCover(false) }
-        let hold = coverHold
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.coverSettles) {
-            if coverHold == hold { model.holdUnderCover(true) }
-        }
-    }
-
-    /// A swipe to the left on the sidebar over the screen: it goes back as
-    /// the finger goes, and let go far enough, or flung, it is gone.
-    private func coverPushGesture(_ span: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .updating($coverPush) { drag, push, transaction in
-                let next = pushesCover(drag) ? max(0, -drag.translation.width) : 0
-                if next == 0 && push > 0 {
-                    transaction.animation = Self.coverMove
-                }
-                push = next
-            }
-            .onEnded { drag in
-                let far = -drag.translation.width > span / 3 || -drag.predictedEndTranslation.width > span / 2
-                if far && drag.velocity.width < 200 && pushesCover(drag) { showTree = false }
-                coverDrag.start = nil
-            }
-    }
-
-    /// A drag that pushes the sidebar over the screen back: plainly to the
-    /// left as it sets off, so a scroll of its list stays a scroll; kept.
-    private func pushesCover(_ drag: DragGesture.Value) -> Bool {
-        if coverDrag.start != drag.startLocation {
-            let move = drag.translation
-            coverDrag.start = drag.startLocation
-            coverDrag.pulls = -move.width > abs(move.height) * 1.5
-        }
-        return coverDrag.pulls
     }
 
     /// A drag that pulls the drawer out: from the screen's left edge and
@@ -485,6 +468,36 @@ struct TerminalScreen: View {
                 && model.chatWith == nil
         }
         return rightDrag.pulls
+    }
+
+    private func pullFromChat(_ swipe: ChatSidebarSwipe) {
+        switch swipe {
+        case .moved(let distance):
+            guard !wide && !drawerOpen else { return }
+            if covers {
+                coverMotion.drag(distance, chat: true)
+            } else {
+                chatPull = distance
+            }
+        case .ended(let open, let velocity):
+            if covers && !wide {
+                finishCover(open, velocity)
+            } else {
+                withAnimation(Self.slide) {
+                    if open { showSidebar() }
+                    chatPull = 0
+                }
+            }
+        }
+    }
+
+    private func finishCover(_ open: Bool, _ velocity: CGFloat) {
+        coverMotion.settle(open: open, chat: model.chatWith != nil, velocity: velocity)
+        if open {
+            if !drawerOpen { showSidebar() }
+        } else {
+            showTree = false
+        }
     }
 
     /// The sidebar, opened (a drawer) or brought back (a column).
@@ -538,13 +551,14 @@ struct TerminalScreen: View {
             done: { if !wide { showTree = false } },
             onEditHost: { showTree = false; editingHost = model.host },
             onSettings: { showSettings = true },
+            onHosts: cover ? { showHosts = true } : nil,
             // Under no chat: the overview is the terminal's.
             onOverview: {
                 model.closeChat()
                 openOverview()
             },
             onServerStatus: { id, name in
-                if !wide { showTree = false }
+                dropKeyboard()
                 serverStatus = ServerStatusRoute(id: id, name: name)
             },
             onLeave: { leave() },
@@ -572,7 +586,7 @@ struct TerminalScreen: View {
             content
         }
         .barRoom(.top, height: Self.barHeight, $topRoom)
-        .background((cardsAlpha > 0 ? OverviewScreen.backdrop : model.background).ignoresSafeArea())
+        .background(screenGround.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .bottom)
         // Another keyboard (the sidebar's search, a name being asked for)
         // is not the terminal's: it does not resize it.
@@ -873,6 +887,7 @@ struct TerminalScreen: View {
             showRight = false
             showPanes = false
             showSettings = false
+            showHosts = false
             serverStatus = nil
             menu = nil
             editingHost = nil
@@ -951,13 +966,14 @@ struct TerminalScreen: View {
             // The lists show this host's Space from now on.
             let shown = (model.host?.id ?? Sessions.probeId).uuidString
             if settings.spaceHost != shown { settings.spaceHost = shown }
-            // The automated flows connect on their own schedule; a session
-            // found open is simply shown. One lost and not redialing by
-            // itself (auto-reconnect off) is dialled again: coming to it --
-            // the host page's Connect, a thread of it -- is the tap that
-            // asks for it.
-            if !TerminalModel.automated, !model.isConnected || (model.reconnecting && !model.autoReconnect) {
-                model.connect()
+            // Opening a terminal asks to dial, including a lost session
+            // with auto-reconnect off. Returning from Hosts may follow
+            // an explicit disconnect there.
+            if !opened {
+                opened = true
+                if !TerminalModel.automated, !model.isConnected || (model.reconnecting && !model.autoReconnect) {
+                    model.connect()
+                }
             }
             #if DEBUG
             let args = ProcessInfo.processInfo.arguments
@@ -998,8 +1014,10 @@ struct TerminalScreen: View {
             // The picture goes, the connection stays (see Sessions), and an
             // overview left open, or on its way, lets its screens go.
             moves.onScreen = false
+            chatPull = 0
+            coverMotion.reset(open: false, chat: false)
             overviewClosed()
-            holdUnderCover(false)
+            model.holdUnderCover(false)
             model.leaveScreen()
             // A chat opened on Threads ends with the screen it was over --
             // only when going back there: a picture opened full screen
@@ -1288,10 +1306,15 @@ struct TerminalScreen: View {
         let go = {
             guard turn == moves.turn, moves.waiting else { return }
             moves.waiting = false
-            guard moves.onScreen, !drawerOpen, edgePull == 0, model.inputView?.isFirstResponder != true, !model.panelOpen else { return }
+            guard moves.onScreen, !drawerOpen, drawerPull == 0, coverMotion.phase == .closed,
+                  model.inputView?.isFirstResponder != true, !model.panelOpen else { return }
             zoomOut()
         }
-        if drawerOpen {
+        if drawerOpen && covers {
+            // The cover has its own clock. Wait for its final frame.
+            coverMotion.onClosed = go
+            showTree = false
+        } else if drawerOpen {
             // Once the screen has slid back over the drawer, not while it
             // shows short of where it is laid out (a busy main thread
             // starts the slide late); a slide that never says it is done
@@ -2422,72 +2445,242 @@ private struct StripEnds: Equatable {
     var after = false
 }
 
-extension EnvironmentValues {
-    /// How far the sidebar over the screen has come in, 0 to 1
-    /// (`TerminalScreen.covers`): its bars come a moment after it.
-    @Entry var coverReveal: CGFloat = 1
+/// One presentation position for the list, bars and frost. The destination
+/// can change mid-flight. Only the effects observe the individual frames.
+@MainActor @Observable final class CoverMotion: NSObject {
+    enum Phase { case closed, dragging, settling, open }
+    private(set) var phase: Phase = .closed
+    private(set) var shown: CGFloat = 0
+    var width: CGFloat = 1
+    private var fromChat = false
+    var chatTravel: CGFloat? { fromChat ? width / 2 : nil }
+    private var length: CGFloat { chatTravel ?? width }
+
+    @ObservationIgnored private var origin: CGFloat = 0
+    @ObservationIgnored private var target: CGFloat = 0
+    @ObservationIgnored private var velocity: CGFloat = 0
+    @ObservationIgnored private var link: CADisplayLink?
+    @ObservationIgnored private var lastFrame: CFTimeInterval = 0
+    @ObservationIgnored var onClosed: (() -> Void)?
+
+    nonisolated static func commits(_ distance: CGFloat, velocity: CGFloat) -> Bool {
+        distance + min(60, max(-80, velocity * 0.1)) >= 80
+    }
+
+    // Catch a settling cover at touch-down. The system may need several
+    // frames to decide whether this touch is a horizontal drag or a tap.
+    func catchSlide() -> Bool {
+        if phase == .settling { link?.isPaused = true }
+        return target == 1
+    }
+
+    func resumeSlide() {
+        guard let link, link.isPaused else { return }
+        let now = CACurrentMediaTime()
+        velocity *= max(0, 1 - CGFloat(now - lastFrame) / 0.1)
+        lastFrame = now
+        link.isPaused = false
+    }
+
+    func drag(_ translation: CGFloat, chat: Bool) {
+        if phase != .dragging {
+            if phase == .closed { fromChat = chat }
+            // Re-grab the last displayed frame, never the old destination.
+            origin = shown
+            phase = .dragging
+        }
+        let distance = max(0, origin * length + translation)
+        if fromChat && distance > length {
+            let extra = distance - length
+            target = 1 + (24 * extra / (24 + extra)) / length
+        } else {
+            target = min(distance / length, 1)
+        }
+        start()
+    }
+
+    func shouldOpen(_ translation: CGFloat, velocity: CGFloat) -> Bool {
+        if origin <= 0 { return Self.commits(translation, velocity: velocity) }
+        if origin >= 1 { return !Self.commits(-translation, velocity: -velocity) }
+        let projected = translation + min(80, max(-80, velocity * 0.1))
+        return origin + projected / length >= 0.5
+    }
+
+    func settle(open: Bool, chat: Bool = false, velocity points: CGFloat? = nil) {
+        let end: CGFloat = open ? 1 : 0
+        if phase != .dragging && target == end { return }
+        if phase == .closed { fromChat = chat }
+        if let points {
+            // Limit a flick's carry, especially over the last few points.
+            let speed = min(8, max(-8, points / length))
+            velocity = open ? max(0, speed) : min(0, speed)
+        }
+        target = end
+        phase = .settling
+        start()
+    }
+
+    func reset(open: Bool, chat: Bool) {
+        stop()
+        onClosed = nil
+        fromChat = chat
+        target = open ? 1 : 0
+        shown = target
+        phase = open ? .open : .closed
+    }
+
+    private func start() {
+        guard link == nil else { return resumeSlide() }
+        let display = CADisplayLink(target: self, selector: #selector(step(_:)))
+        lastFrame = CACurrentMediaTime()
+        link = display
+        display.add(to: .main, forMode: .common)
+    }
+
+    private func stop() {
+        link?.invalidate()
+        link = nil
+        velocity = 0
+    }
+
+    @objc private func step(_ display: CADisplayLink) {
+        guard display === link else { return }
+        let dt = min(1.0 / 30, display.targetTimestamp - lastFrame)
+        guard dt > 0 else { return }
+        lastFrame = display.targetTimestamp
+        let tracking = phase == .dragging
+        let bounce = !tracking && target == 1 && fromChat && !UIAccessibility.isReduceMotionEnabled
+        let spring = Spring(response: tracking ? 0.10 : 0.27, dampingRatio: bounce ? 0.82 : 1)
+        var next = shown
+        spring.update(value: &next, velocity: &velocity, target: target, deltaTime: dt)
+        let done = (abs(next - target) < 0.002 && abs(velocity) < 0.05) || (target == 0 && next <= 0)
+        shown = done ? target : max(0, next)
+        guard done else { return }
+        // A stationary finger needs no frame callbacks. Its next move
+        // starts them again without losing the drag origin.
+        stop()
+        guard !tracking else { return }
+        phase = target == 1 ? .open : .closed
+        let completion = onClosed
+        onClosed = nil
+        if phase == .closed { completion?() }
+    }
 }
 
-/// The share of the way from `from` to `to` that `x` has come, eased at
-/// both ends: 0 before it, 1 after.
-func coverStep(_ x: CGFloat, _ from: CGFloat, _ to: CGFloat) -> CGFloat {
-    let t = min(max((x - from) / (to - from), 0), 1)
-    return t * t * (3 - 2 * t)
-}
+/// The terminal opens from its left edge. Once the cover is visible it
+/// owns horizontal pans in either direction until it has fully closed.
+private struct CoverPan: UIGestureRecognizerRepresentable {
+    let motion: CoverMotion?
+    let acceptsEdge: (CGPoint) -> Bool
+    let finish: (Bool, CGFloat) -> Void
 
-/// The sidebar over the screen as it comes in, `shown` 0 to 1: out of a
-/// blur, from a little to the left, once the screen under it has blurred;
-/// a little past its place as a finger pulls it on further (`over`).
-/// Reduced motion, it does not move.
-private struct CoverIn: ViewModifier, Animatable {
-    var shown: CGFloat
-    var over: CGFloat
-    let still: Bool
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(self)
+    }
 
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(shown, over) }
-        set {
-            shown = newValue.first
-            over = newValue.second
+    // A tap or vertical swipe can fail before an action reaches SwiftUI.
+    // In that case the interrupted slide must still finish.
+    final class Pan: UIPanGestureRecognizer {
+        weak var caught: CoverMotion?
+
+        override func reset() {
+            super.reset()
+            caught?.resumeSlide()
+            caught = nil
         }
     }
 
-    func body(content: Content) -> some View {
-        let seen = coverStep(shown, 0.15, 0.85)
-        let away = 1 - min(max(shown, 0), 1)
-        content
-            .blur(radius: (1 - seen) * 10)
-            .opacity(seen)
-            // A finger pushing it back moves it a quarter as far.
-            .offset(x: still ? 0 : -away * 56 + 28 * (1 - 1 / (1 + over / 160)))
+    func makeUIGestureRecognizer(context: Context) -> Pan {
+        let pan = Pan()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ pan: Pan, context: Context) {
+        context.coordinator.owner = self
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: Pan, context: Context) {
+        guard let motion else { return }
+        let distance = pan.translation(in: nil).x
+        switch pan.state {
+        case .began, .changed:
+            motion.drag(distance, chat: false)
+        case .ended:
+            let speed = pan.velocity(in: nil).x
+            finish(motion.shouldOpen(distance, velocity: speed), speed)
+        case .cancelled:
+            finish(context.coordinator.wasOpen, 0)
+        default: break
+        }
+    }
+
+    @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var owner: CoverPan
+        var wasOpen = false
+        init(_ owner: CoverPan) { self.owner = owner }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let pan = recognizer as? Pan, let motion = owner.motion, motion.phase != .dragging else { return false }
+            if motion.phase == .closed && !owner.acceptsEdge(touch.location(in: nil)) { return false }
+            wasOpen = motion.catchSlide()
+            pan.caught = motion
+            return true
+        }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            guard let scroll = other.view as? UIScrollView else { return false }
+            return other === scroll.panGestureRecognizer
+        }
+
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer, let motion = owner.motion else { return false }
+            let delta = pan.translation(in: nil)
+            guard abs(delta.x) > 1.5 * abs(delta.y) else { return false }
+            switch motion.phase {
+            case .closed: return delta.x > 0
+            case .open: return delta.x < 0
+            case .settling: return true
+            case .dragging: return false
+            }
+        }
     }
 }
 
-/// What the sidebar comes over, as it comes, `shown` 0 to 1: blurred --
-/// all the way by halfway, so the two are never both sharp -- and dimmed a
-/// little, and frosted through the sidebar once that is all there. Seen
-/// through nothing (`seeThrough` false: the sidebar is solid), it is not
-/// drawn then, so a terminal printing on under it costs no blur.
-private struct CoverOut: ViewModifier, Animatable {
-    var shown: CGFloat
+extension EnvironmentValues {
+    @Entry var coverMotion: CoverMotion? = nil
+}
+
+private struct CoverOut: ViewModifier {
+    let motion: CoverMotion?
+    let ground: Color
     let seeThrough: Bool
     let dark: Bool
 
-    var animatableData: CGFloat {
-        get { shown }
-        set { shown = newValue }
+    func body(content: Content) -> some View {
+        content.modifier(CoverFrost(shown: motion?.shown ?? 0, ground: ground, seeThrough: seeThrough, dark: dark))
     }
+}
+
+/// The page stays at its original size and position. Back the blur
+/// with this page's own colour right through the safe areas.
+private struct CoverFrost: ViewModifier {
+    let shown: CGFloat
+    let ground: Color
+    let seeThrough: Bool
+    let dark: Bool
 
     func body(content: Content) -> some View {
         let p = min(max(shown, 0), 1)
         content
-            .blur(radius: coverStep(p, 0, 0.5) * 24, opaque: true)
+            .blur(radius: 16 * p * (2 - p))
+            .background { ground.ignoresSafeArea().opacity(p) }
             .overlay {
-                if p > 0 {
-                    Color.black.opacity(p * (dark ? 0.15 : 0.05))
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
+                Color.black.opacity(p * (dark ? 0.15 : 0.05))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
             .opacity(!seeThrough && p >= 1 ? 0 : 1)
     }

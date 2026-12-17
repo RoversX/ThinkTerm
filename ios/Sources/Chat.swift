@@ -43,8 +43,6 @@ struct ChatState: Decodable {
     /// The agent runs an older ThinkTerm extension than the one in its
     /// folder: said over the field, with the button that loads the new one.
     var outdated: ChatOutdated?
-    /// When each row came about (unix seconds), by row id, where known.
-    var times: [String: Int64]?
     /// The replies still being written, by row id.
     var writing: [String]?
     /// The line that opens the background tasks; nil while there are none.
@@ -482,11 +480,23 @@ extension EnvironmentValues {
 }
 
 /// Text selection and horizontal scrolling inside a row take priority
-/// over revealing the times for the transcript.
+/// over dragging the sidebar into view.
 final class ChatGestureState: NSObject, @unchecked Sendable {
     var scrollingSideways = false
+    @MainActor fileprivate weak var transcriptContent: UIView?
     @MainActor private weak var selectedItem: UITextView?
     let selectionBegan = PassthroughSubject<Void, Never>()
+
+    @MainActor func stopTranscriptScroll() {
+        var ancestor = transcriptContent?.superview
+        while let view = ancestor {
+            if let scroll = view as? UIScrollView {
+                scroll.stopScrollingAndZooming()
+                return
+            }
+            ancestor = view.superview
+        }
+    }
 
     @MainActor var selecting: Bool {
         guard let item = selectedItem else { return false }
@@ -516,8 +526,21 @@ extension EnvironmentValues {
     }
 }
 
-/// A sideways scroll in the rows says so while it moves (see `ChatGestureState`):
-/// one finger scrolling it does not swipe the rows aside for their times too.
+/// Inside the transcript, outside any horizontal scroll views in its rows.
+private struct TranscriptScrollAnchor: UIViewRepresentable {
+    let gestures: ChatGestureState
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        gestures.transcriptContent = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
+}
+
+/// A sideways scroll inside a row keeps the sidebar gesture out of the way.
 private struct SaysSidewaysScroll: ViewModifier {
     @Environment(\.chatGestures) private var chatGestures
 
@@ -532,7 +555,7 @@ private let waiting = Color(red: 1.0, green: 0.62, blue: 0.04)
 /// Whose rows the window holds back. The chat opened again, or another
 /// conversation bound to the pane (Soul's `/new`, `/resume`), starts it over:
 /// row ids from one conversation can come again in the next.
-private struct ChatHistoryScope: Equatable {
+private struct ChatHistoryScope: Hashable {
     let subscription: UInt64?
     let binding: String?
 }
@@ -546,9 +569,12 @@ private struct ChatHistoryWindow {
     private var known: Set<String> = []
 
     func displayed(_ rows: [ChatRow], scope: ChatHistoryScope) -> ArraySlice<ChatRow> {
+        // A reconnect can replace the transcript with rows that were all
+        // hidden. Only a row we actually displayed can anchor the new page.
         guard self.scope == scope, !known.isEmpty,
-              let kept = rows.firstIndex(where: { known.contains($0.id) }) else { return rows.suffix(Self.pageSize) }
-        let start = hidden.isEmpty ? 0 : (rows.lastIndex(where: { hidden.contains($0.id) }).map { $0 + 1 } ?? 0)
+              let kept = rows.firstIndex(where: { known.contains($0.id) && !hidden.contains($0.id) })
+        else { return rows.suffix(Self.pageSize) }
+        let start = hidden.isEmpty ? 0 : (rows[..<kept].lastIndex(where: { hidden.contains($0.id) }).map { $0 + 1 } ?? 0)
         // A host can deliver more than one display page in a single prepend.
         return rows[max(start, kept - Self.pageSize)...]
     }
@@ -622,6 +648,7 @@ private struct ChatBoundaryLocation: Equatable {
 
 private struct ChatScrollSample: Equatable {
     let atEnd: Bool
+    let pastContent: Bool
     let top: CGFloat?
     let dragY: CGFloat?
 }
@@ -659,7 +686,7 @@ private struct ChatRowSlot<Content: View>: View {
     var body: some View {
         let placeholder = !near && measured != nil
         let pinned = scrolling ? measured : nil
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if let measured, placeholder {
                 Color.clear.frame(height: measured).accessibilityHidden(true)
             } else {
@@ -671,13 +698,18 @@ private struct ChatRowSlot<Content: View>: View {
         // Measure natural height before pinning the slot. Both share a top
         // edge, so visibility uses the displayed height during a drag.
         .onGeometryChange(for: Geometry.self) { geo in
-            let viewport = geo.bounds(of: .scrollView(axis: .vertical)) ?? .zero
-            let buffer = viewport.insetBy(dx: 0, dy: -viewport.height)
             let height = geo.size.height
+            // The first layout can precede the scroll view's bounds.
+            // Keep real content mounted until a usable measurement arrives.
+            guard geo.size.width > 0, height.isFinite, height > 0,
+                  let viewport = geo.bounds(of: .scrollView(axis: .vertical)),
+                  !viewport.isEmpty, viewport.minY.isFinite, viewport.maxY.isFinite
+            else { return Geometry(near: true, height: 0) }
+            let buffer = viewport.insetBy(dx: 0, dy: -viewport.height)
             return Geometry(near: buffer.maxY >= 0 && buffer.minY <= (pinned ?? height), height: height)
         } action: { sample in
             if near != sample.near { near = sample.near }
-            guard !placeholder else { return }
+            guard !placeholder, sample.height > 0 else { return }
             if scrolling && measured != nil {
                 if pending != sample.height { pending = sample.height }
             } else {
@@ -710,8 +742,9 @@ struct ChatPage: View {
     /// The sidebar, out over the chat as over the terminal (or, beside it,
     /// shown and hidden): the chat is the thread's view as its terminal is.
     var onSidebar: () -> Void = {}
-    /// A swipe in from the left edge: the sidebar shown, never hidden.
-    var onSwipeIn: () -> Void = {}
+    /// The full-screen sidebar can be pulled from the left half of the transcript.
+    var fullScreenSidebar = false
+    var onSwipeIn: (ChatSidebarSwipe) -> Void = { _ in }
     @State private var notice: ChatNotice?
     @State private var noticeSeen: Int64 = 0
     /// An edge position follows the latest reply as its height changes.
@@ -745,8 +778,6 @@ struct ChatPage: View {
     @Environment(\.accessibilityReduceMotion) private var still
     /// How many lines of each reply on its way are on show.
     @StateObject private var reveal = ChatReveal()
-    /// Global touch position while a right swipe in the transcript holds the times open.
-    @State private var timeSwipeY: CGFloat?
     @State private var chatGestures = ChatGestureState()
     /// The field out over the page, for a long message: up to just under
     /// the bar, what stands over it in the foot away meanwhile.
@@ -816,7 +847,6 @@ struct ChatPage: View {
                 withAnimation { if notice == new { notice = nil } }
             }
         }
-        .onDisappear { timeSwipeY = nil }
     }
 
     private func transcript(_ chat: ChatState?) -> some View {
@@ -925,16 +955,7 @@ struct ChatPage: View {
                     ChatRowSlot(scrolling: dragging) {
                         rowView(row, reveal: streaming && !still ? reveal : nil, writing: writing)
                     }
-                    // The full width: its time sits at the left edge
-                    // however short the row.
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .offset(x: timeSwipeY == nil ? 0 : timeGutter)
-                    .overlay(alignment: .topLeading) {
-                        if let y = timeSwipeY, let at = chat?.times?[row.id] {
-                            ChatRowTime(at: at, touchY: y)
-                                .allowsHitTesting(false)
-                        }
-                    }
                     .modifier(Entrance(fresh: !known.isEmpty && !known.contains(row.id)))
                     .background {
                         if row.id == boundary || row.id == anchor {
@@ -967,19 +988,28 @@ struct ChatPage: View {
             .frame(maxWidth: ThreadsHome.readableWidth)
             .frame(maxWidth: .infinity)
             .coordinateSpace(name: ChatHistoryGeometry.space)
+            .background { TranscriptScrollAnchor(gestures: chatGestures) }
         }
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.bottom, for: .alignment)
+        // A pane can be reopened with the same row IDs. Its old scroll
+        // offset and measured placeholders belong to the old transcript.
+        .id(historyScope)
         .transaction { transaction in
             if readingDisclosure || beforeEarlier != nil { transaction.scrollContentOffsetAdjustmentBehavior = .disabled }
         }
         .onScrollGeometryChange(for: ChatScrollSample.self) { geometry in
             let top = geometry.visibleRect.minY
+            let height = geometry.contentSize.height
             return ChatScrollSample(atEnd: Self.isAtEnd(geometry),
+                                    pastContent: height > 0 && geometry.containerSize.height > 0 && top >= height,
                                     top: hasEarlier && top <= geometry.visibleRect.height ? top : nil,
                                     dragY: dragging ? top : nil)
         } action: { _, sample in
+            // A shorter replacement can leave the entire viewport past
+            // the last row. A normal bottom bounce still overlaps content.
+            if sample.pastContent && drag == nil && beforeEarlier == nil { followLatest() }
             if atEnd != sample.atEnd { atEnd = sample.atEnd }
             if let top = sample.top { historyGeometry.top = max(0, top) }
             if let y = sample.dragY { drag?.move(to: y) }
@@ -987,18 +1017,8 @@ struct ChatPage: View {
         .onScrollPhaseChange { _, phase, context in
             scrollPhase(phase, geometry: context.geometry)
         }
-        // A right swipe in the rows reveals their times. The left edge opens the sidebar.
         .contentShape(Rectangle())
-        .gesture(
-            ChatTranscriptPan(
-                chatGestures: chatGestures, hasTimes: rows.contains { chat?.times?[$0.id] != nil },
-                openSidebar: onSwipeIn
-            ) { y in
-                timeSwipeY = y
-            } ended: {
-                withAnimation(still ? nil : .snappy(duration: 0.25)) { timeSwipeY = nil }
-            }
-        )
+        .gesture(ChatSidebarPan(chatGestures: chatGestures, leftHalf: fullScreenSidebar, sidebar: onSwipeIn))
         .environment(\.chatGestures, chatGestures)
         .onReceive(chatGestures.selectionBegan) { readHere() }
         .scrollDismissesKeyboard(.interactively)
@@ -1013,6 +1033,8 @@ struct ChatPage: View {
             ZStack {
                 if !fieldOut && !atEnd && position.edge != .bottom && chat?.rows.isEmpty == false {
                     Button {
+                        // Stop the fling before handing the position to SwiftUI.
+                        chatGestures.stopTranscriptScroll()
                         withAnimation(.smooth(duration: 0.3)) { followLatest() }
                     } label: {
                         Image(systemName: "arrow.down")
@@ -1045,10 +1067,12 @@ struct ChatPage: View {
         .onChange(of: chat?.loading_older) { _, loading in
             if loading == false && beforeEarlier?.first == first { beforeEarlier = nil }
         }
-        .onChange(of: feed.snapshot?.subscription) { _, subscription in
-            history.prime(available, scope: ChatHistoryScope(subscription: subscription, binding: chat?.binding))
-            timeSwipeY = nil
-            if subscription != nil { followLatest() }
+        .onChange(of: historyScope) { _, scope in
+            history.prime(available, scope: scope)
+            if scope.subscription != nil { followLatest() }
+        }
+        .onChange(of: available.isEmpty) { wasEmpty, empty in
+            if wasEmpty && !empty { followLatest() }
         }
         .task(id: RevealWanted(replies: replies, writing: writing, wakes: reveal.wakes, paused: dragging)) {
             guard !replies.isEmpty, drag == nil else { return }
@@ -1099,7 +1123,9 @@ struct ChatPage: View {
 
     private func scrollPhase(_ phase: ScrollPhase, geometry: ScrollGeometry) {
         switch phase {
-        case .interacting, .decelerating:
+        case .interacting:
+            // Coasting continues this drag. It cannot start a new one
+            // after the button has taken over.
             if drag == nil {
                 readHere()
                 drag = ChatDrag(at: geometry.visibleRect.minY)
@@ -2852,38 +2878,54 @@ private struct CommandRow: View {
     }
 }
 
-/// How far a right swipe moves the rows aside for their times.
-private let timeGutter: CGFloat = 64
+enum ChatSidebarSwipe {
+    case moved(CGFloat)
+    case ended(open: Bool, velocity: CGFloat)
+}
 
-/// Keep the time beside the part of a long reply the person is touching.
-private struct ChatRowTime: View {
-    let at: Int64
-    let touchY: CGFloat
+/// A short flick can finish opening the sidebar. Lifting after holding
+/// still goes by distance alone, even after a fast drag.
+private struct ChatEdgePull {
+    private(set) var distance: CGFloat = 0
+    private var speed: CGFloat = 0
+    private var last: TimeInterval
 
-    var body: some View {
-        GeometryReader { row in
-            let y = touchY - row.frame(in: .global).minY
-            let height = row.size.height
-            Text(chatTimeWords(at))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.leading)
-                .frame(width: timeGutter - 8, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .visualEffect { label, geometry in
-                    let h = geometry.size.height
-                    return label.offset(y: min(max(0, y - h / 2), max(0, height - h)))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+    init(at time: TimeInterval) { last = time }
+
+    mutating func move(to x: CGFloat, at time: TimeInterval) {
+        let dt = time - last
+        if dt > 0 {
+            let delta = x - distance
+            // A deliberate reversal cancels the previous flick's momentum.
+            if abs(delta) >= 2 && delta * speed < 0 { speed = 0 }
+            let weight = min(dt / 0.04, 1)
+            speed += (delta / dt - speed) * weight
         }
+        distance = x
+        last = time
+    }
+
+    static func scrolling(right: CGFloat, vertical: CGFloat) -> Bool {
+        abs(vertical) > 10 && abs(vertical) > right
+    }
+
+    mutating func releaseVelocity(at x: CGFloat, time: TimeInterval) -> CGFloat {
+        // A fast flick can travel a long way between the last move and lift.
+        // Ignore small jitter so lifting after a pause can't revive velocity.
+        if abs(x - distance) >= 2 { move(to: max(0, x), at: time) }
+        let recent = max(0, 1 - (time - last) / 0.1)
+        return speed * recent
     }
 }
 
 /// Stay possible until there has been a deliberate, nearly horizontal swipe.
 /// A held touch belongs to text selection for the rest of that touch.
-private final class ChatSwipeRecognizer: UIGestureRecognizer {
-    var hasTimes = false
-    private(set) var fromSidebarEdge = false
+private final class ChatSidebarRecognizer: UIGestureRecognizer {
+    var leftHalf = false
+    private var edge = ChatEdgePull(at: 0)
+    var pull: CGFloat { edge.distance }
+    private(set) var opensSidebar = false
+    private(set) var releaseVelocity: CGFloat = 0
     private var start: CGPoint = .zero
     private var beganAt: TimeInterval = 0
     private var moving = false
@@ -2894,31 +2936,46 @@ private final class ChatSwipeRecognizer: UIGestureRecognizer {
             return
         }
         guard let view else { state = .failed; return }
-        fromSidebarEdge = touch.location(in: view).x < view.bounds.minX + 28
-        guard fromSidebarEdge || hasTimes else { state = .failed; return }
+        let limit = leftHalf ? view.bounds.midX : view.bounds.minX + 28
+        guard touch.location(in: view).x < limit else {
+            state = .failed
+            return
+        }
         start = touch.location(in: view.window)
+        edge = ChatEdgePull(at: touch.timestamp)
+        opensSidebar = false
+        releaseVelocity = 0
         beganAt = touch.timestamp
         moving = false
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let touch = touches.first else { return }
+        let here = touch.location(in: view?.window)
+        let right = here.x - start.x
+        let vertical = abs(here.y - start.y)
+        // An early sideways movement can turn into a transcript scroll.
+        // The scroll view recognises it simultaneously, so let it continue.
+        if ChatEdgePull.scrolling(right: right, vertical: vertical) {
+            state = state == .possible ? .failed : .cancelled
+            return
+        }
+        edge.move(to: max(0, right), at: touch.timestamp)
         if state == .possible {
-            let here = touch.location(in: view?.window)
-            let right = here.x - start.x
-            let vertical = abs(here.y - start.y)
             if !moving && touch.timestamp - beganAt >= 0.35 {
                 state = .failed
                 return
             }
-            if right < -8 || (vertical > 10 && vertical > right) {
+            if right < -8 {
                 state = .failed
                 return
             }
             // Only a stationary press times out. Once moving, a slow drag
-            // can take as long as it needs to reach the reveal distance.
+            // can take as long as it needs to open the sidebar.
             if right >= 6 { moving = true }
-            if right >= (fromSidebarEdge ? 80 : 40) && right >= 1.75 * vertical {
+            // Start tracking early. The distance to open is decided on
+            // release, so the page follows a thumb that stops or reverses.
+            if right >= 8 && right >= 1.75 * vertical {
                 state = .began
             }
         } else if state == .began || state == .changed {
@@ -2927,13 +2984,24 @@ private final class ChatSwipeRecognizer: UIGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard state != .possible else { state = .failed; return }
-        if fromSidebarEdge, let point = touches.first?.location(in: view?.window),
-           point.x - start.x < 80 || abs(point.y - start.y) >= 80 {
-            state = .cancelled
-        } else {
-            state = .ended
+        guard let touch = touches.first else {
+            state = state == .possible ? .failed : .cancelled
+            return
         }
+        let end = touch.location(in: view?.window)
+        let right = end.x - start.x
+        let vertical = abs(end.y - start.y)
+        if state == .possible {
+            // A short flick can end before a qualifying move was delivered.
+            guard leftHalf, touch.timestamp - beganAt < 0.15, right >= 24, right >= 1.75 * vertical else {
+                state = .failed
+                return
+            }
+        }
+        releaseVelocity = edge.releaseVelocity(at: right, time: touch.timestamp)
+        opensSidebar = !ChatEdgePull.scrolling(right: right, vertical: vertical)
+            && CoverMotion.commits(right, velocity: releaseVelocity)
+        state = state == .possible && !opensSidebar ? .failed : .ended
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -2943,45 +3011,34 @@ private final class ChatSwipeRecognizer: UIGestureRecognizer {
     override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
 }
 
-private struct ChatTranscriptPan: UIGestureRecognizerRepresentable {
+private struct ChatSidebarPan: UIGestureRecognizerRepresentable {
     let chatGestures: ChatGestureState
-    let hasTimes: Bool
-    let openSidebar: () -> Void
-    let moved: (CGFloat) -> Void
-    let ended: () -> Void
+    let leftHalf: Bool
+    let sidebar: (ChatSidebarSwipe) -> Void
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
         Coordinator(chatGestures: chatGestures)
     }
 
-    func makeUIGestureRecognizer(context: Context) -> ChatSwipeRecognizer {
-        let pan = ChatSwipeRecognizer()
+    func makeUIGestureRecognizer(context: Context) -> ChatSidebarRecognizer {
+        let pan = ChatSidebarRecognizer()
+        pan.leftHalf = leftHalf
         pan.delegate = context.coordinator
         pan.cancelsTouchesInView = false
         pan.delaysTouchesEnded = false
-        pan.hasTimes = hasTimes
         return pan
     }
 
-    func updateUIGestureRecognizer(_ pan: ChatSwipeRecognizer, context: Context) {
-        pan.hasTimes = hasTimes
+    func updateUIGestureRecognizer(_ pan: ChatSidebarRecognizer, context: Context) {
+        pan.leftHalf = leftHalf
     }
 
-    func handleUIGestureRecognizerAction(_ pan: ChatSwipeRecognizer, context: Context) {
-        if pan.fromSidebarEdge {
-            if pan.state == .ended { openSidebar() }
-            return
-        }
+    func handleUIGestureRecognizerAction(_ pan: ChatSidebarRecognizer, context: Context) {
         switch pan.state {
-        case .began:
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            moved(context.converter.location(in: .global).y)
-        case .changed:
-            moved(context.converter.location(in: .global).y)
-        case .ended, .cancelled:
-            ended()
-        default:
-            break
+        case .began, .changed: sidebar(.moved(pan.pull))
+        case .ended: sidebar(.ended(open: pan.opensSidebar, velocity: pan.releaseVelocity))
+        case .cancelled: sidebar(.ended(open: false, velocity: 0))
+        default: break
         }
     }
 

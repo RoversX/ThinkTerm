@@ -45,9 +45,11 @@ struct ThreadsHome: View {
             .navigationDestination(for: Route.self) { route in
                 switch route {
                 case .terminal(let id, let panel):
-                    TerminalScreen(model: model(id), panelOut: panel, onHost: { to, keepPanel in
-                        switchTerminal(to: to, panel: keepPanel)
-                    })
+                    if let session = model(id) {
+                        TerminalScreen(model: session, panelOut: panel, onHost: { to, keepPanel in
+                            switchTerminal(to: to, panel: keepPanel)
+                        })
+                    }
                 case .hosts:
                     HostsView()
                 case .settings:
@@ -62,6 +64,7 @@ struct ThreadsHome: View {
         // A terminal the hosts' pages opened goes to another host's from
         // its sidebar too: from Threads, as one opened here would be.
         .environment(\.openTerminal) { id, panel in showTerminal(id, panel: panel) }
+        .environment(\.threadsPath, $path)
         .sheet(isPresented: $adding) {
             HostEditView(host: Host()) { host, secret, passphrase in
                 Keychain.save(secret, account: host.id.uuidString)
@@ -88,8 +91,11 @@ struct ThreadsHome: View {
     }
 
     /// The session of the host with `id`, made when there is none.
-    private func model(_ id: UUID) -> TerminalModel {
-        sessions.model(for: store.hosts.first { $0.id == id }, store: store)
+    private func model(_ id: UUID) -> TerminalModel? {
+        let host = store.hosts.first { $0.id == id }
+        // A route being removed must not turn a deleted host into the probe.
+        guard host != nil || id == Sessions.probeId else { return nil }
+        return sessions.model(for: host, store: store)
     }
 
     /// The terminal of the host with `id` alone over the list, wherever the
@@ -119,7 +125,7 @@ struct ThreadsHome: View {
     private func connectKnownHosts() {
         for entry in listedHosts(store) where sessions.existing(entry.id) == nil {
             if let host = entry.host, !host.autoConnect || host.lastConnected == nil { continue }
-            model(entry.id).connect()
+            model(entry.id)?.connect()
         }
     }
 }
@@ -132,6 +138,8 @@ private struct OpenTerminalKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    @Entry var threadsPath: Binding<NavigationPath>? = nil
+
     var openTerminal: ((UUID, Bool) -> Void)? {
         get { self[OpenTerminalKey.self] }
         set { self[OpenTerminalKey.self] = newValue }

@@ -117,8 +117,9 @@ struct SpaceList: View {
     /// comes out with the terminal.
     var onOpen: (_ host: UUID, _ keepPanel: Bool) -> Void
     var onSettings: () -> Void
-    /// Threads home: the list of hosts, and a new one when there is none.
+    /// Threads home and the full-screen sidebar: the list of hosts.
     var onHosts: (() -> Void)? = nil
+    /// Threads home: a new host when there is none.
     var onAddHost: (() -> Void)? = nil
     /// A sidebar: back to Threads home.
     var onBack: (() -> Void)? = nil
@@ -144,8 +145,7 @@ struct SpaceList: View {
     var live = true
     /// A sidebar over the whole screen (`TerminalScreen.covers`): a swipe
     /// to the left is its screen's, which takes it back, so its Spaces are
-    /// picked from the menu at its head, as on Threads home; its bars come
-    /// in a moment after it (`coverReveal`).
+    /// picked from the sheet at its head, as on Threads home.
     var cover = false
 
     @EnvironmentObject private var store: HostStore
@@ -157,8 +157,9 @@ struct SpaceList: View {
     /// Less transparency asked for: a sidebar over the whole screen is
     /// solid, not frosted.
     @Environment(\.accessibilityReduceTransparency) private var solid
+    @Environment(\.coverMotion) private var coverMotion
     /// Moves on as any host's tree or connection changes: the head, the
-    /// menu and the swipe read every host's.
+    /// picker and the swipe read every host's.
     @StateObject private var watch = TreesWatch()
     @State private var centeredTarget: ThreadScrollID?
     @State private var searching = false
@@ -169,6 +170,8 @@ struct SpaceList: View {
     /// on some screens further in than the safe area's edges.
     @State private var headerRoom = EdgeInsets()
     @State private var footerRoom = EdgeInsets()
+    @State private var titleHeight: CGFloat = 0
+    @State private var compactTitle = false
     /// How far the list follows a sideways swipe, and that swipe.
     @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.35, dampingFraction: 0.8)))
     private var drag: CGFloat = 0
@@ -176,7 +179,7 @@ struct SpaceList: View {
     /// The Space gone to lies after the one left: it comes in from the
     /// right.
     @State private var forward = true
-    /// Threads home's view is being picked (`HomeViewSheet`).
+    /// The view picker is shared by Threads home and the sidebar.
     @State private var picking = false
     /// What the sheet left to do once it is gone: a rename asks for the
     /// name, which a sheet on its way out would not let show.
@@ -189,19 +192,6 @@ struct SpaceList: View {
     /// How much of the ground a sidebar over the whole screen keeps: the
     /// rest is the screen under it, blurred.
     private static let coverGround: Double = 0.4
-    /// Over that ground, a light haze from the left edge, gone 40% of the
-    /// way across: the side the list stands on a little lighter than the
-    /// screen beyond it. As Android's.
-    private static let coverGlow = LinearGradient(
-        stops: [
-            .init(color: .white.opacity(0.09), location: 0),
-            .init(color: .white.opacity(0.06), location: 0.15),
-            .init(color: .white.opacity(0.025), location: 0.25),
-            .init(color: .white.opacity(0), location: 0.4),
-        ],
-        startPoint: .leading,
-        endPoint: .trailing
-    )
     /// The header's row and the footer's, their padding included.
     private static let headerHeight: CGFloat = 60
     private static let footerHeight: CGFloat = 64
@@ -216,44 +206,56 @@ struct SpaceList: View {
         let _ = watch.watch(made ? entries.compactMap { sessions.existing($0.id) } : [])
         let active = made && place == .panel ? drawerSelection : nil
         let chatPane = inFront?.chatWith?.pane
+        // Position a visible chat row as the pull starts. Waiting for the
+        // release would move the list vertically while it slides into place.
+        let locating = drawerOpen || (cover && chatPane != nil && coverMotion?.phase == .dragging)
         let centered = centeredTarget != nil && (chatPane == nil || centeredTarget == active?.target)
-        let selection = drawerOpen && !centered && !searching ? active : nil
+        let selection = locating && !centered && !searching ? active : nil
         let ready = chatPane == nil || selection?.space == inFront?.shownSpace?.id
-        Group {
+        // Keep the animated layer in place when a quick swipe mounts the
+        // list and releases it within the same frame.
+        ZStack {
             if made {
                 ScrollViewReader { reader in
                     list(entries)
                         .environment(\.sidebarSelection, place == .panel
                             ? SidebarSelection(target: active?.target, center: ready && selection != nil) : nil)
                         .onPreferenceChange(DrawerThreadPreference.self) { target in
-                            guard drawerOpen, let target, ready, target == selection?.target,
+                            guard locating, let target, ready, target == selection?.target,
                                   target == drawerSelection?.target else { return }
-                            reader.scrollTo(target, anchor: .center)
+                            if cover && chatPane != nil {
+                                var placement = Transaction(animation: nil)
+                                placement.disablesAnimations = true
+                                withTransaction(placement) { reader.scrollTo(target, anchor: .center) }
+                            } else {
+                                reader.scrollTo(target, anchor: .center)
+                            }
                             centeredTarget = target
                         }
                 }
+                .transition(.identity)
             } else {
-                Color.clear
+                Color.clear.transition(.identity)
             }
         }
         .performancePage(place == .home ? homePerformancePage : nil)
-        .onChange(of: selection, initial: true) { _, selection in
+        // A cancelled pull must not switch Spaces or unfold projects.
+        .onChange(of: drawerOpen ? selection : nil, initial: true) { _, selection in
             guard chatPane != nil, let selection else { return }
             if selection.space != inFront?.shownSpace?.id { inFront?.setSpace(selection.space) }
             if let project = selection.unfold { folded.remove("project:" + project) }
         }
         .onChange(of: chatPane) { centeredTarget = nil }
-        .onChange(of: drawerOpen) { _, open in
-            if !open { centeredTarget = nil }
+        // Reversing a close keeps the user's scroll position. Only the
+        // next opening from fully hidden should locate the thread again.
+        .onChange(of: drawerOpen || (cover && coverMotion?.phase != .closed)) { _, visible in
+            if !visible { centeredTarget = nil }
         }
         .foregroundColor(.primary)
-        .background {
-            ZStack {
-                ground
-                if cover && !solid { Self.coverGlow }
-            }
-            .ignoresSafeArea()
-        }
+        .modifier(ListGround(ground: ground))
+        // The chat keyboard dismisses on release. Lay out the cover at
+        // its final height from the start, except for its own search field.
+        .ignoresSafeArea(.keyboard, edges: cover && chatPane != nil && !searching ? .bottom : [])
         .modifier(ChatFirstAsk(then: $chatAsk))
     }
 
@@ -299,34 +301,48 @@ struct SpaceList: View {
     private func list(_ entries: [ListedHost]) -> some View {
         let shown = shownEntry(entries)
         let model = shown.flatMap { sessions.existing($0.id) }
-        let spaceId = model?.shownSpace?.id
+        let space = model?.shownSpace
+        let spaceId = space?.id
         // Threads home's view of every computer's projects by repository,
         // in place of a Space; a sidebar shows its Space, as ever.
         let reposView = place == .home && settings.byRepo && !searching && settings.homeView == "repos"
+        let title = shown.map { reposView ? tr("home.view.repos") : (space?.name ?? $0.name) }
+        let pinAfter = place == .home || cover ? titleHeight : 0
         let key = reposView ? "repos" : (shown?.id.uuidString ?? "") + "/" + (spaceId ?? "")
         let order = spaceOrder(entries, sessions: sessions)
         let at = order.firstIndex { $0.host == shown?.id && $0.space == spaceId }
+        func pickFromSheet(_ id: UUID, _ space: String?) {
+            let select = { pick(entries.first { $0.id == id }, space, shown: shown, order: order, at: at) }
+            if place == .home { settings.homeView = "" }
+            // Replacing the terminal also replaces the sheet's presenter.
+            if place == .panel && id != shown?.id { afterSheet = select } else { select() }
+        }
         return ScrollView {
             // Not lazy: a lazy stack came back from a terminal over it with
             // the scroll's height of before, the list stuck short of its
             // end. A Space's rows have no need of laziness.
             ZStack(alignment: .top) {
-                content(entries, shown: shown, model: model, spaceId: spaceId, order: order, at: at, reposView: reposView)
+                content(entries, shown: shown, model: model, spaceId: spaceId, title: title, order: order, at: at, reposView: reposView)
                     .id(key)
                     .transition(slide)
             }
             .offset(x: drag)
             .animation(.easeOut(duration: 0.3), value: key)
         }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            pinAfter > 0 && geometry.contentOffset.y + geometry.contentInsets.top >= pinAfter
+        } action: { _, pastTitle in
+            compactTitle = pastTitle
+        }
         .scrollDismissesKeyboard(.immediately)
         // Swiped sideways, a sidebar's list goes to the Space before or
         // after the one on show, as the desktop's sidebar does. A search
         // stays put, and so do Threads home and a sidebar over the whole
-        // screen: their Spaces are picked from the menu at their head.
+        // screen: their Spaces are picked from the sheet at their head.
         .simultaneousGesture(swipeGesture(entries, shown: shown, order: order, at: at), including: searching || place == .home || cover ? .subviews : .all)
-        .floatingBar(edge: .top, fading: ground, scrim: true) {
+        .floatingBar(edge: .top, fading: ground, scrim: !cover || solid) {
             VStack(spacing: 0) {
-                header
+                header(title: title)
                 if searching { searchField }
             }
             .readable(place == .home)
@@ -349,25 +365,26 @@ struct SpaceList: View {
             HomeViewSheet(
                 hosts: menuHosts(entries),
                 shown: shown?.id,
+                panel: place == .panel,
                 reposShown: reposView,
-                byRepo: settings.byRepo,
+                byRepo: place == .home && settings.byRepo,
                 pickRepos: { settings.homeView = "repos" },
-                pickSpace: { id, space in
-                    settings.homeView = ""
-                    pick(entries.first { $0.id == id }, space, shown: shown, order: order, at: at)
-                },
+                pickSpace: pickFromSheet,
                 toggleConnection: { id in
                     guard let session = sessions.existing(id) else { return }
                     if session.connectionUp { session.disconnect() } else { session.connect() }
                 },
                 rename: { id, space in afterSheet = { sessions.existing(id)?.menuAction("rename-space:" + space) } },
-                open: { toTerminal($0) },
+                open: { id in
+                    if place == .panel { afterSheet = { done(); toTerminal(id) } }
+                    else { toTerminal(id) }
+                },
                 delete: { id, space in sessions.existing(id)?.menuAction("delete-space:" + space) },
                 newSpace: { id in
                     sessions.existing(id)?.menuAction("new-space")
-                    settings.homeView = ""
-                    pick(entries.first { $0.id == id }, nil, shown: shown, order: order, at: at)
+                    pickFromSheet(id, nil)
                 },
+                editHost: shown?.host == nil ? nil : onEditHost.map { edit in { afterSheet = edit } },
                 session: { sessions.existing($0) },
                 openPage: serverStatusPage
             )
@@ -398,13 +415,21 @@ struct SpaceList: View {
     /// The head and the rows of the Space on show; a search's finds in
     /// their place.
     private func content(
-        _ entries: [ListedHost], shown: ListedHost?, model: TerminalModel?, spaceId: String?, order: [SpaceAt], at: Int?, reposView: Bool
+        _ entries: [ListedHost], shown: ListedHost?, model: TerminalModel?, spaceId: String?, title: String?,
+        order: [SpaceAt], at: Int?, reposView: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
+            if let title, let shown {
+                HomeTitle(title: title, under: reposView ? tr("home.view.repos.all") : shown.name,
+                          dot: reposView ? nil : HostDot(model), busy: !reposView && model?.onItsWay == true,
+                          panel: place == .panel) { picking = true }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        if height > 0 { titleHeight = height }
+                    }
+            }
             if reposView && !entries.isEmpty {
                 // Every computer's projects by repository, then the rest,
                 // computer by computer.
-                HomeTitle(title: tr("home.view.repos"), under: tr("home.view.repos.all"), dot: nil, busy: false) { picking = true }
                 RepoGroups(hosts: sessionsOf(entries), open: { started(on: $0) }, openRow: openRow)
                 OtherProjects(
                     entries: entries,
@@ -414,18 +439,6 @@ struct SpaceList: View {
                     connect: { id in pick(entries.first { $0.id == id }, nil, shown: shown, order: order, at: at) }
                 )
             } else if let shown {
-                if place == .home {
-                    let space = model?.tree?.spaces.first { $0.id == spaceId }
-                    HomeTitle(title: space?.name ?? shown.name, under: shown.name, dot: HostDot(model), busy: model?.onItsWay ?? false) { picking = true }
-                } else {
-                    SpaceTitle(
-                        look: look(entries, shown: shown, model: model, spaceId: spaceId),
-                        model: model,
-                        pick: { id, space in pick(entries.first { $0.id == id }, space, shown: shown, order: order, at: at) },
-                        editHost: onEditHost
-                    )
-                    .equatable()
-                }
                 if searching {
                     Found(search: search, hosts: sessionsOf(entries), open: openRow)
                 } else {
@@ -467,27 +480,7 @@ struct SpaceList: View {
         .readable(place == .home)
     }
 
-    /// What the head and its menu show, as values: the head is drawn again
-    /// only when one of them changes.
-    private func look(_ entries: [ListedHost], shown: ListedHost, model: TerminalModel?, spaceId: String?) -> SpaceTitle.Look {
-        let space = model?.tree?.spaces.first { $0.id == spaceId }
-        return SpaceTitle.Look(
-            home: place == .home,
-            host: shown.id,
-            title: space?.name ?? shown.name,
-            hostName: shown.name,
-            dot: HostDot(model),
-            busy: model?.onItsWay ?? false,
-            ready: model?.listReady ?? false,
-            up: model?.connectionUp ?? false,
-            editable: onEditHost != nil && shown.host != nil,
-            session: model.map { ObjectIdentifier($0) },
-            hosts: menuHosts(entries)
-        )
-    }
-
-    /// Every host and its Spaces, as the Space menu and Threads home's
-    /// sheet list them.
+    /// Every host and its Spaces in the shared view picker.
     private func menuHosts(_ entries: [ListedHost]) -> [MenuHost] {
         entries.map { entry -> MenuHost in
             let session = sessions.existing(entry.id)
@@ -615,9 +608,8 @@ struct SpaceList: View {
 
     // MARK: the bars
 
-    /// The way back (a sidebar's), and the eye and the search, floating
-    /// over the list: what scrolls under them shows through, fading there.
-    private var header: some View {
+    /// The view picker moves into this bar once the large title scrolls away.
+    private func header(title: String?) -> some View {
         HStack(spacing: 10) {
             if let onBack {
                 Button {
@@ -633,6 +625,21 @@ struct SpaceList: View {
                 .buttonStyle(.plain)
                 .glassCircle()
                 .accessibilityLabel(tr("threads"))
+            }
+            if (place == .home || cover), compactTitle, !searching, let title {
+                Button { picking = true } label: {
+                    Text(title)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 8)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityHint(tr("home.view.pick"))
+                .transition(.opacity)
             }
             Spacer(minLength: 0)
             if !searching {
@@ -669,6 +676,7 @@ struct SpaceList: View {
             .glassCircle()
             .accessibilityLabel(tr(searching ? "cancel" : "thread.find"))
         }
+        .animation(.easeOut(duration: 0.14), value: compactTitle)
         .foregroundColor(.primary)
         .padding(.leading, max(14, headerRoom.leading))
         .padding(.trailing, 14)
@@ -756,12 +764,12 @@ struct SpaceList: View {
     /// What the list does for each host's session besides its rows: reads
     /// its views while it shows them, and asks what its App asks from a
     /// row's menu. Threads home reads every host's, its rows on the screen
-    /// or not, as the Space menu and a search name them all; a sidebar reads
-    /// the others' only while it looks at them (a search, the repositories),
+    /// or not, as the picker and a search name them all; a sidebar reads
+    /// the others' for the picker, a search or the repository groups,
     /// the terminal on show reading its own and asking for itself.
     @ViewBuilder
     private func chores(_ entries: [ListedHost], shown: ListedHost?) -> some View {
-        let readAll = place == .home || searching || settings.byRepo
+        let readAll = place == .home || picking || searching || settings.byRepo
         ForEach(entries) { entry in
             if let listed = sessions.existing(entry.id), listed !== inFront {
                 // A session closed and made again is another one to read.
@@ -823,26 +831,9 @@ private enum HostDot: Equatable {
         case .off: return Color.primary.opacity(0.25)
         }
     }
-
-    /// The dot as a picture a menu shows in its own colour: a menu draws
-    /// the pictures it is given in its text's colour otherwise.
-    var picture: UIImage {
-        let ink: UIColor
-        switch self {
-        case .up: ink = .systemGreen
-        case .waiting: ink = .systemOrange
-        case .failed: ink = .systemRed
-        case .off: ink = .systemGray
-        }
-        return UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { _ in
-            ink.setFill()
-            UIBezierPath(ovalIn: CGRect(x: 4, y: 4, width: 8, height: 8)).fill()
-        }
-        .withRenderingMode(.alwaysOriginal)
-    }
 }
 
-/// A host as the Space menu lists it: its name, how its connection stands,
+/// A host as the picker lists it: its name, how its connection stands,
 /// and its Spaces once its tree is the server's.
 private struct MenuHost: Equatable, Identifiable {
     let id: UUID
@@ -862,136 +853,6 @@ private struct MenuSpace: Equatable, Identifiable {
     let id: String
     let name: String
     let current: Bool
-}
-
-/// The Space on show, the list's head as on the desktop's sidebar: its
-/// name large, the host it is on under it, and a tap away the Space menu --
-/// every host's Spaces, host by host, and what the one on show offers.
-private struct SpaceTitle: View, Equatable {
-    /// What the head shows and its menu holds: the head is drawn again only
-    /// when one of these changes, not with every change of the list round
-    /// it, its menu open or not.
-    struct Look: Equatable {
-        var home: Bool
-        var host: UUID
-        var title: String
-        var hostName: String
-        var dot: HostDot
-        var busy: Bool
-        var ready: Bool
-        var up: Bool
-        var editable: Bool
-        /// The session it acts on: one closed and made anew is another.
-        var session: ObjectIdentifier?
-        var hosts: [MenuHost]
-    }
-
-    var look: Look
-    var model: TerminalModel?
-    var pick: (UUID, String?) -> Void
-    var editHost: (() -> Void)?
-
-    static func == (a: SpaceTitle, b: SpaceTitle) -> Bool { a.look == b.look }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Menu {
-                menu
-            } label: {
-                label
-            }
-            .buttonStyle(.plain)
-            Spacer(minLength: 0)
-        }
-        .padding(.top, 4)
-        .padding(.bottom, 8)
-    }
-
-    private var label: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(look.title)
-                    .font(look.home ? Font.title.weight(.bold) : Font.title2.weight(.bold))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                DesktopIcon(name: "chevrons-up-down", size: 16)
-                    .foregroundColor(.secondary)
-            }
-            HStack(spacing: 6) {
-                if look.busy {
-                    Spinner(color: .orange).frame(width: 10, height: 10)
-                } else {
-                    Circle().fill(look.dot.color).frame(width: 8, height: 8)
-                }
-                Text(look.hostName)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-
-    /// Each host and its Spaces (the one on show ticked), a host not
-    /// connected offering to connect; then what the Space on show offers,
-    /// as its App words it -- a new Space, its own new name, its end -- and
-    /// the host's connection.
-    @ViewBuilder
-    private var menu: some View {
-        ForEach(look.hosts) { entry in
-            Section {
-                // The host's name and its connection's dot: a heading, not
-                // a row to pick.
-                Label {
-                    Text(entry.name)
-                } icon: {
-                    Image(uiImage: entry.dot.picture)
-                }
-                if let spaces = entry.spaces {
-                    ForEach(spaces) { space in
-                        Button {
-                            pick(entry.id, space.id)
-                        } label: {
-                            if entry.id == look.host && space.current {
-                                Label(space.name, systemImage: "checkmark")
-                            } else {
-                                Text(space.name)
-                            }
-                        }
-                    }
-                } else {
-                    Button(tr(entry.busy ? "connecting" : "connect")) { pick(entry.id, nil) }
-                }
-            }
-        }
-        if let model {
-            Section {
-                if look.ready { SpaceOwnItems(model: model) }
-                Button(look.up ? tr("disconnect") : tr("reconnect")) {
-                    if look.up { model.disconnect() } else { model.connect() }
-                }
-                if look.editable, let editHost {
-                    Button(tr("edithost"), action: editHost)
-                }
-            }
-        }
-    }
-}
-
-/// The App's own items for the Space on show, its Spaces aside: the Space
-/// menu lists them above, with every other host's.
-private struct SpaceOwnItems: View {
-    let model: TerminalModel
-
-    var body: some View {
-        let items = model.contextMenu("space", id: "").filter { !$0.id.hasPrefix("space:") && $0.kind != "separator" }
-        ForEach(items, id: \.rowId) { item in
-            AppMenuItems.row(item, model: model)
-        }
-    }
 }
 
 // MARK: the rows
@@ -1204,35 +1065,56 @@ private struct SidebarSelection {
 
 private extension EnvironmentValues {
     @Entry var sidebarSelection: SidebarSelection? = nil
+    @Entry var coverBarProgress: CGFloat = 1
 }
 
-/// A bar of the sidebar over the whole screen comes in a moment after the
-/// sidebar, growing a little to its size, and goes a moment before it
-/// (`coverReveal`); anywhere else it is just there. Not blurred: its glass
-/// would lose what it shows through.
-private struct CoverBars: ViewModifier {
-    @Environment(\.coverReveal) private var reveal
+/// The glass stays edge to edge. Only the list moves in from the left.
+private struct ListGround: ViewModifier {
+    let ground: Color
+    @Environment(\.coverMotion) private var motion
     @Environment(\.accessibilityReduceMotion) private var still
 
     func body(content: Content) -> some View {
-        content.modifier(Reveal(shown: reveal, still: still))
+        if let motion {
+            content.modifier(CoverIn(shown: motion.shown, chatTravel: motion.chatTravel, ground: ground, still: still))
+        } else {
+            content.background(ground.ignoresSafeArea())
+        }
     }
 
-    private struct Reveal: ViewModifier, Animatable {
-        var shown: CGFloat
+    private struct CoverIn: ViewModifier {
+        let shown: CGFloat
+        let chatTravel: CGFloat?
+        let ground: Color
         let still: Bool
 
-        var animatableData: CGFloat {
-            get { shown }
-            set { shown = newValue }
-        }
-
         func body(content: Content) -> some View {
-            let seen = coverStep(shown, 0.7, 1)
+            let p = min(max(shown, 0), 1)
+            // Let the list stretch a few points. Glass, controls and
+            // background stay fully visible throughout the rebound.
+            let offset = (chatTravel ?? 44) * (max(0, shown) - 1)
+            let x = offset > 0 ? 8 * offset / (8 + offset) : offset
+            // Drive both bars from this frame's position, including when
+            // a swipe reverses while the previous one is settling.
+            let t = min(max((p - 0.35) / 0.65, 0), 1)
             content
-                .opacity(seen)
-                .scaleEffect(still ? 1 : 0.88 + 0.12 * seen)
+                .environment(\.coverBarProgress, t * t * (3 - 2 * t))
+                .offset(x: still ? 0 : x)
+                .background(ground.ignoresSafeArea())
+                .opacity(p)
         }
+    }
+}
+
+/// Each bar moves with the list as a unit. Its glass stays sharp.
+private struct CoverBars: ViewModifier {
+    @Environment(\.coverBarProgress) private var progress
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(progress)
+            .scaleEffect(still ? 1 : 0.88 + 0.12 * progress)
     }
 }
 
@@ -1837,7 +1719,7 @@ private struct ProjectRows: View {
     }
 }
 
-/// Threads home's head: what it shows, large -- a Space, or every
+/// The list's head: what it shows, large -- a Space, or every
 /// computer's projects by repository -- and under it where (the computer,
 /// its dot saying how its connection is). A tap picks another
 /// (`HomeViewSheet`).
@@ -1846,6 +1728,7 @@ private struct HomeTitle: View {
     let under: String
     let dot: HostDot?
     let busy: Bool
+    var panel = false
     let open: () -> Void
 
     var body: some View {
@@ -1854,7 +1737,7 @@ private struct HomeTitle: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(title)
-                            .font(Font.title.weight(.bold))
+                            .font((panel ? Font.title2 : Font.title).weight(.bold))
                             .foregroundColor(.primary)
                             .lineLimit(1)
                         DesktopIcon(name: "chevrons-up-down", size: 16)
@@ -1885,15 +1768,17 @@ private struct HomeTitle: View {
     }
 }
 
-/// What Threads home shows, picked from the bottom: every computer's
+/// The view picker for Threads home and the sidebar: every computer's
 /// projects by repository (while those are asked for), then each computer
 /// with its Spaces -- the one on show ticked, a long press to rename or
 /// delete one, and a new one at the end. A computer not connected says how
 /// its connection stands, and a tap connects it; its connection's own
-/// action is behind the dots at its name.
+/// action is behind the dots at its name. A sidebar keeps its current
+/// Space and host actions together at the bottom.
 private struct HomeViewSheet: View {
     let hosts: [MenuHost]
     let shown: UUID?
+    let panel: Bool
     let reposShown: Bool
     let byRepo: Bool
     let pickRepos: () -> Void
@@ -1904,6 +1789,7 @@ private struct HomeViewSheet: View {
     let open: (UUID) -> Void
     let delete: (UUID, String) -> Void
     let newSpace: (UUID) -> Void
+    let editHost: (() -> Void)?
     /// A host's session, for its Server Status page.
     let session: (UUID) -> TerminalModel?
     /// The Server Status page out of the sheet, on a wide screen: told
@@ -1938,6 +1824,7 @@ private struct HomeViewSheet: View {
                     }
                 }
                 ForEach(hosts) { host in
+                    let managing = panel && host.id == shown
                     Section {
                         if let spaces = host.spaces {
                             ForEach(spaces) { space in
@@ -1949,18 +1836,8 @@ private struct HomeViewSheet: View {
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
-                                    Button {
-                                        rename(host.id, space.id)
-                                        dismiss()
-                                    } label: {
-                                        Label(tr("rename"), systemImage: "pencil")
-                                    }
-                                    if spaces.count > 1 {
-                                        Button(role: .destructive) {
-                                            deleting = Deleting(host: host.id, space: space)
-                                        } label: {
-                                            Label(tr("delete"), systemImage: "trash")
-                                        }
+                                    if !managing || !space.current {
+                                        spaceActions(host, space)
                                     }
                                 }
                             }
@@ -1980,6 +1857,9 @@ private struct HomeViewSheet: View {
                                 row("key", tr("hostkey.approve.title"), on: false)
                             }
                             .buttonStyle(.plain)
+                        } else if managing && host.session {
+                            Text(tr(host.busy ? "connecting" : "conn.disconnected"))
+                                .foregroundStyle(.secondary)
                         } else {
                             Button {
                                 pickSpace(host.id, nil)
@@ -1996,9 +1876,10 @@ private struct HomeViewSheet: View {
                             Spacer(minLength: 0)
                             // What its connection's own action does is what
                             // it says: the one flag for both.
-                            if host.session {
+                            let monitor = host.up && AppSettings.shared.serverStatus
+                            if host.session && (!managing || monitor) {
                                 Menu {
-                                    if host.up && AppSettings.shared.serverStatus {
+                                    if monitor {
                                         Button {
                                             if let openPage {
                                                 openPage(host.id, host.name)
@@ -2011,7 +1892,9 @@ private struct HomeViewSheet: View {
                                             Label(tr("monitor.title"), systemImage: "gauge.with.dots.needle.33percent")
                                         }
                                     }
-                                    Button(tr(host.up ? "disconnect" : "reconnect")) { toggleConnection(host.id) }
+                                    if !managing {
+                                        Button(tr(host.up ? "disconnect" : "reconnect")) { toggleConnection(host.id) }
+                                    }
                                 } label: {
                                     Image(systemName: "ellipsis")
                                         .frame(width: 32, height: 24)
@@ -2020,6 +1903,9 @@ private struct HomeViewSheet: View {
                             }
                         }
                     }
+                }
+                if panel, let host = hosts.first(where: { $0.id == shown }) {
+                    management(host)
                 }
             }
             .navigationTitle(tr("home.view.pick"))
@@ -2041,6 +1927,54 @@ private struct HomeViewSheet: View {
         }
         .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private func management(_ host: MenuHost) -> some View {
+        if let space = host.spaces?.first(where: { $0.current }) {
+            Section {
+                spaceActions(host, space)
+            } header: {
+                Text(space.name)
+            }
+        }
+        Section {
+            if host.session {
+                Button {
+                    toggleConnection(host.id)
+                    dismiss()
+                } label: {
+                    Label(tr(host.up ? "disconnect" : "reconnect"), systemImage: host.up ? "power" : "arrow.clockwise")
+                }
+            }
+            if let editHost {
+                Button {
+                    editHost()
+                    dismiss()
+                } label: {
+                    Label(tr("edithost"), systemImage: "pencil")
+                }
+            }
+        } header: {
+            Text(host.name)
+        }
+    }
+
+    @ViewBuilder
+    private func spaceActions(_ host: MenuHost, _ space: MenuSpace) -> some View {
+        Button {
+            rename(host.id, space.id)
+            dismiss()
+        } label: {
+            Label(tr("rename"), systemImage: "pencil")
+        }
+        if (host.spaces?.count ?? 0) > 1 {
+            Button(role: .destructive) {
+                deleting = Deleting(host: host.id, space: space)
+            } label: {
+                Label(tr("delete"), systemImage: "trash")
+            }
+        }
     }
 
     /// A row: its symbol, its name and what it holds, a tick on the one on

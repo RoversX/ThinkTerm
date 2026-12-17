@@ -13,6 +13,7 @@ struct SidebarPanel: View {
     var done: () -> Void
     var onEditHost: () -> Void
     var onSettings: () -> Void
+    var onHosts: (() -> Void)? = nil
     var onOverview: () -> Void
     /// The Server Status of the computer whose Space is on show, by its
     /// id and name: its row is under the overview's.
@@ -41,6 +42,7 @@ struct SidebarPanel: View {
                 if id != own { onHost?(id, keepPanel) }
             },
             onSettings: onSettings,
+            onHosts: onHosts,
             onBack: onLeave,
             onEditHost: onEditHost,
             overview: (on: overviewOn, tap: onOverview),

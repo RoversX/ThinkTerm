@@ -5,6 +5,7 @@ import SwiftUI
 /// a row's menu's, or home's. The automated flows reach the probe's local
 /// sshd by their launch arguments, with no row of its own here.
 struct HostsView: View {
+    var onDeleted: ((UUID) -> Void)? = nil
     @EnvironmentObject var store: HostStore
     @EnvironmentObject var sessions: Sessions
     /// Another host's terminal in place of one opened here (its sidebar's
@@ -71,12 +72,12 @@ struct HostsView: View {
         }
         // A host's page opens its terminal by value, in this same stack.
         .navigationDestination(for: HostTerminal.self) { target in
-            TerminalScreen(model: sessions.model(for: target.host, store: store), onHost: openTerminal)
+            terminal(target.host)
         }
         // A separate destination type so the menu's Connect can push
         // without fighting the value-based destinations above.
         .navigationDestination(item: $connecting) { target in
-            TerminalScreen(model: sessions.model(for: target.host, store: store), onHost: openTerminal)
+            terminal(target.host)
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -111,6 +112,12 @@ struct HostsView: View {
             Button(tr("ok"), role: .cancel) { jumpInUse = nil }
         } message: { host in
             Text(tr("jump.inuse.body", store.reachedThrough(host.id).map(\.display).joined(separator: ", ")))
+        }
+    }
+
+    @ViewBuilder private func terminal(_ host: Host) -> some View {
+        if let current = store.hosts.first(where: { $0.id == host.id }) {
+            TerminalScreen(model: sessions.model(for: current, store: store), onHost: openTerminal)
         }
     }
 
@@ -177,6 +184,7 @@ struct HostsView: View {
     private func remove(_ host: Host) {
         sessions.close(host.id)
         store.remove(host)
+        onDeleted?(host.id)
     }
 
     /// A copy under a new id, with the Keychain secret copied across so the
