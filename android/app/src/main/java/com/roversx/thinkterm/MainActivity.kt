@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
@@ -289,6 +290,7 @@ private fun Root(store: HostStore, debuggable: Boolean) {
                         shown.host,
                         store,
                         panelOut = shown.panel,
+                        leaving = transition.targetState == EnterExitState.PostExit,
                         onHost = { to, panel ->
                             open = to
                             openPanel = panel

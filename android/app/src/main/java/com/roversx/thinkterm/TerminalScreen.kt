@@ -1,7 +1,9 @@
 package com.roversx.thinkterm
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInHorizontally
@@ -50,7 +52,7 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -59,9 +61,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.PowerOff
 import androidx.compose.material3.AlertDialog
@@ -75,6 +75,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -84,6 +85,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,12 +104,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
@@ -117,6 +118,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.ui.text.TextStyle
@@ -132,12 +134,16 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 
@@ -153,6 +159,8 @@ fun TerminalScreen(
     /// Come with the sidebar out: it brought the terminal here, a Space of
     /// this host picked in another's.
     panelOut: Boolean = false,
+    /// The whole page is sliding back to its parent, sidebar and all.
+    leaving: Boolean = false,
     /// Another host's terminal in this one's place (`panel`: its sidebar out).
     onHost: (Host, Boolean) -> Unit,
     onBack: () -> Unit,
@@ -182,6 +190,7 @@ fun TerminalScreen(
     /// The right sidebar is out from under the screen (`RightPanel`).
     var showRight by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showHosts by remember { mutableStateOf(false) }
     // A computer's Server Status, from the sidebar's row: a page over the
     // whole display, as the settings are.
     var serverHost by remember { mutableStateOf<Host?>(null) }
@@ -217,8 +226,24 @@ fun TerminalScreen(
     // with the screen.
     val leftSlide = remember { Animatable(if (panelOut && cover) 1f else 0f) }
     val rightSlide = remember { Animatable(0f) }
-    LaunchedEffect(showTree) {
-        leftSlide.animateTo(if (showTree) 1f else 0f, if (cover) COVER_SPRING else spring(dampingRatio = 0.86f, stiffness = 420f))
+    var coverTarget by remember { mutableStateOf<Float?>(null) }
+    var releaseSpeed by remember { mutableStateOf(0f) }
+    val tracking by remember { derivedStateOf { coverTarget != null } }
+    LaunchedEffect(showTree, cover, tracking) {
+        // One writer for the entire motion. A new grab cancels the spring
+        // at its displayed position, including during a close.
+        leftSlide.updateBounds(lowerBound = if (cover) 0f else null)
+        if (cover && tracking) {
+            leftSlide.trackCover { coverTarget }
+        } else {
+            val speed = releaseSpeed
+            releaseSpeed = 0f
+            leftSlide.animateTo(
+                if (showTree) 1f else 0f,
+                if (cover) COVER_SPRING else spring(dampingRatio = 0.86f, stiffness = 420f),
+                initialVelocity = if (cover) speed else leftSlide.velocity,
+            )
+        }
     }
     LaunchedEffect(showRight) { rightSlide.animateTo(if (showRight) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 420f)) }
     // Settled over the screen, the sidebar holds the terminal under it to
@@ -226,11 +251,11 @@ fun TerminalScreen(
     // frame at the display's rate would add. Pushed by a finger, springing
     // back, or going, the terminal draws at once again.
     LaunchedEffect(model, cover) {
-        snapshotFlow { cover && showTree && !leftSlide.isRunning && leftSlide.value >= 1f }
+        snapshotFlow { cover && showTree && !tracking && !leftSlide.isRunning && leftSlide.value >= 1f }
             .collect { model.holdUnderCover(it) }
     }
     DisposableEffect(model) { onDispose { model.holdUnderCover(false) } }
-    val coverReveal = remember { { leftSlide.value } }
+    val coverProgress = remember { { leftSlide.value } }
     val pinned = wide && settings.sidebarPinned
     // The terminal's scheme follows the phone's side when none is picked.
     val systemDark = isSystemInDarkTheme()
@@ -271,9 +296,12 @@ fun TerminalScreen(
     // One lost and not redialing by itself (auto-reconnect off) is dialled
     // again: coming to it -- the host page's Connect, a thread of it -- is
     // the tap that asks for it.
+    fun connectOnOpen() {
+        if (!model.isConnected || (model.reconnecting && !model.autoReconnect)) model.connect()
+    }
     LaunchedEffect(model) {
         model.enterScreen()
-        if (!model.isConnected || (model.reconnecting && !model.autoReconnect)) model.connect()
+        connectOnOpen()
     }
     // Leaving takes the picture, not the connection: the frame loop
     // rests, the surface goes with the view, the socket stays.
@@ -328,6 +356,7 @@ fun TerminalScreen(
         showTree = false
         showRight = false
         showPanes = false
+        showHosts = false
         serverHost = null
         closeOverview()
     }
@@ -387,16 +416,40 @@ fun TerminalScreen(
         }
     }
 
+    // On the way back the whole sidebar and the page under it leave as
+    // one. Replaying the live blur and every glass lens as the window
+    // clips them can cost the last frames of the slide. Keep one frame
+    // of the app's own page for the exit, released with this screen.
+    val page = LocalMenuGlass.current?.layer?.graphicsLayer
+    var leavingFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var takingFrame by remember { mutableStateOf(false) }
+    fun leaveSidebar() {
+        if (takingFrame || leaving) return
+        if (!cover || page == null || leftSlide.value < 1f) return onBack()
+        takingFrame = true
+        scope.launch {
+            // A missing or slow frame must never prevent going back.
+            val frame = runCatching { withTimeoutOrNull(200) { page.toImageBitmap() } }.getOrNull()
+            coroutineContext.ensureActive()
+            takingFrame = false
+            if (!showTree || showHosts || showSettings || serverHost != null || editingHost != null) return@launch
+            leavingFrame = frame
+            onBack()
+        }
+    }
+    LaunchedEffect(leaving) { if (!leaving) leavingFrame = null }
+
     BackHandler {
         when {
             // What is over everything goes first: the sidebar waits under
             // the settings, the host's editor and Server Status.
             serverHost != null -> serverHost = null
+            showHosts -> showHosts = false
             showSettings -> showSettings = false
             editingHost != null -> editingHost = null
             // Brought out over a chat, back goes on up from the sidebar to
             // Threads: chat, sidebar, Threads, as the chat's back leads.
-            showTree && model.chatWith != null -> onBack()
+            showTree && model.chatWith != null -> leaveSidebar()
             showTree -> showTree = false
             showRight -> showRight = false
             showPanes -> showPanes = false
@@ -424,7 +477,7 @@ fun TerminalScreen(
     // The pages over the terminal (settings, the host's editor) are the
     // app's, in the system's lightness; the rest takes the terminal's.
     val appScheme = MaterialTheme.colorScheme
-    val pageOpen = showSettings || editingHost != null || serverHost != null
+    val pageOpen = showSettings || showHosts || editingHost != null || serverHost != null
     SystemBars(
         dark = when {
             pageOpen -> isSystemInDarkTheme()
@@ -435,47 +488,116 @@ fun TerminalScreen(
 
     TerminalChrome(model.background) {
         val chrome = LocalChrome.current
-        BoxWithConstraints(Modifier.fillMaxSize().background(listBackdrop(chrome.dark))) {
+        BoxWithConstraints(Modifier.fillMaxSize().drawWithContent {
+            val frame = leavingFrame
+            if (leaving && frame != null && frame.width == size.width.toInt() && frame.height == size.height.toInt()) {
+                drawImage(frame)
+            } else drawContent()
+        }.background(listBackdrop(chrome.dark))) {
             val drawerWidth = minOf(320.dp, maxWidth * 0.84f)
             val drawerPx = with(density) { drawerWidth.toPx() }
-            // How far a swipe pushes the sidebar over the screen back before
-            // it goes, as on iOS.
-            val span = drawerPx * 0.7f
-            val pushCover = Modifier.pointerInput(span) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    var moved = Offset.Zero
-                    // Plainly to the left as it sets off, so a scroll of the
-                    // list stays a scroll, and a row's tap a tap.
-                    while (true) {
-                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
-                        if (!change.pressed || change.isConsumed) return@awaitEachGesture
-                        moved += change.positionChange()
-                        if (moved.getDistance() >= viewConfiguration.touchSlop * 2) {
-                            if (-moved.x < abs(moved.y) * 1.5f) return@awaitEachGesture
-                            change.consume()
-                            break
-                        }
+            val canPull = cover && !showTree && !showRight && !showPanes && !overviewShown &&
+                !pageOpen && !leaving && !model.finding && model.selectionMenuAt == null &&
+                model.install == null && (model.chatWith != null || !connectionCovers(model))
+            val gestures = WindowInsets.systemGestures
+            val layoutDirection = LocalLayoutDirection.current
+            val systemLeft = gestures.getLeft(density, layoutDirection)
+            val systemRight = gestures.getRight(density, layoutDirection)
+            val width = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            fun openCover() {
+                model.onHideKeyboard?.invoke()
+                showTree = true
+            }
+            // Android owns the very edge. In a chat, Back already opens
+            // this sidebar, so follow that gesture too. Keep the terminal's
+            // system Back destination unchanged.
+            val fromChat = model.chatWith != null
+            val travel = if (fromChat) width / 2f else width
+            val pixelsPerDp = density.density
+            PredictiveBackHandler(enabled = canPull && fromChat) { events ->
+                var start: Float? = null
+                val origin = leftSlide.value
+                try {
+                    events.collect { event ->
+                        val x = event.touchX
+                        val first = start ?: x.also { start = it }
+                        coverTarget = (origin + abs(x - first) / travel).coerceIn(0f, 1f)
                     }
-                    // Followed to its end by hand, as the Space swipe is.
+                    openCover()
+                } finally {
+                    coverTarget = null
+                }
+            }
+            fun swipe(
+                opening: Boolean,
+                pass: PointerEventPass = PointerEventPass.Main,
+            ) = Modifier.pointerInput(opening, pass, systemLeft, systemRight, width, fromChat) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = pass)
+                    // Leave Android's Back edges alone. Only chats extend
+                    // the opening region to the middle of the display.
+                    if (down.position.x < systemLeft || down.position.x >= width - systemRight) return@awaitEachGesture
+                    val edge = if (fromChat) width / 2f else systemLeft + 24.dp.toPx()
+                    if (opening && down.position.x > edge) return@awaitEachGesture
+                    val origin = leftSlide.value
+                    val catching = !opening && (!showTree || leftSlide.isRunning || origin < 1f)
+                    if (catching) coverTarget = origin
                     val velocity = VelocityTracker()
                     velocity.addPosition(down.uptimeMillis, down.position)
-                    var dx = moved.x
-                    while (true) {
-                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        velocity.addPosition(change.uptimeMillis, change.position)
-                        if (!change.pressed) break
-                        dx += change.positionChangeIgnoreConsumed().x
-                        change.consume()
-                        val shown = 1f - (-dx / span).coerceIn(0f, 1f)
-                        scope.launch { leftSlide.snapTo(shown) }
+                    var dragging = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(pass)
+                            val change = event.changes.singleOrNull { it.id == down.id } ?: break
+                            if (event.changes.size != 1 || change.isConsumed) break
+                            val moved = change.position - down.position
+                            velocity.addPosition(change.uptimeMillis, change.position)
+                            if (!change.pressed) {
+                                // A quick flick may deliver only down and up. A hold
+                                // or a vertical scroll must never turn into one.
+                                val elapsed = change.uptimeMillis - down.uptimeMillis
+                                val flick = fromChat && elapsed in 1L..149L &&
+                                    (if (opening) moved.x else -moved.x) >= 24.dp.toPx() &&
+                                    abs(moved.x) >= 1.75f * abs(moved.y)
+                                if (dragging || flick) {
+                                    val speed = if (dragging) velocity.calculateVelocity().x else moved.x * 1000f / elapsed
+                                    val dx = moved.x / pixelsPerDp
+                                    val dpSpeed = speed / pixelsPerDp
+                                    val projected = dx + (dpSpeed * 0.1f).coerceIn(-80f, 80f)
+                                    val open = when {
+                                        origin <= 0f -> commitCover(dx, dpSpeed)
+                                        origin >= 1f -> !commitCover(-dx, -dpSpeed)
+                                        else -> origin + projected * pixelsPerDp / travel >= 0.5f
+                                    }
+                                    val carry = (speed / travel).coerceIn(-8f, 8f)
+                                    releaseSpeed = when {
+                                        !tracking && showTree == open -> 0f
+                                        open -> maxOf(0f, carry)
+                                        else -> minOf(0f, carry)
+                                    }
+                                    if (open) openCover() else showTree = false
+                                    change.consume()
+                                }
+                                break
+                            }
+                            if (!dragging) {
+                                if (change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis) break
+                                if (moved.getDistance() < viewConfiguration.touchSlop) continue
+                                if (abs(moved.x) < abs(moved.y) * 1.5f) break
+                                if ((opening && moved.x <= 0f) || (!opening && !catching && moved.x >= 0f)) break
+                                dragging = true
+                            }
+                            change.consume()
+                            val distance = (origin * travel + moved.x).coerceAtLeast(0f)
+                            val extra = distance - travel
+                            val limit = 24.dp.toPx()
+                            coverTarget = if (fromChat && extra > 0f) {
+                                1f + limit * extra / (limit + extra) / travel
+                            } else minOf(distance / travel, 1f)
+                        }
+                    } finally {
+                        if (catching || dragging) coverTarget = null
                     }
-                    // Far enough, or flung far enough, and not flung back;
-                    // short of that, it comes back.
-                    val fling = velocity.calculateVelocity().x
-                    val far = -dx > span / 3 || -(dx + fling * 0.2f) > span / 2
-                    if (far && fling < 200.dp.toPx()) showTree = false
-                    else scope.launch { leftSlide.animateTo(1f, COVER_SPRING) }
                 }
             }
             // Going, it keeps the touches that land on it: one meant for the
@@ -488,26 +610,21 @@ fun TerminalScreen(
                     } while (event.changes.any { it.pressed })
                 }
             }
-            // Over the screen, gone once it can no longer be seen.
-            if (showTree || leftSlide.value > if (cover) COVER_GONE else 0f) {
+            // Record the blurred page only while the sidebar's glass needs it.
+            val sidebarVisible by remember {
+                derivedStateOf { showTree || leftSlide.value > 0f }
+            }
+            val coveredPage = if (cover && sidebarVisible) rememberLayerBackdrop() else null
+            if (sidebarVisible) {
                 Box(
                     if (cover) {
-                        // The sidebar over the whole screen, as on iOS: out of
-                        // a blur, from a little to the left, once the screen
-                        // under it has blurred; its bars a moment after it.
+                        // The glass stays edge to edge. Only the list and
+                        // its buttons move inside it, as in iOS's CoverIn.
                         Modifier
                             .zIndex(2.5f)
                             .fillMaxSize()
-                            .graphicsLayer {
-                                val shown = leftSlide.value
-                                val seen = coverStep(shown, COVER_GONE, 0.85f)
-                                alpha = seen
-                                // A finger pushing it back moves it a quarter as far.
-                                translationX = -(1f - shown.coerceIn(0f, 1f)) * 56.dp.toPx()
-                                val blur = (1f - seen) * 10.dp.toPx()
-                                if (blur > 0.1f) renderEffect = BlurEffect(blur, blur, TileMode.Decal)
-                            }
-                            .then(if (showTree) pushCover else keepsTouches)
+                            .then(swipe(opening = false, pass = PointerEventPass.Initial))
+                            .graphicsLayer { alpha = leftSlide.value.coerceIn(0f, 1f) }
                     } else {
                         Modifier.width(drawerWidth).fillMaxHeight().align(Alignment.TopStart)
                     }
@@ -520,17 +637,20 @@ fun TerminalScreen(
                         // stack pushes a page over the drawer it came from.
                         onEditHost = { editingHost = model.host },
                         onSettings = { showSettings = true },
+                        onHosts = if (cover) ({ showHosts = true }) else null,
                         // Under no chat: the overview is the terminal's.
                         onOverview = { showTree = false; model.closeChat(); if (overviewShown) closeOverview() else openOverview() },
-                        onServerStatus = { showTree = false; openServerStatus(it) },
+                        onServerStatus = { openServerStatus(it) },
                         // The whole page goes, the sidebar with it: one move.
-                        onLeave = { onBack() },
+                        onLeave = ::leaveSidebar,
                         onHost = onHost,
                         overviewOn = overviewShown,
                         drawerOpen = showTree,
-                        cover = cover,
-                        reveal = if (cover) coverReveal else null,
+                        coveredPage = coveredPage,
+                        coverProgress = coverProgress,
                     )
+                    val shielding by remember { derivedStateOf { !showTree || tracking || leftSlide.value < 0.99f } }
+                    if (cover && shielding) Box(Modifier.matchParentSize().then(keepsTouches))
                 }
             }
             if (showRight || rightSlide.value > 0f) {
@@ -544,6 +664,7 @@ fun TerminalScreen(
             Box(
                 Modifier
                     .fillMaxSize()
+                    .then(if (coveredPage != null) Modifier.layerBackdrop(coveredPage) else Modifier)
                     .graphicsLayer {
                         // The sidebar over it does not move it.
                         val left = if (cover) 0f else leftSlide.value
@@ -554,11 +675,9 @@ fun TerminalScreen(
                             shadowElevation = 24.dp.toPx()
                         }
                         if (cover) {
-                            // Under the sidebar over it: blurred all the way
-                            // by halfway, so the two are never both sharp,
-                            // and frosted through it once it is there.
-                            val blur = coverStep(leftSlide.value.coerceIn(0f, 1f), 0f, 0.5f) * 24.dp.toPx()
-                            if (blur > 0.1f) renderEffect = BlurEffect(blur, blur, TileMode.Clamp)
+                            val p = leftSlide.value.coerceIn(0f, 1f)
+                            val blur = 16.dp.toPx() * p * (2f - p)
+                            renderEffect = if (blur > 0.1f) BlurEffect(blur, blur, TileMode.Clamp) else null
                         }
                     }
             ) {
@@ -698,6 +817,9 @@ fun TerminalScreen(
                                     modifier = Modifier
                                         .holdThroughKeyboard(keyboardHold, keyboardNow, keyboardFrom, keyboardTo) { model.panelOpen }
                                         .fillMaxSize()
+                                        // Only the terminal needs first refusal, before
+                                        // its native view. Leave the key and tab strips alone.
+                                        .then(if (canPull && model.chatWith == null) swipe(true, PointerEventPass.Initial) else Modifier)
                                         .layerBackdrop(glass),
                                 )
                                 if (!overviewOpen) {
@@ -854,6 +976,7 @@ fun TerminalScreen(
                     Box(Modifier.fillMaxSize().padding(start = if (pinned) SIDEBAR_COLUMN + 1.dp else 0.dp)) {
                         ChatPage(
                             model,
+                            sidebarSwipe = if (canPull) swipe(opening = true) else Modifier,
                             onSidebar = {
                                 model.onHideKeyboard?.invoke()
                                 if (wide) settings.sidebarPinned = !settings.sidebarPinned else showTree = true
@@ -878,7 +1001,7 @@ fun TerminalScreen(
                             }
                     )
                 }
-                if (cover && leftSlide.value > 0f) {
+                if (coveredPage != null) {
                     // Dimmed a little as the sidebar comes over it: little
                     // enough that it still shows through the sidebar.
                     Box(
@@ -902,6 +1025,34 @@ fun TerminalScreen(
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         SettingsScreen(model = model, showLog = showLog, onDone = { showSettings = false })
                     }
+                }
+            }
+            AnimatedVisibility(
+                showHosts,
+                enter = slideInHorizontally(tween(380, easing = FastOutSlowInEasing)) { it },
+                exit = slideOutHorizontally(tween(340, easing = FastOutSlowInEasing)) { it },
+                modifier = Modifier.zIndex(3f),
+            ) {
+                var hostPage by remember { mutableStateOf<String?>(null) }
+                MaterialTheme(colorScheme = appScheme) {
+                    HostsScreen(
+                        store = store,
+                        showProbe = false,
+                        onBack = { showHosts = false },
+                        hostPage = hostPage,
+                        onHostPage = { hostPage = it },
+                        onDeleted = { if (it.id == host.id) onBack() },
+                        onOpen = { to ->
+                            if (to.id == host.id) {
+                                showHosts = false
+                                showTree = false
+                                model.closeChat()
+                                connectOnOpen()
+                            } else {
+                                onHost(to, false)
+                            }
+                        },
+                    )
                 }
             }
             // The computer shown while its page slides away.
@@ -1025,20 +1176,38 @@ private val SIDEBAR_COLUMN = 280.dp
 /// drawer.
 internal const val PHONE_WIDTH_DP = 600
 
-/// The sidebar over the screen coming and going: as iOS's, a touch longer
-/// than the drawer's slide, for its parts to come one after another.
-private val COVER_SPRING = spring<Float>(dampingRatio = 0.9f, stiffness = 305f)
+/// Match the 0.27 s release on iOS, with a small rebound.
+private val COVER_SPRING = spring<Float>(dampingRatio = 0.82f, stiffness = 540f, visibilityThreshold = 0.002f)
 
-/// How far in the sidebar over the screen is when it is first seen, and
-/// last.
-private const val COVER_GONE = 0.15f
-
-/// The share of the way from `from` to `to` that `x` has come, eased at
-/// both ends: 0 before it, 1 after.
-internal fun coverStep(x: Float, from: Float, to: Float): Float {
-    val t = ((x - from) / (to - from)).coerceIn(0f, 1f)
-    return t * t * (3f - 2f * t)
+/// A critically damped 0.10 s spring. Sample the latest drag once a frame
+/// and stop requesting frames when the finger rests.
+private suspend fun Animatable<Float, AnimationVector1D>.trackCover(target: () -> Float?) {
+    var last = 0L
+    var speed = 0f
+    while (true) {
+        val goal = target() ?: return
+        if (abs(value - goal) < 0.002f && abs(speed) < 0.05f) {
+            snapTo(goal)
+            snapshotFlow { target() }.first { it != goal }
+            last = 0L
+            speed = 0f
+            continue
+        }
+        val now = withFrameNanos { it }
+        val dt = if (last == 0L) 1f / 60f else ((now - last) / 1e9f).coerceIn(0f, 0.05f)
+        last = now
+        val aim = target() ?: return
+        val offset = value - aim
+        val slope = speed + 63f * offset
+        val decay = exp(-63f * dt)
+        speed = (speed - 63f * slope * dt) * decay
+        snapTo(aim + (offset + slope * dt) * decay)
+    }
 }
+
+/// Like CoverMotion.commits on iOS, in dp and dp/s.
+private fun commitCover(distance: Float, velocity: Float): Boolean =
+    distance + (velocity * 0.1f).coerceIn(-80f, 60f) >= 80f
 
 // MARK: the bar
 

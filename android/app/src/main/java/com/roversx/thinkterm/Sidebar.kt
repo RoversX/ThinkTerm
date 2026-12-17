@@ -78,6 +78,7 @@ fun SidebarPanel(
     done: () -> Unit,
     onEditHost: () -> Unit,
     onSettings: () -> Unit,
+    onHosts: (() -> Unit)? = null,
     onOverview: () -> Unit,
     /// The Server Status of the computer whose Space is on show: its row is
     /// under the overview's.
@@ -92,10 +93,8 @@ fun SidebarPanel(
     drawerOpen: Boolean = false,
     /// It covers the whole screen (`AppSettings.sidebarCover`): a swipe to
     /// the left takes it back, not to another Space.
-    cover: Boolean = false,
-    /// Over the whole screen, how far it has come in, 0 to 1: its bars
-    /// come a moment after it.
-    reveal: (() -> Float)? = null,
+    coveredPage: Backdrop? = null,
+    coverProgress: () -> Float = { 1f },
 ) {
     SpaceList(
         place = ListPlace.PANEL,
@@ -103,6 +102,7 @@ fun SidebarPanel(
         host = model.host,
         onOpen = { to -> if (to.id != model.host.id) onHost(to, false) },
         onSettings = onSettings,
+        onHosts = onHosts,
         onBack = onLeave,
         onEditHost = onEditHost,
         overview = overviewOn to onOverview,
@@ -111,8 +111,8 @@ fun SidebarPanel(
         onServerStatus = onServerStatus,
         drawerOpen = drawerOpen,
         onSwitch = { onHost(it, true) },
-        cover = cover,
-        reveal = reveal,
+        coveredPage = coveredPage,
+        coverProgress = coverProgress,
     )
 }
 

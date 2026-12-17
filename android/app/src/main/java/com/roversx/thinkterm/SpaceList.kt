@@ -5,7 +5,6 @@ import android.content.pm.ApplicationInfo
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -68,6 +67,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,9 +80,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -96,7 +94,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.roversx.thinkterm.core.RepoProject
 import com.roversx.thinkterm.core.repoGroups
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -179,7 +179,7 @@ fun SpaceList(
     /// already: the host's terminal comes up.
     onOpen: (Host) -> Unit,
     onSettings: () -> Unit,
-    /// Threads home: the list of hosts.
+    /// Threads home and the full-screen sidebar: the list of hosts.
     onHosts: (() -> Unit)? = null,
     /// A sidebar: back to Threads home.
     onBack: (() -> Unit)? = null,
@@ -201,16 +201,37 @@ fun SpaceList(
     /// A sidebar over the whole screen (`AppSettings.sidebarCover`): a
     /// swipe to the left is its screen's, which takes it back, so its
     /// Spaces are picked from the menu at its head, as on Threads home.
-    cover: Boolean = false,
-    /// Over the whole screen, how far it has come in, 0 to 1: its bars come
-    /// a moment after it, and go a moment before it.
-    reveal: (() -> Float)? = null,
+    coveredPage: Backdrop? = null,
+    coverProgress: () -> Float = { 1f },
 ) {
     val context = LocalContext.current
     val dark = LocalChrome.current.dark
     val ground = listBackdrop(dark)
-    // Over the whole screen, the ground is see-through, the screen blurred
-    // under it, and painted once: the layers the glass reads leave it out.
+    val cover = coveredPage != null
+    // Match iOS's CoverIn. The glass ground stays still, including
+    // during the small rebound past the end of the spring.
+    val still = cover && rememberReducedMotion()
+    val chat = inFront?.chatWith
+    // A selection can close the chat before the cover finishes leaving.
+    val chatTravel = remember(cover) { cover && chat != null }
+    val incoming = if (!cover) Modifier else Modifier.graphicsLayer {
+        val travel = if (chatTravel) size.width / 2f else 44.dp.toPx()
+        val offset = travel * (coverProgress().coerceAtLeast(0f) - 1f)
+        val limit = 8.dp.toPx()
+        translationX = when {
+            still -> 0f
+            offset > 0f -> limit * offset / (limit + offset)
+            else -> offset
+        }
+    }
+    val barMotion = if (!cover) Modifier else Modifier.graphicsLayer {
+        val t = ((coverProgress() - 0.35f) / 0.65f).coerceIn(0f, 1f)
+        alpha = t * t * (3f - 2f * t)
+        scaleX = if (still) 1f else 0.88f + 0.12f * alpha
+        scaleY = scaleX
+    }
+    // Over the whole screen the list leaves its translucent ground to the
+    // layer under it, so it is only painted once.
     val coverGround = if (cover) ground.copy(alpha = COVER_GROUND) else ground
     val layerGround = if (cover) Color.Transparent else ground
     // The bars' bands fade into the ground as far as it is there.
@@ -218,14 +239,15 @@ fun SpaceList(
     val settings = AppSettings.get(context)
     val entries = listedHosts(context, store)
     val model = host?.let { Sessions.existing(it.id) }
-    val chat = inFront?.chatWith
     val chatPane = chat?.pane
     var searching by rememberSaveable(place) { mutableStateOf(false) }
     var query by rememberSaveable(place) { mutableStateOf("") }
-    val backdrop = rememberLayerBackdrop()
-    // The ground as a layer of its own, for the glass that sits on it: the
-    // header's buttons, the search field, the thread on show.
-    val groundGlass = rememberLayerBackdrop()
+    val listLayer = rememberLayerBackdrop()
+    val groundLayer = rememberLayerBackdrop()
+    // Rows see the page through the ground. Buttons above the list see
+    // both, including where no row is scrolling under them.
+    val groundGlass = if (coveredPage != null) rememberCombinedBackdrop(coveredPage, groundLayer) else groundLayer
+    val backdrop = if (cover) rememberCombinedBackdrop(groundGlass, listLayer) else listLayer
     val bars = WindowInsets.statusBars.asPaddingValues()
     val foot = WindowInsets.navigationBars.asPaddingValues()
     val byRepo = settings.byRepo && !searching
@@ -237,11 +259,13 @@ fun SpaceList(
     val tree = inFront?.tree
     val active = remember(tree, chat, byRepo) { tree?.drawerSelection(chat, byRepo) }
     val chatThread = if (chat != null) active?.thread else null
-    var centeredDrawer by remember(drawerOpen, inFront, chatPane, chatThread) { mutableStateOf(false) }
-    val seekingRow = drawerOpen && !centeredDrawer && !searching
+    // Position the selection while the cover is entering, before release.
+    val positioning = drawerOpen || (cover && chat != null)
+    var centeredDrawer by remember(positioning, inFront, chatPane, chatThread) { mutableStateOf(false) }
+    val seekingRow = positioning && !centeredDrawer && !searching
     val selection = active.takeIf { seekingRow }
-    LaunchedEffect(selection, chatPane) {
-        if (inFront != null && selection != null && chatPane != null) {
+    LaunchedEffect(selection, chatPane, drawerOpen) {
+        if (drawerOpen && inFront != null && selection != null && chatPane != null) {
             if (selection.space != inFront.shownSpace()?.id) inFront.setSpace(selection.space)
             selection.unfold?.let { folded.remove("project:" + it) }
         }
@@ -251,10 +275,8 @@ fun SpaceList(
     // not: the Space menu and a search name them all. A sidebar reads the
     // others' only while it looks at them (a search, the menu, the repos),
     // the terminal on show reading its own.
-    var menuOpen by remember { mutableStateOf(false) }
-    // Threads home's view picked at its head (`HomeViewSheet`).
     var picking by remember { mutableStateOf(false) }
-    val readAll = place == ListPlace.HOME || searching || menuOpen || byRepo
+    val readAll = place == ListPlace.HOME || searching || picking || byRepo
     for (listed in entries.mapNotNull { Sessions.existing(it.id) }) key(listed) {
         if (listed !== inFront && (readAll || listed === model)) {
             LaunchedEffect(listed) { keepViewsListed(listed) }
@@ -305,11 +327,11 @@ fun SpaceList(
         onOpen(on)
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(coverGround).then(if (cover) Modifier.background(COVER_GLOW) else Modifier)) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         // On a wide screen Threads home keeps to a readable width, in the
         // middle, as iOS's lists on an iPad.
         val extra = if (place == ListPlace.HOME) ((maxWidth - READABLE_WIDTH) / 2).coerceAtLeast(0.dp) else 0.dp
-        Box(Modifier.matchParentSize().layerBackdrop(groundGlass).background(layerGround))
+        Box(Modifier.matchParentSize().layerBackdrop(groundLayer).background(coverGround))
 
         // Swiped sideways, a sidebar's list goes to the Space before or
         // after the one on show, as the desktop's sidebar does: decided as
@@ -318,6 +340,7 @@ fun SpaceList(
         // their Spaces are picked from the menu at their head.
         val spaceId = model?.shownSpace()?.id
         val shownKey = if (reposView) REPOS_KEY else (host?.id ?: "") + "/" + (spaceId ?: "")
+        var compactTitle by remember(shownKey) { mutableStateOf(false) }
         val order = swipeOrder(entries)
         val at = order.indexOfFirst { it.first.id == host?.id && it.second == spaceId }
         val scope = rememberCoroutineScope()
@@ -375,7 +398,8 @@ fun SpaceList(
                 (slideInHorizontally(spec) { if (forward) it / 3 else -it / 3 } + fadeIn(tween(240))) togetherWith
                     (slideOutHorizontally(spec) { if (forward) -it / 3 else it / 3 } + fadeOut(tween(200)))
             },
-            modifier = Modifier.fillMaxSize().then(if (searching || place == ListPlace.HOME || cover) Modifier else swipe).graphicsLayer { translationX = drag },
+            modifier = Modifier.fillMaxSize().then(if (cover) incoming else if (searching || place == ListPlace.HOME) Modifier else swipe)
+                .graphicsLayer { translationX = drag },
             label = "space",
         ) { key ->
             val repos = key == REPOS_KEY
@@ -383,6 +407,11 @@ fun SpaceList(
             val listHost = entries.firstOrNull { it.id == keyHost }
             val listModel = listHost?.let { Sessions.existing(it.id) }
             val listState = rememberLazyListState()
+            if (key == shownKey && (place == ListPlace.HOME || cover)) {
+                LaunchedEffect(listState) {
+                    snapshotFlow { listState.firstVisibleItemIndex > 0 }.collect { compactTitle = it }
+                }
+            }
             val seeking = selection != null && key == shownKey && (chatPane == null || keySpace == selection.space)
             var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
             var selectedRow by remember(seeking, selection) { mutableStateOf<LayoutCoordinates?>(null) }
@@ -396,7 +425,7 @@ fun SpaceList(
                 }
             }
             LazyColumn(
-                Modifier.fillMaxSize().layerBackdrop(backdrop).background(layerGround)
+                Modifier.fillMaxSize().layerBackdrop(listLayer).background(layerGround)
                     .then(if (seeking) Modifier.onGloballyPositioned { viewport = it } else Modifier),
                 state = listState,
                 contentPadding = PaddingValues(
@@ -410,23 +439,13 @@ fun SpaceList(
                     Column {
                         if (repos && entries.isNotEmpty()) {
                             HomeTitle(tr("home.view.repos"), tr("home.view.repos.all"), null) { picking = true }
-                        } else if (listHost != null && place == ListPlace.HOME) {
+                        } else if (listHost != null) {
                             HomeTitle(
                                 listModel?.tree?.spaces?.firstOrNull { it.id == keySpace }?.name ?: listHost.display,
                                 listHost.display,
                                 listModel,
+                                panel = place == ListPlace.PANEL,
                             ) { picking = true }
-                        } else if (listHost != null) {
-                            SpaceTitle(
-                                place = place,
-                                entries = entries,
-                                host = listHost,
-                                model = listModel,
-                                spaceId = keySpace,
-                                onPick = ::pick,
-                                onEditHost = onEditHost,
-                                onMenu = { menuOpen = it },
-                            )
                         } else {
                             Box(Modifier.padding(top = 20.dp)) { HostsEmptyState { onHosts?.invoke() } }
                         }
@@ -480,33 +499,42 @@ fun SpaceList(
             }
         }
 
+        // On a dark page the cover has already dimmed what the glass
+        // sees. Lift clear buttons off it, as on iOS.
+        val tint = if (cover && dark) Color.White.copy(alpha = 0.14f) else null
         // The way back, the eye and the search, floating over the list:
         // what scrolls under them shows through, fading there.
-        // Over the whole screen, the buttons come a moment after the
-        // sidebar; the band they float on comes with it.
-        val barsIn = if (reveal == null) Modifier else Modifier.graphicsLayer {
-            val seen = coverStep(reveal(), 0.7f, 1f)
-            alpha = seen
-            scaleX = 0.88f + 0.12f * seen
-            scaleY = scaleX
-            // Faded draw by draw: faded as one picture, they would be cut
-            // off at their bounds, the buttons' shadows with them.
-            compositingStrategy = CompositingStrategy.ModulateAlpha
-        }
         // The band is a layer behind the buttons, not drawn under them: the
         // library clips what it is drawn under to its bounds, and the
         // buttons' shadows ended in a line along the band's edge.
-        Box(Modifier.fillMaxWidth()) {
-            Box(Modifier.matchParentSize().progressiveBlur(backdrop, ground, top = true, cover = edgeCover))
+        Box(Modifier.fillMaxWidth().then(incoming)) {
+            Box(Modifier.matchParentSize().progressiveBlur(listLayer, ground, top = true, cover = edgeCover))
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .then(barsIn)
+                    .then(barMotion)
                     .padding(start = 14.dp + extra, end = 14.dp + extra, top = 6.dp + bars.calculateTopPadding(), bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (onBack != null) ListCircle("chevron-left", tr("threads"), backdrop, dark) { onBack() }
-                Spacer(Modifier.weight(1f))
+                if (onBack != null) ListCircle("chevron-left", tr("threads"), backdrop, dark, tint = tint) { onBack() }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if ((place == ListPlace.HOME || cover) && compactTitle && !searching && host != null) {
+                        Box(
+                            Modifier.heightIn(min = 44.dp)
+                                .clickable(role = Role.Button, onClickLabel = tr("home.view.pick")) { picking = true }
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            Text(
+                                if (reposView) tr("home.view.repos") else model?.shownSpace()?.name ?: host.display,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
                 // Only the threads the Status panel has something in, or every
                 // one; kept from one launch to the next. A search looks through
                 // them all, and the eye narrows away as it fades.
@@ -521,24 +549,24 @@ fun SpaceList(
                             tr(if (settings.agentsOnly) "home.agents.all" else "home.agents.only"),
                             backdrop,
                             dark,
-                            tint = if (settings.agentsOnly) LeadBlue else null,
+                            tint = if (settings.agentsOnly) LeadBlue else tint,
                         ) { settings.agentsOnly = !settings.agentsOnly }
                         Spacer(Modifier.width(10.dp))
                     }
                 }
-                ListCircle(if (searching) "x" else "search", tr(if (searching) "cancel" else "search"), backdrop, dark) {
+                ListCircle(if (searching) "x" else "search", tr(if (searching) "cancel" else "search"), backdrop, dark, tint = tint) {
                     searching = !searching
                     if (!searching) query = ""
                 }
             }
         }
 
-        if (!searching) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-            Box(Modifier.matchParentSize().progressiveBlur(backdrop, ground, top = false, cover = edgeCover))
+        if (!searching) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().then(incoming)) {
+            Box(Modifier.matchParentSize().progressiveBlur(listLayer, ground, top = false, cover = edgeCover))
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .then(barsIn)
+                    .then(barMotion)
                     // Clear of a large rounded screen corner too.
                     .padding(
                         start = 14.dp + extra,
@@ -578,10 +606,10 @@ fun SpaceList(
                 }
                 Spacer(Modifier.weight(1f))
                 if (onHosts != null) {
-                    ListCircle("server", tr("hosts"), backdrop, dark, size = 50, onClick = onHosts)
+                    ListCircle("server", tr("hosts"), backdrop, dark, size = 50, tint = tint, onClick = onHosts)
                     Spacer(Modifier.width(10.dp))
                 }
-                ListCircle("settings", tr("settings"), backdrop, dark, size = 50) { done(); onSettings() }
+                ListCircle("settings", tr("settings"), backdrop, dark, size = 50, tint = tint) { done(); onSettings() }
             }
         }
     }
@@ -591,14 +619,16 @@ fun SpaceList(
             entries = entries,
             shown = host,
             reposShown = reposView,
-            byRepo = byRepo,
+            byRepo = place == ListPlace.HOME && byRepo,
+            panel = place == ListPlace.PANEL,
+            onEditHost = onEditHost,
             dark = dark,
             onRepos = { settings.homeView = "repos" },
             onPick = { to, space ->
-                settings.homeView = ""
+                if (place == ListPlace.HOME) settings.homeView = ""
                 pick(to, space)
             },
-            onOpen = ::toTerminal,
+            onOpen = { done(); toTerminal(it) },
             onServerStatus = onServerStatus,
         ) { picking = false }
     }
@@ -613,16 +643,6 @@ fun SpaceList(
 /// How much of the ground a sidebar over the whole screen keeps: the rest
 /// is the screen under it, blurred. As on iOS.
 private const val COVER_GROUND = 0.4f
-
-/// Over that ground, a light haze from the left edge, gone 40% of the way
-/// across: the side the list stands on a little lighter than the screen
-/// beyond it. As on iOS.
-private val COVER_GLOW = Brush.horizontalGradient(
-    0f to Color.White.copy(alpha = 0.09f),
-    0.15f to Color.White.copy(alpha = 0.06f),
-    0.25f to Color.White.copy(alpha = 0.025f),
-    0.4f to Color.White.copy(alpha = 0f),
-)
 
 /// Asked at the first tap on an agent a chat can be had with, on Threads or
 /// in the Agents list: whether such a tap opens its chat or its terminal
@@ -654,7 +674,7 @@ private const val REPOS_KEY = "\u0000repos"
 /// its dot saying how its connection is). A tap picks another
 /// (`HomeViewSheet`).
 @Composable
-private fun HomeTitle(title: String, under: String, model: TerminalModel?, onClick: () -> Unit) {
+private fun HomeTitle(title: String, under: String, model: TerminalModel?, panel: Boolean = false, onClick: () -> Unit) {
     val primary = MaterialTheme.colorScheme.onSurface
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     Box(Modifier.padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 8.dp)) {
@@ -662,7 +682,7 @@ private fun HomeTitle(title: String, under: String, model: TerminalModel?, onCli
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     title,
-                    fontSize = 30.sp,
+                    fontSize = if (panel) 24.sp else 30.sp,
                     fontWeight = FontWeight.Bold,
                     color = primary,
                     maxLines = 1,
@@ -687,7 +707,7 @@ private fun HomeTitle(title: String, under: String, model: TerminalModel?, onCli
     }
 }
 
-/// What Threads home shows, picked from the bottom: every computer's
+/// The shared home and sidebar picker. Home can show every computer's
 /// projects by repository (while those are asked for), then each computer
 /// with its Spaces -- the one on show ticked, a long press to rename or
 /// delete one, and a new one at the end. A computer not connected says how
@@ -701,6 +721,8 @@ private fun HomeViewSheet(
     entries: List<Host>,
     shown: Host?,
     reposShown: Boolean,
+    panel: Boolean,
+    onEditHost: (() -> Unit)?,
     byRepo: Boolean,
     dark: Boolean,
     onRepos: () -> Unit,
@@ -714,7 +736,7 @@ private fun HomeViewSheet(
     val ink = MaterialTheme.colorScheme.onSurface
     val serverStatus = AppSettings.get(LocalContext.current).serverStatus
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    val card = if (dark) Color(0xFF2C2C2E) else Color.White
+    val card = (if (dark) Color(0xFF2C2C2E) else Color.White).copy(alpha = 0.78f)
     val sheet = rememberGlassSheetState()
     // Gone first, then what was picked: the list changes under no sheet.
     val then = { act: () -> Unit -> sheet.close(act) }
@@ -736,6 +758,8 @@ private fun HomeViewSheet(
         for (entry in entries) key(entry.id) {
             val session = Sessions.existing(entry.id)
             val ready = session?.listReady() == true
+            val managing = panel && entry.id == shown?.id
+            val up = session != null && session.isConnected && !(session.reconnecting && !session.autoReconnect)
             var menu by remember { mutableStateOf(false) }
             // The computer: its dot and name, how its connection stands,
             // and that connection's own actions.
@@ -746,7 +770,7 @@ private fun HomeViewSheet(
                 Box(Modifier.size(8.dp).clip(CircleShape).background(hostDot(session)))
                 Spacer(Modifier.width(8.dp))
                 Text(entry.display, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (session != null) {
+                if (session != null && (!managing || (up && serverStatus && onServerStatus != null))) {
                     Box {
                         Box(
                             Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { menu = true },
@@ -755,7 +779,6 @@ private fun HomeViewSheet(
                             DesktopIcon("ellipsis", size = 18.dp, tint = secondary)
                         }
                         AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            val up = session.isConnected && !(session.reconnecting && !session.autoReconnect)
                             if (up && serverStatus && onServerStatus != null) {
                                 AppMenuItem(
                                     text = { Text(tr("monitor.title")) },
@@ -766,7 +789,7 @@ private fun HomeViewSheet(
                                     },
                                 )
                             }
-                            AppMenuItem(
+                            if (!managing) AppMenuItem(
                                 text = { Text(tr(if (up) "disconnect" else "reconnect")) },
                                 leadingIcon = { MenuIcon(if (up) "power" else "rotate-ccw") },
                                 onClick = {
@@ -783,6 +806,12 @@ private fun HomeViewSheet(
                 if (session?.pendingHostKey != null) {
                     // Its key waits to be trusted, on its terminal's screen.
                     ViewRow("key-round", tr("hostkey.approve.title"), null, false, ink, secondary) { then { onOpen(entry) } }
+                } else if (spaces == null && managing && session != null) {
+                    Text(
+                        tr(if (session.onItsWay()) "connecting" else "conn.disconnected"),
+                        color = secondary,
+                        modifier = Modifier.padding(16.dp),
+                    )
                 } else if (spaces == null) {
                     val word = when {
                         session?.onItsWay() == true -> tr("connecting")
@@ -809,7 +838,7 @@ private fun HomeViewSheet(
                                     leadingIcon = { MenuIcon("pencil") },
                                     onClick = {
                                         actions = false
-                                        session.menuAction("rename-space:" + space.id)
+                                        then { session.menuAction("rename-space:" + space.id) }
                                     },
                                 )
                                 if (spaces.size > 1) {
@@ -831,6 +860,37 @@ private fun HomeViewSheet(
                             onPick(entry, null)
                         }
                     }
+                }
+            }
+        }
+        if (panel && shown != null) {
+            val session = Sessions.existing(shown.id)
+            Text(
+                shown.display,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = secondary,
+                modifier = Modifier.padding(start = 28.dp, top = 18.dp, bottom = 6.dp),
+            )
+            ViewCard(card) {
+                if (session != null) {
+                    val spaces = session.takeIf { it.listReady() }?.tree?.spaces.orEmpty()
+                    spaces.firstOrNull { it.current }?.let { space ->
+                        ViewRow("pencil", tr("rename"), null, false, ink, secondary) {
+                            then { session.menuAction("rename-space:" + space.id) }
+                        }
+                        if (spaces.size > 1) {
+                            val red = Color(0xFFFF453A)
+                            ViewRow("trash-2", tr("delete"), null, false, red, red) { deleting = session to space }
+                        }
+                    }
+                    val up = session.isConnected && !(session.reconnecting && !session.autoReconnect)
+                    ViewRow(if (up) "power" else "rotate-ccw", tr(if (up) "disconnect" else "reconnect"), null, false, ink, secondary) {
+                        then { if (up) session.disconnect() else session.connect() }
+                    }
+                }
+                if (onEditHost != null && shown.id != Host.PROBE_ID) {
+                    ViewRow("pencil", tr("edithost"), null, false, ink, secondary) { then(onEditHost) }
                 }
             }
         }
@@ -957,10 +1017,10 @@ private fun OtherProjectsOf(
 private fun ListCircle(
     icon: String,
     label: String,
-    backdrop: com.kyant.backdrop.Backdrop,
+    backdrop: Backdrop,
     dark: Boolean,
     size: Int = 44,
-    /// Lit: a button that is on, its icon white on the colour.
+    /// A light wash over the dimmed page, or the accent for a button that is on.
     tint: Color? = null,
     onClick: () -> Unit,
 ) {
@@ -973,134 +1033,6 @@ private fun ListCircle(
         contentAlignment = Alignment.Center,
     ) {
         DesktopIcon(icon, size = if (size >= 50) 22.dp else 20.dp, tint = if (tint != null) Color.White else MaterialTheme.colorScheme.onSurface)
-    }
-}
-
-/// The Space on show, the list's head as on the desktop's sidebar: its name
-/// large, the host it is on under it, and a tap away the Space menu -- every
-/// host's Spaces, host by host, and what the one on show offers.
-@Composable
-private fun SpaceTitle(
-    place: ListPlace,
-    entries: List<Host>,
-    host: Host,
-    model: TerminalModel?,
-    spaceId: String,
-    onPick: (Host, String?) -> Unit,
-    onEditHost: (() -> Unit)?,
-    onMenu: (Boolean) -> Unit,
-) {
-    var open by remember { mutableStateOf(false) }
-    val primary = MaterialTheme.colorScheme.onSurface
-    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    val space = model?.tree?.spaces?.firstOrNull { it.id == spaceId }
-    fun show(on: Boolean) {
-        open = on
-        onMenu(on)
-    }
-    Box(Modifier.padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 8.dp)) {
-        Column(Modifier.clip(MaterialTheme.shapes.medium).clickable { show(true) }.padding(horizontal = 6.dp, vertical = 4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    space?.name ?: host.display,
-                    fontSize = if (place == ListPlace.HOME) 30.sp else 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Spacer(Modifier.width(6.dp))
-                DesktopIcon("chevrons-up-down", size = 16.dp, tint = secondary)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val busy = model != null && model.onItsWay()
-                if (busy) {
-                    CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFFFF9F0A))
-                } else {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(hostDot(model)))
-                }
-                Spacer(Modifier.width(6.dp))
-                Text(host.display, fontSize = 14.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        SpaceMenu(entries, host, model, open, onPick, onEditHost) { show(false) }
-    }
-}
-
-/// The Space menu: each host and its Spaces (the one on show ticked), a
-/// host not connected offering to connect; then what the Space on show
-/// offers, as its App words it -- a new Space, its own new name, its end --
-/// and the host's connection.
-@Composable
-private fun SpaceMenu(
-    entries: List<Host>,
-    host: Host,
-    model: TerminalModel?,
-    expanded: Boolean,
-    onPick: (Host, String?) -> Unit,
-    onEditHost: (() -> Unit)?,
-    onDismiss: () -> Unit,
-) {
-    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    // The App's own items for the Space on show, its Spaces aside: they are
-    // listed above with every other host's.
-    val own = remember(expanded, model) {
-        if (!expanded || model?.listReady() != true) emptyList()
-        else model.contextMenu("space", "").filter { !it.id.startsWith("space:") && it.kind != "separator" }
-    }
-    AppMenu(expanded = expanded, onDismissRequest = onDismiss) {
-        for ((n, entry) in entries.withIndex()) {
-            val session = Sessions.existing(entry.id)
-            if (n > 0) AppMenuDivider()
-            Row(Modifier.padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(hostDot(session)))
-                Spacer(Modifier.width(7.dp))
-                Text(entry.display, style = MaterialTheme.typography.labelMedium, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            val spaces = session?.takeIf { it.listReady() }?.tree?.spaces
-            if (spaces == null) {
-                AppMenuItem(
-                    text = { Text(tr(if (session?.onItsWay() == true) "connecting" else "connect"), color = secondary) },
-                    leadingIcon = { MenuIcon("link-2", tint = secondary) },
-                    onClick = { onDismiss(); onPick(entry, null) },
-                )
-            } else {
-                for (space in spaces) {
-                    val shown = entry.id == host.id && space.current
-                    AppMenuItem(
-                        text = { Text(space.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = { MenuIcon("layers") },
-                        selected = shown,
-                        onClick = { onDismiss(); onPick(entry, space.id) },
-                    )
-                }
-            }
-        }
-        if (model != null) {
-            AppMenuDivider()
-            for (item in own) {
-                AppMenuItem(
-                    text = { Text(item.label) },
-                    leadingIcon = if (item.icon != null) ({ MenuIcon(item.icon) }) else null,
-                    enabled = item.enabled,
-                    onClick = { onDismiss(); model.menuAction(item.id) },
-                )
-            }
-            val up = model.isConnected && !(model.reconnecting && !model.autoReconnect)
-            AppMenuItem(
-                text = { Text(if (up) tr("disconnect") else tr("reconnect")) },
-                leadingIcon = { MenuIcon(if (up) "power" else "rotate-ccw") },
-                onClick = { onDismiss(); if (up) model.disconnect() else model.connect() },
-            )
-            if (onEditHost != null && host.id != Host.PROBE_ID) {
-                AppMenuItem(
-                    text = { Text(tr("edithost")) },
-                    leadingIcon = { MenuIcon("pencil") },
-                    onClick = { onDismiss(); onEditHost() },
-                )
-            }
-        }
     }
 }
 
@@ -1493,7 +1425,7 @@ private fun Found(
 }
 
 @Composable
-private fun ListSearchField(query: String, glass: com.kyant.backdrop.Backdrop, dark: Boolean, onChange: (String) -> Unit) {
+private fun ListSearchField(query: String, glass: Backdrop, dark: Boolean, onChange: (String) -> Unit) {
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     Row(

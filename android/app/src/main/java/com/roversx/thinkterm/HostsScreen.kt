@@ -55,6 +55,7 @@ fun HostsScreen(
     onBack: (() -> Unit)? = null,
     hostPage: String? = null,
     onHostPage: (String?) -> Unit = {},
+    onDeleted: (Host) -> Unit = {},
     onOpen: (Host) -> Unit,
 ) {
     val context = LocalContext.current
@@ -67,6 +68,11 @@ fun HostsScreen(
     // A host others are reached through, asked to be deleted: it is not.
     var jumpInUse by remember { mutableStateOf<Host?>(null) }
     var tailnetOpen by remember { mutableStateOf(false) }
+    fun remove(host: Host) {
+        Sessions.close(host.id)
+        store.remove(host)
+        onDeleted(host)
+    }
     // A page for a host since removed is no page.
     val paged = hostPage?.let { id -> store.hosts.firstOrNull { it.id == id } }
     val pushed = when {
@@ -122,8 +128,7 @@ fun HostsScreen(
                                     if (store.reachedThrough(paged.id).isNotEmpty()) {
                                         jumpInUse = paged
                                     } else {
-                                        Sessions.close(paged.id)
-                                        store.remove(paged)
+                                        remove(paged)
                                         onHostPage(null)
                                     }
                                 },
@@ -149,7 +154,7 @@ fun HostsScreen(
             title = { Text(tr("host.delete.title")) },
             text = { Text(tr("host.delete.body")) },
             confirmButton = {
-                TextButton(onClick = { Sessions.close(host.id); store.remove(host); pendingDelete = null }) {
+                TextButton(onClick = { remove(host); pendingDelete = null }) {
                     Text(tr("host.delete.confirm", host.display), color = colors.destructive)
                 }
             },

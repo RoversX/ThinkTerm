@@ -11,6 +11,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInHorizontally
@@ -44,18 +45,19 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.add
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -176,6 +178,7 @@ import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -186,15 +189,12 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.positionChanged
-import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import kotlinx.coroutines.Job
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlin.math.abs
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.TileMode
-import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
@@ -261,8 +261,6 @@ data class ChatView(
     /// The agent runs an older ThinkTerm extension than the one in its
     /// folder: said over the field, with the button that loads the new one.
     val outdated: ChatOutdated?,
-    /// When each row came about (unix seconds), by row id, where known.
-    val times: Map<String, Long> = emptyMap(),
     /// The replies still being written, by row id.
     val writing: Set<String> = emptySet(),
     /// The line that opens the background tasks; null while there are none.
@@ -581,7 +579,6 @@ object ChatViews {
             outdated = o.optJSONObject("outdated")?.let { u ->
                 u.optJSONObject("action")?.let { a -> ChatOutdated(u.optString("text"), ChatAction(a.optString("id"), a.optString("label"))) }
             },
-            times = o.optJSONObject("times")?.let { t -> t.keys().asSequence().associateWith { t.optLong(it) } }.orEmpty(),
             writing = o.optJSONArray("writing").strings().toSet(),
             context = o.optJSONObject("context")?.let { c ->
                 ChatContext(
@@ -799,7 +796,7 @@ private fun chatSiblings(model: TerminalModel, target: TerminalModel.ChatTarget)
 /// at its right shows the terminal (`onTerminal`).
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit) {
+fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit, onTerminal: () -> Unit) {
     val target = model.chatWith ?: return
     val chat = model.chat
     val chrome = LocalChrome.current
@@ -810,6 +807,14 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     val bars = WindowInsets.statusBars.asPaddingValues()
     val density = LocalDensity.current
     var footPx by remember { mutableIntStateOf(0) }
+    val nav = WindowInsets.navigationBars
+    val clearance = cornerClearance(side = 10.dp, radius = 24.dp, bottom = 8.dp + nav.asPaddingValues().calculateBottomPadding())
+    // Follow the moving keyboard until the bottom corners need the room.
+    // Switching margins on IME visibility jumps on the last frame.
+    val floor = nav.add(WindowInsets(bottom = clearance + 6.dp))
+    val footInsets = WindowInsets.ime.union(floor)
+    // Like the card changing rows, the list takes its final room once.
+    val listBottom = footPx + WindowInsets.imeAnimationTarget.union(floor).getBottom(density)
     // The bar's row (back, and whom the chat is with), as tall as the
     // system's text size makes it.
     var barRow by remember { mutableIntStateOf(with(density) { 38.dp.roundToPx() }) }
@@ -817,7 +822,9 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     // (`FieldOut`).
     var pagePx by remember { mutableIntStateOf(0) }
     var headerPx by remember { mutableIntStateOf(0) }
-    val list = rememberLazyListState()
+    // A new subscription may have the same number of rows and the same
+    // last message. Its initial scroll must still run for this list.
+    val list = key(model.chatSubscription, chat?.binding) { rememberLazyListState() }
     val scope = rememberCoroutineScope()
     // The context's sheet, risen from the bottom.
     var showContext by remember(target.pane) { mutableStateOf(false) }
@@ -830,7 +837,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     // once written whole.
     val streaming = model.settings.chatReveal != "blocks"
     val still = rememberReducedMotion()
-    val reveal = remember(target.pane) { Reveal() }
+    val reveal = remember(list) { Reveal() }
     // Opened at the end, and kept there while the person reads the end:
     // what comes next is in view as it comes.
     val rows = chat?.rows.orEmpty().let { all ->
@@ -851,9 +858,9 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     // background tasks' line.
     val after = (if (chat?.busy != null) 1 else 0) + (if (chat != null && subtasks.isNotEmpty()) 1 else 0) +
         (if (chat != null && hasTasks) 1 else 0)
-    var opened by remember(target.pane) { mutableStateOf(false) }
+    var opened by remember(list) { mutableStateOf(false) }
     // Just said something: what comes of it is shown, wherever the person was.
-    var follow by remember(target.pane) { mutableStateOf(false) }
+    var follow by remember(list) { mutableStateOf(false) }
     // The field out over the page for a long message, and how far out it
     // is: it springs out, a little past and back, and settles in again
     // without passing. The list keeps the room it had under the field
@@ -891,22 +898,22 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         footPx = footRaw + (footAhead?.invoke() ?: 0)
     }
     // The row on top when older ones were asked for: it stays in its place.
-    var keep by remember(target.pane) { mutableStateOf<String?>(null) }
+    var keep by remember(list) { mutableStateOf<String?>(null) }
     // Whether the person reads the end: as their last scroll (or the last
     // one made here) left the list. What comes in below does not change
     // it: rows that came in a burst once read as a scroll away from it.
-    var reading by remember(target.pane) { mutableStateOf(true) }
+    var reading by remember(list) { mutableStateOf(true) }
     // Gliding to the end for the button: once there, the end is read, even
     // if more came in on the way and it stopped short of it.
-    var jumping by remember(target.pane) { mutableStateOf(false) }
-    LaunchedEffect(list, target.pane) {
+    var jumping by remember(list) { mutableStateOf(false) }
+    LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress }.collect { scrolling ->
             if (!scrolling && !jumping) reading = !list.canScrollForward
         }
     }
     // Also when what is under the list grows (a question, the keyboard):
     // the end stays above it.
-    LaunchedEffect(rows.size, last, chat?.busy, chat?.loadingOlder, footPx, subtasks.isNotEmpty(), hasTasks) {
+    LaunchedEffect(list, rows.size, last, chat?.busy, chat?.loadingOlder, listBottom, subtasks.isNotEmpty(), hasTasks) {
         if (rows.isEmpty()) return@LaunchedEffect
         // The list's items as composed below: what goes before the rows,
         // the rows, and the line after them.
@@ -915,6 +922,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             val at = rows.indexOfFirst { it.id == id }
             if (at > 0) {
                 keep = null
+                opened = true
                 list.scrollToItem(before + at)
                 return@LaunchedEffect
             }
@@ -939,12 +947,12 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
     }
     // The rows on show when the chat opened come as they are; later ones
     // come in.
-    LaunchedEffect(target.pane, rows.isNotEmpty()) {
+    LaunchedEffect(list, rows.isNotEmpty()) {
         if (rows.isNotEmpty()) reveal.prime(rows)
     }
     // What the core let go of (past what it keeps, another session) is
     // let go here too.
-    LaunchedEffect(rows) { reveal.prune(rows.mapTo(HashSet()) { it.id }) }
+    LaunchedEffect(list, rows) { reveal.prune(rows.mapTo(HashSet()) { it.id }) }
     // Replies on their way catch up with the whole lines come of them, a
     // little each frame, the list following the end as they grow when the
     // person reads there. It rests a few frames after all have caught up
@@ -959,7 +967,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             list.scrollToItem(before + rows.size - 1 + after, TO_THE_END)
         }
     })
-    LaunchedEffect(target.pane, wanted, chat?.writing, reveal.wakes, streaming, still) {
+    LaunchedEffect(list, wanted, chat?.writing, reveal.wakes, streaming, still) {
         if (!streaming || still) return@LaunchedEffect
         var spare = REVEAL_SPARE
         while (spare > 0) {
@@ -973,9 +981,6 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         }
         reveal.rest()
     }
-    // Swiped left: the rows move aside for when each came about.
-    var swipe by remember { mutableFloatStateOf(0f) }
-    val gutterPx = with(density) { TIME_GUTTER.toPx() }
 
     Box(Modifier.fillMaxSize().background(ground).onSizeChanged { pagePx = it.height }) {
         // The bars sample a uniform ground while only the loading indicator is shown.
@@ -999,49 +1004,16 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             state = list,
             modifier = Modifier
                 .fillMaxSize()
+                // On the main pass, scrollable code and tables get the drag first.
+                .then(sidebarSwipe)
                 .graphicsLayer { alpha = if (opened || rows.isEmpty()) 1f else 0f }
                 .then(if (plainLoading) Modifier else Modifier.layerBackdrop(backdrop))
-                .background(ground)
-                .pointerInput(target.pane) {
-                    // Only a touch that sets off to the left, and plainly
-                    // sideways, is a swipe for the times. One that wanders
-                    // sideways as it scrolls, or sets off to the right, stays
-                    // the list's, and so does one the list (or a code block
-                    // scrolling sideways) has taken.
-                    var settle: Job? = null
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val decideAt = viewConfiguration.touchSlop * 2
-                        var moved = Offset.Zero
-                        while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
-                            if (!change.pressed || change.isConsumed) return@awaitEachGesture
-                            moved += change.positionChange()
-                            if (moved.getDistance() >= decideAt) {
-                                if (moved.x >= 0f || -moved.x < abs(moved.y) * TIME_SWIPE_SLANT) return@awaitEachGesture
-                                change.consume()
-                                break
-                            }
-                        }
-                        settle?.cancel()
-                        // Followed to its end by hand: the drag helpers give
-                        // up on a pointer whose first move was taken here.
-                        while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            change.consume()
-                            // Past the times, it gives less and less.
-                            val next = swipe + change.positionChangeIgnoreConsumed().x
-                            swipe = if (next < -gutterPx) -gutterPx + (next + gutterPx) / 3 else next.coerceAtMost(0f)
-                        }
-                        settle = scope.launch { animate(swipe, 0f, animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f)) { at, _ -> swipe = at } }
-                    }
-                },
+                .background(ground),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
                 top = bars.calculateTopPadding() + 24.dp + with(density) { barRow.toDp() },
-                bottom = with(density) { footPx.toDp() } + 16.dp,
+                bottom = with(density) { listBottom.toDp() } + 16.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1118,9 +1090,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             items(rows, key = { it.id }) { row ->
                 val fresh = reveal.fresh(row.id, rows)
                 Entering(fresh && !still) {
-                    TimedRow(chat?.times?.get(row.id), swipe, gutterPx) {
-                        ChatRowView(row, model, dark, reveal.takeIf { streaming && !still }) { writingNow }
-                    }
+                    ChatRowView(row, model, dark, reveal.takeIf { streaming && !still }) { writingNow }
                 }
             }
             chat?.busy?.let { busy ->
@@ -1254,8 +1224,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         Box(
             Modifier
                 .align(Alignment.BottomCenter)
-                .imePadding()
-                .navigationBarsPadding()
+                .windowInsetsPadding(footInsets)
                 .padding(bottom = with(density) { footPx.toDp() } + 10.dp),
         ) {
             val down = tr("chat.latest")
@@ -1274,6 +1243,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                             scope.launch {
                                 jumping = true
                                 try {
+                                    list.stopScroll(MutatePriority.PreventUserInput)
                                     list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0), TO_THE_END)
                                     // What came in on the way: there too, at once.
                                     list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0), TO_THE_END)
@@ -1304,8 +1274,7 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
         model.chatFileOpen?.let { path -> FileSheet(path, model, dark) { model.chatFileOpen = null } }
 
         val keyboardUp = WindowInsets.isImeVisible
-    val footClearance = cornerClearance(side = 10.dp, radius = 24.dp, bottom = 8.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())
-    // What it asks, or what is wrong, over the field to answer in.
+        // What it asks, or what is wrong, over the field to answer in.
         // What scrolls under them blurs and fades into the ground toward
         // the screen's edge, as under iOS's bars: never read through them.
         Column(
@@ -1319,16 +1288,12 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
                     val t = fieldOutness.value.coerceIn(0f, 1f)
                     if (t > 0f) drawRect(ground.copy(alpha = t))
                 }
-                .imePadding()
-                .navigationBarsPadding()
+                .windowInsetsPadding(footInsets)
                 .onSizeChanged {
                     footRaw = it.height
                     if (!fieldMoving && !footHeld) footPx = it.height + (footAhead?.invoke() ?: 0)
                 }
-                // Clear of a large rounded screen corner, the keyboard down,
-                // and a little higher than that so it does not sit on the
-                // screen's edge.
-                .padding(start = 10.dp, end = 10.dp, top = 14.dp, bottom = 8.dp + if (keyboardUp) 0.dp else footClearance + 6.dp),
+                .padding(start = 10.dp, end = 10.dp, top = 14.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // A chat's notices are numbered from one again: the count of
@@ -1343,19 +1308,15 @@ fun ChatPage(model: TerminalModel, onSidebar: () -> Unit, onTerminal: () -> Unit
             // Out, the field reaches up to the bar's row, over its fading
             // foot, from over the keyboard or the screen's foot: the page
             // less this column's own margins.
-            val margins by rememberUpdatedState(
-                with(density) { (14.dp + 8.dp + (if (keyboardUp) 0.dp else footClearance + 6.dp) - 18.dp).roundToPx() },
-            )
-            val ime = WindowInsets.ime
-            val nav = WindowInsets.navigationBars
+            val insets by rememberUpdatedState(footInsets)
             val keyboardShown by rememberUpdatedState(keyboardUp)
             val view = LocalView.current
-            val out = remember(target.pane, ime, nav, view) {
+            val out = remember(target.pane, view) {
                 FieldOut(
                     out = { fieldOut },
                     moving = { fieldMoving },
                     outness = { fieldOutness.value },
-                    room = { pagePx - headerPx - maxOf(ime.getBottom(this), nav.getBottom(this)) - margins },
+                    room = { pagePx - headerPx - insets.getBottom(this) - (14.dp + 8.dp - 18.dp).roundToPx() },
                     set = { fieldOut = it },
                     // As last composed, and as the window has it now: the
                     // first still says shown as the keyboard ends its way down.
@@ -1893,12 +1854,6 @@ private fun monoFamily(): FontFamily {
     return remember { runCatching { FontFamily(Font("JetBrainsMono-Regular.ttf", context.assets)) }.getOrDefault(FontFamily.Monospace) }
 }
 
-/// While it works: what it is doing, and how long it has been at it.
-/// How far a left swipe moves the rows aside, for their times.
-private val TIME_GUTTER = 64.dp
-/// A swipe for the times goes at least this many times as far sideways as
-/// up or down, at its start: anything steeper is a scroll.
-private const val TIME_SWIPE_SLANT = 2f
 /// The slowest a reply comes in, in lines a second; and, faster, all it is
 /// behind over this many seconds, again each frame: a burst comes in
 /// quickly at first and eases as it catches up.
@@ -2181,33 +2136,6 @@ private fun Entering(fresh: Boolean, content: @Composable () -> Unit) {
             translationY = rise.value * 10.dp.toPx()
         }
     ) { content() }
-}
-
-/// A row, and when it came about beside it: out of sight to its right until
-/// the rows are swiped aside.
-@Composable
-private fun TimedRow(at: Long?, swipe: Float, gutterPx: Float, content: @Composable () -> Unit) {
-    Box(Modifier.fillMaxWidth()) {
-        Box(Modifier.graphicsLayer { translationX = swipe }) { content() }
-        if (at != null && swipe < 0f) {
-            val words = remember(at) { timeWords(at) }
-            Text(
-                words,
-                fontSize = 11.sp,
-                lineHeight = 14.sp,
-                textAlign = TextAlign.End,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .width(TIME_GUTTER - 8.dp)
-                    .padding(top = 2.dp)
-                    .graphicsLayer {
-                        translationX = swipe + gutterPx
-                        alpha = (-swipe / gutterPx).coerceIn(0f, 1f)
-                    },
-            )
-        }
-    }
 }
 
 /// When something came about, as the app's language words it: the time,

@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -1211,7 +1212,8 @@ class TerminalModel(
         }
 
 
-    private var chatSubscription = 0L
+    var chatSubscription by mutableLongStateOf(0L)
+        private set
     private var chatRevision = 0L
     private var snapshotRequested = false
 
