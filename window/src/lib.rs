@@ -740,6 +740,9 @@ bitflags! {
         const TILED = 1<<7;
         /// The window system can preserve transparent pixels in the surface.
         const COMPOSITED = 1<<8;
+        /// Maximized along one dimension only; comes with `MAXIMIZED`. How
+        /// an X11 window manager can report a window tiled to one side.
+        const MAXIMIZED_ONE_AXIS = 1<<9;
     }
 }
 

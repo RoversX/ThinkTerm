@@ -97,6 +97,12 @@ pub trait ConnectionOps {
         crate::DEFAULT_DPI
     }
 
+    /// The dpi a new window reports until it learns more about its screen:
+    /// a window asked for in pixels gets them at this dpi.
+    fn new_window_dpi(&self, config_dpi: Option<f64>) -> f64 {
+        config_dpi.unwrap_or_else(|| self.default_dpi())
+    }
+
     fn init() -> Fallible<Rc<Connection>> {
         let conn = Rc::new(Connection::create_new()?);
         CONN.with(|m| *m.borrow_mut() = Some(Rc::clone(&conn)));

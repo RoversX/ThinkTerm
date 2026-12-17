@@ -3141,6 +3141,19 @@ impl super::TermWindow {
             self.window_state -= WindowState::MAXIMIZED;
         }
 
+        // Wayland hands over the pixels of the new scale along with it; X11
+        // keeps the pixels and changes only the dpi. Compared in logical
+        // pixels, a few apart at most.
+        let logical = |px: usize, dpi: usize| px as f64 * super::LOGICAL_DPI / dpi.max(1) as f64;
+        let rescaled_by_backend = (logical(dimensions.pixel_width, dimensions.dpi)
+            - logical(self.dimensions.pixel_width, self.dimensions.dpi))
+        .abs()
+            <= 4.0
+            && (logical(dimensions.pixel_height, dimensions.dpi)
+                - logical(self.dimensions.pixel_height, self.dimensions.dpi))
+            .abs()
+                <= 4.0;
+
         let dpi_changed = dimensions.dpi != self.dimensions.dpi;
         let font_scale_changed = font_scale != self.fonts.get_font_scale();
         let scale_changed = dpi_changed || font_scale_changed;
@@ -3176,7 +3189,12 @@ impl super::TermWindow {
             self.apply_scale_change(&dimensions, font_scale);
         }
 
-        let scale_changed_cells = if font_scale_changed || simple_dpi_change {
+        // A window that reopened at a remembered size keeps that size when
+        // the display's scale turns up at startup (`take_restored_size_settle`).
+        let keep_window_size =
+            simple_dpi_change && !font_scale_changed && self.take_restored_size_settle();
+        let scale_changed_cells = if (font_scale_changed || simple_dpi_change) && !keep_window_size
+        {
             Some(cell_dims)
         } else {
             None
@@ -3187,6 +3205,17 @@ impl super::TermWindow {
             scale_changed_cells
         );
         self.apply_dimensions(&dimensions, scale_changed_cells, window);
+        if keep_window_size && !rescaled_by_backend && self.window_state.can_resize() {
+            // X11: the remembered size, in the pixels of the new dpi.
+            if let Some((width, height)) = self.normal_window_size {
+                let per_logical = dimensions.dpi as f64 / super::LOGICAL_DPI;
+                self.set_inner_size(
+                    window,
+                    (width as f64 * per_logical).round() as usize,
+                    (height as f64 * per_logical).round() as usize,
+                );
+            }
+        }
     }
 
     /// Used for applying font size changes only; this takes into account

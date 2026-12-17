@@ -200,6 +200,17 @@ impl ConnectionOps for Connection {
         }
     }
 
+    #[cfg_attr(not(feature = "wayland"), allow(unused_variables))]
+    fn new_window_dpi(&self, config_dpi: Option<f64>) -> f64 {
+        match self {
+            // An X11 window starts at the server's dpi whatever the config
+            // says; only `dpi_by_screen` moves it, once it is on a screen.
+            Self::X11(x) => x.default_dpi(),
+            #[cfg(feature = "wayland")]
+            Self::Wayland(_) => config_dpi.unwrap_or(crate::DEFAULT_DPI),
+        }
+    }
+
     fn run_message_loop(&self) -> anyhow::Result<()> {
         crate::os::xdg_desktop_portal::subscribe();
         match self {

@@ -1938,17 +1938,27 @@ impl XWindowInner {
 
         let state = reply.value::<u32>();
         let mut window_state = WindowState::default();
+        let (mut vert, mut horz) = (false, false);
 
         for &s in state {
             if s == conn.atom_state_fullscreen.resource_id() {
                 window_state |= WindowState::FULL_SCREEN;
-            } else if s == conn.atom_state_maximized_vert.resource_id()
-                || s == conn.atom_state_maximized_horz.resource_id()
-            {
-                window_state |= WindowState::MAXIMIZED;
+            } else if s == conn.atom_state_maximized_vert.resource_id() {
+                vert = true;
+            } else if s == conn.atom_state_maximized_horz.resource_id() {
+                horz = true;
             } else if s == conn.atom_state_hidden.resource_id() {
                 window_state |= WindowState::HIDDEN;
             }
+        }
+        // Either way is MAXIMIZED, as before. One way only is also marked:
+        // mutter maximizes its left and right tiles vertically, and such a
+        // window is not one to reopen maximized.
+        if vert || horz {
+            window_state |= WindowState::MAXIMIZED;
+        }
+        if vert != horz {
+            window_state |= WindowState::MAXIMIZED_ONE_AXIS;
         }
         if let Ok(owner) = conn.send_and_wait_request(&xcb::x::GetSelectionOwner {
             selection: conn.atom_net_wm_cm,

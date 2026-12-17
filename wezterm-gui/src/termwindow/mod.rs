@@ -3320,6 +3320,15 @@ pub(crate) struct CapturedSidebar {
 /// while startup settles. Enough for the handful of resizes a launch produces,
 /// short enough that it cannot turn into a loop.
 const RESTORED_FRAME_ATTEMPTS: u8 = 8;
+/// Linux and the BSDs keep only the main window's size, not a frame
+/// (`main_window_placement`).
+const SIZE_ONLY_PLACEMENT: bool = cfg!(all(unix, not(target_os = "macos")));
+/// How long after showing a reopened window Linux asks for its remembered
+/// maximized state (see where it is used).
+const LINUX_RESTORED_MAXIMIZE_DELAY: Duration = Duration::from_millis(300);
+/// The dpi of one logical pixel on Linux and the BSDs: a window at display
+/// scale 1 (the window crate's default dpi there).
+const LOGICAL_DPI: f64 = 96.0;
 
 /// How long after opening a restored window its frame is still worth
 /// correcting. Long enough to cover the resizes a launch produces, short
@@ -3593,6 +3602,16 @@ pub struct TermWindow {
     /// much later, when the first thing it "corrected" would be the user
     /// resizing their own window.
     restored_frame_deadline: Option<Instant>,
+    /// Linux: the main window's last size outside maximized, full screen and
+    /// tiling, in logical pixels (see `record_window_size`). Saved beside a
+    /// maximized state, so unmaximizing a reopened window lands on it.
+    normal_window_size: Option<(i32, i32)>,
+    /// Linux: the window reopened at a remembered size and the display scale
+    /// may not be known yet. Until then, the scale arriving keeps the window's
+    /// size and lays the terminal out for it, rather than keeping the rows and
+    /// columns and asking for a window that fits them -- which lands a little
+    /// off the remembered size, and would be remembered, every launch.
+    restored_size_settle_until: Option<Instant>,
 
     /// Keeps track of double and triple clicks
     last_mouse_click: Option<LastMouseClick>,
@@ -6026,6 +6045,8 @@ impl TermWindow {
             restored_frame_target: None,
             restored_frame_attempts: 0,
             restored_frame_deadline: None,
+            normal_window_size: None,
+            restored_size_settle_until: None,
         };
 
         let tw = Rc::new(RefCell::new(myself));
@@ -6068,9 +6089,27 @@ impl TermWindow {
             None
         };
 
+        // Linux keeps the size in logical pixels; the window is asked for
+        // in the pixels of the dpi its backend gives a new window, which is
+        // the dpi its size is recorded at (`record_window_size`).
+        let (width, height) = match restored_frame {
+            Some(restored) if SIZE_ONLY_PLACEMENT => {
+                let opens_at =
+                    Connection::get().map_or(dpi as f64, |conn| conn.new_window_dpi(config.dpi));
+                let per_logical = (opens_at / LOGICAL_DPI) as f32;
+                (
+                    restored.frame.size.width as f32 * per_logical,
+                    restored.frame.size.height as f32 * per_logical,
+                )
+            }
+            _ => (
+                dimensions.pixel_width as f32,
+                dimensions.pixel_height as f32,
+            ),
+        };
         let geometry = RequestedWindowGeometry {
-            width: Dimension::Pixels(dimensions.pixel_width as f32),
-            height: Dimension::Pixels(dimensions.pixel_height as f32),
+            width: Dimension::Pixels(width),
+            height: Dimension::Pixels(height),
             x,
             y,
             macos_frame_autosave_name: if cfg!(target_os = "macos")
@@ -6114,7 +6153,16 @@ impl TermWindow {
             tw.window.replace(window.clone());
             // Opening at the remembered rect is only half of it; see
             // `settle_restored_frame` for what startup does to it afterwards.
-            if let Some(restored) = restored_frame.filter(|restored| !restored.maximized) {
+            if SIZE_ONLY_PLACEMENT {
+                if let Some(restored) = restored_frame {
+                    tw.normal_window_size = Some((
+                        restored.frame.size.width as i32,
+                        restored.frame.size.height as i32,
+                    ));
+                    tw.restored_size_settle_until =
+                        Some(Instant::now() + RESTORED_FRAME_SETTLE_TIME);
+                }
+            } else if let Some(restored) = restored_frame.filter(|restored| !restored.maximized) {
                 tw.restored_frame_target = Some(restored.frame);
                 tw.restored_frame_attempts = RESTORED_FRAME_ATTEMPTS;
                 tw.restored_frame_deadline = Some(Instant::now() + RESTORED_FRAME_SETTLE_TIME);
@@ -6293,7 +6341,19 @@ impl TermWindow {
             // Windows puts the window back at, so unmaximizing lands on the
             // size the window had before it was maximized.
             if restored_frame.map_or(false, |restored| restored.maximized) {
-                window.maximize();
+                if SIZE_ONLY_PLACEMENT {
+                    // A moment later on Linux: a maximize asked for before the
+                    // compositor has placed the window can leave its
+                    // unmaximized rect in the screen's corner.
+                    let window = window.clone();
+                    promise::spawn::spawn(async move {
+                        smol::Timer::after(LINUX_RESTORED_MAXIMIZE_DELAY).await;
+                        window.maximize();
+                    })
+                    .detach();
+                } else {
+                    window.maximize();
+                }
             }
             myself.subscribe_to_pane_updates();
             myself.emit_window_event("window-config-reloaded", None);
@@ -6528,6 +6588,7 @@ impl TermWindow {
                 // would jump.
                 self.workspace_sidebar_hover.settle_immediately();
                 self.right_sidebar_hover.settle_immediately();
+                self.record_window_size(&dimensions, window_state);
                 self.resize(dimensions, window_state, window, live_resizing);
                 Ok(true)
             }
@@ -6781,6 +6842,54 @@ impl TermWindow {
                 Ok(true)
             }
         }
+    }
+
+    /// Linux and the BSDs: remember the main window's size from `Resized`,
+    /// the only thing those backends report (`main_window_placement`). The
+    /// size is kept in logical pixels, so a window left on a 2x display does
+    /// not reopen at twice its size. A maximized or tiled window saves the
+    /// size it had before, as its own is the screen's, not one anybody chose;
+    /// a full-screen one saves nothing.
+    fn record_window_size(&mut self, dimensions: &Dimensions, state: WindowState) {
+        if !SIZE_ONLY_PLACEMENT
+            || self.dedicated_thread.is_some()
+            || dimensions.pixel_width == 0
+            || dimensions.pixel_height == 0
+            || state.intersects(WindowState::FULL_SCREEN | WindowState::HIDDEN)
+        {
+            return;
+        }
+        // Maximized one way only is a tiling, not a maximized window. (A
+        // maximized window on Wayland is TILED as well.)
+        let maximized = state.contains(WindowState::MAXIMIZED)
+            && !state.contains(WindowState::MAXIMIZED_ONE_AXIS);
+        // A new dpi the window has not adapted to yet: the size that follows,
+        // once it has, is the one to keep. Its maximized state counts now.
+        let adapted = dimensions.dpi == self.dimensions.dpi;
+        if adapted && !state.intersects(WindowState::MAXIMIZED | WindowState::TILED) {
+            let per_logical = dimensions.dpi.max(1) as f64 / LOGICAL_DPI;
+            self.normal_window_size = Some((
+                (dimensions.pixel_width as f64 / per_logical).round() as i32,
+                (dimensions.pixel_height as f64 / per_logical).round() as i32,
+            ));
+        }
+        let Some((width, height)) = self.normal_window_size else {
+            return;
+        };
+        crate::main_window_placement::record(
+            self.mux_window_id,
+            euclid::rect(0, 0, width as isize, height as isize),
+            maximized,
+        );
+    }
+
+    /// Whether a display scale change should keep the window's size rather
+    /// than its rows and columns: the window reopened at a remembered size a
+    /// moment ago (`restored_size_settle_until`). Asked once.
+    pub(crate) fn take_restored_size_settle(&mut self) -> bool {
+        self.restored_size_settle_until
+            .take()
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// Put a restored window back on the frame it reopened at, if startup has

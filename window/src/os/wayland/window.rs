@@ -390,6 +390,7 @@ impl WaylandWindow {
             dimensions,
             resize_increments: None,
             window_state: WindowState::default(),
+            floating_size: None,
             last_mouse_coords: Point::new(0, 0),
             mouse_buttons: MouseButtons::NONE,
             surface_resize_cursor_active: false,
@@ -780,6 +781,10 @@ pub struct WaylandWindowInner {
     dimensions: Dimensions,
     resize_increments: Option<ResizeIncrement>,
     window_state: WindowState,
+    /// The surface size the window had before it was maximized, made full
+    /// screen or tiled: some compositors (mutter) leave the size to the
+    /// window when it goes back, and it should come back to this.
+    floating_size: Option<(u32, u32)>,
     last_mouse_coords: Point,
     mouse_buttons: MouseButtons,
     surface_resize_cursor_active: bool,
@@ -1198,6 +1203,24 @@ impl WaylandWindowInner {
                 window_state
             );
             window_state_changed = self.window_state != window_state;
+            let held = |state: WindowState| {
+                state.intersects(
+                    WindowState::MAXIMIZED | WindowState::FULL_SCREEN | WindowState::TILED,
+                )
+            };
+            if !held(self.window_state) && held(window_state) && self.window.is_some() {
+                self.floating_size = Some((
+                    self.pixels_to_surface(self.dimensions.pixel_width as i32) as u32,
+                    self.pixels_to_surface(self.dimensions.pixel_height as i32) as u32,
+                ));
+            } else if held(self.window_state) && !held(window_state) {
+                // A 0x0 configure leaves the size to us: go back to the
+                // size from before, not keep the maximized one.
+                let floating_size = self.floating_size.take();
+                if pending.configure.is_none() && pending.had_configure_event {
+                    pending.configure = floating_size;
+                }
+            }
             self.window_state = window_state;
         }
 

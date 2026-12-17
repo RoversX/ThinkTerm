@@ -1727,7 +1727,9 @@ pub(crate) struct NativeScreenRect {
 /// The rect is the window's **outer frame** in physical screen pixels, in its
 /// normal (unmaximized) state -- a maximized window remembers the rect it
 /// would return to, next to `maximized: true`, so both the state and the size
-/// behind it survive.
+/// behind it survive. On Linux and the BSDs, whose backends report neither a
+/// frame nor a position, it is the client area's size in logical pixels (at
+/// 96 dpi, so it means the same at any display scale), and `x`/`y` are 0.
 ///
 /// `work_area` is the work area of the display the window was on when this was
 /// written. It is not what decides whether the placement is still usable --

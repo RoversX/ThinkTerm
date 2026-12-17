@@ -5,6 +5,9 @@
 //! module is the equivalent -- it listens for
 //! [`window::WindowEvent::WindowFrameChanged`], writes the placement into the
 //! native settings, and hands it back to `TermWindow::new` at the next launch.
+//! Linux and the BSDs report no frame, only `Resized`, and no position at all,
+//! so there the window's size and maximized state are kept, from `Resized`
+//! (`TermWindow::record_window_size`).
 //!
 //! Three things are worth knowing about it:
 //!
@@ -149,6 +152,26 @@ pub(crate) fn flush() {
 /// makes sense on this desktop.
 pub(crate) fn frame_to_restore() -> Option<RestoredFrame> {
     let placement = native_settings::main_window_placement()?;
+
+    // Linux and the BSDs keep only a size (see `NativeMainWindowPlacement`):
+    // there is no position to check against the displays, and the compositor
+    // fits a window that is too big for the screen it opens on.
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        // One written on Windows -- a settings file carried over -- is an
+        // outer frame in physical pixels, with a position and a work area.
+        let written_here = placement.x == 0
+            && placement.y == 0
+            && placement.work_area == NativeScreenRect::default();
+        if !written_here || placement.width < MIN_FRAME_WIDTH || placement.height < MIN_FRAME_HEIGHT
+        {
+            return None;
+        }
+        return Some(RestoredFrame {
+            frame: euclid::rect(0, 0, placement.width as isize, placement.height as isize),
+            maximized: placement.maximized,
+        });
+    }
+
     let frame = NativeScreenRect {
         x: placement.x,
         y: placement.y,
@@ -350,10 +373,9 @@ fn work_area_for(frame: NativeScreenRect) -> NativeScreenRect {
     }
 }
 
-/// Only the Windows backend reports frame changes or honours a restored frame,
-/// so everywhere else this is inert: nothing is ever recorded, and a settings
-/// file carrying a placement from a Windows machine is ignored rather than
-/// applied to a desktop whose displays we cannot enumerate here.
+/// Only Windows has work areas to put a remembered frame back on. Linux and
+/// the BSDs keep just the size (`frame_to_restore`), and macOS has AppKit's
+/// frame autosave, so neither asks where the displays are.
 #[cfg(not(windows))]
 fn work_areas() -> Vec<NativeScreenRect> {
     Vec::new()
