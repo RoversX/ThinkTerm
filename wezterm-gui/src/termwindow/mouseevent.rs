@@ -2232,6 +2232,11 @@ impl super::TermWindow {
             self.last_pointer_cell
         };
         self.plugin_panel_saw_button(&event.kind);
+        if matches!(event.kind, WMEK::Move)
+            && self.reveal_overlay_scrollbar_under_pointer(event.coords.x, event.coords.y)
+        {
+            context.invalidate();
+        }
         if self.recording_overlay_mouse(&event, context) {
             return;
         }

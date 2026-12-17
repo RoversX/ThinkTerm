@@ -463,14 +463,38 @@ fn line_to_ele_shape_cache_budget(config: &ConfigHandle) -> usize {
 }
 
 /// How long a pane's overlay scrollbar stays up after the view last moved,
-/// and how much of that is spent fading out.
-pub(crate) const OVERLAY_SCROLLBAR_SHOW: Duration = Duration::from_millis(1200);
+/// or after the pointer left it, and how much of that is spent fading out.
+/// The pointer on the bar holds it up for as long as it stays.
+pub(crate) const OVERLAY_SCROLLBAR_SHOW: Duration = Duration::from_millis(2000);
 pub(crate) const OVERLAY_SCROLLBAR_FADE: Duration = Duration::from_millis(250);
 /// How long the overlay scrollbar takes to grow to its hovered thickness,
 /// and to shrink back.
 pub(crate) const OVERLAY_SCROLLBAR_EXPAND: Duration = Duration::from_millis(150);
 /// The hovered thumb is this much wider than the resting one.
-pub(crate) const OVERLAY_SCROLLBAR_HOVER_GROWTH: f32 = 1.2;
+pub(crate) const OVERLAY_SCROLLBAR_HOVER_GROWTH: f32 = 2.0;
+/// The strip along a pane's right edge where the pointer brings the overlay
+/// scrollbar back, in design pixels (`ui::ui_scale_for_dpi`). The resting
+/// thumb is 5 of them, too thin to aim at.
+pub(crate) const OVERLAY_SCROLLBAR_STRIP: f32 = 28.0;
+
+/// Where a pane's overlay scrollbar strip was last painted, in window pixels.
+/// Kept while the bar is down too, so the pointer coming onto it can bring
+/// the bar back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OverlayScrollStrip {
+    pub x: f32,
+    pub width: f32,
+    pub top: f32,
+    pub height: f32,
+}
+
+impl OverlayScrollStrip {
+    /// Edges count as inside, as in `UIItem::hit_test`.
+    pub(crate) fn contains(&self, x: isize, y: isize) -> bool {
+        let (x, y) = (x as f32, y as f32);
+        x >= self.x && x <= self.x + self.width && y >= self.top && y <= self.top + self.height
+    }
+}
 
 const ATLAS_SIZE: usize = 128;
 
@@ -2506,6 +2530,14 @@ pub struct PaneState {
     /// whenever the viewport moves, or the thumb is hovered or dragged;
     /// the last stretch before it is spent fading out.
     scrollbar_visible_until: Option<Instant>,
+    /// Overlay scrollbar: the strip it was last painted in (see
+    /// `OverlayScrollStrip`); None while the history fits on screen.
+    scrollbar_strip: Option<OverlayScrollStrip>,
+    /// Overlay scrollbar: it is up only because the pointer came onto its
+    /// strip, not because the view moved. Then only the thumb takes clicks:
+    /// the track beside it sits over the pane's last columns, and a click
+    /// there is meant for the terminal, not to page the view.
+    scrollbar_pointer_only: bool,
     /// Overlay scrollbar: how far the thumb has grown towards its hovered
     /// thickness, 0 (resting) to 1 (pointer on it or dragging it), moved
     /// a little each frame by `paint_overlay_scrollbar`.
@@ -12635,20 +12667,76 @@ impl TermWindow {
             Some(Instant::now() + OVERLAY_SCROLLBAR_SHOW);
     }
 
+    /// Bring up the overlay scrollbar of the pane whose strip the pointer
+    /// moved onto, one that has faded out included: otherwise only scrolling
+    /// again brings it back, and reaching the bar is a race against its fade.
+    /// Says whether a bar came up.
+    pub(crate) fn reveal_overlay_scrollbar_under_pointer(&self, x: isize, y: isize) -> bool {
+        // Cheap first: nearly every move is nowhere near a strip.
+        let near = self
+            .pane_state
+            .borrow()
+            .values()
+            .any(|state| state.scrollbar_strip.is_some_and(|s| s.contains(x, y)));
+        // Strips are kept from the last paint of their pane: under a page,
+        // a modal or the palette they are not on screen.
+        if !near
+            || self.show_scroll_bar
+            || self.content_view_foreground()
+            || self.content_view_transition_running()
+            || self.modal.borrow().is_some()
+            || self.command_palette.is_some()
+            || self.context_menu.is_some()
+            || self.right_sidebar_hover.is_presented()
+            || self.right_sidebar_hover.is_arming()
+            || !crate::native_settings::overlay_scrollbar()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let mut revealed = false;
+        for pos in self.get_panes_to_render() {
+            let mut state = self.pane_state(pos.pane.pane_id());
+            if !state
+                .scrollbar_strip
+                .is_some_and(|strip| strip.contains(x, y))
+            {
+                continue;
+            }
+            let up = state
+                .scrollbar_visible_until
+                .is_some_and(|until| until > now);
+            if !up {
+                state.scrollbar_pointer_only = true;
+            }
+            state.scrollbar_visible_until = Some(now + OVERLAY_SCROLLBAR_SHOW);
+            revealed |= !up;
+        }
+        revealed
+    }
+
+    /// Whether the overlay scrollbar's track takes clicks: only while the
+    /// bar is up because the view moved, not when the pointer alone brought
+    /// it up (`PaneState::scrollbar_pointer_only`).
+    pub(crate) fn overlay_scrollbar_track_clickable(&self, pane_id: PaneId) -> bool {
+        !self.pane_state(pane_id).scrollbar_pointer_only
+    }
+
     /// How visible the pane's overlay scrollbar is right now: 1 while it
     /// has more than the fade left, easing to 0 over the fade, 0 once it
-    /// has expired or was never shown. Dragging the thumb pins it at 1.
-    /// Also says when the next frame is due, so the caller can arm it.
+    /// has expired or was never shown. The pointer on the bar, or dragging
+    /// its thumb, holds it at 1, and it has a whole show interval left when
+    /// the pointer goes. Also says when the next frame is due, so the
+    /// caller can arm it.
     pub(crate) fn overlay_scrollbar_opacity(
         &self,
         pane_id: PaneId,
         now: Instant,
     ) -> (f32, Option<Instant>) {
-        let dragging_this = self.dragging.as_ref().is_some_and(|(item, _)| {
-            matches!(item.item_type, UIItemType::ScrollThumb(track) if track.pane_id == pane_id)
-        });
-        if dragging_this {
-            return (1.0, None);
+        if self.overlay_scrollbar_hovered(pane_id) {
+            let until = now + OVERLAY_SCROLLBAR_SHOW;
+            self.pane_state(pane_id).scrollbar_visible_until = Some(until);
+            return (1.0, Some(until - OVERLAY_SCROLLBAR_FADE));
         }
         let Some(until) = self.pane_state(pane_id).scrollbar_visible_until else {
             return (0.0, None);
@@ -14240,6 +14328,7 @@ impl TermWindow {
         if moved {
             // The overlay scrollbar shows where the view went.
             state.scrollbar_visible_until = Some(Instant::now() + OVERLAY_SCROLLBAR_SHOW);
+            state.scrollbar_pointer_only = false;
         }
         if pos != state.viewport {
             state.viewport = pos;
@@ -14253,6 +14342,23 @@ impl TermWindow {
                     qs.viewport_changed(pos);
                 }
             }
+        }
+        drop(state);
+        // The thumb moved out from under a pointer that stayed put: it no
+        // longer holds the bar up (`overlay_scrollbar_hovered`).
+        if moved
+            && self.dragging.is_none()
+            && self.last_ui_item.as_ref().is_some_and(|item| {
+                matches!(
+                    item.item_type,
+                    UIItemType::ScrollThumb(track)
+                        | UIItemType::AboveScrollThumb(track)
+                        | UIItemType::BelowScrollThumb(track)
+                        if track.pane_id == pane_id
+                )
+            })
+        {
+            self.last_ui_item = None;
         }
         self.window.as_ref().unwrap().invalidate();
     }
@@ -14671,6 +14777,29 @@ fn content_view_output_repaint(
         }
     } else {
         ContentViewOutputRepaint::Defer { due: next_allowed }
+    }
+}
+
+#[cfg(test)]
+mod overlay_scroll_strip_tests {
+    use super::OverlayScrollStrip;
+
+    /// The strip agrees with the hit areas pushed over it: edges inside.
+    #[test]
+    fn the_strip_counts_its_edges_as_inside() {
+        let strip = OverlayScrollStrip {
+            x: 100.0,
+            width: 28.0,
+            top: 40.0,
+            height: 400.0,
+        };
+        assert!(strip.contains(110, 200));
+        assert!(strip.contains(100, 40));
+        assert!(strip.contains(128, 440));
+        assert!(!strip.contains(99, 200));
+        assert!(!strip.contains(129, 200));
+        assert!(!strip.contains(110, 39));
+        assert!(!strip.contains(110, 441));
     }
 }
 

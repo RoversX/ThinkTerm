@@ -2320,21 +2320,46 @@ impl crate::TermWindow {
     /// content: a rounded thumb the height of the visible share of the
     /// scrollback, positioned by the pixel, shown while the view moves and
     /// fading out afterwards. Nothing is reserved for it in the layout.
-    /// The hit area is wider than the thumb so a 5px line can be grabbed.
+    /// The hit area is wider than the thumb so a 5px line can be grabbed,
+    /// and the pointer coming onto the wider strip along the pane's edge
+    /// brings back a bar that has faded out.
     fn paint_overlay_scrollbar(
         &mut self,
         layers: &mut TripleLayerQuadAllocator,
         pos: &PositionedPane,
         current_viewport: Option<StableRowIndex>,
         viewport_frac: f32,
+        content_left: f32,
         content_right: f32,
         content_top: f32,
         content_bottom: f32,
     ) -> anyhow::Result<()> {
         let pane_id = pos.pane.pane_id();
         let dims = pos.pane.get_dimensions();
-        // Nothing to indicate while the whole history fits on screen.
-        if dims.scrollback_rows <= dims.viewport_rows {
+        let tokens = crate::ui::UiTokens::for_dpi(self.dimensions.dpi);
+        let track_top = content_top + tokens.scrollbar_margin_y;
+        let track_height =
+            (content_bottom - content_top - 2.0 * tokens.scrollbar_margin_y).max(0.0);
+        // The strip is kept whether or not the bar is up, so the pointer
+        // coming onto it can bring the bar back. Nothing to indicate while
+        // the whole history fits on screen.
+        // A pane narrower than the strip keeps it to its own width.
+        let strip_x = (content_right
+            - (crate::termwindow::OVERLAY_SCROLLBAR_STRIP
+                * crate::ui::ui_scale_for_dpi(self.dimensions.dpi))
+            .max(14.0))
+        .max(content_left)
+        .max(0.0);
+        let strip = (dims.scrollback_rows > dims.viewport_rows
+            && track_height >= tokens.scrollbar_min_thumb)
+            .then(|| crate::termwindow::OverlayScrollStrip {
+                x: strip_x,
+                width: content_right - strip_x,
+                top: track_top,
+                height: track_height,
+            });
+        self.pane_state(pane_id).scrollbar_strip = strip;
+        if strip.is_none() {
             return Ok(());
         }
         let now = Instant::now();
@@ -2346,15 +2371,7 @@ impl crate::TermWindow {
             return Ok(());
         }
 
-        let tokens = crate::ui::UiTokens::for_dpi(self.dimensions.dpi);
-        let ui_palette =
-            self.chrome();
-        let track_top = content_top + tokens.scrollbar_margin_y;
-        let track_height =
-            (content_bottom - content_top - 2.0 * tokens.scrollbar_margin_y).max(0.0);
-        if track_height < tokens.scrollbar_min_thumb {
-            return Ok(());
-        }
+        let ui_palette = self.chrome();
         let thumb = ScrollHit::thumb_px(
             &*pos.pane,
             current_viewport,
@@ -2375,11 +2392,18 @@ impl crate::TermWindow {
         let thumb_x = content_right - tokens.scrollbar_inset - thumb_width;
         let thumb_top = track_top + thumb.top as f32;
 
-        // Hit areas: a strip three thumbs wide, so the pointer need not
-        // land on the line itself. Pushed after the pane's own items, so
-        // they win the reverse walk in resolve_ui_item.
-        let hit_width = (tokens.scrollbar_width * 3.0).max(12.0);
-        let hit_x = (content_right - tokens.scrollbar_inset - hit_width).max(0.0) as usize;
+        // Hit areas: three thumbs wide, so the pointer need not land on the
+        // line itself, but no wider: the columns under the rest of the strip
+        // stay the terminal's. Pushed after the pane's own items, so they
+        // win the reverse walk in resolve_ui_item. The track beside the
+        // thumb pages the view, and takes no clicks at all while only the
+        // pointer holds the bar up.
+        let hit_right = content_right - tokens.scrollbar_inset;
+        let hit_x = (hit_right - (tokens.scrollbar_width * 3.0).max(12.0))
+            .max(content_left)
+            .max(0.0);
+        let hit_width = (hit_right - hit_x).max(0.0);
+        let hit_x = hit_x as usize;
         let track = ScrollTrack {
             pane_id,
             track_top: track_top as usize,
@@ -2388,24 +2412,26 @@ impl crate::TermWindow {
         self.ui_items.push(UIItem {
             x: hit_x,
             width: hit_width as usize,
-            y: track_top as usize,
-            height: thumb.top,
-            item_type: UIItemType::AboveScrollThumb(track),
-        });
-        self.ui_items.push(UIItem {
-            x: hit_x,
-            width: hit_width as usize,
             y: thumb_top as usize,
             height: thumb.height,
             item_type: UIItemType::ScrollThumb(track),
         });
-        self.ui_items.push(UIItem {
-            x: hit_x,
-            width: hit_width as usize,
-            y: thumb_top as usize + thumb.height,
-            height: (track_height as usize).saturating_sub(thumb.top + thumb.height),
-            item_type: UIItemType::BelowScrollThumb(track),
-        });
+        if self.overlay_scrollbar_track_clickable(pane_id) {
+            self.ui_items.push(UIItem {
+                x: hit_x,
+                width: hit_width as usize,
+                y: track_top as usize,
+                height: thumb.top,
+                item_type: UIItemType::AboveScrollThumb(track),
+            });
+            self.ui_items.push(UIItem {
+                x: hit_x,
+                width: hit_width as usize,
+                y: thumb_top as usize + thumb.height,
+                height: (track_height as usize).saturating_sub(thumb.top + thumb.height),
+                item_type: UIItemType::BelowScrollThumb(track),
+            });
+        }
 
         let gl_state = self.render_state.as_ref().unwrap();
         let ctx = crate::ui::DrawContext::new(gl_state, self.dimensions, &self.render_metrics);
@@ -3390,6 +3416,7 @@ impl crate::TermWindow {
                     pos,
                     current_viewport,
                     scroll_px / pane_render_metrics.cell_size.height.max(1) as f32,
+                    left_pixel_x,
                     pane_content_right,
                     content_top,
                     content_bottom,
