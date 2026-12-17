@@ -369,7 +369,14 @@ mod tests {
 
     #[test]
     fn a_file_url_is_the_path_it_names() {
+        // A file URL names a path of the platform it runs on.
+        #[cfg(unix)]
         assert_eq!(pasted_path("file:///home/me/my%20proj"), "/home/me/my proj");
+        #[cfg(windows)]
+        assert_eq!(
+            pasted_path("file:///C:/Users/me/my%20proj"),
+            r"C:\Users\me\my proj"
+        );
     }
 
     #[test]
