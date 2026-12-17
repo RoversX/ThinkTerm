@@ -710,21 +710,26 @@ private struct OSMark: View {
         case "debian": return ("debian", true, Color(hex: 0xa81d33), .white)
         case "raspbian": return ("raspberrypi", true, Color(hex: 0xa22846), .white)
         case "fedora": return ("fedora", true, Color(hex: 0x51a2da), .white)
-        case "arch", "archarm": return ("archlinux", true, Color(hex: 0x1793d1), .white)
-        case "alpine": return ("alpinelinux", true, Color(hex: 0x0d597f), .white)
         case "rhel": return ("redhat", true, Color(hex: 0xee0000), .white)
         case "centos": return ("centos", true, Color(hex: 0x262577), .white)
         case "nixos": return ("nixos", true, Color(hex: 0x5277c3), .white)
-        case "rocky": return ("rockylinux", true, Color(hex: 0x10b981), .white)
         case "almalinux": return ("almalinux", true, Color(hex: 0x1c1c1e), .white)
         case "linuxmint": return ("linuxmint", true, Color(hex: 0x86be43), .white)
         case "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles": return ("opensuse", true, Color(hex: 0x73ba25), .white)
         case "manjaro": return ("manjaro", true, Color(hex: 0x35bfa4), .white)
-        case "kali": return ("kalilinux", true, Color(hex: 0x557c94), .white)
         case "pop": return ("popos", true, Color(hex: 0x48b9c7), .white)
         case "gentoo": return ("gentoo", true, Color(hex: 0x54487a), .white)
         case "": return ("server.rack", false, Color(.systemGray3), .white)
-        default: return kind == "linux" ? ("linux", true, Color(hex: 0xfcc624), .black) : ("server.rack", false, Color(.systemGray3), .white)
+        // Some distribution IDs omit the Linux suffix used by the icon catalog.
+        default:
+            let brand = (id == "archarm" ? "arch" : id) + "linux"
+            switch brand {
+                case "archlinux": return (brand, true, Color(hex: 0x1793d1), .white)
+                case "alpinelinux": return (brand, true, Color(hex: 0x0d597f), .white)
+                case "rockylinux": return (brand, true, Color(hex: 0x10b981), .white)
+                case "kalilinux": return (brand, true, Color(hex: 0x557c94), .white)
+                default: return kind == "linux" ? ("linux", true, Color(hex: 0xfcc624), .black) : ("server.rack", false, Color(.systemGray3), .white)
+            }
         }
     }
 

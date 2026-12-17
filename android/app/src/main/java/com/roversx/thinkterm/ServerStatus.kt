@@ -830,21 +830,24 @@ private fun osMark(id: String, kind: String): OsMarkLook {
         "debian" -> Mark("debian", true, Color(0xFFA81D33))
         "raspbian" -> Mark("raspberrypi", true, Color(0xFFA22846))
         "fedora" -> Mark("fedora", true, Color(0xFF51A2DA))
-        "arch", "archarm" -> Mark("archlinux", true, Color(0xFF1793D1))
-        "alpine" -> Mark("alpinelinux", true, Color(0xFF0D597F))
         "rhel" -> Mark("redhat", true, Color(0xFFEE0000))
         "centos" -> Mark("centos", true, Color(0xFF262577))
         "nixos" -> Mark("nixos", true, Color(0xFF5277C3))
-        "rocky" -> Mark("rockylinux", true, Color(0xFF10B981))
         "almalinux" -> Mark("almalinux", true, Color(0xFF1C1C1E))
         "linuxmint" -> Mark("linuxmint", true, Color(0xFF86BE43))
         "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles" -> Mark("opensuse", true, Color(0xFF73BA25))
         "manjaro" -> Mark("manjaro", true, Color(0xFF35BFA4))
-        "kali" -> Mark("kalilinux", true, Color(0xFF557C94))
         "pop" -> Mark("popos", true, Color(0xFF48B9C7))
         "gentoo" -> Mark("gentoo", true, Color(0xFF54487A))
         "" -> Mark("server", false, Color(0xFF8E8E93))
-        else -> if (kind == "linux") Mark("linux", true, Color(0xFFFCC624), Color.Black) else Mark("server", false, Color(0xFF8E8E93))
+        // Some distribution IDs omit the Linux suffix used by the icon catalog.
+        else -> when (val brand = (if (id == "archarm") "arch" else id) + "linux") {
+            "archlinux" -> Mark(brand, true, Color(0xFF1793D1))
+            "alpinelinux" -> Mark(brand, true, Color(0xFF0D597F))
+            "rockylinux" -> Mark(brand, true, Color(0xFF10B981))
+            "kalilinux" -> Mark(brand, true, Color(0xFF557C94))
+            else -> if (kind == "linux") Mark("linux", true, Color(0xFFFCC624), Color.Black) else Mark("server", false, Color(0xFF8E8E93))
+        }
     }
 }
 
