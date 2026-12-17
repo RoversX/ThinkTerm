@@ -258,6 +258,7 @@ private fun Root(store: HostStore, debuggable: Boolean) {
         }
     }
     val route = open?.let { Route.OnTerminal(it, openPanel) } ?: server?.let { Route.OnServer(it) } ?: Route.OnPage(page)
+    val dark = isSystemInDarkTheme()
 
     // Every page, recorded for the glass of an agent's banner over them.
     val bannerGlass = rememberLayerBackdrop()
@@ -274,7 +275,13 @@ private fun Root(store: HostStore, debuggable: Boolean) {
                     androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(240)) togetherWith
                         androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(200))
                 } else {
-                    pushTransition(targetState.depth > initialState.depth)
+                    // Both lists have the same dark ground. Fading home over
+                    // the black window makes the whole page brighten on return.
+                    val home = Route.OnPage(Page.THREADS)
+                    val hosts = Route.OnPage(Page.HOSTS)
+                    val betweenLists = (initialState == home && targetState == hosts) ||
+                        (initialState == hosts && targetState == home)
+                    pushTransition(targetState.depth > initialState.depth, dim = !(dark && betweenLists))
                 }
             },
             contentKey = { it.key },
@@ -300,11 +307,11 @@ private fun Root(store: HostStore, debuggable: Boolean) {
                     ) { open = null; openPanel = false }
                     is Route.OnServer -> {
                         BackHandler { server = null }
-                        SystemBars(dark = isSystemInDarkTheme())
+                        SystemBars(dark = dark)
                         ServerStatusScreen(shown.host) { server = null }
                     }
                     is Route.OnPage -> {
-                        SystemBars(dark = isSystemInDarkTheme())
+                        SystemBars(dark = dark)
                         when (shown.page) {
                             Page.THREADS -> ThreadsHome(
                                 store = store,

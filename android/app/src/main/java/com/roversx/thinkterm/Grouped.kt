@@ -227,16 +227,18 @@ fun GroupedPage(
 /// How a page comes and goes, as iOS's navigation stack moves them: one
 /// pushed slides in from the right over the one it leaves, which drifts a
 /// third of the way left and dims; going back is the same played backward.
-fun pushTransition(forward: Boolean): ContentTransform {
+fun pushTransition(forward: Boolean, dim: Boolean = true): ContentTransform {
     val spec = tween<IntOffset>(durationMillis = 380, easing = FastOutSlowInEasing)
     val fade = tween<Float>(durationMillis = 380)
     return if (forward) {
-        (slideInHorizontally(spec) { it } togetherWith
-            (slideOutHorizontally(spec) { -it / 3 } + fadeOut(fade, targetAlpha = 0.6f)))
+        val away = slideOutHorizontally(spec) { -it / 3 }
+        val exit = if (dim) away + fadeOut(fade, targetAlpha = 0.6f) else away
+        (slideInHorizontally(spec) { it } togetherWith exit)
             .apply { targetContentZIndex = 1f }
     } else {
-        ((slideInHorizontally(spec) { -it / 3 } + fadeIn(fade, initialAlpha = 0.6f)) togetherWith
-            slideOutHorizontally(spec) { it })
+        val back = slideInHorizontally(spec) { -it / 3 }
+        val enter = if (dim) back + fadeIn(fade, initialAlpha = 0.6f) else back
+        (enter togetherWith slideOutHorizontally(spec) { it })
             .apply { targetContentZIndex = -1f }
     }
 }
