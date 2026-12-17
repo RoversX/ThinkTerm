@@ -281,52 +281,154 @@ pub fn pick_paths_async(
 }
 
 pub async fn pick_folder(options: crate::FolderPickerOptions) -> anyhow::Result<Option<PathBuf>> {
-    let connection = zbus::ConnectionBuilder::session()?.build().await?;
+    pick_folder_or_why(options)
+        .await
+        .map_err(FolderPortalError::into_inner)
+}
+
+/// Why the portal's folder picker gave no answer.
+pub(crate) enum FolderPortalError {
+    /// Refused before a dialog was asked for: no session bus, no portal, no
+    /// file chooser behind it. Another dialog can take its place.
+    NotShown(anyhow::Error),
+    /// The dialog was asked for and failed after that, or the portal went
+    /// away while it was up. Another dialog program could end up beside it.
+    MayBeShown(anyhow::Error),
+}
+
+impl FolderPortalError {
+    pub(crate) fn into_inner(self) -> anyhow::Error {
+        match self {
+            Self::NotShown(err) | Self::MayBeShown(err) => err,
+        }
+    }
+}
+
+/// `pick_folder`, telling a portal that showed nothing apart from one whose
+/// dialog may have been up. A person taking their time in the dialog is
+/// waited for; a portal that does not even take the request is given up on
+/// after `OPEN_ANSWER_LIMIT`.
+pub(crate) async fn pick_folder_or_why(
+    options: crate::FolderPickerOptions,
+) -> Result<Option<PathBuf>, FolderPortalError> {
+    use FolderPortalError::{MayBeShown, NotShown};
+    static REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    let connection = async { zbus::ConnectionBuilder::session()?.build().await }
+        .await
+        .context("connect to the session bus")
+        .map_err(NotShown)?;
     let proxy = PortalFileChooserProxy::new(&connection)
         .await
-        .context("make file chooser proxy")?;
+        .context("make file chooser proxy")
+        .map_err(NotShown)?;
+
+    // Listen for the answer before asking: a portal that fails at once
+    // answers before a subscription made after its reply is in place. The
+    // request's path is known in advance from the token we hand it.
+    let token = format!(
+        "thinkterm_folder_{}_{}",
+        std::process::id(),
+        REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let sender = connection
+        .unique_name()
+        .map(|name| name.trim_start_matches(':').replace('.', "_"))
+        .context("no unique name on the session bus")
+        .map_err(NotShown)?;
+    let expected = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+    let request = async {
+        PortalRequestProxy::builder(&connection)
+            .path(expected.as_str())?
+            .build()
+            .await
+    }
+    .await
+    .context("make portal request proxy")
+    .map_err(NotShown)?;
+    let mut responses = request
+        .receive_Response()
+        .await
+        .context("subscribe to portal request response")
+        .map_err(NotShown)?;
+    // The portal going away while its dialog is up ends the wait too.
+    let mut owners = request
+        .inner()
+        .receive_owner_changed()
+        .await
+        .context("watch the portal")
+        .map_err(NotShown)?;
 
     let mut portal_options = HashMap::new();
     portal_options.insert("directory", Value::from(true));
     portal_options.insert("modal", Value::from(true));
     portal_options.insert("accept_label", Value::from(options.prompt.as_str()));
+    portal_options.insert("handle_token", Value::from(token.as_str()));
 
-    let handle = proxy
-        .OpenFile("", &options.title, portal_options)
+    // An error reply means no request was made, so no dialog. A portal
+    // that has not taken the request after `OPEN_ANSWER_LIMIT` is taken to
+    // have no picker: well past the slowest cold start of a picker backend
+    // measured, about 20 s.
+    const OPEN_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let handle = async { Some(proxy.OpenFile("", &options.title, portal_options).await) }
         .or(async {
-            async_io::Timer::after(std::time::Duration::from_secs(1)).await;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Timed out opening xdg-desktop-portal folder picker",
-            )
-            .into())
-        })
-        .await
-        .context("Opening xdg-desktop-portal folder picker")?;
-
-    let request = PortalRequestProxy::builder(&connection)
-        .path(handle)?
-        .build()
-        .await
-        .context("make portal request proxy")?;
-    let mut stream = request
-        .receive_Response()
-        .await
-        .context("subscribe to portal request response")?;
-    let signal = stream
-        .next()
-        .or(async {
-            async_io::Timer::after(std::time::Duration::from_secs(60)).await;
+            async_io::Timer::after(OPEN_ANSWER_LIMIT).await;
             None
         })
         .await
-        .ok_or_else(|| anyhow::anyhow!("Timed out waiting for folder picker response"))?;
-    let args = signal.args().context("decode folder picker response")?;
-    if args.response != 0 {
-        return Ok(None);
-    }
+        .context("No answer from the xdg-desktop-portal folder picker")
+        .map_err(NotShown)?
+        .context("Opening xdg-desktop-portal folder picker")
+        .map_err(NotShown)?;
 
-    first_file_uri_to_path(&args.results)
+    // A portal that does not know the token answers on a path of its own.
+    let other_request;
+    let mut other_responses;
+    let responses = if handle.as_str() == expected {
+        &mut responses
+    } else {
+        other_request = async {
+            PortalRequestProxy::builder(&connection)
+                .path(handle)?
+                .build()
+                .await
+        }
+        .await
+        .context("make portal request proxy")
+        .map_err(MayBeShown)?;
+        other_responses = other_request
+            .receive_Response()
+            .await
+            .context("subscribe to portal request response")
+            .map_err(MayBeShown)?;
+        &mut other_responses
+    };
+
+    let gone = async {
+        while let Some(owner) = owners.next().await {
+            if owner.is_none() {
+                break;
+            }
+        }
+        None
+    };
+    let signal = async { responses.next().await }
+        .or(gone)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("The folder picker went away without an answer"))
+        .map_err(MayBeShown)?;
+    let args = signal
+        .args()
+        .context("decode folder picker response")
+        .map_err(MayBeShown)?;
+    // 0: chosen, 1: cancelled, 2: ended some other way, a failing backend.
+    match args.response {
+        0 => first_file_uri_to_path(&args.results).map_err(MayBeShown),
+        1 => Ok(None),
+        other => Err(MayBeShown(anyhow::anyhow!(
+            "The folder picker ended without an answer ({other})"
+        ))),
+    }
 }
 
 pub fn pick_folder_async(callback: Box<dyn FnOnce(Option<PathBuf>) + 'static>) {

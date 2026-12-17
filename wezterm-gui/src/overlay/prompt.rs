@@ -95,6 +95,43 @@ pub fn read_line_prompt_overlay(
     Ok(editor.read_line_with_optional_initial_value(&mut host, initial_value)?)
 }
 
+/// Pasted text as a path the one-line prompt can take: the first line, with
+/// a pair of quotes round it dropped, and a `file://` URL (what a file
+/// manager copies) as the path it names.
+fn pasted_path(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let line = match line.as_bytes() {
+        [first @ (b'\'' | b'"'), .., last] if first == last => &line[1..line.len() - 1],
+        _ => line,
+    };
+    if line
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        if let Some(path) = url::Url::parse(line)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+        {
+            return path.to_string_lossy().into_owned();
+        }
+    }
+    line.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The input after a paste: a whole path takes the place of what was typed
+/// (a filter, or a path being written), anything else is added to it.
+fn with_paste(input: &str, path: &str) -> String {
+    if looks_like_path(path) {
+        path.to_string()
+    } else {
+        format!("{input}{path}")
+    }
+}
+
 /// Does the typed text read as a filesystem path (rather than a filter term
 /// for the candidate list)?
 fn looks_like_path(input: &str) -> bool {
@@ -117,7 +154,7 @@ pub fn pick_path_prompt_overlay(
 
     let description = description.replace("\r\n", "\n");
     let description_rows = description.split('\n').count();
-    let hint = "Up/Down select, Enter confirm, Esc cancel";
+    let hint = "Up/Down select, Enter confirm, Esc cancel, paste a path";
 
     fn picked_value(path_input: bool, input: &str, filtered: &[&String], idx: usize) -> String {
         if path_input && idx == 0 {
@@ -269,6 +306,14 @@ pub fn pick_path_prompt_overlay(
                     }
                 }
             }
+            InputEvent::Paste(text) => {
+                let path = pasted_path(&text);
+                if !path.is_empty() {
+                    input = with_paste(&input, &path);
+                    active = 0;
+                    top_row = 0;
+                }
+            }
             InputEvent::Resized { .. } => {}
             _ => {}
         }
@@ -299,4 +344,49 @@ async fn do_event(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pasted_path, with_paste};
+
+    #[test]
+    fn a_pasted_path_is_its_first_line() {
+        assert_eq!(pasted_path("/home/me/proj\n"), "/home/me/proj");
+        assert_eq!(
+            pasted_path("\n  /home/me/proj\r\n/other\n"),
+            "/home/me/proj"
+        );
+        assert_eq!(pasted_path(" \n\t"), "");
+    }
+
+    #[test]
+    fn quotes_round_a_pasted_path_go() {
+        assert_eq!(pasted_path("'/home/me/my proj'"), "/home/me/my proj");
+        assert_eq!(pasted_path("\"/home/me/proj\""), "/home/me/proj");
+        assert_eq!(pasted_path("/home/me/it's"), "/home/me/it's");
+    }
+
+    #[test]
+    fn a_file_url_is_the_path_it_names() {
+        assert_eq!(pasted_path("file:///home/me/my%20proj"), "/home/me/my proj");
+    }
+
+    #[test]
+    fn a_path_that_is_not_ascii_is_kept() {
+        assert_eq!(pasted_path("/home/me/café"), "/home/me/café");
+        assert_eq!(pasted_path("fïlé://x"), "fïlé://x");
+    }
+
+    #[test]
+    fn control_characters_are_dropped() {
+        assert_eq!(pasted_path("/home/me/\u{7}proj"), "/home/me/proj");
+    }
+
+    #[test]
+    fn a_pasted_path_replaces_what_was_typed() {
+        assert_eq!(with_paste("proj", "/home/me/proj"), "/home/me/proj");
+        assert_eq!(with_paste("~/old", "~/new"), "~/new");
+        assert_eq!(with_paste("~/code/", "my proj"), "~/code/my proj");
+    }
 }
