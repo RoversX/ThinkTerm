@@ -280,11 +280,18 @@ pub fn pick_paths_async(
     .detach();
 }
 
+const MAKE_FILE_CHOOSER_PROXY: &str = "make file chooser proxy";
+const OPENING_FOLDER_PICKER: &str = "Opening xdg-desktop-portal folder picker";
+const MAKE_REQUEST_PROXY: &str = "make portal request proxy";
+const SUBSCRIBE_REQUEST_RESPONSE: &str = "subscribe to portal request response";
+const DECODE_FOLDER_PICKER_RESPONSE: &str = "decode folder picker response";
+const TIMED_OUT_FOLDER_PICKER_RESPONSE: &str = "Timed out waiting for folder picker response";
+
 pub async fn pick_folder(options: crate::FolderPickerOptions) -> anyhow::Result<Option<PathBuf>> {
     let connection = zbus::ConnectionBuilder::session()?.build().await?;
     let proxy = PortalFileChooserProxy::new(&connection)
         .await
-        .context("make file chooser proxy")?;
+        .context(MAKE_FILE_CHOOSER_PROXY)?;
 
     let mut portal_options = HashMap::new();
     portal_options.insert("directory", Value::from(true));
@@ -302,17 +309,20 @@ pub async fn pick_folder(options: crate::FolderPickerOptions) -> anyhow::Result<
             .into())
         })
         .await
-        .context("Opening xdg-desktop-portal folder picker")?;
+        .context(OPENING_FOLDER_PICKER)?;
 
+    // Both halves of this step come after the dialog was asked for, so both
+    // are named as such: a failure here may have one on screen.
     let request = PortalRequestProxy::builder(&connection)
-        .path(handle)?
+        .path(handle)
+        .context(MAKE_REQUEST_PROXY)?
         .build()
         .await
-        .context("make portal request proxy")?;
+        .context(MAKE_REQUEST_PROXY)?;
     let mut stream = request
         .receive_Response()
         .await
-        .context("subscribe to portal request response")?;
+        .context(SUBSCRIBE_REQUEST_RESPONSE)?;
     let signal = stream
         .next()
         .or(async {
@@ -320,13 +330,39 @@ pub async fn pick_folder(options: crate::FolderPickerOptions) -> anyhow::Result<
             None
         })
         .await
-        .ok_or_else(|| anyhow::anyhow!("Timed out waiting for folder picker response"))?;
-    let args = signal.args().context("decode folder picker response")?;
+        .ok_or_else(|| anyhow::anyhow!(TIMED_OUT_FOLDER_PICKER_RESPONSE))?;
+    let args = signal.args().context(DECODE_FOLDER_PICKER_RESPONSE)?;
     if args.response != 0 {
         return Ok(None);
     }
 
     first_file_uri_to_path(&args.results)
+}
+
+/// Whether a failed [`pick_folder`] cannot have left a folder dialog on
+/// screen: the call was refused before a dialog was asked for, or answered
+/// at once with an error (a portal with no FileChooser backend behind it),
+/// rather than failing once a dialog was up or timing out -- a call that
+/// timed out may yet open one.
+pub(crate) fn pick_folder_failure_opened_nothing(err: &anyhow::Error) -> bool {
+    let outer = err.to_string();
+    if outer == MAKE_REQUEST_PROXY
+        || outer == SUBSCRIBE_REQUEST_RESPONSE
+        || outer == DECODE_FOLDER_PICKER_RESPONSE
+    {
+        return false;
+    }
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return false;
+            }
+        }
+        if cause.to_string().contains("Timed out") {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn pick_folder_async(callback: Box<dyn FnOnce(Option<PathBuf>) + 'static>) {
@@ -485,4 +521,50 @@ pub fn subscribe() {
         res
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        pick_folder_failure_opened_nothing, DECODE_FOLDER_PICKER_RESPONSE, MAKE_REQUEST_PROXY,
+        OPENING_FOLDER_PICKER, SUBSCRIBE_REQUEST_RESPONSE, TIMED_OUT_FOLDER_PICKER_RESPONSE,
+    };
+    use anyhow::Context;
+
+    #[test]
+    fn refusal_before_dialog_opened_nothing() {
+        let err = Err::<(), _>(anyhow::anyhow!("no FileChooser backend"))
+            .context(OPENING_FOLDER_PICKER)
+            .unwrap_err();
+        assert!(pick_folder_failure_opened_nothing(&err));
+    }
+
+    #[test]
+    fn timeout_opening_dialog_may_have_opened_one() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "opening");
+        let err = Err::<(), _>(io_err)
+            .context(OPENING_FOLDER_PICKER)
+            .unwrap_err();
+        assert!(!pick_folder_failure_opened_nothing(&err));
+    }
+
+    #[test]
+    fn failures_after_dialog_request_may_have_opened_one() {
+        for context in [
+            MAKE_REQUEST_PROXY,
+            SUBSCRIBE_REQUEST_RESPONSE,
+            DECODE_FOLDER_PICKER_RESPONSE,
+        ] {
+            let err = Err::<(), _>(anyhow::anyhow!("failed"))
+                .context(context)
+                .unwrap_err();
+            assert!(!pick_folder_failure_opened_nothing(&err), "{}", context);
+        }
+    }
+
+    #[test]
+    fn timeout_waiting_for_response_may_have_opened_one() {
+        let err = anyhow::anyhow!(TIMED_OUT_FOLDER_PICKER_RESPONSE);
+        assert!(!pick_folder_failure_opened_nothing(&err));
+    }
 }

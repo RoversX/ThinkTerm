@@ -145,6 +145,17 @@ fn gpu_debug(message: impl AsRef<str>) {
     }
 }
 
+fn space_domain_is_local(domain_name: &str) -> bool {
+    Mux::get()
+        .get_domain_by_name(domain_name)
+        .and_then(|domain| {
+            domain
+                .downcast_ref::<ClientDomain>()
+                .map(ClientDomain::is_local_session_host)
+        })
+        .unwrap_or(false)
+}
+
 pub mod background;
 pub mod box_model;
 pub mod charselect;
@@ -11767,72 +11778,105 @@ impl TermWindow {
             return;
         };
 
-        // In a mux-domain Space the project path lives on the remote server;
-        // a local folder picker is meaningless there. Offer the remote
-        // directories we actually know about (live pane cwds via OSC7 and
-        // previously-added project paths) plus free-form entry.
-        if let Some(domain_name) =
-            crate::workspace_threads::client_domain_for_space(&self.active_space_id)
-        {
-            let mux = Mux::get();
-            let Some(tab) = mux.get_active_tab_for_window(self.mux_window_id) else {
+        let domain_name = crate::workspace_threads::client_domain_for_space(&self.active_space_id);
+
+        // In a mux-domain Space whose directory lives on another machine, a
+        // local folder picker is meaningless. Offer the remote directories we
+        // actually know about (live pane cwds via OSC7 and previously-added
+        // project paths) plus free-form entry.
+        if let Some(domain_name) = domain_name.clone() {
+            if !space_domain_is_local(&domain_name) {
+                self.show_add_project_path_prompt(Some(domain_name));
                 return;
-            };
-
-            let mut candidates: Vec<String> = Vec::new();
-            if let Some(domain) = mux.get_domain_by_name(&domain_name) {
-                let domain_id = domain.domain_id();
-                for pane in mux.iter_panes() {
-                    if pane.domain_id() != domain_id {
-                        continue;
-                    }
-                    if let Some(url) =
-                        pane.get_current_working_dir(mux::pane::CachePolicy::AllowStale)
-                    {
-                        let path = url.path().to_string();
-                        if !path.is_empty() && !candidates.contains(&path) {
-                            candidates.push(path);
-                        }
-                    }
-                }
             }
-            for path in crate::workspace_threads::project_paths_for_space(&self.active_space_id) {
-                if !candidates.contains(&path) {
-                    candidates.push(path);
-                }
-            }
-
-            if !candidates.iter().any(|c| c == "~") {
-                candidates.push("~".to_string());
-            }
-
-            let description = format!(
-                "Add a project on {domain_name}: pick a remote directory below,\n\
-                 type to filter, or type a path (~/dir or /dir)."
-            );
-
-            let (overlay, future) = start_overlay(self, &tab, move |_tab_id, term| {
-                let picked = crate::overlay::prompt::pick_path_prompt_overlay(
-                    term,
-                    &description,
-                    "path> ",
-                    candidates,
-                )?;
-                if let Some(path) = picked.filter(|path| !path.is_empty()) {
-                    window.notify(TermWindowNotif::OpenProjectPath(PathBuf::from(path)));
-                }
-                Ok(())
-            });
-            self.assign_overlay(tab.tab_id(), overlay);
-            promise::spawn::spawn(future).detach();
-            return;
         }
 
-        context.pick_folder_async(Box::new(move |path| {
-            if let Some(path) = path {
-                window.notify(TermWindowNotif::OpenProjectPath(path));
+        let fallback_domain = domain_name;
+        context.try_pick_folder_async_with_options(
+            ::window::FolderPickerOptions::default(),
+            Box::new(move |result| match result {
+                Ok(Some(path)) => window.notify(TermWindowNotif::OpenProjectPath(path)),
+                Ok(None) => {}
+                Err(reason) => {
+                    log::warn!("no folder picker for a new project: {reason}");
+                    window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                        term_window.show_add_project_path_prompt(fallback_domain.clone());
+                    })));
+                }
+            }),
+        );
+    }
+
+    fn show_add_project_path_prompt(&mut self, domain_name: Option<String>) {
+        let Some(window) = self.window.as_ref().cloned() else {
+            return;
+        };
+        let mux = Mux::get();
+        let Some(tab) = mux.get_active_tab_for_window(self.mux_window_id) else {
+            return;
+        };
+
+        // Directories the machine that is asked for them has: the panes of
+        // the Space's own domain, or of the terminal in front when the Space
+        // is this machine's. A pane on another host names a path that is not
+        // there to open.
+        let pane_domain_id = match &domain_name {
+            Some(domain_name) => mux
+                .get_domain_by_name(domain_name)
+                .map(|domain| domain.domain_id()),
+            None => tab.get_active_pane().map(|pane| pane.domain_id()),
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(domain_id) = pane_domain_id {
+            for pane in mux.iter_panes() {
+                if pane.domain_id() != domain_id {
+                    continue;
+                }
+                if let Some(url) = pane.get_current_working_dir(mux::pane::CachePolicy::AllowStale)
+                {
+                    let path = url.path().to_string();
+                    if !path.is_empty() && !candidates.contains(&path) {
+                        candidates.push(path);
+                    }
+                }
             }
-        }));
+        }
+        for path in crate::workspace_threads::project_paths_for_space(&self.active_space_id) {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+
+        if !candidates.iter().any(|c| c == "~") {
+            candidates.push("~".to_string());
+        }
+
+        // The local prompt is only ever reached because no picker opened, so
+        // it says so; a Space on another machine never got that far.
+        let description = match domain_name.as_deref() {
+            Some(domain_name) if !space_domain_is_local(domain_name) => format!(
+                "Add a project on {domain_name}: pick a remote directory below,\n\
+                 type to filter, or type a path (~/dir or /dir)."
+            ),
+            _ => "No folder picker could be opened. Type or paste a project directory\n\
+                  (~/dir or /dir), or pick a known directory below."
+                .to_string(),
+        };
+
+        let (overlay, future) = start_overlay(self, &tab, move |_tab_id, term| {
+            let picked = crate::overlay::prompt::pick_path_prompt_overlay(
+                term,
+                &description,
+                "path> ",
+                candidates,
+            )?;
+            if let Some(path) = picked.filter(|path| !path.is_empty()) {
+                window.notify(TermWindowNotif::OpenProjectPath(PathBuf::from(path)));
+            }
+            Ok(())
+        });
+        self.assign_overlay(tab.tab_id(), overlay);
+        promise::spawn::spawn(future).detach();
     }
 
     fn reveal_project_in_folder(&self, project_id: &str) {

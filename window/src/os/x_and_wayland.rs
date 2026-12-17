@@ -408,6 +408,14 @@ impl WindowOps for Window {
         crate::os::xdg_desktop_portal::pick_folder_async_with_options(options, callback);
     }
 
+    fn try_pick_folder_async_with_options(
+        &self,
+        options: FolderPickerOptions,
+        callback: Box<dyn FnOnce(Result<Option<PathBuf>, String>) + 'static>,
+    ) {
+        crate::os::desktop_folder_picker::try_pick_folder_async_with_options(options, callback);
+    }
+
     fn pick_app_async(&self, callback: Box<dyn FnOnce(Option<PathBuf>) + 'static>) {
         crate::os::xdg_desktop_portal::pick_app_async(callback);
     }
