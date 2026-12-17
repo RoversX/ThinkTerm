@@ -1874,6 +1874,46 @@ private struct ContextSheet: View {
     }
 }
 
+/// A multiline TextField can keep displaying its editing buffer until the
+/// keyboard closes. Clear that buffer in place, scoped to this field.
+private struct ComposerAnchor: UIViewRepresentable {
+    final class Editor {
+        weak var anchor: UIView?
+
+        @MainActor func clear(_ draft: String) {
+            guard let anchor, let window = anchor.window, !anchor.bounds.isEmpty else { return }
+            let center = CGPoint(x: anchor.bounds.midX, y: anchor.bounds.midY)
+            var hit = window.hitTest(anchor.convert(center, to: window), with: nil)
+            while let view = hit {
+                if view.isFirstResponder {
+                    // Hardware Return may have already inserted its line break.
+                    let textView = view as? UITextView
+                    let textField = view as? UITextField
+                    guard textView?.isSecureTextEntry != true, textField?.isSecureTextEntry != true,
+                          let current = textView?.text ?? textField?.text,
+                          current == draft || ChatComposer.returnTyped(draft, current) else { return }
+                    if let input = view as? UITextInput, input.markedTextRange != nil { input.unmarkText() }
+                    textView?.text = ""
+                    textField?.text = ""
+                    return
+                }
+                hit = view.superview
+            }
+        }
+    }
+
+    let editor: Editor
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        editor.anchor = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
+}
+
 /// The field to say something in, in one card with what goes with it:
 /// the + for files and pictures, the model, and send -- or stop, while the
 /// agent works and nothing is typed; with something typed, both. Over it,
@@ -1919,9 +1959,9 @@ private struct ChatComposer: View, Equatable {
     @State private var photos: [PhotosPickerItem] = []
     /// Bumped on each thing said, for the tap felt.
     @State private var sent = 0
-    @State private var editorID = 0
-    @FocusState private var focusedEditor: Int?
-    private var typing: Bool { focusedEditor == editorID }
+    @State private var editGeneration = 0
+    @State private var editor = ComposerAnchor.Editor()
+    @FocusState private var typing: Bool
     @Environment(\.chatTextScale) private var scale
     @Environment(\.accessibilityReduceMotion) private var still
     /// The field's height with its margins, and the card's, in: the lines
@@ -2015,11 +2055,10 @@ private struct ChatComposer: View, Equatable {
             }
     }
 
-    /// A final edit from the keyboard of a sent message belongs to that
-    /// editor, even if it arrives after the next draft was started.
-    private func inputText(_ id: Int) -> Binding<String> {
+    /// Ignore late edits from the previous draft without replacing the field.
+    private func inputText(_ generation: Int) -> Binding<String> {
         Binding(get: { text }, set: { value in
-            if editorID == id { text = value }
+            if editGeneration == generation { text = value }
         })
     }
 
@@ -2081,12 +2120,11 @@ private struct ChatComposer: View, Equatable {
                     // the narrow field two lines high. Typing, the field's
                     // own, which steps aside for letters still being put
                     // together into a word, before the text has them.
-                    TextField(placeholder, text: inputText(editorID), prompt: Text(oneRow ? "" : placeholder), axis: .vertical)
+                    TextField(placeholder, text: inputText(editGeneration), prompt: Text(oneRow ? "" : placeholder), axis: .vertical)
                         .lineLimit(out ? outLines...outLines : 1...6)
                         .font(.system(size: 16 * scale))
-                        .focused($focusedEditor, equals: editorID)
-                        .id(editorID)
-                        .transition(.identity)
+                        .focused($typing)
+                        .background { ComposerAnchor(editor: editor) }
                         .overlay(alignment: .topLeading) {
                             if oneRow && text.isEmpty {
                                 Text(placeholder)
@@ -2113,7 +2151,7 @@ private struct ChatComposer: View, Equatable {
                                 Button {
                                     setOut(!out)
                                     // Out to write more in: the keyboard comes with it.
-                                    if !out { focusedEditor = editorID }
+                                    if !out { typing = true }
                                 } label: {
                                     Image(systemName: out ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                                         .font(.system(size: 14, weight: .semibold))
@@ -2135,7 +2173,7 @@ private struct ChatComposer: View, Equatable {
                         // The room under the lines is the field's too.
                         Color.clear
                             .contentShape(Rectangle())
-                            .onTapGesture { focusedEditor = editorID }
+                            .onTapGesture { typing = true }
                             .layoutValue(key: FieldRows.Role.self, value: .room)
                     }
                     if canAttach {
@@ -2203,12 +2241,10 @@ private struct ChatComposer: View, Equatable {
         model.chatDrafts.removeValue(forKey: draftKey)
         forgetMaybeSent()
         if !original.isEmpty {
-            // A focused multiline field can keep drawing the sent text
-            // until the keyboard closes. Give its replacement focus now.
-            let keepFocus = typing
+            // Keep the same first responder and its keyboard throughout.
+            editGeneration += 1
+            if typing { editor.clear(original) }
             text = ""
-            editorID += 1
-            if keepFocus { focusedEditor = editorID }
         }
         return original
     }
@@ -2307,7 +2343,7 @@ private struct ChatComposer: View, Equatable {
             }
         } else {
             text = String(text[..<from]) + command.name + " "
-            focusedEditor = editorID
+            typing = true
         }
     }
 
