@@ -1000,6 +1000,18 @@ pub trait WindowOps {
         self.pick_folder_async(callback);
     }
 
+    /// Like [`Self::pick_folder_async_with_options`], but tells a picker that
+    /// could not be shown apart from one the user cancelled: `Ok(None)` is a
+    /// cancel, `Err` says no picker could be opened. The default wraps the plain
+    /// picker, which cannot tell the two apart.
+    fn try_pick_folder_async_with_options(
+        &self,
+        options: FolderPickerOptions,
+        callback: Box<dyn FnOnce(Result<Option<PathBuf>, String>) + 'static>,
+    ) {
+        self.pick_folder_async_with_options(options, Box::new(move |path| callback(Ok(path))));
+    }
+
     /// Show a native picker for choosing an application (macOS: .app bundle,
     /// Windows: .exe, Linux: .desktop entry or executable).
     fn pick_app_async(&self, callback: Box<dyn FnOnce(Option<PathBuf>) + 'static>) {
