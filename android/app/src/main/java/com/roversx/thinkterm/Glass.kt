@@ -93,9 +93,9 @@ object GlassLooks {
     /// under it shows through well blurred, as under iOS's half sheets.
     /// Drawn up, it grows opaque over this, to its fill.
     val sheet = GlassLook(
-        darkWash = Color(0xFF1C1C1E).copy(alpha = 0.3f),
-        lightWash = Color(0xFFF2F2F7).copy(alpha = 0.4f),
-        blur = 20.dp,
+        darkWash = Color(0xFF1C1C1E).copy(alpha = 0.18f),
+        lightWash = Color(0xFFF2F2F7).copy(alpha = 0.24f),
+        blur = 14.dp,
         refractionHeight = 20.dp,
         refractionAmount = 40.dp,
         darkFill = Color(0xFF1C1C1E),

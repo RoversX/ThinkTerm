@@ -367,10 +367,19 @@ fun GlassSheet(
         // with nothing of its own: no dimming and no motion, the sheet's
         // own instead.
         val view = LocalView.current
-        DisposableEffect(view) {
+        DisposableEffect(view, dark) {
             (view.parent as? DialogWindowProvider)?.window?.let { window ->
                 window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                // This window reaches behind the status bar too. Only the
+                // sheet's own scrim should dim the page there.
+                @Suppress("DEPRECATION")
+                window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND or WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+                window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                @Suppress("DEPRECATION")
+                window.statusBarColor = android.graphics.Color.TRANSPARENT
+                @Suppress("DEPRECATION")
+                window.isStatusBarContrastEnforced = false
                 window.setWindowAnimations(0)
                 window.attributes = window.attributes.also {
                     it.fitInsetsTypes = 0
