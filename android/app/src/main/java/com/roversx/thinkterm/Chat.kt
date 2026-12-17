@@ -3193,6 +3193,8 @@ private class FieldOut(
 /// `FIELD_OUT_LINES` on, it offers to come out over the page.
 private const val FIELD_LINES = 6
 private const val FIELD_OUT_LINES = 3
+private val FIELD_TOP = 11.dp
+private val FIELD_BOTTOM = 3.dp
 
 /// The field's card's heights, as last laid out, to take it out and back
 /// with: the card's, the field's in it, and the field's as it stands in
@@ -3254,25 +3256,36 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val view = LocalView.current
     val draftKey = "${target.pane}/${(chat?.sessionKey ?: chat?.binding).orEmpty()}"
-    var field by remember(draftKey) {
-        val kept = model.chatDrafts[draftKey].orEmpty()
-        mutableStateOf(TextFieldValue(kept, TextRange(kept.length)))
+    // Keep the text with the session. Selection and IME composition belong
+    // to this editor only, even if a refusal arrives after reopening it.
+    var editing by remember(draftKey) { mutableStateOf(TextFieldValue()) }
+    fun currentField(): TextFieldValue {
+        val saved = model.chatDrafts[draftKey].orEmpty()
+        return if (editing.text == saved) editing else TextFieldValue(saved, TextRange(saved.length))
     }
+    val field = currentField()
     val text = field.text
-    // What went unanswered and is still in the field: said over it, so as
-    // not to be sent twice unawares.
-    var maybeSent by remember(draftKey) { mutableStateOf(model.chatMaybeSent[draftKey]) }
-    LaunchedEffect(draftKey, text) {
-        if (text.isEmpty()) model.chatDrafts.remove(draftKey) else model.chatDrafts[draftKey] = text
-        // Put right or taken away: no longer the words that went.
-        if (maybeSent?.let { text.contains(it) } == false) {
-            maybeSent = null
+    val maybeSent = model.chatMaybeSent[draftKey]
+    fun edit(next: TextFieldValue) {
+        editing = next
+        if (next.text.isEmpty()) model.chatDrafts.remove(draftKey) else model.chatDrafts[draftKey] = next.text
+        if (model.chatMaybeSent[draftKey]?.let { next.text.contains(it) } == false) {
             model.chatMaybeSent.remove(draftKey)
         }
     }
-    val unanswered = { original: String ->
-        model.chatMaybeSent[draftKey] = original
-        maybeSent = original
+    var generation by remember(draftKey) { mutableIntStateOf(0) }
+    val editor = generation
+    fun takeDraft(): String {
+        val original = currentField().text
+        generation++
+        edit(TextFieldValue())
+        return original
+    }
+    fun putBack(original: String, uncertain: Boolean) {
+        if (original.isBlank()) return
+        val typed = model.chatDrafts[draftKey].orEmpty()
+        model.chatDrafts[draftKey] = if (typed.isBlank() || typed == original) original else original + "\n" + typed
+        if (uncertain) model.chatMaybeSent[draftKey] = original
     }
     // What the core did not send (a command only the terminal takes) comes
     // back, to be put right or sent again as words.
@@ -3282,7 +3295,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         if (notice.seq <= keptSeen) return@LaunchedEffect
         keptSeen = notice.seq
         val kept = notice.kept ?: return@LaunchedEffect
-        if (field.text.isBlank()) field = TextFieldValue(kept, TextRange(kept.length))
+        if (currentField().text.isBlank()) edit(TextFieldValue(kept, TextRange(kept.length)))
     }
     val files = model.chatFiles
     // What is picked goes when all of it is there.
@@ -3295,29 +3308,18 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     // What was offered stays on show while it goes.
     var lastOffer by remember { mutableStateOf<Offer?>(null) }
     if (offer != null) lastOffer = offer
-    val emptied = { original: String ->
-        if (field.text == original) {
-            field = TextFieldValue("")
-            if (model.chatDrafts[draftKey] == original) model.chatDrafts.remove(draftKey)
-        }
-        onSend()
-    }
     // Asked out over the page from one row: on the way to two rows first.
     // Sent on the way, it stays in.
     var expanding by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
-    val send = { said: String ->
+    val send = {
         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         // Said: the field goes back under the chat, to see what comes of it.
         expanding?.cancel()
         expanding = null
         out.set(false)
-        val original = field.text
-        model.chatDrafts[draftKey] = original
-        // Sent again knowingly.
-        maybeSent = null
-        model.chatMaybeSent.remove(draftKey)
-        model.chatSend(said.trim(), chat?.binding, unanswered = { unanswered(original) }) { emptied(original) }
+        val original = takeDraft()
+        model.chatSend(original.trim(), chat?.binding, refused = { putBack(original, it) }, accepted = onSend)
     }
     // Whether `said` can go now, read when asked: a key comes between
     // compositions, when what was read above may be a frame old.
@@ -3334,12 +3336,11 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
             expanding?.cancel()
             expanding = null
             out.set(false)
-            val original = field.text
-            model.chatDrafts[draftKey] = original
-            model.chatCommand(command.name, chat?.binding, unanswered = { unanswered(original) }) { emptied(original) }
+            val original = takeDraft()
+            model.chatCommand(command.name, chat?.binding, refused = { putBack(original, it) }, accepted = onSend)
         } else {
             val next = text.substring(0, from) + command.name + " "
-            field = TextFieldValue(next, TextRange(next.length))
+            edit(TextFieldValue(next, TextRange(next.length)))
         }
     }
     val isOut = out.out()
@@ -3374,7 +3375,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                     backdrop,
                     dark,
                     onPick = { pick(it, shown.from) },
-                    onModelPicked = { field = TextFieldValue("") },
+                    onModelPicked = { edit(TextFieldValue()) },
                 )
             }
         }
@@ -3394,7 +3395,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                         sizes.card = card.height
                         return@layout layout(card.width, card.height) { card.place(0, 0) }
                     }
-                    val pad = (12.dp + 2.dp).roundToPx()
+                    val pad = (FIELD_TOP + FIELD_BOTTOM).roundToPx()
                     val cardIn = sizes.card + sizes.short - sizes.field + sizes.fieldIn(pad)
                     val room = out.room(this).coerceAtLeast(cardIn)
                     val tall = (cardIn + (room - cardIn) * out.outness()).roundToInt().coerceIn(0, constraints.maxHeight)
@@ -3408,7 +3409,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                     if (t > 0f) drawRect(raised.copy(alpha = t))
                 }
                 .border(0.5.dp, ink.copy(alpha = if (dark) 0.12f else 0.08f), shape)
-                .padding(horizontal = 4.dp, vertical = 2.dp),
+                .padding(horizontal = 4.dp),
         ) {
             Appearing(target.pane, files.takeIf { it.isNotEmpty() }) { picked ->
                 Box(Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp)) { PickedFiles(picked, model, dark) }
@@ -3443,11 +3444,9 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
             // than in proportion, a line by its font's size. Till laid
             // out, what its sp makes.
             val line = with(density) { if (laidLine > 0) laidLine.toDp() else (22 * scale).sp.toDp() }
-            // The round buttons: 40 dp, or as much more as a line of the
-            // field's taller text needs, so one row's pill stays 6 dp round
-            // them at any text size (`placeFieldRows`: the pill is the
-            // taller of their frame and the field's margins and line).
-            val button = maxOf(40.dp, 16.dp + line)
+            // The circles grow half as fast as the text. Their frames
+            // still keep at least 48 dp for a finger.
+            val button = maxOf(36.dp, 24.dp + line / 2)
             val rows = remember { Animatable(if (isOut || moving) 1f else 0f) }
             val still by rememberUpdatedState(rememberReducedMotion())
             LaunchedEffect(rows, keyboard, keyboardFrom, keyboardNow, density, out, sizes) {
@@ -3480,18 +3479,16 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                     Box(
                         Modifier
                             .layoutId(FieldPart.FIELD)
-                            .layout { measurable, constraints ->
-                                val box = measurable.measure(constraints)
-                                sizes.field = box.height
-                                if (!moving) sizes.text?.let { sizes.inField[it.lineCount.coerceIn(1, FIELD_LINES)] = box.height }
-                                if (!moving && (sizes.text?.lineCount ?: 1) <= 1) laidLine = box.height - 12.dp.roundToPx() - 2.dp.roundToPx()
-                                layout(box.width, box.height) { box.place(0, 0) }
+                            .onSizeChanged { box ->
+                                if (!moving && (sizes.text?.lineCount ?: 1) <= 1) {
+                                    laidLine = with(density) { box.height - FIELD_TOP.roundToPx() - FIELD_BOTTOM.roundToPx() }
+                                }
                             },
                     ) {
                         // As large as the chat's text is set to be.
                         BasicTextField(
                             value = field,
-                            onValueChange = { field = it },
+                            onValueChange = { if (generation == editor) edit(it) },
                             textStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp),
                             cursorBrush = SolidColor(LeadBlue),
                             maxLines = if (moving) Int.MAX_VALUE else FIELD_LINES,
@@ -3511,15 +3508,16 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                                     if (e.type == KeyEventType.KeyDown) {
                                         // The field as it is now, not as last drawn: the
                                         // last letter may have come a moment before.
-                                        val now = field.text
+                                        val current = currentField()
+                                        val now = current.text
                                         val breakLine = {
-                                            val at = field.selection
-                                            field = TextFieldValue(now.substring(0, at.min) + "\n" + now.substring(at.max), TextRange(at.min + 1))
+                                            val at = current.selection
+                                            edit(TextFieldValue(now.substring(0, at.min) + "\n" + now.substring(at.max), TextRange(at.min + 1)))
                                         }
                                         when {
                                             e.nativeKeyEvent.isShiftPressed -> breakLine()
                                             e.nativeKeyEvent.repeatCount > 0 -> {}
-                                            sendableNow(now) -> send(now)
+                                            sendableNow(now) -> send()
                                             // Nothing that can go yet (a picture on its
                                             // way): the line breaks, as it did before.
                                             now.isNotBlank() -> breakLine()
@@ -3528,7 +3526,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                                     true
                                 }
                                 // Clear of the button to take it out, where that is.
-                                .padding(start = 12.dp, end = if (offersOut) 44.dp else 12.dp, top = 12.dp, bottom = 2.dp),
+                                .padding(start = 12.dp, end = if (offersOut) 44.dp else 12.dp, top = FIELD_TOP, bottom = FIELD_BOTTOM),
                             decorationBox = { inner ->
                                 Box {
                                     if (text.isEmpty()) {
@@ -3592,8 +3590,8 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                             if (stop) {
                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 model.chatInterrupt(chat?.binding)
-                            } else {
-                                send(text)
+                            } else if (sendableNow(currentField().text)) {
+                                send()
                             }
                         }
                     }
@@ -3610,16 +3608,15 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
 /// The field card's corners: half its height -- a pill, its ends half
 /// circles -- while it stands one row of one line high, easing to a card's
 /// 24 dp as it grows past that into two rows. By its height alone: one row
-/// of one line is `FieldSizes.pill` and the card's margins over and under
-/// it (a dp over, still that), two rows are 30 dp more at least, at any
-/// text size. Not laid out in one row yet: a card's.
+/// of one line is `FieldSizes.pill` (a dp over, still that), two rows
+/// are 30 dp more at least, at any text size. Not laid out in one row
+/// yet: a card's.
 private class FieldCorner(private val sizes: FieldSizes) : CornerSize {
     override fun toPx(shapeSize: Size, density: Density): Float = with(density) {
         val card = 24.dp.toPx()
         val tall = shapeSize.height
         if (sizes.pill <= 0) return@with minOf(card, tall / 2)
-        // The margins as `ChatField`'s padding rounds them.
-        val pill = (sizes.pill + 2 * 2.dp.roundToPx()).toFloat()
+        val pill = sizes.pill.toFloat()
         val round = pill + 1.dp.toPx()
         val rows = pill + 28.dp.toPx()
         when {
@@ -3664,13 +3661,9 @@ private fun MeasureScope.placeFieldRows(
     val reach = 4.dp.roundToPx()
     // In one row the + and send stand in the middles of the pill's half
     // circles (`FieldCorner`): as far in from its ends as it is half tall,
-    // less what the card's margins are wider at its sides than over and
-    // under it (4 dp against 2, `ChatField`'s padding, each rounded as the
-    // padding rounds it). As tall as one line makes it -- also once the
-    // words wrap, so the buttons stay where they were. The field, between
-    // them, goes by the height last seen.
-    val sides = 4.dp.roundToPx() - 2.dp.roundToPx()
-    val lineTall = maxOf(row, 24.dp.roundToPx() + line.roundToPx())
+    // less the card's side margins. Keep the buttons there as words wrap.
+    val sides = 4.dp.roundToPx()
+    val lineTall = maxOf(row, 2 * FIELD_TOP.roundToPx() + line.roundToPx())
     val sendW = send?.width ?: 0
     val stopW = stop?.width ?: 0
     val pill = if (sizes.pill > 0 && sizes.pillRow == row) sizes.pill else lineTall
@@ -3680,30 +3673,38 @@ private fun MeasureScope.placeFieldRows(
     val inW = (inEnd - inX).coerceAtLeast(0)
     val fieldX = (inX * (1 - t)).roundToInt()
     val fieldW = (inW + (w - inW) * t).roundToInt().coerceIn(0, w)
-    val field = part(FieldPart.FIELD)!!.measure(
+    val input = part(FieldPart.FIELD)!!
+    val field = input.measure(
         if (moving) {
             Constraints.fixed(fieldW, (constraints.maxHeight - row).coerceAtLeast(0))
         } else {
             Constraints(minWidth = fieldW, maxWidth = fieldW, maxHeight = constraints.maxHeight)
         },
     )
+    sizes.field = field.height
+    if (!moving) sizes.text?.let { sizes.inField[it.lineCount.coerceIn(1, FIELD_LINES)] = field.height }
+    // Wrapping can change a whole line at once during the move. Keep
+    // the height on a continuous path between the two settled widths.
+    val changing = t > 0f && t < 1f && sizes.text?.layoutInput?.text?.isNotEmpty() == true
+    val compact = if (changing) input.minIntrinsicHeight(inW) else field.height
+    val full = if (changing) input.minIntrinsicHeight(w) else field.height
     // In one row: the field's last line's middle (its bottom margin and
     // half a line up from its foot) level with the buttons' middle.
-    val lastMid = 2.dp.roundToPx() + line.roundToPx() / 2
-    val drop = field.height - lastMid - row / 2
+    val lastMid = FIELD_BOTTOM.roundToPx() + line.roundToPx() / 2
+    val drop = compact - lastMid - row / 2
     val oneFieldY = maxOf(-drop, 0)
     val oneRowY = maxOf(drop, 0)
     // One line in one row: as much room under the buttons as over them, so
     // the line and the buttons are in the card's middle at any text size.
-    val oneLine = (sizes.text?.lineCount ?: 1) <= 1
-    val oneTall = maxOf(oneFieldY + field.height, oneRowY + row + if (oneLine) oneRowY else 0)
-    if (oneLine && !moving) {
+    val oneLine = compact < (FIELD_TOP + FIELD_BOTTOM + line * 1.5f).roundToPx()
+    val oneTall = maxOf(oneFieldY + compact, oneRowY + row + if (oneLine) oneRowY else 0)
+    if (oneLine && !moving && !changing) {
         sizes.pill = oneTall
         sizes.pillRow = row
     }
     val end = (if (oneLine) oneTall else pill) / 2 - sides
     fun x(one: Int, two: Int) = (one + (two - one) * t).roundToInt()
-    val twoTall = field.height + row
+    val twoTall = full + row
     val tall = (oneTall + (twoTall - oneTall) * t).roundToInt().coerceIn(constraints.minHeight, constraints.maxHeight)
     sizes.short = if (moving) 0 else twoTall - tall
     // Out or on the way, the field is as tall as the page gives: not a
@@ -3714,7 +3715,7 @@ private fun MeasureScope.placeFieldRows(
         sizes.two = twoTall
     }
     val fieldY = (oneFieldY * (1 - t)).roundToInt()
-    val rowY = (oneRowY + (field.height - oneRowY) * t).roundToInt()
+    val rowY = x(oneRowY, full)
     val model = part(FieldPart.MODEL)?.measure(Constraints(maxWidth = (w - lead - trail).coerceAtLeast(0), maxHeight = row))
     return layout(w, tall) {
         field.placeRelative(fieldX, fieldY)
@@ -3758,9 +3759,8 @@ private fun StopButton(dark: Boolean, size: Dp, onClick: () -> Unit) {
     }
 }
 
-/// A round button's place: `across` wide, in a frame 4 dp wider each side
-/// -- 48 dp, a finger's room, for the standard 40.
-private fun Modifier.roundButton(across: Dp): Modifier = size(across + 8.dp).wrapContentSize().size(across)
+/// A round button's place: at least 48 dp, with room around the circle.
+private fun Modifier.roundButton(across: Dp): Modifier = size(maxOf(48.dp, across + 8.dp)).wrapContentSize().size(across)
 
 /// Send, or stop: the one round button at the field's end, small, with
 /// all of a finger's room around it.

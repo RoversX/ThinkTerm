@@ -1893,7 +1893,9 @@ private struct ChatComposer: View, Equatable {
     @State private var photos: [PhotosPickerItem] = []
     /// Bumped on each thing said, for the tap felt.
     @State private var sent = 0
-    @FocusState private var typing: Bool
+    @State private var editorID = 0
+    @FocusState private var focusedEditor: Int?
+    private var typing: Bool { focusedEditor == editorID }
     @Environment(\.chatTextScale) private var scale
     @Environment(\.accessibilityReduceMotion) private var still
     /// The field's height with its margins, and the card's, in: the lines
@@ -1913,17 +1915,15 @@ private struct ChatComposer: View, Equatable {
     }
 
     /// The field's margins over and under its lines, and a line's height.
-    private static let fieldTop: CGFloat = 13
+    private static let fieldTop: CGFloat = 11
     private static let fieldBottom: CGFloat = 3
     private static let fieldMargins = fieldTop + fieldBottom
     private var lineHeight: CGFloat { UIFont.systemFont(ofSize: 16 * scale).lineHeight }
 
-    /// The round buttons' circle: 40 points, or as much more as a line of
-    /// the field's taller text needs, so one row's pill (`FieldRows.pill`)
-    /// stays 4 points round them at any text size. Their frame is 3 more
-    /// each side.
-    private var circle: CGFloat { max(40, 20 + lineHeight) }
-    private var buttonFrame: CGFloat { circle + 6 }
+    /// The circles grow half as fast as the text. Keep a full touch
+    /// target around them even in the compact, single-line pill.
+    private var circle: CGFloat { max(36, 26 + lineHeight / 2) }
+    private var buttonFrame: CGFloat { max(44, circle + 4) }
 
     /// Lines as laid out, wrapped ones counted (six at most, in).
     private var lines: Int {
@@ -1956,6 +1956,8 @@ private struct ChatComposer: View, Equatable {
             }
             .onAppear { KeyboardReturn.watch() }
             .onChange(of: text) { was, now in
+                guard now == text else { return }
+                model.chatDrafts[draftKey] = now.isEmpty ? nil : now
                 // Return on a keyboard sends, as on the desktop; Shift+Return
                 // breaks the line. The field has put the line break in by
                 // now: if the keyboard's Return put it there, it comes out
@@ -1963,7 +1965,6 @@ private struct ChatComposer: View, Equatable {
                 if Self.returnTyped(was, now) && GCKeyboard.coalesced != nil {
                     sendOnReturn(was: was, now: now, tries: 4)
                 }
-                model.chatDrafts[draftKey] = now.isEmpty ? nil : now
                 // Put right or taken away: no longer the words that came back.
                 if let maybe = maybeSent, !now.contains(maybe) { forgetMaybeSent() }
             }
@@ -1986,6 +1987,14 @@ private struct ChatComposer: View, Equatable {
                 guard model.chatWith?.pane == pane, model.chatFeed.chat?.binding == binding else { return }
                 for url in urls { model.chatAttach(copying: url) }
             }
+    }
+
+    /// A final edit from the keyboard of a sent message belongs to that
+    /// editor, even if it arrives after the next draft was started.
+    private func inputText(_ id: Int) -> Binding<String> {
+        Binding(get: { text }, set: { value in
+            if editorID == id { text = value }
+        })
     }
 
     /// The field to say something in, in one card with what goes with it:
@@ -2046,10 +2055,12 @@ private struct ChatComposer: View, Equatable {
                     // the narrow field two lines high. Typing, the field's
                     // own, which steps aside for letters still being put
                     // together into a word, before the text has them.
-                    TextField(placeholder, text: $text, prompt: Text(oneRow ? "" : placeholder), axis: .vertical)
+                    TextField(placeholder, text: inputText(editorID), prompt: Text(oneRow ? "" : placeholder), axis: .vertical)
                         .lineLimit(out ? outLines...outLines : 1...6)
                         .font(.system(size: 16 * scale))
-                        .focused($typing)
+                        .focused($focusedEditor, equals: editorID)
+                        .id(editorID)
+                        .transition(.identity)
                         .overlay(alignment: .topLeading) {
                             if oneRow && text.isEmpty {
                                 Text(placeholder)
@@ -2076,7 +2087,7 @@ private struct ChatComposer: View, Equatable {
                                 Button {
                                     setOut(!out)
                                     // Out to write more in: the keyboard comes with it.
-                                    if !out { typing = true }
+                                    if !out { focusedEditor = editorID }
                                 } label: {
                                     Image(systemName: out ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                                         .font(.system(size: 14, weight: .semibold))
@@ -2098,7 +2109,7 @@ private struct ChatComposer: View, Equatable {
                         // The room under the lines is the field's too.
                         Color.clear
                             .contentShape(Rectangle())
-                            .onTapGesture { typing = true }
+                            .onTapGesture { focusedEditor = editorID }
                             .layoutValue(key: FieldRows.Role.self, value: .room)
                     }
                     if canAttach {
@@ -2157,19 +2168,28 @@ private struct ChatComposer: View, Equatable {
         return canSend && !waiting && (!blank || ready)
     }
 
-    /// The field empties as the tap is made, not once the agent has taken
-    /// what was said: a field emptied a moment later, while it is typed
-    /// in, is not drawn again until the keyboard goes, and the words stood
-    /// there as if not sent. What does not go comes back (`putBack`).
-    private func send(_ said: String) {
-        // Said: the field goes back under the chat, to see what comes of it.
+    /// Move the draft out of both the field and its saved copy before
+    /// submitting. The receipt may arrive after another draft was typed.
+    private func takeDraft() -> String {
         setOut(false)
         let original = text
         model.chatUnsent[draftKey] = original
-        // Sent again knowingly.
+        model.chatDrafts.removeValue(forKey: draftKey)
         forgetMaybeSent()
-        text = ""
-        model.chatSend(said.trimmingCharacters(in: .whitespacesAndNewlines), binding: binding) {
+        if !original.isEmpty {
+            // A focused multiline field can keep drawing the sent text
+            // until the keyboard closes. Give its replacement focus now.
+            let keepFocus = typing
+            text = ""
+            editorID += 1
+            if keepFocus { focusedEditor = editorID }
+        }
+        return original
+    }
+
+    private func send() {
+        let original = takeDraft()
+        model.chatSend(original.trimmingCharacters(in: .whitespacesAndNewlines), binding: binding) {
             sentDraft(original)
         } refused: { maybe in
             putBack(original, maybeSent: maybe)
@@ -2235,7 +2255,7 @@ private struct ChatComposer: View, Equatable {
         switch KeyboardReturn.take() {
         case .some(false):
             text = was
-            if sendable { send(was) }
+            if sendable { send() }
         case .some(true):
             return
         case .none:
@@ -2253,10 +2273,7 @@ private struct ChatComposer: View, Equatable {
             // Not while something said is on its way: it would be refused
             // at once, and the field put back over the one on its way.
             guard canSend else { return }
-            setOut(false)
-            let original = text
-            model.chatUnsent[draftKey] = original
-            text = ""
+            let original = takeDraft()
             model.chatCommand(command.name, binding: binding) {
                 sentDraft(original)
             } refused: { maybe in
@@ -2264,7 +2281,7 @@ private struct ChatComposer: View, Equatable {
             }
         } else {
             text = String(text[..<from]) + command.name + " "
-            typing = true
+            focusedEditor = editorID
         }
     }
 
@@ -2293,7 +2310,7 @@ private struct ChatComposer: View, Equatable {
                 model.chatInterrupt(binding: binding)
                 sent += 1
             } else {
-                send(text)
+                send()
             }
         } label: {
             Image(systemName: stop ? "stop.fill" : "arrow.up")
@@ -2444,10 +2461,9 @@ private struct FieldRows: Layout {
     static let reach: CGFloat = 3
 
     /// One row of one line's height: the line's middle level with the
-    /// buttons' middle, as much over them as under, and that the margin
-    /// under the row at least.
+    /// buttons' middle. The button frame already includes its margins.
     static func pill(line: CGFloat, top: CGFloat, row: CGFloat) -> CGFloat {
-        2 * max(0, top + line / 2 - row / 2) + row + under
+        max(row, 2 * top + line)
     }
 
     var animatableData: CGFloat {
@@ -2477,30 +2493,40 @@ private struct FieldRows: Layout {
         let inWidth = max(0, inEnd - inX)
         let fieldX = inX * (1 - t)
         let fieldWidth = inWidth + (w - inWidth) * t
-        let fieldHeight = subviews.first { $0[Role.self] == .field }?
-            .sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil)).height ?? 0
+        let field = subviews.first { $0[Role.self] == .field }
+        func measured(_ width: CGFloat) -> CGFloat {
+            field?.sizeThatFits(ProposedViewSize(width: width, height: nil)).height ?? 0
+        }
+        // As the keyboard leaves, text can wrap partway across the move.
+        // Interpolate the two end heights, so each new line doesn't move
+        // the whole card down and back up. At rest measure just once.
+        let fieldHeight = measured(fieldWidth)
+        let changing = t > 0 && t < 1
+        let compact = changing ? measured(inWidth) : fieldHeight
+        let full = changing ? measured(w) : fieldHeight
         // In one row: the field's last line's middle level with the
         // buttons' middle.
-        let drop = fieldHeight - (bottom + line / 2) - row / 2
-        let oneLine = fieldHeight < top + bottom + line * 1.5
+        let drop = compact - (bottom + line / 2) - row / 2
+        let oneLine = compact < top + bottom + line * 1.5
         let oneFieldY, oneRowY, oneTall: CGFloat
         if oneLine {
-            oneTall = max(pill, 2 * max(drop, 0) + row + Self.under)
+            oneTall = max(pill, 2 * max(drop, 0) + row)
             oneRowY = (oneTall - row) / 2
             oneFieldY = oneRowY - drop
         } else {
             oneFieldY = max(-drop, 0)
-            oneTall = max(oneFieldY + fieldHeight, max(drop, 0) + row) + Self.under
+            oneTall = max(oneFieldY + compact, max(drop, 0) + row) + Self.under
             oneRowY = oneTall - Self.under - row
         }
         // The middles of the ends' half circles, the + and send's in one
         // row -- where they were in one line, as the words wrap.
         let end = (oneLine ? oneTall : pill) / 2
-        let twoTall = fieldHeight + row + Self.under
+        let twoTall = full + row + Self.under
         var tall = oneTall + (twoTall - oneTall) * t
         if let height, subviews.contains(where: { $0[Role.self] == .room }) { tall = max(tall, height) }
         let fieldY = oneFieldY * (1 - t)
-        let rowY = oneRowY + (tall - Self.under - row - oneRowY) * t
+        let oneUnder = oneTall - row - oneRowY
+        let rowY = tall - row - (oneUnder + (Self.under - oneUnder) * t)
         let modelWidth = max(0, w - 2 * Self.side - attach.width - trail)
         func x(_ one: CGFloat, _ two: CGFloat) -> CGFloat { one + (two - one) * t }
         let frames = subviews.map { view -> CGRect in

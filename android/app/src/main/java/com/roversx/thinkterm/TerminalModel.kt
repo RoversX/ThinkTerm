@@ -1311,15 +1311,13 @@ class TerminalModel(
     /// What was typed in each pane's chat and not sent: there again when
     /// the chat is. A pane's number is its host's: another host's drafts
     /// are let go.
-    val chatDrafts = HashMap<String, String>()
+    val chatDrafts = mutableStateMapOf<String, String>()
     /// What was said in each chat and went unanswered, by the same key:
     /// perhaps sent already, as said over the field while it holds it.
-    val chatMaybeSent = HashMap<String, String>()
+    val chatMaybeSent = mutableStateMapOf<String, String>()
     private val draftFiles = HashMap<String, List<ChatFile>>()
-    // The submission waiting on the host: its request, what follows its
-    // being taken, and what follows its ending unanswered (it went towards
-    // the host and may have got there).
-    private var pendingChatSubmission: Triple<String, () -> Unit, () -> Unit>? = null
+    private class ChatSubmission(val id: String, val accepted: () -> Unit, val refused: (Boolean) -> Unit)
+    private var pendingChatSubmission: ChatSubmission? = null
     var chatSubmitting by mutableStateOf(false)
         private set
 
@@ -1490,13 +1488,12 @@ class TerminalModel(
     }
 
     /// Say `text`, with the files picked that have reached the host.
-    /// `unanswered`: it went towards the host, and the chat or the
-    /// connection went before any answer: it may have got there.
-    fun chatSend(text: String, binding: String?, unanswered: () -> Unit = {}, accepted: () -> Unit) {
+    /// A refusal reports whether the message may have reached the host.
+    fun chatSend(text: String, binding: String?, refused: (Boolean) -> Unit = {}, accepted: () -> Unit) {
         val ready = chatFiles.filter { it.path != null }
         val attachments = ready.map { ChatAttachment(it.name, it.image, requireNotNull(it.path)) }
         val key = fileDraftKey(chat)
-        submitChat(text, binding, attachments, unanswered) {
+        submitChat(text, binding, attachments, refused) {
             for (file in ready) {
                 val copy = chatCopies.remove(file.id) ?: continue
                 if (file.image) chatPictures[requireNotNull(file.path)] = copy else copy.parentFile?.deleteRecursively()
@@ -1508,19 +1505,20 @@ class TerminalModel(
         }
     }
 
-    fun chatCommand(text: String, binding: String? = chat?.binding, unanswered: () -> Unit = {}, accepted: () -> Unit = {}) =
-        submitChat(text, binding, emptyList(), unanswered, accepted)
+    fun chatCommand(text: String, binding: String? = chat?.binding, refused: (Boolean) -> Unit = {}, accepted: () -> Unit = {}) =
+        submitChat(text, binding, emptyList(), refused, accepted)
 
-    private fun submitChat(text: String, binding: String?, attachments: List<ChatAttachment>, unanswered: () -> Unit, accepted: () -> Unit) {
-        if (binding != chat?.binding) return
+    private fun submitChat(text: String, binding: String?, attachments: List<ChatAttachment>, refused: (Boolean) -> Unit, accepted: () -> Unit) {
+        if (binding != chat?.binding) return refused(false)
         if (binding != null && chat?.sessionKey != null) {
-            if (pendingChatSubmission != null) return
+            if (pendingChatSubmission != null) return refused(false)
             val request = java.util.UUID.randomUUID().toString()
-            pendingChatSubmission = Triple(request, accepted, unanswered)
+            pendingChatSubmission = ChatSubmission(request, accepted, refused)
             chatSubmitting = true
             if (!core.chatSubmit(request, binding, text, attachments)) {
                 pendingChatSubmission = null
                 chatSubmitting = false
+                refused(false)
             }
         } else {
             core.chatSendBound(text, attachments, binding)
@@ -1968,11 +1966,11 @@ class TerminalModel(
                     val receipt = org.json.JSONObject(value)
                     main.post {
                         val pending = pendingChatSubmission
-                        if (pending != null && pending.first == receipt.getString("request")) {
+                        if (pending != null && pending.id == receipt.getString("request")) {
                             pendingChatSubmission = null
                             chatSubmitting = false
-                            if (receipt.getBoolean("accepted")) pending.second()
-                            else if (receipt.optBoolean("maybe_sent")) pending.third()
+                            if (receipt.getBoolean("accepted")) pending.accepted()
+                            else pending.refused(receipt.optBoolean("maybe_sent"))
                         }
                     }
                 }
