@@ -6,6 +6,7 @@ use xkbcommon::xkb;
 use xkbcommon::xkb::CONTEXT_NO_FLAGS;
 
 use crate::x11::KeyboardWithFallback;
+use wezterm_input_types::Modifiers;
 
 use super::state::WaylandState;
 use super::SurfaceUserData;
@@ -94,10 +95,23 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
         let Some(win) = state.window_by_id(window_id) else {
             return;
         };
-        let mut inner = win.as_ref().borrow_mut();
-        let mapper = state.keyboard_mapper.borrow_mut();
-        let mapper = mapper.as_mut().expect("no keymap");
-        inner.keyboard_event(mapper, event);
+        let starts_chord = {
+            let mut inner = win.as_ref().borrow_mut();
+            let mapper = state.keyboard_mapper.borrow_mut();
+            let mapper = mapper.as_mut().expect("no keymap");
+            let chord = |mapper: &KeyboardWithFallback| {
+                mapper
+                    .get_key_modifiers()
+                    .intersects(Modifiers::CTRL | Modifiers::SUPER)
+            };
+            let modifiers = matches!(event, WlKeyboardEvent::Modifiers { .. });
+            let before = chord(mapper);
+            inner.keyboard_event(mapper, event);
+            modifiers && !before && chord(mapper)
+        };
+        if starts_chord {
+            state.reassert_text_input();
+        }
     }
 }
 
