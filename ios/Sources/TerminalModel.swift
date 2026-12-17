@@ -1442,7 +1442,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         core.monitorStart(interval: UInt32(clamping: interval))
     }
 
-    /// The page is gone, or the app left the screen.
+    /// Leave the charts sampling briefly, without updating a hidden page.
+    func monitorLeave() {
+        core.monitorLeave()
+        serverMonitor.stop()
+        serverProcesses.stop()
+    }
+
+    /// The app left the screen, even if the page closed a moment before.
     func monitorStop() {
         core.monitorStop()
         serverMonitor.stop()
@@ -2163,6 +2170,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     func detachForBackground() {
         inFront = false
+        monitorStop()
         if listed { core.setViewsListed(listed: false) }
         updateShown()
         detach()

@@ -166,6 +166,7 @@ class MonitorGpu(
 class MonitorTemp(val name: String, val celsius: Double)
 
 class MonitorNow(
+    val ratesPending: Boolean,
     val uptime: Double?,
     val load: DoubleArray?,
     val cpu: MonitorCpu?,
@@ -251,6 +252,7 @@ object MonitorViews {
         }
         val now = o.optJSONObject("now")?.let { n ->
             MonitorNow(
+                ratesPending = n.getBoolean("rates_pending"),
                 uptime = n.optDoubleOrNull("uptime"),
                 load = n.optJSONArray("load")?.doubles(),
                 cpu = n.optJSONObject("cpu")?.let { c ->
@@ -493,8 +495,8 @@ private fun windowOf(interval: Int) = min(300.0, max(interval, 1) * 90.0)
 
 /// A connected computer's Server Status, from its menu on Threads or the
 /// terminal sidebar's row: what the host is doing, read every few seconds
-/// over the connection's own session while the page is on screen
-/// (`TerminalModel.monitorStart`), and nothing once it is not. Its busiest
+/// over the connection's own session. The charts keep running for one
+/// minute on return to the app, never in the background. Its busiest
 /// programs are read with it, for the table at its foot; the full list,
 /// searched, is a page of its own over it.
 @Composable
@@ -518,7 +520,7 @@ fun ServerStatusScreen(host: Host, onBack: () -> Unit) {
     // is on show, and not otherwise.
     val wantsProcesses = listed || !folds.has("processes")
     val currentWants by rememberUpdatedState(wantsProcesses)
-    // On screen, the host is read; away (another app, the screen off), not.
+    // Sessions stops all monitors when the last screen goes away.
     // Asked again at another pace, the charts are kept.
     val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(model, interval) {
@@ -528,14 +530,13 @@ fun ServerStatusScreen(host: Host, onBack: () -> Unit) {
                     model.monitorStart(interval)
                     model.monitorProcesses(currentWants, currentQuery)
                 }
-                Lifecycle.Event.ON_STOP -> model.monitorStop()
                 else -> {}
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    DisposableEffect(model) { onDispose { model.monitorStop() } }
+    DisposableEffect(model) { onDispose { model.monitorLeave() } }
     // Asked once typing pauses: each search is a new run on the host.
     var searched by remember { mutableStateOf(false) }
     LaunchedEffect(query) {
@@ -658,7 +659,7 @@ private fun StatusCards(
                 // Shares and rates need a second sample: till it comes, their
                 // cards stand ready with dashes, so the page does not jump
                 // down when they fill.
-                val pending = snapshot.history.t.isEmpty()
+                val pending = now.ratesPending
                 if (wide) {
                     // The processors and their load on the left, where the
                     // eye starts; memory, network, disks and temperatures on

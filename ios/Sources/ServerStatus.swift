@@ -41,6 +41,7 @@ struct MonitorSystem: Decodable, Equatable {
 }
 
 struct MonitorNow: Decodable {
+    let rates_pending: Bool
     let uptime: Double?
     let load: [Double]?
     let cpu: MonitorCPU?
@@ -361,8 +362,8 @@ struct ServerStatusRoute: Hashable, Identifiable {
 
 /// A connected computer's Server Status, from its menu or the sidebar's
 /// row: what the host is doing, read every few seconds over the
-/// connection's own session while the page is on show
-/// (`TerminalModel.monitorStart`), and nothing once it is not. Its
+/// connection's own session. The charts keep running for one minute
+/// on return to the app, never in the background. Its
 /// busiest programs are read with it while the table at its foot is
 /// unfolded or their full list is on show.
 struct ServerStatusPage: View {
@@ -405,7 +406,7 @@ struct ServerStatusPage: View {
                         // Shares and rates need a second sample: till it
                         // comes, their cards stand ready with dashes, so the
                         // page does not jump down when they fill.
-                        let pending = snapshot.history.t.isEmpty
+                        let pending = now.rates_pending
                         if wide {
                             // The processors and their load on the left,
                             // where the eye starts; memory, network, disks
@@ -482,7 +483,7 @@ struct ServerStatusPage: View {
         .onDisappear {
             shown = false
             asked?.cancel()
-            model.monitorStop()
+            model.monitorLeave()
         }
         .onChange(of: interval) { _, _ in
             if shown { start() }
@@ -495,16 +496,10 @@ struct ServerStatusPage: View {
                 if !Task.isCancelled && shown { model.monitorProcesses(wantsProcesses, query: query) }
             }
         }
-        // Away from the screen nothing runs on the host; back, it starts
-        // again (the charts begin anew). A glance at Control Center is
-        // not away.
+        // The session stops sampling on background, including when the
+        // page is no longer here. Resume only a page still on show.
         .onChange(of: scenePhase) { _, phase in
-            guard shown else { return }
-            if phase == .background {
-                model.monitorStop()
-            } else if phase == .active {
-                start()
-            }
+            if shown && phase == .active { start() }
         }
     }
 

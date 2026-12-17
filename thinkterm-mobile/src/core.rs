@@ -289,6 +289,8 @@ pub enum Cmd {
     CheckConnection,
     /// `Core::monitor_start`.
     MonitorStart(u32),
+    /// `Core::monitor_leave`.
+    MonitorLeave,
     /// `Core::monitor_stop`.
     MonitorStop,
     /// `Core::monitor_processes`.
@@ -781,6 +783,9 @@ pub fn run(
             state.redial_if_due();
             state.chat_redial_if_due();
             state.expire_kept_chats();
+            if state.monitor.deadline().is_some_and(|due| Instant::now() >= due) {
+                state.monitor.expire(state.link.as_ref());
+            }
             state.publish_views();
         });
     }
@@ -896,6 +901,9 @@ impl State {
             wait = wait.min(due.saturating_duration_since(now));
         }
         if let Some(due) = self.next_layout_poll() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        if let Some(due) = self.monitor.deadline() {
             wait = wait.min(due.saturating_duration_since(now));
         }
         for kept in &self.chats_kept {
@@ -2147,10 +2155,8 @@ impl State {
                 let link = self.link.clone();
                 self.monitor.start(interval, link.as_ref(), &*self.notify);
             }
-            Cmd::MonitorStop => {
-                let link = self.link.clone();
-                self.monitor.stop(link.as_ref());
-            }
+            Cmd::MonitorLeave => self.monitor.leave(self.link.as_ref()),
+            Cmd::MonitorStop => self.monitor.stop(self.link.as_ref()),
             Cmd::MonitorProcesses { on, query } => {
                 let link = self.link.clone();
                 self.monitor.processes(on, &query, link.as_ref(), &*self.notify);
@@ -2721,6 +2727,7 @@ impl State {
         // host's are read. The same host again keeps its own meanwhile.
         let host = (params.ssh.host.clone(), params.ssh.port, params.ssh.user.clone());
         if self.icons_host.as_ref() != Some(&host) {
+            self.monitor.forget_host();
             self.show_icons(icons::catalog());
             self.icons_host = Some(host);
             // Another host's panes are other agents.
@@ -3995,6 +4002,22 @@ mod tests {
             Arc::new(icons::Shown::new(icons::catalog())),
             Arc::new(AtomicU64::new(0)),
         )
+    }
+
+    #[test]
+    fn a_hidden_monitor_wakes_the_idle_core_to_stop_sampling() {
+        let mut state = state();
+        state.platform.set_shown(false);
+        state.handle(Cmd::MonitorStart(5));
+        let left = Instant::now();
+        state.handle(Cmd::MonitorLeave);
+        let due = state.monitor.deadline().unwrap();
+        assert!(due >= left + Duration::from_secs(60));
+        assert!(due <= Instant::now() + Duration::from_secs(60));
+        assert_eq!(state.wait(due - Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(state.wait(due), Duration::ZERO);
+        state.handle(Cmd::MonitorStart(5));
+        assert!(state.wait(due) > Duration::ZERO);
     }
 
     #[test]

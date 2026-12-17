@@ -789,6 +789,7 @@ class TerminalModel(
     /// does; with the setting off, it is dropped now and redialed on return.
     fun enteredBackground() {
         inFront = false
+        monitorStop()
         if (listed) core.setViewsListed(false)
         updateShown()
         updateRunning()
@@ -1153,7 +1154,13 @@ class TerminalModel(
         core.monitorStart(interval.coerceIn(1, 60).toUInt())
     }
 
-    /// The page is gone, or the app left the screen.
+    /// Leave the charts sampling briefly, without updating a hidden page.
+    fun monitorLeave() {
+        core.monitorLeave()
+        serverMonitor.stop()
+    }
+
+    /// The app left the screen, even if the page closed a moment before.
     fun monitorStop() {
         core.monitorStop()
         serverMonitor.stop()

@@ -884,8 +884,12 @@ impl Core {
         let _ = self.tx.send(core::Cmd::MonitorStart(interval));
     }
 
-    /// The server status page is gone (or the app left the screen): its
-    /// channels close and nothing of what they said is kept.
+    /// Back to the app: the process list stops now, the charts in a minute.
+    pub fn monitor_leave(&self) {
+        let _ = self.tx.send(core::Cmd::MonitorLeave);
+    }
+
+    /// The app left the screen: stop sampling now.
     pub fn monitor_stop(&self) {
         let _ = self.tx.send(core::Cmd::MonitorStop);
     }

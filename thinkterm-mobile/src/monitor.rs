@@ -10,8 +10,8 @@
 //! network thread starts it again while the page still wants it: a phone
 //! that went away without a word leaves nothing running on the host for
 //! longer than that, however long the host takes to see the connection
-//! gone. The numbers are worked out here, on the phone; nothing of them is
-//! kept once the page lets go.
+//! gone. Back in the app the charts run for one more minute. Only their
+//! rolling history stays in memory after that, at most an hour.
 //!
 //! Linux reads `/proc` and `/sys`; macOS `sysctl`, `vm_stat`, `netstat`,
 //! `iostat` and `ps`. Programs are shown by their names only, never their
@@ -21,7 +21,9 @@ use crate::link::SshLink;
 use crate::Notify;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const KEEP_SAMPLING: Duration = Duration::from_secs(60);
 
 /// How far back the load chart reaches, and how far apart its points are.
 const LONG_SECS: f32 = 3600.0;
@@ -369,6 +371,8 @@ pub struct Temp {
 /// The latest sample, worked out.
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Now {
+    /// This sample lacks a previous reading for rates, even if older charts remain.
+    pub rates_pending: bool,
     pub uptime: Option<f64>,
     pub load: Option<[f32; 3]>,
     pub cpu: Option<Cpu>,
@@ -575,6 +579,12 @@ pub struct Stats {
     started_ms: u64,
 }
 
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 impl Stats {
     pub fn new(interval: u32) -> Self {
         Self {
@@ -600,9 +610,29 @@ impl Stats {
             counted: 0,
             long: VecDeque::new(),
             clock: None,
-            started_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64),
+            started_ms: wall_ms(),
+        }
+    }
+
+    // Instant can stand still during deep sleep. Keep its lower bound
+    // if the wall clock was set back while the phone was away.
+    fn elapsed(&self, at: Instant) -> f32 {
+        let wall = Duration::from_millis(wall_ms().saturating_sub(self.started_ms));
+        wall.max(at.saturating_duration_since(self.started)).as_secs_f32()
+    }
+
+    fn trim_charts(&mut self, t: f32) {
+        let keep = history_secs(self.interval);
+        while self.history.front().is_some_and(|(at, _)| t - at > keep) {
+            self.history.pop_front();
+        }
+        for (_, track) in &mut self.gpu_tracks {
+            while track.len() > self.history.len() {
+                track.pop_front();
+            }
+        }
+        while self.long.front().is_some_and(|(at, _)| t - at > LONG_SECS) {
+            self.long.pop_front();
         }
     }
 
@@ -888,6 +918,7 @@ impl Stats {
         });
         let dt = dt.filter(|dt| *dt > 0.05);
         let mut now = Now {
+            rates_pending: dt.is_none(),
             uptime: raw.uptime.or_else(|| Some(raw.now? - self.boot?)).filter(|up| *up >= 0.0),
             load: raw.load,
             ..Default::default()
@@ -1022,11 +1053,10 @@ impl Stats {
         // When on the charts: after the sample before by the time between
         // them as the host measured it, so samples that reach the phone in
         // a bunch are still apart.
-        let elapsed = at.saturating_duration_since(self.started).as_secs_f32();
         let t = match (self.clock, dt) {
             (Some(last), Some(dt)) => last + dt as f32,
-            (Some(last), None) => elapsed.max(last + self.interval as f32),
-            (None, _) => elapsed,
+            (Some(last), None) => self.elapsed(at).max(last + self.interval as f32),
+            (None, _) => self.elapsed(at),
         };
         self.clock = Some(t);
         // The rates, once there are rates.
@@ -1043,10 +1073,6 @@ impl Stats {
                 ],
             ));
             self.counted += 1;
-            let keep = history_secs(self.interval);
-            while self.history.front().is_some_and(|(at, _)| t - at > keep) {
-                self.history.pop_front();
-            }
             // Each GPU's use and memory with them, by its id: a card that
             // went (one fallen off the bus) takes its chart with it, and
             // the ones after it keep theirs.
@@ -1059,21 +1085,14 @@ impl Stats {
                     None => self.gpu_tracks.push((id, VecDeque::from([shares]))),
                 }
             }
-            for (_, track) in &mut self.gpu_tracks {
-                while track.len() > self.history.len() {
-                    track.pop_front();
-                }
-            }
         }
         // The load, a point every ten seconds for an hour.
         if let Some(load) = now.load {
             if self.long.back().is_none_or(|(last, _)| t - last >= LONG_STEP - 0.5) {
                 self.long.push_back((t, load));
             }
-            while self.long.front().is_some_and(|(at, _)| t - at > LONG_SECS) {
-                self.long.pop_front();
-            }
         }
+        self.trim_charts(t);
         let mut kept = raw;
         kept.mounts = None;
         self.before = Some((kept, at));
@@ -1467,6 +1486,10 @@ pub struct Monitor {
     revision: u64,
     stats: Option<StatsRun>,
     processes: Option<ProcessRun>,
+    /// While away from the page: when to close the stats channel, then
+    /// when even the longest chart will have nothing left to show.
+    deadline: Option<Instant>,
+    charts: Option<Stats>,
 }
 
 impl Monitor {
@@ -1479,6 +1502,7 @@ impl Monitor {
     /// page shown again, or another interval, keeps the charts.
     pub fn start(&mut self, interval: u32, link: Option<&SshLink>, notify: &dyn Notify) {
         let interval = interval_of(interval);
+        self.deadline = None;
         let stats = match self.stats.take() {
             Some(run) if run.stats.interval == interval && run.state != "failed" && run.state != "unsupported" => {
                 self.stats = Some(run);
@@ -1491,7 +1515,13 @@ impl Monitor {
                 run.stats.restarted();
                 run.stats
             }
-            None => Stats::new(interval),
+            None => {
+                self.charts.take().and_then(|mut stats| {
+                    stats.interval = interval;
+                    stats.trim_charts(stats.elapsed(Instant::now()));
+                    (!stats.history.is_empty() || !stats.long.is_empty()).then_some(stats)
+                }).unwrap_or_else(|| Stats::new(interval))
+            }
         };
         let generation = self.next_generation();
         self.stats = Some(StatsRun { generation, stats, state: "waiting", reason: None, latency_ms: None });
@@ -1511,12 +1541,57 @@ impl Monitor {
         self.publish(notify);
     }
 
-    /// The page is gone: its channels close, and nothing of what they said
-    /// is kept.
+    pub fn deadline(&self) -> Option<Instant> {
+        let due = self.deadline?;
+        let Some(charts) = &self.charts else { return Some(due) };
+        let now = Instant::now();
+        let left = LONG_SECS + charts.clock.unwrap_or_default() - charts.elapsed(now);
+        Some(due.min(now + Duration::from_secs_f32(left.clamp(0.0, LONG_SECS))))
+    }
+
+    /// A short visit to another page keeps the charts advancing. The
+    /// process list, including any search, is only read while visible.
+    pub fn leave(&mut self, link: Option<&SshLink>) {
+        self.stop_processes(link);
+        if self.stats.is_some() && self.deadline.is_none() {
+            self.deadline = Some(Instant::now() + KEEP_SAMPLING);
+        }
+    }
+
+    pub fn expire(&mut self, link: Option<&SshLink>) {
+        if self.stats.is_some() {
+            self.stop(link);
+        } else {
+            self.charts = None;
+            self.deadline = None;
+        }
+    }
+
+    /// No more remote work. Keep only the charts and their clock, never
+    /// the process list or the counters used to compute a rate.
     pub fn stop(&mut self, link: Option<&SshLink>) {
         if let Some(run) = self.stats.take() {
             close(link, run.generation);
+            let s = run.stats;
+            self.deadline = None;
+            if !s.history.is_empty() || !s.long.is_empty() {
+                self.charts = Some(Stats {
+                    started: s.started,
+                    started_ms: s.started_ms,
+                    clock: s.clock,
+                    history: s.history,
+                    gpu_tracks: s.gpu_tracks,
+                    counted: s.counted,
+                    long: s.long,
+                    ..Stats::new(s.interval)
+                });
+                self.deadline = Some(Instant::now() + Duration::from_secs_f32(LONG_SECS));
+            }
         }
+        self.stop_processes(link);
+    }
+
+    fn stop_processes(&mut self, link: Option<&SshLink>) {
         if let Some(run) = self.processes.take().filter(|run| run.opened) {
             close(link, run.generation);
         }
@@ -1526,10 +1601,8 @@ impl Monitor {
     /// longer. Asked before the page's stats (the two come back to the
     /// screen in either order), it waits for them.
     pub fn processes(&mut self, on: bool, query: &str, link: Option<&SshLink>, notify: &dyn Notify) {
-        if !on {
-            if let Some(run) = self.processes.take().filter(|run| run.opened) {
-                close(link, run.generation);
-            }
+        if !on || self.deadline.is_some() {
+            self.stop_processes(link);
             return;
         }
         let stats = self.stats.as_ref().map(|run| run.stats.interval);
@@ -1642,6 +1715,12 @@ impl Monitor {
 
     /// The connection is up (again): what the page wants opens on it.
     pub fn connected(&mut self, link: &SshLink, notify: &dyn Notify) {
+        // The page may have gone away while the connection was down.
+        // Only an existing channel may keep sampling during the grace period.
+        if self.deadline.is_some() {
+            self.stop(None);
+            return;
+        }
         if self.stats.as_ref().is_some_and(|run| run.state != "unsupported") {
             let generation = self.next_generation();
             if let Some(run) = self.stats.as_mut() {
@@ -1664,6 +1743,9 @@ impl Monitor {
     /// failed, as one does that went quiet with the session before, opens
     /// on it. The rest go on as they are.
     pub fn side_back(&mut self, link: &SshLink, notify: &dyn Notify) {
+        if self.deadline.is_some() {
+            return;
+        }
         if self.stats.as_ref().is_some_and(|run| run.state == "failed") {
             let generation = self.next_generation();
             if let Some(run) = self.stats.as_mut() {
@@ -1678,8 +1760,31 @@ impl Monitor {
         }
     }
 
+    /// The same core is about to dial a different host. Keep the page's
+    /// requests, but never carry its readings or rate baselines across.
+    pub fn forget_host(&mut self) {
+        self.charts = None;
+        self.deadline = None;
+        if let Some(run) = &mut self.stats {
+            run.stats = Stats::new(run.stats.interval);
+            run.state = "waiting";
+            run.reason = None;
+            run.latency_ms = None;
+        }
+        if let Some(run) = &mut self.processes {
+            run.reader = ProcessReader::default();
+            run.opened = false;
+        }
+    }
+
     /// The connection went: the page says so, and keeps what it shows.
     pub fn disconnected(&mut self, notify: &dyn Notify) {
+        // Finish a hidden run without restarting it on the next dial.
+        // If already stopped, leave the charts' original expiry alone.
+        if self.deadline.is_some() {
+            self.stop(None);
+            return;
+        }
         if let Some(run) = self.stats.as_mut().filter(|run| run.state != "unsupported") {
             run.state = "disconnected";
             run.reason = None;
@@ -1692,6 +1797,10 @@ impl Monitor {
     }
 
     fn publish(&mut self, notify: &dyn Notify) {
+        // A returning page gets the current sample in start().
+        if self.deadline.is_some() {
+            return;
+        }
         self.revision += 1;
         let Some(run) = &self.stats else { return };
         let snapshot = run.stats.snapshot(run.state, run.reason.clone(), run.latency_ms, self.revision);
@@ -2259,6 +2368,202 @@ mod tests {
         monitor.stop(Some(&link));
         let closed = opened(&mut rx);
         assert_eq!(closed.iter().filter(|(_, c)| c == "close").count(), 2);
+    }
+
+    #[test]
+    fn a_short_visit_away_keeps_sampling_without_a_process_list_or_page_updates() {
+        let told = Arc::new(Told::default());
+        let (link, mut rx) = crate::link::test_link_open();
+        let mut monitor = Monitor::default();
+        monitor.start(5, Some(&link), &told);
+        monitor.processes(true, "", Some(&link), &told);
+        let channels = opened(&mut rx);
+        let stats = channels[0].0;
+        monitor.lines(stats, LINUX_INFO.lines().map(str::to_string).collect(), &told);
+        let sample = |n| linux_sample(5.0 * n as f64, n, n, n, 0, 0, false).lines().map(str::to_string).collect();
+        monitor.lines(stats, sample(1), &told);
+        let before = told.last("monitor");
+        monitor.leave(Some(&link));
+        let due = monitor.deadline().unwrap();
+        monitor.leave(Some(&link));
+        monitor.processes(true, "", Some(&link), &told);
+        assert_eq!(monitor.deadline(), Some(due));
+        assert_eq!(opened(&mut rx), [(channels[1].0, "close".to_string())]);
+        monitor.lines(stats, sample(2), &told);
+        monitor.lines(stats, sample(3), &told);
+        assert_eq!(told.last("monitor"), before);
+
+        monitor.start(5, Some(&link), &told);
+        assert!(monitor.deadline().is_none());
+        assert!(opened(&mut rx).is_empty());
+        assert_eq!(told.last("monitor")["history"]["t"].as_array().unwrap().len(), 2);
+
+        monitor.leave(Some(&link));
+        monitor.expire(Some(&link));
+        assert_eq!(opened(&mut rx), [(stats, "close".to_string())]);
+        monitor.start(5, Some(&link), &told);
+        let reopened = opened(&mut rx);
+        assert_eq!(reopened.len(), 1);
+        let resumed = told.last("monitor");
+        assert_eq!(resumed["history"]["t"].as_array().unwrap().len(), 2);
+        assert_eq!(resumed["started_ms"], before["started_ms"]);
+        assert!(resumed["now"].is_null());
+        assert!(monitor.stats.as_ref().unwrap().stats.before.is_none());
+        let stats = reopened[0].0;
+        monitor.lines(stats, LINUX_INFO.lines().map(str::to_string).collect(), &told);
+        monitor.lines(stats, sample(4), &told);
+        let warming = told.last("monitor");
+        assert_eq!(warming["history"]["t"], resumed["history"]["t"]);
+        assert_eq!(warming["now"]["rates_pending"], true);
+        assert!(warming["now"]["cpu"].is_null() && warming["now"]["network"].is_null());
+        monitor.lines(stats, sample(5), &told);
+        assert_eq!(told.last("monitor")["now"]["rates_pending"], false);
+        monitor.stop(Some(&link));
+        monitor.expire(Some(&link));
+        assert!(monitor.charts.is_none() && monitor.deadline().is_none());
+    }
+
+    #[test]
+    fn restoring_charts_counts_sleep_even_when_instant_did_not_advance() {
+        let told = Arc::new(Told::default());
+        let (link, mut rx) = crate::link::test_link_open();
+        let mut monitor = Monitor::default();
+        monitor.start(5, Some(&link), &told);
+        let stats = opened(&mut rx)[0].0;
+        let sample = |n| linux_sample(5.0 * n as f64, n, n, n, 0, 0, false).lines().map(str::to_string).collect();
+        monitor.lines(stats, sample(1), &told);
+        monitor.lines(stats, sample(2), &told);
+        monitor.stop(Some(&link));
+        opened(&mut rx);
+
+        // Ten minutes passed only on the wall clock. Load still fits,
+        // but the rate samples must be gone even before the next reading.
+        monitor.charts.as_mut().unwrap().started_ms -= 600_000;
+        monitor.start(5, Some(&link), &told);
+        let resumed = told.last("monitor");
+        assert!(resumed["history"]["t"].as_array().unwrap().is_empty());
+        assert_eq!(resumed["load_history"]["t"].as_array().unwrap().len(), 1);
+        let stats = opened(&mut rx)[0].0;
+        monitor.lines(stats, sample(3), &told);
+        monitor.lines(stats, sample(4), &told);
+        let live = told.last("monitor");
+        assert!(live["history"]["t"][0].as_f64().unwrap() >= 605.0);
+        assert!(live["load_history"]["t"][1].as_f64().unwrap() >= 600.0);
+
+        monitor.stop(Some(&link));
+        monitor.charts.as_mut().unwrap().started_ms -= 3_700_000;
+        assert!(monitor.deadline().unwrap() <= Instant::now());
+        // A start command may arrive before the core checks its timers.
+        monitor.start(5, Some(&link), &told);
+        let fresh = told.last("monitor");
+        assert!(fresh["history"]["t"].as_array().unwrap().is_empty());
+        assert!(fresh["load_history"]["t"].as_array().unwrap().is_empty());
+        assert_eq!(fresh["history"]["first"], 0);
+    }
+
+    fn sampled_monitor(link: &SshLink, told: &dyn Notify) -> Monitor {
+        let mut monitor = Monitor::default();
+        monitor.start(5, Some(link), told);
+        let generation = monitor.stats.as_ref().unwrap().generation;
+        for n in 1..=2 {
+            let sample = linux_sample(5.0 * n as f64, n, n, n, 0, 0, false);
+            monitor.lines(generation, sample.lines().map(str::to_string).collect(), told);
+        }
+        monitor
+    }
+
+    #[test]
+    fn a_hidden_disconnect_keeps_the_charts_but_never_reopens_the_channels() {
+        for background in [false, true] {
+            let told = Arc::new(Told::default());
+            let (link, mut rx) = crate::link::test_link_open();
+            let mut monitor = sampled_monitor(&link, &told);
+            let stats = opened(&mut rx)[0].0;
+            let live = told.last("monitor");
+            assert_eq!(live["history"]["t"].as_array().unwrap().len(), 1);
+
+            if background {
+                monitor.stop(Some(&link));
+                assert_eq!(opened(&mut rx), [(stats, "close".to_string())]);
+            } else {
+                monitor.leave(Some(&link));
+            }
+            monitor.disconnected(&told);
+            let expiry = monitor.deadline().unwrap();
+            // A fresh dial disconnects the old link again.
+            monitor.disconnected(&told);
+            monitor.connected(&link, &told);
+            assert_eq!(monitor.deadline(), Some(expiry));
+            assert!(opened(&mut rx).is_empty());
+            assert!(monitor.stats.is_none());
+            monitor.start(5, Some(&link), &told);
+            assert_eq!(opened(&mut rx).len(), 1);
+            let resumed = told.last("monitor");
+            assert_eq!(resumed["history"], live["history"]);
+            assert_eq!(resumed["load_history"], live["load_history"]);
+            assert_eq!(resumed["started_ms"], live["started_ms"]);
+            assert!(resumed["now"].is_null());
+        }
+    }
+
+    #[test]
+    fn a_different_host_gets_neither_cached_nor_restored_samples() {
+        for reopen in [false, true] {
+            let told = Arc::new(Told::default());
+            let (link, mut rx) = crate::link::test_link_open();
+            let mut monitor = sampled_monitor(&link, &told);
+            opened(&mut rx);
+            monitor.stop(Some(&link));
+            opened(&mut rx);
+            assert!(monitor.charts.is_some());
+            if reopen {
+                monitor.start(5, None, &told);
+            }
+            monitor.disconnected(&told);
+            monitor.forget_host();
+            assert!(monitor.charts.is_none() && monitor.deadline().is_none());
+            monitor.connected(&link, &told);
+            if !reopen {
+                assert!(opened(&mut rx).is_empty());
+                monitor.start(5, Some(&link), &told);
+            }
+            assert_eq!(opened(&mut rx).len(), 1);
+            let fresh = told.last("monitor");
+            assert!(fresh["history"]["t"].as_array().unwrap().is_empty());
+            assert!(fresh["load_history"]["t"].as_array().unwrap().is_empty());
+            assert_eq!(fresh["history"]["first"], 0);
+        }
+    }
+
+    #[test]
+    fn background_stops_immediately_and_reconnecting_does_not_revive_a_hidden_page() {
+        let told = Arc::new(Told::default());
+        let (link, mut rx) = crate::link::test_link_open();
+        let mut monitor = Monitor::default();
+        monitor.start(5, Some(&link), &told);
+        let stats = opened(&mut rx)[0].0;
+        monitor.leave(Some(&link));
+        monitor.stop(Some(&link));
+        assert_eq!(opened(&mut rx), [(stats, "close".to_string())]);
+        assert!(monitor.stats.is_none());
+        monitor.start(5, Some(&link), &told);
+        opened(&mut rx);
+        monitor.leave(Some(&link));
+        monitor.disconnected(&told);
+        monitor.connected(&link, &told);
+        assert!(opened(&mut rx).is_empty());
+        assert!(monitor.deadline().is_none());
+
+        // The connection went first, then the page.
+        monitor.start(5, Some(&link), &told);
+        opened(&mut rx);
+        monitor.disconnected(&told);
+        monitor.leave(None);
+        monitor.connected(&link, &told);
+        assert!(opened(&mut rx).is_empty());
+        assert!(monitor.stats.is_none());
+        monitor.start(5, Some(&link), &told);
+        assert_eq!(opened(&mut rx).len(), 1);
     }
 
     #[test]
