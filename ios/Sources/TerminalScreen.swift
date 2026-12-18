@@ -927,7 +927,7 @@ struct TerminalScreen: View {
         }
         .selectsOnEditing(renaming == nil || renaming?.kind == "new-project" ? nil : renameText)
         .confirmationDialog(
-            tr("thread.delete.title", threadName(model.confirming?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? "")),
+            tr("thread.delete.title", threadName(model.confirming?.split(separator: ":").dropFirst().first.map(String.init) ?? "")),
             isPresented: Binding(get: { model.confirming != nil }, set: { if !$0 { model.confirming = nil } }),
             titleVisibility: .visible
         ) {
@@ -2012,11 +2012,13 @@ struct AppMenuItems: View {
                     ForEach(subs, id: \.rowId) { sub in row(sub, model: model) }
                 })
             }
-            // Deleting a thread ends its programs: it is asked first.
+            // Deleting a thread ends its programs. It is asked first while
+            // one of them is at work (`asks`); with only shells at their
+            // prompts it goes at once.
             let deletes = item.id.hasPrefix("delete-thread:")
             return AnyView(
                 Button(role: deletes ? .destructive : nil) {
-                    if deletes { model.confirming = item.id } else { model.menuAction(item.id) }
+                    if item.asks != nil { model.confirming = item.id } else { model.menuAction(item.id) }
                 } label: {
                     if item.checked {
                         Label(item.label, systemImage: "checkmark")
@@ -2075,7 +2077,9 @@ struct MenuList: View {
             }
             return AnyView(
                 Button {
-                    model.menuAction(item.id)
+                    // A row that `asks` is asked about by the screen's
+                    // dialog, once this sheet is out of its way.
+                    if item.asks != nil { model.confirming = item.id } else { model.menuAction(item.id) }
                     dismiss()
                 } label: {
                     HStack {

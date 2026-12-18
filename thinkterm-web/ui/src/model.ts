@@ -142,6 +142,9 @@ export type MenuItem = {
   enabled: boolean;
   checked: boolean;
   submenu: MenuItem[];
+  /** What the row's action ends, when that is a program still at work:
+      the page asks, saying so, before it runs the row. */
+  asks?: string | null;
 };
 
 /** `copy` is text for the page to put on the clipboard; `paste` asks it to

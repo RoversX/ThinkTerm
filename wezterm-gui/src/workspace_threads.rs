@@ -2657,6 +2657,62 @@ pub(crate) fn thread_for_window(window_id: MuxWindowId) -> Option<WindowThread> 
     })
 }
 
+/// Whether deleting `thread_id` would end a program at work: a pane of one
+/// of its windows runs something other than a shell at its prompt
+/// (`skip_close_confirmation_for_processes_named`). The windows are those
+/// the row's icons are worked out from (`thread_marks`), each counted for
+/// the thread of its own connection.
+pub(crate) fn thread_runs_a_program(thread_id: &str) -> bool {
+    let stateless = config::configuration()
+        .skip_close_confirmation_for_processes_named
+        .clone();
+    let mux = Mux::get();
+    mux.iter_windows().into_iter().any(|window_id| {
+        // Before the window is borrowed: this reads it too.
+        if thread_for_window(window_id).is_none_or(|thread| thread.id != thread_id) {
+            return false;
+        }
+        let Some(window) = mux.get_window(window_id) else {
+            return false;
+        };
+        let tabs = window.iter().cloned().collect::<Vec<_>>();
+        drop(window);
+        tabs.iter().any(|tab| {
+            tab.iter_all_panes()
+                .iter()
+                .any(|pane| pane_runs_a_program(pane.as_ref(), &stateless))
+        })
+    })
+}
+
+/// Whether ending `pane` would end a program at work. One whose program is
+/// not known -- not looked at yet, or a page, which runs none -- is asked as
+/// closing it would ask (`can_close_without_prompting`).
+fn pane_runs_a_program(pane: &dyn Pane, stateless: &[String]) -> bool {
+    runs_a_program(
+        pane.is_dead(),
+        pane.foreground_program(),
+        || pane.can_close_without_prompting(mux::pane::CloseReason::Pane),
+        stateless,
+    )
+}
+
+/// [`pane_runs_a_program`], of a pane that is `dead` or leads `program`.
+fn runs_a_program(
+    dead: bool,
+    program: Option<thinkterm_proto::ForegroundProgram>,
+    closes_unasked: impl FnOnce() -> bool,
+    stateless: &[String],
+) -> bool {
+    if dead {
+        return false;
+    }
+    match program {
+        Some(program) => !program.is_idle(stateless),
+        None => !closes_unasked(),
+    }
+}
+
 /// The thread of `candidates`, each with the connection holding its Space,
 /// that is left once those whose connection `reaches_another` server are
 /// put aside: none when more are left, as either could be the window's.
@@ -13966,6 +14022,73 @@ fn now_ts() -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// Delete Thread asks only of a pane with a program at work: not of a
+    /// shell at its prompt, a pane whose program has ended, or a page.
+    #[test]
+    fn only_a_program_at_work_makes_deleting_ask() {
+        use super::runs_a_program;
+        use thinkterm_proto::ForegroundProgram;
+        let stateless: Vec<String> = config::configuration()
+            .skip_close_confirmation_for_processes_named
+            .clone();
+        let program = |executable: &str, runs: Option<&str>| {
+            Some(ForegroundProgram {
+                executable: executable.to_string(),
+                runs: runs.map(str::to_string),
+                task: None,
+            })
+        };
+        let unasked = || panic!("a known program is not asked about again");
+        assert!(!runs_a_program(
+            false,
+            program("zsh", None),
+            unasked,
+            &stateless
+        ));
+        assert!(runs_a_program(
+            false,
+            program("vim", None),
+            unasked,
+            &stateless
+        ));
+        assert!(runs_a_program(
+            false,
+            program("node", Some("claude")),
+            unasked,
+            &stateless
+        ));
+        assert!(runs_a_program(
+            false,
+            program("bash", Some("build.sh")),
+            unasked,
+            &stateless
+        ));
+        // Its program ended: nothing left to lose.
+        assert!(!runs_a_program(
+            true,
+            program("vim", None),
+            unasked,
+            &stateless
+        ));
+        // Not known: as closing the pane would ask. A page closes unasked.
+        assert!(!runs_a_program(false, None, || true, &stateless));
+        assert!(runs_a_program(false, None, || false, &stateless));
+        // The list is the configured one.
+        let custom = vec!["vim".to_string()];
+        assert!(!runs_a_program(
+            false,
+            program("vim", None),
+            unasked,
+            &custom
+        ));
+        assert!(runs_a_program(
+            false,
+            program("zsh", None),
+            unasked,
+            &custom
+        ));
+    }
 
     /// Ops dropped while a connection comes up schedule one restore at once,
     /// then at most one a second, however many rounds of drops there are; and

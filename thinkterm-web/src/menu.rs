@@ -21,6 +21,10 @@ pub struct MenuItem {
     pub enabled: bool,
     pub checked: bool,
     pub submenu: Vec<MenuItem>,
+    /// What the row's action ends, when that is a program still at work (a
+    /// thread's, deleted): the display layer asks, saying so, before it
+    /// hands the id in.
+    pub asks: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,23 +37,64 @@ pub enum Kind {
 
 impl MenuItem {
     fn item(action: MenuAction, label: String, icon: Option<&'static str>) -> Self {
-        Self { id: action.id(), label, icon, kind: Kind::Item, enabled: true, checked: false, submenu: Vec::new() }
+        Self {
+            id: action.id(),
+            label,
+            icon,
+            kind: Kind::Item,
+            enabled: true,
+            checked: false,
+            submenu: Vec::new(),
+            asks: None,
+        }
     }
 
     fn submenu(label: String, icon: Option<&'static str>, items: Vec<MenuItem>) -> Self {
-        Self { id: String::new(), label, icon, kind: Kind::Item, enabled: true, checked: false, submenu: items }
+        Self {
+            id: String::new(),
+            label,
+            icon,
+            kind: Kind::Item,
+            enabled: true,
+            checked: false,
+            submenu: items,
+            asks: None,
+        }
     }
 
     fn header(label: String) -> Self {
-        Self { id: String::new(), label, icon: None, kind: Kind::Header, enabled: false, checked: false, submenu: Vec::new() }
+        Self {
+            id: String::new(),
+            label,
+            icon: None,
+            kind: Kind::Header,
+            enabled: false,
+            checked: false,
+            submenu: Vec::new(),
+            asks: None,
+        }
     }
 
     fn separator() -> Self {
-        Self { id: String::new(), label: String::new(), icon: None, kind: Kind::Separator, enabled: false, checked: false, submenu: Vec::new() }
+        Self {
+            id: String::new(),
+            label: String::new(),
+            icon: None,
+            kind: Kind::Separator,
+            enabled: false,
+            checked: false,
+            submenu: Vec::new(),
+            asks: None,
+        }
     }
 
     fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
+        self
+    }
+
+    fn asks(mut self, why: Option<String>) -> Self {
+        self.asks = why;
         self
     }
 }
@@ -69,7 +114,8 @@ pub enum MenuAction {
     Zoom(PaneId),
     Pin(String, bool),
     RenameThread(String),
-    DeleteThread(String),
+    /// The thread, and whether its row asked first (`MenuItem::asks`).
+    DeleteThread(String, bool),
     MarkUnread(String),
     RenameProject(String),
     NewThread(String),
@@ -116,7 +162,8 @@ impl MenuAction {
             MenuAction::Pin(id, true) => format!("pin:{id}"),
             MenuAction::Pin(id, false) => format!("unpin:{id}"),
             MenuAction::RenameThread(id) => format!("rename-thread:{id}"),
-            MenuAction::DeleteThread(id) => format!("delete-thread:{id}"),
+            MenuAction::DeleteThread(id, false) => format!("delete-thread:{id}"),
+            MenuAction::DeleteThread(id, true) => format!("delete-thread:{id}:asked"),
             MenuAction::MarkUnread(id) => format!("unread:{id}"),
             MenuAction::RenameProject(id) => format!("rename-project:{id}"),
             MenuAction::NewThread(id) => format!("new-thread:{id}"),
@@ -165,7 +212,14 @@ impl MenuAction {
             "pin" => MenuAction::Pin(text(arg)?, true),
             "unpin" => MenuAction::Pin(text(arg)?, false),
             "rename-thread" => MenuAction::RenameThread(text(arg)?),
-            "delete-thread" => MenuAction::DeleteThread(text(arg)?),
+            "delete-thread" => MenuAction::DeleteThread(
+                text(arg)?,
+                match rest {
+                    None => false,
+                    Some("asked") => true,
+                    Some(_) => return None,
+                },
+            ),
             "unread" => MenuAction::MarkUnread(text(arg)?),
             "rename-project" => MenuAction::RenameProject(text(arg)?),
             "new-thread" => MenuAction::NewThread(text(arg)?),
@@ -239,8 +293,9 @@ pub fn for_tab(tab: TabId, index: usize, count: usize, active_pane: PaneId) -> V
 }
 
 /// A thread row's menu (`workspace_thread_context_menu_items`, the
-/// non-ref branch): pin, rename, delete, mark unread.
-pub fn for_thread(thread: &ThreadRow) -> Vec<MenuItem> {
+/// non-ref branch): pin, rename, delete, mark unread. Delete asks first
+/// when the thread `runs_a_program` (`App::thread_runs_a_program`).
+pub fn for_thread(thread: &ThreadRow, runs_a_program: bool) -> Vec<MenuItem> {
     let id = &thread.id;
     vec![
         if thread.pinned {
@@ -248,9 +303,22 @@ pub fn for_thread(thread: &ThreadRow) -> Vec<MenuItem> {
         } else {
             MenuItem::item(MenuAction::Pin(id.clone(), true), tr("menu-pin-thread"), Some("pin"))
         },
-        MenuItem::item(MenuAction::RenameThread(id.clone()), tr("menu-rename-thread"), Some("pencil")),
-        MenuItem::item(MenuAction::DeleteThread(id.clone()), tr("menu-delete-thread"), Some("trash-2")),
-        MenuItem::item(MenuAction::MarkUnread(id.clone()), tr("menu-mark-unread"), Some("mail")),
+        MenuItem::item(
+            MenuAction::RenameThread(id.clone()),
+            tr("menu-rename-thread"),
+            Some("pencil"),
+        ),
+        MenuItem::item(
+            MenuAction::DeleteThread(id.clone(), runs_a_program),
+            tr("menu-delete-thread"),
+            Some("trash-2"),
+        )
+        .asks(runs_a_program.then(|| tr("menu-delete-thread-explain"))),
+        MenuItem::item(
+            MenuAction::MarkUnread(id.clone()),
+            tr("menu-mark-unread"),
+            Some("mail"),
+        ),
     ]
 }
 
@@ -392,7 +460,8 @@ mod tests {
             MenuAction::Pin("thread-a".into(), true),
             MenuAction::Pin("thread-a".into(), false),
             MenuAction::RenameThread("thread-a".into()),
-            MenuAction::DeleteThread("thread-a".into()),
+            MenuAction::DeleteThread("thread-a".into(), false),
+            MenuAction::DeleteThread("thread-a".into(), true),
             MenuAction::MarkUnread("thread-a".into()),
             MenuAction::RenameProject("project-b".into()),
             MenuAction::NewThread("project-b".into()),
@@ -471,8 +540,31 @@ mod tests {
             agent: false,
             chat: None,
         };
-        assert_eq!(labels(&for_thread(&row)), ["Unpin Thread", "Rename Thread…", "Delete Thread", "Mark as Unread"]);
-        assert_eq!(for_thread(&row)[0].id, "unpin:t1");
+        assert_eq!(
+            labels(&for_thread(&row, false)),
+            [
+                "Unpin Thread",
+                "Rename Thread…",
+                "Delete Thread",
+                "Mark as Unread"
+            ]
+        );
+        assert_eq!(for_thread(&row, false)[0].id, "unpin:t1");
+        // Delete asks only while a program is at work in the thread.
+        let asking = |runs: bool| {
+            for_thread(&row, runs)
+                .into_iter()
+                .filter_map(|item| Some((item.id, item.asks?)))
+                .collect::<Vec<_>>()
+        };
+        assert!(asking(false).is_empty());
+        assert_eq!(
+            asking(true),
+            [(
+                "delete-thread:t1:asked".to_string(),
+                "All running programs in this thread will end.".to_string()
+            )]
+        );
         assert_eq!(
             labels(&for_project("p1", 0)),
             ["Rename Project…", "New Thread", "Collapse / Expand Threads", "—", "Archive Project", "Remove Project"]

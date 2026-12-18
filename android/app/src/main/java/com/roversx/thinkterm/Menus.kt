@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -37,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -302,6 +304,8 @@ fun AppContextMenu(
 ) {
     var items by remember(kind, id) { mutableStateOf<List<MenuItem>>(emptyList()) }
     var stack by remember(kind, id) { mutableStateOf<List<MenuItem>>(emptyList()) }
+    // A row that `asks`, chosen: asked about once the menu has closed.
+    var asking by remember(kind, id) { mutableStateOf<MenuItem?>(null) }
     // Built afresh, at its top level, each time it opens; left as it is
     // while it closes, so the closing menu keeps its shape.
     val built = remember(kind, id) { BooleanArray(1) }
@@ -335,11 +339,35 @@ fun AppContextMenu(
         val marks = level.any { it.icon == "check" }
         for (item in level) {
             MenuRow(if (marks) item.copy(icon = null) else item, choice, onOpen = { stack = stack + it }) {
-                model.menuAction(item.id)
+                if (item.asks != null) asking = item else model.menuAction(item.id)
                 onDismiss()
             }
         }
     }
+    asking?.let { row -> AskBeforeMenuAction(model, row, onDone = { asking = null }) }
+}
+
+/// The question a row that `asks` puts before it acts: a thread deleted
+/// while a program is at work in it ends that program, as iOS asks too.
+@Composable
+private fun AskBeforeMenuAction(model: TerminalModel, row: MenuItem, onDone: () -> Unit) {
+    // `delete-thread:<id>:asked`: the thread is the id's second part.
+    val thread = row.id.removePrefix("delete-thread:").takeIf { it != row.id }?.substringBefore(':')
+    val name = thread?.let { id ->
+        model.tree?.spaces.orEmpty().flatMap { it.projects }.flatMap { it.threads }.firstOrNull { it.id == id }?.name
+    }
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text(if (thread != null) tr("thread.delete.title", name ?: "") else row.label) },
+        text = { Text(if (thread != null) tr("thread.delete.body") else row.asks.orEmpty()) },
+        confirmButton = {
+            TextButton(onClick = {
+                onDone()
+                model.menuAction(row.id)
+            }) { Text(tr("delete"), color = Color(0xFFFF453A)) }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text(tr("cancel")) } },
+    )
 }
 
 @Composable

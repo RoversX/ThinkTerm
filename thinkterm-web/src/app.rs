@@ -363,6 +363,46 @@ const RECONNECT_STABLE_MS: f64 = 5_000.0;
 /// How long the close button waits for its second press.
 const CLOSE_CONFIRM_MS: f64 = 3_000.0;
 
+/// Whether a menu's Delete Thread goes ahead: when its row asked first
+/// (`asked`, carried in the row's id), or when no program is at work in
+/// the thread now. A program started after a menu that did not ask ends
+/// only once asked about.
+fn delete_goes_ahead(asked: bool, runs_a_program: impl FnOnce() -> bool) -> bool {
+    asked || !runs_a_program()
+}
+
+/// A press of a thread's delete button that asks: whether it is the second,
+/// on the same thread within `CLOSE_CONFIRM_MS` of the first, and the thread
+/// is to go. Any other press arms the button for its second.
+fn confirm_thread_delete(pending: &mut Option<(String, f64)>, id: &str, now: f64) -> bool {
+    if pending
+        .as_ref()
+        .is_some_and(|(armed, since)| armed == id && now - since < CLOSE_CONFIRM_MS)
+    {
+        *pending = None;
+        true
+    } else {
+        *pending = Some((id.to_string(), now));
+        false
+    }
+}
+
+/// Whether one of `panes` leads a program at work: something other than a
+/// shell at its prompt (`STATELESS_PROGRAMS`). A pane whose program is not
+/// known counts as one, but for a page, which runs none. The built-in list,
+/// not the server's `skip_close_confirmation_for_processes_named`, which no
+/// client is told.
+fn panes_run_a_program(
+    panes: &[PaneId],
+    programs: &std::collections::HashMap<PaneId, thinkterm_proto::ForegroundProgram>,
+    is_page: impl Fn(PaneId) -> bool,
+) -> bool {
+    panes.iter().any(|pane| match programs.get(pane) {
+        Some(program) => !program.is_idle(thinkterm_proto::program::STATELESS_PROGRAMS),
+        None => !is_page(*pane),
+    })
+}
+
 pub struct Setup<P: Platform, L: Link> {
     pub platform: Rc<P>,
     pub link: L,
@@ -4706,6 +4746,15 @@ impl<P: Platform, L: Link> App<P, L> {
             .unwrap_or_default()
     }
 
+    /// Whether deleting thread `id` would end a program at work in one of
+    /// its panes (`panes_run_a_program`): then it is asked first.
+    fn thread_runs_a_program(inner: &Inner<P, L>, id: &str) -> bool {
+        let pages = inner.layout.as_ref().map(|listed| &listed.pane_pages);
+        panes_run_a_program(&Self::thread_panes(inner, id), &inner.programs, |pane| {
+            pages.is_some_and(|pages| pages.contains_key(&pane))
+        })
+    }
+
     fn kill_panes(self: &Rc<Self>, panes: Vec<PaneId>) {
         for pane_id in panes {
             self.act("web-act-close-pane", Pdu::KillPane(codec::KillPane { pane_id }), |_, _| {});
@@ -4780,16 +4829,35 @@ impl<P: Platform, L: Link> App<P, L> {
                 self.mutate(crate::tree::set_pinned(&id, on, self.now_secs()), |_| {});
             }
             SideClick::Delete(id) => {
-                // On the first press, as the desktop's menu item is: no
-                // second press to confirm.
+                // At once when only shells wait at their prompts in the
+                // thread; with a program at work, on the second press.
                 let confirmed = {
-                    self.inner.borrow_mut().deleting = None;
-                    true
+                    let inner = &mut *self.inner.borrow_mut();
+                    if Self::thread_runs_a_program(inner, &id) {
+                        let now = inner.platform.monotonic_ms();
+                        let confirmed = confirm_thread_delete(&mut inner.deleting, &id, now);
+                        Self::notify(inner);
+                        confirmed
+                    } else {
+                        inner.deleting = None;
+                        true
+                    }
                 };
                 if confirmed {
                     let panes = Self::thread_panes(&self.inner.borrow(), &id);
                     self.kill_panes(panes);
                     self.mutate(crate::tree::delete_thread(&id), |_| {});
+                } else {
+                    // Back to a plain button when the moment passes.
+                    let weak = Rc::downgrade(self);
+                    self.platform.set_timeout(
+                        CLOSE_CONFIRM_MS + 50.0,
+                        Box::new(move || {
+                            if let Some(app) = weak.upgrade() {
+                                Self::notify(&app.inner.borrow());
+                            }
+                        }),
+                    );
                 }
             }
             SideClick::Archive(id) => {
@@ -5781,11 +5849,20 @@ impl<P: Platform, L: Link> App<P, L> {
                 let index = tabs.iter().position(|t| t.tab_id == tab)?;
                 Some(menu::for_tab(tab, index, tabs.len(), tabs[index].target))
             }),
-            "thread" => Self::side_rows(&inner).into_iter().find_map(|row| match row {
-                crate::tree::Row::Thread(t) if t.id == id => Some(menu::for_thread(&t)),
-                _ => None,
-            }),
-            "project" => Some(menu::for_project(id, inner.tree.live_panes_of_project(id).len())).map(|items| {
+            "thread" => Self::side_rows(&inner)
+                .into_iter()
+                .find_map(|row| match row {
+                    crate::tree::Row::Thread(t) if t.id == id => Some(menu::for_thread(
+                        &t,
+                        Self::thread_runs_a_program(&inner, id),
+                    )),
+                    _ => None,
+                }),
+            "project" => Some(menu::for_project(
+                id,
+                inner.tree.live_panes_of_project(id).len(),
+            ))
+            .map(|items| {
                 if inner.platform.is_mobile() {
                     // The phone's sidebar folds on its own; the core's
                     // fold would only hide the threads from the overview.
@@ -7875,12 +7952,23 @@ impl<P: Platform, L: Link> App<P, L> {
             MenuAction::Zoom(pane) => self.toggle_zoom(Some(pane)),
             MenuAction::Pin(id, on) => self.on_side_click(SideClick::Pin(id, on)),
             MenuAction::RenameThread(id) => self.on_side_click(SideClick::RenameThread(id)),
-            MenuAction::DeleteThread(id) => {
-                // The desktop's menu deletes at once; the two presses are
-                // the sidebar button's.
-                let panes = Self::thread_panes(&self.inner.borrow(), &id);
-                self.kill_panes(panes);
-                self.mutate(crate::tree::delete_thread(&id), |_| {});
+            MenuAction::DeleteThread(id, asked) => {
+                // At once: a row that `asks` was asked about by the display
+                // layer before its id came in. One that did not ask, in a
+                // thread where a program has started since its menu was
+                // built, ends nothing unasked: the menu, opened again, asks,
+                // and a remark says so.
+                let goes = delete_goes_ahead(asked, || {
+                    Self::thread_runs_a_program(&self.inner.borrow(), &id)
+                });
+                if !goes {
+                    outcome.handled = false;
+                    Self::set_status(&self.inner.borrow(), &tr("menu-delete-thread-started"));
+                } else {
+                    let panes = Self::thread_panes(&self.inner.borrow(), &id);
+                    self.kill_panes(panes);
+                    self.mutate(crate::tree::delete_thread(&id), |_| {});
+                }
             }
             MenuAction::MarkUnread(id) => self.mutate(crate::tree::set_unread(&id, true), |_| {}),
             MenuAction::RenameProject(id) => self.on_side_click(SideClick::RenameProject(id)),
@@ -9567,7 +9655,72 @@ pub fn grid_for(w: u32, h: u32, cell_w: u32, cell_h: u32) -> Option<(usize, usiz
 
 #[cfg(test)]
 mod tests {
-    use super::grid_for;
+    use super::{confirm_thread_delete, grid_for, panes_run_a_program, CLOSE_CONFIRM_MS};
+
+    #[test]
+    fn a_thread_delete_that_asks_goes_on_the_second_press_on_it() {
+        let mut pending = None;
+        assert!(!confirm_thread_delete(&mut pending, "first", 0.0));
+        // Another thread's press arms that one instead.
+        assert!(!confirm_thread_delete(&mut pending, "second", 100.0));
+        assert!(confirm_thread_delete(&mut pending, "second", 200.0));
+        assert!(pending.is_none());
+        // Too late: it arms again.
+        assert!(!confirm_thread_delete(&mut pending, "third", 0.0));
+        assert!(!confirm_thread_delete(
+            &mut pending,
+            "third",
+            CLOSE_CONFIRM_MS
+        ));
+        assert!(confirm_thread_delete(
+            &mut pending,
+            "third",
+            CLOSE_CONFIRM_MS + 100.0
+        ));
+    }
+
+    #[test]
+    fn a_menus_delete_that_did_not_ask_ends_no_program_started_since() {
+        // The row asked, or nothing is at work: it goes.
+        assert!(super::delete_goes_ahead(true, || true));
+        assert!(super::delete_goes_ahead(false, || false));
+        // A program started after a menu that did not ask: it stays.
+        assert!(!super::delete_goes_ahead(false, || true));
+        // What the row said is in its id.
+        use crate::menu::MenuAction;
+        assert_eq!(
+            MenuAction::parse("delete-thread:t1"),
+            Some(MenuAction::DeleteThread("t1".into(), false))
+        );
+        assert_eq!(
+            MenuAction::parse("delete-thread:t1:asked"),
+            Some(MenuAction::DeleteThread("t1".into(), true))
+        );
+    }
+
+    #[test]
+    fn only_a_program_at_work_makes_a_thread_delete_ask() {
+        use thinkterm_proto::ForegroundProgram;
+        let program = |executable: &str, runs: Option<&str>| ForegroundProgram {
+            executable: executable.to_string(),
+            runs: runs.map(str::to_string),
+            task: None,
+        };
+        let programs = std::collections::HashMap::from([
+            (1, program("zsh", None)),
+            (2, program("bash", None)),
+            (3, program("node", Some("claude"))),
+            (4, program("bash", Some("build.sh"))),
+        ]);
+        let no_pages = |_| false;
+        assert!(!panes_run_a_program(&[], &programs, no_pages));
+        assert!(!panes_run_a_program(&[1, 2], &programs, no_pages));
+        assert!(panes_run_a_program(&[1, 3], &programs, no_pages));
+        assert!(panes_run_a_program(&[4], &programs, no_pages));
+        // Not known: asked about, but for a page.
+        assert!(panes_run_a_program(&[1, 9], &programs, no_pages));
+        assert!(!panes_run_a_program(&[1, 9], &programs, |pane| pane == 9));
+    }
 
     #[test]
     fn a_tap_opens_a_web_address_whichever_row_of_its_wrap_it_is_on() {

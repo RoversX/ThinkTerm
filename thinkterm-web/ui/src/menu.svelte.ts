@@ -53,6 +53,7 @@ export function openMenu(kind: string, id: string, clientX: number, clientY: num
   }
   // Nothing to offer is not an empty menu: the page shows none at all.
   if (!Array.isArray(items) || items.length === 0) return;
+  items = askFirst(items);
   // The Space menu lists every machine's Spaces, as the desktop's does.
   if (kind === 'space') items = spaceMenu(items);
   menu.items = items;
@@ -63,6 +64,33 @@ export function openMenu(kind: string, id: string, clientX: number, clientY: num
   menu.y = clientY;
   menu.path = [];
   menu.selected = -1;
+}
+
+/** Each row that asks (`asks`) as a submenu that says what it ends, over
+    the row itself to run: the shape of the project menu's Archive Project…
+    while panes are open. */
+function askFirst(items: MenuItem[]): MenuItem[] {
+  return items.map((item) => {
+    const submenu = askFirst(item.submenu ?? []);
+    if (!item.asks || item.kind !== 'item' || submenu.length > 0) return { ...item, submenu };
+    const why: MenuItem = {
+      id: '',
+      label: item.asks,
+      icon: null,
+      kind: 'header',
+      enabled: false,
+      checked: false,
+      submenu: [],
+      asks: null,
+    };
+    return {
+      ...item,
+      id: '',
+      label: `${item.label}…`,
+      asks: null,
+      submenu: [why, { ...item, asks: null }],
+    };
+  });
 }
 
 /** Close the whole thing; the keyboard goes back to the terminal. */

@@ -869,6 +869,15 @@ pub(crate) enum ContextMenuApplicationAction {
     /// Answer to "this paste could run commands, paste anyway?": the pane
     /// and the text to paste into it, or `None` to leave it.
     ResolvePaste(Option<(PaneId, String)>),
+    /// Answer to "delete this thread, ending the programs at work in it?":
+    /// the thread, with the page it was asked from to close, or `None` to
+    /// leave it.
+    ResolveThreadDelete(
+        Option<(
+            crate::workspace_threads::WorkspaceThreadId,
+            Option<ContentViewId>,
+        )>,
+    ),
 }
 
 /// The scrollbar track a thumb, or the space above or below it, belongs
@@ -13404,7 +13413,12 @@ impl TermWindow {
                 }
             }
             DeleteWorkspaceThread(thread_id) => {
-                self.end_workspace_thread(thread_id, window.as_ref().map(|w| w as &dyn WindowOps));
+                self.delete_workspace_thread(
+                    thread_id,
+                    window.as_ref().map(|w| w as &dyn WindowOps),
+                    None,
+                    None,
+                );
             }
             MarkWorkspaceThreadUnread(thread_id) => {
                 crate::workspace_threads::mark_thread_unread(thread_id);

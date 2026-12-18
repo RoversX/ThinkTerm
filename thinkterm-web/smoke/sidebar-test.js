@@ -61,7 +61,19 @@ const sh = (cmd) => execSync(cmd, { encoding: "utf8" });
   await click(`[data-action=pin][data-thread="${second.id}"]`);
   await until("pinned", async () => { const r = await rows(); const i = r.findIndex((x) => x.kind === "pinned"); const t = r.find((x) => x.kind === "thread" && x.id === second.id); return i >= 0 && t && t.pinned && r.indexOf(t) > i; });
   const before = list().length;
-  // One press deletes, as the desktop's menu item does.
+  // At a shell's prompt one press deletes, as the desktop's does; a
+  // thread at work asks first (menus-test.js), and so does one whose shell
+  // the server has not reported yet: its menu says when it is known.
+  const deleteRow = async () => {
+    const at = await ev(`(() => { const r = document.querySelector('.row.thread[data-thread="${second.id}"]').getBoundingClientRect(); return [Math.round(r.left + 24), Math.round(r.top + r.height / 2)]; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x: at[0], y: at[1], button: "right", buttons: type === "mousePressed" ? 2 : 0, clickCount: 1 }, s);
+    await until("the thread's menu", () => ev("!!document.getElementById('menu')"));
+    const label = await ev("Array.from(document.querySelectorAll('.menu .mi .lb')).map((e) => e.textContent).find((l) => l.startsWith('Delete Thread'))");
+    for (const type of ["rawKeyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 }, s);
+    await until("the menu is gone", async () => !(await ev("!!document.getElementById('menu')")));
+    return label;
+  };
+  await until("its shell reported", async () => (await deleteRow()) === "Delete Thread" || (await sleep(300), false), 20000);
   await click(`[data-action=delete][data-thread="${second.id}"]`);
   await until("deleted", async () => !(await threads()).some((t) => t.id === second.id), 15000);
   await until("its pane is gone", () => list().length < before, 15000);

@@ -245,6 +245,9 @@ data class MenuItem(
     val enabled: Boolean,
     val checked: Boolean,
     val submenu: List<MenuItem>,
+    /// What the row's action ends, when that is a program still at work (a
+    /// thread with one, deleted): it is asked first. Null otherwise.
+    val asks: String? = null,
 ) {
     /// Separators and headers share an empty id; rows need a stable one.
     val rowId: String get() = if (id.isEmpty()) "$kind:$label" else id
@@ -525,6 +528,7 @@ object Views {
         enabled = o.optBoolean("enabled", true),
         checked = o.optBoolean("checked"),
         submenu = o.optJSONArray("submenu").map { menuItem(it) },
+        asks = o.takeIf { it.has("asks") && !it.isNull("asks") }?.optString("asks"),
     )
 
     fun menuOutcome(json: String): MenuOutcome? {

@@ -1,8 +1,9 @@
 // The context menus end to end, against a throwaway server: a right-click
 // on the canvas offers the pane's list and its Split Right really splits,
 // a right-click on a thread row offers the thread's and its Pin really
-// pins, a right-click on a capsule offers the tab's, and Escape closes the
-// menu and hands the keyboard back to the terminal.
+// pins, a right-click on a capsule offers the tab's, Escape closes the
+// menu and hands the keyboard back to the terminal, and deleting a thread
+// asks first only while a program is at work in it.
 //   node menus-test.js <url> <cli prefix> <out.png>
 const { spawn, execSync } = require("child_process");
 const http = require("http"); const fs = require("fs"); const os = require("os");
@@ -111,6 +112,80 @@ const sh = (cmd) => execSync(cmd, { encoding: "utf8" });
     return header >= 0 && t && t.pinned && r.indexOf(t) > header;
   });
   out.pin = "ok";
+
+  // --- (e) Deleting a thread asks only while a program is at work in it:
+  // at a shell's prompt the row deletes at once; with `top` running the row
+  // opens a panel that says what ends, and the sidebar's x wants a second
+  // press.
+  const headers = () => ev("Array.from(document.querySelectorAll('.menu .mh')).map((e) => e.textContent)");
+  const closeMenu = async () => {
+    for (let i = 0; i < 3 && (await open()); i++) await key("Escape", "Escape", 27);
+    await until("the menu is gone", async () => !(await open()));
+  };
+  const deleteRow = async (thread) => {
+    await rightClickOn(`.row.thread[data-thread="${thread}"]`);
+    await until("the thread's menu", open);
+    return (await labels()).find((l) => l.startsWith("Delete Thread"));
+  };
+  const clickRow = (label) => ev(`(() => { const el = Array.from(document.querySelectorAll('.menu .mi')).filter((e) => e.querySelector('.lb')?.textContent === ${JSON.stringify(label)}).pop(); if (!el) return false; el.click(); return true; })()`);
+  const paneOf = (thread) => list().find((p) => p.thread_id === thread);
+  // The menu's delete row, reopened until it reads `label`; left open.
+  const rowReads = (thread, label) => until(`the delete row to read ${label}`, async () => {
+    if ((await deleteRow(thread)) === label) return true;
+    await closeMenu();
+    await sleep(300);
+    return false;
+  }, 20000);
+  // Until the server has said what a pane runs, its thread asks too: the
+  // shell is reported once it has printed its prompt.
+  await rowReads(thread.id, "Delete Thread");
+  await closeMenu();
+  await click("[data-action=new-thread]");
+  const other = await until("a second thread", async () => (await threads()).find((t) => t.id !== thread.id), 15000);
+  const makeBusy = async (thread) => {
+    const pane = await until("the thread's pane", () => paneOf(thread), 15000);
+    sh(`${cli} send-text --pane-id ${pane.pane_id} --no-paste "$(printf 'top\\r')"`);
+    await rowReads(thread, "Delete Thread…");
+    await closeMenu();
+  };
+  await makeBusy(thread.id);
+  await makeBusy(other.id);
+
+  // The menu: its row opens what it ends, and only the row in there deletes.
+  await deleteRow(thread.id);
+  if (!(await clickRow("Delete Thread…"))) fail("no Delete Thread… row");
+  await until("the question", async () => (await headers()).includes("All running programs in this thread will end."));
+  if (!(await threads()).some((t) => t.id === thread.id)) fail("opening the question deleted the thread");
+  await closeMenu();
+  await sleep(500);
+  if (!(await threads()).some((t) => t.id === thread.id) || !paneOf(thread.id)) fail("leaving the question deleted the thread");
+  await deleteRow(thread.id);
+  await clickRow("Delete Thread…");
+  await until("the question", async () => (await headers()).length > 0);
+  if (!(await clickRow("Delete Thread"))) fail("no Delete Thread row in the question");
+  await until("deleted from the menu", async () => !(await threads()).some((t) => t.id === thread.id), 15000);
+  await until("its pane is gone", () => !paneOf(thread.id), 15000);
+  out.delete_menu = "ok";
+
+  // The sidebar's x: the first press says what it waits for, the second deletes.
+  // The second press counts within the x's wait (CLOSE_CONFIRM_MS, 3 s)
+  // of the first. A round too slow to press again in time is pressed
+  // again from the start: a late press arms the x anew.
+  const x = `[data-action=delete][data-thread="${other.id}"]`;
+  for (let round = 0; ; round++) {
+    const armedAt = Date.now();
+    await click(x);
+    await until("the x waits", async () => (await threads()).find((t) => t.id === other.id)?.deleting);
+    out.delete_x_label = await ev(`document.querySelector(${JSON.stringify(x)})?.textContent`);
+    await sleep(300);
+    if (!(await threads()).some((t) => t.id === other.id) || !paneOf(other.id)) fail("one press deleted a thread at work");
+    if (Date.now() - armedAt < 2000) break;
+    if (round === 2) fail("the x could not be pressed twice within its wait");
+  }
+  await click(x);
+  await until("deleted by the second press", async () => !(await threads()).some((t) => t.id === other.id), 15000);
+  await until("its pane is gone", () => !paneOf(other.id), 15000);
+  out.delete_x = "ok";
 
   const shot = await send("Page.captureScreenshot", { format: "png" }, s); fs.writeFileSync(outPng, Buffer.from(shot.data, "base64"));
   out.logs = logs.filter((l) => !/^\s*$/.test(l) && !/INFO/.test(l)).slice(-6);

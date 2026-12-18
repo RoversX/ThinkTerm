@@ -2202,21 +2202,10 @@ fn default_tiling_desktop_environments() -> Vec<String> {
 }
 
 fn default_stateless_process_list() -> Vec<String> {
-    [
-        "bash",
-        "sh",
-        "zsh",
-        "fish",
-        "tmux",
-        "nu",
-        "nu.exe",
-        "cmd.exe",
-        "pwsh.exe",
-        "powershell.exe",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    thinkterm_proto::program::STATELESS_PROGRAMS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn default_status_update_interval() -> u64 {

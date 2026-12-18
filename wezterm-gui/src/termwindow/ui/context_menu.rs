@@ -662,6 +662,18 @@ impl crate::TermWindow {
                     self.paste_confirmed(pane_id, &text);
                 }
             }
+            crate::termwindow::ContextMenuApplicationAction::ResolveThreadDelete(delete) => {
+                if let Some((thread_id, close_view)) = delete {
+                    if let Some(view) = close_view {
+                        self.close_content_view_by_id(view);
+                    }
+                    let window = self.window.clone();
+                    self.end_workspace_thread(
+                        &thread_id,
+                        window.as_ref().map(|w| w as &dyn WindowOps),
+                    );
+                }
+            }
             crate::termwindow::ContextMenuApplicationAction::CopyRemotePreviewSelection => {
                 self.copy_right_sidebar_selected_file_preview_text();
             }

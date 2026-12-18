@@ -383,6 +383,9 @@ struct MenuItem: Decodable, Hashable, Identifiable {
     var enabled: Bool
     var checked: Bool
     var submenu: [MenuItem]
+    /// What the row's action ends, when that is a program still at work
+    /// (a thread with one, deleted): it is asked first. Nil otherwise.
+    var asks: String?
 
     /// Separators and headers share an empty id; rows need a stable one.
     var rowId: String { id.isEmpty ? kind + ":" + label : id }

@@ -104,7 +104,34 @@ impl ForegroundProgram {
             && self.runs.as_deref().is_none_or(is_program_name)
             && self.task.as_ref().is_none_or(TaskReading::within_budget)
     }
+
+    /// Whether the terminal can end without asking: one of `stateless`
+    /// (`STATELESS_PROGRAMS`, say) waits at its prompt, running nothing.
+    /// Only the foreground is known here: a shell whose jobs are stopped
+    /// (vim after Ctrl+Z) or in the background (`cmd &`) counts as idle.
+    pub fn is_idle<S: AsRef<str>>(&self, stateless: &[S]) -> bool {
+        self.runs.is_none()
+            && stateless
+                .iter()
+                .any(|name| name.as_ref() == self.executable)
+    }
 }
+
+/// Programs a terminal can end under without anything being lost: shells,
+/// and tmux, whose sessions outlive it. The desktop's
+/// `skip_close_confirmation_for_processes_named` starts as this list.
+pub const STATELESS_PROGRAMS: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "fish",
+    "tmux",
+    "nu",
+    "nu.exe",
+    "cmd.exe",
+    "pwsh.exe",
+    "powershell.exe",
+];
 
 fn is_program_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_PROGRAM_NAME_BYTES && !name.contains(['/', '\\', '\0'])
@@ -131,6 +158,27 @@ mod tests {
             reading.id = id;
             assert!(!reading.within_budget());
         }
+    }
+
+    #[test]
+    fn only_a_shell_at_its_prompt_is_idle() {
+        let program = |executable: &str, runs: Option<&str>| ForegroundProgram {
+            executable: executable.to_string(),
+            runs: runs.map(str::to_string),
+            task: None,
+        };
+        assert!(program("zsh", None).is_idle(STATELESS_PROGRAMS));
+        assert!(program("pwsh.exe", None).is_idle(STATELESS_PROGRAMS));
+        assert!(program("tmux", None).is_idle(STATELESS_PROGRAMS));
+        // A shell running a script is at work.
+        assert!(!program("bash", Some("deploy.sh")).is_idle(STATELESS_PROGRAMS));
+        assert!(!program("vim", None).is_idle(STATELESS_PROGRAMS));
+        assert!(!program("node", Some("claude")).is_idle(STATELESS_PROGRAMS));
+        // Names are matched whole, as configured.
+        assert!(!program("zsh5", None).is_idle(STATELESS_PROGRAMS));
+        assert!(!program("ZSH", None).is_idle(STATELESS_PROGRAMS));
+        assert!(program("vim", None).is_idle(&["vim".to_string()]));
+        assert!(!program("zsh", None).is_idle::<&str>(&[]));
     }
 
     #[test]

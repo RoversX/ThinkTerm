@@ -172,6 +172,10 @@ body[data-side=off]:not([data-mobile]) #side .list { top: var(--tabs); }
 #side .act { width: 24px; height: 24px; border-radius: 8px; transition: var(--fade); }
 #side .act svg { width: 14px; height: 14px; }
 #side .act:hover { background: var(--btn-hover); border-color: transparent; color: var(--text); }
+/* A thread's delete waiting for its second press says so, and stays in view
+   once the pointer leaves the row. */
+#side .row.thread:has(.act.danger) .hov { display: inline-flex; }
+#side .act.danger, #side .act.danger:hover, body[data-mobile] #side .act.danger { width: auto; padding: 0 6px; font-size: 11px; color: var(--danger); }
 /* The desktop's round buttons: the bell, the new project, a project's plus.
    All three measure 60x60 device px at 2x. */
 #side .act.round { width: 29px; height: 29px; border-radius: 999px; border: 1px solid var(--btn-border); background: var(--btn); color: var(--text); flex: none; }

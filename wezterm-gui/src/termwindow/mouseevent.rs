@@ -123,6 +123,44 @@ fn tr_with_name(id: &'static str, name: &str) -> String {
     crate::i18n::tr_args(id, &args)
 }
 
+/// The question Delete Thread asks of a thread with a program at work: the
+/// thread named and what deleting it ends, over `delete` and `cancel`.
+fn thread_delete_confirmation(
+    thread_name: &str,
+    delete: ContextMenuItem,
+    cancel: ContextMenuItem,
+) -> Vec<ContextMenuItem> {
+    vec![
+        ContextMenuItem::section_header(tr_with_name("menu-delete-thread-title", thread_name)),
+        ContextMenuItem::section_header(crate::i18n::tr("menu-delete-thread-explain")),
+        delete,
+        cancel,
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn deleting_a_busy_thread_names_it_and_what_ends() {
+    let menu = crate::i18n::in_english(|| {
+        thread_delete_confirmation(
+            "Example thread",
+            ContextMenuItem::application_item("Delete Thread", 11),
+            ContextMenuItem::application_item("Cancel", 10),
+        )
+    });
+    assert!(matches!(
+        &menu[0],
+        ContextMenuItem::SectionHeader { label } if label.contains("Example thread")
+    ));
+    assert!(matches!(
+        &menu[1],
+        ContextMenuItem::SectionHeader { label } if label.contains("running programs")
+    ));
+    assert!(matches!(&menu[2], ContextMenuItem::Item { label, .. } if label == "Delete Thread"));
+    assert!(matches!(&menu[3], ContextMenuItem::Item { label, .. } if label == "Cancel"));
+    assert_eq!(menu.len(), 4);
+}
+
 /// The entries that get rid of the active Space.
 ///
 /// A remote Space has up to three of them and each one wants the Space named to
@@ -6432,7 +6470,12 @@ impl super::TermWindow {
                         context.invalidate();
                     }
                 } else {
-                    self.end_workspace_thread(&thread_id, Some(context));
+                    self.delete_workspace_thread(
+                        &thread_id,
+                        Some(context),
+                        Some(event.coords),
+                        None,
+                    );
                 }
             }
             WMEK::Press(MousePress::Right) => {
@@ -6442,6 +6485,64 @@ impl super::TermWindow {
             _ => {}
         }
         context.set_cursor(Some(MouseCursor::Arrow));
+    }
+
+    /// Delete Thread: the sidebar's ×, the thread's menu, or the page of a
+    /// thread that cannot connect. A thread with a program at work in one of
+    /// its panes asks first, at `anchor` (else where the pointer last was),
+    /// as closing a terminal with one does; a thread whose panes hold only
+    /// shells at their prompt goes at once. `close_view`, the page it was
+    /// asked from, closes once the thread is to go.
+    pub(crate) fn delete_workspace_thread(
+        &mut self,
+        thread_id: &str,
+        context: Option<&dyn WindowOps>,
+        anchor: Option<window::Point>,
+        close_view: Option<ContentViewId>,
+    ) {
+        if !crate::workspace_threads::thread_runs_a_program(thread_id) {
+            if let Some(view) = close_view {
+                self.close_content_view_by_id(view);
+            }
+            self.end_workspace_thread(thread_id, context);
+            return;
+        }
+        // With no window to ask in, nothing is ended unasked.
+        let window = self.window.clone();
+        let Some(menu_window) = context.or(window.as_ref().map(|w| w as &dyn WindowOps)) else {
+            return;
+        };
+        let name = crate::workspace_threads::thread_name(thread_id)
+            .unwrap_or_else(|| thread_id.to_string());
+        let anchor = anchor
+            .or_else(|| self.current_mouse_event.as_ref().map(|event| event.coords))
+            .unwrap_or_else(|| {
+                window::Point::new(
+                    (self.dimensions.pixel_width / 2) as isize,
+                    (self.dimensions.pixel_height / 2) as isize,
+                )
+            });
+        self.begin_context_menu_application_actions();
+        let delete = self.context_menu_application_item_with_icon(
+            crate::i18n::tr("menu-delete-thread"),
+            ContextMenuIcon::Delete,
+            crate::termwindow::ContextMenuApplicationAction::ResolveThreadDelete(Some((
+                thread_id.to_string(),
+                close_view,
+            ))),
+            true,
+        );
+        let cancel = self.context_menu_application_item_with_icon(
+            crate::i18n::tr("right-cancel"),
+            ContextMenuIcon::Close,
+            crate::termwindow::ContextMenuApplicationAction::ResolveThreadDelete(None),
+            true,
+        );
+        self.show_term_context_menu(
+            menu_window,
+            anchor,
+            thread_delete_confirmation(&name, delete, cancel),
+        );
     }
 
     pub(crate) fn end_workspace_thread(
