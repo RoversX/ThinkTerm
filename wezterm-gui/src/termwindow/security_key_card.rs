@@ -801,9 +801,12 @@ impl TermWindow {
         let mods = (key.modifiers - Modifiers::SHIFT).remove_positional_mods();
         // A character AltGr made (Ctrl+Alt on Windows) is typed as well.
         let plain = mods.is_empty() || mods == Modifiers::CTRL | Modifiers::ALT;
-        // A passphrase is as often pasted, from a password manager, as typed.
-        let paste = matches!(key.key, KeyCode::Char('v') | KeyCode::Char('V'))
-            && (mods == Modifiers::CTRL || mods == Modifiers::SUPER);
+        // A passphrase is as often pasted, from a password manager, as typed
+        // -- on a non-Latin layout too, by the key's Latin letter.
+        let paste = matches!(
+            crate::inputmap::shortcut_event(key).key,
+            KeyCode::Char('v') | KeyCode::Char('V')
+        ) && (mods == Modifiers::CTRL || mods == Modifiers::SUPER);
         if pin && paste {
             if let Some(window) = self.window.as_ref().cloned() {
                 let future = window.get_clipboard(::window::Clipboard::Clipboard);

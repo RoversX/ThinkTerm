@@ -1,3 +1,4 @@
+use crate::inputmap::KeyLookup;
 use crate::termwindow::InputMap;
 use ::window::{
     Clipboard, DeadKeyStatus, KeyCode, KeyEvent, KeyboardLedStatus, Modifiers, RawKeyEvent,
@@ -356,7 +357,18 @@ impl super::TermWindow {
 
         // A logical binding such as Shift+Insert can arrive only here.
         // The editor consumes this event before the terminal keymap sees it.
-        if let Some(entry) = self.input_map.lookup_key(&window_key.key, window_key.modifiers, None) {
+        // A chord a non-Latin layout typed is tried by its key's Latin letter
+        // too (`latin_chord_key`).
+        let latin = crate::inputmap::latin_chord_key(window_key);
+        let entry = self
+            .input_map
+            .lookup_key(&window_key.key, window_key.modifiers, None)
+            .or_else(|| {
+                latin
+                    .as_ref()
+                    .and_then(|latin| self.input_map.lookup_key(latin, window_key.modifiers, None))
+            });
+        if let Some(entry) = entry {
             if self.handle_inline_rename_assignment(&entry.action) {
                 return true;
             }
@@ -365,7 +377,7 @@ impl super::TermWindow {
         let edit = crate::ui::EditModifiers::from(window_key.modifiers);
         let shift = edit.shift;
         if edit.command {
-            match &window_key.key {
+            match latin.as_ref().unwrap_or(&window_key.key) {
                 KeyCode::Char('a') | KeyCode::Char('A') => {
                     self.select_all_in_inline_tab_rename();
                     return true;
@@ -547,6 +559,23 @@ impl super::TermWindow {
         mods: Modifiers,
         only_key_bindings: OnlyKeyBindings,
     ) -> Option<(KeyTableEntry, Option<String>)> {
+        self.lookup_key_in_tables(pane, keycode, mods, only_key_bindings)
+            .or_else(|| {
+                self.input_map
+                    .lookup_key(keycode, mods, None)
+                    .map(|entry| (entry, None))
+            })
+    }
+
+    /// `lookup_key` in the active key tables alone: the pane overlay's,
+    /// then the window's.
+    fn lookup_key_in_tables(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        keycode: &KeyCode,
+        mods: Modifiers,
+        only_key_bindings: OnlyKeyBindings,
+    ) -> Option<(KeyTableEntry, Option<String>)> {
         if let Some(overlay) = self.pane_state(pane.pane_id()).overlay.as_mut() {
             if let Some((entry, table_name)) = overlay.key_table_state.lookup_key(
                 &self.input_map,
@@ -557,15 +586,20 @@ impl super::TermWindow {
                 return Some((entry, table_name.map(|s| s.to_string())));
             }
         }
-        if let Some((entry, table_name)) =
-            self.key_table_state
-                .lookup_key(&self.input_map, keycode, mods, only_key_bindings)
-        {
-            return Some((entry, table_name.map(|s| s.to_string())));
-        }
-        self.input_map
-            .lookup_key(keycode, mods, None)
-            .map(|entry| (entry, None))
+        self.key_table_state
+            .lookup_key(&self.input_map, keycode, mods, only_key_bindings)
+            .map(|(entry, table_name)| (entry, table_name.map(|s| s.to_string())))
+    }
+
+    /// Whether a key table is active for `pane`: its overlay's or the
+    /// window's.
+    fn key_table_active(&mut self, pane: &Arc<dyn Pane>) -> bool {
+        let in_overlay = self
+            .pane_state(pane.pane_id())
+            .overlay
+            .as_mut()
+            .is_some_and(|overlay| overlay.key_table_state.current_table().is_some());
+        in_overlay || self.key_table_state.current_table().is_some()
     }
 
     fn process_key(
@@ -582,9 +616,23 @@ impl super::TermWindow {
     ) -> bool {
         let debug_key_events =
             self.config.debug_key_events && !key_event.is_some_and(KeyEvent::is_text_input);
+        // A chord a non-Latin layout typed, by its key's Latin letter: what
+        // the application's own shortcuts and fields read it as, after what
+        // was typed found no binding (`latin_chord_key`). A program in the
+        // pane still gets what was typed.
+        let latin = key_event.and_then(crate::inputmap::latin_chord_key);
+        let ui_keycode = latin.as_ref().unwrap_or(keycode);
         if is_down && !leader_active {
             // Check to see if this key-press is the leader activating
-            if let Some(duration) = self.input_map.is_leader(&keycode, raw_modifiers) {
+            let leader = self
+                .input_map
+                .is_leader(&keycode, raw_modifiers)
+                .or_else(|| {
+                    latin
+                        .as_ref()
+                        .and_then(|latin| self.input_map.is_leader(latin, raw_modifiers))
+                });
+            if let Some(duration) = leader {
                 // Yes; record its expiration
                 let target = std::time::Instant::now() + duration;
                 self.leader_is_down.replace(target);
@@ -605,7 +653,7 @@ impl super::TermWindow {
         if is_down {
             if only_key_bindings == OnlyKeyBindings::No {
                 if let Some(modal) = self.get_modal() {
-                    if let Key::Code(term_key) = self.win_key_code_to_termwiz_key_code(keycode) {
+                    if let Key::Code(term_key) = self.win_key_code_to_termwiz_key_code(ui_keycode) {
                         match modal.key_down(term_key, raw_modifiers.remove_positional_mods(), self)
                         {
                             Ok(true) => return true,
@@ -620,7 +668,7 @@ impl super::TermWindow {
             }
 
             if only_key_bindings == OnlyKeyBindings::No && self.right_sidebar_has_text_focus() {
-                match self.win_key_code_to_termwiz_key_code(keycode) {
+                match self.win_key_code_to_termwiz_key_code(ui_keycode) {
                     Key::Code(term_key) => {
                         let mods = raw_modifiers.remove_positional_mods();
                         if self.handle_right_sidebar_key(term_key, mods) {
@@ -648,7 +696,7 @@ impl super::TermWindow {
                 && !self.content_view_foreground()
             {
                 if let Some(page) = self.plugin_page_in_focus(pane) {
-                    let took = match self.win_key_code_to_termwiz_key_code(keycode) {
+                    let took = match self.win_key_code_to_termwiz_key_code(ui_keycode) {
                         Key::Code(term_key) => self.plugin_page_key(
                             page,
                             term_key,
@@ -666,7 +714,7 @@ impl super::TermWindow {
 
             if only_key_bindings == OnlyKeyBindings::No && self.content_view_foreground() {
                 use ::termwiz::input::{KeyCode as TKC, Modifiers as TMods};
-                match self.win_key_code_to_termwiz_key_code(keycode) {
+                match self.win_key_code_to_termwiz_key_code(ui_keycode) {
                     Key::Code(term_key) => {
                         let mods = raw_modifiers.remove_positional_mods();
                         // ⌘C / ⌘X / ⌘V operate on the focused content-view field.
@@ -712,10 +760,32 @@ impl super::TermWindow {
                 }
             }
 
-            if let Some((entry, table_name)) = self
-                .lookup_key(pane, keycode, raw_modifiers | leader_mod, only_key_bindings)
-                .filter(|(entry, _)| !self.caps_lock_not_shift(&entry.action, keycode, raw_modifiers))
-            {
+            let mods = raw_modifiers | leader_mod;
+            // After the leader, or in a key table, a plain key names a
+            // command too, so its Latin letter is tried as well.
+            let latin = match key_event {
+                Some(event) if leader_active || self.key_table_active(pane) => {
+                    crate::inputmap::latin_key(event, true)
+                }
+                _ => latin.clone(),
+            };
+            let binding = crate::inputmap::find_binding(keycode, latin.as_ref(), |key, place| {
+                let found = match place {
+                    KeyLookup::Tables => {
+                        self.lookup_key_in_tables(pane, key, mods, OnlyKeyBindings::Yes)
+                    }
+                    KeyLookup::All => self.lookup_key(pane, key, mods, only_key_bindings),
+                    KeyLookup::Global => self
+                        .input_map
+                        .lookup_key(key, mods, None)
+                        .map(|entry| (entry, None)),
+                };
+                // Not a binding Caps Lock rather than Shift made.
+                found.filter(|(entry, _)| {
+                    !self.caps_lock_not_shift(&entry.action, key, raw_modifiers)
+                })
+            });
+            if let Some(((entry, table_name), matched)) = binding {
                 if debug_key_events {
                     log::info!(
                         "{}{:?} {:?} -> perform {:?}",
@@ -723,7 +793,7 @@ impl super::TermWindow {
                             Some(name) => format!("table:{} ", name),
                             None => String::new(),
                         },
-                        keycode,
+                        matched,
                         raw_modifiers | leader_mod,
                         entry.action,
                     );
@@ -1106,6 +1176,33 @@ impl super::TermWindow {
         if handled {
             input_trace.handled();
             key.set_handled();
+            return;
+        }
+
+        // Then what a non-Latin layout typed, by its key's Latin letter
+        // (`inputmap::raw_latin_key`), as a Latin layout's character was
+        // looked up just above. Here, and not only in the cooked event: on
+        // a Mac a plain key after the leader, or in a key table, comes back
+        // from the input method naming no key.
+        let awaiting_command = leader_active || self.key_table_active(&pane);
+        if let Some(latin) = crate::inputmap::raw_latin_key(&key, awaiting_command) {
+            let stage = crate::input_diagnostics::StageTimer::begin("raw_process_key");
+            let handled = self.process_key(
+                &pane,
+                context,
+                &latin,
+                key.modifiers,
+                leader_active,
+                leader_mod,
+                OnlyKeyBindings::Yes,
+                key.key_is_down,
+                None,
+            );
+            stage.finish(handled);
+            if handled {
+                input_trace.handled();
+                key.set_handled();
+            }
         }
     }
 
@@ -1237,21 +1334,35 @@ impl super::TermWindow {
         if self.command_palette.is_some() {
             if window_key.key_is_down {
                 let mods = window_key.modifiers.remove_positional_mods();
+                // A chord a non-Latin layout typed is read by its key's Latin
+                // letter, after what was typed (`latin_chord_key`).
+                let latin = crate::inputmap::latin_chord_key(&window_key);
                 // Whatever chord the user has bound to ActivateCommandPalette
                 // toggles it closed — the palette's own dispatch only knows
                 // the default chords, so a rebound key would otherwise open a
-                // palette it can never close.
-                if let Some(entry) = self.input_map.lookup_key(&window_key.key, mods, None) {
-                    if matches!(
-                        entry.action,
-                        config::keyassignment::KeyAssignment::ActivateCommandPalette
-                    ) {
-                        self.toggle_command_palette();
-                        context.invalidate();
-                        return;
-                    }
+                // palette it can never close. The Latin letter counts only
+                // when what was typed has no binding of its own.
+                let typed = self.input_map.lookup_key(&window_key.key, mods, None);
+                let closes = typed
+                    .or_else(|| {
+                        latin
+                            .as_ref()
+                            .and_then(|latin| self.input_map.lookup_key(latin, mods, None))
+                    })
+                    .is_some_and(|entry| {
+                        matches!(
+                            entry.action,
+                            config::keyassignment::KeyAssignment::ActivateCommandPalette
+                        )
+                    });
+                if closes {
+                    self.toggle_command_palette();
+                    context.invalidate();
+                    return;
                 }
-                match self.win_key_code_to_termwiz_key_code(&window_key.key) {
+                match self
+                    .win_key_code_to_termwiz_key_code(latin.as_ref().unwrap_or(&window_key.key))
+                {
                     Key::Code(key) => {
                         self.command_palette_key(key, mods, context);
                     }
@@ -1267,7 +1378,8 @@ impl super::TermWindow {
         if self.share_panel_open() {
             if window_key.key_is_down {
                 let mods = window_key.modifiers.remove_positional_mods();
-                match self.win_key_code_to_termwiz_key_code(&window_key.key) {
+                let key = crate::inputmap::shortcut_event(&window_key);
+                match self.win_key_code_to_termwiz_key_code(&key.key) {
                     Key::Code(key) => self.share_panel_key(key, mods),
                     Key::Composed(text) => self.share_panel_text(&text),
                     Key::None => {}
@@ -1299,12 +1411,20 @@ impl super::TermWindow {
             self.close_library(context);
             return;
         }
-        if window_key.key_is_down
-            && self.opens_command_palette(
-                &window_key.key,
-                window_key.modifiers.remove_positional_mods(),
-            )
-        {
+        // A chord a non-Latin layout typed is read by its key's Latin letter
+        // too, as `raw_key_event_impl`'s check read its physical key -- when
+        // what was typed has no binding of its own.
+        let opens_palette = window_key.key_is_down && {
+            let mods = window_key.modifiers.remove_positional_mods();
+            self.opens_command_palette(&window_key.key, mods)
+                || (self
+                    .input_map
+                    .lookup_key(&window_key.key, mods, None)
+                    .is_none()
+                    && crate::inputmap::latin_chord_key(&window_key)
+                        .is_some_and(|latin| self.opens_command_palette(&latin, mods)))
+        };
+        if opens_palette {
             self.toggle_command_palette();
             context.invalidate();
             return;

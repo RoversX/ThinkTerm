@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use wezterm_dynamic::{ToDynamic, Value};
 use wezterm_term::input::MouseButton;
-use window::{KeyCode, Modifiers, PhysKeyCode, UIKeyCapRendering};
+use window::{KeyCode, KeyEvent, Modifiers, PhysKeyCode, RawKeyEvent, UIKeyCapRendering};
 
 pub struct InputMap {
     pub keys: KeyTables,
@@ -703,6 +703,142 @@ pub(crate) fn us_shifted(c: char) -> Option<char> {
         .iter()
         .find(|(base, _)| *base == c)
         .map(|(_, shifted)| *shifted)
+}
+
+/// The key a chord was pressed on, named as a US layout names it, when the
+/// layout types a letter of another script there: on a Russian, Greek or
+/// Hebrew layout Ctrl+Shift+P arrives as Ctrl+Shift+З, and the defaults,
+/// like most configured bindings, name the letter a US layout types -- P --
+/// so nothing matches, though the hand went for that key.
+///
+/// `None` unless Ctrl or Super is held: without them the key types text,
+/// and Alt alone composes characters, as AltGr does (on Windows it comes as
+/// Right Alt) and Option does on a Mac. `None` for anything but a letter of
+/// a script other than Latin: a Latin layout keeps its own keys -- Ctrl+ö
+/// on a German one is not Ctrl+; -- and so do digits and symbols. `None`
+/// too for a key whose place was not reported.
+pub(crate) fn latin_chord_key(event: &KeyEvent) -> Option<KeyCode> {
+    latin_key(event, false)
+}
+
+/// `latin_chord_key`, or with `awaiting_command` -- after the leader, or
+/// while a key table is active -- the Latin letter of a plain key too:
+/// there the next key names a command, as `LEADER` + `c` does, and is not
+/// text. Alt still composes, so a key with it held keeps what it typed.
+pub(crate) fn latin_key(event: &KeyEvent, awaiting_command: bool) -> Option<KeyCode> {
+    latin_of(
+        &event.key,
+        event.modifiers,
+        event.raw.as_ref()?.phys_code?,
+        awaiting_command,
+    )
+}
+
+/// `latin_key` of the raw event, ahead of any input method. On a Mac a
+/// plain key goes through the input method, and the text it hands back
+/// names no key; the raw event before it still does, and names the
+/// character too (its `key`), where Windows' names only the key.
+pub(crate) fn raw_latin_key(event: &RawKeyEvent, awaiting_command: bool) -> Option<KeyCode> {
+    latin_of(
+        &event.key,
+        event.modifiers,
+        event.phys_code?,
+        awaiting_command,
+    )
+}
+
+fn latin_of(
+    key: &KeyCode,
+    mods: Modifiers,
+    phys: PhysKeyCode,
+    awaiting_command: bool,
+) -> Option<KeyCode> {
+    let KeyCode::Char(c) = key else {
+        return None;
+    };
+    let held = mods.remove_positional_mods();
+    let chord = held.intersects(Modifiers::CTRL | Modifiers::SUPER);
+    let command = awaiting_command && !held.contains(Modifiers::ALT);
+    if !is_non_latin_letter(*c) || mods.contains(Modifiers::RIGHT_ALT) || !(chord || command) {
+        return None;
+    }
+    match phys.to_key_code() {
+        latin @ KeyCode::Char(l) if l.is_ascii_graphic() => Some(latin),
+        _ => None,
+    }
+}
+
+/// Where `find_binding` asks for a key's binding: the active key tables
+/// alone, with no fallback of theirs; the tables and then the global
+/// bindings, as any key is looked up -- where a table that prevents
+/// fallback answers for a key it does not know; or the global bindings
+/// alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyLookup {
+    Tables,
+    All,
+    Global,
+}
+
+/// The binding of a key press, and the key it was found under: what was
+/// typed, or with `latin` (`latin_key`) the key's Latin letter after it.
+/// Looked for as a US layout's key would be in this, the cooked, event:
+/// the key tables before the global bindings, and in each what was typed
+/// before its Latin letter. What was typed is looked up in full between
+/// the two, so a table that prevents fallback ends the search there,
+/// before the global bindings, as it does for any key. The raw event
+/// before it (`raw_key_event_impl`) tries the Latin letter after what was
+/// typed in the same way (`raw_latin_key`), where that event names the
+/// character at all.
+pub(crate) fn find_binding<T>(
+    typed: &KeyCode,
+    latin: Option<&KeyCode>,
+    mut lookup: impl FnMut(&KeyCode, KeyLookup) -> Option<T>,
+) -> Option<(T, KeyCode)> {
+    let Some(latin) = latin else {
+        return lookup(typed, KeyLookup::All).map(|found| (found, typed.clone()));
+    };
+    [
+        (typed, KeyLookup::Tables),
+        (latin, KeyLookup::Tables),
+        (typed, KeyLookup::All),
+        (latin, KeyLookup::Global),
+    ]
+    .iter()
+    .find_map(|&(key, place)| lookup(key, place).map(|found| (found, key.clone())))
+}
+
+/// A letter of a script other than Latin: Cyrillic, Greek, Hebrew, Arabic,
+/// Georgian, Thai... Latin's own blocks are named, as Rust has no script
+/// table: everything up to the IPA and spacing modifiers, the phonetic
+/// extensions, Latin Extended Additional, C, D and E, the ligatures and
+/// the fullwidth letters.
+fn is_non_latin_letter(c: char) -> bool {
+    const LATIN: &[std::ops::RangeInclusive<u32>] = &[
+        0x0000..=0x02FF,
+        0x1D00..=0x1DBF,
+        0x1E00..=0x1EFF,
+        0x2C60..=0x2C7F,
+        0xA720..=0xA7FF,
+        0xAB30..=0xAB6F,
+        0xFB00..=0xFB06,
+        0xFF21..=0xFF5A,
+    ];
+    c.is_alphabetic() && !LATIN.iter().any(|range| range.contains(&(c as u32)))
+}
+
+/// The key the UI's own shortcuts read a key press as: `latin_chord_key`'s
+/// Latin key for a chord a non-Latin layout typed, else the key itself.
+/// Only for the application's fields and pages: a program in a terminal
+/// still gets what the layout typed.
+pub(crate) fn shortcut_event(event: &KeyEvent) -> std::borrow::Cow<'_, KeyEvent> {
+    match latin_chord_key(event) {
+        Some(key) => std::borrow::Cow::Owned(KeyEvent {
+            key,
+            ..event.clone()
+        }),
+        None => std::borrow::Cow::Borrowed(event),
+    }
 }
 
 /// Every form the key table may be asked for a chord in, in the order a key
@@ -1474,5 +1610,261 @@ mod tests {
                 .resolve(config::KeyMapPreference::Mapped);
             assert_eq!(parsed, key, "{name:?}");
         }
+    }
+
+    /// A key as a platform hands it over: what the layout typed, with the
+    /// key's place on a US layout beside it when the platform reported one.
+    fn pressed(key: char, modifiers: Modifiers, phys_code: Option<PhysKeyCode>) -> KeyEvent {
+        KeyEvent {
+            key: KeyCode::Char(key),
+            modifiers,
+            leds: window::KeyboardLedStatus::empty(),
+            repeat_count: 1,
+            key_is_down: true,
+            raw: phys_code.map(|phys| window::RawKeyEvent {
+                key: KeyCode::Char(key),
+                modifiers,
+                leds: window::KeyboardLedStatus::empty(),
+                phys_code: Some(phys),
+                raw_code: 0,
+                #[cfg(windows)]
+                scan_code: 0,
+                repeat_count: 1,
+                key_is_down: true,
+                handled: window::Handled::new(),
+            }),
+            #[cfg(windows)]
+            win32_uni_char: None,
+        }
+    }
+
+    #[test]
+    fn a_non_latin_layouts_chord_finds_its_keys_binding() {
+        let map = InputMap::with_keymap(&ConfigHandle::default_config(), &[]);
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        // Ctrl+Shift+P on a Russian layout types the Cyrillic Ze, which no
+        // binding names: the palette's chord is found by the key's letter.
+        let russian = pressed('З', ctrl_shift, Some(PhysKeyCode::P));
+        assert!(map.lookup_key(&russian.key, ctrl_shift, None).is_none());
+        let latin = latin_chord_key(&russian);
+        assert_eq!(latin, Some(KeyCode::Char('p')));
+        assert_eq!(
+            map.lookup_key(&latin.unwrap(), ctrl_shift, None)
+                .map(|entry| entry.action),
+            Some(KeyAssignment::ActivateCommandPalette)
+        );
+        // Greek and Hebrew letters, and Super as a Mac's Command.
+        assert_eq!(
+            latin_chord_key(&pressed('Π', ctrl_shift, Some(PhysKeyCode::P))),
+            Some(KeyCode::Char('p'))
+        );
+        assert_eq!(
+            latin_chord_key(&pressed('ק', Modifiers::CTRL, Some(PhysKeyCode::E))),
+            Some(KeyCode::Char('e'))
+        );
+        assert_eq!(
+            latin_chord_key(&pressed('с', Modifiers::SUPER, Some(PhysKeyCode::C))),
+            Some(KeyCode::Char('c'))
+        );
+        // Where a US layout has a symbol, the Russian one has a letter.
+        assert_eq!(
+            latin_chord_key(&pressed(
+                'х',
+                Modifiers::CTRL,
+                Some(PhysKeyCode::LeftBracket)
+            )),
+            Some(KeyCode::Char('['))
+        );
+        // The UI's fields read the chord as that letter; text is untouched.
+        assert_eq!(shortcut_event(&russian).key, KeyCode::Char('p'));
+        let text = pressed('з', Modifiers::NONE, Some(PhysKeyCode::P));
+        assert!(matches!(
+            shortcut_event(&text),
+            std::borrow::Cow::Borrowed(event) if event.key == KeyCode::Char('з')
+        ));
+    }
+
+    #[test]
+    fn only_a_chord_of_another_script_is_read_by_its_latin_key() {
+        let ctrl = Modifiers::CTRL;
+        // Text: no Ctrl or Super, or Shift alone.
+        assert_eq!(
+            latin_chord_key(&pressed('з', Modifiers::NONE, Some(PhysKeyCode::P))),
+            None
+        );
+        assert_eq!(
+            latin_chord_key(&pressed('З', Modifiers::SHIFT, Some(PhysKeyCode::P))),
+            None
+        );
+        // Alt and AltGr compose characters (AltGr comes as Right Alt).
+        assert_eq!(
+            latin_chord_key(&pressed('з', Modifiers::ALT, Some(PhysKeyCode::P))),
+            None
+        );
+        assert_eq!(
+            latin_chord_key(&pressed(
+                'з',
+                ctrl | Modifiers::RIGHT_ALT,
+                Some(PhysKeyCode::P)
+            )),
+            None
+        );
+        // A Latin layout keeps its own keys, accented letters included.
+        assert_eq!(
+            latin_chord_key(&pressed('p', ctrl, Some(PhysKeyCode::P))),
+            None
+        );
+        assert_eq!(
+            latin_chord_key(&pressed('ö', ctrl, Some(PhysKeyCode::Semicolon))),
+            None
+        );
+        assert_eq!(
+            latin_chord_key(&pressed('é', ctrl, Some(PhysKeyCode::K2))),
+            None
+        );
+        assert_eq!(
+            latin_chord_key(&pressed('ñ', ctrl, Some(PhysKeyCode::Semicolon))),
+            None
+        );
+        // Not a letter: the Russian layout's Shift+3.
+        assert_eq!(
+            latin_chord_key(&pressed(
+                '№',
+                ctrl | Modifiers::SHIFT,
+                Some(PhysKeyCode::K3)
+            )),
+            None
+        );
+        // No place reported, as for an input method's text.
+        assert_eq!(latin_chord_key(&pressed('з', ctrl, None)), None);
+    }
+
+    #[test]
+    fn after_the_leader_a_plain_key_is_read_by_its_latin_key_too() {
+        let plain = pressed('с', Modifiers::NONE, Some(PhysKeyCode::C));
+        // Text, unless a command is awaited.
+        assert_eq!(latin_key(&plain, false), None);
+        assert_eq!(latin_key(&plain, true), Some(KeyCode::Char('c')));
+        assert_eq!(
+            latin_key(&pressed('С', Modifiers::SHIFT, Some(PhysKeyCode::C)), true),
+            Some(KeyCode::Char('c'))
+        );
+        // Alt and AltGr still compose; a Latin layout keeps its keys.
+        assert_eq!(
+            latin_key(&pressed('с', Modifiers::ALT, Some(PhysKeyCode::C)), true),
+            None
+        );
+        assert_eq!(
+            latin_key(
+                &pressed(
+                    'с',
+                    Modifiers::RIGHT_ALT | Modifiers::ALT,
+                    Some(PhysKeyCode::C)
+                ),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            latin_key(
+                &pressed('ö', Modifiers::NONE, Some(PhysKeyCode::Semicolon)),
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_raw_event_gives_the_same_latin_key() {
+        // A Mac's plain key comes back from the input method naming no key:
+        // the raw event before it is read instead.
+        let typed = pressed('с', Modifiers::NONE, Some(PhysKeyCode::C));
+        let from_ime = KeyEvent {
+            raw: None,
+            ..typed.clone()
+        };
+        let raw = typed.raw.clone().unwrap();
+        assert_eq!(latin_key(&from_ime, true), None);
+        assert_eq!(raw_latin_key(&raw, true), Some(KeyCode::Char('c')));
+        assert_eq!(raw_latin_key(&raw, false), None);
+        let chord = pressed('ц', Modifiers::SUPER, Some(PhysKeyCode::W))
+            .raw
+            .unwrap();
+        assert_eq!(raw_latin_key(&chord, false), Some(KeyCode::Char('w')));
+        // Windows' raw event names only the key: nothing to read there.
+        let physical = window::RawKeyEvent {
+            key: KeyCode::Physical(PhysKeyCode::C),
+            ..raw
+        };
+        assert_eq!(raw_latin_key(&physical, true), None);
+    }
+
+    /// `find_binding` over a key table and the global bindings: `table`
+    /// holds the table's keys, `prevents_fallback` makes it answer Nop for
+    /// any other key in a full lookup, `global` holds the global keys.
+    fn bound_in(
+        table: &[(char, &'static str)],
+        prevents_fallback: bool,
+        global: &[(char, &'static str)],
+        typed: char,
+        latin: Option<char>,
+    ) -> Option<(&'static str, KeyCode)> {
+        let find = |keys: &[(char, &'static str)], key: &KeyCode| {
+            keys.iter()
+                .find(|(c, _)| KeyCode::Char(*c) == *key)
+                .map(|(_, action)| *action)
+        };
+        let latin = latin.map(KeyCode::Char);
+        find_binding(&KeyCode::Char(typed), latin.as_ref(), |key, place| {
+            let in_table = find(table, key);
+            match place {
+                KeyLookup::Tables => in_table,
+                KeyLookup::All => in_table
+                    .or(prevents_fallback.then_some("nop"))
+                    .or_else(|| find(global, key)),
+                KeyLookup::Global => find(global, key),
+            }
+        })
+    }
+
+    #[test]
+    fn a_latin_key_is_looked_up_as_a_us_layouts_key_would_be() {
+        let global = [('w', "close-tab")];
+        // No table: what was typed, then its key's Latin letter.
+        assert_eq!(
+            bound_in(&[], false, &global, 'ц', Some('w')),
+            Some(("close-tab", KeyCode::Char('w')))
+        );
+        assert_eq!(
+            bound_in(
+                &[],
+                false,
+                &[('ц', "mine"), ('w', "close-tab")],
+                'ц',
+                Some('w')
+            ),
+            Some(("mine", KeyCode::Char('ц')))
+        );
+        // A table's key comes before the global bindings.
+        assert_eq!(
+            bound_in(&[('w', "in-table")], false, &global, 'ц', Some('w')),
+            Some(("in-table", KeyCode::Char('w')))
+        );
+        // A table that prevents fallback keeps the global bindings out,
+        // as it does on a US layout.
+        assert_eq!(
+            bound_in(&[], true, &global, 'ц', Some('w')),
+            Some(("nop", KeyCode::Char('ц')))
+        );
+        assert_eq!(
+            bound_in(&[('w', "in-table")], true, &global, 'ц', Some('w')),
+            Some(("in-table", KeyCode::Char('w')))
+        );
+        // Without a Latin letter, one full lookup.
+        assert_eq!(
+            bound_in(&[], false, &global, 'w', None),
+            Some(("close-tab", KeyCode::Char('w')))
+        );
+        assert_eq!(bound_in(&[], false, &global, 'ц', None), None);
     }
 }

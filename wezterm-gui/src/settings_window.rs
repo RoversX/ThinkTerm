@@ -5676,7 +5676,8 @@ impl SettingsWindow {
         let macos = cfg!(target_os = "macos");
 
         if edit.command {
-            match event.key {
+            // A non-Latin layout's chord by its key's Latin letter.
+            match crate::inputmap::shortcut_event(event).key {
                 KeyCode::Char('a') | KeyCode::Char('A') => {
                     return Some(
                         self.edit_focused_input(focused, |input| input.caret_select_all()),
