@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.ActionMode
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -43,6 +44,10 @@ import com.roversx.thinkterm.applock.AppLockGate
 import com.roversx.thinkterm.applock.AppLockTexts
 
 class MainActivity : ComponentActivity() {
+    /// This window's floating text bars: another copy of the activity has
+    /// its own (the launcher guard's comes and goes at once).
+    val textMenus = TextMenus()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // 15 and later lay every screen out under the system's bars by
         // themselves; 13 and 14 are asked to, so the app looks the same.
@@ -111,6 +116,16 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         SecurityKeys.detach(this)
         super.onPause()
+    }
+
+    override fun onActionModeStarted(mode: ActionMode) {
+        super.onActionModeStarted(mode)
+        textMenus.started(mode)
+    }
+
+    override fun onActionModeFinished(mode: ActionMode) {
+        textMenus.finished(mode)
+        super.onActionModeFinished(mode)
     }
 
     /// A notification's tap while the app is up: its agent is shown.
@@ -369,3 +384,25 @@ private sealed class Route {
 }
 
 internal enum class Page { THREADS, HOSTS, SETTINGS }
+
+/// An activity's floating text bars: Copy and Select all over selected
+/// text, or a field's Paste. Compose keeps a selection to itself; the bar
+/// over it is the system's, and the activity hears when one comes and
+/// goes. A selection with no bar (scrolled out of sight) is not seen.
+class TextMenus {
+    private val open = mutableSetOf<ActionMode>()
+
+    /// A bar is up.
+    val shown: Boolean get() = open.isNotEmpty()
+
+    fun started(mode: ActionMode) {
+        if (mode.type == ActionMode.TYPE_FLOATING) open.add(mode)
+    }
+
+    fun finished(mode: ActionMode) {
+        open.remove(mode)
+    }
+
+    /// Every bar put away.
+    fun dismiss() = open.toList().forEach { it.finish() }
+}

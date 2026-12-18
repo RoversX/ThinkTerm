@@ -335,6 +335,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
             pressWord = null
             invalidate()
         }
+        model.holdsSelection = { anchor != null }
     }
 
     fun keyboardShown(): Boolean =

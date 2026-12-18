@@ -887,8 +887,10 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
         didSet { updateScreenWanted() }
     }
 
-    /// A selection is up, its handles to be moved.
-    var holdsSelection: Bool { selected != nil }
+    /// A selection is up, its handles to be moved -- or a finger is held
+    /// in a long press, and a drag on from it is the press's, even on a
+    /// blank where it selected nothing.
+    var holdsSelection: Bool { selected != nil || pressing }
 
     var selectedTextRange: UITextRange? {
         get {

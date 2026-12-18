@@ -286,6 +286,9 @@ class TerminalModel(
     /// view lets go of the ends it was keeping, so the next tap is a tap
     /// rather than the one that puts a selection away.
     var onSelectionGone: (() -> Unit)? = null
+    /// A selection stands in the terminal, with or without its chip: a
+    /// drag from the screen's edge is then no pull of the sidebar.
+    var holdsSelection: () -> Boolean = { false }
 
     val smoothScroll: Boolean get() = settings.smoothScroll
 

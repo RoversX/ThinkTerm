@@ -1,5 +1,6 @@
 package com.roversx.thinkterm
 
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
@@ -514,7 +515,16 @@ fun TerminalScreen(
             val fromChat = model.chatWith != null
             val travel = if (fromChat) width / 2f else width
             val pixelsPerDp = density.density
+            val textMenus = (LocalActivity.current as? MainActivity)?.textMenus
             PredictiveBackHandler(enabled = canPull && fromChat) { events ->
+                // Text selected, its bar up: Back puts the bar away and pulls
+                // no sidebar. A selection's handle near the edge is in reach
+                // of Back's gesture.
+                if (textMenus?.shown == true) {
+                    events.collect {}
+                    textMenus.dismiss()
+                    return@PredictiveBackHandler
+                }
                 var start: Float? = null
                 val origin = leftSlide.value
                 try {
@@ -539,6 +549,10 @@ fun TerminalScreen(
                     if (down.position.x < systemLeft || down.position.x >= width - systemRight) return@awaitEachGesture
                     val edge = if (fromChat) width / 2f else systemLeft + 24.dp.toPx()
                     if (opening && down.position.x > edge) return@awaitEachGesture
+                    // A drag while text is selected is the selection's: the
+                    // terminal's, with or without its chip, or a chat's,
+                    // its bar up (`TextMenus`).
+                    if (opening && (if (fromChat) textMenus?.shown == true else model.holdsSelection())) return@awaitEachGesture
                     val origin = leftSlide.value
                     val catching = !opening && (!showTree || leftSlide.isRunning || origin < 1f)
                     if (catching) coverTarget = origin
