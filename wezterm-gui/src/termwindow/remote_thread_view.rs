@@ -774,9 +774,13 @@ fn cancel_and_close_response() -> ContentViewResponse {
 
 fn end_thread_response(thread_id: String) -> ContentViewResponse {
     ContentViewResponse::Run(Box::new(move |tw: &mut TermWindow| {
-        tw.close_content_view();
         let window = tw.window.as_ref().cloned();
-        tw.end_workspace_thread(&thread_id, window.as_ref().map(|w| w as &dyn WindowOps));
+        tw.request_end_workspace_thread(
+            &thread_id,
+            window.as_ref().map(|w| w as &dyn WindowOps),
+            None,
+            tw.content_view_response_tab_id,
+        );
     }))
 }
 
