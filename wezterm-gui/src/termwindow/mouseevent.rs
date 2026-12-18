@@ -117,6 +117,39 @@ impl Drop for DeniedProjectFallbackRepair {
     }
 }
 
+fn thread_delete_confirmation_items(
+    thread_name: &str,
+    cancel: ContextMenuItem,
+    confirm: ContextMenuItem,
+) -> Vec<ContextMenuItem> {
+    vec![
+        ContextMenuItem::section_header(tr_with_name("menu-delete-thread-title", thread_name)),
+        ContextMenuItem::section_header(crate::i18n::tr("menu-delete-thread-explain")),
+        cancel,
+        confirm,
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn thread_delete_confirmation_requires_an_explicit_destructive_choice() {
+    let menu = crate::i18n::in_english(|| {
+        thread_delete_confirmation_items(
+            "Example thread",
+            ContextMenuItem::application_item("Cancel", 10),
+            ContextMenuItem::application_item("Delete Thread", 11),
+        )
+    });
+    assert!(
+        matches!(&menu[0], ContextMenuItem::SectionHeader { label } if label.contains("Example thread"))
+    );
+    assert!(
+        matches!(&menu[1], ContextMenuItem::SectionHeader { label } if label.contains("running programs"))
+    );
+    assert!(matches!(&menu[2], ContextMenuItem::Item { label, .. } if label == "Cancel"));
+    assert!(matches!(&menu[3], ContextMenuItem::Item { label, .. } if label == "Delete Thread"));
+}
+
 fn tr_with_name(id: &'static str, name: &str) -> String {
     let mut args = FluentArgs::new();
     args.set("name", name.to_string());
@@ -6432,7 +6465,12 @@ impl super::TermWindow {
                         context.invalidate();
                     }
                 } else {
-                    self.end_workspace_thread(&thread_id, Some(context));
+                    self.request_end_workspace_thread(
+                        &thread_id,
+                        Some(context),
+                        Some(event.coords),
+                        None,
+                    );
                 }
             }
             WMEK::Press(MousePress::Right) => {
@@ -6444,7 +6482,55 @@ impl super::TermWindow {
         context.set_cursor(Some(MouseCursor::Arrow));
     }
 
-    pub(crate) fn end_workspace_thread(
+    /// All destructive Thread entry points ask before touching the store or
+    /// ending a program. A reference-row removal remains a separate action.
+    pub(crate) fn request_end_workspace_thread(
+        &mut self,
+        thread_id: &str,
+        context: Option<&dyn WindowOps>,
+        anchor: Option<window::Point>,
+        close_view: Option<crate::termwindow::content_view::ContentViewId>,
+    ) {
+        let (Some(context), Some(name)) =
+            (context, crate::workspace_threads::thread_name(thread_id))
+        else {
+            return;
+        };
+        let anchor = anchor.unwrap_or_else(|| {
+            window::Point::new(
+                (self.dimensions.pixel_width / 2) as isize,
+                (self.dimensions.pixel_height / 2) as isize,
+            )
+        });
+        self.begin_context_menu_application_actions();
+        let cancel = self.context_menu_application_item_with_icon(
+            crate::i18n::tr("right-cancel"),
+            ContextMenuIcon::Close,
+            crate::termwindow::ContextMenuApplicationAction::ConfirmWorkspaceThreadDeletion {
+                thread_id: thread_id.to_string(),
+                close_view,
+                confirmed: false,
+            },
+            true,
+        );
+        let confirm = self.context_menu_application_item_with_icon(
+            crate::i18n::tr("menu-delete-thread"),
+            ContextMenuIcon::Delete,
+            crate::termwindow::ContextMenuApplicationAction::ConfirmWorkspaceThreadDeletion {
+                thread_id: thread_id.to_string(),
+                close_view,
+                confirmed: true,
+            },
+            true,
+        );
+        self.show_term_context_menu(
+            context,
+            anchor,
+            thread_delete_confirmation_items(&name, cancel, confirm),
+        );
+    }
+
+    pub(crate) fn end_workspace_thread_confirmed(
         &mut self,
         thread_id: &str,
         context: Option<&dyn WindowOps>,

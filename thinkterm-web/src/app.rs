@@ -363,6 +363,21 @@ const RECONNECT_STABLE_MS: f64 = 5_000.0;
 /// How long the close button waits for its second press.
 const CLOSE_CONFIRM_MS: f64 = 3_000.0;
 
+/// The second press must name the same thread and be within the confirmation
+/// window. The first press, a different target, or an expired press arms only.
+fn confirm_thread_delete(pending: &mut Option<(String, f64)>, id: &str, now: f64) -> bool {
+    if pending
+        .as_ref()
+        .is_some_and(|(armed, since)| armed == id && now - since < CLOSE_CONFIRM_MS)
+    {
+        *pending = None;
+        true
+    } else {
+        *pending = Some((id.to_string(), now));
+        false
+    }
+}
+
 pub struct Setup<P: Platform, L: Link> {
     pub platform: Rc<P>,
     pub link: L,
@@ -4780,16 +4795,27 @@ impl<P: Platform, L: Link> App<P, L> {
                 self.mutate(crate::tree::set_pinned(&id, on, self.now_secs()), |_| {});
             }
             SideClick::Delete(id) => {
-                // On the first press, as the desktop's menu item is: no
-                // second press to confirm.
                 let confirmed = {
-                    self.inner.borrow_mut().deleting = None;
-                    true
+                    let inner = &mut *self.inner.borrow_mut();
+                    let now = inner.platform.monotonic_ms();
+                    let confirmed = confirm_thread_delete(&mut inner.deleting, &id, now);
+                    Self::notify(inner);
+                    confirmed
                 };
                 if confirmed {
                     let panes = Self::thread_panes(&self.inner.borrow(), &id);
                     self.kill_panes(panes);
                     self.mutate(crate::tree::delete_thread(&id), |_| {});
+                } else {
+                    let weak = Rc::downgrade(self);
+                    self.platform.set_timeout(
+                        CLOSE_CONFIRM_MS + 50.0,
+                        Box::new(move || {
+                            if let Some(app) = weak.upgrade() {
+                                Self::notify(&mut app.inner.borrow_mut());
+                            }
+                        }),
+                    );
                 }
             }
             SideClick::Archive(id) => {
@@ -7875,13 +7901,7 @@ impl<P: Platform, L: Link> App<P, L> {
             MenuAction::Zoom(pane) => self.toggle_zoom(Some(pane)),
             MenuAction::Pin(id, on) => self.on_side_click(SideClick::Pin(id, on)),
             MenuAction::RenameThread(id) => self.on_side_click(SideClick::RenameThread(id)),
-            MenuAction::DeleteThread(id) => {
-                // The desktop's menu deletes at once; the two presses are
-                // the sidebar button's.
-                let panes = Self::thread_panes(&self.inner.borrow(), &id);
-                self.kill_panes(panes);
-                self.mutate(crate::tree::delete_thread(&id), |_| {});
-            }
+            MenuAction::DeleteThread(id) => self.on_side_click(SideClick::Delete(id)),
             MenuAction::MarkUnread(id) => self.mutate(crate::tree::set_unread(&id, true), |_| {}),
             MenuAction::RenameProject(id) => self.on_side_click(SideClick::RenameProject(id)),
             MenuAction::NewThread(id) => self.on_side_click(SideClick::NewThread(Some(id))),
@@ -9567,7 +9587,32 @@ pub fn grid_for(w: u32, h: u32, cell_w: u32, cell_h: u32) -> Option<(usize, usiz
 
 #[cfg(test)]
 mod tests {
-    use super::grid_for;
+    use super::{confirm_thread_delete, grid_for, CLOSE_CONFIRM_MS};
+
+    #[test]
+    fn deleting_a_thread_requires_two_presses_on_the_same_target() {
+        let mut pending = None;
+        assert!(!confirm_thread_delete(&mut pending, "first", 0.0));
+        assert!(!confirm_thread_delete(&mut pending, "second", 100.0));
+        assert!(confirm_thread_delete(&mut pending, "second", 200.0));
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn expired_thread_delete_confirmation_arms_again() {
+        let mut pending = None;
+        assert!(!confirm_thread_delete(&mut pending, "thread", 0.0));
+        assert!(!confirm_thread_delete(
+            &mut pending,
+            "thread",
+            CLOSE_CONFIRM_MS
+        ));
+        assert!(confirm_thread_delete(
+            &mut pending,
+            "thread",
+            CLOSE_CONFIRM_MS + 100.0
+        ));
+    }
 
     #[test]
     fn a_tap_opens_a_web_address_whichever_row_of_its_wrap_it_is_on() {

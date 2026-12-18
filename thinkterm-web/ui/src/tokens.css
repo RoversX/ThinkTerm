@@ -168,6 +168,7 @@ body[data-side=off]:not([data-mobile]) #side .list { top: var(--tabs); }
 #side .chev svg { width: 12px; height: 12px; }
 #side .hov { display: none; margin-left: auto; gap: 2px; }
 #side .row:hover .hov { display: inline-flex; }
+#side .row.thread:has(.act.danger) .hov { display: inline-flex; }
 #side .row.thread .hov { margin-right: 3px; }
 #side .act { width: 24px; height: 24px; border-radius: 8px; transition: var(--fade); }
 #side .act svg { width: 14px; height: 14px; }

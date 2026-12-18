@@ -761,6 +761,12 @@ pub(crate) enum ContextMenuApplicationAction {
     OpenThreadInOwnWindow(crate::workspace_threads::WorkspaceThreadId),
     /// Thread menu: bring forward the window the thread is open in.
     GoToThreadWindow(crate::workspace_threads::WorkspaceThreadId),
+    /// A destructive Thread operation, after the user answers its confirmation.
+    ConfirmWorkspaceThreadDeletion {
+        thread_id: String,
+        close_view: Option<ContentViewId>,
+        confirmed: bool,
+    },
     /// Sidebar view-options: show/hide threads with this work status.
     ToggleWorkspaceStatusFilter(crate::workspace_threads::WorkspaceThreadWorkStatus),
     /// Sidebar view-options: transiently reveal archived projects.
@@ -13404,7 +13410,12 @@ impl TermWindow {
                 }
             }
             DeleteWorkspaceThread(thread_id) => {
-                self.end_workspace_thread(thread_id, window.as_ref().map(|w| w as &dyn WindowOps));
+                self.request_end_workspace_thread(
+                    thread_id,
+                    window.as_ref().map(|w| w as &dyn WindowOps),
+                    None,
+                    None,
+                );
             }
             MarkWorkspaceThreadUnread(thread_id) => {
                 crate::workspace_threads::mark_thread_unread(thread_id);

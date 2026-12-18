@@ -643,6 +643,23 @@ impl crate::TermWindow {
             crate::termwindow::ContextMenuApplicationAction::ResolveRemoteConfirm(proceed) => {
                 self.resolve_pending_remote_confirm(proceed);
             }
+            crate::termwindow::ContextMenuApplicationAction::ConfirmWorkspaceThreadDeletion {
+                thread_id,
+                close_view,
+                confirmed,
+            } => {
+                self.clear_thread_delete_confirmation();
+                if confirmed {
+                    if let Some(view_id) = close_view {
+                        self.close_content_view_by_id(view_id);
+                    }
+                    let window = self.window.clone();
+                    self.end_workspace_thread_confirmed(
+                        &thread_id,
+                        window.as_ref().map(|w| w as &dyn WindowOps),
+                    );
+                }
+            }
             crate::termwindow::ContextMenuApplicationAction::FetchRemoteFile {
                 pane_id,
                 path,
@@ -813,9 +830,16 @@ impl crate::TermWindow {
         self.close_fallback_context_menu();
     }
 
+    fn clear_thread_delete_confirmation(&mut self) {
+        self.context_menu_application_actions.retain(|_, action| {
+            !matches!(action, crate::termwindow::ContextMenuApplicationAction::ConfirmWorkspaceThreadDeletion { .. })
+        });
+    }
+
     /// Unified tail for native and fallback menus that closed without leaving
     /// an actionable pending choice behind.
     pub(crate) fn context_menu_was_dismissed(&mut self) {
+        self.clear_thread_delete_confirmation();
         // Anything waiting on an answer takes dismissal as "no". Leaving the
         // plan behind would keep it alive with no way to reach it again.
         self.cancel_pending_local_copy();
