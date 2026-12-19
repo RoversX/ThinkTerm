@@ -105,6 +105,10 @@ struct TerminalScreen: View {
     @State private var liveThread: String?
     @State private var liveShown = false
     @State private var moves = OverviewMoves()
+    /// This page, among the ones made over the same model: the one going
+    /// leaves the screen only while it is the one on show
+    /// (`TerminalModel.enterScreen`).
+    @State private var page = UUID()
     /// Whether tabs lie past the start of the strip and past its end.
     @State private var stripEnds = StripEnds()
     /// Another host's terminal in this one's place, from the sidebar: a
@@ -973,7 +977,7 @@ struct TerminalScreen: View {
         }
         .onAppear {
             moves.onScreen = true
-            model.enterScreen()
+            model.enterScreen(page)
             // The lists show this host's Space from now on.
             let shown = (model.host?.id ?? Sessions.probeId).uuidString
             if settings.spaceHost != shown { settings.spaceHost = shown }
@@ -1029,7 +1033,9 @@ struct TerminalScreen: View {
             coverMotion.reset(open: false, chat: false)
             overviewClosed()
             model.holdUnderCover(false)
-            model.leaveScreen()
+            // Nothing when another page of this terminal is on show
+            // already, come before this one went.
+            model.leaveScreen(page)
             // A chat opened on Threads ends with the screen it was over --
             // only when going back there: a picture opened full screen
             // from the chat takes the screen out of sight too.

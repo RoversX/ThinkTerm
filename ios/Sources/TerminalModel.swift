@@ -372,9 +372,18 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// A banner's tap went to one of this host's agents.
     func agentShown() { agentShows += 1 }
 
+    /// The terminal page on show, of the pages made over this model. A page
+    /// can appear before the one it takes the place of has gone (as
+    /// `surfaceReady` allows for), and the one going must not take the
+    /// screen from it: the frame loop would stop under the page on show.
+    private var pageOnShow: UUID?
+
     /// The screen went away but the connection stays: the frame loop
     /// rests until the screen is back. The surface goes with the view.
-    func leaveScreen() {
+    /// Nothing when `page` is not the page on show.
+    func leaveScreen(_ page: UUID) {
+        guard pageOnShow == page else { return }
+        pageOnShow = nil
         // Its text input goes with it: nothing reads the rows.
         setScreenWanted(false)
         displayLink?.isPaused = true
@@ -385,7 +394,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         queueListRefresh()
     }
 
-    func enterScreen() {
+    func enterScreen(_ page: UUID) {
+        pageOnShow = page
         _ = linkResting.take()
         idleTicks = 0
         displayLink?.isPaused = false

@@ -201,6 +201,18 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
         }
     }
 
+    /// The model reaches the terminal's text input through `inputView`,
+    /// which `TerminalInput` sets when it makes the view. Two pages of one
+    /// terminal can be made, one coming before the other has gone: the one
+    /// that comes back into a window is the one typed into again, and its
+    /// view would otherwise stay unknown to the model, or the other one.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, let model, model.inputView !== self {
+            model.inputView = self
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let size = CGSize(width: bounds.width, height: runway)
