@@ -1427,8 +1427,10 @@ private struct HomeAsks: ViewModifier {
                 }
             }
             .selectsOnEditing(renaming == nil || renaming == "new-project" ? nil : renameText)
+            // The row's id is `delete-thread:<id>:asked`: the thread is its
+            // second part, as on the terminal's screen.
             .confirmationDialog(
-                tr("thread.delete.title", threadName(model.confirming?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? "")),
+                tr("thread.delete.title", threadName(model.confirming?.split(separator: ":").dropFirst().first.map(String.init) ?? "")),
                 isPresented: Binding(get: { deleting }, set: { if !$0 { model.confirming = nil } }),
                 titleVisibility: .visible
             ) {
