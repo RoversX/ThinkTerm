@@ -410,11 +410,11 @@ impl DataPlane {
         }
 
         if let Some(to_peers) = to_peers {
-            write_to_underlay(&core, to_peers).await;
+            write_to_underlay(&mut core, to_peers).await;
         }
 
         if let Some(to_local) = to_local {
-            write_to_overlay(&core, to_local).await;
+            write_to_overlay(&mut core, to_local).await;
         }
     }
 
@@ -429,21 +429,44 @@ impl DataPlane {
     }
 }
 
-async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
+// ThinkTerm (closed queues): a transport whose receiver is gone loses what is routed to it,
+// and leaves the map, instead of panicking the dataplane. Routes lead to a transport until
+// they are redone: a direct path's actor that was made anew left its queue closed, and the
+// dataplane, restarted empty, passed nothing more. A transport not in the map has its
+// packets dropped, as upstream does with one it never had; a closed queue never opens again.
+async fn write_to_overlay(
+    slf: &mut CoreState,
+    packets: HashMap<OverlayTransportId, Vec<PacketMut>>,
+) {
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
-            queue.send(packets).unwrap();
+            if let Err(lost) = queue.send(packets) {
+                tracing::warn!(
+                    overlay_id = ?id,
+                    n_packets = lost.0.len(),
+                    "overlay transport gone, packets dropped"
+                );
+                slf.overlay_transports.remove(&id);
+            }
         }
     }
 }
 
-async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::Result) {
+async fn write_to_underlay(slf: &mut CoreState, packets: underlay_router::outbound::Result) {
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
         if let Some(queue) = slf.underlay_transports.get(&tid) {
-            queue.send((endpoint, packets)).unwrap();
+            // ThinkTerm (closed queues): no endpoint in the warning, as it is an address.
+            if let Err(lost) = queue.send((endpoint, packets)) {
+                tracing::warn!(
+                    underlay_id = ?tid,
+                    n_packets = lost.0.1.len(),
+                    "underlay transport gone, packets dropped"
+                );
+                slf.underlay_transports.remove(&tid);
+            }
         }
     }
 }
@@ -452,5 +475,63 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => core::future::pending().await,
+    }
+}
+
+// ThinkTerm (closed queues): the tests are ours.
+#[cfg(test)]
+mod closed_queue_tests {
+    use super::*;
+
+    fn batch(n: u8) -> Vec<PacketMut> {
+        (0..n).map(|i| PacketMut::from(vec![i; 20])).collect()
+    }
+
+    #[tokio::test]
+    async fn an_underlay_transport_gone_loses_its_packets_and_leaves() {
+        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let (gone, gone_rx, _) = dp.new_underlay_transport().await;
+        let (kept, mut kept_rx, _) = dp.new_underlay_transport().await;
+        // As a direct path's actor made anew drops the queue it had.
+        drop(gone_rx);
+        let to = DynEndpoint::derp(NodeKeyPair::random().public);
+
+        // Twice: the second time it is no longer there to send to.
+        for _ in 0..2 {
+            let mut core = dp.core_state.lock().await;
+            let packets = HashMap::from([
+                ((gone, to.clone()), batch(2)),
+                ((kept, to.clone()), batch(3)),
+            ]);
+            write_to_underlay(&mut core, packets).await;
+            assert!(!core.underlay_transports.contains_key(&gone));
+            assert!(core.underlay_transports.contains_key(&kept));
+            drop(core);
+            let (_, got) = kept_rx.try_recv().expect("the other transport's packets");
+            assert_eq!(got.len(), 3);
+        }
+        assert!(!dp.send_underlay(gone, to, batch(1)).await);
+    }
+
+    #[tokio::test]
+    async fn an_overlay_transport_gone_loses_its_packets_and_leaves() {
+        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let (gone, _, gone_rx) = dp.new_overlay_transport().await;
+        let (kept, _, mut kept_rx) = dp.new_overlay_transport().await;
+        drop(gone_rx);
+
+        for _ in 0..2 {
+            let mut core = dp.core_state.lock().await;
+            write_to_overlay(
+                &mut core,
+                HashMap::from([(gone, batch(2)), (kept, batch(3))]),
+            )
+            .await;
+            assert!(!core.overlay_transports.contains_key(&gone));
+            assert!(core.overlay_transports.contains_key(&kept));
+            drop(core);
+            let got = kept_rx.try_recv().expect("the other transport's packets");
+            assert_eq!(got.len(), 3);
+        }
     }
 }

@@ -406,6 +406,16 @@ send errors (ts_runtime)
     the node's log grew by tens of lines a second while a connection retried through DERP.
     Drop when: upstream logs failed sends less often.
 
+closed queues (ts_dataplane)
+    A batch routed to a transport whose receiver is gone is dropped, and the transport leaves
+    the dataplane's map, so what comes for it later is dropped as for a transport the map
+    never had. Routes lead to a transport until they are redone, and the dataplane unwrapped
+    the send: it panicked, and kameo restarted it empty, with no transports, passing nothing
+    more. A direct path's actor that is made anew leaves its old queue closed, and so does a
+    netstack that is gone. A warning names the transport by its id, not the endpoint, which
+    is an address. derp runner keeps a stopped Uniderp's queue open for the same unwrap.
+    Drop when: upstream's dataplane takes a closed transport queue in its stride.
+
 build (all eight)
     #![doc = include_str!("../README.md")] became a one-line //! doc in the lib.rs of
     ts_runtime, ts_control, ts_derp, ts_netmon, ts_netstack_smoltcp, ts_tunnel and
@@ -472,6 +482,7 @@ build. The changes in behaviour have tests:
                     (a_burst_gets_through_whole_and_in_order: a burst through two netstacks
                     given the same sizes, copied there rather than read from ts_runtime)
     send errors     send_errors_tests in ts_runtime's direct.rs
+    closed queues   closed_queue_tests in ts_dataplane's async_tokio.rs (underlay and overlay)
     device info     node::tests
     sign-in state   control_runner::tests (the reason given, a machine not let in)
     no panic        env::tests
