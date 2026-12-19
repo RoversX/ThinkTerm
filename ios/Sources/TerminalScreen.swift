@@ -13,6 +13,7 @@ struct TerminalScreen: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.threadsPath) private var threadsPath
+    @Environment(\.openHosts) private var openHosts
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var scheme
     private var showsDiagnostics: Bool {
@@ -35,6 +36,8 @@ struct TerminalScreen: View {
     @State private var skyStart: Date?
     @State private var skyRushAt: TimeInterval?
     @State private var showSettings = false
+    /// The hosts' page over a terminal on a stack of its own (the automated
+    /// flows'); on Threads' it is pushed there by value (`openHostsPage`).
     @State private var showHosts = false
     @State private var opened = false
     /// A computer's Server Status, from the sidebar's row: a page pushed
@@ -545,13 +548,21 @@ struct TerminalScreen: View {
         return ""
     }
 
+    /// The hosts' page, from the sidebar over the screen: pushed by value
+    /// onto Threads' stack, as a host picked on it is. Pushed by a flag here,
+    /// under the values the page's rows push, it had SwiftUI take a pick two
+    /// pages in at once.
+    private func openHostsPage() {
+        if let openHosts { openHosts(model.host?.id) } else { showHosts = true }
+    }
+
     private func sidebar(live: Bool, locateSelection: Bool, cover: Bool = false) -> some View {
         SidebarPanel(
             model: model,
             done: { if !wide { showTree = false } },
             onEditHost: { showTree = false; editingHost = model.host },
             onSettings: { showSettings = true },
-            onHosts: cover ? { showHosts = true } : nil,
+            onHosts: cover ? { openHostsPage() } : nil,
             // Under no chat: the overview is the terminal's.
             onOverview: {
                 model.closeChat()

@@ -11,6 +11,8 @@ struct HostsView: View {
     /// Another host's terminal in place of one opened here (its sidebar's
     /// Space menu), from Threads.
     @Environment(\.openTerminal) private var openTerminal
+    /// Threads' stack, this page's own on it: none on the automated flows'.
+    @Environment(\.threadsPath) private var threadsPath
     @ObservedObject private var lang = AppLanguage.shared
     @State private var adding = false
     @State private var search = ""
@@ -74,8 +76,9 @@ struct HostsView: View {
         .navigationDestination(for: HostTerminal.self) { target in
             terminal(target.host)
         }
-        // A separate destination type so the menu's Connect can push
-        // without fighting the value-based destinations above.
+        // The menu's Connect on a stack with no path to push it on (the
+        // automated flows'): a type of its own, so as not to fight the
+        // value-based destinations above.
         .navigationDestination(item: $connecting) { target in
             terminal(target.host)
         }
@@ -121,6 +124,18 @@ struct HostsView: View {
         }
     }
 
+    /// Into `host`'s terminal from its row's menu: by value on Threads'
+    /// stack, as its page's Connect goes there. Pushed by a flag, it was no
+    /// part of the path: the hosts' page its sidebar pushes by value
+    /// (`openHosts`) took its place, and back from that went past it.
+    private func connect(_ host: Host) {
+        if let threadsPath {
+            threadsPath.wrappedValue.append(HostTerminal(host: host))
+        } else {
+            connecting = ConnectTarget(host: host)
+        }
+    }
+
     /// Delete, once asked: not a host others are reached through.
     private func askDelete(_ host: Host) {
         if store.reachedThrough(host.id).isEmpty { pendingDelete = host } else { jumpInUse = host }
@@ -148,11 +163,11 @@ struct HostsView: View {
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) { askDelete(host) } label: { Label(tr("delete"), systemImage: "trash") }
-            Button { connecting = ConnectTarget(host: host) } label: { Label(tr("connect"), systemImage: "bolt.horizontal") }
+            Button { connect(host) } label: { Label(tr("connect"), systemImage: "bolt.horizontal") }
                 .tint(.green)
         }
         .contextMenu {
-            Button { connecting = ConnectTarget(host: host) } label: { Label(tr("connect"), systemImage: "bolt.horizontal") }
+            Button { connect(host) } label: { Label(tr("connect"), systemImage: "bolt.horizontal") }
             if let session = sessions.existing(host.id), session.isConnected {
                 // Disconnected, not closed: a session the list no longer
                 // holds is one home connects again.
@@ -236,13 +251,14 @@ private struct HostSection: Identifiable {
     let hosts: [Host]
 }
 
-/// The push target for the menu's Connect. Its own type so it does not
-/// collide with the list's `navigationDestination(for: Host.self)`.
+/// The push target for the menu's Connect where there is no path to push
+/// a `HostTerminal` on. Its own type so it does not collide with the list's
+/// `navigationDestination(for: Host.self)`.
 private struct ConnectTarget: Hashable {
     let host: Host
 }
 
-/// A host's terminal, pushed from its page.
+/// A host's terminal, pushed from its page, or its row's menu.
 struct HostTerminal: Hashable {
     let host: Host
 }

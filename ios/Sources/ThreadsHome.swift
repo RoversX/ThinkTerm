@@ -23,7 +23,9 @@ struct ThreadsHome: View {
         /// `Sessions.probeId`); with `panel`, it comes with its sidebar out,
         /// a Space of it having been picked in another host's.
         case terminal(UUID, panel: Bool)
-        case hosts
+        /// The hosts' page; `over`, the host whose terminal's sidebar opened
+        /// it, whose terminal goes with it if it is deleted there.
+        case hosts(over: UUID?)
         case settings
         /// A computer's Server Status, by its host's id and name: from its
         /// ⋯ menu on a wide screen, the whole window's.
@@ -36,7 +38,7 @@ struct ThreadsHome: View {
                 place: .home,
                 onOpen: { id, _ in path.append(Route.terminal(id, panel: false)) },
                 onSettings: { path.append(Route.settings) },
-                onHosts: { path.append(Route.hosts) },
+                onHosts: { path.append(Route.hosts(over: nil)) },
                 onAddHost: { adding = true },
                 serverStatus: { id, name in path.append(Route.server(id, name)) },
                 live: path.isEmpty
@@ -50,8 +52,12 @@ struct ThreadsHome: View {
                             switchTerminal(to: to, panel: keepPanel)
                         })
                     }
-                case .hosts:
-                    HostsView()
+                case .hosts(let over):
+                    HostsView(onDeleted: { id in
+                        // The session under it has been shut down: its
+                        // route goes too, with the pages pushed over it.
+                        if id == over { path = NavigationPath() }
+                    })
                 case .settings:
                     SettingsView(showLog: nil)
                 case .server(let id, let name):
@@ -65,6 +71,9 @@ struct ThreadsHome: View {
         // its sidebar too: from Threads, as one opened here would be.
         .environment(\.openTerminal) { id, panel in showTerminal(id, panel: panel) }
         .environment(\.threadsPath, $path)
+        // The hosts' page from a terminal's sidebar: by value, on this
+        // stack, as the pages a host's row and its page push are.
+        .environment(\.openHosts) { over in path.append(Route.hosts(over: over)) }
         .sheet(isPresented: $adding) {
             HostEditView(host: Host()) { host, secret, passphrase in
                 Keychain.save(secret, account: host.id.uuidString)
@@ -139,6 +148,9 @@ private struct OpenTerminalKey: EnvironmentKey {
 
 extension EnvironmentValues {
     @Entry var threadsPath: Binding<NavigationPath>? = nil
+    /// Push the hosts' page onto Threads' stack, over the terminal of the
+    /// host given (none for the probe's).
+    @Entry var openHosts: ((UUID?) -> Void)? = nil
 
     var openTerminal: ((UUID, Bool) -> Void)? {
         get { self[OpenTerminalKey.self] }
