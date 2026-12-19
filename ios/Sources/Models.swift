@@ -155,6 +155,16 @@ final class HostStore: ObservableObject {
         save()
     }
 
+    /// The hosts `ids` names, put in that order: they take the places
+    /// they held between them, so the rest keep theirs.
+    func reorder(_ ids: [UUID]) {
+        let slots = hosts.indices.filter { ids.contains(hosts[$0].id) }
+        let moved = ids.compactMap { id in hosts.first { $0.id == id } }
+        guard slots.count == moved.count, slots.count == ids.count else { return }
+        for (slot, host) in zip(slots, moved) { hosts[slot] = host }
+        save()
+    }
+
     /// The groups in use, for the editor's suggestions.
     var groups: [String] {
         Array(Set(hosts.map(\.group).filter { !$0.isEmpty })).sorted()

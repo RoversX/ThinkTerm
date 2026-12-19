@@ -22,6 +22,8 @@ struct HostsView: View {
     @State private var connecting: ConnectTarget?
     /// A host about to be added for a machine of the tailnet.
     @State private var addingMachine: Host?
+    /// Putting the hosts in order: each row drags by its handle.
+    @State private var editMode: EditMode = .inactive
 
     var body: some View {
         List {
@@ -44,11 +46,13 @@ struct HostsView: View {
             } else if sections.count == 1, sections[0].title == nil {
                 Section {
                     ForEach(sections[0].hosts) { row($0) }
+                        .onMove(perform: mover(sections[0]))
                 }
             } else {
                 ForEach(sections) { group in
                     Section(group.title ?? tr("hosts.other")) {
                         ForEach(group.hosts) { row($0) }
+                            .onMove(perform: mover(group))
                     }
                 }
             }
@@ -63,6 +67,7 @@ struct HostsView: View {
             )
         }
         .listStyle(.insetGrouped)
+        .environment(\.editMode, $editMode)
         .scrollContentBackground(.hidden)
         .background(Color.pageBackdrop.ignoresSafeArea())
         .performancePage(.hosts)
@@ -83,9 +88,17 @@ struct HostsView: View {
             terminal(target.host)
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { adding = true } label: { Image(systemName: "plus") }
-                    .accessibilityLabel(tr("hosts.add"))
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if editMode.isEditing {
+                    Button(tr("done")) { withAnimation { editMode = .inactive } }
+                        .fontWeight(.semibold)
+                } else {
+                    if canReorder {
+                        Button(tr("edit")) { withAnimation { editMode = .active } }
+                    }
+                    Button { adding = true } label: { Image(systemName: "plus") }
+                        .accessibilityLabel(tr("hosts.add"))
+                }
             }
         }
         .sheet(isPresented: $adding) {
@@ -216,6 +229,24 @@ struct HostsView: View {
             Keychain.save(passphrase, account: copy.id.uuidString + ".passphrase")
         }
         store.upsert(copy)
+    }
+
+    /// Order is the whole list's: not while a search shows part of it. A
+    /// row moves within its own section, so only while one has two or more.
+    private var canReorder: Bool {
+        search.trimmingCharacters(in: .whitespaces).isEmpty && sections.contains { $0.hosts.count > 1 }
+    }
+
+    /// A section's rows moved: the store keeps the order, which home, the
+    /// sidebar's Space menu and its swipes follow. A section of one has
+    /// nowhere to move its row: no handle.
+    private func mover(_ section: HostSection) -> ((IndexSet, Int) -> Void)? {
+        guard canReorder, section.hosts.count > 1 else { return nil }
+        return { from, to in
+            var ids = section.hosts.map(\.id)
+            ids.move(fromOffsets: from, toOffset: to)
+            store.reorder(ids)
+        }
     }
 
     private var matches: [Host] {

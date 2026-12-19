@@ -1,9 +1,18 @@
 package com.roversx.thinkterm
 
+import android.os.Build
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,16 +33,34 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -41,6 +68,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import kotlin.math.abs
+import kotlinx.coroutines.launch
 
 /// The saved hosts, searched and grouped, each a row that opens its own
 /// page (`hostPage`, kept by the caller so the way back from its terminal
@@ -233,11 +263,29 @@ private fun HostList(
     val matches = remember(hosts, search) { matchingHosts(hosts, search) }
     val sections = remember(hosts, matches) { hostSections(hosts, matches) }
     val colors = GroupedColors(MaterialTheme.colorScheme.surface.luminance() < 0.5f)
+    // Putting the hosts in order, as iOS's list in edit mode: each row
+    // drags by its handle. Order is the whole list's: not while a search
+    // shows part of it. A row moves within its own section, so only while
+    // one has two or more.
+    var editing by remember { mutableStateOf(false) }
+    val canReorder = search.isBlank() && sections.any { it.hosts.size > 1 }
+    val moving = editing && canReorder
+    BackHandler(enabled = editing) { editing = false }
+    fun line(host: Host): String = Sessions.existing(host.id).let { session ->
+        withVia(hostLine(store, host), session?.reachedVia, session?.reachedQuic == true)
+    }
 
     GroupedPage(
         tr("hosts"),
         onBack = onBack,
-        trailing = { GlassIconButton("plus", tr("newhost")) { add(Host()) } },
+        trailing = {
+            if (editing) {
+                GlassTextButton(tr("done"), bold = true) { editing = false }
+            } else {
+                if (canReorder) GlassTextButton(tr("edit")) { editing = true }
+                GlassIconButton("plus", tr("newhost")) { add(Host()) }
+            }
+        },
     ) {
         GlassSearchField(search, tr("hosts.search"), Modifier.padding(horizontal = 16.dp, vertical = 6.dp), onSearch)
 
@@ -255,12 +303,20 @@ private fun HostList(
             val grouped = sections.size > 1 || sections.firstOrNull()?.title != null
             for (section in sections) {
                 Group(if (grouped) section.title ?: tr("hosts.other") else null) {
-                    for (host in section.hosts) {
+                    // The store keeps the order, which home, the sidebar's
+                    // Space menu and its swipes follow.
+                    if (moving) {
+                        MovableRows(section.hosts.map { it.id }, onMove = store::reorder) { id ->
+                            section.hosts.firstOrNull { it.id == id }?.let { host ->
+                                HostRowContent(host.title, line(host), monospaced = true, session = Sessions.existing(host.id)) {
+                                    DesktopIcon(host.iconFile, size = 21.dp, tint = colors.primary)
+                                }
+                            }
+                        }
+                    } else for (host in section.hosts) {
                         HostListRow(
                             host = host,
-                            line = Sessions.existing(host.id).let { session ->
-                                withVia(hostLine(store, host), session?.reachedVia, session?.reachedQuic == true)
-                            },
+                            line = line(host),
                             session = Sessions.existing(host.id),
                             // Disconnected, not closed: a session the list no
                             // longer holds is one home connects again.
@@ -434,6 +490,210 @@ internal fun HostsEmptyState(add: () -> Unit) {
             DesktopIcon("plus", size = 20.dp, tint = Color.White)
             Spacer(Modifier.width(8.dp))
             Text(tr("hosts.add"), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+/// A card's rows put in another order by hand: each drags by its handle,
+/// the others making room as it passes them; let go, `onMove` has the new
+/// order at once, and the row settles into the place it landed in. A drag
+/// taken away by another gesture puts the row back, and moves nothing. A
+/// row moves only within its card. Drawn as `Group`'s rows are -- the
+/// card's colour, a hairline between two -- with the card's colour, not a
+/// hole, where a held row was.
+@Composable
+private fun MovableRows(ids: List<String>, onMove: (List<String>) -> Unit, content: @Composable RowScope.(String) -> Unit) {
+    val colors = groupedColors()
+    val view = LocalView.current
+    val gap = with(LocalDensity.current) { 0.5.dp.toPx() }
+    val scope = rememberCoroutineScope()
+    val heights = remember { mutableStateMapOf<String, Int>() }
+    // The row in hand, how far the finger has taken it, and its way into
+    // its place once let go.
+    var held by remember { mutableStateOf<String?>(null) }
+    var drag by remember { mutableFloatStateOf(0f) }
+    var landing by remember { mutableStateOf(false) }
+    val land = remember { Animatable(0f) }
+    val latest by rememberUpdatedState(ids)
+    // While a row lands, the order it was let go in: the new one is had
+    // already, and shown once it has landed.
+    var settling by remember { mutableStateOf<List<String>?>(null) }
+    val order by remember { derivedStateOf { settling ?: latest } }
+    val moved by rememberUpdatedState(onMove)
+
+    fun step(i: Int): Float = (heights[order[i]] ?: 0) + gap
+    // As far as the card's first and last place, and no further.
+    fun travel(from: Int): Float =
+        drag.coerceIn(-(0 until from).sumOf { step(it).toDouble() }.toFloat(), (from + 1 until order.size).sumOf { step(it).toDouble() }.toFloat())
+    // The place the held row is over: past the middle of a row, it has it.
+    fun target(from: Int, travel: Float): Int {
+        var at = from
+        var passed = 0f
+        val rows = if (travel > 0) (from + 1 until order.size) else (from - 1 downTo 0)
+        for (i in rows) {
+            val half = (heights[order[i]] ?: 0) / 2f
+            if (abs(travel) <= passed + gap + half) break
+            at = i
+            passed += step(i)
+        }
+        return at
+    }
+    // How far the held row goes to sit in place `to`.
+    fun slot(from: Int, to: Int): Float = when {
+        to > from -> (from + 1..to).sumOf { step(it).toDouble() }.toFloat()
+        to < from -> -(to until from).sumOf { step(it).toDouble() }.toFloat()
+        else -> 0f
+    }
+    fun letGo(id: String) {
+        val from = order.indexOf(id)
+        if (held != id || landing) return
+        if (from < 0) {
+            held = null
+            drag = 0f
+            return
+        }
+        val to = target(from, travel(from))
+        landing = true
+        view.performHapticFeedback(HapticFeedbackConstants.GESTURE_END)
+        // Where it was let go is where it goes, now, not once it has
+        // landed: what takes the rows away meanwhile -- done, back, a
+        // search -- does not take the new order with them.
+        if (to != from) {
+            settling = order
+            moved(order.toMutableList().apply { add(to, removeAt(from)) })
+        }
+        scope.launch {
+            land.snapTo(travel(from))
+            land.animateTo(slot(from, to), tween(180, easing = FastOutSlowInEasing))
+            // The new order shown and the rows back in their own places, in
+            // one frame: nothing jumps.
+            settling = null
+            held = null
+            drag = 0f
+            landing = false
+        }
+    }
+    // Taken from the finger by another gesture: back where it was, the
+    // rows it had passed with it, and nothing moved.
+    fun putBack(id: String) {
+        val from = order.indexOf(id)
+        if (held != id || landing) return
+        if (from < 0) {
+            held = null
+            drag = 0f
+            return
+        }
+        val at = travel(from)
+        drag = 0f
+        landing = true
+        scope.launch {
+            land.snapTo(at)
+            land.animateTo(0f, tween(180, easing = FastOutSlowInEasing))
+            held = null
+            landing = false
+        }
+    }
+
+    val from = held?.let { order.indexOf(it) } ?: -1
+    val to = if (from >= 0) target(from, travel(from)) else -1
+    Column(
+        Modifier.fillMaxWidth().drawBehind {
+            drawRect(colors.card)
+            var y = 0f
+            for (i in 0 until order.lastIndex) {
+                y += heights[order[i]] ?: 0
+                drawRect(colors.hairline, Offset(0f, y), Size(size.width, gap))
+                y += gap
+            }
+        },
+        verticalArrangement = Arrangement.spacedBy(0.5.dp),
+    ) {
+        order.forEachIndexed { i, id ->
+            key(id) {
+                // The rows the held one has passed step aside by its height.
+                val aside = when {
+                    from < 0 || i == from -> 0f
+                    i in (from + 1)..to -> -step(from)
+                    i in to until from -> step(from)
+                    else -> 0f
+                }
+                val shift by animateFloatAsState(aside, if (from >= 0) tween(180, easing = FastOutSlowInEasing) else snap(), label = "aside")
+                val inHand = id == held && from >= 0
+                Box(
+                    Modifier
+                        .onSizeChanged { heights[id] = it.height }
+                        // A screen reader's way to move it, a place at a time:
+                        // on the row as one, which a screen reader lands on
+                        // and reads by the host's name.
+                        .semantics(mergeDescendants = true) {
+                            fun swap(other: Int): Boolean {
+                                if (other !in order.indices || held != null) return false
+                                moved(order.toMutableList().apply { this[other] = this[i].also { this[i] = this[other] } })
+                                return true
+                            }
+                            customActions = listOfNotNull(
+                                if (i > 0) CustomAccessibilityAction(tr("move.up")) { swap(i - 1) } else null,
+                                if (i < order.lastIndex) CustomAccessibilityAction(tr("move.down")) { swap(i + 1) } else null,
+                            )
+                        }
+                        .zIndex(if (inHand) 1f else 0f)
+                        .graphicsLayer {
+                            translationY = when {
+                                from < 0 -> 0f
+                                inHand -> if (landing) land.value else travel(from)
+                                else -> shift
+                            }
+                            shadowElevation = if (inHand) 8.dp.toPx() else 0f
+                        },
+                ) {
+                    GroupRow {
+                        content(id)
+                        // A card of one has nowhere to move its row: no handle.
+                        if (order.size > 1) Box(
+                            Modifier
+                                .size(40.dp)
+                                .pointerInput(id) {
+                                    detectVerticalDragGestures(
+                                        onDragStart = {
+                                            if (held == null) {
+                                                held = id
+                                                drag = 0f
+                                                view.performHapticFeedback(HapticFeedbackConstants.GESTURE_START)
+                                            }
+                                        },
+                                        onDragEnd = { letGo(id) },
+                                        onDragCancel = { putBack(id) },
+                                    ) { change, dy ->
+                                        if (held != id || landing) return@detectVerticalDragGestures
+                                        change.consume()
+                                        val at = order.indexOf(id)
+                                        if (at < 0) return@detectVerticalDragGestures
+                                        val before = target(at, travel(at))
+                                        drag += dy
+                                        if (target(at, travel(at)) != before) {
+                                            view.performHapticFeedback(
+                                                if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK else HapticFeedbackConstants.CLOCK_TICK,
+                                            )
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) { MoveHandle(colors.tertiary) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The handle a row drags by: three lines, as iOS's.
+@Composable
+private fun MoveHandle(tint: Color) {
+    Canvas(Modifier.size(width = 18.dp, height = 12.dp)) {
+        val stroke = 1.8.dp.toPx()
+        for (k in 0..2) {
+            val y = stroke / 2 + k * (size.height - stroke) / 2
+            drawLine(tint, Offset(0f, y), Offset(size.width, y), stroke, StrokeCap.Round)
         }
     }
 }

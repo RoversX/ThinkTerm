@@ -160,6 +160,16 @@ class HostStore private constructor(context: Context) {
         save()
     }
 
+    /// The hosts `ids` names, put in that order: they take the places they
+    /// held between them, so the rest keep theirs.
+    fun reorder(ids: List<String>) {
+        val slots = hosts.indices.filter { hosts[it].id in ids }
+        val moved = ids.mapNotNull { id -> hosts.firstOrNull { it.id == id } }
+        if (slots.size != moved.size || slots.size != ids.size) return
+        hosts = hosts.toMutableList().also { list -> slots.zip(moved).forEach { (slot, host) -> list[slot] = host } }
+        save()
+    }
+
     fun forgetHostKey(id: String) {
         val at = hosts.indexOfFirst { it.id == id }
         if (at < 0 || hosts[at].knownHost == null) return
