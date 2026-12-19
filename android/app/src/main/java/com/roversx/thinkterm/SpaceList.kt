@@ -5,6 +5,8 @@ import android.content.pm.ApplicationInfo
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -29,6 +31,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -518,21 +522,11 @@ fun SpaceList(
             ) {
                 if (onBack != null) ListCircle("chevron-left", tr("threads"), backdrop, dark, tint = tint) { onBack() }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if ((place == ListPlace.HOME || cover) && compactTitle && !searching && host != null) {
-                        Box(
-                            Modifier.heightIn(min = 44.dp)
-                                .clickable(role = Role.Button, onClickLabel = tr("home.view.pick")) { picking = true }
-                                .padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Text(
-                                if (reposView) tr("home.view.repos") else model?.shownSpace()?.name ?: host.display,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                    if ((place == ListPlace.HOME || cover) && host != null) {
+                        CompactHomeTitle(
+                            if (reposView) tr("home.view.repos") else model?.shownSpace()?.name ?: host.display,
+                            visible = compactTitle && !searching,
+                        ) { picking = true }
                     }
                 }
                 // Only the threads the Status panel has something in, or every
@@ -669,6 +663,52 @@ internal fun ChatFirstAsk(settings: AppSettings, onDismiss: () -> Unit, then: ()
 /// place of a host's Space.
 private const val REPOS_KEY = "\u0000repos"
 
+/// Keep both sizes of the title plain. A press softens the lettering
+/// without drawing a ripple behind it.
+@Composable
+private fun Modifier.viewPickerButton(enabled: Boolean = true, onClick: () -> Unit): Modifier {
+    val interactions = remember { MutableInteractionSource() }
+    val pressed by interactions.collectIsPressedAsState()
+    val opacity = animateFloatAsState(
+        if (pressed) 0.6f else 1f,
+        animationSpec = tween(if (pressed) 55 else 140),
+        label = "view picker press",
+    )
+    return clickable(
+        interactionSource = interactions,
+        indication = null,
+        enabled = enabled,
+        role = Role.Button,
+        onClickLabel = tr("home.view.pick"),
+        onClick = onClick,
+    ).graphicsLayer { alpha = opacity.value }
+}
+
+@Composable
+private fun CompactHomeTitle(title: String, visible: Boolean, onClick: () -> Unit) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(140, easing = LinearOutSlowInEasing)),
+        exit = fadeOut(tween(110)),
+    ) {
+        Box(
+            Modifier.heightIn(min = 44.dp)
+                .viewPickerButton(enabled = visible, onClick = onClick)
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(
+                title,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
 /// Threads home's head: what it shows, large -- a Space, or every
 /// computer's projects by repository -- and under it where (the computer,
 /// its dot saying how its connection is). A tap picks another
@@ -678,7 +718,7 @@ private fun HomeTitle(title: String, under: String, model: TerminalModel?, panel
     val primary = MaterialTheme.colorScheme.onSurface
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     Box(Modifier.padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 8.dp)) {
-        Column(Modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(horizontal = 6.dp, vertical = 4.dp)) {
+        Column(Modifier.clip(MaterialTheme.shapes.medium).viewPickerButton(onClick = onClick).padding(horizontal = 6.dp, vertical = 4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     title,
