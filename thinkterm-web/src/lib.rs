@@ -16,6 +16,7 @@ pub mod fallback;
 pub mod glyphs;
 pub mod gpu;
 pub mod graphics;
+pub mod heard;
 pub mod host;
 pub mod ime;
 pub mod keymap;

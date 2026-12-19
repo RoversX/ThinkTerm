@@ -49,6 +49,16 @@ pub(crate) fn test_link() -> SshLink {
     )
 }
 
+/// A dial of `link`'s, as `connect` makes one, with what it would send
+/// handed to the test rather than to a network thread.
+#[cfg(test)]
+pub(crate) fn test_dial(link: &SshLink) -> (u64, tokio::sync::mpsc::UnboundedReceiver<Out>) {
+    let (dial, _) = link.begin_dial();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    *link.0.out.borrow_mut() = Some(tx);
+    (dial, rx)
+}
+
 /// [`test_link`], open, with what it would send handed to the test.
 #[cfg(test)]
 pub(crate) fn test_link_open() -> (SshLink, tokio::sync::mpsc::UnboundedReceiver<Out>) {
@@ -76,7 +86,14 @@ struct Inner {
     connecting: RefCell<Option<oneshot::Sender<Result<()>>>>,
     lease: RefCell<Lease>,
     inbound: RefCell<Vec<u8>>,
+    /// What has come in on its dials so far, pings and their answers
+    /// aside (`Link::heard`); and of the dial open now, where in a frame
+    /// it is.
+    heard: Cell<u64>,
+    stream: RefCell<thinkterm_web::heard::Heard>,
     open: Cell<bool>,
+    /// Whether QUIC carries the dial open now (`opened`).
+    quic: Cell<bool>,
     generation: Cell<u64>,
     /// The dial whose network thread speaks for this link now. A thread
     /// of one since shut down or replaced may still be saying goodbye, and
@@ -99,7 +116,10 @@ impl SshLink {
             connecting: RefCell::new(None),
             lease: RefCell::new(Lease::default()),
             inbound: RefCell::new(Vec::new()),
+            heard: Cell::new(0),
+            stream: RefCell::default(),
             open: Cell::new(false),
+            quic: Cell::new(false),
             generation: Cell::new(0),
             dial: Cell::new(0),
         }))
@@ -135,6 +155,22 @@ impl SshLink {
         self.0.dial.get() == dial
     }
 
+    /// Shut down (`Link::shutdown`), `last` the network thread's last word.
+    fn let_go(&self, last: Out) {
+        if let Some(out) = self.0.out.borrow_mut().take() {
+            let _ = out.send(last);
+        }
+        // Its thread's last words come after this, maybe after a dial made
+        // since; they are not that dial's.
+        self.0.dial.set(self.0.dial.get() + 1);
+        self.0.open.set(false);
+        self.0.quic.set(false);
+        self.0.serials.borrow_mut().drain();
+        // A reconnect task can still hold this link alive. Its dial must
+        // finish without waiting for network events the core now discards.
+        self.0.connecting.borrow_mut().take();
+    }
+
     /// Hold the host to no key on the dials after this one: the next asks
     /// for the one it has now (`Net::HostKeyRequired`). The connection up
     /// now stays.
@@ -155,11 +191,13 @@ impl SshLink {
         }
     }
 
-    /// The transport came up.
-    pub fn opened(&self) {
+    /// The transport came up, over QUIC or not.
+    pub fn opened(&self, quic: bool) {
         self.0.inbound.borrow_mut().clear();
+        *self.0.stream.borrow_mut() = Default::default();
         self.0.serials.borrow_mut().drain();
         self.0.open.set(true);
+        self.0.quic.set(quic);
         self.0.generation.set(self.0.generation.get() + 1);
         if let Some(tx) = self.0.connecting.borrow_mut().take() {
             let _ = tx.send(Ok(()));
@@ -197,13 +235,13 @@ impl SshLink {
     /// Leave this device's file at `path` on the host as `name`, on a
     /// channel beside the protocol's; the network thread says how it goes
     /// (`Net::UploadProgress`) and how it ended (`Net::Uploaded`) for
-    /// `id`. False when there is no connection to send it on.
-    pub fn upload(&self, id: u64, name: String, path: String) -> bool {
+    /// `id`. The dial it went on, whose end is its end too; none when
+    /// there is no connection to send it on.
+    pub fn upload(&self, id: u64, name: String, path: String) -> Option<u64> {
         let out = self.0.out.borrow();
-        match out.as_ref().filter(|_| self.0.open.get()) {
-            Some(out) => out.send(Out::Upload { id, name, path }).is_ok(),
-            None => false,
-        }
+        let out = out.as_ref().filter(|_| self.0.open.get())?;
+        out.send(Out::Upload { id, name, path }).ok()?;
+        Some(self.0.dial.get())
     }
 
     /// Give upload `id` up.
@@ -278,6 +316,8 @@ impl SshLink {
     /// requests and hands pushes on; a partial PDU waits for more.
     pub fn feed(&self, bytes: &[u8]) -> Result<()> {
         self.0.inbound.borrow_mut().extend_from_slice(bytes);
+        let counted = self.0.stream.borrow_mut().feed(bytes);
+        self.0.heard.set(self.0.heard.get() + counted);
         loop {
             let decoded = {
                 let mut inbound = self.0.inbound.borrow_mut();
@@ -418,23 +458,27 @@ impl Link for SshLink {
         self.connect()
     }
 
+    fn heard(&self) -> u64 {
+        self.0.heard.get()
+    }
+
     fn beside(&self) -> LocalFuture<Result<Option<Self>>> {
         // The one channel carries them, as it carries everything.
         Box::pin(async { Ok(None) })
     }
 
     fn shutdown(&self) {
-        if let Some(out) = self.0.out.borrow_mut().take() {
-            let _ = out.send(Out::Close);
+        self.let_go(Out::Close);
+    }
+
+    fn shutdown_unanswered(&self) {
+        // Counted against QUIC now: the network thread counts it as it
+        // ends the connection, maybe after a dial made since has picked
+        // its way.
+        if self.0.open.get() && self.0.quic.get() {
+            crate::quic::unanswered(&self.0.params.borrow());
         }
-        // Its thread's last words come after this, maybe after a dial made
-        // since; they are not that dial's.
-        self.0.dial.set(self.0.dial.get() + 1);
-        self.0.open.set(false);
-        self.0.serials.borrow_mut().drain();
-        // A reconnect task can still hold this link alive. Its dial must
-        // finish without waiting for network events the core now discards.
-        self.0.connecting.borrow_mut().take();
+        self.let_go(Out::Unanswered);
     }
 
     fn lease(&self) -> std::cell::Ref<'_, Lease> {
@@ -568,5 +612,54 @@ mod tests {
         pool.run_until_stalled();
         assert!(finished.get());
         assert!(weak.upgrade().is_none());
+    }
+
+    /// Given up on for want of an answer, a dial over QUIC counts against
+    /// QUIC then and there: the dial made next, maybe before the network
+    /// thread has ended the connection, does not take QUIC again. One over
+    /// SSH says nothing of QUIC; either goes with its reason.
+    #[test]
+    fn a_dial_given_up_on_over_quic_keeps_the_next_off_quic_at_once() {
+        let _one = crate::quic::one_at_a_time();
+        for quic in [false, true] {
+            let (link, mut wire) = test_link_open();
+            link.0.params.borrow_mut().quic = true;
+            let target = crate::quic::target(&link.0.params.borrow()).unwrap();
+            link.opened(quic);
+            link.shutdown_unanswered();
+            assert!(matches!(wire.try_recv(), Ok(Out::Unanswered)));
+            assert_eq!(target.may_try(), !quic, "over QUIC: {quic}");
+            assert!(!link.is_open());
+        }
+    }
+
+    /// What a wait on an answer looks at (`Link::heard`), looked at
+    /// between the pieces bytes come in: a ping or the answer to one moves
+    /// it at no point, whatever piece of it has come, and an answer moves
+    /// it with each piece, only ever up.
+    #[test]
+    fn a_ping_in_pieces_is_never_heard_and_an_answer_is_as_it_comes() {
+        let (link, _wire) = test_link_open();
+        let encode = |pdu: Pdu| {
+            let mut bytes = vec![];
+            pdu.encode(&mut bytes, 0).unwrap();
+            bytes
+        };
+        for bytes in [encode(Pdu::Ping(codec::Ping {})), encode(Pdu::Pong(codec::Pong {}))] {
+            for cut in 1..bytes.len() {
+                link.feed(&bytes[..cut]).unwrap();
+                assert_eq!(link.heard(), 0, "cut at {cut}");
+                link.feed(&bytes[cut..]).unwrap();
+                assert_eq!(link.heard(), 0, "cut at {cut}");
+            }
+        }
+        let answer = encode(Pdu::ErrorResponse(codec::ErrorResponse { reason: "a slow answer ".repeat(40) }));
+        let mut seen = vec![];
+        for piece in answer.chunks(16) {
+            link.feed(piece).unwrap();
+            seen.push(link.heard());
+        }
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+        assert_eq!(*seen.last().unwrap(), answer.len() as u64);
     }
 }

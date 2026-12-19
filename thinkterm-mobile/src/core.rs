@@ -30,7 +30,7 @@ use thinkterm_agent_chat::view::{Chat as ChatModel, PendingSends, ViewChange};
 use thinkterm_agent_chat::{Choice as ChatChoice, Op as ChatOp};
 use thinkterm_render::pipeline::GpuTexture;
 use thinkterm_web::app::{build_session, grid_for, App, PaneCell, Setup};
-use thinkterm_web::attach::{attach, Attached, ProtocolMismatch};
+use thinkterm_web::attach::{answered_within, attach, Attached, ProtocolMismatch};
 use thinkterm_web::glyphs::GlyphCache;
 use thinkterm_web::gpu::Gpu;
 use thinkterm_web::host::AppHost;
@@ -592,6 +592,11 @@ struct State {
     /// A handshake is on the wire: a surface that comes and goes
     /// meanwhile must not start a second one over the same lease.
     attaching: bool,
+    /// How long a handshake, and the App's own asks once attached
+    /// (`App::set_answer_limit_ms`), may wait for the server's answers
+    /// before the link is dropped and dialled again (`answered_within`);
+    /// shorter in tests.
+    answer_limit_ms: f64,
     animating: bool,
     stats: Stats,
     notify: Arc<dyn Notify>,
@@ -615,6 +620,10 @@ struct State {
     /// whose host has changed by the time its file is ready -- edited and
     /// connected to again -- is not sent to the new one.
     upload_hosts: std::collections::HashMap<u64, Option<(String, u16, String)>>,
+    /// The link's dial each upload under way went on (`SshLink::upload`):
+    /// it ends as that dial's connection does, not as one before or after
+    /// it does. An entry goes when its upload ends.
+    upload_dials: std::collections::HashMap<u64, u64>,
     /// The tab the App before zoomed for want of room, and the server it
     /// is on: handed to the next App on that server, which puts it back
     /// when it leaves it (`App::one_pane_zoomed`).
@@ -818,6 +827,7 @@ impl State {
             next_generation: 1,
             link_serial: 0,
             attaching: false,
+            answer_limit_ms: thinkterm_web::attach::ANSWER_LIMIT_MS,
             animating: false,
             stats: Stats::default(),
             notify,
@@ -833,6 +843,7 @@ impl State {
             composing: false,
             upload_panes: Default::default(),
             upload_hosts: Default::default(),
+            upload_dials: Default::default(),
             one_pane_zoomed: None,
             server_palette: None,
             observed_runs: None,
@@ -1029,6 +1040,18 @@ impl State {
             // after is no news of a run whose end nobody saw.
             if down {
                 self.agent_runs.lost_sight();
+                // The chat's channel went with the connection -- one the
+                // App gave up on too, whose own end may come only after the
+                // next dial is up, and then cuts nothing: said as
+                // reconnecting now, what is said meanwhile is held for its
+                // opening on the next connection. Sent under this opening,
+                // it would go out on the next connection, where nothing
+                // reads it.
+                if self.chat.is_some() {
+                    let reason = self.app.as_ref().and_then(|app| app.lost_because()).unwrap_or_default();
+                    self.chat_cut(&reason);
+                    self.publish_chat();
+                }
             }
             // The reattach handshake retrieves the current layout itself.
             self.layout_polled = Instant::now();
@@ -2117,8 +2140,13 @@ impl State {
                 let moved = self.upload_hosts.remove(&id).is_some_and(|begun| begun != self.icons_host);
                 if moved {
                     self.upload_ended(id, Err("the host changed".into()));
-                } else if !self.link.as_ref().is_some_and(|link| link.upload(id, name, path)) {
-                    self.upload_ended(id, Err("not connected".into()));
+                } else {
+                    match self.link.as_ref().and_then(|link| link.upload(id, name, path)) {
+                        Some(dial) => {
+                            self.upload_dials.insert(id, dial);
+                        }
+                        None => self.upload_ended(id, Err("not connected".into())),
+                    }
                 }
             }
             Cmd::PasteUpload { id, text } => {
@@ -2642,6 +2670,7 @@ impl State {
     /// for the shell to read (`Core::upload_status`).
     fn upload_ended(&mut self, id: u64, result: Result<String, String>) {
         self.upload_hosts.remove(&id);
+        self.upload_dials.remove(&id);
         if result.is_err() {
             self.upload_panes.remove(&id);
         }
@@ -2653,6 +2682,15 @@ impl State {
                     Err(error) => upload.error = error,
                 }
             }
+        }
+    }
+
+    /// The uploads under way on `dial` end, for `reason`: its connection
+    /// ended, and took its side of them with it.
+    fn end_uploads_on(&mut self, dial: u64, reason: &str) {
+        let on: Vec<u64> = self.upload_dials.iter().filter(|(_, on)| **on == dial).map(|(id, _)| *id).collect();
+        for id in on {
+            self.upload_ended(id, Err(reason.to_string()));
         }
     }
 
@@ -3027,8 +3065,16 @@ impl State {
             Net::MonitorOpened { generation, latency_ms } => self.monitor.opened(generation, latency_ms),
             Net::MonitorLines { generation, lines } => self.monitor.lines(generation, lines, &*self.notify),
             Net::MonitorEnded { generation, reason } => self.monitor.ended(generation, reason, &*self.notify),
+            // Let go of before it ended by itself -- by the App, which gave
+            // up on it and may be dialling again -- what went with it goes
+            // now: its uploads, and the rest unless a dial since has come
+            // up and said its own. That one's uploads are its own.
             Net::Closed(reason) if earlier => {
-                self.end_unfinished_uploads(&reason);
+                if link.is_open() {
+                    self.end_uploads_on(dial, &reason);
+                } else {
+                    self.connection_gone(&reason, Some(dial));
+                }
                 self.notify.on_log(format!("an earlier dial ended: {reason}"));
             }
             Net::Connected { via, quic } => {
@@ -3037,7 +3083,7 @@ impl State {
                 if quic {
                     self.notify.on_log("connected over QUIC".into());
                 }
-                link.opened();
+                link.opened(quic);
                 // The server status page's channels went with the last.
                 self.monitor.connected(&link, &*self.notify);
                 // A scheme still untold for want of a link goes now.
@@ -3133,17 +3179,10 @@ impl State {
             }
             Net::Uploaded { id, result } => self.upload_ended(id, result),
             Net::Closed(reason) => {
-                self.set_via(None);
-                self.set_quic(false);
-                self.monitor.disconnected(&*self.notify);
-                // What was on its way went with the connection, and the
-                // channels of the chats left with it.
-                self.end_unfinished_uploads(&reason);
-                self.forget_kept_channels();
-                if self.chat.is_some() {
-                    self.chat_cut(&reason);
-                    self.publish_chat();
-                }
+                // Its own uploads: one on a dial given up on before it ends
+                // with that dial, which may yet get it there. Every one
+                // ends only with the link (`disconnect`, `attach_failed`).
+                self.connection_gone(&reason, Some(dial));
                 if self.app.is_none() {
                     self.conn = Conn::Disconnected(reason.clone());
                     // Gone before its App was up, which would have dialled
@@ -3157,6 +3196,24 @@ impl State {
                 // it schedules the redial and reattaches on the same pane.
                 link.closed(reason);
             }
+        }
+    }
+
+    /// What went with a connection that ended: the shell's word of the way
+    /// it went, the server status page's channels, what was on its way --
+    /// the uploads on `dial`, or every one -- and the chats' channels.
+    fn connection_gone(&mut self, reason: &str, dial: Option<u64>) {
+        self.set_via(None);
+        self.set_quic(false);
+        self.monitor.disconnected(&*self.notify);
+        match dial {
+            Some(dial) => self.end_uploads_on(dial, reason),
+            None => self.end_unfinished_uploads(reason),
+        }
+        self.forget_kept_channels();
+        if self.chat.is_some() {
+            self.chat_cut(reason);
+            self.publish_chat();
         }
     }
 
@@ -3239,13 +3296,24 @@ impl State {
         let tx = self.cmd_tx.clone();
         let serial = self.link_serial;
         self.attaching = true;
+        let platform = Rc::clone(&self.platform);
+        let limit_ms = self.answer_limit_ms;
         let spawned = self.pool.spawner().spawn_local(async move {
-            let outcome = attach(&link, size, 0, me).await.map_err(|e| {
-                match e.downcast_ref::<ProtocolMismatch>() {
+            // The connection can stay up with the server's answers stopped:
+            // each end answers the other's pings by itself. Given up on, the
+            // handshake fails as any other, and the link is dialled again.
+            let handshake = attach(&link, size, 0, me);
+            let outcome = answered_within(&*platform, limit_ms, "the handshake", || link.heard(), handshake).await;
+            // Let go of at once, and why: a way to the host that did not
+            // answer is not taken again on the dial after.
+            if outcome.as_ref().is_err_and(|err| err.is::<thinkterm_web::attach::Unanswered>()) {
+                link.shutdown_unanswered();
+            }
+            let outcome = outcome
+                .map_err(|e| match e.downcast_ref::<ProtocolMismatch>() {
                     Some(mismatch) => mismatch_text(mismatch),
                     None => format!("{e:#}"),
-                }
-            });
+                });
             let _ = tx.send(Cmd::Attached { serial, outcome });
         });
         if let Err(err) = spawned {
@@ -3264,6 +3332,8 @@ impl State {
         self.conn = Conn::Disconnected(reason.clone());
         if let Some(link) = self.link.take() {
             link.shutdown();
+            // Its close comes to no link now, and is not heard.
+            self.connection_gone(&reason, None);
         }
         if !self.dial_failed(&reason) {
             self.set_status(&format!("failed: {reason}"));
@@ -3382,6 +3452,7 @@ impl State {
             server_version: attached.server_version.clone(),
         });
         app.set_terminal_covered(self.terminal_covered);
+        app.set_answer_limit_ms(self.answer_limit_ms);
         if let Some(runs) = self.observed_runs.take() {
             app.restore_observed_runs(runs, &attached.server_id);
         }
@@ -3917,6 +3988,7 @@ fn stable_identity(device_id: &str) -> (u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codec::Pdu;
 
     #[test]
     fn a_notice_is_one_line_of_reasonable_length() {
@@ -4858,7 +4930,7 @@ mod tests {
         state.handle(Cmd::Disconnect);
         // Install a successor without opening a real SSH connection or GPU.
         let link = crate::link::test_link();
-        link.opened();
+        link.opened(false);
         state.link = Some(link.clone());
         state.conn = Conn::Connecting;
         state.set_status("new connection");
@@ -4881,6 +4953,679 @@ mod tests {
         assert!(!state.attaching);
         assert!(state.link.is_none());
         assert!(!link.is_open());
+    }
+
+    /// The next request the link sent: its serial and what it asked.
+    fn asked_on(wire: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>) -> (u64, Pdu) {
+        let Ok(crate::ssh::Out::Bytes(bytes)) = wire.try_recv() else {
+            panic!("expected a request on the wire")
+        };
+        let decoded = Pdu::decode(bytes.as_slice()).unwrap();
+        (decoded.serial, decoded.pdu)
+    }
+
+    /// The server's version, asked for on `link` and given `limit_ms` to
+    /// come; what came of it is left in the cell.
+    fn ask_version(
+        state: &State,
+        link: &SshLink,
+        limit_ms: f64,
+    ) -> Rc<RefCell<Option<Result<usize, anyhow::Error>>>> {
+        let got = Rc::new(RefCell::new(None));
+        let (link, platform, cell) = (link.clone(), Rc::clone(&state.platform), Rc::clone(&got));
+        state
+            .pool
+            .spawner()
+            .spawn_local(async move {
+                let asked = thinkterm_session::host::request(
+                    &link,
+                    Pdu::GetCodecVersion(codec::GetCodecVersion {}),
+                    |pdu| match pdu {
+                        Pdu::GetCodecVersionResponse(v) => Ok(v.codec_vers),
+                        other => Err(other),
+                    },
+                );
+                *cell.borrow_mut() =
+                    Some(answered_within(&*platform, limit_ms, "the handshake", || link.heard(), asked).await);
+            })
+            .unwrap();
+        got
+    }
+
+    /// The server's version, as the answer to the request `serial`.
+    fn answer_version(link: &SshLink, serial: u64) {
+        link.feed(&version_answer(serial)).unwrap();
+    }
+
+    /// The bytes of the server's version, as the answer to `serial`.
+    fn version_answer(serial: u64) -> Vec<u8> {
+        let mut bytes = vec![];
+        Pdu::GetCodecVersionResponse(codec::GetCodecVersionResponse {
+            codec_vers: codec::CODEC_VERSION,
+            version_string: "test".into(),
+            server_id: "server-a".into(),
+            executable_path: "thinkterm-mux-server".into(),
+            config_file_path: None,
+        })
+        .encode(&mut bytes, serial)
+        .unwrap();
+        bytes
+    }
+
+    /// Fire what is due once `wait` has passed.
+    fn fire_after(state: &mut State, wait: Duration) {
+        std::thread::sleep(wait);
+        state.platform.fire_due();
+        state.pool.run_until_stalled();
+    }
+
+    #[test]
+    fn an_answer_in_time_is_taken_and_its_limit_let_go() {
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        let got = ask_version(&state, &link, 60_000.0);
+        state.pool.run_until_stalled();
+        assert!(
+            state.platform.next_deadline().is_some(),
+            "the limit runs while the answer is awaited"
+        );
+        let (serial, asked) = asked_on(&mut wire);
+        assert!(matches!(asked, Pdu::GetCodecVersion(_)));
+        answer_version(&link, serial);
+        state.pool.run_until_stalled();
+        assert_eq!(got.borrow_mut().take().unwrap().unwrap(), codec::CODEC_VERSION);
+        assert!(state.platform.next_deadline().is_none(), "the limit goes with the answer");
+    }
+
+    #[test]
+    fn a_limit_whose_timer_is_let_go_unfired_waits_for_the_answer() {
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        let got = ask_version(&state, &link, 100.0);
+        state.pool.run_until_stalled();
+        // As when the App the timers belonged to is gone.
+        state.platform.clear_timers();
+        std::thread::sleep(Duration::from_millis(150));
+        state.platform.fire_due();
+        state.pool.run_until_stalled();
+        assert!(got.borrow().is_none(), "no limit without its timer");
+        let (serial, _) = asked_on(&mut wire);
+        answer_version(&link, serial);
+        state.pool.run_until_stalled();
+        assert_eq!(got.borrow_mut().take().unwrap().unwrap(), codec::CODEC_VERSION);
+    }
+
+    #[test]
+    fn an_answer_that_does_not_come_fails_at_its_limit() {
+        let mut state = state();
+        let (link, _wire) = crate::link::test_link_open();
+        let asked_at = Instant::now();
+        let got = ask_version(&state, &link, 100.0);
+        while got.borrow().is_none() {
+            assert!(asked_at.elapsed() < Duration::from_secs(10), "never given up");
+            std::thread::sleep(Duration::from_millis(5));
+            state.platform.fire_due();
+            state.pool.run_until_stalled();
+        }
+        assert!(asked_at.elapsed() >= Duration::from_millis(100));
+        let err = got.borrow_mut().take().unwrap().unwrap_err();
+        assert!(err.is::<thinkterm_web::attach::Unanswered>(), "{err:#}");
+        assert_eq!(format!("{err:#}"), "the server did not answer the handshake within 0.1 s");
+    }
+
+    #[test]
+    fn an_answer_coming_in_slowly_is_waited_for() {
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        let started = Instant::now();
+        let got = ask_version(&state, &link, 100.0);
+        state.pool.run_until_stalled();
+        let (serial, _) = asked_on(&mut wire);
+        let answer = version_answer(serial);
+        let parts: Vec<&[u8]> = answer.chunks(answer.len().div_ceil(3)).collect();
+        assert_eq!(parts.len(), 3);
+        // A part comes in each time before the limit runs out.
+        for part in &parts[..2] {
+            std::thread::sleep(Duration::from_millis(50));
+            link.feed(part).unwrap();
+            fire_after(&mut state, Duration::from_millis(70));
+            assert!(got.borrow().is_none(), "waited for while it comes");
+        }
+        link.feed(parts[2]).unwrap();
+        state.pool.run_until_stalled();
+        assert_eq!(got.borrow_mut().take().unwrap().unwrap(), codec::CODEC_VERSION);
+        assert!(started.elapsed() >= Duration::from_millis(200), "past its limit twice");
+        state.pool.run_until_stalled();
+        assert!(state.platform.next_deadline().is_none(), "the limit goes with the answer");
+    }
+
+    #[test]
+    fn a_limit_counts_from_the_last_thing_heard() {
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        let asked_at = Instant::now();
+        let got = ask_version(&state, &link, 300.0);
+        state.pool.run_until_stalled();
+        let _ = asked_on(&mut wire);
+        std::thread::sleep(Duration::from_millis(50));
+        // Something else the server says meanwhile.
+        let mut push = vec![];
+        Pdu::PaneRemoved(codec::PaneRemoved { pane_id: 1 }).encode(&mut push, 0).unwrap();
+        link.feed(&push).unwrap();
+        while got.borrow().is_none() {
+            assert!(asked_at.elapsed() < Duration::from_secs(10), "never given up");
+            fire_after(&mut state, Duration::from_millis(5));
+        }
+        let waited = asked_at.elapsed();
+        assert!(got.borrow_mut().take().unwrap().unwrap_err().is::<thinkterm_web::attach::Unanswered>());
+        // The limit after what came, not after the ask, nor a whole limit
+        // after the look that saw it come.
+        assert!(waited >= Duration::from_millis(350), "{waited:?}");
+        assert!(waited < Duration::from_millis(550), "{waited:?}");
+    }
+
+    #[test]
+    fn a_ping_does_not_keep_an_answer_waited_for() {
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        let asked_at = Instant::now();
+        let got = ask_version(&state, &link, 100.0);
+        state.pool.run_until_stalled();
+        let _ = asked_on(&mut wire);
+        // The server's ping, which the link answers by itself.
+        let mut ping = vec![];
+        Pdu::Ping(codec::Ping {}).encode(&mut ping, 0).unwrap();
+        link.feed(&ping).unwrap();
+        assert!(matches!(asked_on(&mut wire).1, Pdu::Pong(_)));
+        assert_eq!(link.heard(), 0, "a ping is not heard");
+        while got.borrow().is_none() {
+            assert!(asked_at.elapsed() < Duration::from_secs(10), "never given up");
+            fire_after(&mut state, Duration::from_millis(5));
+        }
+        let err = got.borrow_mut().take().unwrap().unwrap_err();
+        assert!(err.is::<thinkterm_web::attach::Unanswered>(), "{err:#}");
+    }
+
+    /// Pings, and answers to the link's own (`ssh::Out::Probe`), coming
+    /// in pieces with looks between them keep no answer waited for: the
+    /// limit runs from the ask as though nothing came.
+    #[test]
+    fn pings_coming_in_pieces_do_not_keep_an_answer_waited_for() {
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        let asked_at = Instant::now();
+        let got = ask_version(&state, &link, 300.0);
+        state.pool.run_until_stalled();
+        let _ = asked_on(&mut wire);
+        let encode = |pdu: Pdu| {
+            let mut bytes = vec![];
+            pdu.encode(&mut bytes, 0).unwrap();
+            bytes
+        };
+        let (ping, pong) = (encode(Pdu::Ping(codec::Ping {})), encode(Pdu::Pong(codec::Pong {})));
+        let mut pieces = [&ping[..1], &ping[1..], &pong[..1], &pong[1..]].into_iter().cycle();
+        while got.borrow().is_none() {
+            assert!(asked_at.elapsed() < Duration::from_secs(10), "never given up");
+            link.feed(pieces.next().unwrap()).unwrap();
+            // Longer than a look (the limit's fifteenth).
+            fire_after(&mut state, Duration::from_millis(25));
+        }
+        let waited = asked_at.elapsed();
+        assert!(got.borrow_mut().take().unwrap().unwrap_err().is::<thinkterm_web::attach::Unanswered>());
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+    }
+
+    #[test]
+    fn a_limit_held_up_while_the_app_was_frozen_starts_again() {
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        let got = ask_version(&state, &link, 100.0);
+        state.pool.run_until_stalled();
+        let (serial, _) = asked_on(&mut wire);
+        // Nothing ran for longer than the limit and then some: the answer
+        // may be waiting to be read.
+        let held_up = Duration::from_secs_f64(thinkterm_web::attach::ANSWER_HELD_UP_MS / 1000.0);
+        fire_after(&mut state, Duration::from_millis(100) + held_up + Duration::from_millis(100));
+        assert!(got.borrow().is_none(), "a limit come late starts again");
+        answer_version(&link, serial);
+        state.pool.run_until_stalled();
+        assert_eq!(got.borrow_mut().take().unwrap().unwrap(), codec::CODEC_VERSION);
+    }
+
+    #[test]
+    fn a_handshake_left_unanswered_lets_the_link_go_and_dials_again() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = State::new(
+            tx,
+            Box::new(QuietNotify { changes: Arc::default(), publications: None }),
+            Arc::new(Mutex::new(Published::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(icons::Shown::new(icons::catalog())),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let (link, mut wire) = crate::link::test_link_open();
+        state.link = Some(link.clone());
+        let face = Face::new(
+            "mono",
+            include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec(),
+            0,
+        )
+        .unwrap();
+        state.fonts = Some(Rc::new(FontSet::new(vec![face]).unwrap()));
+        state.size_pt = 12.0;
+        // A host's list read without a drawable: the handshake needs no GPU.
+        state.views_listed = true;
+        state.list_viewport = Some((1170, 2532, 3.0));
+        state.conn = Conn::Attaching;
+        state.redialing = true;
+        state.answer_limit_ms = 100.0;
+        let started = Instant::now();
+        state.start_attach();
+        assert!(state.attaching);
+        let outcome = loop {
+            state.pool.run_until_stalled();
+            if let Ok(cmd) = rx.try_recv() {
+                break cmd;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the handshake was never given up"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            state.platform.fire_due();
+        };
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        let (_, first) = asked_on(&mut wire);
+        assert!(matches!(first, Pdu::GetCodecVersion(_)), "the handshake began");
+        // And went no further without its answer: its connection was let
+        // go of as it was given up on, and said why.
+        assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Unanswered)));
+
+        state.handle(outcome);
+        let said = "the server did not answer the handshake within 0.1 s";
+        assert_eq!(state.conn, Conn::Disconnected(said.into()));
+        assert!(!state.attaching);
+        assert!(state.link.is_none() && !link.is_open(), "the link is let go");
+        assert!(wire.try_recv().is_err(), "closed once");
+        assert!(state.redial_at.is_some() && !state.redial_lasting, "the host is dialled again");
+    }
+
+    /// The server's client `id`; this phone is 1.
+    fn device(id: usize) -> thinkterm_proto::ClientId {
+        thinkterm_proto::ClientId {
+            hostname: format!("device-{id}"),
+            username: "user".into(),
+            pid: 0,
+            epoch: 1,
+            id,
+            ssh_auth_sock: None,
+        }
+    }
+
+    /// The terminal in Handoff mode, held by client `owner`.
+    fn handed_to(owner: usize, generation: u64) -> codec::FrontendAccessState {
+        codec::FrontendAccessState {
+            mode: codec::FrontendAccessMode::Handoff,
+            owner: Some(device(owner)),
+            generation,
+        }
+    }
+
+    /// The phone attached to tab 2 while another device holds the
+    /// terminal, the lease as the handshake leaves it, the App's asks given
+    /// `limit_ms` to be answered in. What is asked for the threads on
+    /// attaching (the tree, the agents, the programs, the session's
+    /// snapshot) is answered, so that only what is asked after waits.
+    fn attached_while_another_device_holds_it(
+        limit_ms: f64,
+    ) -> (
+        State,
+        SshLink,
+        tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>,
+    ) {
+        attached_answering(limit_ms, |_| true)
+    }
+
+    /// The server's answer to an ask made for the threads on attaching;
+    /// none to any other.
+    fn threads_answer(asked: &Pdu) -> Option<Pdu> {
+        Some(match asked {
+            Pdu::GetThinkTermTree(_) => Pdu::ThinkTermTreeState(codec::ThinkTermTreeState {
+                tree: Default::default(),
+            }),
+            Pdu::GetAgentStatuses(_) => {
+                Pdu::GetAgentStatusesResponse(codec::GetAgentStatusesResponse { statuses: vec![] })
+            }
+            Pdu::GetForegroundPrograms(_) => {
+                Pdu::GetForegroundProgramsResponse(codec::GetForegroundProgramsResponse {
+                    programs: vec![],
+                })
+            }
+            Pdu::GetThinkTermSessionState(_) => {
+                Pdu::ThinkTermSessionState(codec::ThinkTermSessionState {
+                    server_id: "server-a".into(),
+                    generation: 1,
+                    ..Default::default()
+                })
+            }
+            _ => return None,
+        })
+    }
+
+    /// As [`attached_while_another_device_holds_it`], with only the asks
+    /// for the threads that `answered` picks answered.
+    fn attached_answering(
+        limit_ms: f64,
+        answered: impl Fn(&Pdu) -> bool,
+    ) -> (
+        State,
+        SshLink,
+        tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>,
+    ) {
+        use thinkterm_web::raster::{GlyphPlatform, ScratchGeometry, TextPainter};
+        struct NoPainter;
+        impl GlyphPlatform for NoPainter {
+            fn now_ms(&self) -> f64 {
+                0.0
+            }
+            fn painter(&self, _: &ScratchGeometry, _: &str) -> Result<Box<dyn TextPainter>> {
+                anyhow::bail!("nothing is painted here")
+            }
+        }
+        let mut state = state();
+        let (link, mut wire) = crate::link::test_link_open();
+        {
+            let size = wezterm_term::TerminalSize {
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            let mut lease = link.lease_mut();
+            lease.me = Some(device(1));
+            lease.tab_id = Some(2);
+            lease.reported = Some(size);
+            lease.canonical_size = Some(size);
+            lease.apply_access(&handed_to(2, 1));
+        }
+        state.link = Some(link.clone());
+        let face = Face::new(
+            "mono",
+            include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec(),
+            0,
+        )
+        .unwrap();
+        state.fonts = Some(Rc::new(FontSet::new(vec![face]).unwrap()));
+        state.glyph_platform = Some(Rc::new(NoPainter));
+        state.size_pt = 12.0;
+        // A host's list read without a drawable: no surface is needed.
+        state.views_listed = true;
+        state.list_viewport = Some((1170, 2532, 3.0));
+        state.answer_limit_ms = limit_ms;
+        state.conn = Conn::Attaching;
+        let mut reply = attached();
+        reply.dims.cols = 80;
+        reply.dims.viewport_rows = 24;
+        state.on_attached(state.link_serial, Ok(reply));
+        assert_eq!(state.conn, Conn::Ready);
+        let mut threads_asked = false;
+        // Each answer brings the next ask.
+        loop {
+            state.pool.run_until_stalled();
+            let mut fed = false;
+            while let Ok(out) = wire.try_recv() {
+                let crate::ssh::Out::Bytes(bytes) = out else {
+                    panic!("let go of on attaching")
+                };
+                let asked = Pdu::decode(bytes.as_slice()).unwrap();
+                threads_asked |= matches!(asked.pdu, Pdu::GetThinkTermTree(_));
+                // Left unanswered: what is asked after the threads, which
+                // waits on no limit, and what `answered` passes over.
+                let Some(answer) = threads_answer(&asked.pdu).filter(|_| answered(&asked.pdu))
+                else {
+                    continue;
+                };
+                let mut bytes = vec![];
+                answer.encode(&mut bytes, asked.serial).unwrap();
+                link.feed(&bytes).unwrap();
+                fed = true;
+            }
+            if !fed {
+                break;
+            }
+        }
+        assert!(threads_asked, "the threads are asked for on attaching");
+        (state, link, wire)
+    }
+
+    /// The take-over card's state; none without the card.
+    fn card(state: &State) -> Option<&'static str> {
+        state
+            .app
+            .as_ref()
+            .unwrap()
+            .status_view()
+            .card
+            .map(|card| card.state)
+    }
+
+    /// The request for the terminal on the wire, of those asked since the
+    /// wire was last read: its serial.
+    fn claim_asked(wire: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>) -> u64 {
+        loop {
+            let (serial, asked) = asked_on(wire);
+            if matches!(asked, Pdu::ClaimClientViewport(_)) {
+                return serial;
+            }
+        }
+    }
+
+    /// A press on "take over" the server leaves unanswered, the connection
+    /// staying up: the card is not left at "taking", its button off, for
+    /// as long. At the limit the connection is let go of, as a handshake
+    /// left unanswered is, and made again; the card comes back with it.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_take_over_left_unanswered_lets_the_link_go_and_dials_again() {
+        let (mut state, link, mut wire) = attached_while_another_device_holds_it(100.0);
+        assert_eq!(card(&state), Some("busy"));
+        let pressed = Instant::now();
+        state.handle(Cmd::TakeOver);
+        state.pool.run_until_stalled();
+        assert_eq!(card(&state), Some("taking"));
+        claim_asked(&mut wire);
+        let last = loop {
+            match wire.try_recv() {
+                Ok(crate::ssh::Out::Bytes(_)) => continue,
+                Ok(last) => break last,
+                Err(_) => {}
+            }
+            assert!(
+                pressed.elapsed() < Duration::from_secs(10),
+                "the request was never given up"
+            );
+            fire_after(&mut state, Duration::from_millis(5));
+        };
+        assert!(pressed.elapsed() >= Duration::from_millis(100));
+        // Let go of, and said why: one over QUIC counts against QUIC.
+        assert!(matches!(last, crate::ssh::Out::Unanswered));
+        assert!(!link.is_open());
+        assert_eq!(card(&state), None, "no card while the connection is down");
+        let said = state.app.as_ref().unwrap().status_view().summary;
+        assert!(
+            said.contains("the server did not answer the request for the terminal within 0.1 s"),
+            "{said}"
+        );
+    }
+
+    /// The asks for the threads on attaching, the session's snapshot left
+    /// unanswered on a connection that stays up: the sidebar's rows would
+    /// wait for it, with nothing to ask again. At the limit the connection
+    /// is let go of, as one whose handshake goes unanswered is, and the
+    /// App says why.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn threads_left_unanswered_let_the_link_go() {
+        let began = Instant::now();
+        let (mut state, link, mut wire) = attached_answering(100.0, |asked| {
+            !matches!(asked, Pdu::GetThinkTermSessionState(_))
+        });
+        loop {
+            match wire.try_recv() {
+                Ok(crate::ssh::Out::Unanswered) => break,
+                Ok(_) => continue,
+                Err(_) => {}
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the threads were never given up"
+            );
+            fire_after(&mut state, Duration::from_millis(5));
+        }
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        assert!(!link.is_open());
+        let app = state.app.as_ref().unwrap();
+        assert_eq!(
+            app.lost_because().as_deref(),
+            Some("the server did not answer the request for its threads within 0.1 s")
+        );
+    }
+
+    /// The control: all of them answered, what is asked after them (left
+    /// unanswered here) waits on no limit, and the connection stays.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn threads_answered_keep_the_link() {
+        let (mut state, link, mut wire) = attached_while_another_device_holds_it(100.0);
+        let attached = Instant::now();
+        while attached.elapsed() < Duration::from_millis(400) {
+            fire_after(&mut state, Duration::from_millis(5));
+        }
+        while let Ok(out) = wire.try_recv() {
+            let let_go = matches!(out, crate::ssh::Out::Unanswered | crate::ssh::Out::Close);
+            assert!(!let_go, "let go of");
+        }
+        assert!(link.is_open());
+        assert!(state.app.as_ref().unwrap().connected());
+    }
+
+    /// A chat open over a connection the App gives up on (here a press
+    /// on "take over" left unanswered) is cut off with it then and there,
+    /// not when that connection's own end comes -- which may be after the
+    /// next dial is up, and then cuts nothing. What is said meanwhile is
+    /// held for the chat's next opening, not sent under this one's on the
+    /// new connection, where nothing reads it.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_chat_is_cut_off_as_the_app_gives_up_on_its_connection() {
+        use thinkterm_agent_chat::Ev;
+        let (mut state, link, mut wire) = attached_while_another_device_holds_it(100.0);
+        link.lease_mut().server_id = Some("server-a".into());
+        state.chat_cmd(ChatCmd::Open {
+            pane: 1,
+            agent: "pi".into(),
+            subscription: Some(1),
+        });
+        let generation = state.chat.as_ref().unwrap().generation;
+        let hello = Ev::Hello {
+            protocol: 3,
+            agent: "pi".into(),
+            title: None,
+            guessed: false,
+        };
+        let line = serde_json::to_string(&hello).unwrap();
+        state.on_net(state.link_serial, 0, Net::ChatLine { generation, line });
+        assert!(state.chat.as_ref().unwrap().model.connected());
+        state.report_link();
+
+        let pressed = Instant::now();
+        state.handle(Cmd::TakeOver);
+        state.pool.run_until_stalled();
+        loop {
+            match wire.try_recv() {
+                Ok(crate::ssh::Out::Unanswered) => break,
+                Ok(_) => continue,
+                Err(_) => {}
+            }
+            assert!(
+                pressed.elapsed() < Duration::from_secs(10),
+                "the request was never given up"
+            );
+            fire_after(&mut state, Duration::from_millis(5));
+        }
+        state.report_link();
+        assert!(
+            !state.chat.as_ref().unwrap().model.connected(),
+            "cut off with its connection"
+        );
+
+        // The next dial is up before the one given up on has ended.
+        let (dial, mut next) = crate::link::test_dial(&link);
+        state.on_net(
+            state.link_serial,
+            dial,
+            Net::Connected {
+                via: None,
+                quic: false,
+            },
+        );
+        state.chat_say("are you there?".into(), vec![]);
+        while let Ok(out) = next.try_recv() {
+            assert!(
+                !matches!(out, crate::ssh::Out::ChatLine { .. }),
+                "held, not sent"
+            );
+        }
+        // Its end, come late, cuts nothing more.
+        state.on_net(
+            state.link_serial,
+            0,
+            Net::Closed("closed by the client".into()),
+        );
+        assert!(link.is_open());
+    }
+
+    /// The control: answered in time, the terminal is this phone's, and
+    /// the connection stays.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_take_over_answered_in_time_takes_the_terminal() {
+        let (mut state, link, mut wire) = attached_while_another_device_holds_it(100.0);
+        state.handle(Cmd::TakeOver);
+        state.pool.run_until_stalled();
+        assert_eq!(card(&state), Some("taking"));
+        let serial = claim_asked(&mut wire);
+        let mut answer = vec![];
+        Pdu::ClientViewportState(codec::ClientViewportState {
+            tab_id: 2,
+            owner: Some(device(1)),
+            canonical_size: wezterm_term::TerminalSize {
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            },
+            view: None,
+            generation: 2,
+            access: handed_to(1, 2),
+        })
+        .encode(&mut answer, serial)
+        .unwrap();
+        link.feed(&answer).unwrap();
+        state.pool.run_until_stalled();
+        assert_eq!(
+            card(&state),
+            None,
+            "the card goes: this phone holds the terminal"
+        );
+        assert!(link.lease().owns_viewport());
+        // Past the limit, nothing gives the connection up.
+        fire_after(&mut state, Duration::from_millis(250));
+        assert!(link.is_open());
+        while let Ok(out) = wire.try_recv() {
+            assert!(
+                matches!(out, crate::ssh::Out::Bytes(_)),
+                "the connection stays"
+            );
+        }
     }
 
     /// What the shell was told under "via", in order.
@@ -4938,12 +5683,144 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_let_go_of_takes_its_way_with_it_unless_one_since_is_up() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut state = State::new(
+            tx,
+            Box::new(ViaNotify(Arc::clone(&told))),
+            Arc::new(Mutex::new(Published::default())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(icons::Shown::new(icons::catalog())),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let serial = state.link_serial;
+        let link = crate::link::test_link();
+        state.link = Some(link.clone());
+        let up = |via: &str| Net::Connected { via: Some(via.into()), quic: true };
+        let (first, _) = link.begin_dial();
+        state.handle(Cmd::Net { serial, dial: first, net: up("192.0.2.10") });
+        // Given up on by the App: its close comes after it was let go of.
+        link.shutdown();
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("closed by the client".into()) });
+        assert!(!state.quic, "nor over QUIC");
+        // Up again, then let go of with the next dial up before its close
+        // comes: that close is not the one up now's.
+        let (second, _) = link.begin_dial();
+        state.handle(Cmd::Net { serial, dial: second, net: up("192.0.2.20") });
+        link.shutdown();
+        let (third, _) = link.begin_dial();
+        state.handle(Cmd::Net { serial, dial: third, net: up("192.0.2.30") });
+        state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("closed by the client".into()) });
+        assert!(state.quic);
+        assert_eq!(*told.lock().unwrap(), vec!["192.0.2.10", "", "192.0.2.20", "192.0.2.30"]);
+    }
+
+    /// An upload's word for the shell (`Core::upload_status`), as it
+    /// stands.
+    fn upload_now(state: &State, id: u64) -> crate::UploadStatus {
+        state.published.lock().unwrap().uploads.get(&id).cloned().expect("the upload is known")
+    }
+
+    /// Begin upload `id` as the shell does (`Core::upload_file`), and see
+    /// it go out on `wire`.
+    fn upload_on(state: &mut State, wire: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>, id: u64) {
+        let status = crate::UploadStatus { total: 10, ..Default::default() };
+        state.published.lock().unwrap().uploads.insert(id, status);
+        state.handle(Cmd::Upload { id, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() });
+        assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Upload { id: sent, .. }) if sent == id));
+    }
+
+    #[test]
+    fn a_dial_given_up_closing_late_ends_its_uploads_not_the_next_ones() {
+        let mut state = state();
+        let serial = state.link_serial;
+        let link = crate::link::test_link();
+        state.link = Some(link.clone());
+        let up = || Net::Connected { via: None, quic: false };
+        // The first dial, up, carrying an upload; then given up on.
+        let (first, mut first_wire) = crate::link::test_dial(&link);
+        state.handle(Cmd::Net { serial, dial: first, net: up() });
+        upload_on(&mut state, &mut first_wire, 1);
+        link.shutdown();
+        // The next, up, carrying one of its own -- before the first's
+        // connection has said it ended.
+        let (second, mut second_wire) = crate::link::test_dial(&link);
+        state.handle(Cmd::Net { serial, dial: second, net: up() });
+        upload_on(&mut state, &mut second_wire, 2);
+        state.handle(Cmd::Net { serial, dial: second, net: Net::UploadProgress { id: 2, sent: 4, total: 10 } });
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("closed by the client".into()) });
+        let gone = upload_now(&state, 1);
+        assert!(gone.done && gone.error == "closed by the client", "the first's ended with it");
+        let going = upload_now(&state, 2);
+        assert!(!going.done && going.error.is_empty(), "the next's goes on");
+        assert_eq!((going.sent, going.total), (4, 10));
+        state.handle(Cmd::Net { serial, dial: second, net: Net::UploadProgress { id: 2, sent: 10, total: 10 } });
+        let path = "~/ThinkTerm_Uploads/notes.txt";
+        state.handle(Cmd::Net { serial, dial: second, net: Net::Uploaded { id: 2, result: Ok(path.into()) } });
+        let done = upload_now(&state, 2);
+        assert!(done.done && done.error.is_empty() && done.path == path);
+        assert_eq!(done.sent, 10);
+    }
+
+    /// The reverse: the next dial ends first, never up, while the one
+    /// given up on still carries its upload. That end is not the upload's:
+    /// it goes as its own dial says, here got there before that dial went.
+    #[test]
+    fn the_next_dial_ending_first_leaves_the_last_ones_uploads() {
+        let mut state = state();
+        let serial = state.link_serial;
+        let link = crate::link::test_link();
+        state.link = Some(link.clone());
+        let (first, mut first_wire) = crate::link::test_dial(&link);
+        let up = Net::Connected {
+            via: None,
+            quic: false,
+        };
+        state.handle(Cmd::Net {
+            serial,
+            dial: first,
+            net: up,
+        });
+        upload_on(&mut state, &mut first_wire, 1);
+        link.shutdown();
+        let (second, _) = crate::link::test_dial(&link);
+        state.handle(Cmd::Net {
+            serial,
+            dial: second,
+            net: Net::Closed("refused".into()),
+        });
+        let going = upload_now(&state, 1);
+        assert!(
+            !going.done && going.error.is_empty(),
+            "the next's end is not its"
+        );
+        let path = "~/ThinkTerm_Uploads/notes.txt";
+        let got_there = Net::Uploaded {
+            id: 1,
+            result: Ok(path.into()),
+        };
+        state.handle(Cmd::Net {
+            serial,
+            dial: first,
+            net: got_there,
+        });
+        state.handle(Cmd::Net {
+            serial,
+            dial: first,
+            net: Net::Closed("closed by the client".into()),
+        });
+        let done = upload_now(&state, 1);
+        assert!(done.done && done.error.is_empty() && done.path == path);
+    }
+
+    #[test]
     fn a_dial_given_up_cannot_fail_the_one_after_it() {
         let mut state = state();
         let serial = state.link_serial;
         let link = crate::link::test_link();
         let (first, _) = link.begin_dial();
-        link.opened();
+        link.opened(false);
         state.link = Some(link.clone());
         // The App lets the reconnect go, then dials again on the same link
         // before the first dial's thread has said goodbye.

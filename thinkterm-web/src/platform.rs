@@ -201,6 +201,18 @@ pub trait Link:
     fn beside(&self) -> LocalFuture<anyhow::Result<Option<Self>>>;
     /// Close it for good: nothing will be read or sent again.
     fn shutdown(&self);
+    /// Close it for good, as `shutdown`, because the server did not answer
+    /// on it in time (`attach::Unanswered`): a link with more than one way
+    /// to the server counts that against the way this one went, whatever
+    /// else came on it.
+    fn shutdown_unanswered(&self) {
+        self.shutdown();
+    }
+    /// How many bytes have come in on it, every PDU's but a ping's or the
+    /// answer to one, as they come (`heard::Heard`): a request still
+    /// waiting is slow, not lost, while this moves, and it never goes back
+    /// (`attach::answered_within`).
+    fn heard(&self) -> u64;
     fn lease(&self) -> Ref<'_, Lease>;
     fn lease_mut(&self) -> RefMut<'_, Lease>;
     /// Pushes (serial 0) go here; those that arrived before it was set

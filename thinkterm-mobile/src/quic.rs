@@ -96,6 +96,18 @@ impl Began {
     fn lasted(&self, long: Duration) -> bool {
         self.at.elapsed() >= long || self.wall.elapsed().is_ok_and(|wall| wall >= long)
     }
+
+    /// As long before as `by`, for tests that do not wait that long: by the
+    /// wall clock, and by the monotonic one where it reaches back that far
+    /// (one that has run for less since the device started does not).
+    /// Either says it lasted (`lasted`).
+    #[cfg(test)]
+    pub(crate) fn earlier(self, by: Duration) -> Self {
+        Self {
+            at: self.at.checked_sub(by).unwrap_or(self.at),
+            wall: self.wall - by,
+        }
+    }
 }
 
 /// The status `thinkterm cli` exits with when it cannot reach a mux server
@@ -118,11 +130,8 @@ pub(crate) struct Target {
 /// command of its own in place of the proxy. One reached through the app's
 /// tailnet is left out later, once that is known (`ssh::signed_in`).
 pub(crate) fn target(params: &SshParams) -> Option<Target> {
-    let host = params.host.trim();
-    if !params.quic || params.jump.is_some() || !params.remote_command.trim().is_empty() || host.is_empty() {
-        return None;
-    }
-    let mut hosts = vec![host.to_string()];
+    let id = quic_id(params)?;
+    let mut hosts = vec![params.host.trim().to_string()];
     let others = params.other_addresses.iter().flat_map(|entry| entry.split([',', ' ', '\t', '\n']));
     for (name, _) in others.filter_map(|address| crate::addresses::parse_address(address, params.port)) {
         if !hosts.contains(&name) {
@@ -131,9 +140,34 @@ pub(crate) fn target(params: &SshParams) -> Option<Target> {
     }
     Some(Target {
         log: ConnectionLog::begin(),
-        id: format!("{}@{}:{}", params.user, host, params.port),
+        id,
         hosts,
     })
+}
+
+/// The host `params` dial as what QUIC keeps knows it, `user@host:port`;
+/// none where QUIC is not tried for it (`target`).
+fn quic_id(params: &SshParams) -> Option<String> {
+    let host = params.host.trim();
+    if !params.quic || params.jump.is_some() || !params.remote_command.trim().is_empty() || host.is_empty() {
+        return None;
+    }
+    Some(format!("{}@{}:{}", params.user, host, params.port))
+}
+
+/// The core gave up on a connection over QUIC to the host `params` dial
+/// for want of an answer (`Ended::Unanswered`): QUIC waits for that host
+/// from now, and what its server said goes. The connection's own end,
+/// which counts it again -- once, as it changes nothing more -- and says
+/// so in the log, comes on its thread: maybe after the dial made next has
+/// picked its way, which must not be the way that did not answer.
+pub(crate) fn unanswered(params: &SshParams) {
+    let Some(id) = quic_id(params) else {
+        return;
+    };
+    let mut kept = kept();
+    kept.tickets.retain(|ticket| ticket.id != id);
+    note_failure(&mut kept.retry, &id, Instant::now());
 }
 
 /// When QUIC may be tried again for a host it failed for, and how long
@@ -372,6 +406,11 @@ pub(crate) struct Carried {
     pub(crate) target: Target,
     /// The CLI on the host, for the channels beside it.
     pub(crate) cli: String,
+    /// When it was made, before the core hears it is connected: a handshake
+    /// the core times from then and gives up on after `SHORT_SESSION` finds
+    /// it lasted, so one the server never answered on counts against QUIC
+    /// (`ended`).
+    pub(crate) began: Began,
 }
 
 /// A reconnect without SSH: the key and what the server said last time.
@@ -425,6 +464,7 @@ impl Redial {
                     dialed,
                     target: target.clone(),
                     cli: self.cli,
+                    began: Began::now(),
                 })
             }
             Err(err) => {
@@ -495,6 +535,7 @@ pub(crate) async fn dial(identity: Identity, asked: Asked, target: Target, cli: 
         dialed,
         target,
         cli,
+        began: Began::now(),
     })
 }
 
@@ -513,6 +554,10 @@ pub(crate) fn let_go(carried: &Carried) {
 pub(crate) enum Ended {
     /// Let go of: the core closed it.
     LetGo,
+    /// Let go of by the core because the server did not answer on it in
+    /// time (`ssh::Out::Unanswered`): QUIC failed, whatever came on it
+    /// before -- pings say a server is there, not that it answers.
+    Unanswered,
     /// Found gone by a look taken as the phone's network changed or the
     /// phone woke (`Out::Probe`): what took it was that, not QUIC.
     Probed,
@@ -528,12 +573,13 @@ pub(crate) enum Ended {
 /// went away or forgot the key took it with it, and one that turned QUIC
 /// off is left alone for a while. QUIC failing has SSH carry this host's
 /// connections for a while: a connection that ended by itself before the
-/// server answered on it or as soon as it began, or one the server never
-/// answered on that was let go of after a long wait or found gone. One let
-/// go of soon, or found gone after it carried something, says nothing
-/// against QUIC. Otherwise the server keeps the key for its idle lifetime,
-/// from when the connection ended for it: no sooner than the phone last
-/// heard from it.
+/// server answered on it or as soon as it began, one the server never
+/// answered on that was let go of after a long wait or found gone, and one
+/// let go of because the server did not answer on it in time, whatever
+/// else came on it (`Unanswered`). One let go of soon, or found gone after
+/// it carried something, says nothing against QUIC. Otherwise the server
+/// keeps the key for its idle lifetime, from when the connection ended for
+/// it: no sooner than the phone last heard from it.
 pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: bool, how: Ended) {
     let closed_with = dialed.close_reason().as_ref().and_then(thinkterm_quic::closed_by_peer_with);
     let (heard, rtt) = (dialed.last_heard(), dialed.rtt());
@@ -541,11 +587,12 @@ pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: 
     let lasted = started.lasted(SHORT_SESSION);
     let failed = match how {
         Ended::LetGo => !answered && lasted,
+        Ended::Unanswered => true,
         Ended::Probed => !answered,
         Ended::Lost => !answered || !lasted,
     };
     let mut kept = kept();
-    if answered && lasted {
+    if answered && lasted && !failed {
         target.succeeded(&mut kept, started.at);
     }
     let why = match closed_with {
@@ -554,9 +601,10 @@ pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: 
             kept.tickets.retain(|ticket| ticket.id != target.id);
             None
         }
-        _ if failed => Some(match answered {
-            true => "the connection over it ended as soon as it began",
-            false => "the host's mux server never answered over it",
+        _ if failed => Some(match (how, answered) {
+            (Ended::Unanswered, _) => "the host's mux server did not answer over it in time",
+            (_, true) => "the connection over it ended as soon as it began",
+            (_, false) => "the host's mux server never answered over it",
         }),
         _ => {
             if let Some(ticket) = kept.tickets.iter_mut().find(|ticket| ticket.id == target.id) {
@@ -590,6 +638,12 @@ pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
 #[cfg(test)]
 pub(crate) fn has_ticket(target: &Target) -> bool {
     kept().tickets.iter().any(|ticket| ticket.id == target.id)
+}
+
+/// The failures counted for `target` in a row, for tests.
+#[cfg(test)]
+pub(crate) fn failures(target: &Target) -> u32 {
+    kept().retry.iter().find(|(id, _)| *id == target.id).map_or(0, |(_, retry)| retry.failures)
 }
 
 #[cfg(test)]
@@ -763,6 +817,25 @@ mod tests {
         kept().tickets.push(ticket("someone@other.example:22", Duration::ZERO));
         tailnet_changed();
         assert!(kept().tickets.is_empty());
+    }
+
+    #[test]
+    fn a_way_given_up_on_waits_from_then_and_its_end_counts_it_once() {
+        let _one = one_at_a_time();
+        let target = target(&params()).unwrap();
+        identity().unwrap();
+        kept().tickets.push(ticket(&target.id, Duration::from_millis(500)));
+        unanswered(&params());
+        assert!(!target.may_try(), "nothing dialled from now goes over QUIC");
+        assert!(redial(&target).is_none() && !has_ticket(&target));
+        assert_eq!(failures(&target), 1);
+        // The connection's own end, on its thread, later.
+        target.failed("the host's mux server did not answer over it in time");
+        assert_eq!(failures(&target), 1, "counted once");
+        // Nothing for a host QUIC is not tried for.
+        let off = SshParams { quic: false, ..params() };
+        unanswered(&off);
+        assert_eq!(kept().retry.len(), 1);
     }
 
     #[test]

@@ -70,8 +70,10 @@ impl Socket {
     }
 }
 
-#[derive(Clone)]
-struct SocketReader(Rc<Socket>);
+/// A socket's bytes as the reader takes them, counted into its link's
+/// `heard` as they go (`crate::heard::Heard`, which reads this socket's
+/// frames from its first byte).
+struct SocketReader(Rc<Socket>, Rc<Cell<u64>>, crate::heard::Heard);
 
 impl std::fmt::Debug for SocketReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,7 +101,12 @@ impl AsyncRead for SocketReader {
             *self.0.waker.borrow_mut() = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        Poll::Ready(Ok(queue.read(buf)))
+        let read = queue.read(buf);
+        drop(queue);
+        let this = self.get_mut();
+        let counted = this.2.feed(&buf[..read]);
+        this.1.set(this.1.get() + counted);
+        Poll::Ready(Ok(read))
     }
 }
 
@@ -142,6 +149,9 @@ struct Inner {
     on_close: RefCell<Option<Box<dyn FnMut(String)>>>,
     /// The close that happened before a handler was installed.
     closed_early: RefCell<Option<String>>,
+    /// The bytes read from every socket it had, pings and their answers
+    /// aside (`Link::heard`).
+    heard: Rc<Cell<u64>>,
     pub lease: RefCell<Lease>,
     url: String,
     token: String,
@@ -197,6 +207,7 @@ impl WsLink {
             pending_pushes: RefCell::new(Vec::new()),
             on_close: RefCell::new(None),
             closed_early: RefCell::new(None),
+            heard: Rc::new(Cell::new(0)),
             lease: RefCell::new(Lease::default()),
             url: url.to_string(),
             token: token.to_string(),
@@ -467,7 +478,7 @@ impl WsLink {
             // different one and spawns its own reader; this one ends when
             // its own socket does.
             let socket = link.0.socket.borrow().clone();
-            let mut reader = SocketReader(socket.clone());
+            let mut reader = SocketReader(socket.clone(), Rc::clone(&link.0.heard), Default::default());
             loop {
                 // Checked every time round: a reconnect may have replaced
                 // this socket while the read was parked, and a retiring
@@ -660,6 +671,10 @@ impl Link for WsLink {
 
     fn shutdown(&self) {
         WsLink::shutdown(self)
+    }
+
+    fn heard(&self) -> u64 {
+        self.0.heard.get()
     }
 
     fn lease(&self) -> std::cell::Ref<'_, Lease> {

@@ -223,7 +223,16 @@ async fn start_attached(
         id: platform.random_u32() as usize,
         ssh_auth_sock: None,
     };
-    let attached = attach(link, size, nav_rows, me).await?;
+    // Given up on, the page says why rather than wait for ever; the caller
+    // hands the socket back.
+    let attached = crate::attach::answered_within(
+        &*platform,
+        crate::attach::ANSWER_LIMIT_MS,
+        "the handshake",
+        || crate::platform::Link::heard(link),
+        attach(link, size, nav_rows, me),
+    )
+    .await?;
     let (cols, rows) = match size {
         Some(size) => (size.cols, size.rows),
         None => (attached.dims.cols, attached.dims.viewport_rows),

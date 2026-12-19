@@ -130,6 +130,10 @@ pub enum Out {
     /// Close the server status channel `generation`.
     MonitorClose(u64),
     Close,
+    /// As `Close`, because the server did not answer on it in time
+    /// (`Link::shutdown_unanswered`): over QUIC, that counts against QUIC
+    /// however much came on it (`quic::Ended::Unanswered`).
+    Unanswered,
 }
 
 #[derive(Debug)]
@@ -986,6 +990,38 @@ const UPLOAD_SAID: usize = 64 * 1024;
 /// (`Out::Probe`): long enough for a slow line, short of what a person
 /// waits before they kill the app.
 const PROBE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a write is still waited for once the core has let go of its
+/// connection: long enough for one that is only slow to go out, its words
+/// with it, short of keeping the connection, its session and its
+/// channels for as long as the host takes in nothing more.
+const LET_GO_WRITE: Duration = Duration::from_secs(2);
+
+/// How often a write's wait looks at whether the core let go.
+const LET_GO_LOOK: Duration = Duration::from_millis(100);
+
+/// Comes `LET_GO_WRITE` after the core let go of the connection -- its
+/// last word sent and its sender dropped (`SshLink::let_go`) -- however
+/// much of what it asked is still queued. A write waits for the remote's
+/// window, which a host that reads nothing more never moves on, and the
+/// last word waits behind it.
+async fn let_go_of(orders: &UnboundedReceiver<Out>) {
+    while !orders.is_closed() {
+        tokio::time::sleep(LET_GO_LOOK).await;
+    }
+    tokio::time::sleep(LET_GO_WRITE).await;
+}
+
+/// The core's last word, among what is left of its queue once it let go
+/// of the connection: whether that was for want of an answer
+/// (`Out::Unanswered`).
+fn let_go_unanswered(orders: &mut UnboundedReceiver<Out>) -> bool {
+    let mut unanswered = false;
+    while let Ok(out) = orders.try_recv() {
+        unanswered |= matches!(out, Out::Unanswered);
+    }
+    unanswered
+}
 
 /// A probe's channel is asked for behind whatever the session has queued,
 /// and uploads queue a lot: on a slow line its answer comes long after
@@ -2352,57 +2388,106 @@ async fn carry<'a>(
             let (reader, writer) = channel.split();
             (ssh_in, ssh_first) = (Some(reader), first);
             tokio::spawn(async move {
+                // Whether it was let go of for want of an answer.
+                let mut unanswered = false;
+                // Whether a write was given up on, let go of while it
+                // waited (`let_go_of`): the channel's end would wait
+                // behind it.
+                let mut stuck = false;
                 while let Some(out) = out_rx.recv().await {
                     match out {
                         Out::Bytes(bytes) => {
-                            writer.data(&bytes[..]).await.context("writing to the channel")?;
+                            let wrote = tokio::select! {
+                                biased;
+                                wrote = writer.data(&bytes[..]) => Some(wrote),
+                                () = let_go_of(&out_rx) => None,
+                            };
+                            let Some(wrote) = wrote else {
+                                (unanswered, stuck) = (let_go_unanswered(&mut out_rx), true);
+                                break;
+                            };
+                            wrote.context("writing to the channel")?;
                             #[cfg(target_os = "ios")]
                             crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
                         }
                         Out::Close => break,
+                        Out::Unanswered => {
+                            unanswered = true;
+                            break;
+                        }
                         beside => {
                             let _ = upload_tx.send(beside);
                         }
                     }
                 }
-                let _ = writer.eof().await;
-                let _ = writer.close().await;
-                Ok::<(), anyhow::Error>(())
+                if !stuck {
+                    let _ = writer.eof().await;
+                    let _ = writer.close().await;
+                }
+                Ok::<bool, anyhow::Error>(unanswered)
             })
         }
         Carrier::Quic(carried) => {
-            let crate::quic::Carried { stream, dialed, target, .. } = carried;
+            let crate::quic::Carried { stream, dialed, target, began, .. } = carried;
             let (reader, mut writer) = futures::AsyncReadExt::split(stream);
             quic_in = Some(reader);
             let probing = dialed.clone();
-            quic = Some((dialed, target, crate::quic::Began::now()));
+            quic = Some((dialed, target, began));
             let mut ping = Vec::new();
             codec::Pdu::Ping(codec::Ping {}).encode(&mut ping, 0).context("encoding a ping")?;
             tokio::spawn(async move {
                 use futures::AsyncWriteExt as _;
+                let mut unanswered = false;
+                // As over SSH: a write let go of while it waited for the
+                // stream's window, and the end it would wait behind.
+                let mut stuck = false;
                 while let Some(out) = out_rx.recv().await {
-                    match out {
+                    let wrote = match out {
                         Out::Bytes(bytes) => {
-                            writer.write_all(&bytes).await.context("writing over QUIC")?;
+                            let wrote = tokio::select! {
+                                biased;
+                                wrote = writer.write_all(&bytes) => Some(wrote.context("writing over QUIC")),
+                                () = let_go_of(&out_rx) => None,
+                            };
                             #[cfg(target_os = "ios")]
-                            crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+                            if matches!(wrote, Some(Ok(()))) {
+                                crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+                            }
+                            wrote
                         }
                         // The server answers a ping; anything heard from it
                         // after says it is still there. Written between
                         // whole PDUs, as everything here is.
                         Out::Probe => {
                             let _ = probe_tx.send(probing.datagrams_in());
-                            let _ = writer.write_all(&ping).await;
+                            let wrote = tokio::select! {
+                                biased;
+                                wrote = writer.write_all(&ping) => Some(Ok(wrote.unwrap_or(()))),
+                                () = let_go_of(&out_rx) => None,
+                            };
                             let _ = upload_tx.send(Out::Probe);
+                            wrote
                         }
                         Out::Close => break,
+                        Out::Unanswered => {
+                            unanswered = true;
+                            break;
+                        }
                         beside => {
                             let _ = upload_tx.send(beside);
+                            Some(Ok(()))
                         }
-                    }
+                    };
+                    let Some(wrote) = wrote else {
+                        (unanswered, stuck) = (let_go_unanswered(&mut out_rx), true);
+                        break;
+                    };
+                    wrote?;
                 }
-                let _ = writer.close().await;
-                Ok::<(), anyhow::Error>(())
+                if !stuck {
+                    let _ = writer.close().await;
+                }
+                Ok::<bool, anyhow::Error>(unanswered)
             })
         }
     };
@@ -2547,6 +2632,8 @@ async fn carry<'a>(
     // Whether the core closed it, or a probe found it gone; and whether
     // the writer ended, however it did.
     let (mut let_go, mut probed_gone, mut writer_ended) = (false, false, false);
+    // Let go of for want of an answer (`Out::Unanswered`).
+    let mut unanswered = false;
     let ended: Result<String> = loop {
         tokio::select! {
             (read, wanting) = &mut cards, if !cards_read => {
@@ -2710,8 +2797,8 @@ async fn carry<'a>(
             sent = &mut sender => {
                 writer_ended = true;
                 break match sent {
-                    Ok(Ok(())) => {
-                        let_go = true;
+                    Ok(Ok(given_up)) => {
+                        (let_go, unanswered) = (true, given_up);
                         Ok("closed by the client".into())
                     }
                     Ok(Err(err)) => Err(err),
@@ -2728,9 +2815,11 @@ async fn carry<'a>(
                 ended => {
                     // The server's end crossing the core's close is the
                     // core's close all the same.
-                    if sender.is_finished() && matches!((&mut sender).await, Ok(Ok(()))) {
-                        (let_go, writer_ended) = (true, true);
-                        break Ok("closed by the client".into());
+                    if sender.is_finished() {
+                        if let Ok(Ok(given_up)) = (&mut sender).await {
+                            (let_go, unanswered, writer_ended) = (true, given_up, true);
+                            break Ok("closed by the client".into());
+                        }
                     }
                     break Ok(match ended {
                         Ok(_) => "the host's mux server closed the connection".into(),
@@ -2776,6 +2865,7 @@ async fn carry<'a>(
     sender.abort();
     if let Some((dialed, target, started)) = quic.as_ref() {
         let how = match (let_go, probed_gone) {
+            (true, _) if unanswered => crate::quic::Ended::Unanswered,
             (true, _) => crate::quic::Ended::LetGo,
             (false, true) => crate::quic::Ended::Probed,
             (false, false) => crate::quic::Ended::Lost,
@@ -3881,6 +3971,13 @@ mod install_tests {
 
     /// A signed-in session to a test sshd of this user's, and the sshd.
     async fn reached(dir: &std::path::Path) -> Option<(Remote, TestSshd)> {
+        let (params, server) = sshd_of_this_user(dir)?;
+        let signed = signed_in(&params, &|_: Net| {}).await.expect("signed in");
+        Some((Remote(signed), server))
+    }
+
+    /// A test sshd of this user's, and what signs in to it.
+    fn sshd_of_this_user(dir: &std::path::Path) -> Option<(SshParams, TestSshd)> {
         let sshd = sshd_binary()?;
         let path = |name: &str| dir.join(name);
         for key in ["host_key", "user_key"] {
@@ -3930,8 +4027,43 @@ mod install_tests {
             jump: None,
             quic: false,
         };
-        let signed = signed_in(&params, &|_: Net| {}).await.expect("signed in");
-        Some((Remote(signed), server))
+        Some((params, server))
+    }
+
+    /// Over SSH as over QUIC: let go of while its writes wait on a host
+    /// that takes in nothing more -- the channel's window full, its command
+    /// reading none of it -- the connection ends soon after all the same,
+    /// not once the command reads or ends, which may be never.
+    #[tokio::test]
+    async fn a_write_stuck_on_a_full_channel_does_not_keep_a_connection_let_go_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut params, _server)) = sshd_of_this_user(dir.path()) else {
+            return;
+        };
+        params.remote_command = "sleep 60".into();
+        let (out, out_rx) = unbounded_channel();
+        let told = std::cell::RefCell::new(Vec::new());
+        let deliver = |net| told.borrow_mut().push(net);
+        let going = run(params, out_rx, &deliver);
+        tokio::pin!(going);
+        // Far more than the channel's window and the command's pipe hold.
+        for _ in 0..256 {
+            out.send(Out::Bytes(vec![0; 64 * 1024])).unwrap();
+        }
+        let early = tokio::time::timeout(Duration::from_secs(5), going.as_mut()).await;
+        assert!(early.is_err(), "ended before it was let go of: {early:?}");
+        assert!(told
+            .borrow()
+            .iter()
+            .any(|net| matches!(net, Net::Connected { quic: false, .. })));
+        // As the link lets go (`SshLink::let_go`): its last word, then its
+        // sender dropped.
+        out.send(Out::Unanswered).unwrap();
+        drop(out);
+        let let_go = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(LET_GO_WRITE + Duration::from_secs(3), going).await;
+        assert!(ended.is_ok(), "still held, its write waiting");
+        assert!(let_go.elapsed() >= LET_GO_WRITE, "the write had its grace");
     }
 
     #[tokio::test]
@@ -4016,8 +4148,28 @@ mod quic_tests {
         connections: Arc<Mutex<Vec<thinkterm_quic::Connection>>>,
     }
 
+    /// What a stand-in does with what comes on a stream.
+    #[derive(Clone, Copy)]
+    enum Serves {
+        /// Says it back.
+        Echo,
+        /// Reads it and says nothing.
+        Reads,
+        /// Reads nothing: the stream's window, once full, stays full.
+        Nothing,
+    }
+
     impl MuxServer {
         fn new(echo: bool) -> Self {
+            Self::serving(if echo { Serves::Echo } else { Serves::Reads })
+        }
+
+        /// One that takes in nothing that comes on a stream.
+        fn deaf() -> Self {
+            Self::serving(Serves::Nothing)
+        }
+
+        fn serving(serves: Serves) -> Self {
             let identity = Identity::generate().unwrap();
             let admitted = Arc::new(thinkterm_quic::Admitted::new(Duration::from_secs(60 * 60)));
             admitted.admit(crate::quic::identity().unwrap().public_key()).unwrap();
@@ -4035,9 +4187,14 @@ mod quic_tests {
                         kept.lock().unwrap().push(connection.clone());
                         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                             thinkterm_quic::spawn(async move {
+                                if matches!(serves, Serves::Nothing) {
+                                    // Held open, unread.
+                                    let _held = (send, recv);
+                                    match std::future::pending::<std::convert::Infallible>().await {}
+                                }
                                 let mut buf = vec![0u8; 64 * 1024];
                                 while let Ok(Some(n)) = recv.read(&mut buf).await {
-                                    if echo && send.write_all(&buf[..n]).await.is_err() {
+                                    if matches!(serves, Serves::Echo) && send.write_all(&buf[..n]).await.is_err() {
                                         break;
                                     }
                                 }
@@ -4627,6 +4784,161 @@ mod quic_tests {
         assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
         assert!(target.may_try());
         assert!(crate::quic::redial(&target).is_some(), "dialed again next time without asking");
+    }
+
+    /// One the server never answered on, let go of once it lasted
+    /// `SHORT_SESSION` -- timed from when it was made (`Carried::began`),
+    /// before the core heard it was up -- counts against QUIC, so the dial
+    /// after goes over SSH rather than over QUIC again.
+    #[tokio::test]
+    async fn one_never_answered_on_and_let_go_of_late_counts_against_quic() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A server that does not answer.
+        let server = MuxServer::new(false);
+        let mut carried = carried(&server, server.at, port).await;
+        // Made that long ago: no test waits so long.
+        carried.began = carried.began.earlier(crate::quic::SHORT_SESSION);
+        let target = carried.target.clone();
+        let told = Told::default();
+        let deliver = |net| told.tell(net);
+        let params = params(port, None);
+        let (out, out_rx) = unbounded_channel();
+        let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        tokio::pin!(going);
+        out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        assert!(!target.may_try(), "QUIC waits");
+    }
+
+    /// A server's ping (it pings a client it has not heard from in a
+    /// while), as a server that is there but answers nothing else sends,
+    /// echoed back by the stand-in.
+    fn a_ping() -> Vec<u8> {
+        let mut ping = Vec::new();
+        codec::Pdu::Ping(codec::Ping {}).encode(&mut ping, 0).unwrap();
+        ping
+    }
+
+    /// The core gives up on a handshake the server does not answer
+    /// (`Out::Unanswered`): QUIC waits, whatever came on it -- here only a
+    /// ping -- however soon, and what the server said goes. Counted already
+    /// as the core gave up (`quic::unanswered`), its end counts it no more.
+    #[tokio::test]
+    async fn a_handshake_given_up_on_over_quic_counts_against_it_whatever_pings_came() {
+        for counted_first in [false, true] {
+            let _one = one_at_a_time();
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let server = MuxServer::new(true);
+            let carried = carried(&server, server.at, port).await;
+            let target = carried.target.clone();
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let params = params(port, None);
+            let (out, out_rx) = unbounded_channel();
+            let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+            tokio::pin!(going);
+            let ping = a_ping();
+            out.send(Out::Bytes(ping.clone())).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == ping).await;
+            assert!(early.is_none(), "{early:?}");
+            if counted_first {
+                crate::quic::unanswered(&params);
+            }
+            out.send(Out::Unanswered).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+            assert!(!target.may_try(), "QUIC waits");
+            assert!(!crate::quic::has_ticket(&target), "and the server's word goes");
+            assert_eq!(crate::quic::failures(&target), 1, "counted once");
+        }
+    }
+
+    /// Let go of as it ends -- not given up on -- once it lasted, with
+    /// only a ping heard on it: nothing against QUIC, as ever.
+    #[tokio::test]
+    async fn one_let_go_of_after_only_a_ping_says_nothing_against_quic() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = MuxServer::new(true);
+        let mut carried = carried(&server, server.at, port).await;
+        carried.began = carried.began.earlier(crate::quic::SHORT_SESSION);
+        let target = carried.target.clone();
+        let told = Told::default();
+        let deliver = |net| told.tell(net);
+        let params = params(port, None);
+        let (out, out_rx) = unbounded_channel();
+        let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        tokio::pin!(going);
+        let ping = a_ping();
+        out.send(Out::Bytes(ping.clone())).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == ping).await;
+        assert!(early.is_none(), "{early:?}");
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        assert!(target.may_try());
+        assert!(crate::quic::redial(&target).is_some(), "dialed again next time without asking");
+    }
+
+    /// Let go of while its writes wait on a server that takes in nothing
+    /// more -- the stream's window full -- it ends soon after all the same,
+    /// not once the server reads again, which may be never: with the
+    /// core's last word, here that the server did not answer, which
+    /// counts against QUIC.
+    #[tokio::test]
+    async fn a_write_stuck_on_a_full_window_does_not_keep_a_connection_let_go_of() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = MuxServer::deaf();
+        let carried = carried(&server, server.at, port).await;
+        let target = carried.target.clone();
+        let told = Told::default();
+        let deliver = |net| told.tell(net);
+        let params = params(port, None);
+        let (out, out_rx) = unbounded_channel();
+        let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        tokio::pin!(going);
+        // Four times the most a stream may have in flight unread.
+        for _ in 0..256 {
+            out.send(Out::Bytes(vec![0; 64 * 1024])).unwrap();
+        }
+        assert!(runs_for(going.as_mut(), Duration::from_secs(1)).await.is_none(), "written as far as it goes");
+        // As the link lets go (`SshLink::let_go`): its last word, then
+        // its sender dropped.
+        out.send(Out::Unanswered).unwrap();
+        drop(out);
+        let let_go = tokio::time::Instant::now();
+        let why = ended(going.as_mut(), LET_GO_WRITE + Duration::from_secs(3)).await.unwrap();
+        assert_eq!(why, "closed by the client");
+        assert!(let_go.elapsed() >= LET_GO_WRITE, "the write had its grace");
+        assert!(!target.may_try(), "QUIC waits");
+        assert_eq!(crate::quic::failures(&target), 1);
+    }
+
+    /// While the core holds on to it, a write waits as long as it takes.
+    #[tokio::test]
+    async fn a_write_waits_on_a_full_window_while_the_connection_is_held() {
+        let _one = one_at_a_time();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = MuxServer::deaf();
+        let carried = carried(&server, server.at, port).await;
+        let told = Told::default();
+        let deliver = |net| told.tell(net);
+        let params = params(port, None);
+        let (out, out_rx) = unbounded_channel();
+        let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        tokio::pin!(going);
+        for _ in 0..256 {
+            out.send(Out::Bytes(vec![0; 64 * 1024])).unwrap();
+        }
+        let waited = runs_for(going.as_mut(), LET_GO_WRITE + Duration::from_secs(1)).await;
+        assert!(waited.is_none(), "{waited:?}");
+        drop(out);
     }
 
     #[tokio::test]

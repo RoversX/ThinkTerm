@@ -2,14 +2,104 @@
 //! takes: version, identity, the pane list, a viewport report, and the
 //! render subscription.
 
-use crate::platform::Link;
+use crate::platform::{Link, Platform};
 use anyhow::{anyhow, Result};
 use codec::Pdu;
 use crate::chrome::active_pane;
+use std::future::Future;
 use thinkterm_proto::layout::PaneNode;
 use thinkterm_proto::{ClientId, PaneId, RenderableDimensions, TabId};
 use thinkterm_session::host::request;
 use wezterm_term::TerminalSize;
+
+/// How long the handshake, and the thread list asked for after it, wait
+/// with nothing at all coming in. Their answers are small and come at once
+/// while the server and the path work. A server that stopped answering can
+/// keep the connection up for ever all the same: each end answers the
+/// other's pings by itself, so nothing below this notices.
+pub const ANSWER_LIMIT_MS: f64 = 15_000.0;
+
+/// How much later than it was set for a limit's timer may come and still be
+/// taken to have run on time (`answered_within`). Later, it was held up --
+/// the app frozen in the background, the page's timers put off -- and what
+/// came in meanwhile may not have been read yet.
+pub const ANSWER_HELD_UP_MS: f64 = 1_000.0;
+
+/// How many times over a limit `answered_within` looks whether anything came
+/// in: the wait is given up on a limit after the last thing heard, at most
+/// one look later.
+const ANSWER_LOOKS: f64 = 15.0;
+
+/// The server did not answer within its limit (`answered_within`). Its own
+/// type so a caller can tell it from an answer that said no: the
+/// connection is not to be trusted further, but made again.
+#[derive(Debug)]
+pub struct Unanswered {
+    /// What went unanswered, as the message names it: "the handshake".
+    pub what: &'static str,
+    pub limit_ms: f64,
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the server did not answer {} within {} s",
+            self.what,
+            self.limit_ms / 1000.0
+        )
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
+/// `asked`, unless `limit_ms` passes with nothing at all coming in on the
+/// link it went out on (`heard`, as `Link::heard` counts): it is then
+/// dropped, and the outcome is [`Unanswered`]. While something comes -- a
+/// long answer on a slow path, or others ahead of it -- it is slow, not
+/// lost, and the limit counts from the last of it. A look whose timer comes
+/// more than `ANSWER_HELD_UP_MS` late was held up, and counts as hearing
+/// something: what came in meanwhile may not be read yet. What it waited
+/// for may still come once given up on; the caller drops the connection it
+/// would come on. A timer the platform lets go unfired -- one it could not
+/// set, or its timers cleared with an App that is gone -- sets no limit:
+/// `asked` is waited for as it would be without.
+pub async fn answered_within<P: Platform + ?Sized, T>(
+    platform: &P,
+    limit_ms: f64,
+    what: &'static str,
+    heard: impl Fn() -> u64,
+    asked: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut asked = std::pin::pin!(asked);
+    let (mut last, mut quiet_since) = (heard(), platform.monotonic_ms());
+    loop {
+        let set_at = platform.monotonic_ms();
+        let wait = (limit_ms / ANSWER_LOOKS)
+            .min(limit_ms - (set_at - quiet_since))
+            .max(0.0);
+        let (due, overdue) = futures::channel::oneshot::channel::<()>();
+        // Dropped with this look, which cancels it.
+        let _timer = platform.cancellable_timeout(
+            wait,
+            Box::new(move || {
+                let _ = due.send(());
+            }),
+        );
+        match futures::future::select(asked.as_mut(), overdue).await {
+            futures::future::Either::Left((outcome, _)) => return outcome,
+            futures::future::Either::Right((Err(_unfired), _)) => return asked.await,
+            futures::future::Either::Right((Ok(()), _)) => {
+                let (now, heard_now) = (platform.monotonic_ms(), heard());
+                if heard_now != last || now - set_at > wait + ANSWER_HELD_UP_MS {
+                    (last, quiet_since) = (heard_now, now);
+                } else if now - quiet_since >= limit_ms {
+                    return Err(Unanswered { what, limit_ms }.into());
+                }
+            }
+        }
+    }
+}
 
 /// The server's pane list, with every tab whose sizes no screen could have
 /// blanked (`PaneNode::is_plausible`). The one way this crate asks for it, so

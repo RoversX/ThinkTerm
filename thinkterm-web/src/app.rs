@@ -947,6 +947,11 @@ pub struct App<P: Platform, L: Link> {
     /// Set once the App is let go: a tick that still finds it (an
     /// interval cannot be cancelled) does nothing more.
     retired: Cell<bool>,
+    /// How long a wait on one of the server's answers goes with nothing
+    /// heard before the connection is taken for lost
+    /// (`attach::answered_within`): `attach::ANSWER_LIMIT_MS` unless the
+    /// shell sets its own (`set_answer_limit_ms`).
+    answer_limit_ms: Cell<f64>,
 }
 
 /// How large the glyph atlas is allowed to get.
@@ -1192,6 +1197,7 @@ impl<P: Platform, L: Link> App<P, L> {
             chat_pane: Cell::new(None),
             panel_wake: Cell::new(None),
             retired: Cell::new(false),
+            answer_limit_ms: Cell::new(crate::attach::ANSWER_LIMIT_MS),
         });
         let weak = Rc::downgrade(&app);
         app.platform.set_frame_handler(Box::new(move || {
@@ -2607,7 +2613,18 @@ impl<P: Platform, L: Link> App<P, L> {
         };
         let outcome = async {
             link.reconnect().await?;
-            crate::attach::reattach(&link, tab_id, pane_id, size, nav_rows).await
+            // A handshake the server stops answering would hold this attempt,
+            // and every one after it, for ever: the connection under it stays
+            // up. Given up on, it is one more failed attempt, and the next
+            // dials again.
+            crate::attach::answered_within(
+                &*self.platform,
+                self.answer_limit_ms.get(),
+                "the handshake",
+                || link.heard(),
+                crate::attach::reattach(&link, tab_id, pane_id, size, nav_rows),
+            )
+            .await
         }
         .await;
         // Turned off while this attempt was on the wire: whatever came of
@@ -2615,7 +2632,10 @@ impl<P: Platform, L: Link> App<P, L> {
         // socket it opened -- one that then failed to reattach too -- is
         // handed back rather than held for nobody.
         if !self.inner.borrow().settings.auto_reconnect {
-            link.shutdown();
+            match &outcome {
+                Err(err) if err.is::<crate::attach::Unanswered>() => link.shutdown_unanswered(),
+                _ => link.shutdown(),
+            }
             return;
         }
         match outcome {
@@ -2646,6 +2666,14 @@ impl<P: Platform, L: Link> App<P, L> {
                     Self::set_status(&inner, &text);
                     log::error!("not reconnecting: {err:#}");
                     return;
+                }
+                // Given up on, the connection under it is still up: let go
+                // of now, not when the next attempt puts another in its
+                // place, so that nothing late on it reaches a page gone on
+                // without it -- and said why, so that a phone counts one
+                // over QUIC against QUIC before it next picks a way to dial.
+                if err.is::<crate::attach::Unanswered>() {
+                    link.shutdown_unanswered();
                 }
                 let delay = {
                     let mut inner = self.inner.borrow_mut();
@@ -4424,46 +4452,86 @@ impl<P: Platform, L: Link> App<P, L> {
         let link = self.inner.borrow().link.clone();
         let app = Rc::clone(self);
         self.spawn(async move {
-            let tree = thinkterm_session::host::request(&link, Pdu::GetThinkTermTree(codec::GetThinkTermTree {}), |p| match p {
-                Pdu::ThinkTermTreeState(s) => Ok(s.tree),
-                other => Err(other),
-            })
+            // Waited for as a handshake is, up to the session's snapshot,
+            // the threads' rows: each answer heard puts the limit back.
+            // Nothing else would ask again, and a server that stopped
+            // answering on the way would leave the threads missing on a
+            // connection that looks up. Taken for lost, it is let go of at
+            // once -- not left up until a reconnect puts another in its
+            // place, or for nobody with reconnecting off -- and made again,
+            // the threads asked for on the new one.
+            let asked = async {
+                app.ask_threads(&link).await;
+                Ok(())
+            };
+            let asked = crate::attach::answered_within(
+                &*app.platform,
+                app.answer_limit_ms.get(),
+                "the request for its threads",
+                || link.heard(),
+                asked,
+            )
             .await;
-            match tree {
-                Ok(tree) => app.inner.borrow_mut().tree.apply_tree(tree),
-                Err(err) => log::warn!("fetching the tree: {err:#}"),
+            // The asks' own failures are logged in turn: this is the limit.
+            if let Err(err) = asked {
+                log::warn!("fetching the threads: {err:#}");
+                app.on_close(format!("{err:#}"));
+                link.shutdown_unanswered();
+                return;
             }
-            let agents = thinkterm_session::host::request(&link, Pdu::GetAgentStatuses(codec::GetAgentStatuses {}), |p| match p {
-                Pdu::GetAgentStatusesResponse(r) => Ok(r.statuses),
-                other => Err(other),
-            })
-            .await;
-            match agents {
-                Ok(entries) => {
-                    let mut inner = app.inner.borrow_mut();
-                    inner.tree.replace_agents(entries);
-                    inner.agents_known = true;
-                }
-                Err(err) => log::warn!("fetching agent statuses: {err:#}"),
-            }
-            app.mark_focused_program_status_seen();
-            let programs = thinkterm_session::host::request(&link, Pdu::GetForegroundPrograms(codec::GetForegroundPrograms {}), |p| match p {
-                Pdu::GetForegroundProgramsResponse(r) => Ok(r.programs),
-                other => Err(other),
-            })
-            .await;
-            match programs {
-                Ok(entries) => app.inner.borrow_mut().programs = entries.into_iter().map(|e| (e.pane_id, e.program)).collect(),
-                Err(err) => log::warn!("fetching foreground programs: {err:#}"),
-            }
-            app.fetch_session().await;
+            app.fetch_repos().await;
             Self::render_strip(&app.inner.borrow());
         });
     }
 
+    /// The tree, which agent runs where, the programs and the session's
+    /// snapshot, in turn: one the server refuses is logged, and the rest
+    /// are asked for still.
+    async fn ask_threads(self: &Rc<Self>, link: &L) {
+        let tree = thinkterm_session::host::request(link, Pdu::GetThinkTermTree(codec::GetThinkTermTree {}), |p| match p {
+            Pdu::ThinkTermTreeState(s) => Ok(s.tree),
+            other => Err(other),
+        })
+        .await;
+        match tree {
+            Ok(tree) => self.inner.borrow_mut().tree.apply_tree(tree),
+            Err(err) => log::warn!("fetching the tree: {err:#}"),
+        }
+        let agents = thinkterm_session::host::request(link, Pdu::GetAgentStatuses(codec::GetAgentStatuses {}), |p| match p {
+            Pdu::GetAgentStatusesResponse(r) => Ok(r.statuses),
+            other => Err(other),
+        })
+        .await;
+        match agents {
+            Ok(entries) => {
+                let mut inner = self.inner.borrow_mut();
+                inner.tree.replace_agents(entries);
+                inner.agents_known = true;
+            }
+            Err(err) => log::warn!("fetching agent statuses: {err:#}"),
+        }
+        self.mark_focused_program_status_seen();
+        let programs = thinkterm_session::host::request(link, Pdu::GetForegroundPrograms(codec::GetForegroundPrograms {}), |p| match p {
+            Pdu::GetForegroundProgramsResponse(r) => Ok(r.programs),
+            other => Err(other),
+        })
+        .await;
+        match programs {
+            Ok(entries) => self.inner.borrow_mut().programs = entries.into_iter().map(|e| (e.pane_id, e.program)).collect(),
+            Err(err) => log::warn!("fetching foreground programs: {err:#}"),
+        }
+        self.ask_session(link).await;
+    }
+
     async fn fetch_session(self: &Rc<Self>) {
         let link = self.inner.borrow().link.clone();
-        let state = thinkterm_session::host::request(&link, Pdu::GetThinkTermSessionState(codec::GetThinkTermSessionState {}), |p| match p {
+        self.ask_session(&link).await;
+        self.fetch_repos().await;
+    }
+
+    /// The session's snapshot: the rows of the sidebar's threads.
+    async fn ask_session(self: &Rc<Self>, link: &L) {
+        let state = thinkterm_session::host::request(link, Pdu::GetThinkTermSessionState(codec::GetThinkTermSessionState {}), |p| match p {
             Pdu::ThinkTermSessionState(s) => Ok(s),
             other => Err(other),
         })
@@ -4475,7 +4543,6 @@ impl<P: Platform, L: Link> App<P, L> {
             }
             Err(err) => log::warn!("fetching the session view: {err:#}"),
         }
-        self.fetch_repos().await;
     }
 
     /// Whether the page groups projects by git repository, and so asks the
@@ -5829,6 +5896,11 @@ impl<P: Platform, L: Link> App<P, L> {
     /// that ends it.
     pub fn connected(&self) -> bool {
         self.inner.borrow().disconnected.is_none()
+    }
+
+    /// Why the connection is down, while it is.
+    pub fn lost_because(&self) -> Option<String> {
+        self.inner.borrow().disconnected.clone()
     }
 
     /// Every Space of this server, for a page that lists several servers'
@@ -8452,7 +8524,17 @@ impl<P: Platform, L: Link> App<P, L> {
             if quiet && link.lease().needs_claim() && link.lease().owner.is_some() {
                 return;
             }
-            let outcome = link.claim(tab_id).await;
+            // Waited for as a handshake is: the connection can stay up with
+            // the server's answers stopped, and the card would sit at
+            // "taking", its button disabled, for as long.
+            let outcome = crate::attach::answered_within(
+                &*app.platform,
+                app.answer_limit_ms.get(),
+                "the request for the terminal",
+                || link.heard(),
+                link.claim(tab_id),
+            )
+            .await;
             if generation != link.connection_generation() || app.inner.borrow().claim_epoch != epoch {
                 return;
             }
@@ -8467,6 +8549,15 @@ impl<P: Platform, L: Link> App<P, L> {
                     inner.claim = Claim::Idle;
                     Self::notify(&inner);
                     std::mem::take(&mut inner.after_take_over)
+                }
+                // Taken for lost, as a handshake left unanswered is: let go
+                // of at once and made again, the card back at "take over"
+                // on the new connection (`on_close`).
+                Err(err) if err.is::<crate::attach::Unanswered>() => {
+                    log::warn!("taking the terminal over: {err:#}");
+                    app.on_close(format!("{err:#}"));
+                    link.shutdown_unanswered();
+                    return;
                 }
                 Ok(false) => {
                     let mut inner = app.inner.borrow_mut();
@@ -8965,6 +9056,12 @@ impl<P: Platform, L: Link> App<P, L> {
         } else {
             self.request_frame();
         }
+    }
+
+    /// How long a wait on one of the server's answers goes with nothing
+    /// heard (`answer_limit_ms`): the shell's own, as its handshake's.
+    pub fn set_answer_limit_ms(&self, limit_ms: f64) {
+        self.answer_limit_ms.set(limit_ms);
     }
 
     /// A native overlay covers the terminal but still reads its session state.
