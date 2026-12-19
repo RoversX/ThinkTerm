@@ -2661,7 +2661,13 @@ private struct CoverPan: UIGestureRecognizerRepresentable {
             let delta = pan.translation(in: nil)
             guard abs(delta.x) > 1.5 * abs(delta.y) else { return false }
             switch motion.phase {
-            case .closed: return delta.x > 0
+            case .closed:
+                // Asked again of where the finger came down: a long press
+                // there may have selected since, and the drag on from it is
+                // the selection's (the terminal's press goes along with any
+                // gesture).
+                let at = pan.location(in: nil)
+                return delta.x > 0 && owner.acceptsEdge(CGPoint(x: at.x - delta.x, y: at.y - delta.y))
             case .open: return delta.x < 0
             case .settling: return true
             case .dragging: return false
