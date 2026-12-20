@@ -1,0 +1,11 @@
+Move a tab to another place among its window's tabs
+
+Usage: thinkterm cli move-tab [OPTIONS] <--index <INDEX>|--relative <RELATIVE>>
+
+Options:
+      --tab-id <TAB_ID>      The tab to move, by its id. The default is the tab of the current pane ($WEZTERM_PANE), or of the one --pane-id or --pane names
+      --index <INDEX>        Where to put it among its window's tabs: 0-based, 0 being the left-most. Negative numbers count from the right-most: -1 puts it last
+      --relative <RELATIVE>  How far to move it: -1 one place to the left, 2 two to the right. It stops at either end rather than going round
+      --pane-id <PANE_ID>    The pane whose tab to move. The default is to use the current pane based on the environment variable WEZTERM_PANE
+      --pane <PANE>          The pane by name rather than id: its label, its thread's name (a thread with one pane), or `thread/label`
+  -h, --help                 Print help

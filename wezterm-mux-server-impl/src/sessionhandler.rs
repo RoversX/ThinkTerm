@@ -3222,35 +3222,9 @@ impl SessionHandler {
                 .detach();
             }
 
-            Pdu::MoveTab(MoveTab { window_id, tab_id, index }) => {
+            Pdu::MoveTab(request) => {
                 spawn_into_main_thread(async move {
-                    catch(
-                        move || {
-                            let mux = Mux::get();
-                            let mut window = mux
-                                .get_window_mut(window_id)
-                                .ok_or_else(|| anyhow!("no such window {window_id}"))?;
-                            let from = window
-                                .idx_by_id(tab_id)
-                                .ok_or_else(|| anyhow!("tab {tab_id} is not in window {window_id}"))?;
-                            let index = index.min(window.len().saturating_sub(1));
-                            let active = window.get_active().map(|tab| tab.tab_id());
-                            if from != index {
-                                let tab = window.remove_by_idx(from);
-                                window.insert(index, &tab);
-                                if let Some(active) = active.and_then(|id| window.idx_by_id(id)) {
-                                    window.set_active_without_saving(active);
-                                }
-                            }
-                            drop(window);
-                            // A reorder is a topology change to the mirrors:
-                            // `TabAddedToWindow` is what reaches them and
-                            // has them list the window again.
-                            mux.notify(mux::MuxNotification::TabAddedToWindow { tab_id, window_id });
-                            Ok(Pdu::UnitResponse(UnitResponse {}))
-                        },
-                        send_response,
-                    )
+                    send_response(move_tab(&Mux::get(), request).await);
                 })
                 .detach();
             }
@@ -4564,6 +4538,115 @@ fn workspace_for_moved_pane(
     Some(mux.active_workspace_for_optional_client(client_id))
 }
 
+async fn move_tab(mux: &Mux, request: MoveTab) -> anyhow::Result<Pdu> {
+    let MoveTab {
+        window_id,
+        tab_id,
+        index,
+    } = request;
+    // Drop the window guard before inspecting panes. In particular,
+    // codec_pane_tree looks up the containing window in this same registry.
+    let tabs: Vec<_> = mux
+        .get_window(window_id)
+        .ok_or_else(|| anyhow!("no such window {window_id}"))?
+        .iter()
+        .cloned()
+        .collect();
+    let listed: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| {
+            tab.iter_all_panes()
+                .iter()
+                .any(|pane| !crate::foreign_panes::hidden(pane.pane_id()))
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let from = listed
+        .iter()
+        .copied()
+        .find(|&at| tabs[at].tab_id() == tab_id)
+        .ok_or_else(|| anyhow!("tab {tab_id} is not listed in window {window_id}"))?;
+    let to = listed_place(&listed, from, index);
+    if from == to {
+        return Ok(Pdu::UnitResponse(UnitResponse {}));
+    }
+
+    let pane = tabs[from]
+        .get_active_pane()
+        .context("tab has no active pane")?;
+    validate_tab_position(&listed, from, to, |at| {
+        let active = tabs[at].get_active_pane()?;
+        active
+            .downcast_ref::<wezterm_client::pane::ClientPane>()
+            .map(|_| active.domain_id())
+    })?;
+    if let Some(mirror) = pane.downcast_ref::<wezterm_client::pane::ClientPane>() {
+        let domain = mux
+            .get_domain(pane.domain_id())
+            .context("missing tab domain")?;
+        let client = domain
+            .downcast_ref::<wezterm_client::domain::ClientDomain>()
+            .context("missing client domain for mirrored tab")?;
+        client.move_mirrored_tab(window_id, mirror, index).await?;
+        return Ok(Pdu::UnitResponse(UnitResponse {}));
+    }
+
+    let mut window = mux
+        .get_window_mut(window_id)
+        .ok_or_else(|| anyhow!("no such window {window_id}"))?;
+    anyhow::ensure!(
+        window
+            .iter()
+            .map(|t| t.tab_id())
+            .eq(tabs.iter().map(|t| t.tab_id())),
+        "tabs changed while moving tab {tab_id}"
+    );
+    let active = window.get_active().map(|tab| tab.tab_id());
+    let tab = window.remove_by_idx(from);
+    window.insert(to, &tab);
+    if let Some(active) = active.and_then(|id| window.idx_by_id(id)) {
+        window.set_active_without_saving(active);
+    }
+    drop(window);
+    // A reorder is a topology change. Mirrors list the window again.
+    mux.notify(mux::MuxNotification::TabAddedToWindow { tab_id, window_id });
+    Ok(Pdu::UnitResponse(UnitResponse {}))
+}
+
+/// Mirrors resync into the leading slots of the window. No owner can
+/// preserve a position relative to a local tab or another server's mirror.
+fn validate_tab_position(
+    listed: &[usize],
+    from: usize,
+    to: usize,
+    owner: impl Fn(usize) -> Option<mux::domain::DomainId>,
+) -> anyhow::Result<()> {
+    let source = owner(from);
+    let start = if source.is_some() { 0 } else { from.min(to) };
+    let end = from.max(to);
+    anyhow::ensure!(
+        listed
+            .iter()
+            .copied()
+            .filter(|at| (start..=end).contains(at))
+            .all(|at| owner(at) == source),
+        "cannot move a tab across mux domains"
+    );
+    Ok(())
+}
+
+/// Where a tab at `from` goes among all of its window's tabs, to be at
+/// `index` among those a listing shows (`listed`, their places among all,
+/// in order). A tab no listing shows keeps its place: one moved right goes
+/// after the tab listed at `index`, one moved left before it.
+fn listed_place(listed: &[usize], from: usize, index: usize) -> usize {
+    match listed.get(index).or(listed.last()) {
+        Some(&at) => at,
+        None => from,
+    }
+}
+
 async fn move_pane(
     request: MovePaneToNewTab,
     client_id: Option<Arc<ClientId>>,
@@ -4635,9 +4718,9 @@ mod web_server_address_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_viewport_for_pane, requires_existing_frontend_access, send_push_reading,
-        workspace_for_moved_pane, InputDrain, PaneInput, PaneLabels, PaneReading, PduSender,
-        PerPane, PushReading, QueuedInput,
+        claim_viewport_for_pane, listed_place, requires_existing_frontend_access,
+        send_push_reading, workspace_for_moved_pane, InputDrain, PaneInput, PaneLabels,
+        PaneReading, PduSender, PerPane, PushReading, QueuedInput,
     };
     use codec::{EnsureThinkTermThread, Pdu, WireKeyboardEncoding};
     use mux::client::ClientId;
@@ -4678,6 +4761,99 @@ mod tests {
             .store(7, std::sync::atomic::Ordering::Relaxed);
         crate::share::grant_for_test(share_id, viewer_id);
         handler
+    }
+
+    /// A tab moved among those a listing shows, past one it does not show
+    /// (a window of [A, R, B] listed as [A, B]): it lands where the listing
+    /// said, and the one not shown keeps its place among the others.
+    #[test]
+    fn a_tab_moves_among_the_tabs_listed() {
+        fn moved(tabs: &[char], listed: &[usize], tab: char, index: usize) -> Vec<char> {
+            let from = tabs.iter().position(|t| *t == tab).unwrap();
+            let to = listed_place(listed, from, index);
+            let mut tabs = tabs.to_vec();
+            let tab = tabs.remove(from);
+            tabs.insert(to, tab);
+            tabs
+        }
+        let tabs = ['A', 'R', 'B'];
+        let listed = [0, 2];
+        assert_eq!(moved(&tabs, &listed, 'A', 1), ['R', 'B', 'A']);
+        assert_eq!(moved(&tabs, &listed, 'B', 0), ['B', 'A', 'R']);
+        // Past the last listed: last.
+        assert_eq!(moved(&tabs, &listed, 'A', 7), ['R', 'B', 'A']);
+        // Nothing hidden: as the index says.
+        let all = [0, 1, 2];
+        assert_eq!(moved(&tabs, &all, 'A', 2), ['R', 'B', 'A']);
+        assert_eq!(moved(&tabs, &all, 'B', 1), ['A', 'B', 'R']);
+        assert_eq!(listed_place(&[], 3, 0), 3);
+    }
+
+    #[test]
+    fn tab_positions_must_survive_a_mirror_resync() {
+        let owners = [Some(1), Some(1), None, None, Some(2)];
+        let can_move = |from, to| {
+            super::validate_tab_position(&[0, 1, 2, 3, 4], from, to, |at| owners[at]).is_ok()
+        };
+        assert!(can_move(1, 0));
+        assert!(can_move(2, 3));
+        assert!(!can_move(1, 2));
+        assert!(!can_move(2, 1));
+        assert!(!can_move(4, 0));
+        // A tab hidden from this listing takes no position.
+        assert!(super::validate_tab_position(&[0, 2], 0, 2, |_| Some(1)).is_ok());
+    }
+
+    #[test]
+    fn moving_a_live_tab_finishes_and_keeps_the_active_tab() {
+        // Bound the wait even if the move regresses to taking the window
+        // registry's read lock under its own write guard.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mux = Arc::new(Mux::new(None));
+            Mux::set_mux(&mux);
+            let _executor = promise::spawn::SimpleExecutor::new();
+            let window = mux.new_empty_window(None, None);
+            let size = TerminalSize::default();
+            let mut ids = Vec::new();
+            for _ in 0..3 {
+                let tab = Arc::new(mux::tab::Tab::new(&size));
+                let pane: Arc<dyn mux::pane::Pane> = Arc::new(mux::pagepane::PagePane::new(
+                    mux::pane::alloc_pane_id(),
+                    0,
+                    size,
+                    Default::default(),
+                ));
+                tab.assign_pane(&pane);
+                mux.add_tab_no_panes(&tab);
+                mux.add_tab_to_window(&tab, *window).unwrap();
+                ids.push(tab.tab_id());
+            }
+            let active = mux
+                .get_window(*window)
+                .unwrap()
+                .get_active()
+                .unwrap()
+                .tab_id();
+            let result = smol::block_on(super::move_tab(
+                &mux,
+                codec::MoveTab {
+                    window_id: *window,
+                    tab_id: ids[0],
+                    index: 2,
+                },
+            ))
+            .unwrap();
+            assert!(matches!(result, Pdu::UnitResponse(_)));
+            let moved = mux.get_window(*window).unwrap();
+            assert_eq!(moved.get_active().unwrap().tab_id(), active);
+            assert_eq!(
+                moved.iter().map(|t| t.tab_id()).collect::<Vec<_>>(),
+                [ids[1], ids[2], ids[0]]
+            );
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     /// Which git repository the folders are in is for the account's own

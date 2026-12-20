@@ -18,6 +18,7 @@ mod kill_pane;
 mod list;
 mod list_clients;
 mod move_pane_to_new_tab;
+mod move_tab;
 mod open_page;
 mod project;
 mod proxy;
@@ -335,6 +336,10 @@ Outputs the pane-id for the newly created pane on success"
     #[command(name = "activate-tab", rename_all = "kebab")]
     ActivateTab(activate_tab::ActivateTab),
 
+    /// Move a tab to another place among its window's tabs
+    #[command(name = "move-tab", rename_all = "kebab")]
+    MoveTab(move_tab::MoveTab),
+
     /// Change the title of a tab
     #[command(name = "set-tab-title", rename_all = "kebab")]
     SetTabTitle(set_tab_title::SetTabTitle),
@@ -576,6 +581,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         CliSubCommand::ActivatePane(cmd) => cmd.run(client).await,
         CliSubCommand::AdjustPaneSize(cmd) => cmd.run(client).await,
         CliSubCommand::ActivateTab(cmd) => cmd.run(client).await,
+        CliSubCommand::MoveTab(cmd) => cmd.run(client).await,
         CliSubCommand::SetTabTitle(cmd) => cmd.run(client).await,
         CliSubCommand::SetPaneLabel(cmd) => cmd.run(client).await,
         CliSubCommand::SetWindowTitle(cmd) => cmd.run(client).await,

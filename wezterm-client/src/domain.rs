@@ -3182,6 +3182,40 @@ impl ClientDomain {
         inner.local_to_remote_tab(local_tab_id)
     }
 
+    /// Move a mirror at its source, then apply the owner's tab order here.
+    pub async fn move_mirrored_tab(
+        &self,
+        local_window: WindowId,
+        pane: &ClientPane,
+        index: usize,
+    ) -> anyhow::Result<()> {
+        let inner = self.inner().context("domain is not attached")?;
+        if !pane.belongs_to_client(&inner) {
+            bail!("tab belongs to a stale client connection");
+        }
+        let window_id = inner
+            .local_to_remote_window(local_window)
+            .context("window has no remote mapping")?;
+        let tab_id = pane.remote_tab_id();
+        // A reorder needs frontend access only. Terminal input would also
+        // claim (and potentially resize) a background tab in TmuxLatest.
+        // The local session host need not publish a remote frontend state.
+        // The owner checks this client's current access again on MoveTab.
+        if !inner.client.is_local_session_host() && inner.remote_frontend_gate().obscures_terminal()
+        {
+            bail!("terminal is being operated on another device");
+        }
+        inner
+            .client
+            .move_tab(codec::MoveTab {
+                window_id,
+                tab_id,
+                index,
+            })
+            .await?;
+        self.resync_after_mutation().await
+    }
+
     pub fn remote_to_local_tab_id(&self, remote_tab_id: TabId) -> Option<TabId> {
         let inner = self.inner()?;
         inner.remote_to_local_tab_id(remote_tab_id)

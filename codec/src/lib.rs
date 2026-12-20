@@ -2182,8 +2182,10 @@ pub struct Resize {
     pub size: TerminalSize,
 }
 
-/// Put a tab at `index` among its window's tabs; the active tab stays
-/// active. Answered with `UnitResponse`.
+/// Put a tab at `index` among its window's tabs, as `ListPanes` lists
+/// them: a tab it leaves out (its panes all hidden from the programs on the
+/// server's machine) keeps its place. The active tab stays active.
+/// Answered with `UnitResponse`.
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct MoveTab {
     pub window_id: WindowId,
