@@ -2027,7 +2027,7 @@ fn pretty_model(model: &str) -> String {
 }
 
 /// A tool's name as the chat shows it: an MCP tool's as its server's.
-fn tool_name(tool: &str) -> String {
+pub(super) fn tool_name(tool: &str) -> String {
     match tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
         Some((server, name)) => format!("{server} {name}"),
         None => tool.to_string(),

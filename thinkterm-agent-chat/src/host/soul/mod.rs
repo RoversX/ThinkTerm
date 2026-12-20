@@ -1,4 +1,6 @@
 //! The phone joins the live Soul session registered for this mux and pane.
+mod tools;
+
 use super::{files, head, now, read_line, Out, Target};
 use crate::soul_gateway::{mux_name, Endpoint, Gateway, Input, PaneState};
 use crate::{
@@ -10,7 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::BufRead,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -206,6 +208,8 @@ fn refresh(
                     side: None,
                     tasks: Tasks::default(),
                     title_due: None,
+                    cwd: None,
+                    calls: Calls::default(),
                 };
                 out.send(&Ev::Binding {
                     id: next.identity(),
@@ -219,6 +223,7 @@ fn refresh(
                     guessed: false,
                     title: next.title.clone(),
                 })?;
+                next.locate(gw);
                 next.history(gw, out, Page::Initial)?;
                 if let Some(run) = next.pane.active_run.clone() {
                     next.joined_run(run, out)?;
@@ -276,11 +281,65 @@ struct Stream {
     text_dirty: bool,
     reasoning_dirty: bool,
     sent: Option<Instant>,
+    /// Which piece of the reply, and of its reasoning, is being written: a
+    /// tool called, or a note said, after some of either starts the next,
+    /// so that what was said and what was done show in the order they
+    /// came.
+    piece: usize,
+    /// The tools' items, taken back as the stream ends: the run's records
+    /// stand for them then.
     tools: Vec<String>,
-    pending: VecDeque<(String, String)>,
+    /// Calls started and not done yet: the tool, what it was asked where
+    /// said (its digest: a file written may be large), and its item.
+    pending: VecDeque<(String, Option<u64>, String)>,
+    /// How many notices were said, for their ids. They go as the stream
+    /// ends, as all of it: what Soul keeps a record of comes back with the
+    /// run's records, where it was said.
+    notices: usize,
+    /// A note that stands only until what it waits on comes: the model's
+    /// service tried again, earlier turns being summed up.
+    passing: Option<String>,
 }
 
+/// What a call was asked, told apart from what another call was asked
+/// without keeping it.
+fn digest(args: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    args.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The id of piece `piece` of a run's reply or reasoning (`what`).
+fn piece_id(run: &str, what: &str, piece: usize) -> String {
+    match piece {
+        0 => format!("{run}-{what}"),
+        n => format!("{run}-{what}-{n}"),
+    }
+}
+
+/// The longest notice kept, and the most calls kept waiting on their
+/// other half: started and not done, or asked and not answered.
+const NOTICE_KEPT: usize = 2000;
+const CALLS_KEPT: usize = 64;
+
 impl Stream {
+    /// Every item the stream made, which the run's records stand for once
+    /// it ends.
+    fn made(self) -> Vec<String> {
+        if self.run.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = self.tools;
+        for piece in 0..=self.piece {
+            ids.push(piece_id(&self.run, "reply", piece));
+            ids.push(piece_id(&self.run, "reason", piece));
+        }
+        ids.extend(self.passing);
+        ids.extend((1..=self.notices).map(|notice| format!("{}-notice-{notice}", self.run)));
+        ids
+    }
+
     fn wait(&self) -> Duration {
         if !self.text_dirty && !self.reasoning_dirty {
             return Duration::from_secs(30);
@@ -296,17 +355,199 @@ impl Stream {
         }
         if std::mem::take(&mut self.reasoning_dirty) {
             out.send(&Ev::partial(Item::Thinking {
-                id: format!("{}-reason", self.run),
+                id: piece_id(&self.run, "reason", self.piece),
                 text: self.reasoning.clone(),
             }))?;
         }
         if std::mem::take(&mut self.text_dirty) {
             out.send(&Ev::partial(Item::Text {
-                id: format!("{}-reply", self.run),
+                id: piece_id(&self.run, "reply", self.piece),
                 text: self.text.clone(),
             }))?;
         }
         self.sent = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Something other than words comes: what was written of this piece
+    /// goes whole, and words after it start the next.
+    fn next_piece(&mut self, out: &Out) -> Result<()> {
+        if self.text.is_empty() && self.reasoning.is_empty() {
+            return Ok(());
+        }
+        if !self.reasoning.is_empty() {
+            out.send(&Ev::item(Item::Thinking {
+                id: piece_id(&self.run, "reason", self.piece),
+                text: std::mem::take(&mut self.reasoning),
+            }))?;
+        }
+        if !self.text.is_empty() {
+            out.send(&Ev::item(Item::Text {
+                id: piece_id(&self.run, "reply", self.piece),
+                text: std::mem::take(&mut self.text),
+            }))?;
+        }
+        self.text_dirty = false;
+        self.reasoning_dirty = false;
+        self.piece += 1;
+        Ok(())
+    }
+
+    /// A tool call started, or done (`done`): its item, made as it
+    /// started, or now. Soul names no call: one done is the one started
+    /// with the same tool and arguments, else the same tool.
+    fn tool(&mut self, out: &Out, p: &Value, done: bool, cwd: Option<&str>) -> Result<()> {
+        let Some(name) = p["tool_name"].as_str() else {
+            return Ok(());
+        };
+        self.passed(out)?;
+        self.next_piece(out)?;
+        let args = p["tool_args"].as_str();
+        let digest = args.map(digest);
+        let started = if done {
+            self.pending
+                .iter()
+                .position(|(tool, asked, _)| tool == name && *asked == digest)
+                .or_else(|| self.pending.iter().position(|(tool, _, _)| tool == name))
+                .and_then(|at| self.pending.remove(at))
+                .map(|(_, _, id)| id)
+        } else if digest.is_some() {
+            // Soul says a call starts twice: as the model writes it, with
+            // no arguments yet, and as it runs, with them. The second is
+            // the first one's row, told in full.
+            self.pending
+                .iter_mut()
+                .find(|(tool, asked, _)| tool == name && asked.is_none())
+                .map(|(_, asked, id)| {
+                    *asked = digest;
+                    id.clone()
+                })
+        } else {
+            None
+        };
+        let id = started.unwrap_or_else(|| {
+            let id = format!("{}-tool-{}", self.run, self.tools.len());
+            self.tools.push(id.clone());
+            if !done {
+                self.pending
+                    .push_back((name.to_owned(), digest, id.clone()));
+                if self.pending.len() > CALLS_KEPT {
+                    self.pending.pop_front();
+                }
+            }
+            id
+        });
+        let finished = done.then(|| tools::Done {
+            output: p["tool_output"].as_str().unwrap_or_default(),
+            is_error: p["is_error"] == true,
+            refused: p["extra"]["permission_review"]["approved"] == false,
+        });
+        out.send(&Ev::item(tools::tool_item(id, name, args, finished, cwd)))?;
+        Ok(())
+    }
+
+    /// What Soul tells as it works, said where it comes.
+    fn notice(&mut self, out: &Out, text: &str) -> Result<()> {
+        let text = head(text.trim(), NOTICE_KEPT);
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.next_piece(out)?;
+        self.notices += 1;
+        out.send(&Ev::item(Item::Note {
+            id: format!("{}-notice-{}", self.run, self.notices),
+            note: NoteKind::Notice,
+            text,
+        }))?;
+        Ok(())
+    }
+
+    /// A note that stands until what it waits on comes (`what` in its id),
+    /// in place of one before it.
+    fn pass(&mut self, out: &Out, note: NoteKind, what: &str, text: String) -> Result<()> {
+        self.next_piece(out)?;
+        let id = format!("{}-{what}", self.run);
+        if let Some(before) = self.passing.take().filter(|before| *before != id) {
+            out.send(&Ev::RemoveItems { ids: vec![before] })?;
+        }
+        out.send(&Ev::item(Item::Note {
+            id: id.clone(),
+            note,
+            text,
+        }))?;
+        self.passing = Some(id);
+        Ok(())
+    }
+
+    /// What the note that stands waited on came.
+    fn passed(&mut self, out: &Out) -> Result<()> {
+        if let Some(id) = self.passing.take() {
+            out.send(&Ev::RemoveItems { ids: vec![id] })?;
+        }
+        Ok(())
+    }
+
+    /// What the stream of its run says, past its start and end: words,
+    /// tool calls, notes. `cwd` is where Soul works.
+    fn event(&mut self, out: &Out, p: &Value, cwd: Option<&str>) -> Result<()> {
+        let extra = &p["extra"];
+        match extra["kind"].as_str().unwrap_or_default() {
+            kind @ ("tool_call_started" | "tool_call_completed") => {
+                self.tool(out, p, kind == "tool_call_completed", cwd)?;
+            }
+            // Said as Soul's own screen says it.
+            "tool_loop_alert" => self.notice(
+                out,
+                &format!(
+                    "Tool loop guard {}: {}",
+                    extra["level"].as_str().unwrap_or("warning"),
+                    string(extra, "message")
+                ),
+            )?,
+            "hook_notice" => self.notice(out, &format!("Hook: {}", string(extra, "message")))?,
+            "notice" => self.notice(out, &string(extra, "message"))?,
+            "background_review" => self.notice(out, &string(extra, "summary"))?,
+            "compact_failed" => {
+                self.passed(out)?;
+                self.notice(out, &string(extra, "message"))?;
+            }
+            // What a compaction writes on its way is its summary, not the
+            // reply: it shows once done, as a record.
+            "compacting" | "compact_started" | "compact_delta" => {
+                if self.passing != Some(format!("{}-compacting", self.run)) {
+                    self.pass(out, NoteKind::Compacting, "compacting", String::new())?;
+                }
+            }
+            "retrying" => {
+                let error = string(extra, "error");
+                let why = error.lines().map(str::trim).find(|line| !line.is_empty());
+                let text = format!(
+                    "{} {}\n{}",
+                    extra["attempt"].as_u64().unwrap_or(1),
+                    extra["max_attempts"].as_u64().unwrap_or(1),
+                    head(why.unwrap_or_default(), 300)
+                );
+                self.pass(out, NoteKind::Retrying, "retry", text)?;
+            }
+            kind => {
+                if let Some(text) = p["text"].as_str() {
+                    self.passed(out)?;
+                    if kind == "steered" {
+                        self.text.clear();
+                    }
+                    append(&mut self.text, text);
+                    self.text_dirty = true;
+                }
+                if let Some(text) = p["reasoning"].as_str() {
+                    self.passed(out)?;
+                    if extra["is_delta"] != true {
+                        self.reasoning.clear();
+                    }
+                    append(&mut self.reasoning, text);
+                    self.reasoning_dirty = true;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -346,6 +587,23 @@ struct Chat {
     /// When to read the conversation's name again: Soul writes it a while
     /// after the first answer, with a model call of its own.
     title_due: Option<Instant>,
+    /// Where the Soul in the pane works: paths are shown from there.
+    cwd: Option<String>,
+    /// Tool calls and results read apart.
+    calls: Calls,
+}
+
+/// What is kept to show a tool's result with what its call asked when the
+/// two are read apart: the call on a page older than its result, or a
+/// result read after its call.
+#[derive(Default)]
+struct Calls {
+    /// Calls read whose results were not read with them, by call id, with
+    /// their arguments: a result read later shows what its call asked.
+    asked: VecDeque<(String, String)>,
+    /// Results read before their calls, by call id: shown again with what
+    /// was asked once the call is read.
+    unasked: VecDeque<(String, Value)>,
 }
 
 /// A run of Soul's, from when it started to when it ends: how long its turn
@@ -639,52 +897,68 @@ impl Chat {
             .first()
             .and_then(|v| v["index"].as_u64())
             .unwrap_or(total);
+        let older = page == Page::Older;
+        // Only new records are added to what the phone has, keeping the
+        // older pages it opened; else the page is all it has after them.
+        let append = page == Page::Refresh && start <= self.total && self.total <= total;
+        let total_before = self.total;
+        let read: Vec<&Value> = messages
+            .iter()
+            .filter(|v| !append || v["index"].as_u64().is_some_and(|i| i >= total_before))
+            .collect();
+        if !older && !append {
+            // What the phone had goes, and with it what was kept to show
+            // its tools' results.
+            self.calls = Calls::default();
+        }
+        let asked = calls_in(&read);
         // When each item came about, said after the items; the newest of the
         // person's records; and the last item of the run under way.
         let mut times = Vec::new();
-        let older = page == Page::Older;
-        let mut read = |chat: &mut Chat, message: &Value| {
-            let items = history_items(message);
+        let mut items = Vec::new();
+        for message in &read {
+            let made = self.calls.items(message, &asked, self.cwd.as_deref());
             let secs = kept_at(message);
             if let Some(secs) = secs {
-                times.extend(items.iter().map(|item| (item.id().to_owned(), secs)));
+                times.extend(made.iter().map(|item| (item.id().to_owned(), secs)));
             }
             let index = message["index"].as_u64().unwrap_or_default();
             if !older {
                 if message["type"] == "user" {
                     if let Some(secs) = secs {
-                        chat.newest_said = Some((index, secs));
+                        self.newest_said = Some((index, secs));
                     }
-                } else if let (Some(run), Some(item)) = (chat.run.as_mut(), items.last()) {
+                } else if let (Some(run), Some(item)) = (self.run.as_mut(), made.last()) {
                     if index >= run.from {
                         run.last = Some(item.id().to_owned());
                     }
                 }
             }
-            items
-        };
-        if page == Page::Refresh && start <= self.total && self.total <= total {
-            // Append only new persisted records. In particular, keep any older pages the phone opened.
-            let total_before = self.total;
-            for message in messages
-                .iter()
-                .filter(|v| v["index"].as_u64().is_some_and(|i| i >= total_before))
-            {
-                for item in read(self, message) {
-                    out.send(&Ev::item(item))?;
-                }
+            items.extend(made);
+        }
+        if append {
+            for item in items {
+                out.send(&Ev::item(item))?;
             }
         } else {
-            let items = messages.iter().flat_map(|m| read(self, m)).collect();
             self.older = (listed["has_more"] == true).then_some(start);
             out.send(&Ev::History {
                 items,
                 more: self.older.is_some(),
-                reset: page != Page::Older,
+                reset: !older,
             })?;
-            if page != Page::Older {
+            if !older {
                 self.state(out)?;
             }
+        }
+        if older {
+            // Results shown before their calls were read: with what the
+            // calls asked now.
+            for item in self.calls.answered_before(&asked, self.cwd.as_deref()) {
+                out.send(&Ev::item(item))?;
+            }
+        } else {
+            self.calls.keep_asked(&read, &asked);
         }
         if !times.is_empty() {
             out.send(&Ev::Times { times })?;
@@ -696,11 +970,8 @@ impl Chat {
     }
 
     fn clear_stream(&mut self, out: &Out) -> Result<()> {
-        let stream = std::mem::take(&mut self.stream);
-        if !stream.run.is_empty() {
-            let mut ids = stream.tools;
-            ids.push(format!("{}-reply", stream.run));
-            ids.push(format!("{}-reason", stream.run));
+        let ids = std::mem::take(&mut self.stream).made();
+        if !ids.is_empty() {
             out.send(&Ev::RemoveItems { ids })?;
         }
         Ok(())
@@ -863,6 +1134,23 @@ impl Chat {
         Ok(())
     }
 
+    /// Where the Soul in the pane works now, as far as it says: kept as it
+    /// was when it does not.
+    fn locate(&mut self, gw: &mut Gateway) {
+        match self.action(gw, json!({"kind":"working_directory"})) {
+            Ok(location) => {
+                // Whole, on this machine, where Soul runs: C:\work too.
+                if let Some(cwd) = location["cwd"]
+                    .as_str()
+                    .filter(|cwd| std::path::Path::new(cwd).is_absolute())
+                {
+                    self.cwd = Some(cwd.to_owned());
+                }
+            }
+            Err(err) => log::debug!("agent chat: Soul's working directory not read: {err:#}"),
+        }
+    }
+
     /// What Soul says of the session now: its name, sent when it changed,
     /// and the context for its model. What cannot be read is left out, not
     /// the chat.
@@ -879,6 +1167,7 @@ impl Chat {
             self.title = title.clone();
             out.send(&Ev::Title { title })?;
         }
+        self.locate(gw);
         self.context(gw, out, &info)
     }
 
@@ -897,10 +1186,7 @@ impl Chat {
     /// with the model it talks to (`info`, from `sessions.get`).
     fn context(&mut self, gw: &mut Gateway, out: &Out, info: &Value) -> Result<()> {
         let mut params = json!({});
-        let location = self
-            .action(gw, json!({"kind":"working_directory"}))
-            .unwrap_or_default();
-        if let Some(cwd) = location["cwd"].as_str() {
+        if let Some(cwd) = &self.cwd {
             params["cwd"] = json!(cwd);
         }
         if let Some(provider) = info["provider_id"].as_str() {
@@ -1019,55 +1305,7 @@ impl Chat {
             return Ok(());
         }
         self.stream.seq = seq;
-        if let Some(text) = p["text"].as_str() {
-            if p["extra"]["kind"] == "steered" {
-                self.stream.text.clear();
-            }
-            append(&mut self.stream.text, text);
-            self.stream.text_dirty = true;
-        }
-        if let Some(text) = p["reasoning"].as_str() {
-            if p["extra"]["is_delta"] != true {
-                self.stream.reasoning.clear();
-            }
-            append(&mut self.stream.reasoning, text);
-            self.stream.reasoning_dirty = true;
-        }
-        if let Some(name) = p["tool_name"].as_str() {
-            let done = p["extra"]["kind"] == "tool_call_completed";
-            let id = if done {
-                self.stream
-                    .pending
-                    .iter()
-                    .position(|(n, _)| n == name)
-                    .and_then(|i| self.stream.pending.remove(i))
-                    .map(|(_, id)| id)
-            } else {
-                None
-            }
-            .unwrap_or_else(|| {
-                let id = format!("{run}-tool-{}", self.stream.tools.len());
-                self.stream.tools.push(id.clone());
-                if !done {
-                    self.stream.pending.push_back((name.to_owned(), id.clone()));
-                }
-                id
-            });
-            out.send(&Ev::item(Item::Tool {
-                id,
-                name: name.into(),
-                detail: head(p["tool_output"].as_str().unwrap_or(""), 8192),
-                status: if !done {
-                    Status::Running
-                } else if p["is_error"] == true {
-                    Status::Failed
-                } else {
-                    Status::Done
-                },
-                pictures: vec![],
-            }))?;
-        }
-        Ok(())
+        self.stream.event(out, p, self.cwd.as_deref())
     }
 
     fn submit(
@@ -1262,12 +1500,155 @@ fn string(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().to_owned()
 }
 
+impl Calls {
+    /// A record as items. A tool's result shows with what its call asked,
+    /// where the call was read: with it (`calls`), or before it. A result
+    /// read before its call (that is on an older page) shows what came of
+    /// it alone, until the call is read.
+    fn items(
+        &mut self,
+        record: &Value,
+        calls: &HashMap<String, String>,
+        cwd: Option<&str>,
+    ) -> Vec<Item> {
+        match record["type"].as_str() {
+            Some("tool_result") => {
+                let call = string(record, "call_id");
+                let asked = calls.get(&call).cloned().or_else(|| {
+                    let at = self.asked.iter().position(|(id, _)| *id == call)?;
+                    self.asked.remove(at).map(|(_, args)| args)
+                });
+                if asked.is_none() && !call.is_empty() {
+                    self.unasked.push_back((call, record.clone()));
+                    if self.unasked.len() > CALLS_KEPT {
+                        self.unasked.pop_front();
+                    }
+                }
+                result_item(record, asked.as_deref(), cwd)
+                    .into_iter()
+                    .collect()
+            }
+            Some("virtual_tool_result") => result_item(record, record["args"].as_str(), cwd)
+                .into_iter()
+                .collect(),
+            _ => history_items(record),
+        }
+    }
+
+    /// The calls among `read` whose results were not read with them: a
+    /// later read may bring them.
+    fn keep_asked(&mut self, read: &[&Value], calls: &HashMap<String, String>) {
+        let answered: HashSet<&str> = read
+            .iter()
+            .filter(|record| record["type"] == "tool_result")
+            .filter_map(|record| record["call_id"].as_str())
+            .collect();
+        for (id, args) in calls {
+            if answered.contains(id.as_str()) || self.asked.iter().any(|(held, _)| held == id) {
+                continue;
+            }
+            self.asked.push_back((id.clone(), args.clone()));
+            if self.asked.len() > CALLS_KEPT {
+                self.asked.pop_front();
+            }
+        }
+    }
+
+    /// Results read before their calls, which `calls` (an older page) has:
+    /// their items again, with what was asked.
+    fn answered_before(&mut self, calls: &HashMap<String, String>, cwd: Option<&str>) -> Vec<Item> {
+        let mut items = Vec::new();
+        self.unasked.retain(|(id, record)| match calls.get(id) {
+            Some(args) => {
+                items.extend(result_item(record, Some(args), cwd));
+                false
+            }
+            None => true,
+        });
+        items
+    }
+}
+
+/// The calls `records` ask for, by id: what each was asked (the JSON text
+/// of its arguments).
+fn calls_in(records: &[&Value]) -> HashMap<String, String> {
+    records
+        .iter()
+        .filter(|record| record["type"] == "assistant")
+        .flat_map(|record| record["tool_calls"].as_array().into_iter().flatten())
+        .filter_map(|call| {
+            let id = call["call_id"].as_str().filter(|id| !id.is_empty())?;
+            Some((id.to_owned(), string(call, "arguments")))
+        })
+        .collect()
+}
+
+/// A tool's result as an item, with what its call asked where known.
+fn result_item(record: &Value, args: Option<&str>, cwd: Option<&str>) -> Option<Item> {
+    let index = record["index"].as_u64()?;
+    Some(tools::tool_item(
+        format!("msg-{index}"),
+        record["name"].as_str().unwrap_or_default(),
+        args,
+        Some(tools::Done {
+            output: record["output"].as_str().unwrap_or_default(),
+            is_error: record["is_error"] == true,
+            refused: false,
+        }),
+        cwd,
+    ))
+}
+
+/// A record as items, other than a tool's result.
 fn history_items(v: &Value) -> Vec<Item> {
     let Some(i) = v["index"].as_u64() else {
         return vec![];
     };
     let id = format!("msg-{i}");
     match v["type"].as_str() {
+        // What the person did not write: as Soul's own screen shows it.
+        Some("user") if v.get("shown").is_some() => match v["shown"].as_str() {
+            // For the model alone.
+            Some("hidden") => vec![],
+            // A sub-agent's report: the line it came as, over the report.
+            Some("report") => {
+                let report = &v["report"];
+                let line = report["line"].as_str().unwrap_or_default().trim();
+                let text = report["text"].as_str().unwrap_or_default().trim();
+                let detail = match (line.is_empty(), text.is_empty()) {
+                    (false, false) => format!("{line}\n\n{text}"),
+                    (false, true) => line.to_owned(),
+                    _ => text.to_owned(),
+                };
+                vec![Item::Tool {
+                    id,
+                    name: "agent_report".into(),
+                    detail,
+                    status: if report["failed"] == true {
+                        Status::Failed
+                    } else {
+                        Status::Done
+                    },
+                    pictures: vec![],
+                }]
+            }
+            _ => {
+                let text = v["display_text"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(v["text"].as_str())
+                    .unwrap_or_default();
+                let text = head(text.trim(), NOTICE_KEPT);
+                if text.is_empty() {
+                    return vec![];
+                }
+                vec![Item::Note {
+                    id,
+                    note: NoteKind::Notice,
+                    text,
+                }]
+            }
+        },
         Some("user") => vec![Item::User {
             id,
             text: head(
@@ -1302,17 +1683,6 @@ fn history_items(v: &Value) -> Vec<Item> {
             }
             items
         }
-        Some("tool_result" | "virtual_tool_result") => vec![Item::Tool {
-            id,
-            name: string(v, "name"),
-            detail: head(v["output"].as_str().unwrap_or(""), 8192),
-            status: if v["is_error"] == true {
-                Status::Failed
-            } else {
-                Status::Done
-            },
-            pictures: vec![],
-        }],
         Some("compact_summary") => vec![Item::Note {
             id,
             note: NoteKind::Compacted,
@@ -1472,6 +1842,271 @@ fn attached_prompt(text: &str, attachments: &[Attachment]) -> Result<(String, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was sent to the phone, event by event.
+    fn sent(file: &mut std::fs::File) -> Vec<Ev> {
+        use std::io::{Read, Seek};
+        file.rewind().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        file.set_len(0).unwrap();
+        file.rewind().unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_run_s_words_tools_and_notes_show_in_the_order_they_came() {
+        let mut file = tempfile::tempfile().unwrap();
+        let out = Out::new(Box::new(file.try_clone().unwrap()));
+        let mut stream = Stream {
+            run: "r".into(),
+            ..Default::default()
+        };
+        let ls = r#"{"cmd":"ls"}"#;
+        let read = r#"{"path":"/w/a.rs"}"#;
+        for p in [
+            json!({"text": "Let me look."}),
+            // Started as the model writes the call, then as it runs.
+            json!({"extra": {"kind": "tool_call_started"}, "tool_name": "read_file", "tool_args": null}),
+            json!({"extra": {"kind": "tool_call_started"}, "tool_name": "read_file", "tool_args": read}),
+            json!({"extra": {"kind": "tool_call_started"}, "tool_name": "exec_command", "tool_args": ls}),
+            // Done in another order than started.
+            json!({"extra": {"kind": "tool_call_completed", "permission_review": null},
+                "tool_name": "exec_command", "tool_args": ls,
+                "tool_output": "Process exited with code 0\nOutput:\na.rs", "is_error": false}),
+            json!({"extra": {"kind": "tool_call_completed"}, "tool_name": "read_file", "tool_args": read,
+                "tool_output": "fn a() {}", "is_error": false}),
+            // An alert names a tool: it is no call.
+            json!({"extra": {"kind": "tool_loop_alert", "level": "warning", "message": "same call 3 times"},
+                "tool_name": "exec_command"}),
+            json!({"extra": {"kind": "retrying", "attempt": 2, "max_attempts": 5, "delay_ms": 1000,
+                "error": "overloaded\nrequest 42"}}),
+            json!({"extra": {"kind": "retrying", "attempt": 3, "max_attempts": 5, "delay_ms": 2000,
+                "error": "overloaded"}}),
+            json!({"extra": {"kind": "compacting"}}),
+            json!({"extra": {"kind": "compact_delta"}, "text": "Summary of the work"}),
+            json!({"text": "Done."}),
+        ] {
+            stream.event(&out, &p, Some("/w")).unwrap();
+        }
+        stream.flush(&out).unwrap();
+        let command = |status, output: &str, exit| Item::Command {
+            id: "r-tool-1".into(),
+            command: "ls".into(),
+            status,
+            output: output.into(),
+            exit,
+            looks: vec![],
+            pictures: vec![],
+        };
+        let read_item = |status| Item::Command {
+            id: "r-tool-0".into(),
+            command: "read a.rs".into(),
+            status,
+            output: String::new(),
+            exit: None,
+            looks: vec![crate::Look {
+                kind: crate::LookKind::Read,
+                target: "a.rs".into(),
+                path: Some("/w/a.rs".into()),
+            }],
+            pictures: vec![],
+        };
+        let note = |id: &str, note, text: &str| {
+            Ev::item(Item::Note {
+                id: id.into(),
+                note,
+                text: text.into(),
+            })
+        };
+        let gone = |id: &str| Ev::RemoveItems {
+            ids: vec![id.into()],
+        };
+        assert_eq!(
+            sent(&mut file),
+            [
+                Ev::item(Item::Text {
+                    id: "r-reply".into(),
+                    text: "Let me look.".into(),
+                }),
+                Ev::item(tools::tool_item(
+                    "r-tool-0".into(),
+                    "read_file",
+                    None,
+                    None,
+                    Some("/w")
+                )),
+                Ev::item(read_item(Status::Running)),
+                Ev::item(command(Status::Running, "", None)),
+                Ev::item(command(Status::Done, "a.rs", Some(0))),
+                Ev::item(read_item(Status::Done)),
+                note(
+                    "r-notice-1",
+                    NoteKind::Notice,
+                    "Tool loop guard warning: same call 3 times"
+                ),
+                note("r-retry", NoteKind::Retrying, "2 5\noverloaded"),
+                note("r-retry", NoteKind::Retrying, "3 5\noverloaded"),
+                gone("r-retry"),
+                note("r-compacting", NoteKind::Compacting, ""),
+                // The words that come take the note's place, and the
+                // summary was none of them.
+                gone("r-compacting"),
+                Ev::partial(Item::Text {
+                    id: "r-reply-1".into(),
+                    text: "Done.".into(),
+                }),
+            ]
+        );
+        // As it ends, all it made goes.
+        assert!(stream.passing.is_none() && stream.pending.is_empty());
+        let mut made = stream.made();
+        made.sort();
+        assert_eq!(
+            made,
+            [
+                "r-notice-1",
+                "r-reason",
+                "r-reason-1",
+                "r-reply",
+                "r-reply-1",
+                "r-tool-0",
+                "r-tool-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_said_done_without_its_start_and_a_failed_compaction_still_show() {
+        let mut file = tempfile::tempfile().unwrap();
+        let out = Out::new(Box::new(file.try_clone().unwrap()));
+        let mut stream = Stream {
+            run: "r".into(),
+            ..Default::default()
+        };
+        for p in [
+            json!({"extra": {"kind": "compact_started"}}),
+            json!({"extra": {"kind": "compact_failed", "message": "Automatic compaction failed."}}),
+            json!({"extra": {"kind": "tool_call_completed",
+                "permission_review": {"approved": false, "reason": "too risky"}},
+                "tool_name": "exec_command", "tool_args": r#"{"cmd":"rm -rf /"}"#,
+                "tool_output": "blocked", "is_error": true}),
+        ] {
+            stream.event(&out, &p, None).unwrap();
+        }
+        let said = sent(&mut file);
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(
+            said[1],
+            Ev::RemoveItems {
+                ids: vec!["r-compacting".into()]
+            }
+        );
+        assert_eq!(
+            said[2],
+            Ev::item(Item::Note {
+                id: "r-notice-1".into(),
+                note: NoteKind::Notice,
+                text: "Automatic compaction failed.".into(),
+            })
+        );
+        assert!(
+            matches!(&said[3], Ev::Item { item: Item::Command { id, status: Status::Declined, .. }, partial: false }
+                if id == "r-tool-0"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_result_shows_with_what_its_call_asked_whichever_page_it_is_on() {
+        let call = |index: u64, id: &str, cmd: &str| {
+            json!({"type": "assistant", "index": index, "text": "", "tool_calls": [
+                {"call_id": id, "name": "exec_command", "arguments": format!(r#"{{"cmd":"{cmd}"}}"#)}]})
+        };
+        let result = |index: u64, id: &str| {
+            json!({"type": "tool_result", "index": index, "call_id": id, "name": "exec_command",
+                "output": "Process exited with code 0\nOutput:\nok", "is_error": false})
+        };
+        let command_of = |item: &Item| match item {
+            Item::Command { command, .. } => command.clone(),
+            Item::Tool { name, .. } => format!("tool {name}"),
+            other => panic!("{other:?}"),
+        };
+        let mut calls = Calls::default();
+        // The newest page: a result whose call is on the page before it, a
+        // call answered on it, and one not answered yet.
+        let newest = [
+            result(5, "c1"),
+            call(6, "c2", "make"),
+            result(7, "c2"),
+            call(8, "c3", "test"),
+        ];
+        let read: Vec<&Value> = newest.iter().collect();
+        let asked = calls_in(&read);
+        let items: Vec<Item> = read
+            .iter()
+            .flat_map(|r| calls.items(r, &asked, None))
+            .collect();
+        assert_eq!(
+            items.iter().map(command_of).collect::<Vec<_>>(),
+            ["tool exec_command", "make"]
+        );
+        calls.keep_asked(&read, &asked);
+        // Its answer, read later.
+        let later = result(9, "c3");
+        let items = calls.items(&later, &HashMap::new(), None);
+        assert_eq!(items.iter().map(command_of).collect::<Vec<_>>(), ["test"]);
+        assert!(calls.asked.is_empty());
+        // The page before: the first result again, now with its call.
+        let older = [call(4, "c1", "build")];
+        let read: Vec<&Value> = older.iter().collect();
+        let asked = calls_in(&read);
+        assert!(read
+            .iter()
+            .flat_map(|r| calls.items(r, &asked, None))
+            .next()
+            .is_none());
+        let again = calls.answered_before(&asked, None);
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            (again[0].id(), command_of(&again[0]).as_str()),
+            ("msg-5", "build")
+        );
+        assert!(calls.unasked.is_empty());
+    }
+
+    #[test]
+    fn what_the_person_did_not_write_shows_as_soul_shows_it() {
+        let items = |record: Value| history_items(&record);
+        assert!(items(json!({"type": "user", "index": 1, "shown": "hidden"})).is_empty());
+        assert_eq!(
+            items(json!({"type": "user", "index": 2, "shown": "report",
+                "report": {"line": "Agent \"Count\" failed", "failed": true, "text": "No files"}})),
+            [Item::Tool {
+                id: "msg-2".into(),
+                name: "agent_report".into(),
+                detail: "Agent \"Count\" failed\n\nNo files".into(),
+                status: Status::Failed,
+                pictures: vec![],
+            }]
+        );
+        assert_eq!(
+            items(json!({"type": "user", "index": 3, "shown": "note",
+                "text": "The goal is not met yet", "timestamp": 1})),
+            [Item::Note {
+                id: "msg-3".into(),
+                note: NoteKind::Notice,
+                text: "The goal is not met yet".into(),
+            }]
+        );
+        // From a Soul that does not say: the person's, as before.
+        assert!(matches!(
+            &items(json!({"type": "user", "index": 4, "text": "hello"}))[..],
+            [Item::User { text, .. }] if text == "hello"
+        ));
+    }
 
     #[test]
     fn soul_keeps_seconds_or_milliseconds_and_an_unbelievable_time_is_none() {
