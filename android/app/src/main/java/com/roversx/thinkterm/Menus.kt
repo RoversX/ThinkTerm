@@ -1,6 +1,8 @@
 package com.roversx.thinkterm
 
+import android.view.View
 import android.view.ViewTreeObserver
+import android.view.WindowManager
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.rememberTransition
@@ -69,6 +71,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
@@ -82,21 +85,36 @@ import androidx.compose.ui.window.PopupProperties
 /// lights the row under it, with a tick each time, and lifting the finger
 /// chooses that row, the menu giving a little as the finger goes
 /// (`MenuMotion`). It sits where Material puts its dropdowns
-/// (`MenuPlacement`).
+/// (`MenuPlacement`), `gap` from its anchor -- or from other bounds, while
+/// `around` gives them (window coordinates). Opened from a field's own
+/// buttons it may leave the keyboard up (`keepKeyboard`), as iOS's menus
+/// do: taking it down would move the field, and the menu with it.
 @Composable
 fun AppMenu(
     expanded: Boolean,
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
+    gap: Dp = 0.dp,
+    keepKeyboard: Boolean = false,
+    around: (() -> IntRect?)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val state = remember { MutableTransitionState(false) }
     state.targetState = expanded
     if (state.currentState || state.targetState) {
         val density = LocalDensity.current
+        val host = LocalView.current
         val origin = remember { mutableStateOf(TransformOrigin.Center) }
-        val placement = remember(density) {
-            with(density) { MenuPlacement(MENU_MARGIN.roundToPx(), 8.dp.roundToPx(), 48.dp.roundToPx(), origin) }
+        // Read as it is placed: new bounds place it again.
+        val bounds by rememberUpdatedState(around)
+        val placement = remember(density, host, gap) {
+            with(density) {
+                MenuPlacement(
+                    MENU_MARGIN.roundToPx(), 8.dp.roundToPx(), 48.dp.roundToPx(), gap.roundToPx(), origin,
+                    shown = { host.shownInWindow() },
+                    around = { bounds?.invoke() },
+                )
+            }
         }
         // Never longer than the window less its bars (and keyboard) and
         // Material's 48 dp at each end: the rest scrolls.
@@ -106,7 +124,6 @@ fun AppMenu(
         } - 96.dp
         // The glass shows what the window under it draws, so it is drawn
         // again each time that window draws, while the menu is open.
-        val host = LocalView.current
         val behind = remember { mutableIntStateOf(0) }
         DisposableEffect(host) {
             val observer = host.viewTreeObserver
@@ -118,7 +135,7 @@ fun AppMenu(
             popupPositionProvider = placement,
             onDismissRequest = onDismissRequest,
             // Its margin may run off the screen; the menu itself never does.
-            properties = PopupProperties(focusable = true, clippingEnabled = false),
+            properties = if (keepKeyboard) KEEPS_KEYBOARD else PopupProperties(focusable = true, clippingEnabled = false),
         ) {
             MenuBody(state, origin, behind, tallest.coerceAtLeast(96.dp), onDismissRequest, modifier, content)
         }
@@ -127,6 +144,25 @@ fun AppMenu(
 
 /// The popup's room round a menu, for its shadow and for it to give.
 private val MENU_MARGIN = 32.dp
+
+/// As `PopupProperties(focusable = true, clippingEnabled = false)` makes
+/// them, and not the keyboard's: taking the focus, it leaves the keyboard
+/// as it is.
+private val KEEPS_KEYBOARD = PopupProperties(
+    flags = WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+        WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+)
+
+/// What of this view's window is seen -- not under its bars or the
+/// keyboard -- in the window's own coordinates, a popup's anchor's.
+private fun View.shownInWindow(): IntRect {
+    val seen = android.graphics.Rect()
+    getWindowVisibleDisplayFrame(seen)
+    val corner = IntArray(2)
+    rootView.getLocationOnScreen(corner)
+    return IntRect(seen.left - corner[0], seen.top - corner[1], seen.right - corner[0], seen.bottom - corner[1])
+}
 
 @Composable
 private fun MenuBody(

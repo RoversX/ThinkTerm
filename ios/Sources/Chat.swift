@@ -1988,6 +1988,14 @@ private struct ChatComposer: View, Equatable {
     private static let fieldMargins = fieldTop + fieldBottom
     private var lineHeight: CGFloat { UIFont.systemFont(ofSize: 16 * scale).lineHeight }
 
+    /// What is typed, on one line: its lines joined, for the field in one
+    /// row. Its start is enough, the line being cut short anyway.
+    private static func onOneLine(_ text: String) -> String {
+        String(text.prefix(1000))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s*\n\s*"#, with: " ", options: .regularExpression)
+    }
+
     /// The circles grow half as fast as the text. Keep a full touch
     /// target around them even in the compact, single-line pill.
     private var circle: CGFloat { max(36, 26 + lineHeight / 2) }
@@ -2111,15 +2119,22 @@ private struct ChatComposer: View, Equatable {
                 // the field over a row of its own, with the model beside
                 // the + -- as out over the page. The field slides from its
                 // place in one to its place in the other.
-                FieldRows(rows: oneRow ? 0 : 1, line: lineHeight, top: Self.fieldTop, bottom: Self.fieldBottom) {
+                FieldRows(rows: oneRow ? 0 : 1, folds: !text.isEmpty && !out, line: lineHeight, top: Self.fieldTop, bottom: Self.fieldBottom) {
                     // In one row, what to type here on one line, cut short
                     // if long: the field's own would wrap, a long one making
-                    // the narrow field two lines high. Typing, the field's
-                    // own, which steps aside for letters still being put
-                    // together into a word, before the text has them.
+                    // the narrow field two lines high. What is typed shows
+                    // there on one line too, cut short, over the field's own
+                    // lines, unseen: the field is a line high there
+                    // (`FieldRows`) and opens to all of them when tapped.
+                    // Typing, the field's own, which steps aside for letters
+                    // still being put together into a word, before the text
+                    // has them.
                     TextField(placeholder, text: inputText(editGeneration), prompt: Text(oneRow ? "" : placeholder), axis: .vertical)
                         .lineLimit(out ? outLines...outLines : 1...6)
                         .font(.system(size: 16 * scale))
+                        // Hidden in one row by its colour, not its opacity:
+                        // still there to tap.
+                        .foregroundStyle(oneRow && !text.isEmpty ? AnyShapeStyle(Color.clear) : AnyShapeStyle(HierarchicalShapeStyle.primary))
                         .focused($typing)
                         .background { ComposerAnchor(editor: editor) }
                         .overlay(alignment: .topLeading) {
@@ -2142,9 +2157,10 @@ private struct ChatComposer: View, Equatable {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                             fieldHeight = height
                         }
-                        // Out over the page and back, beside the first line.
+                        // Out over the page and back, beside the first line:
+                        // not in one row, where the field shows one line.
                         .overlay(alignment: .topTrailing) {
-                            if offersOut {
+                            if offersOut && !oneRow {
                                 Button {
                                     setOut(!out)
                                     // Out to write more in: the keyboard comes with it.
@@ -2165,6 +2181,36 @@ private struct ChatComposer: View, Equatable {
                             }
                         }
                         .animation(.spring(response: 0.3, dampingFraction: 0.6), value: offersOut)
+                        // All of its lines, whatever height it is given: in one
+                        // row they lie as they do open, not scrolled to the
+                        // cursor -- the first under the line shown over it, a
+                        // tap landing where it shows -- and the room for the
+                        // button is the same folded and open.
+                        .fixedSize(horizontal: false, vertical: true)
+                        .overlay(alignment: .topLeading) {
+                            ZStack(alignment: .topLeading) {
+                                if oneRow && !text.isEmpty {
+                                    // Across the field: the button to take it
+                                    // out is not there.
+                                    Text(Self.onOneLine(text))
+                                        .font(.system(size: 16 * scale))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 14)
+                                        .padding(.top, Self.fieldTop)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            // Gone the moment the field's own text shows, and
+                            // back the moment it hides, not faded with the
+                            // rows: never the two at once.
+                            .animation(nil, value: oneRow)
+                        }
+                        // As high as `FieldRows` makes it, its lines cut there.
+                        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                        .clipped()
                         .layoutValue(key: FieldRows.Role.self, value: .field)
                     if out {
                         // The room under the lines is the field's too.
@@ -2492,6 +2538,10 @@ private struct FieldCard: InsettableShape {
 /// takes what the field and the row leave of the height given.
 private struct FieldRows: Layout {
     var rows: CGFloat
+    /// Something is typed (and the field is not out over the page): in
+    /// one row it shows on one line (`ChatComposer`), the field a line high
+    /// there, opening to all of its lines on the way to two.
+    var folds: Bool
     /// A line's height in the field, and the field's margins over and
     /// under its lines.
     var line: CGFloat
@@ -2545,13 +2595,19 @@ private struct FieldRows: Layout {
         func measured(_ width: CGFloat) -> CGFloat {
             field?.sizeThatFits(ProposedViewSize(width: width, height: nil)).height ?? 0
         }
+        // Folded in one row, a line high: one line is not cut at all.
+        let oneHigh = top + bottom + line
+        func folded(_ height: CGFloat) -> CGFloat {
+            folds && height > top + bottom + line * 1.5 ? oneHigh : height
+        }
         // As the keyboard leaves, text can wrap partway across the move.
         // Interpolate the two end heights, so each new line doesn't move
         // the whole card down and back up. At rest measure just once.
-        let fieldHeight = measured(fieldWidth)
+        let all = measured(fieldWidth)
+        let fieldHeight = folded(all) + (all - folded(all)) * t
         let changing = t > 0 && t < 1
-        let compact = changing ? measured(inWidth) : fieldHeight
-        let full = changing ? measured(w) : fieldHeight
+        let compact = folded(changing ? measured(inWidth) : all)
+        let full = changing ? measured(w) : all
         // In one row: the field's last line's middle level with the
         // buttons' middle.
         let drop = compact - (bottom + line / 2) - row / 2

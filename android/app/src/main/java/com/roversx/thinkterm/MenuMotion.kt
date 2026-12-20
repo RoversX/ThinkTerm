@@ -427,16 +427,26 @@ internal fun Modifier.menuGestures(
 
 /// Where an `AppMenu` goes, as Material puts its dropdowns: from its
 /// anchor's start edge, or its end edge if that keeps it on the window;
-/// under the anchor, or over it if it does not fit under; and off the
-/// window's sides by `side` and its top and bottom by `end`. The popup is
-/// the menu with `margin` round it -- room for its shadow, and for it to
-/// give -- so it goes that much further out. Where the menu lands gives
-/// the point it grows from (`origin`): the side of it at its anchor.
+/// under the anchor, or over it if it does not fit under, `gap` from it;
+/// and off the sides of what of the window is seen by `side`, and off its
+/// top and bottom by `end`. The anchor may be other bounds than the
+/// popup's own (`around`), the + of the chat's field placing its menu by
+/// the field's whole card. The popup is the menu with `margin` round it --
+/// room for its shadow, and for it to give -- so it goes that much further
+/// out. Where the menu lands gives the point it grows from (`origin`): the
+/// side of it at the popup's own anchor.
 internal class MenuPlacement(
     private val margin: Int,
     private val side: Int,
     private val end: Int,
+    private val gap: Int,
     private val origin: MutableState<TransformOrigin>,
+    /// What of the window is seen, in the anchor's coordinates (the
+    /// window's): Compose gives only its size, and the status bar takes
+    /// the window's top, so a menu by the foot would stand that much too
+    /// high. Null: the size alone, from the window's corner.
+    private val shown: () -> IntRect?,
+    private val around: () -> IntRect?,
 ) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
@@ -444,17 +454,21 @@ internal class MenuPlacement(
         layoutDirection: LayoutDirection,
         popupContentSize: IntSize,
     ): IntOffset {
+        val seen = shown() ?: IntRect(0, 0, windowSize.width, windowSize.height)
+        val anchor = around() ?: anchorBounds
         val width = popupContentSize.width - 2 * margin
         val height = popupContentSize.height - 2 * margin
         val ltr = layoutDirection == LayoutDirection.Ltr
-        val lastX = windowSize.width - side - width
+        val firstX = seen.left + side
+        val lastX = seen.right - side - width
         val x = listOf(
-            if (ltr) anchorBounds.left else anchorBounds.right - width,
-            if (ltr) anchorBounds.right - width else anchorBounds.left,
-        ).firstOrNull { it in side..lastX } ?: (if (ltr) anchorBounds.left else anchorBounds.right - width).coerceIn(side, max(side, lastX))
-        val lastY = windowSize.height - end - height
-        val y = listOf(anchorBounds.bottom, anchorBounds.top - height, lastY)
-            .firstOrNull { it in end..lastY } ?: anchorBounds.bottom.coerceIn(end, max(end, lastY))
+            if (ltr) anchor.left else anchor.right - width,
+            if (ltr) anchor.right - width else anchor.left,
+        ).firstOrNull { it in firstX..lastX } ?: (if (ltr) anchor.left else anchor.right - width).coerceIn(firstX, max(firstX, lastX))
+        val firstY = seen.top + end
+        val lastY = seen.bottom - end - height
+        val y = listOf(anchor.bottom + gap, anchor.top - gap - height, lastY)
+            .firstOrNull { it in firstY..lastY } ?: (anchor.bottom + gap).coerceIn(firstY, max(firstY, lastY))
         origin.value = growsFrom(anchorBounds, IntRect(x, y, x + width, y + height))
         return IntOffset(x - margin, y - margin)
     }

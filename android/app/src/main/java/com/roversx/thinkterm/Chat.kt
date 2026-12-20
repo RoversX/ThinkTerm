@@ -123,6 +123,8 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.round
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.lerp
@@ -135,12 +137,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -3287,7 +3292,15 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     // height with one line, less its margins. (Empty, the text's own line
     // is only the font's; the field keeps a line's room.)
     var laidLine by remember(scale) { mutableIntStateOf(0) }
-    val offersOut = isOut || lines >= FIELD_OUT_LINES
+    // Where the field's rows are going (`rows`, below). In one row, the
+    // keyboard down, what is typed shows on one line, cut short: tapped,
+    // it opens to all of its lines (`placeFieldRows`), and only then
+    // offers to come out over the page.
+    var twoRows by remember { mutableStateOf(isOut || moving) }
+    // Room for the button kept by the lines alone, so that the field's
+    // lines do not wrap again as it opens or folds.
+    val roomForOut = isOut || lines >= FIELD_OUT_LINES
+    val offersOut = roomForOut && (isOut || twoRows || moving)
     val focus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3315,6 +3328,8 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         val shape = remember(sizes) { RoundedCornerShape(FieldCorner(sizes)) }
         // Opaque out over the page, as a sheet is: a raised ground.
         val raised = if (dark) Color(0xFF1C1C1E) else Color.White
+        // Where the card is in the window, for the +'s menu to stand over.
+        val cardAt = remember { mutableStateOf<IntRect?>(null) }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -3334,6 +3349,10 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                     val card = measurable.measure(constraints.copy(minHeight = tall, maxHeight = tall))
                     sizes.card = card.height
                     layout(card.width, card.height) { card.place(0, 0) }
+                }
+                .onGloballyPositioned { card ->
+                    val at = IntRect(card.positionInWindow().round(), card.size)
+                    if (cardAt.value != at) cardAt.value = at
                 }
                 .glass(backdrop, dark, shape)
                 .drawBehind {
@@ -3380,6 +3399,9 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
             // still keep at least 48 dp for a finger.
             val button = maxOf(36.dp, 24.dp + line / 2)
             val rows = remember { Animatable(if (isOut || moving) 1f else 0f) }
+            // All the way in two rows: the line it folds to is not seen, and
+            // is not laid out again with each letter typed.
+            val opened by remember { derivedStateOf { rows.value >= 1f } }
             val still by rememberUpdatedState(rememberReducedMotion())
             LaunchedEffect(rows, keyboard, keyboardFrom, keyboardNow, density, out, sizes) {
                 snapshotFlow {
@@ -3389,6 +3411,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                         keyboardFrom.getBottom(density) == 0
                     (focused && (keys || floating || keyboard.getBottom(density) > 0)) || expanding != null || out.out() || out.moving()
                 }.collectLatest { two ->
+                    twoRows = two
                     val goal = if (two) 1f else 0f
                     if (rows.value == goal) return@collectLatest
                     if (still) {
@@ -3418,10 +3441,15 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                             },
                     ) {
                         // As large as the chat's text is set to be.
+                        val typeStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp)
+                        // In one row, what is typed on one line, cut short,
+                        // over the field's own lines, which show as the rows
+                        // go to two: the one fades as the other comes.
+                        val folded = text.isNotEmpty() && !isOut && !moving
                         BasicTextField(
                             value = field,
                             onValueChange = { if (generation == editor) edit(it) },
-                            textStyle = TextStyle(color = ink, fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp),
+                            textStyle = typeStyle,
                             cursorBrush = SolidColor(LeadBlue),
                             maxLines = if (moving) Int.MAX_VALUE else FIELD_LINES,
                             onTextLayout = {
@@ -3429,6 +3457,17 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                                 lines = it.lineCount
                             },
                             modifier = Modifier
+                                // Folded or on its way, its lines laid out in full and
+                                // cut to the height shown: not scrolled to the cursor,
+                                // its first line is under the one it folds to as it
+                                // opens, and a tap lands where it shows. Open, as tall
+                                // as there is room for, scrolled to the cursor.
+                                .graphicsLayer { clip = folded && !opened }
+                                .layout { measurable, constraints ->
+                                    val cut = folded && !opened
+                                    val all = measurable.measure(if (cut) constraints.copy(maxHeight = Constraints.Infinity) else constraints)
+                                    layout(all.width, all.height.coerceIn(constraints.minHeight, constraints.maxHeight)) { all.place(0, 0) }
+                                }
                                 .fillMaxWidth()
                                 .then(if (moving) Modifier.fillMaxHeight() else Modifier)
                                 .focusRequester(focus)
@@ -3458,16 +3497,31 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                                     true
                                 }
                                 // Clear of the button to take it out, where that is.
-                                .padding(start = 12.dp, end = if (offersOut) 44.dp else 12.dp, top = FIELD_TOP, bottom = FIELD_BOTTOM),
+                                .padding(start = 12.dp, end = if (roomForOut) 44.dp else 12.dp, top = FIELD_TOP, bottom = FIELD_BOTTOM),
                             decorationBox = { inner ->
                                 Box {
                                     if (text.isEmpty()) {
                                         Text(chat?.placeholder.orEmpty(), fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp, color = secondary.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
-                                    inner()
+                                    Box(Modifier.graphicsLayer { alpha = if (folded) rows.value.coerceIn(0f, 1f) else 1f }) { inner() }
                                 }
                             },
                         )
+                        if (folded && !opened) {
+                            // Across the field: the button to take it out is not
+                            // there, and its room is the same open or folded.
+                            BasicText(
+                                typedOnOneLine(text),
+                                style = typeStyle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .padding(start = 12.dp, end = 12.dp, top = FIELD_TOP)
+                                    .clearAndSetSemantics {}
+                                    .graphicsLayer { alpha = 1f - rows.value.coerceIn(0f, 1f) },
+                            )
+                        }
                         // Out over the page and back, beside the first line: over
                         // the field, not making it taller.
                         Box(Modifier.matchParentSize(), contentAlignment = Alignment.TopEnd) {
@@ -3502,7 +3556,14 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                             }
                         }
                     }
-                    if (chat?.canAttach == true) Box(Modifier.layoutId(FieldPart.ATTACH)) { AttachMenu(model, dark, button) }
+                    if (chat?.canAttach == true) {
+                        Box(Modifier.layoutId(FieldPart.ATTACH)) {
+                            // Over the whole card, clear of what is typed; out
+                            // over the page, where there is no room over it,
+                            // over the + itself.
+                            AttachMenu(model, dark, button) { if (out.out() || out.moving()) null else cardAt.value }
+                        }
+                    }
                     chat?.model?.let { Box(Modifier.layoutId(FieldPart.MODEL)) { ModelChip(it, model, dark) } }
                     // Something typed while it works: stopping stays at hand.
                     Box(Modifier.layoutId(FieldPart.STOP)) {
@@ -3531,7 +3592,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
             ) { measurables, constraints ->
                 // Out over the page and on the way, in two rows.
                 val shown = if (isOut || moving) 1f else rows.value
-                placeFieldRows(measurables, constraints, shown, moving, line, sizes)
+                placeFieldRows(measurables, constraints, shown, moving, line, sizes, typed = text.isNotEmpty())
             }
         }
     }
@@ -3565,11 +3626,12 @@ private enum class FieldPart { FIELD, ATTACH, MODEL, STOP, SEND }
 /// The field and what goes with it, two ways. In one row (`rows` 0): the +,
 /// the field, then stop and send, the buttons beside the middle of the
 /// field's last line -- with one line, in the middles of the pill's half
-/// circles (`FieldCorner`). In two (1): the field across the card, over a
-/// row of the +, the model, stop and send. Between the two, each is where
-/// it is on its way, the model fading in. On the way out or back
-/// (`moving`, in two rows), the field takes what its row leaves of the
-/// height given.
+/// circles (`FieldCorner`); lines typed there show as one, the field a
+/// line high, opening to all of them on the way to two. In two (1): the
+/// field across the card, over a row of the +, the model, stop and send.
+/// Between the two, each is where it is on its way, the model fading in.
+/// On the way out or back (`moving`, in two rows), the field takes what
+/// its row leaves of the height given.
 private fun MeasureScope.placeFieldRows(
     measurables: List<Measurable>,
     constraints: Constraints,
@@ -3577,6 +3639,7 @@ private fun MeasureScope.placeFieldRows(
     moving: Boolean,
     line: Dp,
     sizes: FieldSizes,
+    typed: Boolean,
 ): MeasureResult {
     fun part(p: FieldPart) = measurables.firstOrNull { it.layoutId == p }
     val t = rows.coerceIn(0f, 1f)
@@ -3606,20 +3669,42 @@ private fun MeasureScope.placeFieldRows(
     val fieldX = (inX * (1 - t)).roundToInt()
     val fieldW = (inW + (w - inW) * t).roundToInt().coerceIn(0, w)
     val input = part(FieldPart.FIELD)!!
+    // In one row, lines typed show as one, cut short (`ChatField`): the
+    // field is a line high there, and opens to all of its lines on the
+    // way to two rows. A line high as one line lays it out (`line`, with
+    // the margins as the field rounds them). One line is not cut at all:
+    // the field is its own height, which is what `line` is learnt from.
+    val folds = !moving && t < 1f && typed
+    val lineField = if ((sizes.text?.lineCount ?: 1) > 1) {
+        FIELD_TOP.roundToPx() + FIELD_BOTTOM.roundToPx() + line.roundToPx()
+    } else {
+        Int.MAX_VALUE
+    }
     val field = input.measure(
-        if (moving) {
-            Constraints.fixed(fieldW, (constraints.maxHeight - row).coerceAtLeast(0))
-        } else {
-            Constraints(minWidth = fieldW, maxWidth = fieldW, maxHeight = constraints.maxHeight)
+        when {
+            moving -> Constraints.fixed(fieldW, (constraints.maxHeight - row).coerceAtLeast(0))
+            folds -> {
+                val all = input.minIntrinsicHeight(fieldW)
+                val one = minOf(all, lineField)
+                val open = (one + (all - one) * t).roundToInt().coerceAtMost(constraints.maxHeight)
+                Constraints(minWidth = fieldW, maxWidth = fieldW, maxHeight = open)
+            }
+            else -> Constraints(minWidth = fieldW, maxWidth = fieldW, maxHeight = constraints.maxHeight)
         },
     )
     sizes.field = field.height
-    if (!moving) sizes.text?.let { sizes.inField[it.lineCount.coerceIn(1, FIELD_LINES)] = field.height }
+    // As seen with as many lines: folded, it shows one of them.
+    if (!moving && !folds) sizes.text?.let { sizes.inField[it.lineCount.coerceIn(1, FIELD_LINES)] = field.height }
     // Wrapping can change a whole line at once during the move. Keep
     // the height on a continuous path between the two settled widths.
     val changing = t > 0f && t < 1f && sizes.text?.layoutInput?.text?.isNotEmpty() == true
-    val compact = if (changing) input.minIntrinsicHeight(inW) else field.height
-    val full = if (changing) input.minIntrinsicHeight(w) else field.height
+    val compact = when {
+        folds -> minOf(if (changing) input.minIntrinsicHeight(inW) else field.height, lineField)
+        changing -> input.minIntrinsicHeight(inW)
+        else -> field.height
+    }
+    // Folded, the height its lines come to in two rows: where it goes.
+    val full = if (changing || folds) input.minIntrinsicHeight(w) else field.height
     // In one row: the field's last line's middle (its bottom margin and
     // half a line up from its foot) level with the buttons' middle.
     val lastMid = FIELD_BOTTOM.roundToPx() + line.roundToPx() / 2
@@ -3660,6 +3745,12 @@ private fun MeasureScope.placeFieldRows(
         send?.let { it.placeRelative(x(w - end - sendW / 2, w - sendW), rowY + (row - it.height) / 2) }
     }
 }
+
+/// What is typed, on one line: its lines joined, for the field folded in
+/// one row. Its start is enough, the line being cut short anyway.
+private fun typedOnOneLine(text: String): String = text.take(1000).trim().replace(LINE_BREAKS, " ")
+
+private val LINE_BREAKS = Regex("\\s*\\n\\s*")
 
 /// Return from a keyboard -- not the screen's, whose Return breaks the
 /// line, with send a tap away. A language's keyboard that is still putting
@@ -3907,9 +3998,10 @@ private fun CommandRow(command: ChatCommand, onClick: () -> Unit) {
 }
 
 /// The + beside the field: a photo, a file, or the clipboard's picture,
-/// put on the host to go with what is said next.
+/// put on the host to go with what is said next. Its menu stands over what
+/// `over` gives (the field's card, in the window), or over the + itself.
 @Composable
-private fun AttachMenu(model: TerminalModel, dark: Boolean, size: Dp) {
+private fun AttachMenu(model: TerminalModel, dark: Boolean, size: Dp, over: () -> IntRect?) {
     val context = LocalContext.current
     val ink = LocalChrome.current.ink
     var menu by remember { mutableStateOf(false) }
@@ -3947,7 +4039,9 @@ private fun AttachMenu(model: TerminalModel, dark: Boolean, size: Dp) {
         ) {
             DesktopIcon("plus", size = 19.dp * (size / 40.dp), tint = ink)
         }
-        AppMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        // A little clear of what it stands over, and the keyboard left as it
+        // is: taking it down would move the field, and the menu with it.
+        AppMenu(expanded = menu, onDismissRequest = { menu = false }, gap = 8.dp, keepKeyboard = true, around = over) {
             // A phone with nothing to pick with says so rather than closing.
             fun pick(what: String, launch: () -> Unit) {
                 menu = false
