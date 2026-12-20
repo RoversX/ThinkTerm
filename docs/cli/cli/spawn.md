@@ -78,6 +78,17 @@ commands deal with threads directly:
   are listed (Space, project, thread and id) and nothing is renamed. A name
   that leaves the thread as it is changes nothing. `--json` prints the
   thread's id, name, project and workspace.
+* `thinkterm cli thread pin THREAD` and `unpin THREAD` - pin a thread, which
+  the sidebar then shows among the pinned, above every project, or put it
+  back among its project's threads. Unlike the sidebar's pin, they leave the
+  thread's time of last use as it was: a window closing still goes to the
+  thread used last.
+* `thinkterm cli thread read THREAD` and `unread THREAD` - take off a
+  thread the dot that says something there is new, or put it on.
+* `thinkterm cli thread move THREAD (--before OTHER | --first | --last)` -
+  moves a thread among its project's threads. A pinned thread shows among
+  the pinned, so it neither moves nor has one put before it. These name a
+  thread as `thread rename` does, `--project PROJECT` included.
 * `thinkterm cli project add PATH [--space SPACE] [--name NAME]` - adds a
   folder to a Space as a project, with a thread called "main", and prints
   the project's id; it shows in the sidebar at once. The default Space is
@@ -90,6 +101,32 @@ commands deal with threads directly:
   is brought back, and one without a thread gets "main" (`--name` names only
   a project made now). `--json` prints the project's id, name, Space and
   folder, whether it was made or brought back now, and the thread made now.
+* `thinkterm cli project list [--space SPACE]` - every project, archived
+  ones too, Space by Space, each Space's in the sidebar's order: its Space,
+  name, id, how many threads it has, whether it is archived, and its
+  folder. `--format json` (or `--json`) suits scripts.
+* `thinkterm cli project rename PROJECT --name NAME` - renames a project
+  and prints the name it took.
+* `thinkterm cli project archive PROJECT` and `unarchive PROJECT` - archive
+  a project, which the sidebar then hides with its threads, or bring an
+  archived one back. Archiving in the sidebar ends the programs in its
+  threads; this ends none, so a project with a window open is refused, and
+  its threads with windows are listed. A Space keeps at least one project
+  that is not archived.
+* `thinkterm cli project move PROJECT (--before OTHER | --first | --last)` -
+  moves a project among its Space's projects.
+
+  These name a project by its id or its name, looked for in every Space or
+  only in `--space SPACE`. When several projects have the name, the one in
+  the current pane's Space is taken if just one is there; otherwise they
+  are listed, with their ids, and nothing changes.
+* `thinkterm cli space list` - the Spaces: their name, id, and how many
+  projects each has, archived ones counted apart. `thinkterm cli space
+  create --name NAME` makes an empty Space and prints its id: the sidebar
+  gives it a "Home" project when it is first opened there, and `project add
+  --space` adds a folder to it. `thinkterm cli space rename SPACE --name
+  NAME` renames one, named by its id or its name. A name another Space has
+  already, in any case, is refused.
 
 The threads are those of the server the command reaches. A mux server keeps
 its own: on a remote host, the ones every device connected to it shows. On
@@ -98,7 +135,7 @@ commands work with them when the window keeps its local terminals in a
 background session server (Settings > General > Session server > *Keep local
 terminals in a background session server*, the default for new installs).
 When the window runs its terminals itself, they say so and make nothing.
-Neither `thinkterm cli thread`, `thinkterm cli project` nor `spawn --thread`
+None of `thinkterm cli thread`, `project`, `space` or `spawn --thread`
 starts a server: one started for them would hold threads that nothing shows.
 
 ## Synopsis

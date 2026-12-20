@@ -28,6 +28,28 @@ pub struct LandingRecord {
     pub project_path: String,
 }
 
+impl LandingRecord {
+    fn is_current(&self, tree: &ThinkTermTree) -> bool {
+        tree.projects.iter().any(|project| {
+            project.archived_at.is_none()
+                && project.path == self.project_path
+                && project.threads.iter().any(|thread| {
+                    thread.id == self.thread_id
+                        && thread.materialized_workspace_name.as_ref() == Some(&self.workspace)
+                })
+        })
+    }
+}
+
+pub(crate) fn validate_landing(landing: &LandingRecord) -> Result<()> {
+    anyhow::ensure!(
+        landing.is_current(&TREE.lock().unwrap()),
+        "thread {} changed or was archived while opening",
+        landing.thread_id
+    );
+    Ok(())
+}
+
 lazy_static::lazy_static! {
     static ref TREE: Mutex<ThinkTermTree> = Mutex::new(load_or_default());
 }
@@ -151,6 +173,40 @@ fn tree_names_for_workspace(tree: &ThinkTermTree, workspace: &str) -> Option<(St
         })?;
         Some((project.name.clone(), thread.name.clone()))
     })
+}
+
+fn project_for_spawn<'a>(tree: &'a ThinkTermTree, workspace: &str) -> Option<&'a TtProject> {
+    tree.projects.iter().find(|project| {
+        project.threads.iter().any(|thread| {
+            thread
+                .materialized_workspace_name
+                .as_deref()
+                .or(thread.planned_workspace_name.as_deref())
+                .map_or_else(
+                    || workspace_name(&project.id, &thread.id) == workspace,
+                    |ws| ws == workspace,
+                )
+        })
+    })
+}
+
+/// The GUI keeps its own store. Only the server holding the authoritative
+/// tree can decide whether the workspace is still available for a spawn.
+pub(crate) fn has_thread_workspace(workspace: &str) -> bool {
+    WORKSPACE_NAMER.get().is_none() && project_for_spawn(&TREE.lock().unwrap(), workspace).is_some()
+}
+
+pub(crate) fn validate_spawn(workspace: &str) -> Result<()> {
+    validate_spawn_in(&TREE.lock().unwrap(), workspace)
+}
+
+fn validate_spawn_in(tree: &ThinkTermTree, workspace: &str) -> Result<()> {
+    let project = project_for_spawn(tree, workspace).context("the thread changed while opening")?;
+    anyhow::ensure!(
+        project.archived_at.is_none(),
+        "the project was archived while opening its thread"
+    );
+    Ok(())
 }
 
 fn new_id(kind: &str) -> String {
@@ -648,6 +704,9 @@ mod test {
         // An archived first project must not host the landing, even when it
         // is the preferred thread's home.
         let mut tree = sample();
+        let (pending, _) = ensure_landing_in_tree(&mut tree, Some("t1"), true).unwrap();
+        assert!(pending.is_current(&tree));
+        assert!(validate_spawn_in(&tree, &pending.workspace).is_ok());
         assert!(apply_op(
             &mut tree,
             &TreeOp::CreateProject {
@@ -675,6 +734,8 @@ mod test {
             }
         ));
 
+        assert!(!pending.is_current(&tree));
+        assert!(validate_spawn_in(&tree, &pending.workspace).is_err());
         let (landing, changed) = ensure_landing_in_tree(&mut tree, Some("t1"), true).unwrap();
         assert!(!changed);
         assert_eq!(

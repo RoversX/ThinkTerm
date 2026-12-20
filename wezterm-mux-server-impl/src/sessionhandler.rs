@@ -3214,6 +3214,22 @@ impl SessionHandler {
                 // it walks the mux and persists to disk, and its broadcast
                 // must follow this response.
                 spawn_into_main_thread(async move {
+                    // Let an in-flight restore/spawn finish before the archive
+                    // is acknowledged. The CLI checks for newly opened panes
+                    // again after that acknowledgement.
+                    let _materialize = if ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            TreeOp::SetProjectArchived {
+                                archived_at: Some(_),
+                                ..
+                            }
+                        )
+                    }) {
+                        Some(THINKTERM_MATERIALIZE.lock().await)
+                    } else {
+                        None
+                    };
                     send_response(
                         crate::thinkterm_tree::mutate(&ops)
                             .map(|tree| Pdu::ThinkTermTreeState(ThinkTermTreeState { tree })),
@@ -4186,14 +4202,10 @@ async fn ensure_thinkterm_thread(request: EnsureThinkTermThread) -> anyhow::Resu
     let landing = crate::thinkterm_tree::ensure_landing(request.preferred_thread_id.as_deref())?;
     crate::session_import::wait_for_workspace(&landing.workspace).await?;
     let _materialize = THINKTERM_MATERIALIZE.lock().await;
+    // The project may have been archived while this request was queued.
+    crate::thinkterm_tree::validate_landing(&landing)?;
 
-    let has_live_pane = mux
-        .iter_windows_in_workspace(&landing.workspace)
-        .into_iter()
-        .filter_map(|window_id| mux.get_window(window_id))
-        .any(|window| window.iter().any(|tab| !tab.iter_all_panes().is_empty()));
-
-    let spawned = if has_live_pane {
+    let spawned = if has_live_pane(&mux, &landing.workspace) {
         false
     } else {
         crate::thinkterm_layout::begin_restore(&landing.workspace);
@@ -4479,8 +4491,47 @@ async fn split_pane(split: SplitPane) -> anyhow::Result<Pdu> {
 }
 
 async fn domain_spawn_v2(spawn: SpawnV2) -> anyhow::Result<Pdu> {
-    crate::session_import::ensure_not_pending(&spawn.workspace)?;
     let mux = Mux::get();
+    // A thread created by the CLI may go straight to SpawnV2, skipping
+    // EnsureThinkTermThread. Serialize its first pane with archiving too.
+    let window_workspace = || -> anyhow::Result<String> {
+        match spawn.window_id {
+            Some(id) => Ok(mux
+                .get_window(id)
+                .context("spawn window closed")?
+                .get_workspace()
+                .to_owned()),
+            None => Ok(spawn.workspace.clone()),
+        }
+    };
+    let workspace = window_workspace()?;
+    let thread = crate::thinkterm_tree::has_thread_workspace(&workspace);
+    // Only a thread's first terminal is opened under the lock, as
+    // EnsureThinkTermThread opens one: the CLI archives a project only while
+    // none of its threads has a live pane. Held over a spawn that waits on a
+    // remote domain, the lock would hold up every other thread's opening and
+    // archiving; a tab beside live ones is checked again once it is open.
+    let first = thread && !has_live_pane(&mux, &workspace);
+    let _materialize = if first {
+        let guard = THINKTERM_MATERIALIZE.lock().await;
+        crate::thinkterm_tree::validate_spawn(&workspace)?;
+        anyhow::ensure!(
+            window_workspace()? == workspace,
+            "spawn window changed workspace"
+        );
+        Some(guard)
+    } else {
+        if thread {
+            crate::thinkterm_tree::validate_spawn(&workspace)?;
+        }
+        None
+    };
+    crate::session_import::ensure_not_pending(&workspace)?;
+    if spawn.workspace != workspace && crate::thinkterm_tree::has_thread_workspace(&spawn.workspace)
+    {
+        anyhow::bail!("spawn window is no longer in the requested workspace");
+    }
+    let command = spawn.command.map(|spec| spec.into_command_builder());
     // No identity: `spawn.workspace` is an explicit non-optional string on
     // the wire, so `spawn_tab_or_window` never falls back to the ambient
     // identity's workspace. A guard held across the await would leak the
@@ -4490,7 +4541,7 @@ async fn domain_spawn_v2(spawn: SpawnV2) -> anyhow::Result<Pdu> {
         .spawn_tab_or_window(
             spawn.window_id,
             spawn.domain,
-            spawn.command.map(|c| c.into_command_builder()),
+            command,
             spawn.command_dir,
             spawn.size,
             None, // optional current pane_id
@@ -4498,6 +4549,15 @@ async fn domain_spawn_v2(spawn: SpawnV2) -> anyhow::Result<Pdu> {
             None, // optional gui window position
         )
         .await?;
+    if thread && !first {
+        // The project was archived as it opened, its live panes closed
+        // meanwhile: what opened goes, as archiving in the sidebar ends a
+        // thread's programs.
+        if let Err(err) = crate::thinkterm_tree::validate_spawn(&workspace) {
+            mux.remove_pane(pane.pane_id());
+            return Err(err);
+        }
+    }
 
     Ok::<Pdu, anyhow::Error>(Pdu::SpawnResponse(SpawnResponse {
         pane_id: pane.pane_id(),
@@ -4505,6 +4565,14 @@ async fn domain_spawn_v2(spawn: SpawnV2) -> anyhow::Result<Pdu> {
         window_id,
         size: tab.get_size(),
     }))
+}
+
+/// Whether a window of `workspace` has a pane in it.
+fn has_live_pane(mux: &Mux, workspace: &str) -> bool {
+    mux.iter_windows_in_workspace(workspace)
+        .into_iter()
+        .filter_map(|window_id| mux.get_window(window_id))
+        .any(|window| window.iter().any(|tab| !tab.iter_all_panes().is_empty()))
 }
 
 fn schedule_move_pane<SND>(

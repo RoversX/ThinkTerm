@@ -20,8 +20,9 @@ const BESIDE: [(&str, &str); 1] = [("plugins.md", PLUGINS)];
 /// text ([`digest`]). A refresh replaces only these, so a skill the person
 /// changed, or a newer ThinkTerm wrote, stays as it is. Changing either
 /// file? Move its old hash here; `the_skill_texts_are_known` says which.
-const SHIPPED: [&str; 8] = [
+const SHIPPED: [&str; 9] = [
     // SKILL.md, newest first.
+    "d934509eb88d43bc5b59ff58306bdf6e22495c63af5598aef3ca364c018ed97d",
     "d192992f40756332b67c7663171d6eef429b4d088e3b9def9bfe09a1faa1fbf2",
     "517548e0db5a41736694e2e468eb8cdc2dcac40c729217a2d8d4a15a0d506747",
     "c006ef840358482fcb7909fb0a590a6d13ac93b1c79863731c6663eefdd4d208",
@@ -1004,7 +1005,7 @@ mod tests {
         // replaces -- and put the new text's here.
         assert_eq!(
             digest(SKILL),
-            "d934509eb88d43bc5b59ff58306bdf6e22495c63af5598aef3ca364c018ed97d"
+            "c0a136450397152ebf33e19f7279b633d20f78ed82d61fffaf56381a422f3679"
         );
         assert_eq!(
             digest(PLUGINS),

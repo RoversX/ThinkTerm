@@ -127,51 +127,44 @@ impl SpawnCommand {
         if let Some(workspace) = &self.workspace {
             check_workspace(&client, workspace, self.domain_name.as_deref()).await?;
         }
-        let window_id = if self.new_window {
-            None
+        // A tab goes in a window that is there, and is asked for under
+        // that window's workspace: the one a new window would get says
+        // nothing of it, and a server that keeps threads refuses a tab
+        // asked for under a thread's workspace its window is not in.
+        let (window_id, window_workspace) = if self.new_window {
+            (None, None)
         } else {
             match self.window_id {
-                Some(w) => Some(w),
+                Some(w) => {
+                    let panes = client.list_panes().await?;
+                    let workspace = window_of(panes, |entry| entry.window_id == w)
+                        .map(|(_, workspace)| workspace);
+                    (Some(w), workspace)
+                }
                 None => {
                     let pane_id =
                         crate::cli::target::resolve(&client, self.pane_id, self.pane.as_deref())
                             .await?;
-
                     let panes = client.list_panes().await?;
-                    let mut window_id = None;
-                    'outer: for tabroot in panes.tabs {
-                        let mut cursor = tabroot.into_tree().cursor();
-
-                        loop {
-                            if let Some(stack) = cursor.leaf_mut() {
-                                for entry in &stack.panes {
-                                    if entry.pane_id == pane_id {
-                                        window_id.replace(entry.window_id);
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                            match cursor.preorder_next() {
-                                Ok(c) => cursor = c,
-                                Err(_) => break,
-                            }
-                        }
+                    match window_of(panes, |entry| entry.pane_id == pane_id) {
+                        Some((window, workspace)) => (Some(window), Some(workspace)),
+                        None => (None, None),
                     }
-                    window_id
                 }
             }
         };
 
-        let workspace = self
-            .workspace
-            .as_deref()
-            .unwrap_or(
-                config
-                    .default_workspace
-                    .as_deref()
-                    .unwrap_or(mux::DEFAULT_WORKSPACE),
-            )
-            .to_string();
+        let workspace = window_workspace.unwrap_or_else(|| {
+            self.workspace
+                .as_deref()
+                .unwrap_or(
+                    config
+                        .default_workspace
+                        .as_deref()
+                        .unwrap_or(mux::DEFAULT_WORKSPACE),
+                )
+                .to_string()
+        });
 
         let size = config.initial_size(0, None);
 
@@ -454,6 +447,19 @@ fn cannot_start_in(dir: &str, why: &str) -> anyhow::Error {
         quoted(dir),
         why
     )
+}
+
+/// The window of the first of `panes` that `pick` takes, and its workspace.
+fn window_of(
+    panes: codec::ListPanesResponse,
+    pick: impl Fn(&mux::tab::PaneEntry) -> bool,
+) -> Option<(WindowId, String)> {
+    panes
+        .tabs
+        .iter()
+        .flat_map(|tab| tab.entries())
+        .find(|entry| pick(entry))
+        .map(|entry| (entry.window_id, entry.workspace.clone()))
 }
 
 /// The first window of `workspace` on `server`, when it has one.

@@ -40,6 +40,31 @@ enum ThreadSubCommand {
     /// the thread took is printed.
     #[command(name = "rename")]
     Rename(RenameThread),
+
+    /// Pin a thread: the sidebar shows it among the pinned, above every
+    /// project, on every device that shows the server's threads.
+    #[command(name = "pin")]
+    Pin(PinThread),
+
+    /// Unpin a thread: it goes back among its project's threads.
+    #[command(name = "unpin")]
+    Unpin(PinThread),
+
+    /// Mark a thread read: the sidebar shows it without the dot that says
+    /// something there is new.
+    #[command(name = "read")]
+    Read(MarkThread),
+
+    /// Mark a thread unread: the sidebar shows it with the dot that says
+    /// something there is new, as for an agent that finished there.
+    #[command(name = "unread")]
+    Unread(MarkThread),
+
+    /// Move a thread among its project's threads: before another, or
+    /// first, or last. A pinned thread shows among the pinned, and does not
+    /// move.
+    #[command(name = "move")]
+    Move(MoveThread),
 }
 
 #[derive(Debug, Parser, Clone)]
@@ -97,6 +122,56 @@ struct RenameThread {
     json: bool,
 }
 
+#[derive(Debug, Parser, Clone)]
+struct PinThread {
+    /// The thread: its id, or its name in a project that is not archived. A
+    /// name several threads have is not taken for any of them: they are
+    /// listed, with their ids.
+    thread: String,
+
+    /// Look for the thread's name in this project alone: its name or its id.
+    #[arg(long)]
+    project: Option<String>,
+}
+
+#[derive(Debug, Parser, Clone)]
+struct MarkThread {
+    /// The thread: its id, or its name in a project that is not archived. A
+    /// name several threads have is not taken for any of them: they are
+    /// listed, with their ids.
+    thread: String,
+
+    /// Look for the thread's name in this project alone: its name or its id.
+    #[arg(long)]
+    project: Option<String>,
+}
+
+#[derive(Debug, Parser, Clone)]
+#[command(group(clap::ArgGroup::new("to").required(true).args(["before", "first", "last"])))]
+struct MoveThread {
+    /// The thread: its id, or its name in a project that is not archived. A
+    /// name several threads have is not taken for any of them: they are
+    /// listed, with their ids.
+    thread: String,
+
+    /// Put it before this thread of its project, which is not pinned: its id
+    /// or its name.
+    #[arg(long)]
+    before: Option<String>,
+
+    /// Put it first among its project's threads that are not pinned.
+    #[arg(long)]
+    first: bool,
+
+    /// Put it last among its project's threads.
+    #[arg(long)]
+    last: bool,
+
+    /// Look for the thread's name in this project alone: its name or its id.
+    #[arg(long)]
+    project: Option<String>,
+}
+
 impl ThreadCommand {
     pub async fn run(self, client: Client) -> anyhow::Result<()> {
         let server = thread_server(client).await?;
@@ -105,6 +180,11 @@ impl ThreadCommand {
             ThreadSubCommand::List(cmd) => cmd.run(&server, &tree),
             ThreadSubCommand::Create(cmd) => cmd.run(&server, &tree).await,
             ThreadSubCommand::Rename(cmd) => cmd.run(&server, &tree).await,
+            ThreadSubCommand::Pin(cmd) => cmd.run(&server, &tree, true).await,
+            ThreadSubCommand::Unpin(cmd) => cmd.run(&server, &tree, false).await,
+            ThreadSubCommand::Read(cmd) => cmd.run(&server, &tree, false).await,
+            ThreadSubCommand::Unread(cmd) => cmd.run(&server, &tree, true).await,
+            ThreadSubCommand::Move(cmd) => cmd.run(&server, &tree).await,
         }
     }
 }
@@ -119,6 +199,7 @@ struct ListedThread<'a> {
     thread_id: &'a str,
     workspace: String,
     pinned: bool,
+    unread: bool,
 }
 
 impl ListThreads {
@@ -147,6 +228,7 @@ impl ListThreads {
                     thread_id: thread.id.as_str(),
                     workspace: thread_workspace(thread),
                     pinned: thread.is_pinned,
+                    unread: thread.is_unread,
                 })
             })
             .collect();
@@ -223,7 +305,7 @@ impl RenameThread {
             Some(spec) => Some(find_project(tree, spec, caller_space(tree, &server.caller))?),
             None => None,
         };
-        let thread = thread_to_rename(tree, &self.thread, project)?;
+        let thread = named_thread(tree, &self.thread, project)?;
         // A name that leaves it as it is (its own, or one that is numbered
         // back to it) is not sent, as the sidebar sends none: the server
         // would mark the thread as just used, and a window closing or a
@@ -253,11 +335,183 @@ impl RenameThread {
     }
 }
 
-/// The thread `spec` names for a rename: its id, or else its name, looked for
-/// in `project` alone or else in every live project -- not first in the
-/// caller's own, so that a name several threads have is never taken for one
-/// of them, and the thread renamed is never a guess.
-fn thread_to_rename<'a>(
+impl PinThread {
+    async fn run(
+        &self,
+        server: &ThreadServer,
+        tree: &ThinkTermTree,
+        pinned: bool,
+    ) -> anyhow::Result<()> {
+        let thread = given_thread(server, tree, &self.thread, self.project.as_deref())?;
+        if thread.is_pinned == pinned {
+            return Ok(());
+        }
+        // Its own time of last use, which the sidebar's pin makes now: a
+        // command pinning it is not the person going to it, and a window
+        // closing or a Space opening goes to the thread used last.
+        let op = TreeOp::SetThreadPinned {
+            thread_id: thread.id.clone(),
+            pinned,
+            last_active_at: thread.last_active_at,
+        };
+        let after = change_thread(&server.server, thread, op, "pinning the thread").await?;
+        if after.is_pinned != pinned {
+            return Err(anyhow::anyhow!(
+                "the server did not {} the thread {}",
+                if pinned { "pin" } else { "unpin" },
+                quoted(&thread.name)
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl MarkThread {
+    async fn run(
+        &self,
+        server: &ThreadServer,
+        tree: &ThinkTermTree,
+        unread: bool,
+    ) -> anyhow::Result<()> {
+        let thread = given_thread(server, tree, &self.thread, self.project.as_deref())?;
+        if thread.is_unread == unread {
+            return Ok(());
+        }
+        let op = TreeOp::SetThreadUnread {
+            thread_id: thread.id.clone(),
+            unread,
+        };
+        let after = change_thread(&server.server, thread, op, "marking the thread").await?;
+        if after.is_unread != unread {
+            return Err(anyhow::anyhow!(
+                "the server did not mark the thread {} {}",
+                quoted(&thread.name),
+                if unread { "unread" } else { "read" }
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl MoveThread {
+    async fn run(&self, server: &ThreadServer, tree: &ThinkTermTree) -> anyhow::Result<()> {
+        let thread = given_thread(server, tree, &self.thread, self.project.as_deref())?;
+        let project = tree
+            .project_of_thread(&thread.id)
+            .ok_or_else(|| no_thread(&self.thread, Scope::Anywhere))?;
+        if thread.is_pinned {
+            return Err(pinned_stays(thread));
+        }
+        let before = match (&self.before, self.first) {
+            (Some(spec), _) => {
+                let anchor = named_thread(tree, spec, Some(project))?;
+                if anchor.id == thread.id {
+                    return Err(
+                        UsageError("a thread cannot be put before itself".to_string()).into(),
+                    );
+                }
+                if anchor.is_pinned {
+                    return Err(pinned_stays(anchor));
+                }
+                Some(anchor.id.clone())
+            }
+            (None, true) => match project.threads.iter().find(|other| !other.is_pinned) {
+                // First already.
+                Some(first) if first.id == thread.id => return Ok(()),
+                first => first.map(|first| first.id.clone()),
+            },
+            (None, false) => None,
+        };
+        let op = TreeOp::MoveThreadBefore {
+            project_id: project.id.clone(),
+            thread_id: thread.id.clone(),
+            before: before.clone(),
+        };
+        let after = server
+            .server
+            .mutate_thinkterm_tree(MutateThinkTermTree { ops: vec![op] })
+            .await
+            .context("moving the thread")?
+            .tree;
+        let ids: Vec<&str> = after
+            .project(&project.id)
+            .map(|project| project.threads.iter().map(|t| t.id.as_str()).collect())
+            .unwrap_or_default();
+        if !in_place(&ids, &thread.id, before.as_deref()) {
+            return Err(anyhow::anyhow!(
+                "the server did not move the thread {}: it, or the one it was to go before, \
+                 changed meanwhile",
+                quoted(&thread.name)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `id` is where a move put it among `ids`: just before `before`,
+/// or last.
+pub(crate) fn in_place(ids: &[&str], id: &str, before: Option<&str>) -> bool {
+    let Some(at) = ids.iter().position(|other| *other == id) else {
+        return false;
+    };
+    match before {
+        Some(before) => ids.get(at + 1) == Some(&before),
+        None => at + 1 == ids.len(),
+    }
+}
+
+/// The thread a command names, with `--project` to look for its name in.
+fn given_thread<'a>(
+    server: &ThreadServer,
+    tree: &'a ThinkTermTree,
+    spec: &str,
+    project: Option<&str>,
+) -> anyhow::Result<&'a TtThread> {
+    let project = match project {
+        Some(project) => Some(find_project(
+            tree,
+            project,
+            caller_space(tree, &server.caller),
+        )?),
+        None => None,
+    };
+    named_thread(tree, spec, project)
+}
+
+fn pinned_stays(thread: &TtThread) -> anyhow::Error {
+    UsageError(format!(
+        "the thread {} is pinned: the sidebar shows it among the pinned, where it does not \
+         move; `thinkterm cli thread unpin` puts it back among its project's threads",
+        quoted(&thread.name)
+    ))
+    .into()
+}
+
+/// Send `op`, a change of `thread`, to `server`, and return the thread as
+/// the server has it then.
+async fn change_thread(
+    server: &Client,
+    thread: &TtThread,
+    op: TreeOp,
+    doing: &'static str,
+) -> anyhow::Result<TtThread> {
+    let state = server
+        .mutate_thinkterm_tree(MutateThinkTermTree { ops: vec![op] })
+        .await
+        .context(doing)?;
+    state.tree.thread(&thread.id).cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the server did not change the thread: {} may have been removed meanwhile",
+            quoted(&thread.name)
+        )
+    })
+}
+
+/// The thread `spec` names for a change of it: its id, or else its name,
+/// looked for in `project` alone or else in every live project -- not first
+/// in the caller's own, so that a name several threads have is never taken
+/// for one of them, and the thread changed is never a guess.
+fn named_thread<'a>(
     tree: &'a ThinkTermTree,
     spec: &str,
     project: Option<&'a TtProject>,
@@ -427,8 +681,10 @@ pub(crate) fn find_project<'a>(
 pub(crate) fn live(project: &TtProject) -> anyhow::Result<&TtProject> {
     if project.archived_at.is_some() {
         return Err(UsageError(format!(
-            "the project {} is archived; restore it in the sidebar first",
-            quoted(&project.name)
+            "the project {} is archived; bring it back first, with `thinkterm cli project \
+             unarchive {}` or in the sidebar",
+            quoted(&project.name),
+            printable(&project.id)
         ))
         .into());
     }
@@ -985,17 +1241,7 @@ pub(crate) async fn session_server_of_window(window: u32) -> anyhow::Result<Clie
         .verify_version_compat(&ui)
         .await
         .context(ServerUnreachable)?;
-    let here = hostname::get()
-        .ok()
-        .and_then(|name| name.into_string().ok())
-        .unwrap_or_default();
-    let clients = server.list_clients().await?.clients;
-    let its = clients.iter().any(|info| {
-        let host = info.client_id.hostname.as_str();
-        info.client_id.pid == window
-            && (host == here || host.starts_with(&format!("{here} (via proxy pid ")))
-    });
-    if its {
+    if local_client_pids(&server).await?.contains(&window) {
         Ok(server)
     } else {
         Err(window_keeps_its_threads(format!(
@@ -1003,6 +1249,23 @@ pub(crate) async fn session_server_of_window(window: u32) -> anyhow::Result<Clie
             socket.display()
         )))
     }
+}
+
+pub(crate) async fn local_client_pids(
+    server: &Client,
+) -> anyhow::Result<std::collections::BTreeSet<u32>> {
+    let here = hostname::get()?.to_string_lossy().into_owned();
+    let proxy = format!("{here} (via proxy pid ");
+    Ok(server
+        .list_clients()
+        .await?
+        .clients
+        .into_iter()
+        .filter_map(|info| {
+            let host = info.client_id.hostname.as_str();
+            (host == here || host.starts_with(&proxy)).then_some(info.client_id.pid)
+        })
+        .collect())
 }
 
 /// Settings > General > Session server, as a window that started with
@@ -1166,6 +1429,17 @@ pub(crate) fn on_this_machine(client: &Client) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn a_move_is_in_place_just_before_its_anchor_or_last() {
+        let ids = ["a", "b", "c"];
+        assert!(in_place(&ids, "a", Some("b")));
+        assert!(in_place(&ids, "c", None));
+        assert!(!in_place(&ids, "a", Some("c")));
+        assert!(!in_place(&ids, "b", None));
+        assert!(!in_place(&ids, "gone", None));
+        assert!(!in_place(&ids, "c", Some("d")));
+    }
 
     fn tree() -> ThinkTermTree {
         let mut tree = ThinkTermTree::default();
@@ -1442,30 +1716,33 @@ mod test {
         let home = tree.project("project-2").unwrap();
         // "agent" is in two projects: listed, with their ids, and neither
         // taken -- not even the one of a project given elsewhere.
-        let shared = thread_to_rename(&tree, "agent", None).unwrap_err();
+        let shared = named_thread(&tree, "agent", None).unwrap_err();
         assert!(shared.downcast_ref::<NoSuchTarget>().is_some(), "{:#}", shared);
         let text = shared.to_string();
         for part in ["thread-1", "thread-2", "--project"] {
             assert!(text.contains(part), "{} in {}", part, text);
         }
-        assert_eq!(thread_to_rename(&tree, "agent", Some(home)).unwrap().id, "thread-2");
+        assert_eq!(
+            named_thread(&tree, "agent", Some(home)).unwrap().id,
+            "thread-2"
+        );
         // A name only one thread has, in whatever project.
-        assert_eq!(thread_to_rename(&tree, "solo", None).unwrap().id, "thread-4");
+        assert_eq!(named_thread(&tree, "solo", None).unwrap().id, "thread-4");
         // An id names its thread, but not in another project than the one given.
-        assert_eq!(thread_to_rename(&tree, "thread-1", None).unwrap().name, "agent");
-        let elsewhere = thread_to_rename(&tree, "thread-1", Some(home)).unwrap_err();
+        assert_eq!(named_thread(&tree, "thread-1", None).unwrap().name, "agent");
+        let elsewhere = named_thread(&tree, "thread-1", Some(home)).unwrap_err();
         assert!(elsewhere.downcast_ref::<UsageError>().is_some(), "{:#}", elsewhere);
         // None of the name: said, and where it was looked for.
-        let missing = thread_to_rename(&tree, " nope ", Some(home)).unwrap_err();
+        let missing = named_thread(&tree, " nope ", Some(home)).unwrap_err();
         assert!(missing.downcast_ref::<NoSuchTarget>().is_some(), "{:#}", missing);
         let text = missing.to_string();
         assert!(text.contains("\"nope\" in the project \"Home\""), "{}", text);
-        let anywhere = thread_to_rename(&tree, "nope", None).unwrap_err().to_string();
+        let anywhere = named_thread(&tree, "nope", None).unwrap_err().to_string();
         assert!(!anywhere.contains("in the project"), "{}", anywhere);
         // An archived project's threads are not renamed: by name they are
         // not found, by id their project is said to be archived.
-        assert!(thread_to_rename(&tree, "kept", None).is_err());
-        let archived = thread_to_rename(&tree, "thread-3", None).unwrap_err();
+        assert!(named_thread(&tree, "kept", None).is_err());
+        let archived = named_thread(&tree, "thread-3", None).unwrap_err();
         assert!(archived.to_string().contains("archived"), "{:#}", archived);
     }
 

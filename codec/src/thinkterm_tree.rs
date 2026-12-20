@@ -152,7 +152,8 @@ pub enum TreeOp {
         thread_id: TtThreadId,
         before: Option<TtThreadId>,
     },
-    /// Pinning also counts as touching the thread; see `RenameThread`.
+    /// Pinning may advance recency, but a pin from a stale snapshot
+    /// cannot undo activity recorded since that snapshot.
     SetThreadPinned {
         thread_id: TtThreadId,
         pinned: bool,
@@ -560,10 +561,10 @@ pub fn apply_op(tree: &mut ThinkTermTree, op: &TreeOp) -> bool {
             last_active_at,
         } => match tree.thread_mut(thread_id) {
             Some(thread)
-                if thread.is_pinned != *pinned || thread.last_active_at != *last_active_at =>
+                if thread.is_pinned != *pinned || thread.last_active_at < *last_active_at =>
             {
                 thread.is_pinned = *pinned;
-                thread.last_active_at = *last_active_at;
+                thread.last_active_at = thread.last_active_at.max(*last_active_at);
                 true
             }
             _ => false,
@@ -751,6 +752,28 @@ mod test {
         tree.project(project_id)
             .map(|project| project.threads.iter().map(|t| t.id.clone()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_pin_from_an_older_snapshot_preserves_intervening_activity() {
+        let mut tree = seeded();
+        let pin = TreeOp::SetThreadPinned {
+            thread_id: "t1".into(),
+            pinned: true,
+            last_active_at: tree.thread("t1").unwrap().last_active_at,
+        };
+        assert!(apply_op(
+            &mut tree,
+            &TreeOp::TouchThread {
+                thread_id: "t1".into(),
+                at: 200
+            }
+        ));
+        assert!(apply_op(&mut tree, &pin));
+        let thread = tree.thread("t1").unwrap();
+        assert!(thread.is_pinned);
+        assert_eq!(thread.last_active_at, 200);
+        assert!(!apply_op(&mut tree, &pin));
     }
 
     #[test]

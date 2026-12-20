@@ -7,15 +7,18 @@
 //! it has a project for already finds that project, brings it back when it
 //! is archived, and gives it "main" when it has no thread, as the sidebar
 //! does when the folder is opened again.
+use crate::cli::space::find_space;
 use crate::cli::thread::{
-    caller_space, indented_table, lock_threads, made_meanwhile, new_id, on_this_machine, print_out,
-    project_dir, quoted, remove_unused_thread, thread_server, workspace_name, ThreadServer,
+    caller_space, in_place, indented_table, lock_threads, made_meanwhile, new_id, on_this_machine,
+    print_out, project_dir, quoted, remove_unused_thread, thread_server, thread_workspace,
+    workspace_name, ThreadServer,
 };
-use crate::cli::{printable, NoSuchTarget, UsageError};
+use crate::cli::{printable, CliOutputFormatKind, NoSuchTarget, UsageError};
 use anyhow::Context;
 use clap::Parser;
 use codec::{MutateThinkTermTree, ThinkTermTree, TreeOp, TtProject, TtSpace, TtThread};
 use std::path::{Path, PathBuf};
+use tabout::{tabulate_output, Alignment, Column};
 use wezterm_client::client::Client;
 
 /// The name of the thread a project is made with.
@@ -36,6 +39,115 @@ enum ProjectSubCommand {
     /// thread gets "main".
     #[command(name = "add")]
     Add(AddProject),
+
+    /// List the projects, archived ones too, Space by Space, each Space's
+    /// in the sidebar's order: their Space, name, id, how many threads each
+    /// has, whether it is archived, and its folder.
+    #[command(name = "list")]
+    List(ListProjects),
+
+    /// Rename a project, on every device that shows the server's projects,
+    /// and print the name it took.
+    #[command(name = "rename")]
+    Rename(RenameProject),
+
+    /// Archive a project: the sidebar hides it, with its threads, until it
+    /// is brought back. Only one with no window open: archiving in the
+    /// sidebar ends every program in its threads, and this ends none, so
+    /// one with a window open is refused -- its threads are listed. A
+    /// Space keeps at least one project that is not archived.
+    #[command(name = "archive")]
+    Archive(ArchiveProject),
+
+    /// Bring an archived project back, as the sidebar's Archived page does.
+    #[command(name = "unarchive")]
+    Unarchive(UnarchiveProject),
+
+    /// Move a project among the projects of its Space: before another, or
+    /// first, or last.
+    #[command(name = "move")]
+    Move(MoveProject),
+}
+
+#[derive(Debug, Parser, Clone)]
+struct ListProjects {
+    /// Only the projects of this Space: its name or its id.
+    #[arg(long)]
+    space: Option<String>,
+
+    /// Controls the output format.
+    /// "table" and "json" are possible formats.
+    #[arg(long = "format", default_value = "table")]
+    format: CliOutputFormatKind,
+
+    /// The same as `--format json`.
+    #[arg(long, conflicts_with = "format")]
+    json: bool,
+}
+
+#[derive(Debug, Parser, Clone)]
+struct RenameProject {
+    /// The project: its id, or its name -- archived ones' too. A name
+    /// several projects have is the one of them in the current pane's
+    /// Space when just one is there; otherwise they are listed, with their
+    /// ids.
+    project: String,
+
+    /// The project's new name.
+    #[arg(long)]
+    name: String,
+
+    /// Look for the project's name in this Space alone: its name or its id.
+    #[arg(long)]
+    space: Option<String>,
+
+    /// Print the renamed project as JSON (id, name and Space) rather than
+    /// its name alone.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Parser, Clone)]
+struct ArchiveProject {
+    /// The project: its id, or the name of one that is not archived.
+    project: String,
+
+    /// Look for the project's name in this Space alone: its name or its id.
+    #[arg(long)]
+    space: Option<String>,
+}
+
+#[derive(Debug, Parser, Clone)]
+struct UnarchiveProject {
+    /// The project: its id, or the name of an archived one.
+    project: String,
+
+    /// Look for the project's name in this Space alone: its name or its id.
+    #[arg(long)]
+    space: Option<String>,
+}
+
+#[derive(Debug, Parser, Clone)]
+#[command(group(clap::ArgGroup::new("to").required(true).args(["before", "first", "last"])))]
+struct MoveProject {
+    /// The project: its id, or the name of one that is not archived.
+    project: String,
+
+    /// Put it before this project of its Space: its id or its name.
+    #[arg(long)]
+    before: Option<String>,
+
+    /// Put it first among the projects of its Space.
+    #[arg(long)]
+    first: bool,
+
+    /// Put it last among the projects of its Space.
+    #[arg(long)]
+    last: bool,
+
+    /// Look for the project's name in this Space alone: its name or its id.
+    #[arg(long)]
+    space: Option<String>,
 }
 
 #[derive(Debug, Parser, Clone)]
@@ -69,6 +181,11 @@ impl ProjectCommand {
         let server = thread_server(client).await?;
         match self.sub {
             ProjectSubCommand::Add(cmd) => cmd.run(&server).await,
+            ProjectSubCommand::List(cmd) => cmd.run(&server).await,
+            ProjectSubCommand::Rename(cmd) => cmd.run(&server).await,
+            ProjectSubCommand::Archive(cmd) => cmd.run(&server).await,
+            ProjectSubCommand::Unarchive(cmd) => cmd.run(&server).await,
+            ProjectSubCommand::Move(cmd) => cmd.run(&server).await,
         }
     }
 }
@@ -177,6 +294,562 @@ impl AddProject {
             print_out(format!("{}\n", printable(&project.id)).as_bytes())
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct ListedProject<'a> {
+    space: &'a str,
+    space_id: &'a str,
+    project: &'a str,
+    project_id: &'a str,
+    threads: usize,
+    archived: bool,
+    /// When it was archived (unix seconds).
+    archived_at: Option<i64>,
+    /// Its folder; none for the server's own row.
+    path: Option<String>,
+}
+
+fn sidebar_projects<'a>(
+    tree: &'a ThinkTermTree,
+    space: &'a str,
+) -> impl Iterator<Item = &'a TtProject> {
+    tree.projects_in_space(space)
+        .filter(|p| p.archived_at.is_none())
+        .chain(
+            tree.projects_in_space(space)
+                .filter(|p| p.archived_at.is_some()),
+        )
+}
+
+impl ListProjects {
+    async fn run(&self, server: &ThreadServer) -> anyhow::Result<()> {
+        let tree = server.server.get_thinkterm_tree().await?.tree;
+        let only = match &self.space {
+            Some(spec) => Some(find_space(&tree, Some(spec), None)?.id.as_str()),
+            None => None,
+        };
+        let listed: Vec<ListedProject> = tree
+            .spaces
+            .iter()
+            .filter(|space| only.map_or(true, |id| space.id == id))
+            .flat_map(|space| {
+                sidebar_projects(&tree, &space.id).map(move |project| ListedProject {
+                    space: &space.name,
+                    space_id: &space.id,
+                    project: &project.name,
+                    project_id: &project.id,
+                    threads: project.threads.len(),
+                    archived: project.archived_at.is_some(),
+                    archived_at: project.archived_at,
+                    path: project_dir(project),
+                })
+            })
+            .collect();
+        let format = if self.json {
+            CliOutputFormatKind::Json
+        } else {
+            self.format
+        };
+        match format {
+            CliOutputFormatKind::Json => crate::cli::print_json(&listed),
+            CliOutputFormatKind::Table => {
+                let columns =
+                    ["SPACE", "PROJECT", "ID", "THREADS", "ARCHIVED", "FOLDER"].map(|name| {
+                        Column {
+                            name: name.to_string(),
+                            alignment: Alignment::Left,
+                        }
+                    });
+                // Every cell as it can be shown: names and folders come
+                // from a server, which takes what any client sends it.
+                let rows: Vec<Vec<String>> = listed
+                    .iter()
+                    .map(|row| {
+                        vec![
+                            printable(row.space),
+                            printable(row.project),
+                            printable(row.project_id),
+                            row.threads.to_string(),
+                            if row.archived { "yes" } else { "" }.to_string(),
+                            printable(row.path.as_deref().unwrap_or_default()),
+                        ]
+                    })
+                    .collect();
+                let mut out = vec![];
+                tabulate_output(&columns, &rows, &mut out)?;
+                print_out(&out)
+            }
+        }
+    }
+}
+
+impl RenameProject {
+    async fn run(&self, server: &ThreadServer) -> anyhow::Result<()> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(UsageError("a project needs a name".to_string()).into());
+        }
+        let tree = server.server.get_thinkterm_tree().await?.tree;
+        let project = named_in(
+            &tree,
+            server,
+            &self.project,
+            self.space.as_deref(),
+            Which::Any,
+        )?;
+        // Its own name, as it is, is not sent: nothing would change.
+        let renamed = if project.name == name {
+            project.clone()
+        } else {
+            let after = server
+                .server
+                .mutate_thinkterm_tree(MutateThinkTermTree {
+                    ops: vec![TreeOp::RenameProject {
+                        project_id: project.id.clone(),
+                        name: name.to_string(),
+                    }],
+                })
+                .await
+                .context("renaming the project")?
+                .tree;
+            after.project(&project.id).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the server did not rename the project: {} may have been removed meanwhile",
+                    quoted(&project.name)
+                )
+            })?
+        };
+        if self.json {
+            #[derive(serde::Serialize)]
+            struct Renamed<'a> {
+                project_id: &'a str,
+                name: &'a str,
+                space_id: &'a str,
+            }
+            crate::cli::print_json(&Renamed {
+                project_id: &renamed.id,
+                name: &renamed.name,
+                space_id: &renamed.space_id,
+            })
+        } else {
+            print_out(format!("{}\n", printable(&renamed.name)).as_bytes())
+        }
+    }
+}
+
+impl ArchiveProject {
+    async fn run(&self, server: &ThreadServer) -> anyhow::Result<()> {
+        // A `spawn --thread` on this machine opens no window of the project
+        // between the look at its windows and the archiving.
+        let lock = lock_threads().await;
+        let tree = server.server.get_thinkterm_tree().await?.tree;
+        let project = named_in(
+            &tree,
+            server,
+            &self.project,
+            self.space.as_deref(),
+            Which::Live,
+        )?;
+        if !keeps_another_live(&tree, project) {
+            return Err(UsageError(format!(
+                "the project {} is the only one of its Space {} that is not archived, and a \
+                 Space keeps one",
+                quoted(&project.name),
+                quoted(space_name_of(&tree, project))
+            ))
+            .into());
+        }
+        let open = open_threads(server, project).await?;
+        if !open.is_empty() {
+            return Err(UsageError(format!(
+                "the project {} has windows open, and archiving it here ends no program: close \
+                 them first (`thinkterm cli list` shows their panes), or archive it in the \
+                 sidebar, which ends them:\n{}",
+                quoted(&project.name),
+                open_table(&open)
+            ))
+            .into());
+        }
+        let after = server
+            .server
+            .mutate_thinkterm_tree(MutateThinkTermTree {
+                ops: vec![TreeOp::SetProjectArchived {
+                    project_id: project.id.clone(),
+                    archived_at: Some(chrono::Utc::now().timestamp()),
+                }],
+            })
+            .await
+            .context("archiving the project")?
+            .tree;
+        let archived = match after.project(&project.id) {
+            Some(archived) if archived.archived_at.is_some() => archived,
+            Some(_) => {
+                return Err(anyhow::anyhow!(
+                    "the server did not archive the project {}: it is the only one of its \
+                     Space that is not archived now",
+                    quoted(&project.name)
+                ))
+            }
+            None => {
+                return Err(anyhow::anyhow!(
+                    "the server did not archive the project {}: it may have been removed meanwhile",
+                    quoted(&project.name)
+                ))
+            }
+        };
+        // A window another device opened as it was archived would go on
+        // hidden: the project is put back as it was. Its threads as the
+        // server has them now, one made meanwhile too.
+        let opened = match open_threads(server, archived).await {
+            Ok(opened) => opened,
+            Err(err) => {
+                restore(&server.server, archived).await?;
+                return Err(err.context("could not verify open windows, restored the project"));
+            }
+        };
+        if !opened.is_empty() {
+            restore(&server.server, archived).await?;
+            return Err(anyhow::anyhow!(
+                "a window of the project {} opened as it was archived, so it is back as it \
+                 was:\n{}",
+                quoted(&project.name),
+                open_table(&opened)
+            ));
+        }
+        drop(lock);
+        Ok(())
+    }
+}
+
+impl UnarchiveProject {
+    async fn run(&self, server: &ThreadServer) -> anyhow::Result<()> {
+        let tree = server.server.get_thinkterm_tree().await?.tree;
+        let project = named_in(
+            &tree,
+            server,
+            &self.project,
+            self.space.as_deref(),
+            Which::Archived,
+        )?;
+        restore(&server.server, project).await?;
+        Ok(())
+    }
+}
+
+impl MoveProject {
+    async fn run(&self, server: &ThreadServer) -> anyhow::Result<()> {
+        let tree = server.server.get_thinkterm_tree().await?.tree;
+        let project = named_in(
+            &tree,
+            server,
+            &self.project,
+            self.space.as_deref(),
+            Which::Live,
+        )?;
+        let before = match (&self.before, self.first) {
+            (Some(spec), _) => {
+                let its_space = tree.space(&project.space_id);
+                let anchor = named_project(&tree, spec, its_space, None, Which::Live)?;
+                if anchor.id == project.id {
+                    return Err(
+                        UsageError("a project cannot be put before itself".to_string()).into(),
+                    );
+                }
+                Some(anchor.id.clone())
+            }
+            (None, true) => match first_live(&tree, &project.space_id) {
+                // First already.
+                Some(first) if first.id == project.id => return Ok(()),
+                first => first.map(|first| first.id.clone()),
+            },
+            (None, false) => None,
+        };
+        let after = server
+            .server
+            .mutate_thinkterm_tree(MutateThinkTermTree {
+                ops: vec![TreeOp::MoveProjectBefore {
+                    space_id: project.space_id.clone(),
+                    project_id: project.id.clone(),
+                    before: before.clone(),
+                }],
+            })
+            .await
+            .context("moving the project")?
+            .tree;
+        let ids: Vec<&str> = after
+            .projects_in_space(&project.space_id)
+            .map(|project| project.id.as_str())
+            .collect();
+        if !in_place(&ids, &project.id, before.as_deref()) {
+            return Err(anyhow::anyhow!(
+                "the server did not move the project {}: it, or the one it was to go before, \
+                 changed meanwhile",
+                quoted(&project.name)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Which projects a command takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Which {
+    /// Those that are not archived.
+    Live,
+    Archived,
+    Any,
+}
+
+impl Which {
+    fn takes(self, project: &TtProject) -> bool {
+        match self {
+            Which::Live => project.archived_at.is_none(),
+            Which::Archived => project.archived_at.is_some(),
+            Which::Any => true,
+        }
+    }
+}
+
+/// The project `spec` names among those `which` takes, looked for in the
+/// Space `space` names (`--space`) alone when it names one; else first in
+/// the Space of the caller's own thread.
+fn named_in<'a>(
+    tree: &'a ThinkTermTree,
+    server: &ThreadServer,
+    spec: &str,
+    space: Option<&str>,
+    which: Which,
+) -> anyhow::Result<&'a TtProject> {
+    let space = match space {
+        Some(space) => Some(find_space(tree, Some(space), None)?),
+        None => None,
+    };
+    named_project(tree, spec, space, caller_space(tree, &server.caller), which)
+}
+
+/// The project `spec` names among those `which` takes: its id, or else its
+/// name, in `space` alone when there is one. A name several of them have is
+/// the one in `near` -- the Space of the caller's own thread -- when just
+/// one is there; otherwise they are listed and none is picked. One of
+/// another kind than `which` takes is refused, saying so.
+fn named_project<'a>(
+    tree: &'a ThinkTermTree,
+    spec: &str,
+    space: Option<&TtSpace>,
+    near: Option<&str>,
+    which: Which,
+) -> anyhow::Result<&'a TtProject> {
+    let spec = spec.trim();
+    let in_space = |project: &TtProject| space.map_or(true, |space| project.space_id == space.id);
+    if let Some(project) = tree.project(spec) {
+        if let Some(space) = space.filter(|_| !in_space(project)) {
+            return Err(UsageError(format!(
+                "the project {} is in the Space {}, not {}",
+                quoted(&project.name),
+                quoted(space_name_of(tree, project)),
+                quoted(&space.name)
+            ))
+            .into());
+        }
+        return fits(project, which).map(|()| project);
+    }
+    let named: Vec<&TtProject> = tree
+        .projects
+        .iter()
+        .filter(|project| project.name == spec && in_space(project))
+        .collect();
+    let taken: Vec<&TtProject> = named
+        .iter()
+        .copied()
+        .filter(|project| which.takes(project))
+        .collect();
+    match (taken.as_slice(), named.as_slice()) {
+        ([project], _) => Ok(project),
+        // Only one of another kind: why it is not taken.
+        ([], [project]) => fits(project, which).map(|()| *project),
+        ([], []) => {
+            let place = match space {
+                Some(space) => format!(" in the Space {}", quoted(&space.name)),
+                None => String::new(),
+            };
+            Err(NoSuchTarget(format!(
+                "there is no project {}{place}; `thinkterm cli project list` shows them",
+                quoted(spec)
+            ))
+            .into())
+        }
+        ([], several) => Err(UsageError(match which {
+            Which::Archived => format!(
+                "no project called {} is archived:\n{}",
+                quoted(spec),
+                projects_listed(tree, several)
+            ),
+            _ => format!(
+                "every project called {} is archived; `thinkterm cli project unarchive` \
+                 brings one back:\n{}",
+                quoted(spec),
+                projects_listed(tree, several)
+            ),
+        })
+        .into()),
+        (several, _) => {
+            let mine: Vec<&TtProject> = several
+                .iter()
+                .copied()
+                .filter(|project| Some(project.space_id.as_str()) == near)
+                .collect();
+            if let [project] = mine.as_slice() {
+                return Ok(project);
+            }
+            Err(NoSuchTarget(format!(
+                "several projects are called {}; name one by its id, or its Space with \
+                 --space:\n{}",
+                quoted(spec),
+                projects_listed(tree, several)
+            ))
+            .into())
+        }
+    }
+}
+
+/// Whether `project` is of the kind `which` takes; why not, when it is not.
+fn fits(project: &TtProject, which: Which) -> anyhow::Result<()> {
+    match (which, project.archived_at.is_some()) {
+        (Which::Live, true) => Err(UsageError(format!(
+            "the project {} is archived; `thinkterm cli project unarchive` brings it back",
+            quoted(&project.name)
+        ))
+        .into()),
+        (Which::Archived, false) => Err(UsageError(format!(
+            "the project {} is not archived",
+            quoted(&project.name)
+        ))
+        .into()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the Space of `project` has another project that is not
+/// archived: a Space keeps one (`apply_op`).
+fn keeps_another_live(tree: &ThinkTermTree, project: &TtProject) -> bool {
+    tree.projects_in_space(&project.space_id)
+        .any(|other| other.id != project.id && other.archived_at.is_none())
+}
+
+/// The first project of the Space `space_id` that is not archived.
+fn first_live<'a>(tree: &'a ThinkTermTree, space_id: &'a str) -> Option<&'a TtProject> {
+    tree.projects_in_space(space_id)
+        .find(|project| project.archived_at.is_none())
+}
+
+/// The threads of `project` with a window open -- a pane in the workspace
+/// each opens -- and how many panes each has there.
+async fn open_threads<'a>(
+    server: &ThreadServer,
+    project: &'a TtProject,
+) -> anyhow::Result<Vec<(&'a TtThread, usize)>> {
+    let panes = server.server.list_panes().await?;
+    let mut gui = Vec::new();
+    if let Some(window) = &server.window {
+        gui.push(window.list_panes().await?);
+    }
+    // An explicit WEZTERM_UNIX_SOCKET or --prefer-mux bypasses the GUI.
+    // Only inspect GUI processes actually connected to this server. Repeat
+    // discovery after archiving in case another desktop attached meanwhile.
+    if on_this_machine(&server.server) {
+        let reached = server
+            .window
+            .as_ref()
+            .and_then(crate::cli::thread::reached_window);
+        for pid in crate::cli::thread::local_client_pids(&server.server).await? {
+            if Some(pid) == reached {
+                continue;
+            }
+            let socket = config::RUNTIME_DIR.join(format!("gui-sock-{pid}"));
+            if !socket.try_exists()? {
+                continue;
+            }
+            let listed = crate::cli::within_window_wait(async {
+                let window = crate::cli::window_client_at(socket).await?;
+                window.list_panes().await.ok()
+            })
+            .await
+            .with_context(|| format!("could not verify windows of desktop {pid}"))?;
+            gui.push(listed);
+        }
+    }
+    let inventories = std::iter::once(&panes).chain(&gui).map(|list| {
+        list.tabs
+            .iter()
+            .flat_map(|tab| tab.entries())
+            .map(|p| p.workspace.as_str())
+    });
+    Ok(open_threads_in(project, inventories))
+}
+
+fn open_threads_in<'a, 'b>(
+    project: &'a TtProject,
+    inventories: impl IntoIterator<Item = impl Iterator<Item = &'b str>>,
+) -> Vec<(&'a TtThread, usize)> {
+    // Different desktops mirror the same panes under different ids. Use
+    // the largest observed count per thread, without summing the mirrors.
+    let mut counts = std::collections::HashMap::new();
+    for inventory in inventories {
+        let mut here = std::collections::HashMap::new();
+        for workspace in inventory {
+            *here.entry(workspace).or_insert(0usize) += 1;
+        }
+        for (workspace, count) in here {
+            let most = counts.entry(workspace).or_insert(0usize);
+            *most = (*most).max(count);
+        }
+    }
+    project
+        .threads
+        .iter()
+        .filter_map(|thread| {
+            counts
+                .get(thread_workspace(thread).as_str())
+                .map(|&count| (thread, count))
+        })
+        .collect()
+}
+
+fn open_table(open: &[(&TtThread, usize)]) -> String {
+    indented_table(
+        &["THREAD", "ID", "PANES"],
+        open.iter()
+            .map(|(thread, panes)| vec![thread.name.clone(), thread.id.clone(), panes.to_string()])
+            .collect(),
+    )
+}
+
+fn projects_listed(tree: &ThinkTermTree, projects: &[&TtProject]) -> String {
+    indented_table(
+        &["SPACE", "PROJECT", "ID", "ARCHIVED"],
+        projects
+            .iter()
+            .map(|project| {
+                vec![
+                    space_name_of(tree, project).to_string(),
+                    project.name.clone(),
+                    project.id.clone(),
+                    if project.archived_at.is_some() {
+                        "yes"
+                    } else {
+                        ""
+                    }
+                    .to_string(),
+                ]
+            })
+            .collect(),
+    )
+}
+
+fn space_name_of<'a>(tree: &'a ThinkTermTree, project: &TtProject) -> &'a str {
+    tree.space(&project.space_id)
+        .map_or("", |space| space.name.as_str())
 }
 
 /// Make the project of the folder `path`, called `name`, in `space`, with
@@ -359,76 +1032,6 @@ fn folder_project_id(space_id: &str, path: &str) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("project-{hash:x}")
-}
-
-/// The Space `spec` names: its id, or else its name. With none named, the
-/// Space `mine` -- the one of the caller's own thread -- else the server's
-/// only Space. A name several Spaces have is not taken for any of them:
-/// they are listed, with their ids.
-fn find_space<'a>(
-    tree: &'a ThinkTermTree,
-    spec: Option<&str>,
-    mine: Option<&str>,
-) -> anyhow::Result<&'a TtSpace> {
-    let Some(spec) = spec.map(str::trim) else {
-        if let Some(space) = mine.and_then(|id| tree.space(id)) {
-            return Ok(space);
-        }
-        return match tree.spaces.as_slice() {
-            [space] => Ok(space),
-            [] => Err(no_space_yet()),
-            spaces => Err(UsageError(format!(
-                "name the Space with --space: the command runs in no thread of one, and the \
-                 server has several:\n{}",
-                spaces_table(spaces)
-            ))
-            .into()),
-        };
-    };
-    if let Some(space) = tree.space(spec) {
-        return Ok(space);
-    }
-    let named: Vec<&TtSpace> = tree
-        .spaces
-        .iter()
-        .filter(|space| space.name == spec)
-        .collect();
-    match named.as_slice() {
-        [space] => Ok(space),
-        [] if tree.spaces.is_empty() => Err(no_space_yet()),
-        [] => Err(NoSuchTarget(format!(
-            "there is no Space {}; the server has these:\n{}",
-            quoted(spec),
-            spaces_table(&tree.spaces)
-        ))
-        .into()),
-        several => Err(NoSuchTarget(format!(
-            "several Spaces are called {}; name one by its id:\n{}",
-            quoted(spec),
-            spaces_table(several)
-        ))
-        .into()),
-    }
-}
-
-fn no_space_yet() -> anyhow::Error {
-    NoSuchTarget(
-        "the server has no Space yet: it makes its first when ThinkTerm first opens it".to_string(),
-    )
-    .into()
-}
-
-fn spaces_table<S: std::borrow::Borrow<TtSpace>>(spaces: &[S]) -> String {
-    indented_table(
-        &["SPACE", "ID"],
-        spaces
-            .iter()
-            .map(|space| {
-                let space = space.borrow();
-                vec![space.name.clone(), space.id.clone()]
-            })
-            .collect(),
-    )
 }
 
 /// The project of the Space `space_id` for the folder `path`: a live one
@@ -643,6 +1246,163 @@ mod test {
         tree
     }
 
+    /// [`tree`], with "old" archived in the second "Play" too, and a live
+    /// project beside it.
+    fn more() -> ThinkTermTree {
+        let mut tree = tree();
+        for op in [
+            TreeOp::CreateProject {
+                project_id: "project-4".into(),
+                space_id: "space-3".into(),
+                name: "old".into(),
+                path: "/src/old".into(),
+            },
+            TreeOp::CreateProject {
+                project_id: "project-5".into(),
+                space_id: "space-3".into(),
+                name: "keep".into(),
+                path: "/src/keep".into(),
+            },
+            TreeOp::SetProjectArchived {
+                project_id: "project-4".into(),
+                archived_at: Some(10),
+            },
+        ] {
+            assert!(codec::apply_op(&mut tree, &op), "{:?}", op);
+        }
+        tree
+    }
+
+    #[test]
+    fn projects_are_listed_live_first_within_each_space() {
+        let tree = more();
+        let ids = tree
+            .spaces
+            .iter()
+            .flat_map(|space| sidebar_projects(&tree, &space.id))
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "project-1",
+                "project-2",
+                "project-3",
+                "project-5",
+                "project-4"
+            ]
+        );
+    }
+
+    #[test]
+    fn either_mux_can_keep_a_project_open_without_counting_mirrors_twice() {
+        let tree = tree();
+        let project = tree.project("project-1").unwrap();
+        let ws = thread_workspace(&project.threads[0]);
+        let here = [ws.as_str()];
+        let elsewhere = ["other"];
+        for (server, gui) in [(here, elsewhere), (elsewhere, here), (here, here)] {
+            let open = open_threads_in(
+                project,
+                [
+                    server.iter().copied(),
+                    gui.iter().copied(),
+                    gui.iter().copied(),
+                ],
+            );
+            assert_eq!(open, [(&project.threads[0], 1)]);
+        }
+    }
+
+    #[test]
+    fn a_project_is_named_by_its_id_or_a_name_just_one_place_has() {
+        let tree = more();
+        let work = tree.space("space-1");
+        let named = |spec, space, near, which| named_project(&tree, spec, space, near, which);
+        // "app" is in two Spaces: the one of the caller's thread's Space,
+        // else neither -- both are listed.
+        assert_eq!(
+            named("app", None, Some("space-2"), Which::Live).unwrap().id,
+            "project-3"
+        );
+        let both = named("app", None, None, Which::Live).unwrap_err();
+        assert!(both.downcast_ref::<NoSuchTarget>().is_some(), "{:#}", both);
+        for part in ["project-1", "project-3", "--space"] {
+            assert!(both.to_string().contains(part), "{} in {:#}", part, both);
+        }
+        // --space looks there alone, wherever the caller is.
+        assert_eq!(
+            named("app", work, Some("space-2"), Which::Live).unwrap().id,
+            "project-1"
+        );
+        let missing = named("keep", work, None, Which::Any).unwrap_err();
+        assert!(
+            missing.downcast_ref::<NoSuchTarget>().is_some(),
+            "{:#}",
+            missing
+        );
+        assert!(
+            missing
+                .to_string()
+                .contains("\"keep\" in the Space \"Work\""),
+            "{:#}",
+            missing
+        );
+        // An id names its project, but not in another Space than --space.
+        assert_eq!(
+            named("project-3", None, None, Which::Any).unwrap().name,
+            "app"
+        );
+        let elsewhere = named("project-3", work, None, Which::Any).unwrap_err();
+        assert!(
+            elsewhere.downcast_ref::<UsageError>().is_some(),
+            "{:#}",
+            elsewhere
+        );
+        // One of the other kind is refused, saying why.
+        let archived = named("project-2", None, None, Which::Live).unwrap_err();
+        assert!(archived.to_string().contains("unarchive"), "{:#}", archived);
+        let live = named("app", work, None, Which::Archived).unwrap_err();
+        assert!(live.to_string().contains("is not archived"), "{:#}", live);
+        // "old" is archived in two Spaces: neither is taken for a command
+        // on live ones; for one on archived ones, the caller's.
+        let every = named("old", None, None, Which::Live).unwrap_err();
+        assert!(every.downcast_ref::<UsageError>().is_some(), "{:#}", every);
+        assert!(
+            every.to_string().contains("every project called"),
+            "{:#}",
+            every
+        );
+        assert_eq!(
+            named("old", None, Some("space-3"), Which::Archived)
+                .unwrap()
+                .id,
+            "project-4"
+        );
+        assert!(named("old", None, None, Which::Archived).is_err());
+    }
+
+    #[test]
+    fn a_space_keeps_a_live_project_and_its_first_is_the_first_live_one() {
+        let mut tree = more();
+        let project = |tree: &ThinkTermTree, id: &str| tree.project(id).unwrap().clone();
+        // Work's other project is archived; Play's first one is.
+        assert!(!keeps_another_live(&tree, &project(&tree, "project-1")));
+        assert_eq!(first_live(&tree, "space-3").unwrap().id, "project-5");
+        assert!(first_live(&tree, "space-nowhere").is_none());
+        assert!(codec::apply_op(
+            &mut tree,
+            &TreeOp::CreateProject {
+                project_id: "project-6".into(),
+                space_id: "space-1".into(),
+                name: "web".into(),
+                path: "/src/web".into(),
+            }
+        ));
+        assert!(keeps_another_live(&tree, &project(&tree, "project-1")));
+        assert!(keeps_another_live(&tree, &project(&tree, "project-6")));
+    }
+
     #[test]
     fn a_folder_s_project_has_the_id_the_desktop_gives_it() {
         // FNV-1a 64 over "space-1", a zero byte and "/src/app", worked out
@@ -734,6 +1494,9 @@ mod test {
             find_space(&tree, Some(" Work "), None).unwrap().id,
             "space-1"
         );
+        // In any case, as a name is taken; still not one of several.
+        assert_eq!(find_space(&tree, Some("work"), None).unwrap().id, "space-1");
+        assert!(find_space(&tree, Some("PLAY"), None).is_err());
         // The caller's Space is only the default.
         assert_eq!(
             find_space(&tree, Some("Work"), Some("space-2")).unwrap().id,
