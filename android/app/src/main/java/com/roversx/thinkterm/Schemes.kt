@@ -2,8 +2,12 @@ package com.roversx.thinkterm
 
 import android.content.Context
 import android.util.Log
+import android.util.LruCache
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import org.json.JSONArray
+import org.json.JSONObject
 
 /// The colour schemes in assets/schemes.json (the web page's list,
 /// straight from the desktop's), by name. Read once, on first use.
@@ -58,7 +62,42 @@ object Schemes {
 
     /// A scheme's own foreground, so "Aa" shows on a light swatch too.
     fun foreground(name: String): Color? = foregrounds[name]
+
+    /// Whether a scheme's ground is dark, for the picker's Dark and Light.
+    fun isDark(name: String): Boolean = (backgrounds[name]?.luminance() ?: 0f) < 0.2f
+
+    /// Recently used palettes: scrolling a thousand schemes keeps only these.
+    private val palettes = LruCache<String, SchemePalette>(64)
+
+    /// A scheme's colours, parsed when first asked for.
+    fun palette(name: String): SchemePalette? =
+        palettes.get(name) ?: byName[name]?.let(::parsePalette)?.also { palettes.put(name, it) }
+
+    private fun parsePalette(json: String): SchemePalette? = runCatching {
+        val o = JSONObject(json)
+        val bg = parseHex(o.optString("background")) ?: return null
+        val fg = parseHex(o.optString("foreground")) ?: return null
+        fun eight(key: String): List<Color> {
+            val list = o.optJSONArray(key)
+            return List(8) { i -> list?.optString(i)?.let(::parseHex) ?: fg }
+        }
+        SchemePalette(
+            background = bg,
+            foreground = fg,
+            cursor = parseHex(o.optString("cursor_bg")) ?: fg,
+            ansi = eight("ansi") + eight("brights"),
+        )
+    }.getOrNull()
 }
+
+/// A scheme's background, text, cursor and 16 ANSI colours (normal, then bright).
+@Immutable
+class SchemePalette(
+    val background: Color,
+    val foreground: Color,
+    val cursor: Color,
+    val ansi: List<Color>,
+)
 
 /// "#rrggbb", "#rgb" or "#rrggbbaa"; null for anything else.
 fun parseHex(value: String): Color? {

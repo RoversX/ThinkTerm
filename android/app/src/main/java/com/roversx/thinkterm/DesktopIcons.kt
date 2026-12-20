@@ -26,16 +26,18 @@ import androidx.compose.ui.unit.dp
 object DesktopIcons {
     private val cache = HashMap<String, ImageVector?>()
 
-    fun vector(context: Context, name: String): ImageVector? = load(context, "lucide/$name.svg", filled = false)
+    /// `stroke`: line width in the icon's 24 units (Lucide's own is 2).
+    fun vector(context: Context, name: String, stroke: Float = 2f): ImageVector? =
+        load(context, "lucide/$name.svg", filled = false, stroke)
 
     /// A maker's mark (third_party/simple-icons, which build.sh copies into
     /// assets/brands): one filled shape, where Lucide's are strokes.
     fun brand(context: Context, name: String): ImageVector? = load(context, "brands/$name.svg", filled = true)
 
-    private fun load(context: Context, path: String, filled: Boolean): ImageVector? = synchronized(cache) {
-        cache.getOrPut(path) {
+    private fun load(context: Context, path: String, filled: Boolean, stroke: Float = 2f): ImageVector? = synchronized(cache) {
+        cache.getOrPut(if (stroke == 2f) path else "$path@$stroke") {
             runCatching {
-                context.assets.open(path).bufferedReader().use { parse(path, it.readText(), filled) }
+                context.assets.open(path).bufferedReader().use { parse(path, it.readText(), filled, stroke) }
             }.getOrNull()
         }
     }
@@ -45,12 +47,12 @@ object DesktopIcons {
     private val attribute = Regex("""([a-zA-Z][a-zA-Z0-9-]*)="([^"]*)"""")
     private val viewBox = Regex("""viewBox="([^"]+)"""")
 
-    /// Lucide's icons are strokes two units wide on a 24-unit square,
+    /// Lucide's icons are strokes `stroke` units wide on a 24-unit square,
     /// round at their ends and corners; every shape becomes a path. A
     /// mark's shapes are filled instead, on the square its own `viewBox`
     /// says, holes where its fill rule makes them; a shade drawn in a
     /// gradient is left out, the mark being one colour.
-    private fun parse(name: String, svg: String, filled: Boolean): ImageVector {
+    private fun parse(name: String, svg: String, filled: Boolean, stroke: Float): ImageVector {
         val box = viewBox.find(svg)?.groupValues?.get(1)?.trim()?.split(Regex("[\\s,]+"))
             ?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 4 && it[2] > 0f && it[3] > 0f }
             ?: listOf(0f, 0f, 24f, 24f)
@@ -78,7 +80,7 @@ object DesktopIcons {
                     pathData = PathParser().parsePathString(d).toNodes(),
                     fill = null,
                     stroke = SolidColor(Color.Black),
-                    strokeLineWidth = 2f,
+                    strokeLineWidth = stroke,
                     strokeLineCap = StrokeCap.Round,
                     strokeLineJoin = StrokeJoin.Round,
                 )
@@ -125,9 +127,9 @@ object DesktopIcons {
 
 /// One of the desktop's icons in the content colour, as iOS's DesktopIcon.
 @Composable
-fun DesktopIcon(name: String, modifier: Modifier = Modifier, size: Dp = 20.dp, tint: Color = LocalContentColor.current) {
+fun DesktopIcon(name: String, modifier: Modifier = Modifier, size: Dp = 20.dp, tint: Color = LocalContentColor.current, stroke: Float = 2f) {
     val context = LocalContext.current
-    val vector = remember(name) { DesktopIcons.vector(context, name) } ?: return
+    val vector = remember(name, stroke) { DesktopIcons.vector(context, name, stroke) } ?: return
     Icon(vector, contentDescription = null, tint = tint, modifier = modifier.size(size))
 }
 

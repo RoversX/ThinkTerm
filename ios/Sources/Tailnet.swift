@@ -219,7 +219,7 @@ struct TailnetSection: View {
                     TailnetSettingsView()
                 } label: {
                     HostRowLayout(title: "Tailscale", subtitle: tailnet.summary) {
-                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                        Image(systemName: TailnetSettingsView.symbol)
                             .font(.system(size: 17, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                     }
@@ -332,6 +332,9 @@ struct TailnetSettingsView: View {
     /// Where it stands, off when not asked for whatever the node said last.
     private var state: String { tailnet.enabled ? tailnet.status.state : "off" }
 
+    /// Its symbol: here, in Settings' list and on the hosts' page alike.
+    static let symbol = "point.3.filled.connected.trianglepath.dotted"
+
     var body: some View {
         List {
             // Where it stands and the one thing to do about it, first.
@@ -418,7 +421,7 @@ struct TailnetSettingsView: View {
     /// Its tile, where it stands, a word on that, and the way on.
     private var hero: some View {
         VStack(spacing: 0) {
-            GlassTile(symbol: "point.3.connected.trianglepath.dotted", tint: GlassTile.blue, size: 76)
+            GlassTile(symbol: Self.symbol, tint: GlassTile.blue, size: 76)
                 .overlay(alignment: .bottomTrailing) {
                     if state != "off" {
                         Circle()

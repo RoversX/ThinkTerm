@@ -7,16 +7,15 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,7 +23,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,14 +31,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.shapes.UnevenRoundedRectangle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -139,30 +140,32 @@ private fun LicenseListPage(
     val colors = groupedColors()
     val foot = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     GroupedPage(tr("licenses"), onBack = onBack, scroll = false) {
-        Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            DialogField(query, onQuery, tr("licenses.search"))
-        }
+        GlassSearchField(query, tr("licenses.search"), Modifier.padding(start = CARD_INSET, end = CARD_INSET, top = 12.dp), onQuery)
         val needle = query.trim()
         val shown = list?.items.orEmpty().filter { item ->
             needle.isEmpty() || item.name.contains(needle, ignoreCase = true) ||
                 item.license.contains(needle, ignoreCase = true) ||
                 item.includes.any { it.contains(needle, ignoreCase = true) }
         }
-        // Lazily: the crates alone are some five hundred rows.
-        LazyColumn(
+        // Lazy: some five hundred crate rows. A title's top room clears the soft edge.
+        EdgedList(
+            state,
             Modifier.fillMaxWidth().weight(1f),
-            state = state,
             contentPadding = PaddingValues(bottom = 24.dp + foot),
         ) {
             for ((key, title) in SECTIONS) {
                 val rows = shown.filter { it.section == key }
                 if (rows.isEmpty()) continue
                 item(key = "head/$key") {
+                    // Styled as `Group`'s title.
                     Text(
-                        title().uppercase(),
-                        color = colors.secondary,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(start = 32.dp, end = 32.dp, top = 22.dp, bottom = 7.dp),
+                        title(),
+                        color = colors.primary,
+                        fontSize = ROW_TEXT,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .padding(start = CARD_INSET + ROW_INSET, end = CARD_INSET + ROW_INSET, top = SECTION_GAP, bottom = 8.dp)
+                            .semantics { heading() },
                     )
                 }
                 itemsIndexed(rows, key = { _, item -> item.key }) { index, item ->
@@ -180,24 +183,27 @@ private fun LicenseRow(item: LicenseItem, first: Boolean, last: Boolean, onClick
     val colors = groupedColors()
     val top = if (first) CARD_RADIUS else 0.dp
     val bottom = if (last) CARD_RADIUS else 0.dp
-    Column(Modifier.padding(horizontal = 16.dp)) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(top, top, bottom, bottom))
-                .background(colors.card)
-                .clickable(onClick = onClick)
-                .heightIn(min = 52.dp)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(item.title, color = colors.primary, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(item.license, color = colors.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val hairline = with(LocalDensity.current) { 1.toDp() }
+    Column(
+        Modifier
+            .padding(horizontal = CARD_INSET)
+            .then(
+                if (first || last) {
+                    Modifier.clip(UnevenRoundedRectangle(topStart = top, topEnd = top, bottomEnd = bottom, bottomStart = bottom))
+                } else {
+                    Modifier
+                },
+            )
+            .background(colors.card),
+    ) {
+        if (!first) Box(Modifier.fillMaxWidth().padding(horizontal = ROW_INSET).height(hairline).background(colors.hairline))
+        GroupRow(onClick = onClick) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(item.title, color = colors.primary, fontSize = ROW_TEXT, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(item.license, color = colors.secondary, fontSize = ROW_SUBTITLE, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             RowChevron()
         }
-        if (!last) Spacer(Modifier.fillMaxWidth().height(0.5.dp).background(colors.hairline))
     }
 }
 

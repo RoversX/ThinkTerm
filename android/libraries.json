@@ -41,7 +41,13 @@
       "name": "Backdrop",
       "license": "Apache-2.0",
       "url": "https://github.com/Kyant0/AndroidLiquidGlass",
-      "includes": ["io.github.kyant0:backdrop", "io.github.kyant0:shapes"]
+      "includes": ["io.github.kyant0:backdrop"]
+    },
+    {
+      "name": "Shapes",
+      "license": "Apache-2.0",
+      "url": "https://github.com/Kyant0/Shapes",
+      "includes": ["io.github.kyant0:shapes"]
     },
     {
       "name": "Java Native Access (JNA)",

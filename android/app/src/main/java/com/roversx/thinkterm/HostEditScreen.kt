@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -846,15 +845,15 @@ private fun JumpHostGroup(store: HostStore, draft: Host, pick: (String?) -> Unit
     Group(tr("f.jump"), footer = if (behind.isNotEmpty()) tr("f.jump.isjump") else tr("f.jump.foot")) {
         Box {
             GroupRow(onClick = if (candidates.isNotEmpty() || draft.jumpHost != null) ({ open = true }) else null) {
-                RowTitle(tr("f.jump"))
-                RowValue(
-                    when {
-                        chosen != null -> chosen.title
-                        draft.jumpHost != null -> tr("jump.missing")
-                        else -> tr("f.jump.none")
-                    },
-                    modifier = Modifier.widthIn(max = 200.dp),
-                )
+                RowTitleValue(tr("f.jump")) {
+                    RowValue(
+                        when {
+                            chosen != null -> chosen.title
+                            draft.jumpHost != null -> tr("jump.missing")
+                            else -> tr("f.jump.none")
+                        },
+                    )
+                }
                 if (candidates.isNotEmpty() || draft.jumpHost != null) {
                     DesktopIcon("chevrons-up-down", size = 16.dp, tint = colors.tertiary)
                 }

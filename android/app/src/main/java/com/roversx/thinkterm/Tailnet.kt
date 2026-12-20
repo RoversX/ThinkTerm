@@ -297,7 +297,8 @@ fun TailnetSection(store: HostStore, openSettings: () -> Unit, open: (Host) -> U
     Group("Tailscale") {
         GroupRow(onClick = openSettings) {
             HostRowContent("Tailscale", TailnetStore.summary) {
-                DesktopIcon("globe", size = 20.dp, tint = LeadBlue)
+                // The Tailscale page's icon; "globe" is a host icon.
+                DesktopIcon("network", size = 20.dp, tint = LeadBlue)
             }
             RowChevron()
         }
@@ -448,7 +449,7 @@ private fun TailnetMainScreen(onBack: () -> Unit, openAdvanced: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Box {
-                GlassTile("globe", TileColors.blue, 76.dp)
+                GlassTile("network", TileColors.blue, 76.dp)
                 if (state != "off") {
                     Box(
                         Modifier
@@ -520,8 +521,7 @@ private fun TailnetMainScreen(onBack: () -> Unit, openAdvanced: () -> Unit) {
         if (state == "connected") {
             Group(tr("tn.thisdevice")) {
                 GroupRow {
-                    RowTitle(tr("f.name"))
-                    RowValue(status.name)
+                    RowTitleValue(tr("f.name")) { RowValue(status.name) }
                 }
                 if (status.address.isNotEmpty()) {
                     GroupRow(onClick = {
@@ -534,8 +534,9 @@ private fun TailnetMainScreen(onBack: () -> Unit, openAdvanced: () -> Unit) {
                     }
                 }
                 GroupRow {
-                    RowTitle(tr("tn.machines"))
-                    RowValue(tr("tn.online.count", TailnetStore.machines.count { it.online == true }.toString()))
+                    RowTitleValue(tr("tn.machines")) {
+                        RowValue(tr("tn.online.count", TailnetStore.machines.count { it.online == true }.toString()))
+                    }
                 }
             }
         }

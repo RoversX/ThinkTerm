@@ -274,7 +274,7 @@ verify.
 
 The Android and iPhone apps move a connection to QUIC as the desktop does,
 when the host's ThinkTerm offers it. It is off by default. To turn it on, go
-to **Settings → Connection → Use QUIC when available**. It takes effect at
+to **Settings → Connection → Use QUIC When Available**. It takes effect at
 the next connection. While QUIC carries a connection, the host's line in the
 host list and on its page ends in "QUIC".
 

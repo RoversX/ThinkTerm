@@ -10,10 +10,12 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,19 +23,21 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -61,12 +65,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -74,12 +82,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.shapes.RoundedRectangle
+import com.kyant.shapes.UnevenRoundedRectangle
 import com.roversx.thinkterm.applock.AppLock
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -110,10 +123,6 @@ fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, onDon
             null -> SettingsHome(showLog != null, onDone, push)
             "language" -> OptionScreen(tr("language"), languages(), settings.language, back) { settings.language = it }
             "theme" -> ThemeScreen(settings, back)
-            "font.family" -> OptionScreen(tr("font.family"), fonts(), settings.fontFamily, back) { settings.fontFamily = it }
-            "contrast" -> OptionScreen(tr("contrast"), contrasts(), settings.contrast, back) { settings.contrast = it }
-            "cursor" -> OptionScreen(tr("cursor"), cursors(), settings.cursorStyle, back) { settings.cursorStyle = it }
-            "resize.mode" -> OptionScreen(tr("resize.mode"), resizes(), settings.resizeMode, back) { settings.resizeMode = it }
             "lock.after" -> OptionScreen(tr("lock.after"), lockAfters(), AppLock.lockAfterSeconds.toString(), back) {
                 AppLock.setLockAfter(it.toInt())
             }
@@ -125,22 +134,21 @@ fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, onDon
     }
 }
 
-/// What Settings has a page for, as iOS's Settings lists them: its name,
-/// its icon (the desktop's), and the colour of the tile it sits on -- the
-/// iOS app's, from Apple's system colours.
-private class SettingsPage(val key: String, val title: () -> String, val icon: String, val tint: Color)
+/// A page Settings lists: its name, its icon (the desktop's) and its tile colour.
+private class SettingsPage(val key: String, val title: () -> String, val icon: String, val tint: TileTint)
 
-/// The system's colours as iOS's Settings icons wear them, the same in the
-/// dark.
+/// Apple's system colour: light mode's for the tile, dark mode's for the icon.
+internal class TileTint(val light: Color, val dark: Color)
+
 internal object TileColors {
-    val gray = Color(0xFF8E8E93)
-    val blue = Color(0xFF007AFF)
-    val indigo = Color(0xFF5856D6)
-    val teal = Color(0xFF30B0C7)
-    val orange = Color(0xFFFF9500)
-    val green = Color(0xFF34C759)
-    val red = Color(0xFFFF3B30)
-    val purple = Color(0xFFAF52DE)
+    val gray = TileTint(Color(0xFF8E8E93), Color(0xFF8E8E93))
+    val blue = TileTint(Color(0xFF007AFF), Color(0xFF0A84FF))
+    val indigo = TileTint(Color(0xFF5856D6), Color(0xFF5E5CE6))
+    val teal = TileTint(Color(0xFF30B0C7), Color(0xFF40C8E0))
+    val orange = TileTint(Color(0xFFFF9500), Color(0xFFFF9F0A))
+    val green = TileTint(Color(0xFF34C759), Color(0xFF30D158))
+    val red = TileTint(Color(0xFFFF3B30), Color(0xFFFF453A))
+    val purple = TileTint(Color(0xFFAF52DE), Color(0xFFBF5AF2))
 }
 
 private val SETTINGS_PAGES = listOf(
@@ -148,13 +156,13 @@ private val SETTINGS_PAGES = listOf(
     SettingsPage("security", { tr("sec.security") }, "lock", TileColors.green),
     SettingsPage("appearance", { tr("sec.appearance") }, "palette", TileColors.blue),
     SettingsPage("terminal", { tr("sec.terminal") }, "square-terminal", TileColors.indigo),
-    SettingsPage("interface", { tr("sec.interface") }, "panels-top-left", TileColors.teal),
+    SettingsPage("interface", { tr("sec.interface") }, "columns-2", TileColors.teal),
     SettingsPage("agents", { tr("sec.agents") }, "sparkles", TileColors.purple),
     SettingsPage("keyboard", { tr("sec.keyboard") }, "keyboard", TileColors.gray),
-    SettingsPage("gestures", { tr("sec.gestures") }, "hand", TileColors.orange),
+    SettingsPage("gestures", { tr("sec.gestures") }, "pointer", TileColors.orange),
     SettingsPage("connection", { tr("sec.connection") }, "wifi", TileColors.green),
-    SettingsPage("tailscale", { "Tailscale" }, "globe", TileColors.blue),
-    SettingsPage("diagnostics", { tr("diagnostics") }, "stethoscope", TileColors.red),
+    SettingsPage("tailscale", { "Tailscale" }, "network", TileColors.blue),
+    SettingsPage("diagnostics", { tr("diagnostics") }, "chart-no-axes-column", TileColors.red),
     SettingsPage("about", { tr("sec.about") }, "info", TileColors.gray),
 )
 
@@ -165,54 +173,78 @@ private fun settingsPage(key: String) = SETTINGS_PAGES.first { it.key == key }
 @Composable
 private fun SettingsHome(diagnostics: Boolean, onDone: (() -> Unit)?, push: (String) -> Unit) {
     GroupedPage(tr("settings"), onBack = null, onDone = onDone) {
-        Group {
+        Group(inset = TILE_ROW_INSET) {
             for (key in listOf("general", "security", "appearance", "terminal", "interface", "agents")) SettingsHomeRow(settingsPage(key), push)
         }
-        Spacer(Modifier.height(18.dp))
-        Group {
+        Group(inset = TILE_ROW_INSET) {
             for (key in listOf("keyboard", "gestures", "connection", "tailscale")) SettingsHomeRow(settingsPage(key), push)
         }
-        Spacer(Modifier.height(18.dp))
-        Group {
+        Group(inset = TILE_ROW_INSET) {
             if (diagnostics) SettingsHomeRow(settingsPage("diagnostics"), push)
             SettingsHomeRow(settingsPage("about"), push)
         }
     }
 }
 
+/// A page's row on the home list; the lock and Tailscale also show their state.
 @Composable
 private fun SettingsHomeRow(page: SettingsPage, push: (String) -> Unit) {
     GroupRow(onClick = { push(page.key) }) {
-        GlassTile(page.icon, page.tint)
-        Spacer(Modifier.width(4.dp))
-        RowTitle(page.title())
+        GlassTile(page.icon, page.tint, modifier = Modifier.padding(end = TILE_TRAIL))
+        when (page.key) {
+            "security" -> RowTitleValue(page.title()) { RowValue(tr(if (AppLock.enabled) "status.on" else "status.off")) }
+            "tailscale" -> RowTitleValue(page.title()) { TailnetState() }
+            else -> RowTitle(page.title())
+        }
         RowChevron()
     }
 }
 
-/// An icon in white on a tile of colour, lit as the system's Liquid Glass
-/// icons are: the colour a touch lighter at the top and deeper at the
-/// foot, a faint sheen over its upper half, and a light rim along the top
-/// that fades round the sides. The iOS app's GlassTile.
+/// The tailnet's state, with a coloured dot while it is on.
 @Composable
-internal fun GlassTile(icon: String, tint: Color, size: Dp = 30.dp) {
-    val shape = RoundedCornerShape(size * 0.27f)
-    Box(
-        Modifier
-            .size(size)
-            .clip(shape)
-            .background(Brush.verticalGradient(listOf(lerp(tint, Color.White, 0.1f), tint, lerp(tint, Color.Black, 0.08f))))
-            .background(Brush.verticalGradient(0f to Color.White.copy(alpha = 0.12f), 0.5f to Color.White.copy(alpha = 0f)))
-            .border(
-                maxOf(0.6.dp, size / 48),
-                Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.05f), Color.White.copy(alpha = 0.15f))),
-                shape,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        DesktopIcon(icon, size = size * 0.56f, tint = Color.White)
+private fun TailnetState() {
+    val state = if (TailnetStore.enabled) TailnetStore.status.state else "off"
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (state != "off") Box(Modifier.size(8.dp).background(TailnetStore.color, CircleShape))
+        RowValue(
+            when (state) {
+                "off" -> tr("tn.off")
+                "connected" -> tr("tn.connected.short")
+                else -> TailnetStore.summary
+            },
+        )
     }
 }
+
+/// An icon tile lit like iOS's glass icons. Light mode: coloured tile, white
+/// icon; dark mode: black tile, coloured icon. As the iOS app's GlassTile.
+@Composable
+internal fun GlassTile(icon: String, tint: TileTint, size: Dp = TILE_SIZE, modifier: Modifier = Modifier) {
+    val dark = groupedColors().dark
+    val shape = remember(size) { RoundedRectangle(size * 0.26f) }
+    val ground = if (dark) {
+        DARK_TILE
+    } else {
+        remember(tint) { Brush.verticalGradient(listOf(lerp(tint.light, Color.White, 0.1f), tint.light, lerp(tint.light, Color.Black, 0.08f))) }
+    }
+    Box(
+        modifier
+            .size(size)
+            .background(ground, shape)
+            .background(if (dark) DARK_TILE_SHEEN else TILE_SHEEN, shape)
+            .border(maxOf(0.6.dp, size / 48), if (dark) DARK_TILE_RIM else TILE_RIM, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        DesktopIcon(icon, size = size * 0.6f, tint = if (dark) tint.dark else Color.White, stroke = 2.5f)
+    }
+}
+
+private val TILE_SHEEN = Brush.verticalGradient(0f to Color.White.copy(alpha = 0.12f), 0.5f to Color.White.copy(alpha = 0f))
+private val TILE_RIM = Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.05f), Color.White.copy(alpha = 0.15f)))
+/// Dark mode: a black tile, sheen and rim quieter, so the icon carries the colour.
+private val DARK_TILE = Brush.verticalGradient(listOf(Color(0xFF161618), Color.Black))
+private val DARK_TILE_SHEEN = Brush.verticalGradient(0f to Color.White.copy(alpha = 0.08f), 0.5f to Color.White.copy(alpha = 0f))
+private val DARK_TILE_RIM = Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.3f), Color.White.copy(alpha = 0.04f), Color.White.copy(alpha = 0.1f)))
 
 /// The project's home, as the desktop's About links it.
 private const val ABOUT_REPO = "https://github.com/RoversX/thinkterm"
@@ -245,7 +277,7 @@ private fun ColumnScope.AboutContent(onDone: (() -> Unit)?, onLicenses: () -> Un
 
     // The head: the app's icon, its name, its version, and the way to copy
     // what a bug report needs on its first lines.
-    Column(Modifier.fillMaxWidth().padding(bottom = 18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         if (icon != null) Image(icon, contentDescription = null, modifier = Modifier.size(92.dp))
         Spacer(Modifier.height(10.dp))
         Text("ThinkTerm", color = colors.primary, fontSize = 28.sp, fontWeight = FontWeight.Bold)
@@ -276,7 +308,7 @@ private fun ColumnScope.AboutContent(onDone: (() -> Unit)?, onLicenses: () -> Un
         }
     }
 
-    Group {
+    Group(inset = TILE_ROW_INSET) {
         AboutRow("package", TileColors.blue, tr("version"), version)
         // A line of its own only when it says something the version does not.
         if (build != version) AboutRow("git-branch", TileColors.indigo, tr("about.build"), build)
@@ -284,7 +316,6 @@ private fun ColumnScope.AboutContent(onDone: (() -> Unit)?, onLicenses: () -> Un
         // As the packages declare it; the desktop's About says the same.
         AboutRow("scale", TileColors.orange, tr("about.license"), "GPL-3.0-only")
     }
-    Spacer(Modifier.height(18.dp))
     Group {
         AboutLink(tr("about.source")) { open(ABOUT_REPO) }
         AboutLink(tr("about.releasenotes")) { open("$ABOUT_REPO/releases") }
@@ -295,7 +326,6 @@ private fun ColumnScope.AboutContent(onDone: (() -> Unit)?, onLicenses: () -> Un
         }
         AboutLink(tr("about.privacy")) { open("$ABOUT_REPO/blob/main/PRIVACY.md") }
     }
-    Spacer(Modifier.height(18.dp))
     Group {
         // The first run's sky and pages again, over the app.
         GroupRow(onClick = {
@@ -319,13 +349,10 @@ private fun ColumnScope.AboutContent(onDone: (() -> Unit)?, onLicenses: () -> Un
 
 /// One of About's facts: its tile, its name, and what it is.
 @Composable
-private fun AboutRow(icon: String, tint: Color, title: String, value: String) {
-    val colors = groupedColors()
+private fun AboutRow(icon: String, tint: TileTint, title: String, value: String) {
     GroupRow {
-        GlassTile(icon, tint)
-        Spacer(Modifier.width(4.dp))
-        RowTitle(title)
-        Text(value, color = colors.secondary, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        GlassTile(icon, tint, modifier = Modifier.padding(end = TILE_TRAIL))
+        RowTitleValue(title) { RowValue(value) }
     }
 }
 
@@ -334,11 +361,11 @@ private fun AboutRow(icon: String, tint: Color, title: String, value: String) {
 private fun AboutLink(title: String, onClick: () -> Unit) {
     GroupRow(onClick = onClick) {
         RowTitle(title)
-        DesktopIcon("arrow-up-right", size = 16.dp, tint = groupedColors().tertiary)
+        DesktopIcon("arrow-up-right", size = 18.dp, tint = groupedColors().tertiary, stroke = 2.5f)
     }
 }
 
-/// One of Settings' pages: the preferences it holds, as they were.
+/// One of Settings' pages: its preferences, in titled sections.
 @Composable
 private fun SettingsSection(
     key: String,
@@ -374,48 +401,63 @@ private fun SettingsSection(
                     }
                 }
             }
-            "appearance" -> Group {
-                val scheme = settings.schemeName
-                PushRow(
-                    tr("theme"),
-                    if (scheme == Schemes.FOLLOW_DESKTOP) tr("followhost") else scheme,
-                    swatch = Schemes.background(scheme),
-                ) { onPush("theme") }
-                if (model != null) LiveTextSize(model) else TextSizeStepper(settings)
-                PushRow(tr("font.family"), label(fonts(), settings.fontFamily)) { onPush("font.family") }
-                PushRow(tr("contrast"), label(contrasts(), settings.contrast)) { onPush("contrast") }
+            "appearance" -> {
+                // A live preview of the choices below.
+                TerminalPreview(settings, Modifier.padding(start = CARD_INSET, end = CARD_INSET, top = 16.dp))
+                Group(tr("sec.colors")) {
+                    val scheme = settings.schemeName
+                    PushRow(
+                        tr("theme"),
+                        if (scheme == Schemes.FOLLOW_DESKTOP) tr("followhost") else scheme,
+                        swatch = Schemes.background(scheme),
+                    ) { onPush("theme") }
+                    val levels = contrasts()
+                    val level = levels.indexOfFirst { it.value == settings.contrast }.coerceAtLeast(0)
+                    SegmentRow(tr("contrast"), levels.map { it.label }, level) { settings.contrast = levels[it].value }
+                }
+                Group(tr("sec.text")) {
+                    if (model != null) LiveTextSize(model) else TextSizeStepper(settings)
+                    FontRow(settings)
+                }
             }
-            "terminal" -> Group {
-                SegmentRow(
-                    tr("scroll.mode"),
-                    listOf(tr("scroll.stepped"), tr("scroll.smooth")),
-                    if (settings.smoothScroll) 1 else 0,
-                ) { settings.smoothScroll = it == 1 }
-                SwitchRow(tr("scrollbar"), settings.scrollbar) { settings.scrollbar = it }
-                PushRow(tr("cursor"), label(cursors(), settings.cursorStyle)) { onPush("cursor") }
-                SwitchRow(tr("cursor.blink"), settings.cursorBlink) { settings.cursorBlink = it }
-                SwitchRow(tr("bell"), settings.bell) { settings.bell = it }
-                PushRow(tr("resize.mode"), label(resizes(), settings.resizeMode)) { onPush("resize.mode") }
+            "terminal" -> {
+                Group(tr("sec.scroll")) {
+                    SegmentRow(
+                        tr("scroll.style"),
+                        listOf(tr("scroll.stepped"), tr("scroll.smooth")),
+                        if (settings.smoothScroll) 1 else 0,
+                    ) { settings.smoothScroll = it == 1 }
+                    SwitchRow(tr("scrollbar"), settings.scrollbar) { settings.scrollbar = it }
+                }
+                Group(tr("cursor")) {
+                    CursorRow(settings)
+                    SwitchRow(tr("cursor.blink"), settings.cursorBlink) { settings.cursorBlink = it }
+                }
+                Group(tr("sec.other")) {
+                    SwitchRow(tr("bell"), settings.bell) { settings.bell = it }
+                    val modes = resizes()
+                    SegmentRow(
+                        tr("resize.mode"),
+                        modes.map { it.label },
+                        modes.indexOfFirst { it.value == settings.resizeMode }.coerceAtLeast(0),
+                    ) { settings.resizeMode = modes[it].value }
+                }
             }
             "interface" -> {
                 // A phone's sidebar over the terminal: over the whole screen,
                 // or a drawer the screen slides off. A tablet keeps the drawer.
                 if (LocalConfiguration.current.smallestScreenWidthDp < PHONE_WIDTH_DP) {
-                    Group(footer = tr("i.sidebar.note")) {
+                    Group(tr("i.sidebar"), footer = tr("i.sidebar.note")) {
                         SegmentRow(
-                            tr("i.sidebar"),
+                            tr("i.sidebar.style"),
                             listOf(tr("i.sidebar.drawer"), tr("i.sidebar.cover")),
                             if (settings.sidebarCover) 1 else 0,
                         ) { settings.sidebarCover = it == 1 }
                     }
                 }
-                Group {
-                    SwitchRow(tr("i.panebars"), settings.paneBars) { settings.paneBars = it }
-                    SwitchRow(tr("sky.haptics"), settings.skyHaptics) { settings.skyHaptics = it }
-                }
                 // The Threads home's projects by repository, every host's
                 // together, or host by host.
-                Group(footer = tr("i.byrepo.note")) {
+                Group(tr("threads"), footer = tr("i.byrepo.note")) {
                     SwitchRow(tr("i.byrepo"), settings.byRepo) {
                         settings.byRepo = it
                         // Every host's session asks, or stops asking and
@@ -425,6 +467,10 @@ private fun SettingsSection(
                     if (settings.byRepo) {
                         SwitchRow(tr("i.repohost"), settings.repoHost) { settings.repoHost = it }
                     }
+                }
+                Group(tr("sec.other")) {
+                    SwitchRow(tr("i.panebars"), settings.paneBars) { settings.paneBars = it }
+                    SwitchRow(tr("sky.haptics"), settings.skyHaptics) { settings.skyHaptics = it }
                 }
             }
             "agents" -> Group(footer = tr("chat.first.note")) {
@@ -458,6 +504,8 @@ private fun SettingsSection(
                     StepperRow(
                         tr("c.keepalive"),
                         if (keepAlive == 0) tr("off") else "$keepAlive s",
+                        canMinus = keepAlive > 0,
+                        canPlus = keepAlive < 300,
                         onMinus = { settings.keepAliveSeconds = (settings.keepAliveSeconds - 15).coerceIn(0, 300) },
                         onPlus = { settings.keepAliveSeconds = (settings.keepAliveSeconds + 15).coerceIn(0, 300) },
                     )
@@ -487,6 +535,61 @@ private fun SettingsSection(
     }
 }
 
+/// The terminal fonts, each name in its own face.
+@Composable
+private fun FontRow(settings: AppSettings) {
+    val context = LocalContext.current
+    val faces = fonts()
+    val families = remember(context) { faces.map { TerminalFonts.family(context, it.value) } }
+    val chosen = faces.indexOfFirst { it.value == settings.fontFamily }.coerceAtLeast(0)
+    SegmentRow(tr("font.family")) { modifier ->
+        IosSegments(faces.map { it.label }, chosen, modifier, families) { settings.fontFamily = faces[it].value }
+    }
+}
+
+/// The cursor's shapes, drawn.
+@Composable
+private fun CursorRow(settings: AppSettings) {
+    val shapes = cursors()
+    val chosen = shapes.indexOfFirst { it.value == settings.cursorStyle }.coerceAtLeast(0)
+    SegmentRow(tr("cursor.style")) { modifier ->
+        IosSegments(
+            shapes.size,
+            chosen,
+            modifier,
+            height = 36.dp,
+            describe = { shapes[it].label },
+            onSelect = { settings.cursorStyle = shapes[it].value },
+        ) { index, on -> CursorShape(shapes[index].value, on) }
+    }
+}
+
+/// A cursor shape drawn in a faint cell; "auto" is a word.
+@Composable
+private fun CursorShape(style: String, on: Boolean) {
+    val colors = groupedColors()
+    if (style == "auto") {
+        Text(
+            tr("cursor.auto.short"),
+            color = colors.primary,
+            fontSize = 13.sp,
+            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+        )
+        return
+    }
+    Canvas(Modifier.size(12.dp, 18.dp)) {
+        val thin = 2.dp.toPx()
+        val corner = CornerRadius(1.5.dp.toPx())
+        drawRoundRect(colors.tertiary, cornerRadius = corner)
+        when (style) {
+            "block" -> drawRoundRect(colors.primary, cornerRadius = corner)
+            "bar" -> drawRect(colors.primary, size = Size(thin, size.height))
+            "underline" -> drawRect(colors.primary, Offset(0f, size.height - thin), Size(size.width, thin))
+        }
+    }
+}
+
 // MARK: the pushed screens
 
 /// The screen a push row opens: the choices, the current one ticked.
@@ -503,42 +606,83 @@ private fun OptionScreen(
             for (option in options) {
                 GroupRow(onClick = { onPick(option.value) }) {
                     RowTitle(option.label)
-                    if (option.value == selected) DesktopIcon("check", size = 18.dp, tint = LeadBlue)
+                    if (option.value == selected) DesktopIcon("check", size = 20.dp, tint = LeadBlue, stroke = 2.75f)
                 }
             }
         }
     }
 }
 
-/// The colour schemes by name, searchable, each with its background as a
-/// swatch; the host's own scheme first.
+/// Theme rows' hairlines start at the name, past the chip.
+private val THEME_ROW_INSET = ROW_INSET + SCHEME_CHIP_WIDTH + TILE_GAP
+
+/// The colour schemes: a live preview, search, a Dark/Light filter and each
+/// scheme's colours; the host's own first. Opens at the one in use.
 @Composable
 private fun ThemeScreen(settings: AppSettings, onBack: () -> Unit) {
+    val context = LocalContext.current
     var query by remember { mutableStateOf("") }
-    val names = remember(query) {
-        if (query.isBlank()) Schemes.names else Schemes.names.filter { it.contains(query.trim(), ignoreCase = true) }
+    // 0 all, 1 dark, 2 light.
+    var kind by remember { mutableIntStateOf(0) }
+    val names = remember(query, kind) {
+        val text = query.trim()
+        Schemes.names.filter { name ->
+            (text.isEmpty() || name.contains(text, ignoreCase = true)) && (kind == 0 || Schemes.isDark(name) == (kind == 1))
+        }
     }
+    // "Follow host" heads only the unfiltered list.
+    val all = (if (query.isBlank() && kind == 0) listOf<String?>(null) else emptyList()) + names
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = (all.indexOf(settings.schemeName) - 2).coerceAtLeast(0))
+    // A new search or filter starts at the top.
+    var opened by remember { mutableStateOf(false) }
+    LaunchedEffect(query, kind) {
+        if (opened) list.scrollToItem(0) else opened = true
+    }
+    val face = remember(settings.fontFamily) { TerminalFonts.family(context, settings.fontFamily) }
     GroupedPage(tr("theme"), onBack = onBack, scroll = false) {
-        GlassSearchField(query, tr("theme.search"), Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) { query = it }
+        TerminalPreview(settings, Modifier.padding(start = CARD_INSET, end = CARD_INSET, top = 14.dp), largest = 12.0)
+        GlassSearchField(query, tr("theme.search"), Modifier.padding(start = CARD_INSET, end = CARD_INSET, top = 12.dp)) { query = it }
+        IosSegments(
+            listOf(tr("theme.all"), tr("theme.dark"), tr("theme.light")),
+            kind,
+            Modifier.fillMaxWidth().padding(start = CARD_INSET, end = CARD_INSET, top = 10.dp),
+        ) { kind = it }
         val colors = groupedColors()
-        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), contentPadding = PaddingValues(top = 10.dp, bottom = 24.dp)) {
-            val all = (if (query.isBlank()) listOf<String?>(null) else emptyList()) + names
+        val hairline = with(LocalDensity.current) { 1.toDp() }
+        val foot = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        EdgedList(
+            list,
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = CARD_INSET, end = CARD_INSET, top = LIST_EDGE, bottom = 24.dp + foot),
+        ) {
             itemsIndexed(all, key = { _, it -> it ?: Schemes.FOLLOW_DESKTOP }) { index, name ->
                 // One card, cut at its first and last rows.
-                val shape = RoundedCornerShape(
-                    topStart = if (index == 0) CARD_RADIUS else 0.dp,
-                    topEnd = if (index == 0) CARD_RADIUS else 0.dp,
-                    bottomStart = if (index == all.lastIndex) CARD_RADIUS else 0.dp,
-                    bottomEnd = if (index == all.lastIndex) CARD_RADIUS else 0.dp,
-                )
-                Column(Modifier.clip(shape).background(colors.hairline)) {
-                    if (index > 0) Spacer(Modifier.height(0.5.dp))
+                val top = if (index == 0) CARD_RADIUS else 0.dp
+                val bottom = if (index == all.lastIndex) CARD_RADIUS else 0.dp
+                Column(
+                    Modifier
+                        .then(
+                            if (top > 0.dp || bottom > 0.dp) {
+                                Modifier.clip(UnevenRoundedRectangle(topStart = top, topEnd = top, bottomEnd = bottom, bottomStart = bottom))
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .background(colors.card),
+                ) {
+                    if (index > 0) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = THEME_ROW_INSET, end = ROW_INSET)
+                                .height(hairline)
+                                .background(colors.hairline),
+                        )
+                    }
                     if (name == null) {
-                        ThemeRow(tr("followhost"), null, settings.schemeName == Schemes.FOLLOW_DESKTOP) {
-                            settings.schemeName = Schemes.FOLLOW_DESKTOP
-                        }
+                        FollowHostRow(settings.schemeName == Schemes.FOLLOW_DESKTOP) { settings.schemeName = Schemes.FOLLOW_DESKTOP }
                     } else {
-                        ThemeRow(name, Schemes.background(name), settings.schemeName == name) { settings.schemeName = name }
+                        ThemeRow(name, Schemes.palette(name), face, settings.schemeName == name) { settings.schemeName = name }
                     }
                 }
             }
@@ -547,15 +691,35 @@ private fun ThemeScreen(settings: AppSettings, onBack: () -> Unit) {
 }
 
 @Composable
-private fun ThemeRow(label: String, color: Color?, chosen: Boolean, onPick: () -> Unit) {
+private fun ThemeRow(name: String, palette: SchemePalette?, face: FontFamily, chosen: Boolean, onPick: () -> Unit) {
+    val colors = groupedColors()
     GroupRow(onClick = onPick) {
-        if (color != null) {
-            Swatch(color, RoundedCornerShape(5.dp), 22.dp)
+        if (palette != null) {
+            SchemeChip(palette, face, Modifier.padding(end = TILE_TRAIL))
         } else {
-            DesktopIcon("app-window", size = 22.dp, tint = groupedColors().secondary)
+            Spacer(Modifier.width(SCHEME_CHIP_WIDTH + TILE_TRAIL))
         }
-        RowTitle(label)
-        if (chosen) DesktopIcon("check", size = 18.dp, tint = LeadBlue)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(name, color = colors.primary, fontSize = ROW_TEXT, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (palette != null) SchemeDots(palette)
+        }
+        if (chosen) DesktopIcon("check", size = 20.dp, tint = LeadBlue, stroke = 2.75f)
+    }
+}
+
+/// The host's own scheme: a computer where a scheme's chip would be.
+@Composable
+private fun FollowHostRow(chosen: Boolean, onPick: () -> Unit) {
+    val colors = groupedColors()
+    GroupRow(onClick = onPick) {
+        Box(
+            Modifier.padding(end = TILE_TRAIL).size(SCHEME_CHIP_WIDTH, 28.dp).background(colors.fill, RoundedRectangle(8.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            DesktopIcon("monitor", size = 18.dp, tint = colors.secondary)
+        }
+        RowTitle(tr("followhost"))
+        if (chosen) DesktopIcon("check", size = 20.dp, tint = LeadBlue, stroke = 2.75f)
     }
 }
 
@@ -565,43 +729,53 @@ private fun ThemeRow(label: String, color: Color?, chosen: Boolean, onPick: () -
 @Composable
 private fun PushRow(title: String, value: String, swatch: Color? = null, onClick: () -> Unit) {
     GroupRow(onClick = onClick) {
-        RowTitle(title)
-        if (swatch != null) Swatch(swatch, CircleShape, 16.dp)
-        RowValue(value, Modifier.widthIn(max = 180.dp))
+        RowTitleValue(title) {
+            if (swatch != null) Swatch(swatch, CircleShape, 16.dp)
+            RowValue(value)
+        }
         RowChevron()
     }
 }
 
+/// A switch row: the whole row toggles it, and TalkBack reads it as one switch.
 @Composable
 internal fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    GroupRow(onClick = { onChange(!checked) }) {
+    val touch = remember { MutableInteractionSource() }
+    RowFrame(Modifier.toggleable(checked, touch, indication = null, role = Role.Switch, onValueChange = onChange)) {
         RowTitle(title)
-        IosSwitch(checked, onChange)
+        IosSwitch(checked, interactionSource = touch, onChange = null)
     }
 }
 
+/// A value with a − / + stepper; a side greys out at its limit.
 @Composable
-private fun StepperRow(title: String, value: String, onMinus: () -> Unit, onPlus: () -> Unit) {
+private fun StepperRow(
+    title: String,
+    value: String,
+    canMinus: Boolean = true,
+    canPlus: Boolean = true,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+) {
     GroupRow {
-        RowTitle(title)
-        RowValue(value)
-        IosStepper(onMinus, onPlus)
+        RowTitleValue(title) { RowValue(value) }
+        IosStepper(onMinus, onPlus, canMinus, canPlus)
     }
 }
 
-/// The label with the segments under it, in one row.
+/// A title with the segments under it.
 @Composable
-private fun SegmentRow(title: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+private fun SegmentRow(title: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit) =
+    SegmentRow(title) { modifier -> IosSegments(options, selected, modifier, onSelect = onSelect) }
+
+/// The same with segments of its own (fonts, cursor shapes).
+@Composable
+private fun SegmentRow(title: String, segments: @Composable (Modifier) -> Unit) {
     val colors = groupedColors()
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(colors.card)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
-    ) {
-        Text(title, color = colors.primary, fontSize = 16.sp)
-        Spacer(Modifier.height(8.dp))
-        IosSegments(options, selected, Modifier.fillMaxWidth(), onSelect)
+    Column(Modifier.fillMaxWidth().background(colors.card).padding(horizontal = ROW_INSET, vertical = 12.dp)) {
+        Text(title, color = colors.primary, fontSize = ROW_TEXT, lineHeight = 22.sp)
+        Spacer(Modifier.height(10.dp))
+        segments(Modifier.fillMaxWidth())
     }
 }
 
@@ -627,6 +801,8 @@ private fun LiveTextSize(model: TerminalModel) {
         // The size the buttons step and keep, not the core's word on it,
         // which waits for a connection to say.
         String.format(Locale.US, "%.0f pt", model.settings.fontSize),
+        canMinus = model.settings.fontSize > MIN_TEXT,
+        canPlus = model.settings.fontSize < MAX_TEXT,
         onMinus = { stepText(model, -1.0) },
         onPlus = { stepText(model, 1.0) },
     )
@@ -642,14 +818,20 @@ private fun TextSizeStepper(settings: AppSettings) {
     StepperRow(
         tr("textsize"),
         String.format(Locale.US, "%.0f pt", settings.fontSize),
-        onMinus = { settings.fontSize = (settings.fontSize - 1).coerceIn(6.0, 40.0) },
-        onPlus = { settings.fontSize = (settings.fontSize + 1).coerceIn(6.0, 40.0) },
+        canMinus = settings.fontSize > MIN_TEXT,
+        canPlus = settings.fontSize < MAX_TEXT,
+        onMinus = { settings.fontSize = (settings.fontSize - 1).coerceIn(MIN_TEXT, MAX_TEXT) },
+        onPlus = { settings.fontSize = (settings.fontSize + 1).coerceIn(MIN_TEXT, MAX_TEXT) },
     )
 }
 
-// MARK: the choices behind the push rows
+/// The text sizes the stepper keeps to, as `TerminalModel.stepFont` does.
+private const val MIN_TEXT = 6.0
+private const val MAX_TEXT = 40.0
 
-/// One choice on a pushed picker screen.
+// MARK: the choices
+
+/// One choice: on a pushed picker screen, or a segment.
 private class Choice(val value: String, val label: String)
 
 private fun label(options: List<Choice>, value: String) =

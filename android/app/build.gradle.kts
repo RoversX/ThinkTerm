@@ -87,6 +87,9 @@ dependencies {
     // Liquid glass over the terminal (Apache-2.0). 1.0.6 is the last
     // release on Compose 1.10; 2.x needs Compose 1.12, AGP 9 and SDK 37.
     implementation("io.github.kyant0:backdrop:1.0.6")
+    // Continuous (iOS) corners for cards and tiles (Apache-2.0): the version
+    // backdrop 1.0.6 already ships; keep the two in step.
+    implementation("io.github.kyant0:shapes:1.2.0")
     // The tailnet's login in the app, as iOS's Safari sheet has it.
     implementation("androidx.browser:browser:1.8.0")
 }

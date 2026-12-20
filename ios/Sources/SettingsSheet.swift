@@ -15,7 +15,7 @@ struct SettingsView: View {
         List {
             Section {
                 row(.general)
-                row(.security)
+                row(.security) { LockState() }
                 row(.appearance)
                 row(.terminal)
                 row(.interface)
@@ -28,7 +28,9 @@ struct SettingsView: View {
                 NavigationLink {
                     TailnetSettingsView()
                 } label: {
-                    SettingsRowLabel(symbol: "point.3.connected.trianglepath.dotted", tint: GlassTile.blue, title: "Tailscale")
+                    SettingsRowLabel(symbol: TailnetSettingsView.symbol, tint: GlassTile.blue, title: "Tailscale") {
+                        TailnetState()
+                    }
                 }
             }
             Section {
@@ -42,14 +44,44 @@ struct SettingsView: View {
     }
 
     private func row(_ page: SettingsPage) -> some View {
+        row(page) { EmptyView() }
+    }
+
+    private func row<Value: View>(_ page: SettingsPage, @ViewBuilder value: () -> Value) -> some View {
         NavigationLink {
             // Show Welcome leaves Settings altogether, whichever way it came.
             SettingsPageView(page: page, showLog: showLog) { dismiss() }
         } label: {
-            SettingsRowLabel(symbol: page.symbol, tint: page.tint, title: page.title)
+            SettingsRowLabel(symbol: page.symbol, tint: page.tint, title: page.title, value: value)
         }
     }
+}
 
+/// The app lock on Settings' list: on or off.
+private struct LockState: View {
+    @ObservedObject private var lock = AppLock.shared
+    @ObservedObject private var lang = AppLanguage.shared
+
+    var body: some View {
+        Text(tr(lock.enabled ? "status.on" : "status.off"))
+    }
+}
+
+/// The tailnet on Settings' list: where it stands, with a dot of its
+/// colour while it is on.
+private struct TailnetState: View {
+    @ObservedObject private var tailnet = TailnetStore.shared
+    @ObservedObject private var lang = AppLanguage.shared
+
+    var body: some View {
+        let state = tailnet.enabled ? tailnet.status.state : "off"
+        HStack(spacing: 6) {
+            if state != "off" {
+                Circle().fill(tailnet.color).frame(width: 8, height: 8)
+            }
+            Text(state == "off" ? tr("tn.off") : state == "connected" ? tr("tn.connected.short") : tailnet.summary)
+        }
+    }
 }
 
 /// What Settings has a page for.
@@ -72,25 +104,26 @@ enum SettingsPage {
         }
     }
 
-    /// The system's symbol for it, as iOS's Settings has one per row.
+    /// The system's symbol for it, as iOS's Settings has one per row: the
+    /// same picture as the Android app's.
     var symbol: String {
         switch self {
         case .general: return "gearshape.fill"
         case .security: return "lock.fill"
-        case .appearance: return "paintbrush.pointed.fill"
+        case .appearance: return "paintpalette.fill"
         case .terminal: return "apple.terminal.fill"
         case .interface: return "rectangle.split.2x1.fill"
         case .agents: return "sparkles"
         case .keyboard: return "keyboard.fill"
         case .gestures: return "hand.tap.fill"
-        case .connection: return "antenna.radiowaves.left.and.right"
-        case .diagnostics: return "stethoscope"
+        case .connection: return "wifi"
+        case .diagnostics: return "chart.bar.fill"
         case .about: return "info.circle.fill"
         }
     }
 
     /// The colour of its tile, as iOS's Settings colours its rows.
-    var tint: Color {
+    var tint: GlassTile.Tint {
         switch self {
         case .general, .keyboard, .about: return GlassTile.gray
         case .appearance: return GlassTile.blue
@@ -105,54 +138,94 @@ enum SettingsPage {
 }
 
 /// A row of Settings' list: its symbol on a glass tile of its colour, as
-/// iOS's Settings has them, and its name.
-struct SettingsRowLabel: View {
+/// iOS's Settings has them, its name, and where it is worth a glance, what
+/// it is set to.
+struct SettingsRowLabel<Value: View>: View {
     let symbol: String
-    let tint: Color
+    let tint: GlassTile.Tint
     let title: String
+    @ViewBuilder var value: Value
 
     var body: some View {
         HStack(spacing: 14) {
             GlassTile(symbol: symbol, tint: tint)
-            Text(title)
+            Text(title).layoutPriority(1)
+            Spacer(minLength: 8)
+            value
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 }
 
-/// A symbol in white on a tile of colour, lit as the system's Liquid Glass
-/// icons are: the colour a touch lighter at the top and deeper at the
-/// foot, a faint sheen over its upper half, and a light rim along the top
-/// that fades round the sides.
+extension SettingsRowLabel where Value == EmptyView {
+    init(symbol: String, tint: GlassTile.Tint, title: String) {
+        self.init(symbol: symbol, tint: tint, title: title) { EmptyView() }
+    }
+}
+
+/// A symbol on a tile, lit as the system's Liquid Glass icons are: in the
+/// light, white on the colour, the colour a touch lighter at the top and
+/// deeper at the foot; in the dark, the colour on a black tile, as the
+/// system's dark icons have it. Both with a faint sheen over the upper
+/// half, and a light rim along the top that fades round the sides.
 struct GlassTile: View {
     let symbol: String
-    let tint: Color
+    let tint: Tint
     var size: CGFloat = 30
+    @Environment(\.colorScheme) private var colorScheme
 
-    // The system's colours as its Settings icons wear them: the same in the
-    // dark, not the brighter shades the dark gives text.
-    static let gray = Color(red: 0x8E / 255, green: 0x8E / 255, blue: 0x93 / 255)
-    static let blue = Color(red: 0x00 / 255, green: 0x7A / 255, blue: 0xFF / 255)
-    static let indigo = Color(red: 0x58 / 255, green: 0x56 / 255, blue: 0xD6 / 255)
-    static let teal = Color(red: 0x30 / 255, green: 0xB0 / 255, blue: 0xC7 / 255)
-    static let orange = Color(red: 0xFF / 255, green: 0x95 / 255, blue: 0x00 / 255)
-    static let green = Color(red: 0x34 / 255, green: 0xC7 / 255, blue: 0x59 / 255)
-    static let red = Color(red: 0xFF / 255, green: 0x3B / 255, blue: 0x30 / 255)
-    static let purple = Color(red: 0xAF / 255, green: 0x52 / 255, blue: 0xDE / 255)
+    /// One of the system's colours: the light appearance's for a tile, the
+    /// dark's for a symbol on black.
+    struct Tint {
+        let light: Color
+        let dark: Color
+
+        init(_ light: UInt32, _ dark: UInt32) {
+            self.light = Self.color(light)
+            self.dark = Self.color(dark)
+        }
+
+        private static func color(_ rgb: UInt32) -> Color {
+            Color(.sRGB, red: Double((rgb >> 16) & 0xff) / 255, green: Double((rgb >> 8) & 0xff) / 255, blue: Double(rgb & 0xff) / 255)
+        }
+    }
+
+    static let gray = Tint(0x8E8E93, 0x8E8E93)
+    static let blue = Tint(0x007AFF, 0x0A84FF)
+    static let indigo = Tint(0x5856D6, 0x5E5CE6)
+    static let teal = Tint(0x30B0C7, 0x40C8E0)
+    static let orange = Tint(0xFF9500, 0xFF9F0A)
+    static let green = Tint(0x34C759, 0x30D158)
+    static let red = Tint(0xFF3B30, 0xFF453A)
+    static let purple = Tint(0xAF52DE, 0xBF5AF2)
+
+    /// The dark tile: black, a shade lifted at the top.
+    private static let black = LinearGradient(
+        colors: [Color(.sRGB, red: 0x16 / 255, green: 0x16 / 255, blue: 0x18 / 255), .black],
+        startPoint: .top, endPoint: .bottom
+    )
 
     var body: some View {
+        let dark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
         Image(systemName: symbol)
-            .font(.system(size: size * 0.5, weight: .semibold))
-            .foregroundStyle(.white)
+            .font(.system(size: size * 0.56, weight: .semibold))
+            .foregroundStyle(dark ? tint.dark : .white)
             .frame(width: size, height: size)
             .background {
                 ZStack {
+                    if dark {
+                        shape.fill(Self.black)
+                    } else {
+                        shape.fill(LinearGradient(
+                            colors: [tint.light.mix(with: .white, by: 0.1), tint.light, tint.light.mix(with: .black, by: 0.08)],
+                            startPoint: .top, endPoint: .bottom
+                        ))
+                    }
+                    // Quieter on black, where the symbol carries the colour.
                     shape.fill(LinearGradient(
-                        colors: [tint.mix(with: .white, by: 0.1), tint, tint.mix(with: .black, by: 0.08)],
-                        startPoint: .top, endPoint: .bottom
-                    ))
-                    shape.fill(LinearGradient(
-                        colors: [.white.opacity(0.12), .white.opacity(0)],
+                        colors: [.white.opacity(dark ? 0.08 : 0.12), .white.opacity(0)],
                         startPoint: .top, endPoint: .center
                     ))
                 }
@@ -160,7 +233,9 @@ struct GlassTile: View {
             .overlay {
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [.white.opacity(0.45), .white.opacity(0.05), .white.opacity(0.15)],
+                        colors: dark
+                            ? [.white.opacity(0.3), .white.opacity(0.04), .white.opacity(0.1)]
+                            : [.white.opacity(0.45), .white.opacity(0.05), .white.opacity(0.15)],
                         startPoint: .top, endPoint: .bottom
                     ),
                     lineWidth: max(0.6, size / 48)
@@ -169,7 +244,7 @@ struct GlassTile: View {
     }
 }
 
-/// One of Settings' pages: the preferences it holds, as they were.
+/// One of Settings' pages: its preferences, in titled sections.
 struct SettingsPageView: View {
     let page: SettingsPage
     var showLog: Binding<Bool>?
@@ -222,7 +297,13 @@ struct SettingsPageView: View {
                 Text(tr(lock.available ? "lock.note.ios" : "lock.nopasscode.ios"))
             }
         case .appearance:
+            // A live look at the choices below.
             Section {
+                TerminalPreview()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+            Section(tr("sec.colors")) {
                 NavigationLink {
                     ThemePicker()
                 } label: {
@@ -235,6 +316,9 @@ struct SettingsPageView: View {
                             .lineLimit(1)
                     }
                 }
+                segmentRow(tr("contrast"), Self.contrasts, selection: $settings.contrast)
+            }
+            Section(tr("sec.text")) {
                 // The same here and in a terminal's settings: every open
                 // terminal takes the size live, and a new connection starts at it.
                 Stepper(value: $settings.fontSize, in: 6...40, step: 1) {
@@ -246,31 +330,44 @@ struct SettingsPageView: View {
                             .monospacedDigit()
                     }
                 }
-                push(tr("font.family"), selection: $settings.fontFamily, options: Self.fonts)
-                push(tr("contrast"), selection: $settings.contrast, options: Self.contrasts)
+                // Each face's name in that face.
+                segmentRow(
+                    tr("font.family"),
+                    Self.fonts.map { Segments.word($0.label, family: $0.value) },
+                    selected: Self.fonts.firstIndex { $0.value == settings.fontFamily } ?? 0
+                ) { settings.fontFamily = Self.fonts[$0].value }
             }
         case .terminal:
-            Section {
-                segment(tr("scroll.mode"), isOn: $settings.smoothScroll, off: tr("scroll.stepped"), on: tr("scroll.smooth"))
+            Section(tr("sec.scroll")) {
+                segmentRow(tr("scroll.style"), isOn: $settings.smoothScroll, off: tr("scroll.stepped"), on: tr("scroll.smooth"))
                 Toggle(tr("scrollbar"), isOn: $settings.scrollbar)
-                push(tr("cursor"), selection: $settings.cursorStyle, options: Self.cursors)
+            }
+            Section(tr("cursor")) {
+                // The shapes drawn; the program's own choice in a word.
+                segmentRow(
+                    tr("cursor.style"),
+                    Self.cursors.map { option in
+                        option.value == "auto" ? .text(tr("cursor.auto.short")) : Segments.cursor(option.value, label: option.label)
+                    },
+                    selected: Self.cursors.firstIndex { $0.value == settings.cursorStyle } ?? 0
+                ) { settings.cursorStyle = Self.cursors[$0].value }
                 Toggle(tr("cursor.blink"), isOn: $settings.cursorBlink)
+            }
+            Section(tr("sec.other")) {
                 Toggle(tr("bell"), isOn: $settings.bell)
-                push(tr("resize.mode"), selection: $settings.resizeMode, options: Self.resizes)
+                segmentRow(tr("resize.mode"), Self.resizes, selection: $settings.resizeMode)
             }
         case .interface:
             // A phone's sidebar over the terminal: over the whole screen,
             // or a drawer the screen slides off. An iPad keeps the drawer.
             if UIDevice.current.userInterfaceIdiom == .phone {
                 Section {
-                    segment(tr("i.sidebar"), isOn: $settings.sidebarCover, off: tr("i.sidebar.drawer"), on: tr("i.sidebar.cover"))
+                    segmentRow(tr("i.sidebar.style"), isOn: $settings.sidebarCover, off: tr("i.sidebar.drawer"), on: tr("i.sidebar.cover"))
+                } header: {
+                    Text(tr("i.sidebar"))
                 } footer: {
                     Text(tr("i.sidebar.note"))
                 }
-            }
-            Section {
-                Toggle(tr("i.panebars"), isOn: $settings.paneBars)
-                Toggle(tr("sky.haptics"), isOn: $settings.skyHaptics)
             }
             // The Threads home's projects by repository, every host's
             // together, or host by host.
@@ -279,22 +376,28 @@ struct SettingsPageView: View {
                 if settings.byRepo {
                     Toggle(tr("i.repohost"), isOn: $settings.repoHost)
                 }
+            } header: {
+                Text(tr("threads"))
             } footer: {
                 Text(tr("i.byrepo.note"))
+            }
+            Section(tr("sec.other")) {
+                Toggle(tr("i.panebars"), isOn: $settings.paneBars)
+                Toggle(tr("sky.haptics"), isOn: $settings.skyHaptics)
             }
         case .agents:
             Section {
                 Toggle(tr("chat.first"), isOn: $settings.chatFirst)
-                push(tr("chat.text"), selection: $settings.chatText, options: [
+                segmentRow(tr("chat.text"), [
                     PickerOption("s", tr("chat.text.s")),
                     PickerOption("m", tr("chat.text.m")),
                     PickerOption("l", tr("chat.text.l")),
                     PickerOption("xl", tr("chat.text.xl")),
-                ])
-                push(tr("chat.reveal"), selection: $settings.chatReveal, options: [
+                ], selection: $settings.chatText)
+                segmentRow(tr("chat.reveal"), [
                     PickerOption("stream", tr("chat.reveal.stream")),
                     PickerOption("blocks", tr("chat.reveal.blocks")),
-                ])
+                ], selection: $settings.chatReveal)
             } footer: {
                 Text(tr("chat.first.note"))
             }
@@ -410,7 +513,7 @@ struct SettingsPageView: View {
     // MARK: rows
 
     /// One of About's facts: its tile, its name, and what it is.
-    private func aboutRow(_ symbol: String, _ tint: Color, _ title: String, _ value: String) -> some View {
+    private func aboutRow(_ symbol: String, _ tint: GlassTile.Tint, _ title: String, _ value: String) -> some View {
         HStack(spacing: 14) {
             GlassTile(symbol: symbol, tint: tint)
             Text(title)
@@ -455,18 +558,27 @@ struct SettingsPageView: View {
         }
     }
 
-    /// The prototype's segmented row: a quiet label with the control under it.
-    private func segment(_ title: String, isOn: Binding<Bool>, off: String, on: String) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.subheadline).foregroundColor(.secondary)
-            Picker(title, selection: isOn) {
-                Text(off).tag(false)
-                Text(on).tag(true)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+    /// A choice among a few, all in sight: its name, the segments under it.
+    private func segmentRow(_ title: String, _ faces: [Segments.Face], selected: Int, onSelect: @escaping (Int) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+            Segments(faces, selected: selected, onSelect: onSelect)
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
+    }
+
+    /// The same for a setting kept as one of `options`' values.
+    private func segmentRow(_ title: String, _ options: [PickerOption], selection: Binding<String>) -> some View {
+        segmentRow(
+            title,
+            options.map { .text($0.label) },
+            selected: options.firstIndex { $0.value == selection.wrappedValue } ?? 0
+        ) { selection.wrappedValue = options[$0].value }
+    }
+
+    /// The same for a setting that is on or off: `off` first.
+    private func segmentRow(_ title: String, isOn: Binding<Bool>, off: String, on: String) -> some View {
+        segmentRow(title, [.text(off), .text(on)], selected: isOn.wrappedValue ? 1 : 0) { isOn.wrappedValue = $0 == 1 }
     }
 
     @ViewBuilder
@@ -476,7 +588,7 @@ struct SettingsPageView: View {
         }
     }
 
-    // MARK: the choices behind the push rows
+    // MARK: the choices behind the push and segment rows
 
     private static var languages: [PickerOption] { [
         PickerOption("system", tr("system")),
@@ -633,53 +745,130 @@ struct OptionPicker: View {
     }
 }
 
-/// The colour schemes by name, searchable, each with its background as a
-/// swatch; the host's own scheme first.
+/// The colour schemes: a live look at the one in use over them, search, a
+/// filter by dark and light ground, and each scheme's own colours; the
+/// host's own first. Opens at the one in use; a new search or filter
+/// starts at the top.
 struct ThemePicker: View {
     @ObservedObject var settings = AppSettings.shared
     @ObservedObject private var lang = AppLanguage.shared
     @State private var query = ""
+    /// 0 all, 1 dark, 2 light.
+    @State private var kind = 0
 
     private var names: [String] {
-        let all = Schemes.names
-        if query.isEmpty { return all }
-        return all.filter { $0.localizedCaseInsensitiveContains(query) }
+        let text = query.trimmingCharacters(in: .whitespaces)
+        return Schemes.names.filter { name in
+            (text.isEmpty || name.localizedCaseInsensitiveContains(text)) && (kind == 0 || Schemes.isDark(name) == (kind == 1))
+        }
+    }
+
+    /// The host's own heads the whole list only.
+    private var hostFirst: Bool {
+        query.trimmingCharacters(in: .whitespaces).isEmpty && kind == 0
     }
 
     var body: some View {
-        List {
-            if query.isEmpty {
-                row(Schemes.followDesktop, label: tr("followhost"), color: nil)
+        let shown = names
+        let type = TerminalType(family: settings.fontFamily, size: SchemeChip.size)
+        ScrollViewReader { proxy in
+            List {
+                if hostFirst {
+                    followRow
+                }
+                ForEach(shown, id: \.self) { name in
+                    row(name, type: type)
+                }
             }
-            ForEach(names, id: \.self) { name in
-                row(name, label: name, color: Schemes.background(of: name))
+            .onPageBackdrop()
+            .glassBar(edge: .top, fading: Color.pageBackdrop) { head }
+            .onAppear {
+                // Once the list has its rows.
+                DispatchQueue.main.async { proxy.scrollTo(settings.schemeName, anchor: .center) }
             }
+            .onChange(of: query) { toTop(proxy) }
+            .onChange(of: kind) { toTop(proxy) }
         }
-        .onPageBackdrop()
         .searchable(text: $query, prompt: tr("theme.search"))
         .navigationTitle(tr("theme"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func row(_ name: String, label: String, color: Color?) -> some View {
-        Button {
+    /// The preview, kept in sight while the list scrolls under it, and the
+    /// filter.
+    private var head: some View {
+        VStack(spacing: 10) {
+            TerminalPreview(largest: 12)
+            Segments(titles: [tr("theme.all"), tr("theme.dark"), tr("theme.light")], selected: kind) { kind = $0 }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private func toTop(_ proxy: ScrollViewProxy) {
+        guard let first = hostFirst ? Schemes.followDesktop : names.first else { return }
+        DispatchQueue.main.async { proxy.scrollTo(first, anchor: .top) }
+    }
+
+    /// A scheme: "Aa" in its colours and the terminal's face, its name, and
+    /// its six colours under the name.
+    private func row(_ name: String, type: TerminalType) -> some View {
+        let palette = Schemes.palette(of: name)
+        let chosen = settings.schemeName == name
+        return Button {
             settings.schemeName = name
         } label: {
-            HStack {
-                if let color {
-                    RoundedRectangle(cornerRadius: 4).fill(color)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.25), lineWidth: 1))
-                        .frame(width: 22, height: 22)
+            HStack(spacing: 14) {
+                if let palette {
+                    SchemeChip(palette: palette, type: type)
                 } else {
-                    Image(systemName: "desktopcomputer").frame(width: 22)
+                    Color.clear.frame(width: SchemeChip.width, height: 28)
                 }
-                Text(label).foregroundColor(.primary)
-                Spacer()
-                if settings.schemeName == name {
-                    Image(systemName: "checkmark").foregroundColor(.accentColor)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(name).foregroundStyle(Color.primary).lineLimit(1)
+                    if let palette {
+                        SchemeDots(palette: palette)
+                    }
+                }
+                Spacer(minLength: 8)
+                if chosen {
+                    tick
                 }
             }
         }
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    /// The host's own scheme: a computer where a scheme's chip would be.
+    private var followRow: some View {
+        let chosen = settings.schemeName == Schemes.followDesktop
+        return Button {
+            settings.schemeName = Schemes.followDesktop
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: SchemeChip.width, height: 28)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+                Text(tr("followhost")).foregroundStyle(Color.primary)
+                Spacer(minLength: 8)
+                if chosen {
+                    tick
+                }
+            }
+        }
+        .id(Schemes.followDesktop)
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    /// The one in use, as a ticked row; VoiceOver says it is selected.
+    private var tick: some View {
+        Image(systemName: "checkmark")
+            .foregroundStyle(Color.accentColor)
+            .accessibilityHidden(true)
     }
 }
 

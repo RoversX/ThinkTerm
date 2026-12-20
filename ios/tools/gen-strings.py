@@ -91,7 +91,7 @@ EXTRA = {
     # The desktop's tooltip-sidebar-thread-search, with this app's word for a thread.
     "thread.find": ["Find Thread", "查找会话", "セッションを検索", "Rechercher une session", "Thread finden"],
     "thread.find.none": ["No thread matches", "没有匹配的会话", "一致するセッションはありません", "Aucune session ne correspond", "Kein Thread passt"],
-    "keyboard.incognito": ["Incognito keyboard", "无痕键盘", "シークレット キーボード", "Clavier incognito", "Inkognito-Tastatur"],
+    "keyboard.incognito": ["Incognito Keyboard", "无痕键盘", "シークレット キーボード", "Clavier incognito", "Inkognito-Tastatur"],
     "thread.delete.title": ["Delete “%@”?", "删除“%@”？", "「%@」を削除しますか？", "Supprimer « %@ » ?", "„%@“ löschen?"],
     "thread.delete.body": [
         "Its tabs close and the programs in them end.",
@@ -741,7 +741,7 @@ EXTRA = {
     # A phone's sidebar over the terminal: over the whole screen, or a drawer
     "i.sidebar": ["Sidebar", "侧栏", "サイドバー", "Barre latérale", "Seitenleiste"],
     "i.sidebar.drawer": ["Drawer", "抽屉", "ドロワー", "Tiroir", "Schublade"],
-    "i.sidebar.cover": ["Full screen", "整屏", "全画面", "Plein écran", "Vollbild"],
+    "i.sidebar.cover": ["Full Screen", "整屏", "全画面", "Plein écran", "Vollbild"],
     "i.sidebar.note": ["Full screen: the sidebar covers the screen; swipe left to go back. Drawer: the screen slides aside for it.", "整屏：侧栏铺满屏幕，左滑回去。抽屉：屏幕往旁边让开。", "全画面：サイドバーが画面全体を覆い、左にスワイプすると戻ります。ドロワー：画面が横にずれて表示されます。", "Plein écran : la barre latérale couvre l’écran ; balayez vers la gauche pour revenir. Tiroir : l’écran glisse sur le côté.", "Vollbild: Die Seitenleiste bedeckt den Bildschirm; zum Zurückkehren nach links wischen. Schublade: Der Bildschirm gleitet zur Seite."],
     # The terminal: a link opened from its menu, and the scrollback's search
     "term.open": ["Open", "打开", "開く", "Ouvrir", "Öffnen"],
