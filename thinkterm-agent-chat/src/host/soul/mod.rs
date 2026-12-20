@@ -4,8 +4,9 @@ mod tools;
 use super::{files, head, now, read_line, Out, Target};
 use crate::soul_gateway::{mux_name, Endpoint, Gateway, Input, PaneState};
 use crate::{
-    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, ContextInfo, ContextPart, Ev, Item,
-    ModelChoice, NoteKind, Op, PartKind, Question, QuestionOption, Status, TaskRun, Usage,
+    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, ContextInfo, ContextPart, Dreamer,
+    Ev, Item, ModelChoice, NoteKind, Op, PartKind, Question, QuestionOption, Status, TaskRun,
+    Usage,
 };
 use anyhow::{bail, ensure, Context, Result};
 
@@ -88,6 +89,7 @@ fn bridge(
                                 Some("chat") => c.stream_event(&mut gw, out, p),
                                 Some("session.message") => c.history(&mut gw, out, Page::Refresh),
                                 Some("workflow.event") => c.task_changed(out, &p["run"]),
+                                Some("terminal.notice") => c.notice(out, p),
                                 _ => Ok(()),
                             };
                             if let Err(err) = result {
@@ -191,26 +193,7 @@ fn refresh(
                 }
                 chat.state(out)?;
             } else {
-                let mut next = Chat {
-                    pane,
-                    older: None,
-                    total: 0,
-                    replies: 0,
-                    stream: Stream::default(),
-                    endpoint: endpoint.clone(),
-                    title: None,
-                    shown: None,
-                    run: None,
-                    newest_said: None,
-                    over: None,
-                    speed: None,
-                    worked: None,
-                    side: None,
-                    tasks: Tasks::default(),
-                    title_due: None,
-                    cwd: None,
-                    calls: Calls::default(),
-                };
+                let mut next = Chat::new(pane, endpoint.clone());
                 out.send(&Ev::Binding {
                     id: next.identity(),
                     session_key: Some(next.pane.session_key.clone()),
@@ -322,6 +305,9 @@ fn piece_id(run: &str, what: &str, piece: usize) -> String {
 /// other half: started and not done, or asked and not answered.
 const NOTICE_KEPT: usize = 2000;
 const CALLS_KEPT: usize = 64;
+/// The longest record kept that something other than the person put in the
+/// conversation: a report the Dreamer sends the Live Agent, whole.
+const NOTE_KEPT: usize = 32 << 10;
 
 impl Stream {
     /// Every item the stream made, which the run's records stand for once
@@ -591,6 +577,101 @@ struct Chat {
     cwd: Option<String>,
     /// Tool calls and results read apart.
     calls: Calls,
+    /// The list a command last offered to pick from, as the phone was
+    /// asked it: the ask's id, and the list.
+    pick: Option<(String, Pick)>,
+}
+
+/// A list a command of Soul's offers to pick one from where there is no
+/// list to browse (`{"pick": {question, header, command, options:
+/// [{label, description, value}]}}`): the phone is asked it as a question,
+/// and the one picked runs `command value` -- `/resume` with a session's key.
+#[derive(Debug, PartialEq)]
+struct Pick {
+    question: String,
+    header: String,
+    command: String,
+    /// The options as the phone shows them, each label once, and what
+    /// the command runs with for each.
+    options: Vec<(QuestionOption, String)>,
+}
+
+impl Pick {
+    /// The list Soul sent; none when it is none, or no command of its own
+    /// runs with what is picked.
+    fn of(v: &Value) -> Option<Pick> {
+        let command = v["command"].as_str()?;
+        if !command.starts_with('/') || command.len() < 2 || command.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut options: Vec<(QuestionOption, String)> = Vec::new();
+        for o in v["options"].as_array()? {
+            let value = o["value"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty() && !value.contains(['\n', '\r']))?;
+            let named = string(o, "label");
+            let named = match named.trim() {
+                "" => value.to_owned(),
+                label => label.to_owned(),
+            };
+            // An answer names its option by its label: two sessions of one
+            // name are told apart.
+            let mut label = named.clone();
+            let mut n = 1;
+            while options.iter().any(|(option, _)| option.label == label) {
+                n += 1;
+                label = format!("{named} ({n})");
+            }
+            let option = QuestionOption {
+                label,
+                description: string(o, "description"),
+            };
+            options.push((option, value.to_owned()));
+        }
+        (!options.is_empty()).then(|| Pick {
+            question: string(v, "question"),
+            header: string(v, "header"),
+            command: command.to_owned(),
+            options,
+        })
+    }
+
+    fn ask(&self, id: String) -> Ask {
+        Ask {
+            id,
+            kind: AskKind::Question,
+            body: String::new(),
+            reason: None,
+            cwd: None,
+            choices: vec![Choice::Accept, Choice::Decline],
+            questions: vec![Question {
+                question: self.question.clone(),
+                header: self.header.clone(),
+                options: self
+                    .options
+                    .iter()
+                    .map(|(option, _)| option.clone())
+                    .collect(),
+                multi: false,
+            }],
+        }
+    }
+
+    /// What the phone's answer runs: the command, with what goes with the
+    /// option picked.
+    fn command(&self, answers: &[String], selections: &[Vec<String>]) -> Result<String> {
+        let label = match (selections, answers) {
+            ([picked], _) if picked.len() == 1 => &picked[0],
+            ([], [answer]) => answer,
+            _ => bail!("pick one"),
+        };
+        let (_, value) = self
+            .options
+            .iter()
+            .find(|(option, _)| &option.label == label)
+            .context("that is none of the options")?;
+        Ok(format!("{} {value}", self.command))
+    }
 }
 
 /// What is kept to show a tool's result with what its call asked when the
@@ -771,6 +852,31 @@ fn kept_at(record: &Value) -> Option<u64> {
 }
 
 impl Chat {
+    /// The chat with the window `pane`, before anything is read or said.
+    fn new(pane: PaneState, endpoint: Endpoint) -> Chat {
+        Chat {
+            pane,
+            older: None,
+            total: 0,
+            replies: 0,
+            stream: Stream::default(),
+            endpoint,
+            title: None,
+            shown: None,
+            run: None,
+            newest_said: None,
+            over: None,
+            speed: None,
+            worked: None,
+            side: None,
+            tasks: Tasks::default(),
+            title_due: None,
+            cwd: None,
+            calls: Calls::default(),
+            pick: None,
+        }
+    }
+
     fn identity(&self) -> String {
         format!("{}:{}", self.pane.binding, self.pane.session_key)
     }
@@ -803,6 +909,13 @@ impl Chat {
         })?;
         for ask in self.pane.asks.iter().filter_map(ask_of) {
             out.send(&Ev::Ask { ask })?;
+        }
+        // A list still to pick from, as the window's asks are: a history
+        // read anew takes every ask off the phone.
+        if let Some((id, pick)) = &self.pick {
+            out.send(&Ev::Ask {
+                ask: pick.ask(id.clone()),
+            })?;
         }
         Ok(())
     }
@@ -863,14 +976,81 @@ impl Chat {
                 commands: serde_json::from_value::<Vec<CommandInfo>>(value["commands"].clone())?,
             })?;
         }
-        if let Some(text) = value["text"].as_str() {
+        // In the Live Agent's window, how its Dreamer goes; a menu without
+        // one says there is none (any more: it may have gone while no phone
+        // watched).
+        match value.get("dreamer") {
+            Some(dreamer) => self.dreamer(out, dreamer)?,
+            None if value.get("models").is_some() => self.dreamer(out, &Value::Null)?,
+            None => {}
+        }
+        if let Some(pick) = value.get("pick").and_then(Pick::of) {
+            // The list, to pick from rather than read (`text` says it for
+            // a phone that cannot). One at a time: an older one goes.
             self.replies += 1;
-            out.send(&Ev::item(Item::Text {
-                id: format!("action-{}", self.replies),
-                text: text.to_owned(),
-            }))?;
+            let ask = pick.ask(format!("pick-{}", self.replies));
+            if let Some((older, _)) = self.pick.replace((ask.id.clone(), pick)) {
+                out.send(&Ev::Resolved { id: older })?;
+            }
+            return Ok(out.send(&Ev::Ask { ask })?);
+        }
+        if let Some(text) = value["text"].as_str() {
+            self.reply(out, text)?;
         }
         Ok(())
+    }
+
+    /// Whether `ask` is a list offered to pick from that another took the
+    /// place of: none of the window's own asks.
+    fn picked_before(&self, ask: &str) -> bool {
+        ask.starts_with("pick-")
+            && self.pick.as_ref().map_or(true, |(id, _)| id != ask)
+            && !self
+                .pane
+                .asks
+                .iter()
+                .any(|p| p["id"] == ask || p["batch_id"] == ask)
+    }
+
+    /// Words for the phone that are no record of the conversation: what a
+    /// command says, or the window has for this chat.
+    fn reply(&mut self, out: &Out, text: &str) -> Result<()> {
+        self.replies += 1;
+        Ok(out.send(&Ev::item(Item::Text {
+            id: format!("action-{}", self.replies),
+            text: text.to_owned(),
+        }))?)
+    }
+
+    /// What the window has for this chat apart from its conversation
+    /// (`terminal.notice`): the answer to a `/btw` asked from here, or how
+    /// the Live Agent's Dreamer goes.
+    fn notice(&mut self, out: &Out, p: &Value) -> Result<()> {
+        if let Some(dreamer) = p.get("dreamer") {
+            self.dreamer(out, dreamer)?;
+        }
+        match p["text"].as_str().map(str::trim) {
+            Some(text) if !text.is_empty() => self.reply(out, &head(text, NOTE_KEPT)),
+            _ => Ok(()),
+        }
+    }
+
+    /// How the Dreamer goes, as the window said it: none for null, or for
+    /// what does not read as one (logged for debugging: Soul sends whole
+    /// unix seconds, and anything else is a change on its side).
+    fn dreamer(&mut self, out: &Out, dreamer: &Value) -> Result<()> {
+        let read = Dreamer::deserialize(dreamer);
+        if let (Err(err), false) = (&read, dreamer.is_null()) {
+            log::debug!("agent chat: Soul's Dreamer state not read: {err}");
+        }
+        let dreamer = read.ok().map(|mut dreamer| {
+            dreamer.model = head(&dreamer.model, TASK_NAME);
+            if let Some(last) = &mut dreamer.last {
+                *last = head(last, TASK_NAME);
+            }
+            dreamer
+        });
+        Ok(out.send(&Ev::Dreamer { dreamer })?)
     }
 
     fn history(&mut self, gw: &mut Gateway, out: &Out, page: Page) -> Result<()> {
@@ -1336,6 +1516,36 @@ impl Chat {
                     .context("Soul has no active turn")?;
                 self.call(gw, "sessions.abort", json!({"run_id":run}))?;
             }
+            // One of a list a command offered: it runs that command.
+            Op::Answer {
+                ask,
+                choice,
+                answers,
+                selections,
+            } if self.pick.as_ref().is_some_and(|(id, _)| *id == ask) => {
+                let (id, pick) = self.pick.take().expect("a pick");
+                let command = match choice {
+                    Choice::Decline => None,
+                    Choice::Accept | Choice::AcceptForSession => {
+                        match pick.command(&answers, &selections) {
+                            Ok(command) => Some(command),
+                            Err(err) => {
+                                self.pick = Some((id, pick));
+                                return Err(err);
+                            }
+                        }
+                    }
+                };
+                out.send(&Ev::Resolved { id })?;
+                if let Some(command) = command {
+                    self.submit(gw, out, command, vec![])?;
+                }
+            }
+            // A list another took the place of, still on a phone that missed
+            // that: it goes.
+            Op::Answer { ask, .. } if self.picked_before(&ask) => {
+                out.send(&Ev::Resolved { id: ask })?;
+            }
             Op::Answer {
                 ask,
                 choice,
@@ -1638,7 +1848,7 @@ fn history_items(v: &Value) -> Vec<Item> {
                     .filter(|s| !s.trim().is_empty())
                     .or(v["text"].as_str())
                     .unwrap_or_default();
-                let text = head(text.trim(), NOTICE_KEPT);
+                let text = head(text.trim(), NOTE_KEPT);
                 if text.is_empty() {
                     return vec![];
                 }
@@ -1979,6 +2189,125 @@ mod tests {
     }
 
     #[test]
+    fn a_list_to_pick_from_is_asked_and_the_one_picked_runs_the_command() {
+        let sent = json!({
+            "question": "Which session to resume?",
+            "header": "Resume",
+            "command": "/resume",
+            "options": [
+                {"label": "Fix the build", "description": "app · 2h ago", "value": "tui:one"},
+                {"label": "Fix the build", "description": "web · 1d ago", "value": "tui:two"},
+                {"label": " ", "value": "tui:three"},
+            ],
+        });
+        let pick = Pick::of(&sent).unwrap();
+        let ask = pick.ask("pick-1".into());
+        assert_eq!((ask.id.as_str(), ask.kind), ("pick-1", AskKind::Question));
+        assert_eq!(ask.choices, [Choice::Accept, Choice::Decline]);
+        let [question] = ask.questions.as_slice() else {
+            panic!("one question: {:?}", ask.questions);
+        };
+        assert_eq!(
+            (
+                question.question.as_str(),
+                question.header.as_str(),
+                question.multi
+            ),
+            ("Which session to resume?", "Resume", false)
+        );
+        let labels: Vec<_> = question.options.iter().map(|o| o.label.as_str()).collect();
+        // Two of one name are told apart; one with none goes by its value.
+        assert_eq!(labels, ["Fix the build", "Fix the build (2)", "tui:three"]);
+        assert_eq!(question.options[1].description, "web · 1d ago");
+        let picked = |label: &str| pick.command(&[], &[vec![label.to_string()]]);
+        assert_eq!(picked("Fix the build (2)").unwrap(), "/resume tui:two");
+        assert_eq!(picked("tui:three").unwrap(), "/resume tui:three");
+        // An app that sends the answer's words rather than its picks.
+        assert_eq!(
+            pick.command(&["Fix the build".into()], &[]).unwrap(),
+            "/resume tui:one"
+        );
+        assert!(picked("Elsewhere").is_err());
+        assert!(pick
+            .command(&[], &[vec!["Fix the build".into(), "tui:three".into()]])
+            .is_err());
+        assert!(pick.command(&[], &[]).is_err());
+        // No command of Soul's, or something not to be run with it: no list.
+        for command in [
+            json!("resume"),
+            json!("/"),
+            json!("/resume now"),
+            json!(null),
+        ] {
+            let mut bad = sent.clone();
+            bad["command"] = command;
+            assert_eq!(Pick::of(&bad), None);
+        }
+        let mut bad = sent.clone();
+        bad["options"][0]["value"] = json!("tui:one\n/clear");
+        assert_eq!(Pick::of(&bad), None);
+        bad["options"] = json!([]);
+        assert_eq!(Pick::of(&bad), None);
+    }
+
+    #[test]
+    fn a_list_offered_again_takes_the_older_off_and_comes_back_with_the_asks() {
+        let mut file = tempfile::tempfile().unwrap();
+        let out = Out::new(Box::new(file.try_clone().unwrap()));
+        let pane: PaneState = serde_json::from_value(json!({
+            "pane": 1, "session_key": "tui:one", "binding": "w/1",
+            "active_run": null, "blocked": false,
+        }))
+        .unwrap();
+        let mut chat = Chat::new(pane, Endpoint::nowhere());
+        let list = json!({"text": "Sessions to resume", "pick": {
+            "question": "Which session to resume?", "header": "Resume", "command": "/resume",
+            "options": [{"label": "Fix the build", "description": "src", "value": "tui:two"}]}});
+        chat.action_result(list.clone(), &out).unwrap();
+        chat.action_result(list, &out).unwrap();
+        let said = sent(&mut file);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(
+            matches!(&said[0], Ev::Ask { ask } if ask.id == "pick-1"),
+            "{said:?}"
+        );
+        assert_eq!(
+            said[1],
+            Ev::Resolved {
+                id: "pick-1".into()
+            }
+        );
+        assert!(
+            matches!(&said[2], Ev::Ask { ask } if ask.id == "pick-2"),
+            "{said:?}"
+        );
+        // An answer to the one taken off takes it off, and runs nothing.
+        assert!(chat.picked_before("pick-1"));
+        assert!(!chat.picked_before("pick-2"));
+        assert!(!chat.picked_before("call_7"));
+        // Asked again with the window's asks: a history read anew takes
+        // every ask off the phone.
+        chat.state(&out).unwrap();
+        let said = sent(&mut file);
+        assert!(
+            matches!(said.last(), Some(Ev::Ask { ask }) if ask.id == "pick-2"),
+            "{said:?}"
+        );
+        // A menu without a Dreamer says there is none.
+        chat.action_result(json!({"models": [], "commands": []}), &out)
+            .unwrap();
+        let said = sent(&mut file);
+        assert!(said.contains(&Ev::Dreamer { dreamer: None }), "{said:?}");
+        // Any other answer leaves the Dreamer as it was.
+        chat.action_result(json!({"text": "Done."}), &out).unwrap();
+        let said = sent(&mut file);
+        assert!(
+            !said.iter().any(|ev| matches!(ev, Ev::Dreamer { .. })),
+            "{said:?}"
+        );
+    }
+
+    #[test]
     fn a_call_said_done_without_its_start_and_a_failed_compaction_still_show() {
         let mut file = tempfile::tempfile().unwrap();
         let out = Out::new(Box::new(file.try_clone().unwrap()));
@@ -2101,6 +2430,18 @@ mod tests {
                 text: "The goal is not met yet".into(),
             }]
         );
+        // A Dreamer's report, shown as Soul's screen shows it: whole, long
+        // as it is.
+        let report = format!(
+            "Dreamer: Since this morning\n\n{}",
+            "- A finding.\n".repeat(400)
+        );
+        assert!(report.len() > 4000);
+        assert!(matches!(
+            &items(json!({"type": "user", "index": 5, "shown": "note", "text": "<dreamer-report>",
+                "display_text": report}))[..],
+            [Item::Note { text, .. }] if *text == report.trim()
+        ));
         // From a Soul that does not say: the person's, as before.
         assert!(matches!(
             &items(json!({"type": "user", "index": 4, "text": "hello"}))[..],

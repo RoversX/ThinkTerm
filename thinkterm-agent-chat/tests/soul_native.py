@@ -64,6 +64,8 @@ class Model(BaseHTTPRequestHandler):
         if messages[-1]["role"] == "tool":
             self.server.answers.put(str(messages[-1]["content"]))
             emit({"content": "tool finished"}, "stop")
+        elif "fixture-btw" in last_user:
+            emit({"content": "Asked aside."}, "stop")
         elif "fixture-stream" in last_user:
             emit({"content": "First half. "})
             if self.server.resume_stream.wait(25):
@@ -75,10 +77,10 @@ class Model(BaseHTTPRequestHandler):
                                   "function": {"name": "exec_command", "arguments": json.dumps(arguments)}}]})
             emit({}, "tool_calls")
         elif "fixture-question" in last_user:
-            arguments = {"header": "Test", "question": "Which steps?", "multi_select": True,
-                         "options": [{"label": "Build, then test"}, {"label": "Ship"}]}
+            arguments = {"questions": [{"header": "Test", "question": "Which steps?", "multi_select": True,
+                                        "options": [{"label": "Build, then test"}, {"label": "Ship"}]}]}
             emit({"tool_calls": [{"index": 0, "id": "fixture-choice", "type": "function",
-                                  "function": {"name": "ask_user_question", "arguments": json.dumps(arguments)}}]})
+                                  "function": {"name": "ask_user_questions", "arguments": json.dumps(arguments)}}]})
             emit({}, "tool_calls")
         else:
             emit({"content": "fixture finished"}, "stop")
@@ -180,6 +182,8 @@ def exercise(args, root, stack):
     defaults = home / "system_config"
     defaults.mkdir()
     (defaults / "chat_defaults.json").write_text(json.dumps({"provider_id": "xiaomi-mimo", "model_id": "mimo-v2.6-pro", "permission_mode": "sandboxed"}))
+    # For /btw.
+    (defaults / "preferences.json").write_text(json.dumps({"experimental_enabled": True}))
     env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "SHELL") if k in os.environ}
     env.update(
         HOME=str(root / "user"), XIAOMI_MIMO_API_KEY="local-fixture", XIAOMI_MIMO_BASE_URL=f"http://127.0.0.1:{model.server_port}/v1",
@@ -215,12 +219,22 @@ def exercise(args, root, stack):
                          'echo $$ > "$1"; shift; exec "$@"', "fixture", str(root / (key + ".pid")),
                          args.soul, "resume", key)) for key in keys]
 
-    def bound():
+    answered = {}
+
+    def bound(sessions):
+        """Whether each pane runs Soul on its session. Soul asks before it
+        works in a folder new to it: the answer is yes, once a while, so a
+        key pressed as the question goes is not taken for anything else."""
         rows = json.loads(command("agent", "list", "--json"))
         by_pane = {row["pane_id"]: row["session_id"] for row in rows if row["agent"] == "soul"}
-        return all(by_pane.get(pane) == key for pane, key in zip(panes, keys))
+        for pane in sessions:
+            if (pane not in by_pane and time.monotonic() - answered.get(pane, -10) > 3
+                    and "trust this folder" in command("get-text", "--pane-id", str(pane))):
+                command("send-text", "--pane-id", str(pane), "--no-paste", "\r")
+                answered[pane] = time.monotonic()
+        return all(by_pane.get(pane) == key for pane, key in sessions.items())
 
-    wait_for("native Soul status in both panes with OSC disabled", bound)
+    wait_for("native Soul status in both panes with OSC disabled", lambda: bound(dict(zip(panes, keys))))
     a, b = map(open_chat, panes)
     assert a.binding != b.binding
     for chat, key in zip((a, b), keys):
@@ -254,6 +268,29 @@ def exercise(args, root, stack):
     b.expect("refused")
     b.binding = new_binding
     b.switch(keys[1])
+
+    # What a phone asks that Soul answers in words, or with a list to pick from.
+    b.send("/cron")
+    assert b.expect("item")["item"]["text"] == "No active cron jobs."
+    b.send("/subagent")
+    assert b.expect("item")["item"]["text"] == "No sub-agents in this session."
+    b.send("/resume")
+    pick = b.expect("ask")["ask"]
+    question = pick["questions"][0]
+    folders = [option["description"].split(" · ")[0] for option in question["options"]]
+    # This folder's sessions first, without the one in use.
+    assert not question["multi"] and folders[-1] == other.name, question
+    assert folders[:-1] and set(folders[:-1]) == {root.name}, question
+    b.op("answer", ask=pick["id"], choice="accept", selections=[[question["options"][-1]["label"]]])
+    b.expect("resolved", lambda m: m["id"] == pick["id"])
+    binding = b.expect("binding")
+    assert binding["session_key"] == other_key, binding
+    b.binding, b.session = binding["id"], other_key
+    b.expect("models")
+    b.switch(keys[1])
+    b.send("/btw fixture-btw: which folder?")
+    assert b.expect("item")["item"]["text"] == "(btw) asking sub-agent: fixture-btw: which folder?\u2026"
+    assert b.expect("item")["item"]["text"] == "(btw) Asked aside."
     for chat in (a, b):
         chat.op("set_model", model="xiaomi-mimo/mimo-v2.6-pro")
         assert chat.expect("models")["current"] == "xiaomi-mimo/mimo-v2.6-pro"
@@ -274,18 +311,17 @@ def exercise(args, root, stack):
     b.op("answer", ask=ask["id"], choice="accept", selections=[["Build, then test", "Ship"]])
     b.expect("resolved")
     answer = model.answers.get(timeout=15)
-    assert json.loads(answer) == ["Build, then test", "Ship"], answer
+    assert [a["selected"] for a in json.loads(answer)] == [["Build, then test", "Ship"]], answer
     b.expect("state", lambda m: m["state"] == "idle")
     b.send("fixture-question again")
     b.expect("ask")
     # Another Soul TUI and both phone observers are still connected to the same gateway.
     command("kill-pane", "--pane-id", str(panes[1]))
     answer = model.answers.get(timeout=15)
-    assert "dismiss" in answer.lower() or "cancel" in answer.lower(), answer
+    assert any(word in answer.lower() for word in ("dismiss", "cancel", "unanswered")), answer
 
     other_pane = int(command("spawn", "--new-window", "--cwd", str(other), "--", args.soul, "resume", other_key))
-    wait_for("another bound terminal", lambda: any(row["pane_id"] == other_pane and row["session_id"] == other_key
-             for row in json.loads(command("agent", "list", "--json"))))
+    wait_for("another bound terminal", lambda: bound({other_pane: other_key}))
     a.send("fixture-approval")
     a.expect("ask", lambda m: m["ask"]["kind"] == "command")
     command("kill-pane", "--pane-id", str(panes[0]))
@@ -301,4 +337,4 @@ if __name__ == "__main__":
         parser.add_argument(flag, required=True, type=lambda p: str(Path(p).resolve(strict=True)))
     with tempfile.TemporaryDirectory(prefix="soul-native-") as directory, ExitStack() as processes:
         exercise(parser.parse_args(), Path(directory), processes)
-    print("Verified isolated panes, file previews, expired and stale input, stream recovery, structured answers, and orphaned questions and approvals.")
+    print("Verified isolated panes, file previews, expired and stale input, phone commands and picks, /btw answers, stream recovery, structured answers, and orphaned questions and approvals.")

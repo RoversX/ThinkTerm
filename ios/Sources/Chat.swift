@@ -4460,7 +4460,8 @@ private struct FoldView: View {
                         .font(.system(size: 13))
                     Text(filling: fold.label, style: .subheadline)
                         .font(.subheadline)
-                        .lineLimit(1)
+                        .lineLimit(open && fold.icon == "note" ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let added = fold.added, added > 0 {
                         Text("+\(added)").font(.footnote).foregroundStyle(ChatColors.added)
                     }
@@ -4507,6 +4508,8 @@ private func foldSymbol(_ icon: String) -> String {
     case "run": return "terminal"
     case "edit": return "pencil"
     case "group": return "square.stack"
+    // Something other than the person put in the conversation: a report.
+    case "note": return "scroll"
     default: return "wrench.and.screwdriver"
     }
 }

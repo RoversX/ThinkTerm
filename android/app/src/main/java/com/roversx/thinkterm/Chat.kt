@@ -1457,7 +1457,7 @@ private fun FoldView(row: ChatRow.Fold, model: TerminalModel, dark: Boolean, sec
                 symbolsFilled(row.label),
                 fontSize = 14.sp,
                 color = secondary,
-                maxLines = 1,
+                maxLines = if (open.value && row.icon == "note") Int.MAX_VALUE else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
@@ -1588,6 +1588,8 @@ private fun foldIcon(icon: String) = when (icon) {
     "run" -> "terminal"
     "edit" -> "pencil"
     "group" -> "layers"
+    // Something other than the person put in the conversation: a report.
+    "note" -> "scroll-text"
     else -> "wrench"
 }
 

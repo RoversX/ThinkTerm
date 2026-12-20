@@ -23,6 +23,15 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// A gateway that is nowhere, for what is tested without one.
+    #[cfg(test)]
+    pub(super) fn nowhere() -> Self {
+        Self {
+            home: PathBuf::new(),
+            port: 0,
+        }
+    }
+
     pub fn of(target: &Target) -> Result<Self> {
         ensure!(target.mux_socket.is_some(), "missing mux identity");
         let mut endpoint = None;

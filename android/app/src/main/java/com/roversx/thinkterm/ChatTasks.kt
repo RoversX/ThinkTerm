@@ -75,7 +75,7 @@ data class TasksPage(
     val errorHeading: String,
 )
 
-/// `id` "running" or "finished".
+/// `id` "dreamer" (the Live Agent's Dreamer), "running" or "finished".
 data class TaskGroup(val id: String, val label: String, val open: Boolean, val runs: List<TaskRunCard>)
 
 data class TaskRunCard(

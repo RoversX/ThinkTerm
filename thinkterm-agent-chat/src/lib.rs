@@ -60,7 +60,8 @@ pub fn chat_agent(agent_id: &str) -> bool {
 /// conversation ([`Ev::Tasks`], [`Op::Task`]), notes of what the agent
 /// tells as it works ([`NoteKind::Notice`], [`NoteKind::Retrying`],
 /// [`NoteKind::Compacting`]), an ask for more than the agent's sandbox
-/// lets it do ([`AskKind::Access`]; an older client shows no such ask).
+/// lets it do ([`AskKind::Access`]; an older client shows no such ask),
+/// how the Live Agent's Dreamer goes ([`Ev::Dreamer`]).
 pub const PROTOCOL: u32 = 3;
 /// The longest line either side takes in.
 pub const MAX_LINE: usize = 8 << 20;
@@ -270,6 +271,31 @@ pub enum Ev {
         #[serde(default, skip_serializing_if = "is_false")]
         reset: bool,
     },
+    /// How the Dreamer goes, in a chat with Soul's Live Agent: the agent
+    /// that looks around between the person's turns and reports what it
+    /// found. None when it has none (any more).
+    Dreamer { dreamer: Option<Dreamer> },
+}
+
+/// Soul's Dreamer, as the Live Agent's window says it goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dreamer {
+    /// The model it runs on.
+    #[serde(default)]
+    pub model: String,
+    /// When the run under way started (unix seconds); none between runs.
+    #[serde(default)]
+    pub running_since: Option<i64>,
+    /// When it looks next (unix seconds). None while it looks, when it is
+    /// done for the day, and when its next run is due already.
+    #[serde(default)]
+    pub next_at: Option<i64>,
+    /// It ran all the day's runs: the next is tomorrow's.
+    #[serde(default)]
+    pub done_for_today: bool,
+    /// How its last run went: `quiet`, `reported`, `failed`, `stopped`.
+    #[serde(default)]
+    pub last: Option<String>,
 }
 
 /// The most runs either side keeps of a conversation: the newest, a live

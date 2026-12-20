@@ -5,8 +5,9 @@
 
 use crate::markdown::{blocks, Block};
 use crate::{
-    diff, AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, Done, Ev, FileEdit, FileShown, Item, LoadWait, Look,
-    LookKind, ModelChoice, Need, NoteKind, PartKind, Status, TaskAgent, TaskRun,
+    diff, AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo,
+    Done, Dreamer, Ev, FileEdit, FileShown, Item, LoadWait, Look, LookKind, ModelChoice, Need,
+    NoteKind, PartKind, Status, TaskAgent, TaskRun,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -143,7 +144,10 @@ pub struct Chat {
     /// The work the agent runs beside the conversation, as its bridge last
     /// told it ([`Ev::Tasks`]), oldest first.
     tasks: Vec<TaskRun>,
-    /// Counts the changes to `tasks`.
+    /// Soul's Dreamer, in a chat with the Live Agent ([`Ev::Dreamer`]):
+    /// shown with the work beside the conversation.
+    dreamer: Option<Dreamer>,
+    /// Counts the changes to `tasks` and `dreamer`.
     tasks_revision: u64,
 }
 
@@ -426,7 +430,8 @@ pub enum Row {
         id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         earlier_item: Option<String>,
-        /// `think`, `look`, `run`, `edit`, `tool`.
+        /// `think`, `look`, `run`, `edit`, `tool`, or `note`: a report
+        /// something other than the person put in the conversation.
         icon: &'static str,
         label: String,
         /// `running`, `done`, `failed`, `declined`, `stopped`.
@@ -658,7 +663,7 @@ pub struct TasksView {
 
 #[derive(Debug, Serialize)]
 pub struct TaskGroupView {
-    /// `running` or `finished`.
+    /// `dreamer` (the Live Agent's Dreamer), `running` or `finished`.
     pub id: &'static str,
     /// "Running", "Finished 32".
     pub label: String,
@@ -783,7 +788,7 @@ impl Chat {
     }
 
     pub fn event_change(&mut self, ev: Ev) -> ViewChange {
-        if let Ev::Tasks { .. } = ev {
+        if let Ev::Tasks { .. } | Ev::Dreamer { .. } = ev {
             self.apply(ev);
             return ViewChange::Tasks;
         }
@@ -846,6 +851,12 @@ impl Chat {
                 }
                 crate::retain_recent_tasks(&mut self.tasks);
                 self.tasks_revision += 1;
+            }
+            Ev::Dreamer { dreamer } => {
+                if self.dreamer != dreamer {
+                    self.dreamer = dreamer;
+                    self.tasks_revision += 1;
+                }
             }
             Ev::Unconfirmed => self.notify(tr("chat-submission-unconfirmed")),
             Ev::Binding { id, session_key } => {
@@ -2298,7 +2309,22 @@ impl Chat {
                 match note {
                     NoteKind::Compacted => across(tr("chat-note-compacted")),
                     NoteKind::Interrupted => across(tr("chat-note-interrupted")),
-                    NoteKind::Notice => across(text.clone()),
+                    // One of several lines -- a report -- folds under its
+                    // first, which says what it is; the rest opens, as the
+                    // markdown it is.
+                    NoteKind::Notice => match text.trim().split_once('\n') {
+                        Some((first, rest)) if !rest.trim().is_empty() => self.fold(
+                            id,
+                            "note",
+                            note_label(first),
+                            Status::Done,
+                            resting,
+                            self.shown(id, || FoldBody::Text {
+                                blocks: blocks(rest.trim()),
+                            }),
+                        ),
+                        _ => across(text.trim().to_string()),
+                    },
                     NoteKind::Retrying => {
                         // "try tries", and on a line of its own what failed.
                         let (tries, why) = text.split_once('\n').unwrap_or((text.as_str(), ""));
@@ -2453,17 +2479,36 @@ impl Chat {
     }
 
     /// The line that opens the work beside the conversation: none while
-    /// the agent told of none.
+    /// the agent told of none, and of no Dreamer.
     pub fn tasks_line(&self) -> Option<TasksLine> {
+        let dreaming = self
+            .dreamer
+            .as_ref()
+            .is_some_and(|dreamer| dreamer.running_since.is_some());
         if self.tasks.is_empty() {
-            return None;
+            let dreamer = self.dreamer.as_ref()?;
+            let key = if dreaming {
+                "tasks-line-dreamer-looking"
+            } else if dreamer.done_for_today {
+                "tasks-line-dreamer-done"
+            } else {
+                "tasks-line-dreamer-resting"
+            };
+            return Some(TasksLine {
+                label: tr(key),
+                running: usize::from(dreaming),
+                revision: self.tasks_revision,
+            });
         }
         let running = self.tasks.iter().filter(|run| run.is_running()).count();
         let paused = self.tasks.iter().filter(|run| !run.is_final()).count() - running;
         let mut args = FluentArgs::new();
         let key = if running > 0 {
-            args.set("count", running as i64);
+            // The Dreamer looking around counts among what runs.
+            args.set("count", (running + usize::from(dreaming)) as i64);
             "tasks-line-running"
+        } else if dreaming {
+            "tasks-line-dreamer-looking"
         } else if paused > 0 {
             args.set("count", paused as i64);
             "tasks-line-paused"
@@ -2473,7 +2518,7 @@ impl Chat {
         };
         Some(TasksLine {
             label: tr_args(key, &args),
-            running,
+            running: running + usize::from(dreaming),
             revision: self.tasks_revision,
         })
     }
@@ -2504,6 +2549,15 @@ impl Chat {
         running.sort_by_key(|run| std::cmp::Reverse(run.started_at_ms));
         finished.sort_by_key(|run| std::cmp::Reverse(run.finished_at_ms.unwrap_or(run.started_at_ms)));
         let mut groups = Vec::new();
+        // The Live Agent's Dreamer first: it is there all day.
+        if let Some(dreamer) = &self.dreamer {
+            groups.push(TaskGroupView {
+                id: "dreamer",
+                label: tr("tasks-live-agent"),
+                open: true,
+                runs: vec![dreamer_view(dreamer, now)],
+            });
+        }
         if !running.is_empty() {
             groups.push(TaskGroupView {
                 id: "running",
@@ -2522,9 +2576,15 @@ impl Chat {
                 runs: finished.iter().map(|run| task_run_view(run, now)).collect(),
             });
         }
+        // A Dreamer's time to its next run counts down as its run's time
+        // counts up.
+        let dreamer_counts = self
+            .dreamer
+            .as_ref()
+            .is_some_and(|dreamer| dreamer.running_since.is_some() || dreamer.next_at.is_some());
         TasksView {
             title: tr("tasks-title"),
-            live: running.iter().any(|run| run.is_running()),
+            live: running.iter().any(|run| run.is_running()) || dreamer_counts,
             groups,
             empty: tr("tasks-empty"),
             phases_heading: tr("tasks-phases"),
@@ -2560,6 +2620,58 @@ fn task_time(start: Option<i64>, end: Option<i64>) -> String {
     match (start, end) {
         (Some(start), Some(end)) if start > 0 => duration_words(((end - start).max(0) / 1000) as u64),
         _ => String::new(),
+    }
+}
+
+/// Soul's Dreamer as a card of the sheet, at `now` (unix milliseconds):
+/// its model, where a run's kind goes; looking around for so long, or when
+/// it looks next; how its last run went, where a run's agents go.
+fn dreamer_view(dreamer: &Dreamer, now: i64) -> TaskRunView {
+    let now_secs = now / 1000;
+    let (state, state_label, elapsed) = match dreamer.running_since {
+        Some(since) => (
+            "running",
+            tr("tasks-state-running"),
+            task_time(Some(since.saturating_mul(1000)), Some(now)),
+        ),
+        None => {
+            let label = match dreamer.next_at.map(|at| at.saturating_sub(now_secs)) {
+                Some(wait) if wait >= 60 => {
+                    let mut args = FluentArgs::new();
+                    args.set("time", duration_words(wait as u64));
+                    tr_args("tasks-dreamer-next", &args)
+                }
+                _ if dreamer.done_for_today => tr("tasks-dreamer-done"),
+                _ => tr("tasks-dreamer-soon"),
+            };
+            ("waiting", label, String::new())
+        }
+    };
+    let last = match dreamer.last.as_deref() {
+        None => tr("tasks-dreamer-no-run"),
+        Some(word) => {
+            let word = match word {
+                "quiet" | "reported" | "failed" | "stopped" => tr(&format!("tasks-dreamer-{word}")),
+                other => other.to_string(),
+            };
+            let mut args = FluentArgs::new();
+            args.set("outcome", word);
+            tr_args("tasks-dreamer-last", &args)
+        }
+    };
+    TaskRunView {
+        id: "dreamer".into(),
+        name: tr("tasks-dreamer"),
+        state: state.into(),
+        state_label,
+        kind: dreamer.model.clone(),
+        elapsed,
+        agents: last,
+        tokens: None,
+        description: String::new(),
+        result: None,
+        error: None,
+        phases: Vec::new(),
     }
 }
 
@@ -3029,6 +3141,27 @@ fn busy_words() -> Vec<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// A note's first line as the label of its fold: without the marks of a
+/// heading or of bold, at its start or after whom it is from ("Dreamer:
+/// ## Today" is "Dreamer: Today").
+fn note_label(line: &str) -> String {
+    let unmarked = |said: &str| {
+        said.trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches('*')
+            .trim()
+            .to_string()
+    };
+    let line = line.trim();
+    match line.split_once(": ") {
+        Some((from, said)) if !from.is_empty() && !from.contains(char::is_whitespace) => {
+            format!("{from}: {}", unmarked(said))
+        }
+        _ => unmarked(line),
+    }
 }
 
 /// The first line of a command, cut short.
@@ -5096,6 +5229,59 @@ mod tests {
     }
 
     #[test]
+    fn a_note_of_several_lines_folds_under_its_first_and_opens_as_markdown() {
+        let mut chat = Chat::new(1, "soul");
+        let note = |id: &str, text: &str| Item::Note {
+            id: id.into(),
+            note: NoteKind::Notice,
+            text: text.into(),
+        };
+        chat.apply(Ev::History {
+            items: vec![
+                note(
+                    "d",
+                    "Dreamer: ## Since this morning\n\n- The build passed.\n- **Two** notes merge.",
+                ),
+                note("h", "  Hook: formatted 2 files\n"),
+                note("b", "**Heads up**\nThe disk is nearly full."),
+            ],
+            more: false,
+            reset: true,
+        });
+        let rows = chat.view().rows;
+        let shown: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Fold {
+                    id, icon, label, ..
+                } => Some((id.as_str(), *icon, label.as_str())),
+                Row::Note { id, text, .. } => Some((id.as_str(), "across", text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("d", "note", "Dreamer: Since this morning"),
+                ("h", "across", "Hook: formatted 2 files"),
+                ("b", "note", "Heads up"),
+            ]
+        );
+        chat.toggle("d");
+        let view = chat.view();
+        let Some(Row::Fold {
+            body: Some(FoldBody::Text { blocks: laid }),
+            ..
+        }) = view.rows.first()
+        else {
+            panic!("not open: {:?}", view.rows);
+        };
+        assert_eq!(laid, &blocks("- The build passed.\n- **Two** notes merge."));
+        assert_eq!(note_label("Note:"), "Note:");
+        assert_eq!(note_label("Two words: # kept"), "Two words: # kept");
+    }
+
+    #[test]
     fn a_file_shown_is_laid_out_once() {
         let mut chat = Chat::new(1, "codex");
         let text = "fn main() {\n    \"hi\"\n}\n";
@@ -5315,6 +5501,138 @@ mod tests {
         chat.event_change(Ev::Tasks { runs: vec![], reset: true });
         assert!(chat.tasks_line().is_none());
         assert!(chat.tasks_view_at(start).groups.is_empty());
+    }
+
+    #[test]
+    fn the_dreamer_shows_on_the_tasks_line_and_first_in_the_sheet() {
+        let mut chat = Chat::new(1, "soul");
+        let start = 1_764_000_000_000;
+        let now = start / 1000;
+        let resting = Dreamer {
+            model: "glm-5".into(),
+            next_at: Some(now + 25 * 60),
+            last: Some("quiet".into()),
+            ..Dreamer::default()
+        };
+        let revision = chat.tasks_revision();
+        assert_eq!(
+            chat.event_change(Ev::Dreamer {
+                dreamer: Some(resting.clone())
+            }),
+            ViewChange::Tasks
+        );
+        assert_ne!(chat.tasks_revision(), revision);
+        let line = chat.tasks_line().unwrap();
+        assert_eq!(
+            (line.label.as_str(), line.running),
+            ("Dreamer is resting", 0)
+        );
+        let view = chat.tasks_view_at(start);
+        assert!(view.live, "its time to the next run counts down");
+        assert_eq!(
+            view.groups.iter().map(|g| g.id).collect::<Vec<_>>(),
+            ["dreamer"]
+        );
+        let card = &view.groups[0].runs[0];
+        assert_eq!(
+            (card.name.as_str(), card.kind.as_str(), card.state.as_str()),
+            ("Dreamer", "glm-5", "waiting")
+        );
+        let mut args = FluentArgs::new();
+        args.set("time", duration_words(25 * 60));
+        assert_eq!(card.state_label, tr_args("tasks-dreamer-next", &args));
+        assert_eq!(card.agents, "Last run: nothing new");
+        // The same again changes nothing.
+        let revision = chat.tasks_revision();
+        chat.event_change(Ev::Dreamer {
+            dreamer: Some(resting.clone()),
+        });
+        assert_eq!(chat.tasks_revision(), revision);
+
+        // Looking around, beside a workflow that ended: the line says so.
+        let looking = Dreamer {
+            running_since: Some(now - 90),
+            next_at: None,
+            ..resting.clone()
+        };
+        chat.event_change(Ev::Dreamer {
+            dreamer: Some(looking),
+        });
+        chat.event_change(Ev::Tasks {
+            runs: vec![task_run(
+                "wf_done",
+                "completed",
+                start - 10_000_000,
+                Vec::new(),
+            )],
+            reset: true,
+        });
+        let line = chat.tasks_line().unwrap();
+        assert_eq!(
+            (line.label.as_str(), line.running),
+            ("Dreamer is looking around", 1)
+        );
+        let view = chat.tasks_view_at(start);
+        assert_eq!(
+            view.groups.iter().map(|g| g.id).collect::<Vec<_>>(),
+            ["dreamer", "finished"]
+        );
+        let card = &view.groups[0].runs[0];
+        assert_eq!(
+            (card.state.as_str(), card.elapsed.clone()),
+            ("running", duration_words(90))
+        );
+        // Beside a workflow at work: both are counted, in words too.
+        chat.event_change(Ev::Tasks {
+            runs: vec![task_run("wf_live", "running", start - 60_000, Vec::new())],
+            reset: true,
+        });
+        let line = chat.tasks_line().unwrap();
+        let mut args = FluentArgs::new();
+        args.set("count", 2);
+        assert_eq!(
+            (line.label, line.running),
+            (tr_args("tasks-line-running", &args), 2)
+        );
+
+        // Done for the day, its first run not had: as said; due already.
+        let done = Dreamer {
+            done_for_today: true,
+            next_at: None,
+            last: None,
+            ..resting.clone()
+        };
+        chat.event_change(Ev::Dreamer {
+            dreamer: Some(done),
+        });
+        let card = chat.tasks_view_at(start).groups.remove(0).runs.remove(0);
+        assert_eq!(
+            (card.state_label.as_str(), card.agents.as_str()),
+            ("Done for today", "No run yet")
+        );
+        // A time no clock has, as a window may say it: soon, not a panic.
+        let odd = Dreamer {
+            next_at: Some(i64::MIN),
+            ..resting.clone()
+        };
+        chat.event_change(Ev::Dreamer { dreamer: Some(odd) });
+        let card = chat.tasks_view_at(start).groups.remove(0).runs.remove(0);
+        assert_eq!(card.state_label, "Next run soon");
+        let due = Dreamer {
+            next_at: Some(now - 5),
+            ..resting
+        };
+        chat.event_change(Ev::Dreamer { dreamer: Some(due) });
+        let card = chat.tasks_view_at(start).groups.remove(0).runs.remove(0);
+        assert_eq!(card.state_label, "Next run soon");
+
+        // Gone: the line goes with the workflows.
+        chat.event_change(Ev::Dreamer { dreamer: None });
+        chat.event_change(Ev::Tasks {
+            runs: vec![],
+            reset: true,
+        });
+        assert!(chat.tasks_line().is_none());
     }
 
     #[test]

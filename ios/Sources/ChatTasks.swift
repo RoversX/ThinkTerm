@@ -42,7 +42,8 @@ struct TasksPage: Decodable {
     var revision: UInt64
 }
 
-/// "running" or "finished". Not `TaskGroup`: that is Swift's own.
+/// "dreamer" (the Live Agent's Dreamer), "running" or "finished". Not
+/// `TaskGroup`: that is Swift's own.
 struct TaskRunGroup: Decodable, Identifiable {
     var id: String
     var label: String
