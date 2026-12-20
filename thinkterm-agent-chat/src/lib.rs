@@ -61,7 +61,8 @@ pub fn chat_agent(agent_id: &str) -> bool {
 /// tells as it works ([`NoteKind::Notice`], [`NoteKind::Retrying`],
 /// [`NoteKind::Compacting`]), an ask for more than the agent's sandbox
 /// lets it do ([`AskKind::Access`]; an older client shows no such ask),
-/// how the Live Agent's Dreamer goes ([`Ev::Dreamer`]).
+/// how the Live Agent's Dreamer goes ([`Ev::Dreamer`]), which of the
+/// agent's conversations a channel follows ([`Ev::Conversation`]).
 pub const PROTOCOL: u32 = 3;
 /// The longest line either side takes in.
 pub const MAX_LINE: usize = 8 << 20;
@@ -138,6 +139,15 @@ pub enum Ev {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_key: Option<String>,
     },
+    /// The conversation this channel follows, where the agent names one
+    /// (Codex's thread: `codex:<thread id>`), told before [`Ev::Hello`];
+    /// empty when the one it followed went (its terminal left, or the
+    /// thread closed), and the channel ends next. A client keeps what was
+    /// not sent per conversation, and takes one it did not follow before
+    /// as another. Unlike [`Ev::Binding`] it clears nothing in a client
+    /// that does not know it: an older phone, which would wipe what was
+    /// typed and not sent yet.
+    Conversation { id: String },
     /// Completion of a specific native composer submission.
     Submission { request: String, accepted: bool },
     /// The terminal accepted an offer but its final outcome is unavailable.

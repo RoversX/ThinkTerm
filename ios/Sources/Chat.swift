@@ -1471,7 +1471,7 @@ struct ChatPage: View {
                     model: model,
                     pane: feed.with?.pane ?? -1,
                     binding: chat?.binding,
-                    sessionKey: chat?.session_key,
+                    draft: model.chatDraft,
                     placeholder: chat?.placeholder ?? "",
                     canSend: chat?.can_send == true && !feed.submitting,
                     // Not while what was said is on its way: the field
@@ -1490,7 +1490,7 @@ struct ChatPage: View {
                     onSent: followLatest
                 )
                 .equatable()
-                .id("\(feed.with?.pane ?? -1)/\(chat?.session_key ?? chat?.binding ?? "")")
+                .id(ObjectIdentifier(model.chatDraft))
             }
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { footBottom = $0 }
             .animation(.snappy(duration: 0.24), value: chat?.ask?.id)
@@ -1926,8 +1926,7 @@ private struct ChatComposer: View, Equatable {
     let model: TerminalModel
     let pane: Int
     let binding: String?
-    let sessionKey: String?
-    private var draftKey: String { "\(pane)/\(sessionKey ?? binding ?? "")" }
+    @ObservedObject var draft: TerminalModel.ChatDraft
     let placeholder: String
     let canSend: Bool
     let canStop: Bool
@@ -1947,11 +1946,14 @@ private struct ChatComposer: View, Equatable {
     /// Something was said: the chat follows what comes of it.
     let onSent: () -> Void
 
-    @State private var text = ""
-    /// What came back as perhaps sent already (`TerminalModel.chatMaybeSent`):
-    /// said over the field while it is still there, so as not to be sent
-    /// twice unawares.
-    @State private var maybeSent: String?
+    private var text: String {
+        get { draft.text }
+        nonmutating set { draft.text = newValue }
+    }
+    private var maybeSent: String? {
+        get { draft.maybeSent }
+        nonmutating set { draft.maybeSent = newValue }
+    }
     @State private var pickingPhotos = false
     /// The models' sheet is up.
     @State private var pickingModel = false
@@ -1975,7 +1977,7 @@ private struct ChatComposer: View, Equatable {
     @State private var rowsHeight: CGFloat = 0
 
     static func == (a: ChatComposer, b: ChatComposer) -> Bool {
-        a.model === b.model && a.pane == b.pane && a.binding == b.binding && a.sessionKey == b.sessionKey && a.placeholder == b.placeholder && a.canSend == b.canSend && a.canStop == b.canStop
+        a.model === b.model && a.pane == b.pane && a.binding == b.binding && a.draft === b.draft && a.placeholder == b.placeholder && a.canSend == b.canSend && a.canStop == b.canStop
             && a.canAttach == b.canAttach && a.menu == b.menu && a.commands == b.commands && a.files == b.files
             && a.notice == b.notice && a.out == b.out && a.room == b.room
     }
@@ -2016,14 +2018,9 @@ private struct ChatComposer: View, Equatable {
 
     var body: some View {
         field
-            .onAppear {
-                if text.isEmpty { text = model.chatDrafts[draftKey] ?? "" }
-                maybeSent = model.chatMaybeSent[draftKey]
-            }
             .onAppear { KeyboardReturn.watch() }
             .onChange(of: text) { was, now in
                 guard now == text else { return }
-                model.chatDrafts[draftKey] = now.isEmpty ? nil : now
                 // Return on a keyboard sends, as on the desktop; Shift+Return
                 // breaks the line. The field has put the line break in by
                 // now: if the keyboard's Return put it there, it comes out
@@ -2050,7 +2047,7 @@ private struct ChatComposer: View, Equatable {
             }
             .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 guard case .success(let urls) = result else { return }
-                guard model.chatWith?.pane == pane, model.chatFeed.chat?.binding == binding else { return }
+                guard model.chatWith?.pane == pane, model.chatDraft === draft else { return }
                 for url in urls { model.chatAttach(copying: url) }
             }
     }
@@ -2232,13 +2229,10 @@ private struct ChatComposer: View, Equatable {
         return canSend && !waiting && (!blank || ready)
     }
 
-    /// Move the draft out of both the field and its saved copy before
-    /// submitting. The receipt may arrive after another draft was typed.
+    /// A refusal restores the text to this draft even if the editor has changed.
     private func takeDraft() -> String {
         setOut(false)
         let original = text
-        model.chatUnsent[draftKey] = original
-        model.chatDrafts.removeValue(forKey: draftKey)
         forgetMaybeSent()
         if !original.isEmpty {
             // Keep the same first responder and its keyboard throughout.
@@ -2250,9 +2244,10 @@ private struct ChatComposer: View, Equatable {
     }
 
     private func send() {
+        guard model.chatDraft === draft, model.chatWith?.pane == pane else { return }
         let original = takeDraft()
         model.chatSend(original.trimmingCharacters(in: .whitespacesAndNewlines), binding: binding) {
-            sentDraft(original)
+            sentDraft()
         } refused: { maybe in
             putBack(original, maybeSent: maybe)
         }
@@ -2260,11 +2255,9 @@ private struct ChatComposer: View, Equatable {
 
     private func forgetMaybeSent() {
         maybeSent = nil
-        model.chatMaybeSent.removeValue(forKey: draftKey)
     }
 
-    private func sentDraft(_ original: String) {
-        if model.chatUnsent[draftKey] == original { model.chatUnsent.removeValue(forKey: draftKey) }
+    private func sentDraft() {
         onSent()
         sent += 1
     }
@@ -2273,10 +2266,8 @@ private struct ChatComposer: View, Equatable {
     /// has been typed there since, and in the chat's draft should the
     /// field be gone meanwhile (a field there now takes it from the field).
     private func putBack(_ original: String, maybeSent maybe: Bool) {
-        if model.chatUnsent[draftKey] == original { model.chatUnsent.removeValue(forKey: draftKey) }
         guard !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if maybe {
-            model.chatMaybeSent[draftKey] = original
             maybeSent = original
         }
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2284,12 +2275,6 @@ private struct ChatComposer: View, Equatable {
             text = original
         } else if text != original {
             text = original + "\n" + text
-        }
-        let kept = model.chatDrafts[draftKey] ?? ""
-        if kept.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            model.chatDrafts[draftKey] = original
-        } else if kept != original {
-            model.chatDrafts[draftKey] = original + "\n" + kept
         }
     }
 
@@ -2331,13 +2316,14 @@ private struct ChatComposer: View, Equatable {
     /// A command picked: one that runs as it is goes now, as typed; one
     /// followed by more is put in the field for it.
     private func pick(_ command: ChatCommand, from: String.Index) {
+        guard model.chatDraft === draft, model.chatWith?.pane == pane else { return }
         if command.args == nil && from == text.startIndex {
             // Not while something said is on its way: it would be refused
             // at once, and the field put back over the one on its way.
             guard canSend else { return }
             let original = takeDraft()
             model.chatCommand(command.name, binding: binding) {
-                sentDraft(original)
+                sentDraft()
             } refused: { maybe in
                 putBack(original, maybeSent: maybe)
             }
@@ -2429,7 +2415,7 @@ private struct ChatComposer: View, Equatable {
             let named = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             let name = KeyBar.stamped("Photo", KeyBar.pictureExtension(data, else: named))
             await MainActor.run {
-                guard model.chatWith?.pane == pane, model.chatFeed.chat?.binding == binding else { return }
+                guard model.chatWith?.pane == pane, model.chatDraft === draft else { return }
                 model.chatAttach(name: name, data: data, image: true)
             }
         }

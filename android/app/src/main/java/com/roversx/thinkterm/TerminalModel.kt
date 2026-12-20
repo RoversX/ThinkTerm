@@ -599,7 +599,7 @@ class TerminalModel(
         val h = host
         if (draftsOf != h.id) {
             chatDrafts.clear()
-            chatMaybeSent.clear()
+            chatDraft = ChatDraft()
             for (files in draftFiles.values) for (file in files) chatDetach(file)
             draftFiles.clear()
             draftsOf = h.id
@@ -1234,7 +1234,7 @@ class TerminalModel(
     /// Show the agent in `pane` as a chat, in place of one on show.
     fun openChat(pane: Int, agent: String, place: String, thread: String? = null) {
         // Files picked for another chat are not for this one.
-        if (chatWith?.let { it.pane != pane || it.agent != agent || agent == "soul" } == true) {
+        if (chatWith?.let { it.pane != pane || it.agent != agent || agent == "soul" || agent == "codex" } == true) {
             parkChatFiles(chat)
         }
         if (!chatHolds) {
@@ -1256,6 +1256,7 @@ class TerminalModel(
         chatRevision = 0
         snapshotRequested = false
         chatWith = ChatTarget(pane, agent, place.ifEmpty { agent }, thread)
+        chatDraft = chatDrafts.getOrPut(draftKey(null)) { ChatDraft() }
         core.chatSubscribe(pane.toUInt(), agent, chatSubscription.toULong())
     }
 
@@ -1313,13 +1314,42 @@ class TerminalModel(
     /// What goes with what is said next.
     val chatFiles = mutableStateListOf<ChatFile>()
 
-    /// What was typed in each pane's chat and not sent: there again when
-    /// the chat is. A pane's number is its host's: another host's drafts
-    /// are let go.
-    val chatDrafts = mutableStateMapOf<String, String>()
-    /// What was said in each chat and went unanswered, by the same key:
-    /// perhaps sent already, as said over the field while it holds it.
-    val chatMaybeSent = mutableStateMapOf<String, String>()
+    /// The composer and any outstanding receipt keep the same draft when
+    /// Codex first names its thread. A replacement thread gets its own.
+    class ChatDraft {
+        var text by mutableStateOf("")
+        var maybeSent by mutableStateOf<String?>(null)
+    }
+    private val chatDrafts = HashMap<String, ChatDraft>()
+    var chatDraft by mutableStateOf(ChatDraft())
+        private set
+
+    private fun draftKey(view: ChatView?): String {
+        val target = requireNotNull(chatWith)
+        return "${target.pane}/${target.agent}/${view?.sessionKey ?: view?.binding.orEmpty()}"
+    }
+
+    private fun updateDraft(next: ChatView) {
+        val previous = chat
+        if (previous?.binding == next.binding && previous?.sessionKey == next.sessionKey) return
+        val key = draftKey(next)
+        val first = chatWith?.agent == "codex" && previous?.binding == null && !next.binding.isNullOrEmpty()
+        if (first) {
+            chatDrafts.remove(draftKey(previous))
+            val saved = chatDrafts.put(key, chatDraft)
+            if (saved != null && saved !== chatDraft) {
+                chatDraft.text = listOf(saved.text, chatDraft.text).filter { it.isNotEmpty() }.joinToString("\n")
+                chatDraft.maybeSent = saved.maybeSent ?: chatDraft.maybeSent
+            }
+        } else {
+            if (previous?.sessionKey != next.sessionKey) parkChatFiles(previous)
+            chatDraft = chatDrafts.getOrPut(key) { ChatDraft() }
+        }
+        if (previous?.sessionKey != next.sessionKey) {
+            fileDraftKey(next)?.let { chatFiles.addAll(draftFiles.remove(it).orEmpty()) }
+        }
+    }
+
     private val draftFiles = HashMap<String, List<ChatFile>>()
     private class ChatSubmission(val id: String, val accepted: () -> Unit, val refused: (Boolean) -> Unit)
     private var pendingChatSubmission: ChatSubmission? = null
@@ -1407,8 +1437,8 @@ class TerminalModel(
     /// picture -- in the host's uploads folder, to go with what is said
     /// next. `write` fills the app's own copy, off the main thread.
     fun chatAttach(name: String, image: Boolean, write: (File) -> Unit) {
-        val pane = chatWith?.pane ?: return
-        val binding = chat?.binding
+        val draft = chatDraft
+        val subscription = chatSubscription
         val clean = name.ifEmpty { "file" }.replace('/', '_')
         val id = core.uploadBegin()
         copier.execute {
@@ -1422,7 +1452,7 @@ class TerminalModel(
             }.getOrDefault(false)
             val preview = if (made && image) runCatching { pictureOf(file, 360) }.getOrNull() else null
             main.post {
-                if (chatWith?.pane != pane || chat?.binding != binding) {
+                if (chatWith == null || chatSubscription != subscription || chatDraft !== draft) {
                     folder.deleteRecursively()
                     core.cancelUpload(id)
                 } else if (!made) {
@@ -1515,12 +1545,12 @@ class TerminalModel(
 
     private fun submitChat(text: String, binding: String?, attachments: List<ChatAttachment>, refused: (Boolean) -> Unit, accepted: () -> Unit) {
         if (binding != chat?.binding) return refused(false)
-        if (binding != null && chat?.sessionKey != null) {
+        if (chatWith?.agent == "codex" || (binding != null && chat?.sessionKey != null)) {
             if (pendingChatSubmission != null) return refused(false)
             val request = java.util.UUID.randomUUID().toString()
             pendingChatSubmission = ChatSubmission(request, accepted, refused)
             chatSubmitting = true
-            if (!core.chatSubmit(request, binding, text, attachments)) {
+            if (!core.chatSubmit(request, chatSubscription.toULong(), binding, text, attachments)) {
                 pendingChatSubmission = null
                 chatSubmitting = false
                 refused(false)
@@ -2004,10 +2034,7 @@ class TerminalModel(
                             chatFileAsked.clear()
                             chatFileOpen = null
                         }
-                        if (chat?.sessionKey != parsed.sessionKey) {
-                            parkChatFiles(chat)
-                            fileDraftKey(parsed)?.let { chatFiles.addAll(draftFiles.remove(it).orEmpty()) }
-                        }
+                        updateDraft(parsed)
                         chat = parsed
                         chatRevision = snapshot.revision
                     }

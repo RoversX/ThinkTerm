@@ -284,6 +284,16 @@ pub fn run(
     }
 }
 
+/// A process that has exited may still be waiting for its parent to reap it.
+fn alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 checks without sending. EPERM means the process is there.
+    let sent = unsafe { libc::kill(raw, 0) };
+    (sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)) && !has_ended(pid)
+}
+
 /// Unix seconds now.
 pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()

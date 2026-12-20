@@ -13,7 +13,7 @@
 //! running already takes it in on `/reload-plugins`.
 
 use super::opencode::{brief, capped, file_edit, look, questions_of, shown};
-use super::{environ_of, has_ended, head, is_mine, read_ops, started_at, same_path, split_history, tail, AgentHere, Input, Out, PaneControl, Target};
+use super::{alive, environ_of, head, is_mine, read_ops, started_at, same_path, split_history, tail, AgentHere, Input, Out, PaneControl, Target};
 use crate::{
     AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, ContextPart, Done, Ev, Item, LookKind,
     ModelChoice, Need, NoteKind, Op, PartKind, Question, QuestionOption, Status, UsageLimit, PROTOCOL,
@@ -375,17 +375,6 @@ fn pane_says(
         return environ.split(|&b| b == 0).any(|var| var == want.as_bytes());
     }
     mine != Some(false) && started.is_none_or(|started| started <= noted + START_SLACK)
-}
-
-/// Whether process `pid` runs: is there, and has not ended (one ended and
-/// not reaped yet is there still).
-fn alive(pid: u32) -> bool {
-    let Ok(raw) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // Signal 0 checks without sending; EPERM is a process that is there.
-    let sent = unsafe { libc::kill(raw, 0) };
-    (sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)) && !has_ended(pid)
 }
 
 pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out, pane: Option<Box<dyn PaneControl>>) -> Result<()> {

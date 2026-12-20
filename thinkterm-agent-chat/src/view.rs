@@ -187,17 +187,29 @@ pub struct PendingSends {
 impl PendingSends {
     pub fn into_chat(self, pane: u32) -> Chat {
         let mut chat = Chat::new(pane, &self.agent);
+        self.restore(&mut chat);
+        chat
+    }
+
+    /// Restore before the greeting. The person may already have typed
+    /// messages while the bridge was finding the thread.
+    pub fn restore(self, chat: &mut Chat) {
         chat.protocol = self.protocol;
         chat.binding = self.binding;
         chat.session_key = self.session_key;
-        chat.sent_count = self.sent_count;
+        chat.sent_count = chat.sent_count.max(self.sent_count);
         chat.evicted_user_ids = self.previous_user_ids;
-        for (out, time, how) in self.rows {
+        let early = std::mem::take(&mut chat.outgoing);
+        for (mut out, time, how) in self.rows {
+            if !early.is_empty() {
+                chat.sent_count += 1;
+                out.id = format!("outgoing-{}", chat.sent_count);
+            }
             if let Some(time) = time { chat.times.insert(out.id.clone(), time); }
             if let Some(how) = how { chat.mid_turn.insert(out.id.clone(), how); }
             chat.outgoing.push(out);
         }
-        chat
+        chat.outgoing.extend(early);
     }
 }
 
@@ -866,6 +878,22 @@ impl Chat {
                 }
                 self.session_key = session_key;
             }
+            Ev::Conversation { id } => {
+                if self.binding.as_ref() != Some(&id) {
+                    // Another conversation than the one followed, or none
+                    // ("": it went): nothing of that one's is this one's. A
+                    // chat that followed none yet (just opened, or kept from
+                    // a bridge that could not name it) keeps what it holds:
+                    // typed while the channel opened, or not sent before.
+                    if self.binding.is_some() {
+                        *self = Self::new(self.pane, &self.agent);
+                    }
+                    self.binding = Some(id);
+                }
+                // Set this after the reset. Native composers park attachments
+                // by session_key, and a closed channel owns no draft.
+                self.session_key = self.binding.clone().filter(|id| !id.is_empty());
+            }
             Ev::Hello {
                 agent,
                 title,
@@ -1357,9 +1385,9 @@ impl Chat {
                 ("connecting", tr_args(key, &args))
             }
             (None, None) => ("connecting", tr("chat-connecting")),
-            // Greeted, what was said before not come yet: on its way still,
-            // not a chat with nothing in it.
-            (None, Some(_)) if !self.history_seen => (
+            // Wait for the first history on this channel. Older bridges can
+            // repeat the greeting just to update the title, with no replay.
+            (None, Some(_)) if !self.history_loaded => (
                 "connecting",
                 tr(if self.items.is_empty() { "chat-connecting" } else { "chat-reconnecting" }),
             ),
@@ -1449,7 +1477,9 @@ impl Chat {
             pane: self.pane,
             binding: self.binding.clone(),
             session_key: self.session_key.clone(),
-            can_send: self.problem.is_none() && (self.agent != "soul" || (self.binding.is_some() && self.connected())),
+            can_send: self.problem.is_none()
+                && self.binding.as_deref() != Some("")
+                && (self.agent != "soul" || (self.binding.is_some() && self.connected())),
             can_stop: self.problem.is_none() && self.state == Some(AgentState::Working),
             can_attach: self.problem.is_none() && self.protocol >= 2,
             commands: self.command_views(),
@@ -3491,6 +3521,30 @@ mod tests {
     }
 
     #[test]
+    fn a_named_conversation_keeps_what_was_typed_before_it_and_drops_another_ones() {
+        let mut chat = Chat::new(2, "codex");
+        let shown = |chat: &Chat| serde_json::to_string(&chat.view().rows).unwrap();
+        // Typed while the channel opened: kept when the conversation is named.
+        let early = chat.sending("typed while it opened", &[]).unwrap();
+        chat.hold(&early);
+        chat.apply(Ev::Conversation { id: "codex:a".into() });
+        assert_eq!(chat.view().binding.as_deref(), Some("codex:a"));
+        assert_eq!(chat.view().session_key.as_deref(), Some("codex:a"));
+        assert!(shown(&chat).contains("typed while it opened"));
+        // Another conversation, or none: nothing of the one before stays.
+        for next in ["codex:b", ""] {
+            chat.apply(Ev::History { items: vec![Item::Text { id: "one".into(), text: "first".into() }], more: false, reset: true });
+            let id = chat.sending("for the one before", &[]).unwrap();
+            chat.hold(&id);
+            assert!(shown(&chat).contains("for the one before"));
+            chat.apply(Ev::Conversation { id: next.into() });
+            assert!(chat.view().rows.is_empty());
+            assert_eq!(chat.view().binding.as_deref(), Some(next));
+            assert_eq!(chat.view().session_key.as_deref(), (!next.is_empty()).then_some(next));
+        }
+    }
+
+    #[test]
     fn looks_fold_together_and_running_work_stops_with_the_agent() {
         let mut chat = Chat::new(1, "codex");
         chat.apply(Ev::Hello {
@@ -3782,16 +3836,27 @@ mod tests {
         chat.apply(hello(Some("Fix login"), true));
         assert_eq!(chat.view().title, "Fix login");
         assert!(chat.view().guessed.is_some());
-        // Renamed: said again, not guessed; the guess stands.
+        chat.apply(Ev::History {
+            items: vec![Item::Text { id: "a".into(), text: "hi".into() }],
+            more: false,
+            reset: true,
+        });
+        // Older Codex bridges repeat the greeting on rename without replaying history.
         chat.apply(hello(Some("Login"), false));
-        assert_eq!(chat.view().title, "Login");
-        assert!(chat.view().guessed.is_some());
-        // A new conversation has no name.
+        let view = chat.view();
+        assert_eq!(view.title, "Login");
+        assert!(view.guessed.is_some());
+        assert_eq!(view.state, "idle");
+        assert_eq!(view.busy, None);
+        chat.apply(Ev::State { state: AgentState::Working, since: Some(7) });
         chat.apply(hello(None, false));
-        assert_eq!(chat.view().title, "");
+        let view = chat.view();
+        assert_eq!(view.title, "");
+        assert_eq!((view.state, view.since), ("working", Some(7)));
         chat.reconnecting();
         chat.apply(hello(None, false));
         assert!(chat.view().guessed.is_none());
+        assert_eq!(chat.view().state_label, tr("chat-reconnecting"));
     }
 
     #[test]

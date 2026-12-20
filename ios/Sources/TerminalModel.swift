@@ -547,8 +547,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
         if draftsOf != host.id {
             chatDrafts = [:]
-            chatUnsent = [:]
-            chatMaybeSent = [:]
+            chatDraft = ChatDraft()
             for files in draftFiles.values { for file in files { chatDetach(file) } }
             draftFiles.removeAll()
             draftsOf = host.id
@@ -1194,12 +1193,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                     self.chatFileAsked = [:]
                     self.chatShownKept = []
                 }
-                if previous?.session_key != snapshot.value.session_key {
-                    self.parkChatFiles(previous)
-                    if let key = self.fileDraftKey(snapshot.value) {
-                        self.chatFiles = self.draftFiles.removeValue(forKey: key) ?? []
-                    }
-                }
+                self.updateDraft(previous, snapshot.value)
                 self.chatFeed.snapshot = snapshot
                 PerformanceHistory.shared.chatApplied(previous: previous, next: snapshot.value, reply: false)
             }
@@ -1590,7 +1584,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Show the agent in `pane` as a chat, in place of one on show.
     func openChat(pane: Int, agent: String, place: String, thread: String? = nil) {
         // Files picked for another chat are not for this one.
-        if let shown = chatWith, shown.pane != pane || shown.agent != agent || agent == "soul" {
+        if let shown = chatWith, shown.pane != pane || shown.agent != agent || agent == "soul" || agent == "codex" {
             parkChatFiles(chatFeed.chat)
         }
         chatHolds = true
@@ -1608,6 +1602,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         chatFileAsked = [:]
         chatShownKept = []
         chatWith = ChatTarget(pane: pane, agent: agent, place: place, thread: thread)
+        chatDraft = draft(for: draftKey(nil))
         core.chatSubscribe(pane: UInt32(pane), agent: agent, subscription: chatSubscription)
         // Its rows go unread under the chat (`applyScreenWanted`). It
         // keeps the keyboard: giving it up would resize the terminal (and
@@ -1696,17 +1691,45 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// rows name them by: each comes once ("chat_picture").
     @Published private(set) var chatThumbs: [String: UIImage] = [:] { didSet { chatFeed.thumbs = chatThumbs } }
     private var chatFilesTimer: Timer?
-    /// What was typed in each pane's chat and not sent: there again when
-    /// the chat is. A pane's number is its host's: another host's drafts
-    /// are let go.
-    var chatDrafts: [String: String] = [:]
-    /// What was said in each chat and is not taken yet, by the same key:
-    /// out of the field and the draft (a field drawn again meanwhile must
-    /// not offer it to be sent twice), until it is taken or comes back.
-    var chatUnsent: [String: String] = [:]
-    /// What came back to each chat's field as perhaps sent already, by the
-    /// same key: said over the field while it holds it.
-    var chatMaybeSent: [String: String] = [:]
+    /// The editor and any pending receipt refer to the same draft through
+    /// discovery. Another conversation gets its own object.
+    final class ChatDraft: ObservableObject {
+        @Published var text = ""
+        @Published var maybeSent: String?
+    }
+    private var chatDrafts: [String: ChatDraft] = [:]
+    private(set) var chatDraft = ChatDraft()
+
+    private func draftKey(_ chat: ChatState?) -> String {
+        "\(chatWith?.pane ?? -1)/\(chatWith?.agent ?? "")/\(chat?.session_key ?? chat?.binding ?? "")"
+    }
+
+    private func draft(for key: String) -> ChatDraft {
+        if let saved = chatDrafts[key] { return saved }
+        let new = ChatDraft()
+        chatDrafts[key] = new
+        return new
+    }
+
+    private func updateDraft(_ previous: ChatState?, _ next: ChatState) {
+        guard previous?.binding != next.binding || previous?.session_key != next.session_key else { return }
+        let key = draftKey(next)
+        let first = chatWith?.agent == "codex" && previous?.binding == nil && next.binding?.isEmpty == false
+        if first {
+            chatDrafts.removeValue(forKey: draftKey(previous))
+            if let saved = chatDrafts.updateValue(chatDraft, forKey: key), saved !== chatDraft {
+                chatDraft.text = [saved.text, chatDraft.text].filter { !$0.isEmpty }.joined(separator: "\n")
+                chatDraft.maybeSent = saved.maybeSent ?? chatDraft.maybeSent
+            }
+        } else {
+            if previous?.session_key != next.session_key { parkChatFiles(previous) }
+            chatDraft = draft(for: key)
+        }
+        if previous?.session_key != next.session_key, let key = fileDraftKey(next) {
+            chatFiles += draftFiles.removeValue(forKey: key) ?? []
+        }
+    }
+
     private var draftFiles: [String: [ChatFile]] = [:]
     private struct ChatSubmissionReceipt: Decodable {
         let request: String
@@ -1760,6 +1783,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The same for a file elsewhere (the Files app's), copied as a
     /// coordinated read, off the main thread.
     func chatAttach(copying url: URL) {
+        let draft = chatDraft
+        let subscription = chatSubscription
         let name = url.lastPathComponent
         let id = core.uploadBegin()
         guard let file = Self.chatFile(named: name) else {
@@ -1775,10 +1800,15 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             }
             if scoped { url.stopAccessingSecurityScopedResource() }
             DispatchQueue.main.async {
-                guard let self, copied else {
+                guard let self, self.chatWith != nil, self.chatSubscription == subscription, self.chatDraft === draft else {
                     try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
                     self?.core.cancelUpload(id: id)
-                    self?.note(tr("upload.unread", name))
+                    return
+                }
+                guard copied else {
+                    try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                    self.core.cancelUpload(id: id)
+                    self.note(tr("upload.unread", name))
                     return
                 }
                 let kind = file.pathExtension.lowercased()
@@ -1914,12 +1944,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     private func submitChat(_ text: String, binding: String?, attachments: [ChatAttachment], refused: @escaping (Bool) -> Void, accepted: @escaping () -> Void) {
         guard binding == chatFeed.chat?.binding else { return refused(false) }
-        if let binding, chatFeed.chat?.session_key != nil {
+        if chatWith?.agent == "codex" || (binding != nil && chatFeed.chat?.session_key != nil) {
             guard pendingChatSubmission == nil else { return refused(false) }
             let id = UUID().uuidString
             pendingChatSubmission = (id, accepted, refused)
             chatFeed.submitting = true
-            if !core.chatSubmit(request: id, binding: binding, text: text, attachments: attachments) {
+            if !core.chatSubmit(request: id, subscription: chatSubscription, binding: binding, text: text, attachments: attachments) {
                 pendingChatSubmission = nil
                 chatFeed.submitting = false
                 refused(false)

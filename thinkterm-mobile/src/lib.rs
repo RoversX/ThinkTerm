@@ -1075,10 +1075,26 @@ impl Core {
         let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Send { text, attachments }));
     }
 
-    /// An acknowledged Soul submission. The matching chat_submission event
-    /// releases the draft after the host accepts it.
-    pub fn chat_submit(&self, request: String, binding: String, text: String, attachments: Vec<ChatAttachment>) -> bool {
-        self.tx.send(core::Cmd::ChatSubmit { request, binding, text, attachments: chat_attachments(attachments) }).is_ok()
+    /// The matching chat_submission event releases the draft once Codex's
+    /// local queue or Soul's host accepts it. A missing binding is valid
+    /// only while the same subscription is still discovering its thread.
+    pub fn chat_submit(
+        &self,
+        request: String,
+        subscription: u64,
+        binding: Option<String>,
+        text: String,
+        attachments: Vec<ChatAttachment>,
+    ) -> bool {
+        self.tx
+            .send(core::Cmd::ChatSubmit {
+                request,
+                subscription,
+                binding,
+                text,
+                attachments: chat_attachments(attachments),
+            })
+            .is_ok()
     }
 
     /// Talk to another model (an id of the view's `model.models`), or

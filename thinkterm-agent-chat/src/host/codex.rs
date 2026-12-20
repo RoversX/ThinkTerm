@@ -45,6 +45,8 @@ const UI_SERVER: &str = "codex_tui";
 /// How long the daemon may take, all told, to say where the threads' UIs
 /// listen.
 const OWNERS_WAIT: Duration = Duration::from_secs(5);
+/// The terminal can exit without the shared daemon closing our thread.
+const UI_CHECK: Duration = Duration::from_secs(1);
 /// What is shown of a skill's description.
 const DESCRIPTION_KEPT: usize = 300;
 /// How often what the agent is writing is sent as it grows.
@@ -240,6 +242,8 @@ fn connect(target: &Target, input: impl BufRead + Send + 'static, out: &Out) -> 
 #[derive(Debug)]
 struct Found {
     id: String,
+    /// The terminal client that owns this thread's UI port.
+    ui_pid: Option<u32>,
     name: Option<String>,
     status: Value,
     guessed: bool,
@@ -247,26 +251,32 @@ struct Found {
     path: Option<PathBuf>,
 }
 
+/// Whether a pane's processes can be seen here ([`super::pane_procs`]):
+/// elsewhere none is ever seen, and that says nothing of the pane.
+const SEES_PANE_PROCESSES: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
 /// The ports the pane's Codex listens on, where that can be read (Linux,
 /// macOS): its terminal UI serves the threads it is with on one of them
-/// ([`UI_SERVER`]).
-fn ui_ports(target: &Target) -> Vec<u16> {
+/// ([`UI_SERVER`]). None when no Codex is seen in the pane.
+fn ui_ports(target: &Target) -> Option<Vec<(u16, u32)>> {
+    let procs = super::pane_procs(target, &["codex"]);
+    if procs.is_empty() {
+        return None;
+    }
     let mut ports = Vec::new();
-    for proc in super::pane_procs(target, &["codex"]) {
+    for proc in procs {
         for port in super::listening_ports(proc.pid) {
-            if !ports.contains(&port) {
-                ports.push(port);
-            }
+            ports.push((port, proc.pid));
         }
     }
-    ports
+    Some(ports)
 }
 
 /// Whose a thread is, as the port its UI's server listens on tells.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Owner {
     /// The pane's Codex.
-    Pane,
+    Pane(u32),
     /// Another Codex's.
     Other,
     /// Not told: no UI serves it (another kind of client started it, or a
@@ -276,7 +286,7 @@ enum Owner {
 
 /// Whose a thread is, from the daemon's `mcpServerStatus/list` of the
 /// thread's UI server, against the ports the pane's Codex listens on.
-fn owner_of(listed: Option<&Value>, ports: &[u16]) -> Owner {
+fn owner_of(listed: Option<&Value>, ports: &[(u16, u32)]) -> Owner {
     let origin = listed
         .and_then(|listed| listed["data"].as_array())
         .into_iter()
@@ -284,8 +294,7 @@ fn owner_of(listed: Option<&Value>, ports: &[u16]) -> Owner {
         .find(|server| server["name"].as_str() == Some(UI_SERVER))
         .and_then(|server| server["httpOrigin"].as_str());
     match origin.and_then(local_port) {
-        Some(port) if ports.contains(&port) => Owner::Pane,
-        Some(_) => Owner::Other,
+        Some(port) => ports.iter().find(|(p, _)| *p == port).map_or(Owner::Other, |&(_, pid)| Owner::Pane(pid)),
         None => Owner::Unknown,
     }
 }
@@ -299,7 +308,35 @@ fn local_port(origin: &str) -> Option<u16> {
     here.then(|| port.parse().ok()).flatten()
 }
 
-fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>, ports: &[u16]) -> Result<Option<Found>> {
+/// The mux can see a new Codex before it has registered its UI server.
+/// While the pane's Codex listens on no port yet, give that server a
+/// chance to appear before falling back to the folder. One that listens
+/// already, or no Codex in the pane, is not waited for: a thread another
+/// kind of client started has no UI server to wait for.
+fn current_thread(
+    daemon: &mut Daemon,
+    cwd: Option<&Path>,
+    mut ports: impl FnMut() -> Option<Vec<(u16, u32)>>,
+) -> Result<Option<Found>> {
+    let started = Instant::now();
+    let mut listening = ports();
+    let mut found = find_thread(daemon, cwd, listening.as_deref().unwrap_or_default())?;
+    for delay in [100, 250, 500] {
+        let starting = listening.as_ref().is_some_and(Vec::is_empty);
+        if !starting
+            || found.as_ref().is_some_and(|f| f.ui_pid.is_some())
+            || started.elapsed() >= Duration::from_secs(1)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        listening = ports();
+        found = find_thread(daemon, cwd, listening.as_deref().unwrap_or_default())?;
+    }
+    Ok(found)
+}
+
+fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>, ports: &[(u16, u32)]) -> Result<Option<Found>> {
     let mut ids = Vec::new();
     let mut cursor = Value::Null;
     loop {
@@ -356,7 +393,7 @@ fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Fou
     let mut here = Vec::new();
     for (at, thread) in threads.into_iter().enumerate() {
         match owner(at) {
-            Owner::Pane => served.push(thread),
+            Owner::Pane(pid) => served.push((thread, Some(pid))),
             Owner::Other => {}
             Owner::Unknown => {
                 let started_here = match (cwd, thread["cwd"].as_str()) {
@@ -365,7 +402,7 @@ fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Fou
                     (Some(_), None) => false,
                 };
                 if started_here {
-                    here.push(thread);
+                    here.push((thread, None));
                 }
             }
         }
@@ -385,9 +422,10 @@ fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Fou
     };
     let working = |thread: &Value| thread["status"]["type"].as_str() == Some("active");
     let updated = |thread: &Value| thread["updatedAt"].as_i64().unwrap_or(0);
-    candidates.sort_by(|a, b| working(b).cmp(&working(a)).then(updated(b).cmp(&updated(a))));
-    candidates.into_iter().next().map(|thread| Found {
+    candidates.sort_by(|(a, _), (b, _)| working(b).cmp(&working(a)).then(updated(b).cmp(&updated(a))));
+    candidates.into_iter().next().map(|(thread, ui_pid)| Found {
         id: thread["id"].as_str().unwrap_or_default().to_string(),
+        ui_pid,
         name: thread["name"].as_str().map(str::to_string),
         status: thread["status"].clone(),
         guessed,
@@ -712,6 +750,16 @@ enum Pending {
 }
 
 pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> Result<()> {
+    // Where a pane's processes can be seen, one with no Codex in it has no
+    // conversation to follow. A thread found by its folder would be one a
+    // client that quit left loaded in the daemon, which no terminal shows:
+    // a chat opening again after its Codex quit would take it, and send
+    // what it held into it.
+    let mut seen = Some(ui_ports(target));
+    if SEES_PANE_PROCESSES && seen == Some(None) {
+        out.error(Some(Need::CodexThread), "Codex is not running in this pane")?;
+        return Ok(());
+    }
     let mut daemon = match connect(target, input, &out) {
         Ok(daemon) => daemon,
         Err(err) => {
@@ -719,7 +767,8 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
             return Ok(());
         }
     };
-    let found = match find_thread(&mut daemon, target.cwd.as_deref(), &ui_ports(target)) {
+    let ports = || seen.take().unwrap_or_else(|| ui_ports(target));
+    let found = match current_thread(&mut daemon, target.cwd.as_deref(), ports) {
         Ok(Some(found)) => found,
         Ok(None) => {
             out.error(
@@ -738,14 +787,44 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
             return Ok(());
         }
     };
+    let result = follow(&mut daemon, found, target, &out);
+    daemon.close();
+    result
+}
+
+/// A current phone retires this channel on Conversation. Older clients
+/// skip that event and need CodexThread to stop automatic retries.
+fn conversation_closed(out: &Out) -> Result<()> {
+    out.send(&Ev::Conversation { id: String::new() })?;
+    out.error(Some(Need::CodexThread), "the Codex conversation closed")?;
+    Ok(())
+}
+
+fn ui_left(pid: Option<u32>, out: &Out) -> Result<bool> {
+    if pid.is_some_and(|pid| !super::alive(pid)) {
+        conversation_closed(out)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Result<()> {
+    if ui_left(found.ui_pid, out)? {
+        return Ok(());
+    }
+    // A pane can run successive Codex clients against the same daemon.
+    // Only the thread id identifies a conversation across bridge openings.
+    // Not a Binding: a phone from before this would clear the chat on it,
+    // and with it what was typed while the channel opened.
+    out.send(&Ev::Conversation { id: format!("codex:{}", found.id) })?;
     out.send(&Ev::Hello {
         protocol: crate::PROTOCOL,
         agent: "codex".into(),
-        title: found.name.clone(),
+        title: found.name,
         guessed: found.guessed,
     })?;
     let mut chat = Chat {
-        thread: found.id.clone(),
+        thread: found.id,
         joined: false,
         turn: None,
         state: state_of(&found.status),
@@ -761,7 +840,7 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
         skills: Vec::new(),
         cwd: target.cwd.clone(),
         writing: None,
-        rollout: Rollout::new(found.path.clone()),
+        rollout: Rollout::new(found.path),
         worked: Vec::new(),
         times: Vec::new(),
         last_item: None,
@@ -775,16 +854,8 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
         }
         Err(err) => log::info!("agent chat: not joined yet: {err:#}"),
     }
-    match daemon.call("model/list", json!({})) {
-        Ok(listed) => chat.models = models_of(&listed),
-        Err(err) => log::info!("agent chat: no models: {err:#}"),
-    }
-    match daemon.call("skills/list", chat.skills_params()) {
-        Ok(listed) => chat.skills = skills_of(&listed),
-        Err(err) => log::info!("agent chat: no skills: {err:#}"),
-    }
     let turns = if chat.joined {
-        history(&mut daemon, &chat.thread, None)?
+        history(daemon, &chat.thread, None)?
     } else {
         Turns {
             items: Vec::new(),
@@ -794,18 +865,30 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
             times: Vec::new(),
         }
     };
+    if ui_left(found.ui_pid, out)? {
+        return Ok(());
+    }
     chat.older = turns.older;
     chat.turn = turns.running;
     chat.worked = turns.worked;
     chat.times = turns.times;
-    chat.send_page(&out, turns.items, true)?;
+    chat.send_page(out, turns.items, true)?;
     out.send(&Ev::State {
         state: chat.state,
         since: None,
     })?;
+    // Show the conversation before waiting on the model and skill lists.
+    match daemon.call("model/list", json!({})) {
+        Ok(listed) => chat.models = models_of(&listed),
+        Err(err) => log::info!("agent chat: no models: {err:#}"),
+    }
+    match daemon.call("skills/list", chat.skills_params()) {
+        Ok(listed) => chat.skills = skills_of(&listed),
+        Err(err) => log::info!("agent chat: no skills: {err:#}"),
+    }
     out.send(&chat.models())?;
     out.send(&chat.commands())?;
-    chat.send_context(&out)?;
+    chat.send_context(out)?;
     // The plan's usage limits: read once, then told as they change. An
     // account with none (an API key), or a Codex that cannot say, leaves
     // them out. The thread's provider is asked once it is loaded.
@@ -817,9 +900,23 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
     let id = daemon.request("account/rateLimits/read", params)?;
     chat.pending.insert(id, Pending::Limits);
 
-    while let Some(input) = daemon.next(chat.writing_due()) {
+    let mut check_at = Instant::now();
+    loop {
+        let check = found.ui_pid.map(|_| check_at.saturating_duration_since(Instant::now()));
+        let wait = chat.writing_due().into_iter().chain(check).min();
+        let Some(input) = daemon.next(wait) else { break };
+        // Also check before forwarding a command, even if the terminal
+        // exited and restarted between two mux status updates.
+        if Instant::now() >= check_at || matches!(input, Some(Input::Op(_))) {
+            if ui_left(found.ui_pid, out)? {
+                break;
+            }
+            check_at = Instant::now() + UI_CHECK;
+        }
         let Some(input) = input else {
-            chat.send_writing(&out)?;
+            if chat.writing_due() == Some(Duration::ZERO) {
+                chat.send_writing(out)?;
+            }
             continue;
         };
         let going = match input {
@@ -829,16 +926,15 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
                 false
             }
             Input::Op(op) => {
-                handle_op(&mut daemon, &mut chat, &out, op)?;
+                handle_op(daemon, &mut chat, out, op)?;
                 true
             }
-            Input::Agent(message) => handle_message(&mut daemon, &mut chat, &out, message)?,
+            Input::Agent(message) => handle_message(daemon, &mut chat, out, message)?,
         };
         if !going {
             break;
         }
     }
-    daemon.close();
     Ok(())
 }
 
@@ -1237,15 +1333,14 @@ fn handle_message(daemon: &mut Daemon, chat: &mut Chat, out: &Out, message: Valu
                     out.send(&chat.models())?;
                 }
                 "thread/name/updated" => {
-                    out.send(&Ev::Hello {
-                        protocol: crate::PROTOCOL,
-                        agent: "codex".into(),
+                    out.send(&Ev::Title {
                         title: params["threadName"].as_str().map(str::to_string),
-                        guessed: false,
                     })?;
                 }
                 "thread/closed" => {
-                    out.error(Some(Need::CodexThread), "the conversation was closed")?;
+                    // A replacement thread may already be in the pane.
+                    // Let the next opening discover it or report it missing.
+                    conversation_closed(out)?;
                     return Ok(false);
                 }
                 _ => {}
@@ -2073,11 +2168,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn what_is_written_goes_as_it_grows_a_few_times_a_second() {
-        let sink = Sink::default();
-        let out = Out::new(Box::new(sink.clone()));
-        let mut chat = Chat {
+    fn working_chat() -> Chat {
+        Chat {
             thread: "t".into(),
             joined: true,
             turn: None,
@@ -2098,7 +2190,54 @@ mod tests {
             worked: Vec::new(),
             times: Vec::new(),
             last_item: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_thread_rename_only_sends_the_title() {
+        let (_dir, mut daemon) = fake_daemon(|_, _| None);
+        let mut chat = working_chat();
+        for title in [Some("Fix login"), None] {
+            let sink = Sink::default();
+            let out = Out::new(Box::new(sink.clone()));
+            let message = json!({
+                "method": "thread/name/updated",
+                "params": { "threadId": "t", "threadName": title }
+            });
+            assert!(handle_message(&mut daemon, &mut chat, &out, message).unwrap());
+            let event: Ev = serde_json::from_slice(&sink.0.lock().unwrap()).unwrap();
+            assert_eq!(event, Ev::Title { title: title.map(str::to_string) });
+        }
+    }
+
+    fn assert_closed_for_current_and_legacy_phones(sink: &Sink) {
+        let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+            .into_iter::<Ev>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(matches!(events.as_slice(), [
+            Ev::Conversation { id },
+            Ev::Error { need: Some(Need::CodexThread), can_load: false, .. }
+        ] if id.is_empty()));
+    }
+
+    #[test]
+    fn closing_the_attached_thread_clears_the_binding_and_allows_a_new_open() {
+        let (_dir, mut daemon) = fake_daemon(|_, _| None);
+        let mut chat = working_chat();
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        let closed = |id: &str| json!({"method":"thread/closed","params":{"threadId":id}});
+        assert!(handle_message(&mut daemon, &mut chat, &out, closed("other")).unwrap());
+        assert!(!handle_message(&mut daemon, &mut chat, &out, closed("t")).unwrap());
+        assert_closed_for_current_and_legacy_phones(&sink);
+    }
+
+    #[test]
+    fn what_is_written_goes_as_it_grows_a_few_times_a_second() {
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        let mut chat = working_chat();
         // The first words go at once; those right after wait their turn.
         chat.wrote(&out, "m1", "Hello").unwrap();
         chat.wrote(&out, "m1", ", world").unwrap();
@@ -2310,8 +2449,8 @@ mod tests {
     #[test]
     fn a_thread_is_the_panes_when_its_ui_listens_on_a_port_of_the_panes() {
         let listed = |name: &str, origin: &str| json!({"data": [{"name": name, "httpOrigin": origin}]});
-        let ports = [34991];
-        assert_eq!(owner_of(Some(&listed(UI_SERVER, "http://127.0.0.1:34991")), &ports), Owner::Pane);
+        let ports = [(34991, 42)];
+        assert_eq!(owner_of(Some(&listed(UI_SERVER, "http://127.0.0.1:34991")), &ports), Owner::Pane(42));
         assert_eq!(owner_of(Some(&listed(UI_SERVER, "http://127.0.0.1:34209")), &ports), Owner::Other);
         // Another server on the port says nothing of whose the thread is.
         assert_eq!(owner_of(Some(&listed("blender", "http://127.0.0.1:34991")), &ports), Owner::Unknown);
@@ -2329,15 +2468,15 @@ mod tests {
         let here = dir.path();
         // The other one is working, and was active last: still not the pane's.
         let threads = vec![thread_in(here, "mine", 1, "idle"), thread_in(here, "other", 2, "active")];
-        let found = pick(threads, &[Owner::Pane, Owner::Other], Some(here)).unwrap();
+        let found = pick(threads, &[Owner::Pane(42), Owner::Other], Some(here)).unwrap();
         assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
         // Its own, wherever it was started.
         let threads = vec![thread_in(Path::new("/elsewhere"), "mine", 1, "idle"), thread_in(here, "other", 2, "idle")];
-        let found = pick(threads, &[Owner::Pane, Owner::Unknown], Some(here)).unwrap();
+        let found = pick(threads, &[Owner::Pane(42), Owner::Unknown], Some(here)).unwrap();
         assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
         // Two it serves, one of them left with /new: the latest, as a guess.
         let threads = vec![thread_in(here, "left", 1, "idle"), thread_in(here, "new", 3, "idle")];
-        let found = pick(threads, &[Owner::Pane, Owner::Pane], Some(here)).unwrap();
+        let found = pick(threads, &[Owner::Pane(42), Owner::Pane(42)], Some(here)).unwrap();
         assert_eq!((found.id.as_str(), found.guessed), ("new", true));
     }
 
@@ -2462,11 +2601,94 @@ mod tests {
                 _ => None,
             }
         });
-        let found = find_thread(&mut daemon, Some(folder.path()), &[4001]).unwrap().unwrap();
+        let found = find_thread(&mut daemon, Some(folder.path()), &[(4001, 42)]).unwrap().unwrap();
+        assert_eq!(found.ui_pid, Some(42));
         assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
         // Without the pane's ports, the one working there, as a guess.
         let found = find_thread(&mut daemon, Some(folder.path()), &[]).unwrap().unwrap();
         assert_eq!((found.id.as_str(), found.guessed), ("other", true));
+    }
+
+    #[test]
+    fn only_a_codex_not_listening_yet_is_waited_for() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let folder = tempfile::tempdir().unwrap();
+        let here = folder.path().to_owned();
+        let lists = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&lists);
+        let (_dir, mut daemon) = fake_daemon(move |method, params| {
+            let id = params["threadId"].as_str().unwrap_or_default();
+            Some(match method {
+                "thread/loaded/list" => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    json!({ "data": ["other"] })
+                }
+                "thread/read" => json!({ "thread": thread_in(&here, id, 1, "idle") }),
+                // Started by another kind of client: no UI serves it.
+                "mcpServerStatus/list" => json!({ "data": [] }),
+                _ => json!({}),
+            })
+        });
+        // A Codex listening already, or none in the pane: looked for once.
+        for ports in [Some(vec![(4001, 42)]), None] {
+            lists.store(0, Ordering::SeqCst);
+            let mut once = Some(ports);
+            let found = current_thread(&mut daemon, Some(folder.path()), || once.take().flatten()).unwrap().unwrap();
+            assert_eq!((found.id.as_str(), found.ui_pid), ("other", None));
+            assert_eq!(lists.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_starting_ui_replaces_the_old_thread_in_the_same_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let here = folder.path().to_owned();
+        let (_dir, mut daemon) = fake_daemon(move |method, params| {
+            let id = params["threadId"].as_str().unwrap_or_default();
+            Some(match method {
+                "thread/loaded/list" => json!({ "data": ["old", "new"] }),
+                "thread/read" => json!({ "thread": if id == "old" {
+                    thread_in(&here, id, 2, "active")
+                } else {
+                    thread_in(&here, id, 1, "idle")
+                }}),
+                "mcpServerStatus/list" => {
+                    let port = if id == "old" { 4001 } else { 4002 };
+                    json!({ "data": [{ "name": UI_SERVER, "httpOrigin": format!("http://127.0.0.1:{port}") }] })
+                }
+                "thread/resume" | "thread/turns/list" => {
+                    assert_eq!(id, "new");
+                    json!({ "data": [] })
+                }
+                _ => json!({}),
+            })
+        });
+        // Before the terminal starts listening, a folder match would pick "old".
+        let mut ports = [Some(vec![]), Some(vec![(4002, std::process::id())])].into_iter();
+        let found = current_thread(&mut daemon, Some(folder.path()), || ports.next().unwrap()).unwrap().unwrap();
+        assert_eq!(found.id, "new");
+        let sink = Sink::default();
+        daemon.later.push_back(Input::ClientGone);
+        follow(&mut daemon, found, &Target::default(), &Out::new(Box::new(sink.clone()))).unwrap();
+        let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+            .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(events[0], Ev::Conversation { id: "codex:new".into() });
+        assert!(matches!(events[1], Ev::Hello { .. }));
+        assert!(matches!(events[2], Ev::History { reset: true, .. }));
+    }
+
+    #[test]
+    fn a_dead_terminal_cannot_serve_a_chat_via_the_still_running_daemon() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        assert!(!ui_left(None, &out).unwrap());
+        assert!(!ui_left(Some(std::process::id()), &out).unwrap());
+        assert!(ui_left(Some(pid), &out).unwrap());
+        assert_closed_for_current_and_legacy_phones(&sink);
     }
 
     #[test]

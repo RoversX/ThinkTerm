@@ -1332,7 +1332,7 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
                     },
                 )
             }
-            key(target.pane, chat?.sessionKey ?: chat?.binding) {
+            key(target.pane, model.chatDraft) {
                 ChatField(chat, target, model, backdrop, dark, out, onSend = { follow = true })
             }
         }
@@ -3185,25 +3185,25 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val view = LocalView.current
-    val draftKey = "${target.pane}/${(chat?.sessionKey ?: chat?.binding).orEmpty()}"
+    val draft = model.chatDraft
     // Keep the text with the session. Selection and IME composition belong
     // to this editor only, even if a refusal arrives after reopening it.
-    var editing by remember(draftKey) { mutableStateOf(TextFieldValue()) }
+    var editing by remember(draft) { mutableStateOf(TextFieldValue()) }
     fun currentField(): TextFieldValue {
-        val saved = model.chatDrafts[draftKey].orEmpty()
+        val saved = draft.text
         return if (editing.text == saved) editing else TextFieldValue(saved, TextRange(saved.length))
     }
     val field = currentField()
     val text = field.text
-    val maybeSent = model.chatMaybeSent[draftKey]
+    val maybeSent = draft.maybeSent
     fun edit(next: TextFieldValue) {
         editing = next
-        if (next.text.isEmpty()) model.chatDrafts.remove(draftKey) else model.chatDrafts[draftKey] = next.text
-        if (model.chatMaybeSent[draftKey]?.let { next.text.contains(it) } == false) {
-            model.chatMaybeSent.remove(draftKey)
+        draft.text = next.text
+        if (draft.maybeSent?.let { next.text.contains(it) } == false) {
+            draft.maybeSent = null
         }
     }
-    var generation by remember(draftKey) { mutableIntStateOf(0) }
+    var generation by remember(draft) { mutableIntStateOf(0) }
     val editor = generation
     fun takeDraft(): String {
         val original = currentField().text
@@ -3213,9 +3213,9 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     }
     fun putBack(original: String, uncertain: Boolean) {
         if (original.isBlank()) return
-        val typed = model.chatDrafts[draftKey].orEmpty()
-        model.chatDrafts[draftKey] = if (typed.isBlank() || typed == original) original else original + "\n" + typed
-        if (uncertain) model.chatMaybeSent[draftKey] = original
+        val typed = draft.text
+        draft.text = if (typed.isBlank() || typed == original) original else original + "\n" + typed
+        if (uncertain) draft.maybeSent = original
     }
     // What the core did not send (a command only the terminal takes) comes
     // back, to be put right or sent again as words.
@@ -3242,7 +3242,8 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
     // Sent on the way, it stays in.
     var expanding by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
-    val send = {
+    val send = send@{
+        if (model.chatDraft !== draft || model.chatWith?.pane != target.pane) return@send
         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         // Said: the field goes back under the chat, to see what comes of it.
         expanding?.cancel()
@@ -3259,7 +3260,8 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
         val picked = now.any { it.path != null }
         return model.chat?.canSend == true && !model.chatSubmitting && !held && (said.isNotBlank() || picked)
     }
-    val pick = { command: ChatCommand, from: Int ->
+    val pick = pick@{ command: ChatCommand, from: Int ->
+        if (model.chatDraft !== draft || model.chatWith?.pane != target.pane) return@pick
         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (command.args == null && from == 0) {
             // One that runs as it is goes now, as typed.
@@ -3911,12 +3913,16 @@ private fun AttachMenu(model: TerminalModel, dark: Boolean, size: Dp) {
     val context = LocalContext.current
     val ink = LocalChrome.current.ink
     var menu by remember { mutableStateOf(false) }
+    val draft = model.chatDraft
+    val subscription = model.chatSubscription
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(5)) { uris ->
         model.picking = false
+        if (model.chatDraft !== draft || subscription != model.chatSubscription) return@rememberLauncherForActivityResult
         for (uri in uris) attachPhoto(context, model, uri)
     }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         model.picking = false
+        if (model.chatDraft !== draft || subscription != model.chatSubscription) return@rememberLauncherForActivityResult
         for (uri in uris) {
             val name = displayName(context, uri) ?: "file"
             when (context.contentResolver.getType(uri)) {

@@ -450,7 +450,13 @@ pub enum Cmd {
     Chat(ChatCmd),
     /// The conversation the shell was showing when the person acted.
     ChatAction(Option<String>, ChatCmd),
-    ChatSubmit { request: String, binding: String, text: String, attachments: Vec<thinkterm_agent_chat::Attachment> },
+    ChatSubmit {
+        request: String,
+        subscription: u64,
+        binding: Option<String>,
+        text: String,
+        attachments: Vec<thinkterm_agent_chat::Attachment>,
+    },
 }
 
 /// What the shell asks of the chat on show.
@@ -504,6 +510,112 @@ struct ChatSession {
     subscription: Option<u64>,
     revision: u64,
     touch_pending: bool,
+    /// Codex quit while the chat stayed on screen. Wait for it to return
+    /// before opening another channel to this pane.
+    waiting_for_codex: bool,
+}
+
+/// Unresolved sends belong to a server, pane, agent and (when known)
+/// conversation. A new Codex in the same pane must not inherit them.
+type PendingKey = (Option<String>, u32, String, Option<String>);
+
+/// How many named conversations of one pane keep what they left unsent:
+/// going back to one of the last few finds it there, going through many
+/// does not keep each one's for as long as the app runs.
+const CONVERSATIONS_KEPT: usize = 4;
+
+#[derive(Default)]
+struct PendingChats {
+    kept: std::collections::HashMap<PendingKey, (u64, PendingSends)>,
+    /// Counts what was put in: the oldest named conversation goes first.
+    put: u64,
+}
+
+impl PendingChats {
+    fn insert(&mut self, key: PendingKey, sends: PendingSends) {
+        self.put += 1;
+        let named = key.3.is_some();
+        let pane = (key.0.clone(), key.1, key.2.clone());
+        self.kept.insert(key, (self.put, sends));
+        if !named {
+            return;
+        }
+        let mut of_pane: Vec<(u64, PendingKey)> = self
+            .kept
+            .iter()
+            .filter(|((server, at, agent, binding), _)| {
+                binding.is_some() && (server, at, agent) == (&pane.0, &pane.1, &pane.2)
+            })
+            .map(|(key, (put, _))| (*put, key.clone()))
+            .collect();
+        if of_pane.len() > CONVERSATIONS_KEPT {
+            of_pane.sort();
+            let over = of_pane.len() - CONVERSATIONS_KEPT;
+            for (_, key) in of_pane.into_iter().take(over) {
+                self.kept.remove(&key);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &PendingKey) -> Option<PendingSends> {
+        self.kept.remove(key).map(|(_, sends)| sends)
+    }
+
+    fn clear(&mut self) {
+        self.kept.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.kept.is_empty()
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &PendingKey> {
+        self.kept.keys()
+    }
+}
+
+impl ChatSession {
+    /// The conversation the bridge names after opening or redialing
+    /// (`Ev::Conversation`) takes back what it left unsent. What was left
+    /// where no conversation could be named (an older bridge, or Codex
+    /// gone) comes back too, given up rather than sent.
+    fn bind_codex(&mut self, id: &str, pending: &mut PendingChats) {
+        if self.model.binding().is_some() {
+            self.leave_codex(pending);
+        }
+        let mut restored = false;
+        // The named one last: its binding stands.
+        for binding in [None, Some(id.to_owned())] {
+            if let Some(sends) = pending.remove(&(self.server.clone(), self.pane, self.agent.clone(), binding)) {
+                sends.restore(&mut self.model);
+                restored = true;
+            }
+        }
+        if restored {
+            self.model.reconnecting();
+        }
+    }
+
+    fn leave_codex(&mut self, pending: &mut PendingChats) {
+        let mut old = std::mem::replace(&mut self.model, ChatModel::new(self.pane, &self.agent));
+        // A chat cleared by its bridge ("") follows no conversation.
+        let binding = old.binding().filter(|id| !id.is_empty()).map(str::to_owned);
+        if binding.is_none() {
+            // An older bridge cannot confirm the thread on a later open.
+            old.ended(false, "the Codex conversation was closed");
+        }
+        if let Some(sends) = old.into_pending_sends() {
+            pending.insert((self.server.clone(), self.pane, self.agent.clone(), binding), sends);
+        }
+        self.touch_pending = true;
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -661,8 +773,7 @@ struct State {
     pending_submission: Option<String>,
     /// Chats left a while ago, newest last.
     chats_kept: Vec<KeptChat>,
-    /// User-owned rows survive transcript expiry, capacity eviction and memory warnings.
-    pending_sends: std::collections::HashMap<(Option<String>, u32, String), PendingSends>,
+    pending_sends: PendingChats,
     /// The chat's channel ended by itself: when it is opened again, how
     /// long the wait after that, and how many tries were made.
     chat_redial_at: Option<Instant>,
@@ -1092,6 +1203,12 @@ impl State {
             }
         }
         let view = app.agents_view();
+        if app.connected() {
+            if let Some(chat) = self.chat.as_ref().filter(|chat| chat.agent == "codex") {
+                let present = view.rows.iter().any(|row| row.pane as u32 == chat.pane && row.agent_id == "codex");
+                self.codex_presence(present);
+            }
+        }
         let states: Vec<(u32, &str)> = view.rows.iter().map(|row| (row.pane as u32, row.state)).collect();
         self.agent_runs.note(&states, Instant::now());
         let mut waiting = std::collections::HashMap::new();
@@ -1375,12 +1492,31 @@ impl State {
     }
 
     fn chat_accepts(&self, binding: Option<&str>) -> bool {
-        self.chat.as_ref().is_some_and(|c| c.model.binding() == binding &&
-            (c.agent != "soul" || (binding.is_some_and(|id| !id.is_empty()) && c.model.connected())))
+        self.chat.as_ref().is_some_and(|c| {
+            !c.waiting_for_codex
+                && c.model.binding() == binding
+                && binding != Some("")
+                && (c.agent != "soul" || (binding.is_some() && c.model.connected()))
+        })
     }
 
-    fn chat_submit(&mut self, request: String, binding: String, text: String, attachments: Vec<thinkterm_agent_chat::Attachment>) {
-        if !self.chat_accepts(Some(&binding)) || self.pending_submission.is_some() {
+    fn chat_submit(
+        &mut self,
+        request: String,
+        subscription: u64,
+        binding: Option<String>,
+        text: String,
+        attachments: Vec<thinkterm_agent_chat::Attachment>,
+    ) {
+        if !self
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.subscription == Some(subscription))
+        {
+            self.publish_submission(&request, false);
+            return;
+        }
+        if !self.chat_accepts(binding.as_deref()) || self.pending_submission.is_some() {
             self.publish_submission(&request, false);
             if let Some(chat) = self.chat.as_mut() {
                 chat.model.draft_kept();
@@ -1391,6 +1527,14 @@ impl State {
         let chat = self.chat.as_mut().expect("matching chat");
         if attachments.is_empty() && !chat.model.may_send(&text) {
             self.publish_submission(&request, false);
+            self.publish_chat();
+            return;
+        }
+        if chat.agent == "codex" {
+            // Codex's bridge has no Submission event. The core owns a row
+            // once sent or held for this conversation, even during a redial.
+            let accepted = self.chat_say(text, attachments);
+            self.publish_submission(&request, accepted);
             self.publish_chat();
             return;
         }
@@ -1431,6 +1575,7 @@ impl State {
                             subscription,
                             revision: 0,
                             touch_pending: true,
+                            waiting_for_codex: false,
                         });
                         self.chat_send_held();
                     }
@@ -1446,6 +1591,7 @@ impl State {
                             subscription,
                             revision: 0,
                             touch_pending: true,
+                            waiting_for_codex: false,
                         });
                         self.chat_connect();
                     }
@@ -1532,6 +1678,46 @@ impl State {
             ChatCmd::OpenFile(path) => {
                 self.chat_op(ChatOp::Open { path });
             }
+        }
+        self.publish_chat();
+    }
+
+    /// The daemon can outlive the Codex in the terminal. Invalidate the
+    /// old channel immediately, even if it still sends replies.
+    fn codex_presence(&mut self, present: bool) {
+        let Some(chat) = self.chat.as_mut() else { return };
+        if present {
+            if !chat.waiting_for_codex { return; }
+            chat.waiting_for_codex = false;
+            // What was left unsent under no conversation when Codex went
+            // (an older bridge names none) shows again, given up: one that
+            // never names it would not bring it back.
+            let left = (chat.server.clone(), chat.pane, chat.agent.clone(), None);
+            if let Some(sends) = self.pending_sends.remove(&left) {
+                sends.restore(&mut chat.model);
+            }
+            self.chat_redial_reset();
+            self.chat_connect();
+        } else {
+            if chat.waiting_for_codex { return; }
+            // Also with the channel retired already, as the bridge said its
+            // conversation went: the redial on its way would find no Codex
+            // in the pane, and the chat would not open again when one
+            // starts there.
+            chat.waiting_for_codex = true;
+            if chat.generation != 0 {
+                if let Some(link) = &self.link {
+                    link.chat_close(chat.generation);
+                }
+                chat.generation = 0;
+            }
+            self.chat_redial_at = None;
+            chat.leave_codex(&mut self.pending_sends);
+            chat.model.apply(thinkterm_agent_chat::Ev::Error {
+                need: Some(thinkterm_agent_chat::Need::CodexThread),
+                message: "Codex left the pane".into(),
+                can_load: false,
+            });
         }
         self.publish_chat();
     }
@@ -1703,12 +1889,17 @@ impl State {
     /// its channel open too while the agent was connected to: opened again,
     /// it is there at once. One still connecting is not kept going: a load
     /// the bridge would make by itself is for a chat on show only.
-    fn keep_chat(&mut self, chat: ChatSession) {
-        // A Soul pane can /new or resume while its chat is closed. Revalidate
-        // the live binding before publishing any rows on the next open.
-        if chat.agent == "soul" {
-            if let Some(link) = &self.link {
-                link.chat_close(chat.generation);
+    fn keep_chat(&mut self, mut chat: ChatSession) {
+        // These panes can switch conversations while the chat is closed.
+        // Revalidate the binding before publishing any rows on the next open.
+        if matches!(chat.agent.as_str(), "soul" | "codex") {
+            if chat.generation != 0 {
+                if let Some(link) = &self.link {
+                    link.chat_close(chat.generation);
+                }
+            }
+            if chat.agent == "codex" {
+                chat.leave_codex(&mut self.pending_sends);
             }
             return;
         }
@@ -1752,8 +1943,9 @@ impl State {
         if let (Some((generation, _)), Some(link)) = (kept.channel, &self.link) {
             link.chat_close(generation);
         }
+        let binding = kept.model.binding().map(str::to_owned);
         if let Some(pending) = kept.model.into_pending_sends() {
-            self.pending_sends.insert((kept.server, kept.pane, kept.agent), pending);
+            self.pending_sends.insert((kept.server, kept.pane, kept.agent, binding), pending);
         }
     }
 
@@ -1771,7 +1963,7 @@ impl State {
             kept.model.shown_again();
             return Some((kept.model, kept.channel));
         }
-        self.pending_sends.remove(&(server, pane, agent.to_string()))
+        self.pending_sends.remove(&(server, pane, agent.to_string(), None))
             .map(|pending| (pending.into_chat(pane), None))
     }
 
@@ -1857,14 +2049,21 @@ impl State {
     /// sending, and sent now while the chat is connected -- else held, to
     /// go once it is (`chat_send_held`). A command, which shows no row, is
     /// put back in the field while it is not.
-    fn chat_say(&mut self, text: String, attachments: Vec<thinkterm_agent_chat::Attachment>) {
+    fn chat_say(
+        &mut self,
+        text: String,
+        attachments: Vec<thinkterm_agent_chat::Attachment>,
+    ) -> bool {
         let Some(chat) = self.chat.as_mut() else {
-            return;
+            return false;
         };
         let connected = chat.model.connected();
         match chat.model.sending(&text, &attachments) {
-            Some(_) if !connected => {}
-            None if !connected => chat.model.command_not_sent(&text),
+            Some(_) if !connected => true,
+            None if !connected => {
+                chat.model.command_not_sent(&text);
+                false
+            }
             id => self.chat_send_as(id, text, attachments),
         }
     }
@@ -1873,16 +2072,28 @@ impl State {
     /// go out now are held, to go once the chat is connected again: the
     /// connection's going says the chat is cut off. A command is put back
     /// in the field.
-    fn chat_send_as(&mut self, id: Option<String>, text: String, attachments: Vec<thinkterm_agent_chat::Attachment>) {
-        let sent = self.chat_op(ChatOp::Send { text: text.clone(), attachments });
+    fn chat_send_as(
+        &mut self,
+        id: Option<String>,
+        text: String,
+        attachments: Vec<thinkterm_agent_chat::Attachment>,
+    ) -> bool {
+        let sent = self.chat_op(ChatOp::Send {
+            text: text.clone(),
+            attachments,
+        });
         let Some(chat) = self.chat.as_mut() else {
-            return;
+            return false;
         };
         match (sent, id) {
             (true, id) => chat.model.sent_as(id),
             (false, Some(id)) => chat.model.hold(&id),
-            (false, None) => chat.model.command_not_sent(&text),
+            (false, None) => {
+                chat.model.command_not_sent(&text);
+                return false;
+            }
         }
+        true
     }
 
     /// What was said while the chat was not connected, sent now that it is.
@@ -2286,7 +2497,7 @@ impl State {
                 }
             }
             Cmd::Chat(cmd) => self.chat_cmd(cmd),
-            Cmd::ChatSubmit { request, binding, text, attachments } => self.chat_submit(request, binding, text, attachments),
+            Cmd::ChatSubmit { request, subscription, binding, text, attachments } => self.chat_submit(request, subscription, binding, text, attachments),
             Cmd::ChatAction(binding, cmd) => {
                 if self.chat_accepts(binding.as_deref()) {
                     self.chat_cmd(cmd);
@@ -3101,8 +3312,29 @@ impl State {
                             if self.pending_submission.as_ref() == Some(request) { self.end_submission(*accepted); }
                             return;
                         }
-                        let rebound = matches!(&event, thinkterm_agent_chat::Ev::Binding { id, .. }
-                            if chat.model.binding() != Some(id.as_str()));
+                        let rebound = match &event {
+                            thinkterm_agent_chat::Ev::Conversation { id } if chat.model.binding() != Some(id.as_str()) => {
+                                if chat.agent == "codex" && id.is_empty() {
+                                    // Codex's conversation went (its terminal
+                                    // left, or the thread closed): what it
+                                    // held is put aside first, not wiped.
+                                    chat.leave_codex(&mut self.pending_sends);
+                                    // Retire this generation immediately. The legacy
+                                    // CodexThread error and EOF that follow belong to
+                                    // it and must not stop the replacement channel.
+                                    chat.model.apply(event);
+                                    chat.generation = 0;
+                                    self.chat_ended(false, "the Codex conversation closed");
+                                    self.publish_chat();
+                                    return;
+                                } else if chat.agent == "codex" {
+                                    chat.bind_codex(id, &mut self.pending_sends);
+                                }
+                                true
+                            }
+                            thinkterm_agent_chat::Ev::Binding { id, .. } => chat.model.binding() != Some(id.as_str()),
+                            _ => false,
+                        };
                         let change = chat.model.event_change(event);
                         if change == ViewChange::Tasks {
                             // Only the background tasks changed: their line,
@@ -4224,7 +4456,7 @@ mod tests {
         use thinkterm_agent_chat::Ev;
         let mut state = state();
         let mut wire = chat_link(&mut state);
-        let open = || ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: None };
+        let open = || ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: Some(1) };
         state.chat_cmd(open());
         let bind = |state: &mut State, id: &str| {
             let model = &mut state.chat.as_mut().unwrap().model;
@@ -4237,7 +4469,7 @@ mod tests {
         bind(&mut state, "B");
         let send = |state: &mut State, id: &str| {
             state.handle(Cmd::ChatSubmit {
-                request: id.into(), binding: id.into(), text: id.into(), attachments: vec![],
+                request: id.into(), subscription: 1, binding: Some(id.into()), text: id.into(), attachments: vec![],
             });
         };
         send(&mut state, "A");
@@ -4277,7 +4509,7 @@ mod tests {
         use thinkterm_agent_chat::Ev;
         let mut state = state();
         let _wire = chat_link(&mut state);
-        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: None });
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "soul".into(), subscription: Some(1) });
         let (published, publications) = std::sync::mpsc::channel();
         state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(published) });
         let deliver = |state: &mut State, serial, generation, event: Ev| {
@@ -4288,7 +4520,7 @@ mod tests {
             let generation = state.chat.as_ref().unwrap().generation;
             deliver(state, serial, generation, Ev::Binding { id: "session".into(), session_key: Some("session".into()) });
             deliver(state, serial, generation, Ev::Hello { protocol: 3, agent: "soul".into(), title: None, guessed: false });
-            state.handle(Cmd::ChatSubmit { request: id.into(), binding: "session".into(), text: id.into(), attachments: vec![] });
+            state.handle(Cmd::ChatSubmit { request: id.into(), subscription: 1, binding: Some("session".into()), text: id.into(), attachments: vec![] });
             assert_eq!(state.pending_submission.as_deref(), Some(id));
             (serial, generation)
         };
@@ -4446,7 +4678,7 @@ mod tests {
         state.chat_cmd(ChatCmd::Close);
         state.chat_cmd(ChatCmd::Open {
             pane: 3,
-            agent: "codex".into(),
+            agent: "claude".into(),
             subscription: None,
         });
         assert!(view(&state).rows.is_empty());
@@ -4457,7 +4689,7 @@ mod tests {
             state.chats_kept[0].left = long_ago;
             state.chat_cmd(ChatCmd::Open {
                 pane: 3,
-                agent: "codex".into(),
+                agent: "claude".into(),
                 subscription: None,
             });
             assert!(state.chats_kept.is_empty());
@@ -4504,6 +4736,365 @@ mod tests {
         state.chat_cmd(ChatCmd::Close);
         assert!(state.views_dirty.get());
         assert!(state.chat.is_none());
+    }
+
+    #[test]
+    fn codex_receipts_match_the_subscription_and_conversation_seen_by_the_composer() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::{Attachment, Ev};
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let (published, publications) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify {
+            changes: Arc::default(),
+            publications: Some(published),
+        });
+        state.chat_cmd(ChatCmd::Open {
+            pane: 9,
+            agent: "codex".into(),
+            subscription: Some(7),
+        });
+        let generation = state.chat.as_ref().unwrap().generation;
+        let deliver = |state: &mut State, event: Ev| {
+            state.on_net(
+                state.link_serial,
+                0,
+                Net::ChatLine {
+                    generation,
+                    line: serde_json::to_string(&event).unwrap(),
+                },
+            );
+        };
+        let submit =
+            |state: &mut State, subscription, binding: Option<&str>, text: &str, accepted: bool| {
+                state.handle(Cmd::ChatSubmit {
+                    request: text.into(),
+                    subscription,
+                    binding: binding.map(str::to_owned),
+                    text: text.into(),
+                    attachments: vec![Attachment {
+                        name: text.into(),
+                        image: false,
+                        path: Some(format!("/tmp/{text}")),
+                        thumb: None,
+                    }],
+                });
+                let receipts = publications
+                    .try_iter()
+                    .filter(|(key, _)| key == "chat_submission")
+                    .map(|(_, value)| serde_json::from_str::<serde_json::Value>(&value).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    receipts,
+                    [serde_json::json!({"request":text, "accepted":accepted})]
+                );
+                assert!(
+                    state.pending_submission.is_none(),
+                    "Codex never sends a host receipt"
+                );
+            };
+        submit(&mut state, 6, None, "other-editor", false);
+        submit(&mut state, 7, None, "early", true);
+        deliver(
+            &mut state,
+            Ev::Conversation {
+                id: "codex:a".into(),
+            },
+        );
+        submit(&mut state, 7, None, "not-yet-shown", false);
+        deliver(
+            &mut state,
+            Ev::Hello {
+                protocol: 3,
+                agent: "codex".into(),
+                title: None,
+                guessed: false,
+            },
+        );
+        deliver(
+            &mut state,
+            Ev::History {
+                items: vec![],
+                more: false,
+                reset: true,
+            },
+        );
+        submit(&mut state, 7, Some("codex:a"), "bound", true);
+        deliver(
+            &mut state,
+            Ev::Conversation {
+                id: "codex:b".into(),
+            },
+        );
+        submit(&mut state, 7, Some("codex:a"), "stale", false);
+        let sends: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok())
+            .filter_map(|op| match op {
+                Out::ChatLine { line, .. } => {
+                    Some(serde_json::from_str::<serde_json::Value>(&line).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends.len(), 2);
+        for (send, name) in sends.iter().zip(["early", "bound"]) {
+            assert_eq!(send["binding"], "codex:a");
+            assert_eq!(send["attachments"][0]["name"], name);
+        }
+    }
+
+    #[test]
+    fn reopening_codex_in_the_same_pane_starts_with_a_fresh_channel() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::{Ev, Item};
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let open = |state: &mut State, subscription| {
+            state.chat_cmd(ChatCmd::Open { pane: 9, agent: "codex".into(), subscription: Some(subscription) });
+            state.chat.as_ref().unwrap().generation
+        };
+        let deliver = |state: &mut State, generation, event: Ev| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let greet = |state: &mut State, generation, id: &str| {
+            deliver(state, generation, Ev::Conversation { id: id.into() });
+            deliver(state, generation, Ev::Hello {
+                protocol: 3, agent: "codex".into(), title: Some(id.into()), guessed: false,
+            });
+        };
+        let history = |id: &str| Ev::History {
+            items: vec![Item::Text { id: id.into(), text: id.into() }], more: false, reset: true,
+        };
+        let view = |state: &State| state.chat.as_ref().unwrap().model.view();
+        let old = open(&mut state, 1);
+        greet(&mut state, old, "old");
+        deliver(&mut state, old, history("old"));
+        assert_eq!(view(&state).rows.len(), 1);
+        let model = &mut state.chat.as_mut().unwrap().model;
+        let held = model.sending("only for old", &[]).unwrap();
+        model.hold(&held);
+        state.chat_cmd(ChatCmd::Close);
+        let new = open(&mut state, 2);
+        assert_ne!(old, new);
+        assert!(std::iter::from_fn(|| wire.try_recv().ok()).any(|op| matches!(op, Out::ChatClose(g) if g == old)));
+        deliver(&mut state, old, history("late"));
+        assert!(view(&state).rows.is_empty());
+        assert!(view(&state).title.is_empty());
+        assert_eq!(view(&state).state, "connecting");
+        state.chat_say("early".into(), vec![]);
+        greet(&mut state, new, "new");
+        deliver(&mut state, new, Ev::History { items: vec![], more: false, reset: true });
+        assert_eq!(view(&state).title, "new");
+        let sends = std::iter::from_fn(|| wire.try_recv().ok()).filter_map(|op| match op {
+            Out::ChatLine { generation, line } => Some((generation, serde_json::from_str::<serde_json::Value>(&line).unwrap())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(sends, [(new, serde_json::json!({"op":"send","text":"early","binding":"new"}))]);
+
+        // Resume the original thread. Restore its held message alongside
+        // one just typed, only after that thread's history arrives.
+        let resumed = open(&mut state, 3);
+        assert!(view(&state).rows.is_empty());
+        state.chat_say("also for old".into(), vec![]);
+        greet(&mut state, resumed, "old");
+        assert!(!std::iter::from_fn(|| wire.try_recv().ok()).any(|op| matches!(op, Out::ChatLine { .. })));
+        deliver(&mut state, resumed, history("old"));
+        let texts = std::iter::from_fn(|| wire.try_recv().ok()).filter_map(|op| match op {
+            Out::ChatLine { generation, line } if generation == resumed => {
+                Some(serde_json::from_str::<serde_json::Value>(&line).unwrap()["text"].clone())
+            }
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(texts, ["only for old", "also for old"]);
+    }
+
+    #[test]
+    fn codex_restarts_while_the_phone_stays_in_the_chat() {
+        use thinkterm_agent_chat::{Ev, Item};
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "codex".into(), subscription: Some(9) });
+        let chat = state.chat.as_mut().unwrap();
+        let old = chat.generation;
+        chat.model.apply(Ev::Hello { protocol: 3, agent: "codex".into(), title: Some("Old".into()), guessed: false });
+        chat.model.apply(Ev::History {
+            items: vec![Item::Text { id: "old".into(), text: "old".into() }], more: false, reset: true,
+        });
+        state.codex_presence(false);
+        let chat = state.chat.as_ref().unwrap();
+        assert!(chat.model.view().rows.is_empty());
+        assert!(chat.model.has_problem());
+        let revision = chat.revision;
+        state.on_net(state.link_serial, 0, Net::ChatEnded { generation: old, missing: false, reason: "gone".into() });
+        assert!(state.chat_redial_at.is_none());
+        state.codex_presence(true);
+        state.codex_presence(true);
+        let chat = state.chat.as_ref().unwrap();
+        assert_eq!(chat.generation, old + 1);
+        assert_eq!(chat.subscription, Some(9));
+        assert!(chat.revision > revision);
+        assert_eq!(chat.model.view().state, "connecting");
+    }
+
+    #[test]
+    fn unsent_words_kept_from_an_older_codex_bridge_survive_its_update() {
+        use thinkterm_agent_chat::{Ev, Item};
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        let open = |state: &mut State| {
+            state.chat_cmd(ChatCmd::Open { pane: 4, agent: "codex".into(), subscription: Some(1) });
+            state.chat.as_ref().unwrap().generation
+        };
+        let deliver = |state: &mut State, generation, event: Ev| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let hello = || Ev::Hello { protocol: 3, agent: "codex".into(), title: None, guessed: false };
+        let history = || Ev::History { items: vec![Item::Text { id: "a".into(), text: "a".into() }], more: false, reset: true };
+        let rows = |state: &State| serde_json::to_string(&state.chat.as_ref().unwrap().model.view().rows).unwrap();
+        // A bridge from before names no conversation.
+        let old = open(&mut state);
+        deliver(&mut state, old, hello());
+        deliver(&mut state, old, history());
+        let model = &mut state.chat.as_mut().unwrap().model;
+        let held = model.sending("keep me", &[]).unwrap();
+        model.hold(&held);
+        state.chat_cmd(ChatCmd::Close);
+        // The host is updated: its bridge names the thread first.
+        let new = open(&mut state);
+        assert!(rows(&state).contains("keep me"));
+        deliver(&mut state, new, Ev::Conversation { id: "codex:t".into() });
+        deliver(&mut state, new, hello());
+        deliver(&mut state, new, history());
+        assert!(rows(&state).contains("keep me"));
+        assert_eq!(state.chat.as_ref().unwrap().model.binding(), Some("codex:t"));
+    }
+
+    #[test]
+    fn words_left_when_codex_went_show_again_when_it_comes_back() {
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 3, agent: "codex".into(), subscription: Some(9) });
+        let chat = state.chat.as_mut().unwrap();
+        let old = chat.generation;
+        // A bridge from before: no conversation named.
+        chat.model.apply(Ev::Hello { protocol: 3, agent: "codex".into(), title: None, guessed: false });
+        chat.model.apply(Ev::History { items: vec![], more: false, reset: true });
+        let held = chat.model.sending("while it restarts", &[]).unwrap();
+        chat.model.hold(&held);
+        let rows = |state: &State| serde_json::to_string(&state.chat.as_ref().unwrap().model.view().rows).unwrap();
+        state.codex_presence(false);
+        assert!(!rows(&state).contains("while it restarts"));
+        state.on_net(state.link_serial, 0, Net::ChatEnded { generation: old, missing: false, reason: "gone".into() });
+        state.codex_presence(true);
+        assert!(rows(&state).contains("while it restarts"));
+        assert!(state.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn words_held_when_the_codex_thread_closed_come_back_with_it() {
+        use thinkterm_agent_chat::{Ev, Item};
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        let open = |state: &mut State| {
+            state.chat_cmd(ChatCmd::Open { pane: 6, agent: "codex".into(), subscription: Some(1) });
+            state.chat.as_ref().unwrap().generation
+        };
+        let deliver = |state: &mut State, generation, event: Ev| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let greet = |state: &mut State, generation| {
+            deliver(state, generation, Ev::Conversation { id: "codex:t".into() });
+            deliver(state, generation, Ev::Hello { protocol: 3, agent: "codex".into(), title: None, guessed: false });
+            deliver(state, generation, Ev::History {
+                items: vec![Item::Text { id: "a".into(), text: "a".into() }], more: false, reset: true,
+            });
+        };
+        let rows = |state: &State| serde_json::to_string(&state.chat.as_ref().unwrap().model.view().rows).unwrap();
+        let first = open(&mut state);
+        greet(&mut state, first);
+        let model = &mut state.chat.as_mut().unwrap().model;
+        let held = model.sending("keep me", &[]).unwrap();
+        model.hold(&held);
+        // The thread closed: the bridge says its conversation went.
+        deliver(&mut state, first, Ev::Conversation { id: String::new() });
+        assert!(!rows(&state).contains("keep me"));
+        assert_eq!(state.chat.as_ref().unwrap().model.binding(), Some(""));
+        deliver(&mut state, first, Ev::Error {
+            need: Some(thinkterm_agent_chat::Need::CodexThread),
+            message: "the Codex conversation closed".into(), can_load: false,
+        });
+        state.on_net(state.link_serial, 0, Net::ChatEnded { generation: first, missing: false, reason: String::new() });
+        assert!(state.chat_redial_at.is_some());
+        assert!(!state.chat.as_ref().unwrap().model.has_problem());
+        state.chat_cmd(ChatCmd::Close);
+        let again = open(&mut state);
+        greet(&mut state, again);
+        assert!(rows(&state).contains("keep me"));
+        assert!(state.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn codex_leaving_after_its_conversation_went_waits_for_it_instead_of_redialling() {
+        use thinkterm_agent_chat::{Ev, Item};
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 6, agent: "codex".into(), subscription: Some(1) });
+        let deliver = |state: &mut State, generation, event: Ev| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let greet = |state: &mut State, generation| {
+            deliver(state, generation, Ev::Conversation { id: "codex:t".into() });
+            deliver(state, generation, Ev::Hello { protocol: 3, agent: "codex".into(), title: None, guessed: false });
+            deliver(state, generation, Ev::History {
+                items: vec![Item::Text { id: "a".into(), text: "a".into() }], more: false, reset: true,
+            });
+        };
+        let rows = |state: &State| serde_json::to_string(&state.chat.as_ref().unwrap().model.view().rows).unwrap();
+        let first = state.chat.as_ref().unwrap().generation;
+        greet(&mut state, first);
+        let model = &mut state.chat.as_mut().unwrap().model;
+        let held = model.sending("keep me", &[]).unwrap();
+        model.hold(&held);
+        // Its terminal quit: the bridge says so first, and a redial is due.
+        deliver(&mut state, first, Ev::Conversation { id: String::new() });
+        assert!(state.chat_redial_at.is_some());
+        // Then the pane is seen without Codex: no redial, the chat waits.
+        state.codex_presence(false);
+        assert!(state.chat_redial_at.is_none());
+        let chat = state.chat.as_ref().unwrap();
+        assert!(chat.waiting_for_codex);
+        assert!(chat.model.has_problem());
+        assert!(!rows(&state).contains("keep me"));
+        // Codex starts there again: the chat opens, and what was held is back.
+        state.codex_presence(true);
+        let again = state.chat.as_ref().unwrap().generation;
+        assert!(again != 0 && again != first);
+        greet(&mut state, again);
+        assert!(rows(&state).contains("keep me"));
+        assert!(state.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn the_last_few_codex_conversations_of_a_pane_keep_their_unsent_words() {
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        for thread in ["codex:a", "codex:b", "codex:c", "codex:d", "codex:e"] {
+            state.chat_cmd(ChatCmd::Open { pane: 5, agent: "codex".into(), subscription: Some(1) });
+            let generation = state.chat.as_ref().unwrap().generation;
+            let hello = Ev::Hello { protocol: 3, agent: "codex".into(), title: None, guessed: false };
+            for event in [Ev::Conversation { id: thread.into() }, hello] {
+                state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+            }
+            let model = &mut state.chat.as_mut().unwrap().model;
+            let held = model.sending(thread, &[]).unwrap();
+            model.hold(&held);
+            state.chat_cmd(ChatCmd::Close);
+        }
+        let mut kept: Vec<_> = state.pending_sends.keys().map(|(_, pane, _, binding)| (*pane, binding.clone().unwrap())).collect();
+        kept.sort();
+        let newest = ["codex:b", "codex:c", "codex:d", "codex:e"].map(|thread| (5, thread.to_string()));
+        assert_eq!(kept, newest);
     }
 
     #[test]
