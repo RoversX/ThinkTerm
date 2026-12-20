@@ -3201,6 +3201,10 @@ fn limit_view(limit: &crate::UsageLimit) -> LimitView {
     let label = match limit.kind.as_str() {
         "five_hour" => tr("chat-context-limit-five-hour"),
         "seven_day" => tr("chat-context-limit-seven-day"),
+        "daily" => tr("chat-context-limit-daily"),
+        "monthly" => tr("chat-context-limit-monthly"),
+        // A window of a length that has no name.
+        "usage" => tr("chat-context-limit-usage"),
         // Another the agent names (a gateway's `spend_limit`): its name.
         other => {
             let words = other.replace('_', " ");

@@ -702,6 +702,8 @@ enum Pending {
     Older(Value),
     Join,
     Skills,
+    /// The plan's usage limits, read as the chat opens.
+    Limits,
     /// One of Codex's own commands, run from the chat: refused or not.
     Command,
 }
@@ -801,6 +803,16 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
     out.send(&chat.models())?;
     out.send(&chat.commands())?;
     chat.send_context(&out)?;
+    // The plan's usage limits: read once, then told as they change. An
+    // account with none (an API key), or a Codex that cannot say, leaves
+    // them out. The thread's provider is asked once it is loaded.
+    let params = if chat.joined {
+        json!({ "threadId": chat.thread, "excludeResetCreditDetails": true })
+    } else {
+        json!({ "excludeResetCreditDetails": true })
+    };
+    let id = daemon.request("account/rateLimits/read", params)?;
+    chat.pending.insert(id, Pending::Limits);
 
     while let Some(input) = daemon.next(chat.writing_due()) {
         let Some(input) = input else {
@@ -1073,6 +1085,21 @@ fn handle_message(daemon: &mut Daemon, chat: &mut Chat, out: &Out, message: Valu
                     }
                 }
                 (Pending::Skills, Some(err)) => log::info!("agent chat: no skills: {err}"),
+                (Pending::Limits, None) => {
+                    // The plan's own, from the view by limit when there is
+                    // one: the single one is whichever Codex heard of last.
+                    let result = &message["result"];
+                    let own = result["rateLimitsByLimitId"].as_object().and_then(|by_id| {
+                        by_id
+                            .iter()
+                            .find(|(id, _)| id.eq_ignore_ascii_case("codex"))
+                            .map(|(_, snapshot)| snapshot)
+                    });
+                    chat.rollout
+                        .limits_told(own.unwrap_or(&result["rateLimits"]));
+                    chat.send_context(out)?;
+                }
+                (Pending::Limits, Some(err)) => log::debug!("agent chat: no usage limits: {err}"),
                 (Pending::Start(choice), Some(err)) => {
                     // The model asked for goes with the next turn instead,
                     // unless another was asked for meanwhile.
@@ -1128,6 +1155,13 @@ fn handle_message(daemon: &mut Daemon, chat: &mut Chat, out: &Out, message: Valu
         // Skills changed on disk: of every thread, so said without one.
         (Some("skills/changed"), None) => {
             chat.list_skills(daemon)?;
+            Ok(true)
+        }
+        // The account's, not a thread's: what is told goes over what was.
+        (Some("account/rateLimits/updated"), None) => {
+            chat.rollout
+                .limits_changed(&message["params"]["rateLimits"]);
+            chat.send_context(out)?;
             Ok(true)
         }
         (Some(method), None) => {
