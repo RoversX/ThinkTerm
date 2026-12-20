@@ -1,9 +1,14 @@
 package com.roversx.thinkterm
 
+import android.os.Build
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -28,6 +33,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -76,6 +82,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -402,36 +409,62 @@ fun IosSwitch(checked: Boolean, onChange: (Boolean) -> Unit) {
     }
 }
 
-/// iOS's segmented control: the choices in a quiet track, the chosen one
-/// raised in a card of its own.
+/// iOS's segmented control: the choices in a quiet capsule, the chosen one
+/// raised in a capsule of its own that slides over to the one tapped.
 @Composable
 fun IosSegments(options: List<String>, selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
     val colors = groupedColors()
-    Row(
-        modifier.height(32.dp).clip(RoundedCornerShape(9.dp)).background(colors.fill).padding(2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        options.forEachIndexed { index, label ->
-            val on = index == selected
+    val view = LocalView.current
+    BoxWithConstraints(modifier.height(32.dp).clip(CircleShape).background(colors.fill).padding(2.dp)) {
+        val count = options.size.coerceAtLeast(1)
+        val gap = 2.dp
+        val each = if (constraints.hasBoundedWidth) ((maxWidth - gap * (count - 1)) / count).coerceAtLeast(0.dp) else 0.dp
+        val x by animateDpAsState(
+            (each + gap) * selected.coerceIn(0, count - 1),
+            spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = Dp.VisibilityThreshold),
+            label = "segment",
+        )
+        // The words go bold as the capsule comes under them, not before.
+        val under = if (selected in options.indices) ((x + each / 2) / (each + gap)).toInt().coerceIn(0, count - 1) else -1
+        if (selected in options.indices) {
             Box(
                 Modifier
-                    .weight(1f)
-                    .height(28.dp)
-                    .then(if (on) Modifier.shadow(1.dp, RoundedCornerShape(7.dp)) else Modifier)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(if (on) (if (colors.dark) Color(0xFF636366) else Color.White) else Color.Transparent)
-                    .clickable { onSelect(index) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    label,
-                    color = colors.primary,
-                    fontSize = 13.sp,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                )
+                    .offset(x = x)
+                    .width(each)
+                    .fillMaxHeight()
+                    .shadow(1.dp, CircleShape)
+                    .background(if (colors.dark) Color(0xFF4A4A4E) else Color.White, CircleShape),
+            )
+        }
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+            options.forEachIndexed { index, label ->
+                val on = index == under
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        // No ripple: the raised capsule coming over answers the tap.
+                        .clickable(interactionSource = null, indication = null) {
+                            // A tick as the choice changes.
+                            if (index != selected) {
+                                view.performHapticFeedback(
+                                    if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.SEGMENT_TICK else HapticFeedbackConstants.CLOCK_TICK,
+                                )
+                            }
+                            onSelect(index)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        color = colors.primary,
+                        fontSize = 13.sp,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                    )
+                }
             }
         }
     }
