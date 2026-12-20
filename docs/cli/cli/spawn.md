@@ -78,6 +78,18 @@ commands deal with threads directly:
   are listed (Space, project, thread and id) and nothing is renamed. A name
   that leaves the thread as it is changes nothing. `--json` prints the
   thread's id, name, project and workspace.
+* `thinkterm cli project add PATH [--space SPACE] [--name NAME]` - adds a
+  folder to a Space as a project, with a thread called "main", and prints
+  the project's id; it shows in the sidebar at once. The default Space is
+  the one of the current pane's thread, else the server's only Space; the
+  default name is the folder's. On a server on this machine, a relative
+  path is taken from the current directory and the folder must be there; on
+  a server reached through a proxy, the path is the server's and is given
+  in full (absolute, or starting with `~`). A folder the Space has a
+  project for already is that project: its id is printed, an archived one
+  is brought back, and one without a thread gets "main" (`--name` names only
+  a project made now). `--json` prints the project's id, name, Space and
+  folder, whether it was made or brought back now, and the thread made now.
 
 The threads are those of the server the command reaches. A mux server keeps
 its own: on a remote host, the ones every device connected to it shows. On
@@ -86,8 +98,8 @@ commands work with them when the window keeps its local terminals in a
 background session server (Settings > General > Session server > *Keep local
 terminals in a background session server*, the default for new installs).
 When the window runs its terminals itself, they say so and make nothing.
-Neither `thinkterm cli thread` nor `spawn --thread` starts a server: one
-started for them would hold threads that nothing shows.
+Neither `thinkterm cli thread`, `thinkterm cli project` nor `spawn --thread`
+starts a server: one started for them would hold threads that nothing shows.
 
 ## Synopsis
 

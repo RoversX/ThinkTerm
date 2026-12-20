@@ -336,7 +336,7 @@ pub(crate) fn thread_workspace(thread: &TtThread) -> String {
 
 /// The server's name for the workspace of thread `thread_id` of project
 /// `project_id` (`thinkterm_tree::workspace_name` on the server).
-fn workspace_name(project_id: &str, thread_id: &str) -> String {
+pub(crate) fn workspace_name(project_id: &str, thread_id: &str) -> String {
     format!("thinkterm:{project_id}:{thread_id}")
 }
 
@@ -536,7 +536,7 @@ pub(crate) fn find_thread<'a>(
 
 /// `rows` under `columns`, each line indented, for a message that lists
 /// them. Every cell as it can be shown.
-fn indented_table(columns: &[&str], rows: Vec<Vec<String>>) -> String {
+pub(crate) fn indented_table(columns: &[&str], rows: Vec<Vec<String>>) -> String {
     let columns: Vec<Column> = columns
         .iter()
         .map(|name| Column {
@@ -727,10 +727,11 @@ pub(crate) fn made_meanwhile<'a>(
 }
 
 /// Held while `spawn --thread` looks for its thread, makes it and puts its
-/// program in it. Commands run at the same moment on this machine then find
-/// the thread the first one made, and its window, rather than each making
-/// its own window, or a copy of the thread (`made_meanwhile` is for a
-/// command elsewhere). Let go when dropped, or when the process ends; one
+/// program in it, and while `project add` looks for its project and makes
+/// it. Commands run at the same moment on this machine then find the thread
+/// or project the first one made, and its window, rather than each making
+/// its own window, or a copy (`made_meanwhile` is for a command
+/// elsewhere). Let go when dropped, or when the process ends; one
 /// that waits too long goes ahead without it.
 pub(crate) struct ThreadLock {
     _file: Option<std::fs::File>,
@@ -762,7 +763,7 @@ pub(crate) async fn lock_threads() -> ThreadLock {
 /// time in milliseconds and eight hex digits, with no dashes in the random
 /// part. The server mints its own as `kind-` and a dashed uuid, which the
 /// desktop reads as rows of a landing it may drop.
-fn new_id(kind: &str) -> String {
+pub(crate) fn new_id(kind: &str) -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(

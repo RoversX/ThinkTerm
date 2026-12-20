@@ -19,6 +19,7 @@ mod list;
 mod list_clients;
 mod move_pane_to_new_tab;
 mod open_page;
+mod project;
 mod proxy;
 mod quic_creds;
 mod rename_workspace;
@@ -272,6 +273,11 @@ Outputs the pane-id for the newly created pane on success"
     #[command(name = "thread")]
     Thread(thread::ThreadCommand),
 
+    /// The projects the sidebar shows, as the server that keeps them has
+    /// them: add a folder as one, with its first thread.
+    #[command(name = "project")]
+    Project(project::ProjectCommand),
+
     /// Send text to a pane as though it were pasted.
     /// If bracketed paste mode is enabled in the pane, then the
     /// text will be sent as a bracketed paste. No Enter is added:
@@ -501,7 +507,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
     // now for them would hold them for nobody to see.
     let no_auto_start = cli.no_auto_start
         || match &cli.sub {
-            CliSubCommand::Thread(_) => true,
+            CliSubCommand::Thread(_) | CliSubCommand::Project(_) => true,
             CliSubCommand::SpawnCommand(cmd) => cmd.puts_in_thread(),
             _ => false,
         };
@@ -509,7 +515,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
     // unix domains, as the window does: read before the first connection
     // rather than after it, which found the default one.
     let early_config = match &cli.sub {
-        CliSubCommand::Thread(_) => Some(crate::init_config(opts)?),
+        CliSubCommand::Thread(_) | CliSubCommand::Project(_) => Some(crate::init_config(opts)?),
         CliSubCommand::SpawnCommand(cmd) if cmd.puts_in_thread() => Some(crate::init_config(opts)?),
         _ => None,
     };
@@ -555,6 +561,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
             cmd.run(client, &config).await
         }
         CliSubCommand::Thread(cmd) => cmd.run(client).await,
+        CliSubCommand::Project(cmd) => cmd.run(client).await,
         CliSubCommand::OpenPage(cmd) => cmd.run(client, &crate::init_config(opts)?).await,
         CliSubCommand::Proxy(cmd) => cmd.run(client, &crate::init_config(opts)?).await,
         CliSubCommand::ConnectReverseProxy(cmd) => cmd.run(client).await,

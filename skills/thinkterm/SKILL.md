@@ -34,7 +34,9 @@ starts nothing: name the one you mean by its id. `--workspace` alone makes no
 thread, and the sidebar shows no window in a workspace without one.
 `thinkterm cli thread list` shows the threads, and `thinkterm cli list` which
 thread each pane is in; `thinkterm cli thread rename THREAD --name NAME` renames
-one (by its id when several share the name).
+one (by its id when several share the name). For work in a folder that is no
+project yet, `thinkterm cli project add PATH` adds it to the Space you run in
+(or `--space SPACE`) and prints its id, for `--project`.
 
 Some commands affect what the user or other agents are using, such as typing into a
 pane you did not open, closing panes or stopping the server; you may want to ask the
