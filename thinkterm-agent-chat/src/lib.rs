@@ -57,7 +57,9 @@ pub fn chat_agent(agent_id: &str) -> bool {
 /// ([`Item::Command`], [`Item::Tool`]), a file shown on the client's
 /// asking ([`Op::Open`], [`Ev::File`]), what a model is for
 /// ([`ModelChoice::description`]), the work the agent runs beside the
-/// conversation ([`Ev::Tasks`], [`Op::Task`]).
+/// conversation ([`Ev::Tasks`], [`Op::Task`]), notes of what the agent
+/// tells as it works ([`NoteKind::Notice`], [`NoteKind::Retrying`],
+/// [`NoteKind::Compacting`]).
 pub const PROTOCOL: u32 = 3;
 /// The longest line either side takes in.
 pub const MAX_LINE: usize = 8 << 20;
@@ -856,6 +858,17 @@ pub enum NoteKind {
     Interrupted,
     /// The turn failed; `text` says how.
     Failed,
+    /// What the agent tells of itself as it works, or what something other
+    /// than the person (a sub-agent, a check of its goal) put in the
+    /// conversation: `text`, in its own words.
+    Notice,
+    /// The model's service failed and the agent tries again: `text` is the
+    /// try and how many it makes ("2 5"), and on a line of its own what
+    /// failed. Taken back once an answer comes.
+    Retrying,
+    /// Earlier turns are being summed up to make room. Taken back once
+    /// they are.
+    Compacting,
     /// How long the turn worked: `text` is its seconds. Made by the view
     /// from [`Ev::Worked`]; never sent as an item.
     Worked,

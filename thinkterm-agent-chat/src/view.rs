@@ -2244,22 +2244,37 @@ impl Chat {
                 status,
                 pictures,
             } => {
-                let label = match name.as_str() {
+                // Where its first line names it, what is under that is
+                // what opens.
+                let (first, rest) = match detail.split_once('\n') {
+                    Some((first, rest)) => (first.trim(), rest.trim()),
+                    None => (detail.trim(), ""),
+                };
+                let (label, body) = match name.as_str() {
                     "web_search" => {
                         let mut args = FluentArgs::new();
                         args.set("query", detail.clone());
-                        tr_args("chat-searched-web", &args)
+                        (tr_args("chat-searched-web", &args), "")
                     }
-                    "view_image" => tr("chat-viewed-image"),
-                    "agent" => tr("chat-sub-agent"),
+                    "web_fetch" => {
+                        let mut args = FluentArgs::new();
+                        args.set("url", first.to_string());
+                        (tr_args("chat-fetched", &args), rest)
+                    }
+                    "view_image" => (tr("chat-viewed-image"), detail.as_str()),
+                    "agent" => (tr("chat-sub-agent"), detail.as_str()),
+                    // A sub-agent's report: the line it came as, over it.
+                    "agent_report" => (first.to_string(), rest),
                     _ => {
                         let mut args = FluentArgs::new();
                         args.set("tool", name.clone());
-                        tr_args("chat-used", &args)
+                        (tr_args("chat-used", &args), detail.as_str())
                     }
                 };
-                let shown = if !detail.is_empty() && name != "web_search" {
-                    self.shown(id, || FoldBody::Output { text: detail.clone() })
+                let shown = if !body.is_empty() {
+                    self.shown(id, || FoldBody::Output {
+                        text: body.to_string(),
+                    })
                 } else {
                     Shown {
                         badge: None,
@@ -2283,6 +2298,27 @@ impl Chat {
                 match note {
                     NoteKind::Compacted => across(tr("chat-note-compacted")),
                     NoteKind::Interrupted => across(tr("chat-note-interrupted")),
+                    NoteKind::Notice => across(text.clone()),
+                    NoteKind::Retrying => {
+                        // "try tries", and on a line of its own what failed.
+                        let (tries, why) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+                        let mut tries = tries.split_whitespace().map(|n| n.parse::<u32>().ok());
+                        let (Some(Some(attempt)), Some(Some(max))) = (tries.next(), tries.next())
+                        else {
+                            return None;
+                        };
+                        let mut args = FluentArgs::new();
+                        args.set("attempt", attempt);
+                        args.set("max", max);
+                        let why = why.trim();
+                        across(if why.is_empty() {
+                            tr_args("chat-note-retrying-alone", &args)
+                        } else {
+                            args.set("why", why.to_string());
+                            tr_args("chat-note-retrying", &args)
+                        })
+                    }
+                    NoteKind::Compacting => across(tr("chat-note-compacting")),
                     NoteKind::Failed => {
                         let mut args = FluentArgs::new();
                         args.set("why", text.clone());
@@ -2681,10 +2717,12 @@ fn uploads_named(text: &str) -> (String, Vec<AttachmentView>) {
 /// Whether an item is something the agent did (thought, looked, ran,
 /// changed, used), not something said.
 fn is_work(item: &Item) -> bool {
-    matches!(
-        item,
-        Item::Thinking { .. } | Item::Command { .. } | Item::Edit { .. } | Item::Tool { .. }
-    )
+    match item {
+        // What a sub-agent came back with stands on its own.
+        Item::Tool { name, .. } => name != "agent_report",
+        Item::Thinking { .. } | Item::Command { .. } | Item::Edit { .. } => true,
+        _ => false,
+    }
 }
 
 /// What a run of work came to, for its one line: each kind counted, in the
@@ -4941,6 +4979,95 @@ mod tests {
         let keys: Vec<_> = pictures.iter().map(|p| p.picture.clone()).collect();
         assert_eq!(keys, [Some("r1#0".to_string()), Some("t1#0".to_string()), None]);
         assert_eq!(chat.new_pictures(), [("t1#0".to_string(), "BBBB".to_string())]);
+    }
+
+    #[test]
+    fn what_an_agent_tells_as_it_works_and_a_sub_agent_s_report_read_as_they_should() {
+        let mut chat = Chat::new(1, "soul");
+        let note = |id: &str, note, text: &str| Item::Note {
+            id: id.into(),
+            note,
+            text: text.into(),
+        };
+        let tool = |id: &str, name: &str, detail: &str| Item::Tool {
+            id: id.into(),
+            name: name.into(),
+            detail: detail.into(),
+            status: Status::Done,
+            pictures: vec![],
+        };
+        chat.apply(Ev::History {
+            items: vec![
+                note("n", NoteKind::Notice, "Hook: formatted 2 files"),
+                note("r", NoteKind::Retrying, "2 5\noverloaded"),
+                note("q", NoteKind::Retrying, "3 5"),
+                note("c", NoteKind::Compacting, ""),
+                // Not read: shown as nothing.
+                note("x", NoteKind::Retrying, "soon"),
+                tool("a", "agent_report", "Agent \"Count\" finished\n\n42 words"),
+                tool("b", "agent_report", "Agent \"Lint\" finished"),
+                tool("f", "web_fetch", "https://example.com/a"),
+            ],
+            more: false,
+            reset: true,
+        });
+        let rows = chat.view().rows;
+        let notes: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Note {
+                    text, aside: false, ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut tries = FluentArgs::new();
+        tries.set("attempt", 2u32);
+        tries.set("max", 5u32);
+        tries.set("why", "overloaded");
+        let mut alone = FluentArgs::new();
+        alone.set("attempt", 3u32);
+        alone.set("max", 5u32);
+        assert_eq!(
+            notes,
+            [
+                "Hook: formatted 2 files".to_string(),
+                tr_args("chat-note-retrying", &tries),
+                tr_args("chat-note-retrying-alone", &alone),
+                tr("chat-note-compacting"),
+            ]
+        );
+        // Each report stands on its own, named by the line it came as.
+        let folds: Vec<(&str, &str, bool)> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Fold {
+                    id,
+                    label,
+                    can_open,
+                    ..
+                } => Some((id.as_str(), label.as_str(), *can_open)),
+                _ => None,
+            })
+            .collect();
+        let mut url = FluentArgs::new();
+        url.set("url", "https://example.com/a");
+        let fetched = tr_args("chat-fetched", &url);
+        assert_eq!(
+            folds,
+            [
+                ("a", "Agent \"Count\" finished", true),
+                ("b", "Agent \"Lint\" finished", false),
+                ("f", fetched.as_str(), false),
+            ]
+        );
+        chat.toggle("a");
+        let view = chat.view();
+        let opened = view.rows.iter().any(|row| {
+            matches!(row, Row::Fold { id, body: Some(FoldBody::Output { text }), .. }
+                if id == "a" && text == "42 words")
+        });
+        assert!(opened, "{:?}", view.rows);
     }
 
     #[test]
