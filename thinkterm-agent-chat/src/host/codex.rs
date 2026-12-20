@@ -11,7 +11,10 @@
 
 use super::rollout::Rollout;
 use super::{head, now, read_ops, tail, ws, Input, Out, Target};
-use crate::{AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, Ev, FileEdit, Item, Look, LookKind, ModelChoice, Need, NoteKind, Op, Status};
+use crate::{
+    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, Ev, FileEdit, Item,
+    Look, LookKind, ModelChoice, Need, NoteKind, Op, Question, QuestionOption, Status,
+};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -419,9 +422,9 @@ struct Chat {
     state: AgentState,
     /// The cursor to the turns before those sent.
     older: Option<Value>,
-    /// What is being asked: the ask's id, the request's own id (a number
-    /// or a string), and its kind.
-    asks: HashMap<String, (Value, Ask)>,
+    /// What is being asked, by the ask's id: the request's own id (a number
+    /// or a string), the ask, and how it is answered.
+    asks: HashMap<String, (Value, Ask, Answering)>,
     /// Files of the changes seen, by item, to say which an approval is for.
     edits: HashMap<String, Vec<String>>,
     /// What each request in flight was for.
@@ -682,7 +685,7 @@ impl Chat {
     /// What is still asked, said again after history from the start, which
     /// a client takes to answer all asks of before.
     fn ask_again(&self, out: &Out) -> Result<()> {
-        for (_, ask) in self.asks.values() {
+        for (_, ask, _) in self.asks.values() {
             out.send(&Ev::Ask { ask: ask.clone() })?;
         }
         Ok(())
@@ -981,18 +984,27 @@ fn handle_op(daemon: &mut Daemon, chat: &mut Chat, out: &Out, op: Op) -> Result<
             }
             None => out.refused("nothing is running")?,
         },
-        Op::Answer { ask, choice, .. } => match chat.asks.remove(&ask) {
-            Some((request, _)) => {
-                let decision = match choice {
-                    Choice::Accept => "accept",
-                    Choice::AcceptForSession => "acceptForSession",
-                    Choice::Decline => "decline",
-                };
-                daemon.send(&json!({ "id": request, "result": { "decision": decision } }))?;
-                out.send(&Ev::Resolved { id: ask })?;
+        Op::Answer {
+            ask,
+            choice,
+            answers,
+            selections,
+        } => {
+            let answered = chat.asks.get(&ask).map(|(request, asked, answering)| {
+                answer_of(asked, answering, choice, answers, selections)
+                    .map(|result| json!({ "id": request, "result": result }))
+            });
+            match answered {
+                Some(Ok(reply)) => {
+                    daemon.send(&reply)?;
+                    chat.asks.remove(&ask);
+                    out.send(&Ev::Resolved { id: ask })?;
+                }
+                // Still asked: it may be answered again.
+                Some(Err(why)) => out.refused(why)?,
+                None => out.refused("that question is no longer asked")?,
             }
-            None => out.refused("that question is no longer asked")?,
-        },
+        }
         // What the last page left out goes first: it is newer than the
         // turns before it.
         Op::Older if !chat.held.is_empty() => {
@@ -1119,35 +1131,9 @@ fn handle_message(daemon: &mut Daemon, chat: &mut Chat, out: &Out, message: Valu
             if params["threadId"].as_str() != Some(chat.thread.as_str()) {
                 return Ok(true);
             }
-            let ask = match method {
-                "item/commandExecution/requestApproval" => Some(Ask {
-                    id: ask_id(&request),
-                    kind: AskKind::Command,
-                    body: cut(&display_command(params["command"].as_str().unwrap_or_default()), ASK_KEPT),
-                    reason: params["reason"].as_str().map(str::to_string),
-                    cwd: params["cwd"].as_str().map(str::to_string),
-                    choices: vec![Choice::Accept, Choice::AcceptForSession, Choice::Decline],
-                    questions: Vec::new(),
-                }),
-                "item/fileChange/requestApproval" => {
-                    let item = params["itemId"].as_str().unwrap_or_default();
-                    let files = chat.edits.get(item).cloned().unwrap_or_default();
-                    Some(Ask {
-                        id: ask_id(&request),
-                        kind: AskKind::Edit,
-                        body: files.join("\n"),
-                        reason: params["reason"].as_str().map(str::to_string),
-                        cwd: None,
-                        choices: vec![Choice::Accept, Choice::AcceptForSession, Choice::Decline],
-                        questions: Vec::new(),
-                    })
-                }
-                // Other questions (input, permissions, MCP) are answered in
-                // the terminal.
-                _ => None,
-            };
-            if let Some(ask) = ask {
-                chat.asks.insert(ask.id.clone(), (request, ask.clone()));
+            if let Some((ask, answering)) = ask_of(method, &request, params, &chat.edits) {
+                chat.asks
+                    .insert(ask.id.clone(), (request, ask.clone(), answering));
                 out.send(&Ev::Ask { ask })?;
             }
             Ok(true)
@@ -1279,6 +1265,270 @@ fn set_state(chat: &mut Chat, out: &Out, state: AgentState) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// How an answer to one of the daemon's requests is put.
+#[derive(Clone, Debug, PartialEq)]
+enum Answering {
+    /// `{decision}`: may it run a command, or change files?
+    Decision,
+    /// `{answers}` by question: the questions' ids, in the order asked.
+    Questions(Vec<String>),
+    /// `{permissions, scope}`: the permissions asked for, given as asked
+    /// or not at all.
+    Permissions(Value),
+    /// Only in the terminal.
+    Terminal,
+}
+
+/// What the daemon's request `method` (of id `request`) asks the person,
+/// and how it is answered: None for one the chat does not show. `edits`
+/// are the files of the changes seen, by item.
+fn ask_of(
+    method: &str,
+    request: &Value,
+    params: &Value,
+    edits: &HashMap<String, Vec<String>>,
+) -> Option<(Ask, Answering)> {
+    let ask = |kind, body: String, cwd: Option<&str>, choices| Ask {
+        id: ask_id(request),
+        kind,
+        body,
+        reason: params["reason"].as_str().map(str::to_string),
+        cwd: cwd.map(str::to_string),
+        choices,
+        questions: Vec::new(),
+    };
+    let approval = || vec![Choice::Accept, Choice::AcceptForSession, Choice::Decline];
+    Some(match method {
+        "item/commandExecution/requestApproval" => (
+            ask(
+                AskKind::Command,
+                cut(
+                    &display_command(params["command"].as_str().unwrap_or_default()),
+                    ASK_KEPT,
+                ),
+                params["cwd"].as_str(),
+                approval(),
+            ),
+            Answering::Decision,
+        ),
+        "item/fileChange/requestApproval" => {
+            let item = params["itemId"].as_str().unwrap_or_default();
+            let files = edits.get(item).cloned().unwrap_or_default();
+            (
+                ask(AskKind::Edit, files.join("\n"), None, approval()),
+                Answering::Decision,
+            )
+        }
+        // More than the sandbox lets it do: for the turn, or the session.
+        "item/permissions/requestApproval" => (
+            ask(
+                AskKind::Access,
+                permissions_asked(&params["permissions"]),
+                params["cwd"].as_str(),
+                approval(),
+            ),
+            Answering::Permissions(params["permissions"].clone()),
+        ),
+        // Questions to pick an answer of each for are answered here; one
+        // to write an answer to, or to keep secret, in the terminal.
+        "item/tool/requestUserInput" => {
+            let mut ids = Vec::new();
+            let mut questions = Vec::new();
+            let mut here = true;
+            for asked in params["questions"].as_array().into_iter().flatten() {
+                let options: Vec<QuestionOption> = asked["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| {
+                        Some(QuestionOption {
+                            label: option["label"].as_str()?.to_string(),
+                            description: cut(
+                                option["description"].as_str().unwrap_or_default(),
+                                ASK_KEPT,
+                            ),
+                        })
+                    })
+                    .collect();
+                here &= !options.is_empty() && asked["isSecret"] != true;
+                ids.push(asked["id"].as_str().unwrap_or_default().to_string());
+                questions.push(Question {
+                    question: cut(asked["question"].as_str().unwrap_or_default(), ASK_KEPT),
+                    header: cut(asked["header"].as_str().unwrap_or_default(), ASK_KEPT),
+                    options,
+                    multi: false,
+                });
+            }
+            here &= !questions.is_empty();
+            let mut ask = ask(
+                AskKind::Question,
+                String::new(),
+                None,
+                if here {
+                    vec![Choice::Accept, Choice::Decline]
+                } else {
+                    Vec::new()
+                },
+            );
+            ask.reason = None;
+            ask.questions = questions;
+            (
+                ask,
+                if here {
+                    Answering::Questions(ids)
+                } else {
+                    Answering::Terminal
+                },
+            )
+        }
+        // An MCP server's own form, page or check: what it asks, named by
+        // the server, answered in the terminal.
+        "mcpServer/elicitation/request" => {
+            let said = ["message", "title", "description", "url"]
+                .iter()
+                .find_map(|key| params[*key].as_str().filter(|said| !said.trim().is_empty()))
+                .unwrap_or_default();
+            let question = match params["serverName"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+            {
+                Some(server) => format!("{server}: {said}"),
+                None => said.to_string(),
+            };
+            let mut ask = ask(AskKind::Question, String::new(), None, Vec::new());
+            ask.reason = None;
+            ask.questions = vec![Question {
+                question: cut(&question, ASK_KEPT),
+                header: String::new(),
+                options: Vec::new(),
+                multi: false,
+            }];
+            (ask, Answering::Terminal)
+        }
+        _ => return None,
+    })
+}
+
+/// What a permission request asks for, a line each, in the words of Codex's
+/// own terminal: the network, and the files to read or write (or not to
+/// read). `entries` say it all where they are there; `read` and `write` are
+/// the older words for the plain paths among them.
+fn permissions_asked(asked: &Value) -> String {
+    let mut lines = Vec::new();
+    if asked["network"]["enabled"] == true {
+        lines.push("network".to_string());
+    }
+    let files = &asked["fileSystem"];
+    match files["entries"].as_array() {
+        Some(entries) => {
+            for entry in entries {
+                let path = &entry["path"];
+                let target = match path["type"].as_str() {
+                    Some("glob_pattern") => {
+                        format!("glob {}", path["pattern"].as_str().unwrap_or_default())
+                    }
+                    Some("special") => special_path(&path["value"]),
+                    _ => path["path"].as_str().unwrap_or_default().to_string(),
+                };
+                lines.push(match entry["access"].as_str().unwrap_or_default() {
+                    "deny" => format!("deny read {target}"),
+                    access => format!("{access} {target}"),
+                });
+            }
+        }
+        None => {
+            for access in ["read", "write"] {
+                for path in files[access]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    lines.push(format!("{access} {path}"));
+                }
+            }
+        }
+    }
+    cut(&lines.join("\n"), ASK_KEPT)
+}
+
+/// One of the places Codex names rather than gives a path for, as its own
+/// terminal names it, with the folder in it where one is given.
+fn special_path(value: &Value) -> String {
+    let base = match value["kind"].as_str().unwrap_or_default() {
+        "root" => ":root",
+        "minimal" => ":minimal",
+        "project_roots" | "current_working_directory" => ":workspace_roots",
+        "tmpdir" => ":tmpdir",
+        "slash_tmp" => "/tmp",
+        "unknown" => value["path"].as_str().unwrap_or("unknown"),
+        other => other,
+    };
+    match value["subpath"].as_str().filter(|sub| !sub.is_empty()) {
+        Some(sub) => format!("{base}/{sub}"),
+        None => base.to_string(),
+    }
+}
+
+/// The answer to `asked`, answered `choice`, as the daemon takes it; or
+/// why it cannot be. `answers` and `selections` are the picks for
+/// questions, as an older client and a newer one send them.
+fn answer_of(
+    asked: &Ask,
+    answering: &Answering,
+    choice: Choice,
+    answers: Vec<String>,
+    selections: Vec<Vec<String>>,
+) -> Result<Value, &'static str> {
+    if !asked.choices.contains(&choice) {
+        return Err(match answering {
+            Answering::Terminal => "answer it in the terminal",
+            _ => "that answer is not offered",
+        });
+    }
+    Ok(match answering {
+        Answering::Decision => json!({ "decision": match choice {
+            Choice::Accept => "accept",
+            Choice::AcceptForSession => "acceptForSession",
+            Choice::Decline => "decline",
+        } }),
+        // None answered, as Codex's terminal sends a question left so.
+        Answering::Questions(ids) if choice == Choice::Decline => json!({
+            "answers": ids.iter().map(|id| (id.clone(), json!({ "answers": [] }))).collect::<serde_json::Map<_, _>>()
+        }),
+        Answering::Questions(ids) => {
+            let picks: Vec<String> = if selections.is_empty() {
+                answers
+            } else {
+                selections
+                    .into_iter()
+                    .map(|picked| match <[String; 1]>::try_from(picked) {
+                        Ok([one]) => one,
+                        Err(_) => String::new(),
+                    })
+                    .collect()
+            };
+            if picks.len() != asked.questions.len() || picks.len() != ids.len() {
+                return Err("answer every question");
+            }
+            let mut by_id = serde_json::Map::new();
+            for ((question, id), pick) in asked.questions.iter().zip(ids).zip(picks) {
+                if !question.options.iter().any(|option| option.label == pick) {
+                    return Err("answer each question with one of its answers");
+                }
+                by_id.insert(id.clone(), json!({ "answers": [pick] }));
+            }
+            json!({ "answers": by_id })
+        }
+        Answering::Permissions(asked_for) => match choice {
+            Choice::Accept => json!({ "permissions": asked_for, "scope": "turn" }),
+            Choice::AcceptForSession => json!({ "permissions": asked_for, "scope": "session" }),
+            Choice::Decline => json!({ "permissions": {}, "scope": "turn" }),
+        },
+        Answering::Terminal => return Err("answer it in the terminal"),
+    })
 }
 
 /// A request id as the client sees it.
@@ -2233,5 +2483,157 @@ mod tests {
         assert_eq!(state_of(&json!({"type":"active","activeFlags":["waitingOnApproval"]})), AgentState::Blocked);
         assert_eq!(state_of(&json!({"type":"active","activeFlags":[]})), AgentState::Working);
         assert_eq!(state_of(&json!({"type":"idle"})), AgentState::Idle);
+    }
+
+    #[test]
+    fn questions_to_pick_from_and_permissions_are_answered_here_as_codex_takes_them() {
+        let edits = HashMap::new();
+        let params = json!({ "threadId": "t", "turnId": "u", "itemId": "i", "isBlocking": true, "questions": [
+            { "id": "color", "header": "Color", "question": "Which color?", "isOther": true, "isSecret": false,
+              "options": [{ "label": "Red", "description": "warm" }, { "label": "Blue", "description": "cool" }] },
+            { "id": "size", "header": "Size", "question": "Which size?", "options": [{ "label": "S", "description": "" }] } ] });
+        let (ask, answering) =
+            ask_of("item/tool/requestUserInput", &json!(7), &params, &edits).unwrap();
+        assert_eq!((ask.id.as_str(), ask.kind), ("7", AskKind::Question));
+        assert_eq!(ask.choices, [Choice::Accept, Choice::Decline]);
+        assert_eq!(
+            (
+                ask.questions[0].header.as_str(),
+                ask.questions[0].options[1].label.as_str()
+            ),
+            ("Color", "Blue")
+        );
+        assert_eq!(
+            answering,
+            Answering::Questions(vec!["color".into(), "size".into()])
+        );
+        // Picked, as a newer client sends picks and as an older one does.
+        let picked = answer_of(
+            &ask,
+            &answering,
+            Choice::Accept,
+            vec![],
+            vec![vec!["Blue".into()], vec!["S".into()]],
+        );
+        assert_eq!(
+            picked.unwrap(),
+            json!({ "answers": { "color": { "answers": ["Blue"] }, "size": { "answers": ["S"] } } })
+        );
+        let older = answer_of(
+            &ask,
+            &answering,
+            Choice::Accept,
+            vec!["Red".into(), "S".into()],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(older["answers"]["color"], json!({ "answers": ["Red"] }));
+        assert!(answer_of(
+            &ask,
+            &answering,
+            Choice::Accept,
+            vec!["Green".into(), "S".into()],
+            vec![]
+        )
+        .is_err());
+        assert!(answer_of(&ask, &answering, Choice::Accept, vec!["Red".into()], vec![]).is_err());
+        assert!(answer_of(
+            &ask,
+            &answering,
+            Choice::Accept,
+            vec![],
+            vec![vec!["Red".into(), "Blue".into()], vec!["S".into()]]
+        )
+        .is_err());
+        assert!(answer_of(&ask, &answering, Choice::AcceptForSession, vec![], vec![]).is_err());
+        // Declined: none answered, as Codex's terminal sends questions left so.
+        let declined = answer_of(&ask, &answering, Choice::Decline, vec![], vec![]).unwrap();
+        assert_eq!(
+            declined,
+            json!({ "answers": { "color": { "answers": [] }, "size": { "answers": [] } } })
+        );
+
+        // An answer to write, or a secret: in the terminal.
+        for question in [
+            json!({ "id": "why", "header": "", "question": "Why?", "options": null }),
+            json!({ "id": "key", "header": "", "question": "Key?", "isSecret": true,
+                "options": [{ "label": "x", "description": "" }] }),
+        ] {
+            let (ask, answering) = ask_of(
+                "item/tool/requestUserInput",
+                &json!("r"),
+                &json!({ "questions": [question] }),
+                &edits,
+            )
+            .unwrap();
+            assert!(ask.choices.is_empty());
+            assert_eq!(answering, Answering::Terminal);
+            assert_eq!(
+                answer_of(&ask, &answering, Choice::Accept, vec![], vec![]),
+                Err("answer it in the terminal")
+            );
+        }
+
+        // Permissions: given as asked, for the turn or the session, or none.
+        // Codex says plain paths twice, in `entries` and in the older words.
+        let asked = json!({ "network": { "enabled": true }, "fileSystem": { "read": null, "write": ["/w/out"],
+            "entries": [
+                { "path": { "type": "path", "path": "/w/out" }, "access": "write" },
+                { "path": { "type": "glob_pattern", "pattern": "/w/**/*.lock" }, "access": "read" },
+                { "path": { "type": "special", "value": { "kind": "project_roots", "subpath": "build" } }, "access": "write" },
+                { "path": { "type": "special", "value": { "kind": "slash_tmp" } }, "access": "deny" } ] } });
+        let request = json!({ "threadId": "t", "cwd": "/w", "reason": "to fetch crates", "permissions": asked });
+        let (ask, answering) = ask_of(
+            "item/permissions/requestApproval",
+            &json!(8),
+            &request,
+            &edits,
+        )
+        .unwrap();
+        assert_eq!(ask.kind, AskKind::Access);
+        assert_eq!(
+            ask.body,
+            "network\nwrite /w/out\nread glob /w/**/*.lock\nwrite :workspace_roots/build\ndeny read /tmp"
+        );
+        assert_eq!(
+            (ask.reason.as_deref(), ask.cwd.as_deref()),
+            (Some("to fetch crates"), Some("/w"))
+        );
+        let given = answer_of(&ask, &answering, Choice::AcceptForSession, vec![], vec![]).unwrap();
+        assert_eq!(given, json!({ "permissions": asked, "scope": "session" }));
+        let refused = answer_of(&ask, &answering, Choice::Decline, vec![], vec![]).unwrap();
+        assert_eq!(refused, json!({ "permissions": {}, "scope": "turn" }));
+        // From a Codex that has only the older words.
+        let older = json!({ "fileSystem": { "read": ["/w/a"], "write": ["/w/b"] } });
+        assert_eq!(permissions_asked(&older), "read /w/a\nwrite /w/b");
+        let unknown = json!({ "kind": "unknown", "path": ":cache", "subpath": "pip" });
+        assert_eq!(special_path(&unknown), ":cache/pip");
+
+        // An MCP server's own form: what it asks, named by the server,
+        // answered in the terminal.
+        let form = json!({ "threadId": "t", "serverName": "docs", "mode": "form", "message": "Sign in to go on" });
+        let (ask, answering) =
+            ask_of("mcpServer/elicitation/request", &json!(9), &form, &edits).unwrap();
+        assert_eq!(
+            (ask.kind, ask.choices.is_empty(), answering),
+            (AskKind::Question, true, Answering::Terminal)
+        );
+        let question = &ask.questions[..];
+        assert_eq!(question.len(), 1);
+        assert_eq!(question[0].question, "docs: Sign in to go on");
+        assert!(question[0].options.is_empty());
+
+        // A command's approval, as before.
+        let (ask, answering) = ask_of(
+            "item/commandExecution/requestApproval",
+            &json!(10),
+            &json!({ "command": "ls", "cwd": "/w" }),
+            &edits,
+        )
+        .unwrap();
+        let decided =
+            answer_of(&ask, &answering, Choice::AcceptForSession, vec![], vec![]).unwrap();
+        assert_eq!(decided, json!({ "decision": "acceptForSession" }));
+        assert!(ask_of("item/unknown", &json!(11), &json!({}), &edits).is_none());
     }
 }
