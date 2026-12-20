@@ -2487,9 +2487,14 @@ impl SessionHandler {
                             let mut pane_machines = HashMap::new();
                             let mut pane_pages = HashMap::new();
                             for window_id in mux.iter_windows().into_iter() {
-                                let window = mux.get_window(window_id).unwrap();
+                                let Some(window) = mux.get_window(window_id) else {
+                                    continue;
+                                };
                                 window_titles.insert(window_id, window.get_title().to_string());
-                                for tab in window.iter() {
+                                // codec_pane_tree reads the window registry too.
+                                let window_tabs: Vec<_> = window.iter().cloned().collect();
+                                drop(window);
+                                for tab in window_tabs {
                                     let tree = crate::foreign_panes::visible_tree(
                                         tab.codec_pane_tree(),
                                         &crate::foreign_panes::hidden,
