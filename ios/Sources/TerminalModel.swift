@@ -171,7 +171,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Whether `background` is a dark one, which `ink` is white over.
     var dark: Bool { ink == .white }
 
-    private static func ink(over color: Color) -> Color {
+    static func ink(over color: Color) -> Color {
         var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
         guard UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a) else { return .white }
         return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.6 ? Color(white: 0.1) : .white

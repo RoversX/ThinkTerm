@@ -875,6 +875,7 @@ struct TerminalScreen: View {
                         ToolbarItem(placement: .confirmationAction) { Button(tr("done")) { showSettings = false } }
                     }
             }
+            .environment(\.terminalBackground, model.background)
         }
         .task(id: showsDiagnostics) {
             guard showsDiagnostics else { return }

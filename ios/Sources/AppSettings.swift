@@ -171,6 +171,31 @@ final class AppSettings: ObservableObject {
     @Published var autoKeyPanel: Bool {
         didSet { defaults.set(autoKeyPanel, forKey: "key.autopanel") }
     }
+    /// How many rows of keys the bar has: 1, scrolling along, or 2, every
+    /// key in sight.
+    @Published var keyBarRows: Int {
+        didSet { defaults.set(keyBarRows, forKey: "keybar.rows") }
+    }
+    /// The keys of the bar of one row and of the bar of two, as
+    /// `KeyBarLayout.encode` writes them; empty for the keys it comes with.
+    @Published var keyBarOne: String {
+        didSet { defaults.set(keyBarOne, forKey: "keybar.one") }
+    }
+    @Published var keyBarTwo: String {
+        didSet { defaults.set(keyBarTwo, forKey: "keybar.two") }
+    }
+
+    /// The bar's keys by row, for one row or two.
+    func keyBar(two: Bool) -> [[String]] {
+        KeyBarLayout.decode(two ? keyBarTwo : keyBarOne, two: two)
+    }
+
+    /// Keep `rows` as the bar's keys for one row or two; nil, back to the
+    /// keys it comes with.
+    func setKeyBar(two: Bool, _ rows: [[String]]?) {
+        let stored = rows.map(KeyBarLayout.encode) ?? ""
+        if two { keyBarTwo = stored } else { keyBarOne = stored }
+    }
 
     // MARK: gestures
 
@@ -268,6 +293,9 @@ final class AppSettings: ObservableObject {
         hapticKeys = d.object(forKey: "key.haptics") as? Bool ?? true
         leftOptionAlt = d.object(forKey: "key.leftoptionalt") as? Bool ?? true
         autoKeyPanel = d.object(forKey: "key.autopanel") as? Bool ?? false
+        keyBarRows = d.object(forKey: "keybar.rows") as? Int ?? 1
+        keyBarOne = d.string(forKey: "keybar.one") ?? ""
+        keyBarTwo = d.string(forKey: "keybar.two") ?? ""
         pinchZoom = d.object(forKey: "gesture.pinch") as? Bool ?? true
         twoFingerHidesKeyboard = d.object(forKey: "gesture.twofinger") as? Bool ?? true
         longPressSelects = d.object(forKey: "gesture.longpress") as? Bool ?? true

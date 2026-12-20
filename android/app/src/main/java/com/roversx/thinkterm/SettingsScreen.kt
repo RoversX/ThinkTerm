@@ -74,7 +74,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -118,7 +117,7 @@ fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, onDon
             "lock.after" -> OptionScreen(tr("lock.after"), lockAfters(), AppLock.lockAfterSeconds.toString(), back) {
                 AppLock.setLockAfter(it.toInt())
             }
-            "k.keybar" -> KeyCapsScreen(back)
+            "k.keybar" -> KeyBarEditor(model, back)
             "tailscale" -> TailnetSettingsScreen(onBack = back)
             "licenses" -> LicensesScreen(onBack = back)
             else -> SettingsSection(top, settings, model, showLog, onDone, back, push)
@@ -443,7 +442,7 @@ private fun SettingsSection(
                 ) { settings.chatReveal = if (it == 1) "blocks" else "stream" }
             }
             "keyboard" -> Group {
-                PushRow(tr("k.keybar"), keyCaps.size.toString()) { onPush("k.keybar") }
+                PushRow(tr("k.keybar"), tr(if (settings.keyBarRows == 2) "k.rows.two" else "k.rows.one")) { onPush("k.keybar") }
                 SwitchRow(tr("k.haptics"), settings.hapticKeys) { settings.hapticKeys = it }
                 SwitchRow(tr("keyboard.incognito"), settings.incognitoKeyboard) { settings.incognitoKeyboard = it }
             }
@@ -557,21 +556,6 @@ private fun ThemeRow(label: String, color: Color?, chosen: Boolean, onPick: () -
         }
         RowTitle(label)
         if (chosen) DesktopIcon("check", size = 18.dp, tint = LeadBlue)
-    }
-}
-
-/// What the key bar carries, in its order. Read-only for now: the bar is
-/// not editable yet.
-@Composable
-private fun KeyCapsScreen(onBack: () -> Unit) {
-    GroupedPage(tr("k.keybar"), onBack = onBack) {
-        Group(footer = tr("k.keybar.foot")) {
-            for (cap in keyCaps) {
-                GroupRow {
-                    Text(cap, color = groupedColors().primary, fontSize = 15.sp, fontFamily = FontFamily.Monospace)
-                }
-            }
-        }
     }
 }
 
@@ -710,6 +694,3 @@ private fun resizes(): List<Choice> = listOf(
     Choice("live", tr("resize.live")),
     Choice("release", tr("resize.release")),
 )
-
-/// The key bar's caps, in its order; KeyBar.kt sends them.
-private val keyCaps: List<String> get() = KeyCaps.bar.map { it.label }

@@ -59,6 +59,13 @@ class SnippetStore private constructor(private val prefs: SharedPreferences) {
         save()
     }
 
+    /// Writes the list down as it is, if it never was: a snippet on the
+    /// key bar is found by its id, and the starter list's are made afresh
+    /// at every launch until written.
+    fun keep() {
+        if (!prefs.contains(KEY)) save()
+    }
+
     private fun load(): List<Snippet> {
         val json = prefs.getString(KEY, null) ?: return starter
         return try {

@@ -18,6 +18,9 @@ struct KeyCap: Identifiable {
         case paste
         /// One of the App's chrome actions (a split, a zoom, a new tab).
         case chrome(String)
+        /// A saved snippet put on the bar: its text typed, and Enter after
+        /// it when it runs itself.
+        case run(text: String, runs: Bool)
     }
 
     enum Sticky {
@@ -37,41 +40,81 @@ struct KeyCap: Identifiable {
     }
 }
 
-/// The key bar's row and the panel's grid, and the one place a cap turns
+/// The key bar's keys and the panel's grid, and the one place a cap turns
 /// into input.
 enum KeyCaps {
-    /// The bar under the terminal: the keys a soft keyboard has not got,
-    /// the four a terminal asks for all the time in sight, then a line
-    /// (`barLineBefore` is the first arrow's place), the arrows left to
-    /// right and the rest a swipe along the bar away, as on Android.
-    static var bar: [KeyCap] { [
-        .dom("esc", "Escape"),
-        .dom("tab", "Tab"),
-        KeyCap(label: "ctrl", action: .sticky(.ctrl)),
-        KeyCap(label: "alt", action: .sticky(.alt)),
-        .dom("←", "ArrowLeft"),
-        .dom("↑", "ArrowUp"),
-        .dom("↓", "ArrowDown"),
-        .dom("→", "ArrowRight"),
-        .dom("home", "Home"),
-        .dom("end", "End"),
-        .dom("pgup", "PageUp"),
-        .dom("pgdn", "PageDown"),
-        .text("-"),
-        .text("/"),
-        .text("|"),
-        .text("~"),
-        .dom("^C", "c", ctrl: true),
-        .dom("^D", "d", ctrl: true),
-        .dom("^L", "l", ctrl: true),
-        .dom("^Z", "z", ctrl: true),
-        .dom("⌫", "Backspace"),
-        KeyCap(label: tr("paste"), action: .paste),
-    ] }
+    /// The key the bar stores as `id` (`KeyBarLayout`), or nil for none:
+    /// a snippet since deleted, or a key of a later version.
+    static func cap(_ id: String, snippets: [Snippet]) -> KeyCap? {
+        if id.hasPrefix("text:") {
+            let text = String(id.dropFirst(5))
+            return text.isEmpty ? nil : .text(text)
+        }
+        if id.hasPrefix("snippet:") {
+            let wanted = id.dropFirst(8)
+            guard let snippet = snippets.first(where: { $0.id.uuidString == wanted }) else { return nil }
+            return KeyCap(label: snippetLabel(snippet.text), action: .run(text: snippet.text, runs: snippet.runs))
+        }
+        // ^a .. ^z: the letter with Ctrl held.
+        if id.count == 2, id.hasPrefix("^"), let letter = id.last, ("a"..."z").contains(letter) {
+            return .dom("^\(letter.uppercased())", String(letter), ctrl: true)
+        }
+        if id.hasPrefix("f"), let n = Int(id.dropFirst()), (1...12).contains(n), id == "f\(n)" {
+            return .dom("F\(n)", "F\(n)")
+        }
+        switch id {
+        case "esc": return .dom("esc", "Escape")
+        case "tab": return .dom("tab", "Tab")
+        case "backtab": return .dom("⇧tab", "Tab", shift: true)
+        case "ctrl": return KeyCap(label: "ctrl", action: .sticky(.ctrl))
+        case "alt": return KeyCap(label: "alt", action: .sticky(.alt))
+        case "enter": return .dom("⏎", "Enter")
+        case "backspace": return .dom("⌫", "Backspace")
+        case "delete": return .dom("del", "Delete")
+        case "insert": return .dom("ins", "Insert")
+        case "paste": return KeyCap(label: tr("paste"), action: .paste)
+        case "left": return .dom("←", "ArrowLeft")
+        case "up": return .dom("↑", "ArrowUp")
+        case "down": return .dom("↓", "ArrowDown")
+        case "right": return .dom("→", "ArrowRight")
+        case "home": return .dom("home", "Home")
+        case "end": return .dom("end", "End")
+        case "pgup": return .dom("pgup", "PageUp")
+        case "pgdn": return .dom("pgdn", "PageDown")
+        default: return nil
+        }
+    }
 
-    /// The place in `bar` the bar draws a thin line before: between the
-    /// modifiers and the arrows.
-    static let barLineBefore = 4
+    /// A snippet as a key says it: its first line.
+    private static func snippetLabel(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let first = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).first
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        return first.count < trimmed.count ? first + "…" : first
+    }
+
+    /// Every key the bar can carry, by the groups the editor offers them
+    /// in: the panel's, with the snippets last.
+    static func barGroups(snippets: [Snippet]) -> [(title: String, ids: [String])] {
+        [
+            (tr("k.common"), ["esc", "tab", "backtab", "ctrl", "alt", "enter", "backspace", "delete", "insert", "paste", KeyBarLayout.line]),
+            (tr("k.navigation"), ["left", "up", "down", "right", "home", "end", "pgup", "pgdn"]),
+            (tr("k.symbols"), symbolTexts.map { "text:\($0)" }),
+            (tr("k.control"), chordLetters.map { "^\($0)" }),
+            (tr("k.function"), (1...12).map { "f\($0)" }),
+            (tr("p.snippets"), snippets.map { "snippet:\($0.id.uuidString)" }),
+        ]
+    }
+
+    private static let symbolTexts = [
+        "-", "=", "/", "|", "~", "^",
+        ":", ";", "!", "*", "$", "%",
+        "<", ">", "(", ")", "{", "}",
+        "[", "]", "'", "\"", "`", "\\",
+    ]
+
+    /// The letters whose Ctrl chord a terminal wants and a phone cannot type.
+    private static let chordLetters = ["a", "c", "d", "e", "k", "l", "r", "u", "w", "x", "y", "z"]
 
     /// The panes and tabs: what the desktop keeps in its menus, as keys.
     static var layout: [KeyCap] { [
@@ -100,28 +143,10 @@ enum KeyCaps {
         .dom("⏎", "Enter"),
     ]
 
-    static let symbols: [KeyCap] = [
-        .text("-"), .text("="), .text("/"), .text("|"), .text("~"), .text("^"),
-        .text(":"), .text(";"), .text("!"), .text("*"), .text("$"), .text("%"),
-        .text("<"), .text(">"), .text("("), .text(")"), .text("{"), .text("}"),
-        .text("["), .text("]"), .text("'"), .text("\""), .text("`"), .text("\\"),
-    ]
+    static let symbols: [KeyCap] = symbolTexts.map { .text($0) }
 
     /// The chords a terminal wants and a phone cannot type.
-    static let chords: [KeyCap] = [
-        .dom("^A", "a", ctrl: true),
-        .dom("^C", "c", ctrl: true),
-        .dom("^D", "d", ctrl: true),
-        .dom("^E", "e", ctrl: true),
-        .dom("^K", "k", ctrl: true),
-        .dom("^L", "l", ctrl: true),
-        .dom("^R", "r", ctrl: true),
-        .dom("^U", "u", ctrl: true),
-        .dom("^W", "w", ctrl: true),
-        .dom("^X", "x", ctrl: true),
-        .dom("^Y", "y", ctrl: true),
-        .dom("^Z", "z", ctrl: true),
-    ]
+    static let chords: [KeyCap] = chordLetters.map { .dom("^\($0.uppercased())", $0, ctrl: true) }
 
     /// Send one cap. Sticky Ctrl and Alt toggle here and are spent by the
     /// model on the next key.
@@ -144,6 +169,10 @@ enum KeyCaps {
             } else {
                 model.chromeClick(action)
             }
+        case .run(let text, let runs):
+            model.text(text)
+            if runs { model.key("Enter") }
+            KeyHistory.shared.record(text)
         }
         tap()
     }
@@ -236,6 +265,7 @@ struct KeyPanel: View {
                         }
                     }
             }
+            .environment(\.terminalBackground, model.background)
         }
     }
 

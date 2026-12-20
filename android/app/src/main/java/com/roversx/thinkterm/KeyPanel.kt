@@ -80,6 +80,10 @@ sealed interface KeyCap {
     /// One of the App's chrome actions (a split, a zoom, a new tab).
     data class Chrome(override val label: String, val action: String) : KeyCap
 
+    /// A saved snippet put on the bar: its text typed, and Enter after it
+    /// when it runs itself.
+    data class Run(override val label: String, val text: String, val runs: Boolean) : KeyCap
+
     enum class Mod { CTRL, ALT }
 }
 
@@ -89,37 +93,64 @@ object KeyCaps {
     private fun dom(label: String, name: String, ctrl: Boolean = false, shift: Boolean = false) =
         KeyCap.Dom(label, name, ctrl, shift)
 
-    /// The bar under the terminal: the keys a soft keyboard has not got.
-    /// The modifiers first, then a line, then the arrows left to right
-    /// (BAR_LINE_BEFORE is the first arrow's place), then the rest.
-    val bar: List<KeyCap> get() = listOf(
-        dom("esc", "Escape"),
-        dom("tab", "Tab"),
-        KeyCap.Sticky("ctrl", KeyCap.Mod.CTRL),
-        KeyCap.Sticky("alt", KeyCap.Mod.ALT),
-        dom("←", "ArrowLeft"),
-        dom("↑", "ArrowUp"),
-        dom("↓", "ArrowDown"),
-        dom("→", "ArrowRight"),
-        dom("home", "Home"),
-        dom("end", "End"),
-        dom("pgup", "PageUp"),
-        dom("pgdn", "PageDown"),
-        KeyCap.Txt("-"),
-        KeyCap.Txt("/"),
-        KeyCap.Txt("|"),
-        KeyCap.Txt("~"),
-        dom("^C", "c", ctrl = true),
-        dom("^D", "d", ctrl = true),
-        dom("^L", "l", ctrl = true),
-        dom("^Z", "z", ctrl = true),
-        dom("⌫", "Backspace"),
-        KeyCap.Paste(tr("paste")),
+    /// The key the bar stores as [id] ([KeyBarLayout]), or null for none:
+    /// a snippet since deleted, or a key of a later version.
+    fun cap(id: String, snippets: List<Snippet>): KeyCap? = when {
+        id.startsWith("text:") -> id.removePrefix("text:").takeIf { it.isNotEmpty() }?.let { KeyCap.Txt(it) }
+        id.startsWith("snippet:") -> snippets.firstOrNull { it.id == id.removePrefix("snippet:") }
+            ?.let { KeyCap.Run(snippetLabel(it.text), it.text, it.runs) }
+        // ^a .. ^z: the letter with Ctrl held.
+        id.length == 2 && id[0] == '^' && id[1] in 'a'..'z' -> dom("^${id[1].uppercaseChar()}", id.substring(1), ctrl = true)
+        id.startsWith("f") && id.drop(1).toIntOrNull() in 1..12 -> id.drop(1).let { dom("F$it", "F$it") }
+        else -> when (id) {
+            "esc" -> dom("esc", "Escape")
+            "tab" -> dom("tab", "Tab")
+            "backtab" -> dom("⇧tab", "Tab", shift = true)
+            "ctrl" -> KeyCap.Sticky("ctrl", KeyCap.Mod.CTRL)
+            "alt" -> KeyCap.Sticky("alt", KeyCap.Mod.ALT)
+            "enter" -> dom("⏎", "Enter")
+            "backspace" -> dom("⌫", "Backspace")
+            "delete" -> dom("del", "Delete")
+            "insert" -> dom("ins", "Insert")
+            "paste" -> KeyCap.Paste(tr("paste"))
+            "left" -> dom("←", "ArrowLeft")
+            "up" -> dom("↑", "ArrowUp")
+            "down" -> dom("↓", "ArrowDown")
+            "right" -> dom("→", "ArrowRight")
+            "home" -> dom("home", "Home")
+            "end" -> dom("end", "End")
+            "pgup" -> dom("pgup", "PageUp")
+            "pgdn" -> dom("pgdn", "PageDown")
+            else -> null
+        }
+    }
+
+    /// A snippet as a key says it: its first line.
+    private fun snippetLabel(text: String): String {
+        val first = text.lineSequence().first().trim()
+        return if (first.length < text.trim().length) "$first…" else first
+    }
+
+    /// Every key the bar can carry, by the groups the editor offers them
+    /// in: the panel's, with the snippets last.
+    fun barGroups(snippets: List<Snippet>): List<Pair<String, List<String>>> = listOf(
+        tr("k.common") to listOf("esc", "tab", "backtab", "ctrl", "alt", "enter", "backspace", "delete", "insert", "paste", KeyBarLayout.LINE),
+        tr("k.navigation") to listOf("left", "up", "down", "right", "home", "end", "pgup", "pgdn"),
+        tr("k.symbols") to SYMBOLS.map { "text:$it" },
+        tr("k.control") to CHORDS.map { "^$it" },
+        tr("k.function") to (1..12).map { "f$it" },
+        tr("p.snippets") to snippets.map { "snippet:${it.id}" },
     )
 
-    /// The place in [bar] the bar draws a thin line before: between the
-    /// modifiers and the arrows.
-    const val BAR_LINE_BEFORE = 4
+    private val SYMBOLS = listOf(
+        "-", "=", "/", "|", "~", "^",
+        ":", ";", "!", "*", "$", "%",
+        "<", ">", "(", ")", "{", "}",
+        "[", "]", "'", "\"", "`", "\\",
+    )
+
+    /// The letters whose Ctrl chord a terminal wants and a phone cannot type.
+    private val CHORDS = listOf("a", "c", "d", "e", "k", "l", "r", "u", "w", "x", "y", "z")
 
     val functions: List<KeyCap> = (1..12).map { dom("F$it", "F$it") }
 
@@ -138,16 +169,10 @@ object KeyCaps {
         dom("⏎", "Enter"),
     )
 
-    val symbols: List<KeyCap> = listOf(
-        "-", "=", "/", "|", "~", "^",
-        ":", ";", "!", "*", "$", "%",
-        "<", ">", "(", ")", "{", "}",
-        "[", "]", "'", "\"", "`", "\\",
-    ).map { KeyCap.Txt(it) }
+    val symbols: List<KeyCap> = SYMBOLS.map { KeyCap.Txt(it) }
 
     /// The chords a terminal wants and a phone cannot type.
-    val chords: List<KeyCap> = listOf("a", "c", "d", "e", "k", "l", "r", "u", "w", "x", "y", "z")
-        .map { dom("^${it.uppercase()}", it, ctrl = true) }
+    val chords: List<KeyCap> = CHORDS.map { dom("^${it.uppercase()}", it, ctrl = true) }
 
     /// Send one cap. Sticky Ctrl and Alt toggle here and are spent by the
     /// model on the next key; typed text joins the history.
@@ -166,6 +191,11 @@ object KeyCaps {
             is KeyCap.Chrome -> when (cap.action) {
                 "close-tab" -> model.tabs?.current?.tab?.let { model.chromeClick("close-tab", tab = it) }
                 else -> model.chromeClick(cap.action)
+            }
+            is KeyCap.Run -> {
+                model.text(cap.text)
+                if (cap.runs) model.key("Enter")
+                history.record(cap.text)
             }
         }
         tap()

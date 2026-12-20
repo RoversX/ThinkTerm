@@ -44,6 +44,14 @@ final class SnippetStore: ObservableObject {
         items.removeAll { $0.id == snippet.id }
     }
 
+    /// Writes the list down as it is, if it never was: a snippet on the
+    /// key bar is found by its id, and the starter list's are made afresh
+    /// at every launch until written.
+    func keep() {
+        guard UserDefaults.standard.object(forKey: Self.key) == nil else { return }
+        save()
+    }
+
     private func save() {
         guard let data = try? JSONEncoder().encode(items) else { return }
         UserDefaults.standard.set(data, forKey: Self.key)

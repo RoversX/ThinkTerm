@@ -118,6 +118,23 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     var hapticKeys by pref("key.haptics", true)
     /// The key panel opens with the software keyboard.
     var autoKeyPanel by pref("key.autopanel", false)
+    /// How many rows of keys the bar has: 1, scrolling along, or 2, every
+    /// key in sight.
+    var keyBarRows by pref("keybar.rows", 1)
+    /// The keys of the bar of one row and of the bar of two, as
+    /// [KeyBarLayout.encode] writes them; empty for the keys it comes with.
+    var keyBarOne by pref("keybar.one", "")
+    var keyBarTwo by pref("keybar.two", "")
+
+    /// The bar's keys by row, for one row or two.
+    fun keyBar(two: Boolean): List<List<String>> = KeyBarLayout.decode(if (two) keyBarTwo else keyBarOne, two)
+
+    /// Keep [rows] as the bar's keys for one row or two; null, back to the
+    /// keys it comes with.
+    fun setKeyBar(two: Boolean, rows: List<List<String>>?) {
+        val stored = rows?.let { KeyBarLayout.encode(it) } ?: ""
+        if (two) keyBarTwo = stored else keyBarOne = stored
+    }
 
     // MARK: gestures
 

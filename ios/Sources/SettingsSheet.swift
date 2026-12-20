@@ -301,12 +301,12 @@ struct SettingsPageView: View {
         case .keyboard:
             Section {
                 NavigationLink {
-                    KeyBarKeys()
+                    KeyBarEditor()
                 } label: {
                     HStack {
                         Text(tr("k.keybar"))
                         Spacer()
-                        Text("\(KeyCaps.bar.count)").foregroundColor(.secondary)
+                        Text(tr(settings.keyBarRows == 2 ? "k.rows.two" : "k.rows.one")).foregroundColor(.secondary)
                     }
                 }
                 Toggle(tr("k.haptics"), isOn: $settings.hapticKeys)
@@ -629,27 +629,6 @@ struct OptionPicker: View {
         }
         .onPageBackdrop()
         .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-/// What the key bar carries, in its order. Read-only for now: the bar is
-/// not editable yet.
-struct KeyBarKeys: View {
-    @ObservedObject private var lang = AppLanguage.shared
-
-    var body: some View {
-        List {
-            Section {
-                ForEach(KeyCaps.bar) { cap in
-                    Text(cap.label).font(.system(.body, design: .monospaced))
-                }
-            } footer: {
-                Text(tr("k.keybar.foot"))
-            }
-        }
-        .onPageBackdrop()
-        .navigationTitle(tr("k.keybar"))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
