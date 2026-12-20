@@ -59,7 +59,8 @@ pub fn chat_agent(agent_id: &str) -> bool {
 /// ([`ModelChoice::description`]), the work the agent runs beside the
 /// conversation ([`Ev::Tasks`], [`Op::Task`]), notes of what the agent
 /// tells as it works ([`NoteKind::Notice`], [`NoteKind::Retrying`],
-/// [`NoteKind::Compacting`]).
+/// [`NoteKind::Compacting`]), an ask for more than the agent's sandbox
+/// lets it do ([`AskKind::Access`]; an older client shows no such ask).
 pub const PROTOCOL: u32 = 3;
 /// The longest line either side takes in.
 pub const MAX_LINE: usize = 8 << 20;
@@ -939,6 +940,9 @@ pub enum AskKind {
     Tool,
     /// It asks the person something ([`Ask::questions`]).
     Question,
+    /// May it do more than its sandbox lets it: use the network, read or
+    /// write files outside it (`body` lists them, a line each)?
+    Access,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

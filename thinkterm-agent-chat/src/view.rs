@@ -2861,6 +2861,7 @@ fn ask_view(ask: &Ask) -> AskView {
             AskKind::Command => tr("chat-ask-command"),
             AskKind::Edit => tr("chat-ask-edit"),
             AskKind::Tool => tr("chat-ask-tool"),
+            AskKind::Access => tr("chat-ask-access"),
             // One question is the card's own; several are listed under it.
             AskKind::Question => match &ask.questions[..] {
                 [only] => only.question.clone(),
@@ -3582,6 +3583,26 @@ mod tests {
         assert!(ask.choices.is_empty() && ask.terminal.is_some());
         chat.apply(Ev::Resolved { id: "t1".into() });
         assert!(chat.view().ask.is_none());
+
+        // More than the sandbox lets it do: asked as permissions, not as a
+        // tool.
+        chat.apply(Ev::Ask {
+            ask: Ask {
+                id: "8".into(),
+                kind: AskKind::Access,
+                body: "network\nwrite /w/out".into(),
+                reason: Some("to fetch crates".into()),
+                cwd: None,
+                choices: vec![Choice::Accept, Choice::AcceptForSession, Choice::Decline],
+                questions: Vec::new(),
+            },
+        });
+        let ask = chat.view().ask.unwrap();
+        assert_eq!(
+            (ask.label, ask.question),
+            (tr("agent-kind-permission"), tr("chat-ask-access"))
+        );
+        chat.apply(Ev::Resolved { id: "8".into() });
 
         chat.ended(true, "error: unrecognized subcommand 'chat'");
         let view = chat.view();

@@ -2230,6 +2230,7 @@ chat-note-retrying-alone = 再試行中（{ $attempt }/{ $max }）
 chat-ask-command = このコマンドを実行しますか？
 chat-ask-edit = これらのファイルを変更しますか？
 chat-ask-tool = このツールを使いますか？
+chat-ask-access = これらの権限を許可しますか？
 chat-ask-terminal = ターミナルで答える
 chat-ask-questions = 次の質問に答えてください
 chat-ask-in = 場所：{ $dir }

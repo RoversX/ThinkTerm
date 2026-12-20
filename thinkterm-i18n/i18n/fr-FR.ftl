@@ -2315,6 +2315,7 @@ chat-note-retrying-alone = Nouvel essai ({ $attempt } sur { $max })
 chat-ask-command = Exécuter cette commande ?
 chat-ask-edit = Modifier ces fichiers ?
 chat-ask-tool = Utiliser cet outil ?
+chat-ask-access = Accorder ces autorisations ?
 chat-ask-terminal = Répondre dans le terminal
 chat-ask-questions = Répondez à ces questions
 chat-ask-in = Dans { $dir }

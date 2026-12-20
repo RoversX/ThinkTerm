@@ -2230,6 +2230,7 @@ chat-note-retrying-alone = 重试中（第 { $attempt } 次，共 { $max } 次�
 chat-ask-command = 运行这条命令吗？
 chat-ask-edit = 改这些文件吗？
 chat-ask-tool = 用这个工具吗？
+chat-ask-access = 给这些权限吗？
 chat-ask-terminal = 去终端里回答
 chat-ask-questions = 回答这几个问题
 chat-ask-in = 在 { $dir }

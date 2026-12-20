@@ -2204,6 +2204,7 @@ chat-note-retrying-alone = Повторная попытка ({ $attempt } из 
 chat-ask-command = Выполнить эту команду?
 chat-ask-edit = Изменить эти файлы?
 chat-ask-tool = Использовать этот инструмент?
+chat-ask-access = Предоставить эти разрешения?
 chat-ask-terminal = Ответить в терминале
 chat-ask-questions = Ответьте на эти вопросы
 chat-ask-in = В { $dir }
