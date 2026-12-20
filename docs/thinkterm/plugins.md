@@ -806,7 +806,19 @@ to ThinkTerm's log. In the Rust SDK, `panel::At::of(&body)` reads it and
 
 From the command line, `thinkterm plugin do <id> <action>` does the same,
 at the pane it is run in or the one `--pane-id` names, and prints a call's
-answer; `thinkterm plugin list` shows each plugin's actions.
+answer; `thinkterm plugin list` shows each plugin's actions. Words after
+the action's id go with it as `args`, a list of strings, in its call's
+body or in its page's `args` -- in place of any `args` its manifest gives:
+
+```sh
+thinkterm plugin do notes add "buy milk" --soon
+```
+
+calls the plugin with `{"op":"add","args":["buy milk","--soon"],"at":{…}}`.
+`--pane-id` goes before the words, best before the plugin's id: from the
+first word on, everything is a word, `--pane-id` too. A first word that
+is `-h`, `--help` or `--pane-id` is taken for that option; `--` before the
+words makes it one of them.
 
 The actions are those of the plugins on the machine ThinkTerm runs on: the
 desktop lists its own machine's, and a browser's palette the server's,
@@ -1133,7 +1145,7 @@ thinkterm plugin enable <id>                 turn on; lets a new one run
 thinkterm plugin disable <id>
 thinkterm plugin reload [<id>]
 thinkterm plugin call <id> <json>
-thinkterm plugin do <id> <action> [--pane-id ID]   one of its actions
+thinkterm plugin do [--pane-id ID] <id> <action> [WORDS...]   one of its actions
 thinkterm plugin dir                         where plugins are installed
 thinkterm plugin new <id> [--name N] [--off] a Python plugin to start from, turned on
 thinkterm plugin logs <id> [-n LINES]        what it wrote to standard error

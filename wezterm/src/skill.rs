@@ -20,7 +20,7 @@ const BESIDE: [(&str, &str); 1] = [("plugins.md", PLUGINS)];
 /// text ([`digest`]). A refresh replaces only these, so a skill the person
 /// changed, or a newer ThinkTerm wrote, stays as it is. Changing either
 /// file? Move its old hash here; `the_skill_texts_are_known` says which.
-const SHIPPED: [&str; 9] = [
+const SHIPPED: [&str; 10] = [
     // SKILL.md, newest first.
     "d934509eb88d43bc5b59ff58306bdf6e22495c63af5598aef3ca364c018ed97d",
     "d192992f40756332b67c7663171d6eef429b4d088e3b9def9bfe09a1faa1fbf2",
@@ -30,7 +30,8 @@ const SHIPPED: [&str; 9] = [
     "64f58c03f31f51d6ba1da2c5b548ea429f594952e5f4ca07d02fb3945a59618b",
     "4f525f660d94b2aaf7b7b2e69487c50665c56cce5e1b00432ffbe6051301ee76",
     "76e80d6b967565748fc75a03b2007e7130d7b99fc89e9be0563411732dac561d",
-    // plugins.md.
+    // plugins.md, newest first.
+    "518576b1ec9db7063f38914a446203d1c4cb7af791042c79e7c0b9fdd6266648",
     "c7398579f668df73dfb68eb06b0f2f32a958310cf9c630d43657e45ef514e02c",
 ];
 /// How each of [`BESIDE`] begins, of whatever version: one that does not is
@@ -1009,7 +1010,7 @@ mod tests {
         );
         assert_eq!(
             digest(PLUGINS),
-            "518576b1ec9db7063f38914a446203d1c4cb7af791042c79e7c0b9fdd6266648"
+            "b27dd35a03c7788d0b70e468ab825148d5fb4c3a6c7c7dad80887ecb2f68a9e0"
         );
         assert!(!SHIPPED.contains(&digest(SKILL).as_str()));
     }

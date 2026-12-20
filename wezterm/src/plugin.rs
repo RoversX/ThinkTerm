@@ -36,7 +36,9 @@ enum Sub {
         body: String,
     },
     /// Do one of a plugin's actions, as the command palette and a key
-    /// bound to it do; `thinkterm plugin list` shows each plugin's
+    /// bound to it do; `thinkterm plugin list` shows each plugin's. Words
+    /// after the action's id go with it as "args": in its call, or in the
+    /// arguments its page opens with
     Do {
         /// The plugin, by id
         plugin: String,
@@ -47,6 +49,13 @@ enum Sub {
         /// environment variable WEZTERM_PANE.
         #[arg(long)]
         pane_id: Option<u64>,
+        /// Words for the action, as a list of strings under "args": each
+        /// word after the action's id, as it is. Put --pane-id before the
+        /// plugin's id: after the first word it is a word too. A first word
+        /// that is -h, --help or --pane-id is taken for that option; put
+        /// `--` before the words for it to be one of them
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Print the directory plugins are installed in
     Dir,
@@ -131,6 +140,7 @@ impl PluginCommand {
                 plugin,
                 action,
                 pane_id,
+                args,
             } => {
                 let listed = manage(&session, api::Request::List { locale: locale() })?;
                 let listed: Vec<Info> = serde_json::from_value(listed)?;
@@ -145,11 +155,14 @@ impl PluginCommand {
                     .ok_or_else(|| anyhow!("the plugin {plugin:?} has no action {action:?}"))?;
                 match &found.does {
                     Does::Call(body) => {
-                        let body = at(*pane_id).added_to(body.clone());
+                        let body = with_args(body, args, action)?;
+                        let body = at(*pane_id).added_to(body);
                         let answer = ask(&session, plugin, body, CALL_TIMEOUT)?;
                         println!("{}", serde_json::to_string_pretty(&answer)?);
                     }
-                    Does::Page(args) => open_page(info, args, *pane_id)?,
+                    Does::Page(opened) => {
+                        open_page(info, &with_args(opened, args, action)?, *pane_id)?
+                    }
                 }
             }
             Sub::New { id, name, off } => new_plugin(&session, id, name.as_deref(), *off)?,
@@ -461,6 +474,27 @@ fn at(pane_id: Option<u64>) -> At {
     }
 }
 
+/// `given`, an action's call or the arguments its page opens with, with
+/// the words `args` the command line gave the action under "args" -- in
+/// place of any the manifest gave it. An action whose `given` is no object
+/// takes no words.
+fn with_args(given: &Value, args: &[String], action: &str) -> anyhow::Result<Value> {
+    if args.is_empty() {
+        return Ok(given.clone());
+    }
+    let mut given = given.clone();
+    match given.as_object_mut() {
+        Some(fields) => {
+            fields.insert("args".to_string(), json!(args));
+            Ok(given)
+        }
+        None => Err(anyhow!(
+            "the action {action:?} takes no words: its manifest gives it {given} rather than an \
+             object to add them to"
+        )),
+    }
+}
+
 /// Opens plugin `info`'s page with `args`, as `thinkterm cli open-page`
 /// does, which finds the ThinkTerm to open it in.
 fn open_page(info: &Info, args: &Value, pane_id: Option<u64>) -> anyhow::Result<()> {
@@ -584,6 +618,81 @@ fn print_list(listed: &[Info]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_after_an_action_go_with_it_as_args() {
+        let words = ["note".to_string(), "--draft".to_string()];
+        assert_eq!(
+            with_args(&json!({"op": "add", "args": ["old"]}), &words, "add").unwrap(),
+            json!({"op": "add", "args": ["note", "--draft"]})
+        );
+        assert_eq!(
+            with_args(&json!({}), &words[..1], "open").unwrap(),
+            json!({"args": ["note"]})
+        );
+        // None given: as the manifest has it, whatever that is.
+        assert_eq!(
+            with_args(&json!("refresh"), &[], "refresh").unwrap(),
+            json!("refresh")
+        );
+        let refused = with_args(&json!("refresh"), &words, "refresh").unwrap_err();
+        assert!(
+            refused.to_string().contains("takes no words"),
+            "{}",
+            refused
+        );
+    }
+
+    #[test]
+    fn every_word_from_the_first_after_the_action_is_one_of_its_own() {
+        let parsed = |line: &[&str]| match PluginCommand::try_parse_from(line).unwrap().sub {
+            Sub::Do {
+                plugin,
+                action,
+                pane_id,
+                args,
+            } => (plugin, action, pane_id, args),
+            other => panic!("not an action: {:?}", other),
+        };
+        let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parsed(&[
+                "plugin",
+                "do",
+                "--pane-id",
+                "3",
+                "notes",
+                "add",
+                "buy milk",
+                "--soon"
+            ]),
+            (
+                "notes".into(),
+                "add".into(),
+                Some(3),
+                words(&["buy milk", "--soon"])
+            )
+        );
+        // A word that begins with a dash is a word when it comes first too.
+        assert_eq!(
+            parsed(&["plugin", "do", "notes", "add", "--soon", "-x"]).3,
+            words(&["--soon", "-x"])
+        );
+        // After a word, --pane-id is one too.
+        let late = parsed(&["plugin", "do", "notes", "add", "a", "--pane-id", "3"]);
+        assert_eq!((late.2, late.3), (None, words(&["a", "--pane-id", "3"])));
+        // First, an option of the command's own is taken for it, but after `--`.
+        let first = parsed(&["plugin", "do", "notes", "add", "--pane-id", "3", "a"]);
+        assert_eq!((first.2, first.3), (Some(3), words(&["a"])));
+        let first = parsed(&["plugin", "do", "notes", "add", "--", "--pane-id", "3"]);
+        assert_eq!((first.2, first.3), (None, words(&["--pane-id", "3"])));
+        assert!(PluginCommand::try_parse_from(["plugin", "do", "notes", "add", "-h"]).is_err());
+        assert_eq!(
+            parsed(&["plugin", "do", "notes", "add", "--", "-h"]).3,
+            words(&["-h"])
+        );
+        assert_eq!(parsed(&["plugin", "do", "notes", "open"]).3, words(&[]));
+    }
 
     #[test]
     fn a_new_plugin_gets_its_id_and_name_in_the_templates_manifest() {

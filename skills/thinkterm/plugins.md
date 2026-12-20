@@ -125,7 +125,9 @@ page = {}              # or call = { op = "refresh" }
 ```
 
 An action's call reaches call() with "at" added: where the user was,
-`{"cwd": "...", "terminal": {"pane": 3}}`.
+`{"cwd": "...", "terminal": {"pane": 3}}`. Words after the action --
+`thinkterm plugin do <id> <action> a b` -- come in its call, or in its
+page's args, as "args": ["a", "b"].
 
 ## When it does not work
 
