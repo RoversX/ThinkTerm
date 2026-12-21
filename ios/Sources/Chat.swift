@@ -650,22 +650,6 @@ private struct ChatScrollSample: Equatable {
     let atEnd: Bool
     let pastContent: Bool
     let top: CGFloat?
-    let dragY: CGFloat?
-}
-
-/// Keep direction changes local to the gesture. A turn back towards history
-/// cancels the near-bottom tolerance even when the drag began much farther up.
-private final class ChatDrag {
-    private var previous: CGFloat
-    private(set) var towardEnd = false
-
-    init(at y: CGFloat) { previous = y }
-
-    func move(to y: CGFloat) {
-        guard abs(y - previous) > 0.5 else { return }
-        towardEnd = y > previous
-        previous = y
-    }
 }
 
 /// Leave a measured slot behind when rich content is more than a screen
@@ -750,7 +734,7 @@ struct ChatPage: View {
     /// An edge position follows the latest reply as its height changes.
     @State private var position = ScrollPosition(idType: String.self, edge: .bottom)
     @State private var atEnd = true
-    @State private var drag: ChatDrag?
+    @State private var dragging = false
     @State private var readingDisclosure = false
     /// The first message before an explicit request for earlier history.
     @State private var history = ChatHistoryWindow()
@@ -872,7 +856,6 @@ struct ChatPage: View {
         let boundary = hasEarlier || beforeEarlier != nil ? rows.first(where: { !$0.isWork })?.id : nil
         let anchor = beforeEarlier?.row.flatMap { id in rows.contains(where: { $0.id == id }) ? id : nil }
         let endRow = if let beforeEarlier { beforeEarlier.endRow(in: rows) } else { rows.last?.id }
-        let dragging = drag != nil
         let replies: [RevealReply] = streaming && !still ? rows.compactMap { row in
             if case let .text(id, blocks, _) = row, reveal.tracks(id, writing: writing.contains(id)) {
                 return RevealReply(id: id, length: mdLength(blocks))
@@ -992,6 +975,8 @@ struct ChatPage: View {
         }
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
+        // Keep new rows above the field only while following the reply.
+        .defaultScrollAnchor(position.edge == .bottom && !dragging ? .bottom : nil, for: .sizeChanges)
         .defaultScrollAnchor(.bottom, for: .alignment)
         // A pane can be reopened with the same row IDs. Its old scroll
         // offset and measured placeholders belong to the old transcript.
@@ -1004,15 +989,13 @@ struct ChatPage: View {
             let height = geometry.contentSize.height
             return ChatScrollSample(atEnd: Self.isAtEnd(geometry),
                                     pastContent: height > 0 && geometry.containerSize.height > 0 && top >= height,
-                                    top: hasEarlier && top <= geometry.visibleRect.height ? top : nil,
-                                    dragY: dragging ? top : nil)
+                                    top: hasEarlier && top <= geometry.visibleRect.height ? top : nil)
         } action: { _, sample in
             // A shorter replacement can leave the entire viewport past
             // the last row. A normal bottom bounce still overlaps content.
-            if sample.pastContent && drag == nil && beforeEarlier == nil { followLatest() }
+            if sample.pastContent && !dragging && beforeEarlier == nil { followLatest() }
             if atEnd != sample.atEnd { atEnd = sample.atEnd }
             if let top = sample.top { historyGeometry.top = max(0, top) }
-            if let y = sample.dragY { drag?.move(to: y) }
         }
         .onScrollPhaseChange { _, phase, context in
             scrollPhase(phase, geometry: context.geometry)
@@ -1075,11 +1058,11 @@ struct ChatPage: View {
             if wasEmpty && !empty { followLatest() }
         }
         .task(id: RevealWanted(replies: replies, writing: writing, wakes: reveal.wakes, paused: dragging)) {
-            guard !replies.isEmpty, drag == nil else { return }
+            guard !replies.isEmpty, !dragging else { return }
             var spare = revealSpare
             while spare > 0 {
                 try? await Task.sleep(for: .milliseconds(16))
-                if Task.isCancelled || drag != nil { return }
+                if Task.isCancelled || dragging { return }
                 if reveal.step(replies, writing: writing, now: Date()) {
                     spare = revealSpare
                 } else {
@@ -1096,7 +1079,9 @@ struct ChatPage: View {
     }
 
     nonisolated private static func isAtEnd(_ geometry: ScrollGeometry) -> Bool {
-        geometry.visibleRect.maxY >= geometry.contentSize.height - 2
+        // The scroll view extends behind the composer and the home indicator.
+        // Only the part above them counts, allowing for pixel rounding.
+        geometry.visibleRect.maxY - geometry.contentInsets.bottom >= geometry.contentSize.height - 0.5
     }
 
     private func historyMarker(_ mark: ChatHistoryGeometry.Mark, first: String?, anchor: String?) -> some View {
@@ -1126,17 +1111,16 @@ struct ChatPage: View {
         case .interacting:
             // Coasting continues this drag. It cannot start a new one
             // after the button has taken over.
-            if drag == nil {
+            if !dragging {
                 readHere()
-                drag = ChatDrag(at: geometry.visibleRect.minY)
+                dragging = true
             }
         case .idle:
-            guard let motion = drag else { return }
-            motion.move(to: geometry.visibleRect.minY)
-            drag = nil
+            guard dragging else { return }
+            dragging = false
             readingDisclosure = false
-            let gap = geometry.contentSize.height - geometry.visibleRect.maxY
-            if !chatGestures.selecting && (Self.isAtEnd(geometry) || (motion.towardEnd && gap <= 120)) { followLatest() }
+            // A small reversal on release should not pull the reader back down.
+            if !chatGestures.selecting && Self.isAtEnd(geometry) { followLatest() }
         default:
             break
         }
@@ -1144,7 +1128,7 @@ struct ChatPage: View {
 
     private func followLatest() {
         beforeEarlier = nil
-        drag = nil
+        dragging = false
         readingDisclosure = false
         position.scrollTo(edge: .bottom)
     }
@@ -1153,7 +1137,7 @@ struct ChatPage: View {
     /// Release the edge before the core publishes the expanded body.
     private func readHere() {
         beforeEarlier = nil
-        drag = nil
+        dragging = false
         if !position.isPositionedByUser { position = ScrollPosition(idType: String.self) }
     }
 
