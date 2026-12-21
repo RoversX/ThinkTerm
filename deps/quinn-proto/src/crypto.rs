@@ -12,6 +12,7 @@ use std::{any::Any, str, sync::Arc};
 
 use bytes::BytesMut;
 
+pub use crate::packet::SpaceId;
 use crate::{
     ConnectError, Side, TransportError, shared::ConnectionId,
     transport_parameters::TransportParameters,
@@ -52,7 +53,7 @@ pub trait Session: Send + Sync + 'static {
     /// Returns `true` until the connection is fully established.
     fn is_handshaking(&self) -> bool;
 
-    /// Read bytes of handshake data
+    /// Read handshake data from the packet number space it arrived in.
     ///
     /// This should be called with the contents of `CRYPTO` frames. If it returns `Ok`, the
     /// caller should call `write_handshake()` to check if the crypto protocol has anything
@@ -60,7 +61,7 @@ pub trait Session: Send + Sync + 'static {
     /// handshake data is available. Future calls will always return false.
     ///
     /// On success, returns `true` iff `self.handshake_data()` has been populated.
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+    fn read_handshake(&mut self, buf: &[u8], space: SpaceId) -> Result<bool, TransportError>;
 
     /// The peer's QUIC transport parameters
     ///

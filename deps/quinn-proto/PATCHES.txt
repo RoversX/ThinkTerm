@@ -10,19 +10,31 @@ archive's SHA-256 as
 
 The root Cargo.toml's [patch.crates-io] puts this directory in place of the
 registry's crate, for quinn and so for thinkterm-quic, and the workspace
-excludes it. Cargo.toml, Cargo.toml.orig and the licenses are the archive's,
-unchanged. Only src/connection/spaces.rs and src/connection/mod.rs differ in
-the library sources, and src/tests/mod.rs in its tests. Search for
-"ThinkTerm (probe data)" or diff against the upstream release when
-upgrading. Upstream's main branch, checked on 2026-12-15, still sends no
-stream data in a probe. Drop the patch once it does.
+excludes it. Cargo.toml.orig and the licenses are unchanged. Compare the
+two changes below separately when updating the crate. Both have tests in
+src/tests/mod.rs.
 
-A build now shows one deprecation warning, for `read_hs` in
-src/crypto/rustls.rs. That is upstream's code, unchanged: Cargo hides the
-warnings of a registry crate, not those of a path dependency.
+handshake messages
+------------------
+Connection::read_crypto passes the incoming packet number space through
+crypto::Session::read_handshake to rustls's read_hs_in_space. The server
+can already have 1-RTT keys while reading Handshake packets, so the space
+comes from the received CRYPTO stream, not the newest keys. This lets
+rustls reject a TLS message split across encryption levels.
+
+Cargo.toml requires rustls 0.23.47 or newer in the 0.23 series for this API.
+The extra argument to the vendored Session trait is the SpaceId from
+src/packet.rs, re-exported by src/crypto.rs. The only implementation here
+is in src/crypto/rustls.rs. Drop this change once upstream supplies the
+packet number space to rustls.
 
 probe data
 ----------
+Search for "ThinkTerm (probe data)" in src/connection/spaces.rs and
+the call to maybe_queue_probe in src/connection/mod.rs. Upstream's main
+branch, checked on 2026-12-15, still sends no stream data in a probe.
+Drop this change once it does.
+
 When the probe timeout (PTO) fires and nothing new is queued, quinn sends the
 oldest in-flight packet's frames again in the probe. Upstream only re-sends the
 frames kept in a sent packet's `retransmits`, which holds control frames
@@ -64,6 +76,8 @@ Tests
                     quic_echo.rs in thinkterm-tailnet-engine (below)
 
 The first two fail on upstream's code. The adapted third passes on both.
+handshake_fragments_must_stay_in_one_space in src/tests/mod.rs checks
+that a split ClientHello is accepted only within a single space.
 The crate's own tests need its dev-dependencies, which are not in the
 workspace's lock. In a checkout whose parent directories hold no other
 workspace, run:

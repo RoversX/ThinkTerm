@@ -591,6 +591,34 @@ fn congestion() {
 }
 
 #[test]
+fn handshake_fragments_must_stay_in_one_space() {
+    use crate::crypto::SpaceId;
+
+    let params = TransportParameters::default();
+    let mut client = client_config()
+        .crypto
+        .start_session(1, "example", &params)
+        .unwrap();
+    let mut hello = Vec::new();
+    client.write_handshake(&mut hello);
+    let (first, rest) = hello.split_at(hello.len() / 2);
+
+    for space in SpaceId::iter() {
+        let mut server = server_config().crypto.start_session(1, &params);
+        assert!(!server.read_handshake(first, SpaceId::Initial).unwrap());
+        let result = server.read_handshake(rest, space);
+        if space == SpaceId::Initial {
+            assert!(result.unwrap());
+        } else {
+            assert_eq!(
+                result.unwrap_err().code,
+                TransportErrorCode::crypto(AlertDescription::UnexpectedMessage.into())
+            );
+        }
+    }
+}
+
+#[test]
 fn high_latency_handshake() {
     let _guard = subscribe();
     let mut pair = Pair::default();
