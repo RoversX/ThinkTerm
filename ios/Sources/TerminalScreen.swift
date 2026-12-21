@@ -369,6 +369,9 @@ struct TerminalScreen: View {
             .onChange(of: cover && coverMotion.phase == .open) { _, settled in
                 model.holdUnderCover(settled)
             }
+            .onChange(of: drawerOpen || (!wide && showRight)) { _, open in
+                model.setSidebarOpen(open)
+            }
         }
         // Only a sliding drawer exposes the sidebar's ground beside the page.
         .background(((drawerOpen && !covers) || showRight ? Color.chromeBackdrop : screenGround).ignoresSafeArea())
@@ -981,6 +984,7 @@ struct TerminalScreen: View {
         }
         .onAppear {
             moves.onScreen = true
+            model.setSidebarOpen(drawerOpen || (!wide && showRight))
             model.enterScreen(page)
             // The lists show this host's Space from now on.
             let shown = (model.host?.id ?? Sessions.probeId).uuidString

@@ -523,6 +523,9 @@ struct SpaceList: View {
             // Not up, or lost and not redialing by itself: dialled again.
             session.connect()
         }
+        if place == .panel, to.id != shown?.id || spaceId != session.shownSpace?.id {
+            session.preferChatOnEntry(space: spaceId)
+        }
         settings.spaceHost = to.id.uuidString
         if place == .panel, to.id != shown?.id { onOpen(to.id, true) }
     }

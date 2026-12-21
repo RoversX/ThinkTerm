@@ -2720,8 +2720,9 @@ impl<P: Platform, L: Link> App<P, L> {
                 self.chat_pane.set(None);
                 inner.tree.session = None;
                 inner.tree.replace_agents(Vec::new());
-                inner.agents_known = false;
             }
+            // Even the same server may have replaced a pane during the outage.
+            inner.agents_known = false;
             inner.disconnected = None;
             inner.reconnect_attempts = 0;
             inner.reconnect_hurry = false;

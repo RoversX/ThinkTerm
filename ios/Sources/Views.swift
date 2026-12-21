@@ -64,6 +64,10 @@ struct NavView: Decodable, Hashable, Identifiable {
 struct AgentsView: Decodable, Hashable {
     var rows: [AgentRow]
     var summary: String
+    /// False until the first agent listing arrives. Older cores omit it.
+    var known: Bool?
+    /// From the enclosing ViewSet, even when the row JSON did not change.
+    var connection: UInt64?
 }
 
 /// One pane an agent runs in.
@@ -175,6 +179,15 @@ struct PaneRef: Decodable, Hashable, Identifiable {
 struct TreeView: Decodable, Hashable {
     var spaces: [TreeSpace]
     var chat_pane: Int?
+
+    func thread(where matches: (ThreadRow) -> Bool) -> (space: TreeSpace, row: ThreadRow)? {
+        for space in spaces {
+            for project in space.projects {
+                if let row = project.threads.first(where: matches) { return (space, row) }
+            }
+        }
+        return nil
+    }
 }
 
 struct TreeSpace: Decodable, Hashable, Identifiable {

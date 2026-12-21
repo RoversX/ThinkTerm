@@ -1124,6 +1124,7 @@ impl State {
         if let Ok(mut published) = self.published.lock() {
             if let Some(mut views) = views {
                 views.revision = published.views.revision + 1;
+                views.connection = published.views.connection;
                 published.views = views;
             }
             if let Some(rows) = rows {
@@ -1140,6 +1141,20 @@ impl State {
         } else if screen_changed {
             self.notify.on_published("screen_changed".into(), String::new());
         }
+    }
+
+    /// Retire the last listing before the shell hears "pane" or "up".
+    /// A reattach can reuse the same App and link serial. The next listing
+    /// may be a while coming, particularly for a host off screen.
+    fn begin_view_connection(&mut self) {
+        if let Ok(mut published) = self.published.lock() {
+            published.views = ViewSet {
+                revision: published.views.revision + 1,
+                connection: published.views.connection + 1,
+                ..ViewSet::default()
+            };
+        }
+        self.views_dirty.set(true);
     }
 
     /// The App's connection went down -- redialing by itself, or left for
@@ -1170,6 +1185,9 @@ impl State {
             }
             // The reattach handshake retrieves the current layout itself.
             self.layout_polled = Instant::now();
+            if !down && self.app.is_some() {
+                self.begin_view_connection();
+            }
             let said = if down { "down" } else { "up" };
             self.notify.on_published("link".into(), said.into());
             if !down && self.app.is_some() {
@@ -2179,7 +2197,7 @@ impl State {
     fn view_set(&self) -> ViewSet {
         ViewSet {
             revision: 0,
-            connection: self.link_serial,
+            connection: 0, // filled in beside the revision at publication
             tabs: self.view("tabs"),
             threads: self.view("threads"),
             tree: self.view("tree"),
@@ -2866,7 +2884,17 @@ impl State {
             "sidebar" => json(&app.sidebar_view()),
             "navs" => json(&app.navs_view()),
             "panes" => json(&app.panes_view()),
-            "agents" => json(&app.agents_view()),
+            "agents" => {
+                // A restored pane can precede the agent listing. An empty
+                // list is conclusive only once that listing has arrived.
+                #[derive(serde::Serialize)]
+                struct PhoneAgents {
+                    #[serde(flatten)]
+                    agents: thinkterm_web::agents::AgentsView,
+                    known: bool,
+                }
+                json(&PhoneAgents { agents: app.agents_view(), known: app.agents_known() })
+            }
             "status" => json(&app.status_view()),
             "layout" => app.layout_view(),
             "strings" => json(&thinkterm_web::views::strings()),
@@ -3783,7 +3811,7 @@ impl State {
         if self.target.is_none() || self.terminal_covered {
             self.finish_idle_uploads();
         }
-        self.views_dirty.set(true);
+        self.begin_view_connection();
         self.redial_at = None;
         self.redial_tries = 0;
         self.redial_wait = REDIAL_FIRST;
@@ -4366,6 +4394,30 @@ mod tests {
         assert_eq!(views.tabs, "null", "no App, no views");
         assert!(!state.views_dirty.get());
         assert_eq!(changes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_new_connection_retires_off_screen_listings_before_the_next_frame() {
+        let mut state = state();
+        state.platform.set_shown(false);
+        state.begin_view_connection();
+        let previous = {
+            let mut published = state.published.lock().unwrap();
+            published.views.agents = "old listing".into();
+            published.views.clone()
+        };
+        // A transparent reattach, with no change of link serial.
+        state.begin_view_connection();
+        let waiting = state.published.lock().unwrap().views.clone();
+        assert!(waiting.connection > previous.connection);
+        assert!(waiting.revision > previous.revision);
+        assert_eq!(waiting.agents, "null");
+        state.handle(Cmd::ListViews(true, None));
+        state.views_made = Instant::now() - VIEWS_EVERY;
+        state.publish_views();
+        let fresh = state.published.lock().unwrap().views.clone();
+        assert!(fresh.revision > waiting.revision);
+        assert_eq!(fresh.connection, waiting.connection);
     }
 
     #[test]

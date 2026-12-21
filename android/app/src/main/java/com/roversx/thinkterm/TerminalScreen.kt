@@ -300,6 +300,7 @@ fun TerminalScreen(
     fun connectOnOpen() {
         if (!model.isConnected || (model.reconnecting && !model.autoReconnect)) model.connect()
     }
+    LaunchedEffect(model, showTree, showRight, wide) { model.setSidebarOpen(!wide && (showTree || showRight)) }
     LaunchedEffect(model) {
         model.enterScreen()
         connectOnOpen()

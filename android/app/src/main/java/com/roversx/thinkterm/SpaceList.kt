@@ -294,6 +294,9 @@ fun SpaceList(
         val session = Sessions.get(context, store, to)
         val down = !session.isConnected || (session.reconnecting && !session.autoReconnect)
         if (spaceId != null) session.setSpace(spaceId) else if (down) session.connect()
+        if (place == ListPlace.PANEL && (to.id != host?.id || spaceId != session.shownSpace()?.id)) {
+            session.preferChatOnEntry(spaceId)
+        }
         settings.spaceHost = to.id
         // A sidebar's terminal goes with its Space to the other host.
         if (place == ListPlace.PANEL && to.id != host?.id) onSwitch?.invoke(to)

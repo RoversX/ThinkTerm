@@ -98,6 +98,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published var panes: PanesView?
     /// Every pane an agent runs in, for the right sidebar.
     @Published var agents: AgentsView?
+    var currentAgents: AgentsView? {
+        guard listReady, !reconnecting, let agents, agents.known != false,
+              let connection = agents.connection, connection > connectionBefore,
+              connection == core.viewsConnection() else { return nil }
+        return agents
+    }
     /// Files on their way to the host, and those that just got there or
     /// did not (`upload`): shown over the keys until they have said so.
     @Published private(set) var uploads: [Upload] = []
@@ -131,9 +137,15 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     #else
     @Published var panelOpen = false
     #endif
-    /// A thread this phone was on last time it was in this host, put
-    /// back once the threads are listed after a connect.
-    private var restoredThread = false
+    /// One visit, cancelled by a manual selection. Changing the requested
+    /// Space must not lose a thread the server is still activating.
+    private struct TerminalEntry {
+        var space: String?
+        var saved: String?
+        var activating = false
+    }
+    private var terminalEntry: TerminalEntry?
+    private var sidebarOpen = false
     /// The connection whose views were out when this one was asked for:
     /// its listing is not this connection's first.
     private var connectionBefore: UInt64 = 0
@@ -405,6 +417,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // Off screen it is paused, not resting: nothing wakes it.
         _ = linkResting.take()
         onScreen = false
+        sidebarOpen = false
+        terminalEntry = nil
         updateShown()
         queueListRefresh()
     }
@@ -416,6 +430,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         displayLink?.isPaused = false
         onScreen = true
         updateShown()
+        resumeEntryIfReady()
     }
 
     private func updateShown() {
@@ -551,12 +566,13 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // A dial of its own: whoever holds the card back holds it for this
         // one, after the call (`reattachAfterBackground`).
         releaseCard()
-        restoredThread = false
         // A new connection's views are all new, even ones that read the
         // same: the first listing puts the phone back on its thread. The
         // core may still have the last connection's out until it gets here.
         lastViews = nil
         connectionBefore = core.viewsConnection()
+        let saved = lastThreadKey.flatMap { UserDefaults.standard.string(forKey: $0) }
+        terminalEntry = chatWith == nil ? TerminalEntry(space: terminalEntry?.space, saved: saved) : nil
         guard let host else {
             // Only the automated flows open a screen with no host.
             #if DEBUG
@@ -654,6 +670,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     func disconnect() {
+        terminalEntry = nil
         releaseCard()
         clearHostKeyRequest()
         core.disconnect()
@@ -727,6 +744,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     // MARK: input
 
     func key(_ name: String, ctrl: Bool = false, alt: Bool = false, shift: Bool = false) {
+        terminalEntry = nil
         // A sticky modifier is spent by the next key whether or not that
         // key brought the modifier itself, so it never lingers past it.
         let stickyCtrl = takeSticky(\.ctrlSticky)
@@ -738,6 +756,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Text from the keyboard. A sticky Ctrl or Alt turns a single
     /// character into a chord.
     func text(_ text: String) {
+        terminalEntry = nil
         if (ctrlSticky || altSticky), text.count == 1 {
             key(text)
             return
@@ -747,6 +766,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     func pasteFromClipboard() {
+        terminalEntry = nil
         if let text = UIPasteboard.general.string, !text.isEmpty {
             inputView?.lineDisturbed()
             core.paste(text: text)
@@ -926,6 +946,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private func linkChanged(down: Bool) {
         guard reconnecting != down else { return }
         reconnecting = down
+        if !down { resumeEntryIfReady() }
         Task { @MainActor in PerformanceHistory.shared.contextChanged() }
         redialSpoken?.cancel()
         redialQuiet = down && autoReconnect
@@ -1452,6 +1473,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     // MARK: the App's chrome
 
     func chromeClick(_ action: String, pane: Int? = nil, tab: Int? = nil) {
+        terminalEntry = nil
         // Another pane may have the line now: what the keyboard typed on
         // this one is not to be changed there (`lineDisturbed`).
         inputView?.lineDisturbed()
@@ -1463,6 +1485,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func setOnePane(_ one: Bool) { core.setOnePane(one: one) }
 
     func sideClick(_ kind: String, id: String? = nil, flag: Bool? = nil) {
+        terminalEntry = nil
         inputView?.lineDisturbed()
         core.sideClick(kind: kind, id: id, flag: flag)
     }
@@ -1471,24 +1494,74 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         core.sideKey(key: key, value: value)
     }
 
-    /// Show a thread, switching the Space on show to its own first when
-    /// it is in another one, so the strips follow.
-    /// The thread on show is written down for the next connect; the first
-    /// listing after a connect puts the phone back on the one it left.
-    private func rememberThread(_ threads: ThreadsView?) {
-        guard let key = lastThreadKey, let list = threads?.threads,
-              let current = list.first(where: { $0.current })?.id else { return }
-        if !restoredThread {
-            restoredThread = true
-            if let saved = UserDefaults.standard.string(forKey: key), saved != current,
-               list.contains(where: { $0.id == saved }) {
-                openThread(saved, space: nil)
+    /// The sidebar can choose a Space before the terminal is on screen.
+    func preferChatOnEntry(space: String?) {
+        guard chatWith == nil else { return }
+        if terminalEntry == nil { terminalEntry = TerminalEntry() }
+        terminalEntry?.space = space
+        resumeEntryIfReady()
+    }
+
+    /// Browsing Spaces should not mark the thread underneath as read.
+    func setSidebarOpen(_ open: Bool) {
+        sidebarOpen = open
+        if !open { resumeEntryIfReady() }
+    }
+
+    /// A list reader can have consumed all these views before the screen
+    /// appeared. Only the visible terminal may activate a saved thread.
+    private func resumeEntryIfReady() {
+        guard let entry = terminalEntry, onScreen, inFront, !sidebarOpen, !reconnecting,
+              connection.hasPrefix("pane "), let views = lastViews, views.connection > connectionBefore,
+              views.revision >= core.viewsRevision(),
+              let tree, tree.chat_pane == nil, let current = tree.spaces.first(where: { $0.current }),
+              entry.space == nil || entry.space == current.id else { return }
+
+        if let saved = entry.saved {
+            let target = tree.thread { $0.id == saved }
+            if let target, entry.space == nil || target.space.current, !target.row.selected, !target.row.deleting {
+                guard !entry.activating else { return }
+                terminalEntry?.activating = true
+                inputView?.lineDisturbed()
+                core.sideClick(kind: "thread", id: saved, flag: nil)
                 return
             }
+            // A vanished target cannot be replaced by the previous pane.
+            if entry.activating && (target == nil || target?.row.deleting == true) {
+                terminalEntry = nil
+                return
+            }
+            if !entry.activating || (entry.space != nil && target?.space.current != true) {
+                terminalEntry?.saved = nil
+            }
         }
+        guard settings.chatFirstAsked, settings.chatFirst, chatWith == nil else {
+            terminalEntry = nil
+            rememberThread()
+            return
+        }
+        guard let pane = panes?.panes.first(where: { $0.focused })?.pane,
+              let agents = currentAgents else { return }
+        // The sidebar initially shows the first Space. The attached tab
+        // can belong to any Space unless the user explicitly picked one.
+        terminalEntry = nil
+        rememberThread()
+        guard let (space, selected) = tree.thread(where: \.selected), entry.space == nil || space.current,
+              selected.live, !selected.deleting,
+              let agent = agents.rows.first(where: { $0.pane == pane && $0.thread == selected.id && $0.chat == true })
+        else { return }
+        if !space.current { setSpace(space.id) }
+        openChat(agent)
+    }
+
+    private func rememberThread() {
+        guard onScreen, inFront, !reconnecting, terminalEntry == nil,
+              let key = lastThreadKey, let current = threads?.threads.first(where: \.current)?.id,
+              UserDefaults.standard.string(forKey: key) != current else { return }
         UserDefaults.standard.set(current, forKey: key)
     }
 
+    /// Show the thread's Space first so the strips follow.
     func openThread(_ id: String, space: String?) {
         if let space, tree?.spaces.first(where: { $0.current })?.id != space { core.setSpace(id: space) }
         sideClick("thread", id: id)
@@ -1659,6 +1732,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     /// Show the agent in `pane` as a chat, in place of one on show.
     func openChat(pane: Int, agent: String, place: String, thread: String? = nil) {
+        terminalEntry = nil
         // Files picked for another chat are not for this one.
         if let shown = chatWith, shown.pane != pane || shown.agent != agent || agent == "soul" || agent == "codex" {
             parkChatFiles(chatFeed.chat)
@@ -1689,6 +1763,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     /// The chat ends, and the terminal under it shows.
     func closeChat() {
+        terminalEntry = nil
         guard chatWith != nil else { return }
         parkChatFiles(chatFeed.chat)
         chatWith = nil
@@ -2178,9 +2253,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             let threads = ViewJSON.decode(ThreadsView.self, views.threads)
             if threads != self.threads { self.threads = threads }
         }
-        if views.connection > connectionBefore, threadsChanged || !restoredThread {
-            rememberThread(threads)
-        }
         if views.tree != last?.tree {
             let tree = ViewJSON.decode(TreeView.self, views.tree)
             if tree != self.tree { self.tree = tree }
@@ -2193,10 +2265,13 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             let panes = ViewJSON.decode(PanesView.self, views.panes)
             if panes != self.panes { self.panes = panes }
         }
-        if views.agents != last?.agents {
-            let agents = ViewJSON.decode(AgentsView.self, views.agents)
+        if views.agents != last?.agents || views.connection != last?.connection {
+            var agents = ViewJSON.decode(AgentsView.self, views.agents)
+            agents?.connection = views.connection
             if agents != self.agents { self.agents = agents }
         }
+        if views.connection > connectionBefore && threadsChanged { rememberThread() }
+        resumeEntryIfReady()
         if views.status != last?.status {
             let status = ViewJSON.decode(StatusView.self, views.status)
             if status != self.status {
@@ -2485,6 +2560,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     fileprivate func coreStatus(_ status: String) {
         DispatchQueue.main.async {
             self.connection = status
+            self.resumeEntryIfReady()
             self.log("status: " + status)
             if status.hasPrefix("pane "), let host = self.host {
                 self.store?.touchConnected(host.id)

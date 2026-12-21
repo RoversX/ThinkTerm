@@ -48,7 +48,7 @@ data class PaneBox(
 )
 
 /// The Agents panel: `App::agents_view`.
-data class AgentsView(val rows: List<AgentRow>, val summary: String)
+data class AgentsView(val rows: List<AgentRow>, val summary: String, val known: Boolean = true, val connection: ULong = 0uL)
 
 /// One pane an agent runs in. `state` is "working", "blocked", "error",
 /// "done", "idle" or "unknown"; `place` is "Project · Thread", or the
@@ -127,7 +127,17 @@ data class ThreadTab(
 data class PaneRef(val pane: Int, val title: String)
 
 /// The tree whole, every Space with its projects and threads: `App::tree_view`.
-data class TreeView(val spaces: List<TreeSpace>, val chatPane: Int? = null)
+data class TreeView(val spaces: List<TreeSpace>, val chatPane: Int? = null) {
+    fun thread(matches: (ThreadRow) -> Boolean): Pair<TreeSpace, ThreadRow>? {
+        for (space in spaces) {
+            for (project in space.projects) {
+                val row = project.threads.firstOrNull(matches) ?: continue
+                return space to row
+            }
+        }
+        return null
+    }
+}
 
 data class TreeSpace(val id: String, val name: String, val current: Boolean, val projects: List<TreeProject>)
 
@@ -439,6 +449,7 @@ object Views {
                 )
             },
             summary = root.optString("summary"),
+            known = root.optBoolean("known", true),
         )
     }
 

@@ -137,6 +137,10 @@ class TerminalModel(
     /// Every pane an agent runs in, for the right sidebar.
     var agents by mutableStateOf<AgentsView?>(null)
         private set
+    val currentAgents: AgentsView?
+        get() = agents?.takeIf {
+            listReady() && !reconnecting && it.known && it.connection > connectionBefore && it.connection == core.viewsConnection()
+        }
     var status by mutableStateOf<StatusView?>(null)
         private set
     /// The last rows of panes the overview asked about, by pane.
@@ -253,9 +257,11 @@ class TerminalModel(
     var onLineDisturbed: (() -> Unit)? = null
     /// The key panel is up in the keyboard's place.
     var panelOpen by mutableStateOf(false)
-    /// A thread this phone was on last time it was in this host, put
-    /// back once the threads are listed after a connect.
-    private var restoredThread = false
+    // One visit, cancelled by a manual selection. Changing the requested
+    // Space must not lose a thread the server is still activating.
+    private data class TerminalEntry(var space: String?, var saved: String? = null, var activating: Boolean = false)
+    private var terminalEntry: TerminalEntry? = null
+    private var sidebarOpen = false
     private val lastThreads = context.getSharedPreferences("thinkterm.threads", Context.MODE_PRIVATE)
     private var appliedIncognito = settings.incognitoKeyboard
     /// The followed preferences as last applied (`followedSettings`).
@@ -498,27 +504,79 @@ class TerminalModel(
         return Assets.fontPaths(context, face)
     }
 
-    /// Connect to the model's host with the secret from the store.
-    /// The thread on show is written down for the next connect; the first
-    /// listing after a connect puts the phone back on the one it left.
-    private fun rememberThread(threads: ThreadsView?) {
-        val list = threads?.threads ?: return
-        val current = list.firstOrNull { it.current }?.id ?: return
-        val key = "last." + host.id
-        if (!restoredThread) {
-            restoredThread = true
-            val saved = lastThreads.getString(key, null)
-            if (saved != null && saved != current && list.any { it.id == saved }) {
-                openThread(saved, null)
+    /// The sidebar can choose a Space before the terminal is on screen.
+    fun preferChatOnEntry(space: String?) {
+        if (chatWith != null) return
+        terminalEntry = terminalEntry?.copy(space = space) ?: TerminalEntry(space)
+        resumeEntryIfReady()
+    }
+
+    /// Browsing Spaces should not mark the thread underneath as read.
+    fun setSidebarOpen(open: Boolean) {
+        sidebarOpen = open
+        if (!open) resumeEntryIfReady()
+    }
+
+    // A list reader can have consumed all these views before the screen
+    // appeared. Only the visible terminal may activate a saved thread.
+    private fun resumeEntryIfReady() {
+        val entry = terminalEntry ?: return
+        if (!onScreen || !inFront || sidebarOpen || reconnecting || !connection.startsWith("pane ")) return
+        val views = lastViews ?: return
+        if (views.connection <= connectionBefore || views.revision < core.viewsRevision()) return
+        val tree = tree ?: return
+        if (tree.chatPane != null) return
+        val current = tree.spaces.firstOrNull { it.current } ?: return
+        if (entry.space != null && entry.space != current.id) return
+        val saved = entry.saved
+        if (saved != null) {
+            val target = tree.thread { it.id == saved }
+            val applicable = entry.space == null || target?.first?.current == true
+            if (target != null && applicable && !target.second.selected && !target.second.deleting) {
+                if (entry.activating) return
+                entry.activating = true
+                onLineDisturbed?.invoke()
+                core.sideClick("thread", saved, null)
                 return
             }
+            // A vanished target cannot be replaced by the previous pane.
+            if (entry.activating && (target == null || target.second.deleting)) {
+                terminalEntry = null
+                return
+            }
+            if (!entry.activating || !applicable) entry.saved = null
         }
+        if (!settings.chatFirstAsked || !settings.chatFirst || chatWith != null) {
+            terminalEntry = null
+            rememberThread()
+            return
+        }
+        val pane = panes?.panes?.firstOrNull { it.focused }?.pane ?: return
+        val agents = currentAgents ?: return
+        // The sidebar initially shows the first Space. The attached tab
+        // can belong to any Space unless the user explicitly picked one.
+        terminalEntry = null
+        rememberThread()
+        val (space, selected) = tree.thread { it.selected } ?: return
+        if (entry.space != null && !space.current) return
+        if (!selected.live || selected.deleting) return
+        val agent = agents.rows.firstOrNull { it.pane == pane && it.thread == selected.id && it.chat } ?: return
+        if (!space.current) setSpace(space.id)
+        openChat(agent)
+    }
+
+    private fun rememberThread() {
+        if (!onScreen || !inFront || reconnecting || terminalEntry != null) return
+        val current = threads?.current?.id ?: return
+        val key = "last." + host.id
         if (lastThreads.getString(key, null) != current) lastThreads.edit().putString(key, current).apply()
     }
 
     /// The screen went away but the connection stays: the frame loop
     /// rests until the screen is back, and the views catch up then.
     fun leaveScreen() {
+        sidebarOpen = false
+        terminalEntry = null
         onScreen = false
         updateShown()
         updateRunning()
@@ -529,6 +587,7 @@ class TerminalModel(
         onScreen = true
         updateShown()
         updateRunning()
+        resumeEntryIfReady()
         // Changed from another screen while this one was away.
         if (followedSettings() != appliedSettings) settingsChanged()
         if (settings.fontSize != appliedFontSize) applyFontSize()
@@ -591,11 +650,12 @@ class TerminalModel(
         val requestId = UUID.randomUUID().toString()
         activeRequestId = requestId
         requestedHost = host
-        restoredThread = false
         // A new connection's views are all new, even ones that read the
         // same; the core may still have the last one's out until it is up.
         lastViews = null
         connectionBefore = core.viewsConnection()
+        val saved = lastThreads.getString("last." + host.id, null)
+        terminalEntry = if (chatWith == null) TerminalEntry(terminalEntry?.space, saved) else null
         val h = host
         if (draftsOf != h.id) {
             chatDrafts.clear()
@@ -658,6 +718,7 @@ class TerminalModel(
     }
 
     fun disconnect() {
+        terminalEntry = null
         endCardHold()
         clearHostKeyRequest()
         connected = false
@@ -851,6 +912,7 @@ class TerminalModel(
     // MARK: input
 
     fun key(name: String, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false) {
+        terminalEntry = null
         // A sticky modifier is spent by the next key whether or not that
         // key brought the modifier itself, so it never lingers past it.
         val stickyCtrl = takeCtrl()
@@ -862,6 +924,7 @@ class TerminalModel(
     /// Text from the keyboard. A sticky Ctrl or Alt turns a single
     /// character into a chord instead.
     fun text(text: String) {
+        terminalEntry = null
         if ((ctrlSticky || altSticky) && text.length == 1) {
             key(text)
             return
@@ -880,6 +943,7 @@ class TerminalModel(
     /// that asked for pastes bracketed gets it so, and does not run each
     /// line as it arrives.
     fun paste(text: String) {
+        terminalEntry = null
         if (text.isEmpty()) return
         onLineDisturbed?.invoke()
         core.paste(text)
@@ -1117,11 +1181,13 @@ class TerminalModel(
     // MARK: the App's chrome
 
     fun chromeClick(action: String, pane: Int? = null, tab: Int? = null) {
+        terminalEntry = null
         onLineDisturbed?.invoke()
         core.chromeClick(action, pane?.toUInt(), tab?.toUInt())
     }
 
     fun sideClick(kind: String, id: String? = null, flag: Boolean? = null) {
+        terminalEntry = null
         onLineDisturbed?.invoke()
         core.sideClick(kind, id, flag)
     }
@@ -1233,6 +1299,7 @@ class TerminalModel(
 
     /// Show the agent in `pane` as a chat, in place of one on show.
     fun openChat(pane: Int, agent: String, place: String, thread: String? = null) {
+        terminalEntry = null
         // Files picked for another chat are not for this one.
         if (chatWith?.let { it.pane != pane || it.agent != agent || agent == "soul" || agent == "codex" } == true) {
             parkChatFiles(chat)
@@ -1279,6 +1346,7 @@ class TerminalModel(
 
     /// The chat ends, and the terminal under it shows.
     fun closeChat() {
+        terminalEntry = null
         if (chatWith == null) return
         parkChatFiles(chat)
         chatWith = null
@@ -1626,8 +1694,6 @@ class TerminalModel(
             val threads = Views.threads(views.threads)
             if (threads != this.threads) this.threads = threads
         }
-        // Only this connection's threads say which one to go back to.
-        if (views.connection > connectionBefore && (threadsChanged || !restoredThread)) rememberThread(this.threads)
         if (views.tree != last?.tree) {
             val tree = Views.tree(views.tree)
             if (tree != this.tree) this.tree = tree
@@ -1640,10 +1706,12 @@ class TerminalModel(
             val panes = Views.panes(views.panes)
             if (panes != this.panes) this.panes = panes
         }
-        if (views.agents != last?.agents) {
-            val agents = Views.agents(views.agents)
+        if (last == null || views.connection != last.connection || views.agents != last.agents) {
+            val agents = Views.agents(views.agents)?.copy(connection = views.connection)
             if (agents != this.agents) this.agents = agents
         }
+        if (views.connection > connectionBefore && threadsChanged) rememberThread()
+        resumeEntryIfReady()
         if (views.status != last?.status) {
             val status = Views.status(views.status)
             if (status != this.status) {
@@ -1683,6 +1751,7 @@ class TerminalModel(
         if (reconnecting == down) return
         log(if (down) "link: down" else "link: up")
         reconnecting = down
+        if (!down) resumeEntryIfReady()
         main.removeCallbacks(redialSpoken)
         redialQuiet = down && autoReconnect
         if (redialQuiet) main.postDelayed(redialSpoken, QUIET_REDIAL_MS)
@@ -1908,6 +1977,7 @@ class TerminalModel(
         override fun onStatus(status: String) {
             main.post {
                 connection = status
+                resumeEntryIfReady()
                 Sessions.connectionsChanged()
                 log("status: $status")
                 if (status.startsWith("pane ")) {
