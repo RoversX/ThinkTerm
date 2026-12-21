@@ -128,7 +128,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     var isConnected: Bool {
         !connection.isEmpty && !connection.hasPrefix("disconnected") && !connection.hasPrefix("failed") && !connection.hasPrefix("idle")
     }
-    @Published var attached = false
     let inputOverlay = TerminalInputOverlay()
     @Published var ctrlSticky = false
     @Published var altSticky = false
@@ -2182,7 +2181,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         generation = gen
         failedSurface = gen == 0 ? layer : nil
         lastSize = (width, height, scale)
-        attached = gen != 0
         if gen == 0 { log("shell: attach failed") }
     }
 
@@ -2191,11 +2189,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         guard generation != 0 else { return }
         core.detachSurface(generation: generation)
         generation = 0
-        attached = false
     }
 
     func toggleAttached() {
-        if attached {
+        if generation != 0 {
             detach()
         } else if let layer, let size = drawableSize(of: layer) {
             attach(layer, width: size.0, height: size.1, scale: size.2)

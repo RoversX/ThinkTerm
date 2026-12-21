@@ -51,6 +51,9 @@ struct ThreadsHome: View {
                         TerminalScreen(model: session, panelOut: panel, onHost: { to, keepPanel in
                             switchTerminal(to: to, panel: keepPanel)
                         })
+                        // Replacing a route at the same depth can reuse the previous
+                        // session's Metal layer and text input. Both belong to this session.
+                        .id(ObjectIdentifier(session))
                     }
                 case .hosts(let over):
                     HostsView(onDeleted: { id in

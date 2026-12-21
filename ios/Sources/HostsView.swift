@@ -133,7 +133,9 @@ struct HostsView: View {
 
     @ViewBuilder private func terminal(_ host: Host) -> some View {
         if let current = store.hosts.first(where: { $0.id == host.id }) {
-            TerminalScreen(model: sessions.model(for: current, store: store), onHost: openTerminal)
+            let session = sessions.model(for: current, store: store)
+            TerminalScreen(model: session, onHost: openTerminal)
+                .id(ObjectIdentifier(session))
         }
     }
 
