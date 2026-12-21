@@ -1074,6 +1074,27 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
     /// The appearance the scheme was last chosen for.
     private var schemeForLight: Bool?
+    private var receivedBackground = false
+    private var hostUsesDefault = true
+    /// Leave the window and its sheets in the system appearance when the
+    /// terminal uses the phone's defaults. A chosen scheme supplies its own.
+    @Published private(set) var appearanceOverride: ColorScheme?
+
+    private var followsHostScheme: Bool {
+        let name = settings.schemeName
+        return name == Schemes.followDesktop || Schemes.json(named: name) == nil
+    }
+
+    private func updateAppearanceOverride() {
+        // The light fallback is ours. In the dark an unconfigured host
+        // sends Apple System Colors on macOS, the stock black elsewhere.
+        let light = schemeForLight == true
+        let defaultGround = Schemes.background(of: light ? Schemes.lightDefault : Schemes.darkDefault)
+        let automatic = followsHostScheme && hostUsesDefault
+            && (background == defaultGround || (!light && background == Color(hex: "#000000")))
+        let next: ColorScheme? = automatic ? nil : (dark ? .dark : .light)
+        if appearanceOverride != next { appearanceOverride = next }
+    }
 
     /// The appearance may have changed while the app was away.
     func appearanceMayHaveChanged() {
@@ -1087,8 +1108,19 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private func applyScheme() {
         let schemeName = settings.schemeName
         let light = Self.systemLight
+        let appearanceChanged = schemeForLight != light
         schemeForLight = light
-        if schemeName == Schemes.followDesktop || Schemes.json(named: schemeName) == nil {
+        let followsHost = followsHostScheme
+        // A session opened from Threads may not have drawn yet. Start the
+        // navigation transition in the chosen colours until the pane reports its own.
+        if !receivedBackground {
+            let initial = followsHost ? (light ? Schemes.lightDefault : Schemes.darkDefault) : schemeName
+            if let color = Schemes.background(of: initial), color != background { background = color }
+        }
+        // A system switch leaves the old frame in place until the core
+        // paints. A local choice can keep the same RGB and send no new bg.
+        if !receivedBackground || !appearanceChanged { updateAppearanceOverride() }
+        if followsHost {
             core.setSetting(key: "terminal-scheme", value: "\"desktop\"")
             core.setPalette(scheme: nil)
             // On a light phone the light default stands in for a host's
@@ -1098,7 +1130,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             let lightScheme = light ? Schemes.json(named: Schemes.lightDefault) : nil
             core.setFallbackPalette(
                 scheme: lightScheme,
-                unchosen: lightScheme == nil ? nil : Schemes.json(named: Schemes.darkDefault)
+                unchosen: Schemes.json(named: Schemes.darkDefault)
             )
         } else {
             core.setSetting(key: "terminal-scheme", value: "\"" + schemeName.replacingOccurrences(of: "\"", with: "\\\"") + "\"")
@@ -1119,10 +1151,19 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async {
                 if self.chatSubscription == subscription { self.closeChat() }
             }
+        case "host-scheme":
+            DispatchQueue.main.async {
+                let automatic = value == "default"
+                guard automatic != self.hostUsesDefault else { return }
+                self.hostUsesDefault = automatic
+                self.updateAppearanceOverride()
+            }
         case "bg":
             guard let color = Color(hex: value) else { return }
             DispatchQueue.main.async {
+                self.receivedBackground = true
                 if self.background != color { self.background = color }
+                self.updateAppearanceOverride()
             }
         case "chat_picture":
             // Each small picture once, decoded here, off the main thread.

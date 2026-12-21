@@ -752,7 +752,10 @@ struct State {
     /// The scheme for a host that chose none, and the one such a host's
     /// palette may be besides the built-in (`Cmd::SetFallbackPalette`),
     /// as JSON; applied to every App made.
-    fallback: Option<(String, Option<String>)>,
+    fallback: Option<String>,
+    /// In the dark iOS still needs "host-scheme" for its chrome, without
+    /// substituting a fallback for the host's own colours.
+    unchosen: Option<String>,
     /// A scheme was chosen while the terminal was off screen or the link
     /// down, when the App tells the server nothing of it: told when it is
     /// shown again over a link that is up (`tell_palette`).
@@ -961,6 +964,7 @@ impl State {
             settings: Vec::new(),
             palette: None,
             fallback: None,
+            unchosen: None,
             palette_untold: false,
             published,
             views_read,
@@ -2705,9 +2709,10 @@ impl State {
                 }
             }
             Cmd::SetFallbackPalette { scheme, unchosen } => {
-                self.fallback = scheme.map(|scheme| (scheme, unchosen));
+                self.fallback = scheme;
+                self.unchosen = unchosen;
                 if let Some(app) = self.app.clone() {
-                    Self::apply_fallback(&app, &self.notify, self.fallback.as_ref());
+                    self.apply_fallback(&app);
                     if !self.palette_tellable() {
                         self.palette_untold = true;
                     }
@@ -2821,27 +2826,23 @@ impl State {
         app.set_terminal_palette(palette);
     }
 
-    fn apply_fallback(
-        app: &Rc<App<MobilePlatform, SshLink>>,
-        notify: &Arc<dyn Notify>,
-        fallback: Option<&(String, Option<String>)>,
-    ) {
+    fn apply_fallback(&self, app: &Rc<App<MobilePlatform, SshLink>>) {
         let read = |json: &str| {
             thinkterm_web::settings::SchemeColors::parse(json)
                 .and_then(|colors| colors.to_palette())
-                .map_err(|err| notify.on_log(format!("scheme: {err}")))
+                .map_err(|err| self.notify.on_log(format!("scheme: {err}")))
                 .ok()
         };
-        let fallback = match fallback {
+        let fallback = match self.fallback.as_deref() {
             None => None,
-            Some((scheme, unchosen)) => {
+            Some(scheme) => {
                 let Some(scheme) = read(scheme) else {
                     return;
                 };
-                Some((scheme, unchosen.as_deref().and_then(read)))
+                Some(scheme)
             }
         };
-        app.set_fallback_palette(fallback);
+        app.set_fallback_palette(fallback, self.unchosen.as_deref().and_then(read));
     }
 
     fn view(&self, name: &str) -> String {
@@ -3747,8 +3748,8 @@ impl State {
         if let Some(scheme) = self.palette.clone() {
             Self::apply_palette(&app, &self.notify, Some(&scheme));
         }
-        if self.fallback.is_some() {
-            Self::apply_fallback(&app, &self.notify, self.fallback.as_ref());
+        if self.fallback.is_some() || self.unchosen.is_some() {
+            self.apply_fallback(&app);
         }
         // The server's scheme from the connection before, on this server,
         // until it says it again: not this phone's own for a frame.

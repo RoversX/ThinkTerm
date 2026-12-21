@@ -372,10 +372,10 @@ struct TerminalScreen: View {
         }
         // Only a sliding drawer exposes the sidebar's ground beside the page.
         .background(((drawerOpen && !covers) || showRight ? Color.chromeBackdrop : screenGround).ignoresSafeArea())
-        // The terminal is as dark as its colour scheme, whatever the
-        // system's appearance: the bars and the sidebar beside it follow
-        // it, as does the status bar over it. The overview is dark.
-        .preferredColorScheme(model.dark || cardsAlpha > 0 ? .dark : .light)
+        // An automatic scheme changes with Control Center, even before
+        // the scene becomes active again. The overview is always dark.
+        .preferredColorScheme(cardsAlpha > 0 ? .dark : model.appearanceOverride)
+        .onChange(of: scheme) { _, _ in model.appearanceMayHaveChanged() }
         .onChange(of: drawerOpen) { _, open in
             model.edgePullsDrawer = !wide && !open
             if !open {
@@ -876,6 +876,9 @@ struct TerminalScreen: View {
                     }
             }
             .environment(\.terminalBackground, model.background)
+            // A presented sheet can keep the appearance it opened with
+            // even after the terminal underneath changes.
+            .preferredColorScheme(model.appearanceOverride)
         }
         .task(id: showsDiagnostics) {
             guard showsDiagnostics else { return }

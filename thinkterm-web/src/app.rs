@@ -636,9 +636,11 @@ pub struct Inner<P: Platform, L: Link> {
     chosen_palette: Option<ColorPalette>,
     /// The appearance's own scheme, for a server whose configuration chose
     /// none -- a light one on a light screen, as the desktop takes its
-    /// light default then -- and the scheme such a server's palette is
-    /// besides the built-in one (`settings::server_chose_none`).
-    fallback_palette: Option<(ColorPalette, Option<ColorPalette>)>,
+    /// light default then.
+    fallback_palette: Option<ColorPalette>,
+    /// A host's other default, also needed in the dark when there is no
+    /// light fallback to apply.
+    unchosen_palette: Option<ColorPalette>,
     /// The background last published on the canvas as `data-bg`.
     published_bg: Option<String>,
     /// Word/line selection extends by units; the pointer is down.
@@ -1006,8 +1008,8 @@ impl<P: Platform, L: Link> Inner<P, L> {
     /// the server's configured scheme, else the stock palette.
     pub fn configured(&self) -> ColorPalette {
         if self.chosen_palette.is_none() {
-            if let Some((fallback, unchosen)) = &self.fallback_palette {
-                if crate::settings::server_chose_none(self.server_palette.as_ref(), unchosen.as_ref()) {
+            if let Some(fallback) = &self.fallback_palette {
+                if self.server_chose_none() {
                     return fallback.clone();
                 }
             }
@@ -1016,6 +1018,18 @@ impl<P: Platform, L: Link> Inner<P, L> {
             self.chosen_palette.as_ref(),
             self.server_palette.as_ref(),
         )
+    }
+
+    fn server_chose_none(&self) -> bool {
+        crate::settings::server_chose_none(self.server_palette.as_ref(), self.unchosen_palette.as_ref())
+    }
+
+    /// A custom scheme can share the default's background. Its selection
+    /// affects the phone's chrome even when no new "bg" will be painted.
+    fn report_host_scheme(&self) {
+        if self.unchosen_palette.is_some() {
+            self.platform.publish("host-scheme", if self.server_chose_none() { "default" } else { "custom" });
+        }
     }
 
     /// Fold the base palette and each pane's application override back into
@@ -1133,6 +1147,7 @@ impl<P: Platform, L: Link> App<P, L> {
             server_palette: None,
             chosen_palette: None,
             fallback_palette: None,
+            unchosen_palette: None,
             published_bg: None,
             quads: HeapQuadAllocator::default(),
             vertices: Vec::new(),
@@ -2328,6 +2343,7 @@ impl<P: Platform, L: Link> App<P, L> {
                     return;
                 }
                 inner.server_palette = Some(palette);
+                inner.report_host_scheme();
                 let changed = inner.recompute_palettes();
                 drop(inner);
                 self.repaint_palettes(&changed);
@@ -7556,10 +7572,15 @@ impl<P: Platform, L: Link> App<P, L> {
     /// configuration chose none (`Inner::fallback_palette`), and the scheme
     /// such a server's palette may be besides the built-in one; none to
     /// draw the server's palette whatever it is.
-    pub fn set_fallback_palette(self: &Rc<Self>, fallback: Option<(ColorPalette, Option<ColorPalette>)>) {
+    pub fn set_fallback_palette(self: &Rc<Self>, fallback: Option<ColorPalette>, unchosen: Option<ColorPalette>) {
         let changed = {
             let mut inner = self.inner.borrow_mut();
-            if inner.fallback_palette == fallback {
+            if inner.fallback_palette == fallback && inner.unchosen_palette == unchosen {
+                return;
+            }
+            inner.unchosen_palette = unchosen;
+            inner.report_host_scheme();
+            if inner.fallback_palette.is_none() && fallback.is_none() {
                 return;
             }
             inner.fallback_palette = fallback;
@@ -8281,6 +8302,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 return;
             }
             inner.server_palette = Some(palette);
+            inner.report_host_scheme();
             inner.recompute_palettes()
         };
         self.repaint_palettes(&changed);

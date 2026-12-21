@@ -263,6 +263,10 @@ mod tests {
         assert!(server_chose_none(Some(&stock), None));
         // What a macOS host fills in is no choice either.
         assert!(server_chose_none(Some(&filled_in), Some(&filled_in)));
+        // A black theme with its own ANSI colours still belongs to the host.
+        let mut custom = stock.clone();
+        custom.colors.0[1] = (0.25, 0.5, 0.75, 1.0).into();
+        assert!(!server_chose_none(Some(&custom), Some(&filled_in)));
         // Any other scheme is the host's own choice, kept on a light screen.
         assert!(!server_chose_none(Some(&tinted(0.9)), Some(&filled_in)));
         assert!(!server_chose_none(Some(&filled_in), None));
