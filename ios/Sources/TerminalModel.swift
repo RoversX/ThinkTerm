@@ -41,12 +41,11 @@ import CoreGraphics
 }
 
 /// The shell's side of the thread contract. `Notify` calls arrive on the
-/// core thread; nothing here blocks them, and nothing here calls back into
-/// the core from inside them. The display link is the only place `render`
-/// is called; the core only ever *asks* for a frame.
+/// core thread and never wait for the UI or call back into the core.
+/// The core requests a frame. The display link or the timer under a
+/// cover calls `render`.
 ///
-/// One model per connection: the screen that shows a host makes one and
-/// shuts it down when it goes.
+/// One model per connection, kept by Sessions across screen changes.
 final class TerminalModel: ObservableObject, @unchecked Sendable {
     // The App's views, refreshed when the core says something changed.
     @Published var tabs: TabsView?
@@ -194,8 +193,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// This connection's terminal is on screen, and the app in front: the
     /// core is told, so a session behind the screen takes nothing.
     private var onScreen = false
-    private var inFront = true
     /// The app is in front (not in the background).
+    private var inFront = true
+    // A file picker or a coordinated copy can finish after the host was removed.
+    private var isShutDown = false
     /// The terminal's screen shows this host.
     var isOnScreen: Bool { onScreen }
     /// A list shows this host's threads while its terminal is off screen
@@ -403,6 +404,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     private func updateShown() {
+        applyHold()
         applyVisibleFontSize(settings.fontSize)
         core.setShown(shown: onScreen && inFront)
     }
@@ -448,12 +450,22 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     func shutdown() {
+        guard !isShutDown else { return }
+        isShutDown = true
         clearHostKeyRequest()
         displayLink?.invalidate()
+        displayLink = nil
+        applyHold()
+        #if DEBUG
+        acceptTimer?.invalidate()
+        acceptTimer = nil
+        #endif
         // Uploads end with the core: their copies go now, as nothing reads
         // them, and nothing is asked of it after.
         uploadTimer?.invalidate()
         uploadTimer = nil
+        chatFilesTimer?.invalidate()
+        chatFilesTimer = nil
         for upload in uploads where upload.ended == nil {
             try? FileManager.default.removeItem(at: upload.file.deletingLastPathComponent())
         }
@@ -949,6 +961,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// `begun` is the upload as it was chosen (`beginUpload`), for one that
     /// took a while to load; none, begun now.
     func upload(name: String, data: Data, begun: UInt64? = nil) {
+        guard !isShutDown else { return }
         let id = begun ?? beginUpload()
         guard let file = Self.uploadFile(named: name), (try? data.write(to: file)) != nil else {
             core.cancelUpload(id: id)
@@ -969,6 +982,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// and as a coordinated read, which has one in iCloud and not on the
     /// phone yet fetched first.
     func upload(copying url: URL) {
+        guard !isShutDown else { return }
         let name = url.lastPathComponent
         let id = beginUpload()
         guard let file = Self.uploadFile(named: name) else {
@@ -986,10 +1000,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 }
             }
             DispatchQueue.main.async {
-                guard let self, copied else {
+                guard let self, !self.isShutDown, copied else {
                     try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
-                    self?.core.cancelUpload(id: id)
-                    self?.note(tr("upload.unread", name))
+                    if let self, !self.isShutDown {
+                        self.core.cancelUpload(id: id)
+                        self.note(tr("upload.unread", name))
+                    }
                     return
                 }
                 self.startUpload(id: id, name: name, file: file)
@@ -1671,13 +1687,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Held while the chat or the full-screen sidebar covers the terminal,
     /// drawing once a second at most; let go when neither does.
     private func applyHold() {
-        guard chatHolds || coverHolds else {
-            _ = drawingHeld.take()
+        let held = chatHolds || coverHolds
+        if held { drawingHeld.set() } else { _ = drawingHeld.take() }
+        // Keep the hold across navigation, but only run its timer while shown.
+        guard held, onScreen, inFront, !isShutDown else {
             heldFrames?.invalidate()
             heldFrames = nil
             return
         }
-        drawingHeld.set()
         if heldFrames == nil {
             heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
@@ -1812,6 +1829,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Put what the phone has -- a photo, the clipboard's picture -- in the
     /// host's uploads folder, to go with what is said next.
     func chatAttach(name: String, data: Data, image: Bool) {
+        guard !isShutDown else { return }
         let id = core.uploadBegin()
         guard let file = Self.chatFile(named: name), (try? data.write(to: file)) != nil else {
             core.cancelUpload(id: id)
@@ -1823,6 +1841,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// The same for a file elsewhere (the Files app's), copied as a
     /// coordinated read, off the main thread.
     func chatAttach(copying url: URL) {
+        guard !isShutDown else { return }
         let draft = chatDraft
         let subscription = chatSubscription
         let name = url.lastPathComponent
@@ -1840,9 +1859,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             }
             if scoped { url.stopAccessingSecurityScopedResource() }
             DispatchQueue.main.async {
-                guard let self, self.chatWith != nil, self.chatSubscription == subscription, self.chatDraft === draft else {
+                guard let self, !self.isShutDown, self.chatWith != nil,
+                      self.chatSubscription == subscription, self.chatDraft === draft else {
                     try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
-                    self?.core.cancelUpload(id: id)
+                    if let self, !self.isShutDown { self.core.cancelUpload(id: id) }
                     return
                 }
                 guard copied else {
@@ -1883,6 +1903,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// A picked file that did not reach the host, sent again from the app's
     /// copy of it; why it failed is said meanwhile.
     func chatRetry(_ file: ChatFile) {
+        guard !isShutDown else { return }
         if let error = file.error { note("\(file.name): \(error)") }
         guard FileManager.default.fileExists(atPath: file.file.path) else {
             chatFiles.removeAll { $0.id == file.id }
