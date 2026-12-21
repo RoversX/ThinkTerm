@@ -130,8 +130,8 @@ fun shownHost(entries: List<Host>): Host? {
         ?: entries.firstOrNull()
 }
 
-/// Whether a host's tree is the one its server has now: its connection is
-/// up, and not lost for good.
+/// The last tree stays available while redialing. Only SessionState
+/// decides whether the session is usable now.
 internal fun TerminalModel.listReady() = connection.startsWith("pane ") && !(reconnecting && !autoReconnect)
 
 /// The Space a host's lists show: the one on show in its App.
@@ -1175,15 +1175,13 @@ private fun ListCircle(
     }
 }
 
-/// A host's connection, as its dot says it: up, waiting on the person (a
-/// key to trust), failed, or neither.
+/// A session being checked or waiting for key approval is shown in orange.
 @Composable
 private fun hostDot(model: TerminalModel?): Color = when {
     model == null -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
-    model.listReady() -> Color(0xFF34C759)
     model.pendingHostKey != null -> Color(0xFFFF9F0A)
     model.connection.startsWith("failed") -> Color(0xFFFF453A)
-    else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
+    else -> SessionState.of(model).dot ?: MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
 }
 
 /// On its way: dialling, redialling, or up and not ready yet.

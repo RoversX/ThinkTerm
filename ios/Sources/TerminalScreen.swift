@@ -1073,10 +1073,6 @@ struct TerminalScreen: View {
 
     // MARK: the bar under the terminal
 
-    private var connected: Bool {
-        !(model.connection.hasPrefix("disconnected") || model.connection.hasPrefix("failed") || model.connection.isEmpty)
-    }
-
     /// Where the host is dialled, as the connection page names it under
     /// the host: the user, the address, and the port when it is not 22.
     private var endpoint: String {
@@ -1138,11 +1134,7 @@ struct TerminalScreen: View {
     }
 
     var statusColor: Color {
-        // A redial in its first quiet moments shows as the terminal did.
-        if model.reconnecting && !model.redialQuiet { return .orange }
-        if connected { return .green }
-        if model.connection.hasPrefix("connecting") || model.connection.contains("reconnect") { return .orange }
-        return .red
+        SessionState(model, autoReconnect: model.autoReconnect).dot ?? .red
     }
 
     /// The current thread's tabs, as the desktop's bar has them; the

@@ -44,9 +44,8 @@ func shownHost(_ entries: [ListedHost], sessions: Sessions) -> ListedHost? {
 }
 
 extension TerminalModel {
-    /// The host's tree is the one its server has now: attached (the core
-    /// says which pane it shows), and its connection not lost for good --
-    /// with auto-reconnect off nothing redials it.
+    /// The last tree stays available while redialing. Only SessionState
+    /// decides whether the session is usable now.
     var listReady: Bool { connection.hasPrefix("pane ") && !(reconnecting && !autoReconnect) }
 
     /// Up, and not lost for good: its Spaces are there to go to.
@@ -828,8 +827,7 @@ private extension View {
 
 // MARK: the head
 
-/// A host's connection, as its dot says it: up, waiting on the person (a
-/// key to trust), failed, or neither.
+/// A session being checked or waiting for key approval is shown in orange.
 private enum HostDot: Equatable {
     case up
     case waiting
@@ -841,9 +839,10 @@ private enum HostDot: Equatable {
             self = .off
             return
         }
-        if model.listReady {
+        let state = SessionState(model, autoReconnect: model.autoReconnect)
+        if state == .connected {
             self = .up
-        } else if model.pendingHostKey != nil {
+        } else if model.pendingHostKey != nil || state == .connecting {
             self = .waiting
         } else if model.connection.hasPrefix("failed") {
             self = .failed
@@ -929,7 +928,7 @@ private struct AllMachines: View {
                     open(entry.id)
                 }
             } else if let model = machine.model, model.listReady {
-                MachineHeading(name: entry.name, model: model)
+                MachineHeading(name: entry.name, dot: HostDot(model))
                 ForEach(machine.spaces) { space in
                     if (model.tree?.spaces.count ?? 0) > 1 {
                         ListSection(text: space.name, bold: true)
@@ -963,11 +962,11 @@ private extension TerminalModel {
 
 private struct MachineHeading: View {
     let name: String
-    let model: TerminalModel
+    let dot: HostDot
 
     var body: some View {
         HStack(spacing: 7) {
-            Circle().fill(HostDot(model).color).frame(width: 7, height: 7)
+            Circle().fill(dot.color).frame(width: 7, height: 7)
             Text(name)
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.secondary)
@@ -1595,6 +1594,7 @@ private final class TreesWatch: ObservableObject {
                 model.$chatWith.map { $0?.pane }.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
                 model.$connection.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
                 model.$reconnecting.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                model.$sessionReady.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
                 model.$pendingHostKey.map { $0 != nil }.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
             ]
         })
@@ -2186,7 +2186,7 @@ private struct OtherProjects: View {
                         .map { Placed(space: space, project: $0) }
                 }
                 if !rest.isEmpty {
-                    MachineHeading(name: entry.name, model: model)
+                    MachineHeading(name: entry.name, dot: HostDot(model))
                     ForEach(rest) { placed in
                         ProjectRows(
                             model: model,

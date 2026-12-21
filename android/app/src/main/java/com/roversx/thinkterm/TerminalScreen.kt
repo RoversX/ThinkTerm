@@ -1541,13 +1541,7 @@ private fun ScrollToCurrent(scroll: androidx.compose.foundation.ScrollState, pos
     }
 }
 
-fun statusColor(model: TerminalModel): Color = when {
-    // A redial in its first quiet moments shows as the terminal did.
-    model.reconnecting && !model.redialQuiet -> Color(0xFFFF9F0A)
-    model.isConnected -> Color(0xFF34C759)
-    model.connection.startsWith("connecting") || model.connection.contains("reconnect") -> Color(0xFFFF9F0A)
-    else -> Color(0xFFFF453A)
-}
+fun statusColor(model: TerminalModel): Color = SessionState.of(model).dot ?: Color(0xFFFF453A)
 
 // MARK: over the terminal
 

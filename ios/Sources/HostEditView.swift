@@ -737,6 +737,7 @@ private struct HostHeroSession: View {
     var body: some View {
         let state = SessionState(model, autoReconnect: model.autoReconnect)
         HostStatusPill(state: state, via: model.reachedVia, quic: model.reachedQuic)
+            .task(id: ObjectIdentifier(model)) { await keepViewsListed(model) }
         HostActions(host: host, state: state) { model.disconnect() }
     }
 }

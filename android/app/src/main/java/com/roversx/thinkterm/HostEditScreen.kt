@@ -920,6 +920,7 @@ private fun HostHero(host: Host, line: String, page: HostPageActions) {
     val colors = groupedColors()
     val session = Sessions.existing(host.id)
     val state = session?.let { SessionState.of(it) } ?: SessionState.NONE
+    if (session != null) LaunchedEffect(session) { keepViewsListed(session) }
     Column(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

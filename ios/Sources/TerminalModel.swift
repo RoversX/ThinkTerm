@@ -170,6 +170,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published private(set) var toastSticky = false
     /// The App says its connection is down and it is redialing.
     @Published private(set) var reconnecting = false
+    /// A recent mux answer, and the chat on show (if any) ready for input.
+    @Published private(set) var sessionReady = false
     /// A redial just begun by itself: for its first moments nothing says
     /// so, and one back within them -- the usual one, on the way back to
     /// the app -- leaves the terminal as it was, without a word.
@@ -1196,6 +1198,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         case "link":
             guard value == "down" || value == "up" else { return }
             DispatchQueue.main.async { self.linkChanged(down: value == "down") }
+        case "ready":
+            DispatchQueue.main.async { self.sessionReady = value == "true" }
         case "screen_changed":
             wakeLink()
         case "chat_closed":

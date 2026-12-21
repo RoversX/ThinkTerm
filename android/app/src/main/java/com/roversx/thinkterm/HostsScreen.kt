@@ -33,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -410,9 +411,9 @@ internal enum class SessionState {
 
     companion object {
         fun of(model: TerminalModel): SessionState = when {
-            // A redial in its first quiet moments shows as the session did.
-            model.reconnecting && !model.redialQuiet -> if (model.autoReconnect) CONNECTING else LOST
-            model.connection.startsWith("pane ") -> CONNECTED
+            // A quiet redial hides the banner, never the loss of the link.
+            model.reconnecting -> if (model.autoReconnect) CONNECTING else LOST
+            model.connection.startsWith("pane ") && model.sessionReady && model.pendingHostKey == null -> CONNECTED
             model.isConnected -> CONNECTING
             else -> NONE
         }
@@ -431,6 +432,7 @@ internal fun HostTile(size: Dp = 40.dp, session: TerminalModel? = null, mark: @C
         ) { mark() }
         val dot = session?.let { SessionState.of(it).dot }
         if (dot != null) {
+            LaunchedEffect(session) { keepViewsListed(session) }
             Box(
                 Modifier
                     .align(Alignment.BottomEnd)

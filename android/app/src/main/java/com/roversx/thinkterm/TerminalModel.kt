@@ -182,6 +182,9 @@ class TerminalModel(
     /// `autoReconnect` -- left for the user's retry (`linkIs`).
     var reconnecting by mutableStateOf(false)
         private set
+    /// A recent mux answer, and the chat on show (if any) ready for input.
+    var sessionReady by mutableStateOf(false)
+        private set
     /// A redial just begun by itself: for its first moments nothing says
     /// so, and one back within them -- the usual one, on the way back to
     /// the app -- leaves the terminal as it was, without a word.
@@ -2048,6 +2051,7 @@ class TerminalModel(
                     main.post { if (background != color) background = color }
                 }
                 "link" -> main.post { linkIs(down = value == "down") }
+                "ready" -> main.post { sessionReady = value == "true" }
                 "chat_closed" -> main.post { if (chatSubscription == value.toLongOrNull()) closeChat() }
                 "via" -> main.post { reachedVia = value.ifEmpty { null } }
                 "transport" -> main.post { reachedQuic = value == "quic" }

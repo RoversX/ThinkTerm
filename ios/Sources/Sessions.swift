@@ -184,10 +184,10 @@ enum SessionState {
     case lost
 
     init(_ model: TerminalModel, autoReconnect: Bool) {
-        // A redial in its first quiet moments shows as the session did.
-        if model.reconnecting && !model.redialQuiet {
+        // A quiet redial hides the banner, never the loss of the link.
+        if model.reconnecting {
             self = autoReconnect ? .connecting : .lost
-        } else if model.connection.hasPrefix("pane ") {
+        } else if model.connection.hasPrefix("pane ") && model.sessionReady && model.pendingHostKey == nil {
             self = .connected
         } else if model.isConnected {
             self = .connecting
@@ -219,6 +219,7 @@ struct SessionDot: View {
                 .fill(color)
                 .frame(width: 12, height: 12)
                 .overlay(Circle().stroke(ring, lineWidth: 2.5))
+                .task(id: ObjectIdentifier(model)) { await keepViewsListed(model) }
         }
     }
 }
