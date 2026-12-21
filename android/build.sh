@@ -87,7 +87,7 @@ for name in app-window archive bot check hand laptop-minimal monitor-smartphone 
   folder-open globe grid-2x2 key-round keyboard shield layers link-2 paperclip plus rotate-ccw search server \
   settings square-pen x cloud laptop hard-drive monitor cpu package square-terminal power \
   palette panels-top-left wifi info stethoscope git-branch scale arrow-up-right \
-  message-circle arrow-up lightbulb file-text terminal pencil wrench image square-slash sparkles arrow-down eye \
+  message-circle arrow-up lightbulb file-text terminal code-xml pencil wrench image square-slash sparkles arrow-down eye \
   scroll-text share-2 share rotate-cw message-circle-question-mark ellipsis trash-2 square-split-horizontal \
   activity memory-stick network thermometer sliders-vertical circle-arrow-up circle-arrow-down cable chevron-down timer \
   hard-drive-upload hard-drive-download square-split-vertical pin pin-off mail maximize-2 minimize-2 archive-restore \

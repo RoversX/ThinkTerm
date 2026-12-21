@@ -112,13 +112,20 @@ object CorePictures {
 /// program's card, the second's small at its corner, or how many more.
 /// The picture's shadows fall outside the room the row keeps.
 @Composable
-fun ThreadCards(core: Core, icons: List<String>, size: androidx.compose.ui.unit.Dp = 30.dp, dark: Boolean) {
+fun ThreadCards(core: Core, icons: List<String>, size: androidx.compose.ui.unit.Dp = 30.dp, dark: Boolean, agent: String? = null) {
     val density = LocalDensity.current
     val pixels = with(density) { size.roundToPx() }
-    val cards = remember(icons, pixels, dark, core.tabIconsRevision()) {
-        CorePictures.cards(core, icons, pixels, density.density, dark, glyphs = true)
-    } ?: return
-    val slot = with(density) { cards.slot.toDp() }
+    val cards = remember(icons, agent, pixels, dark, core.tabIconsRevision()) {
+        fun draw(ids: List<String>) = CorePictures.cards(core, ids, pixels, density.density, dark, glyphs = true)
+        // An agent's pane can be outside the visible tab. Fall back to the
+        // program's own card and then the bot, never the active tab's icon.
+        draw(icons) ?: agent?.let { draw(listOf(it)) ?: draw(listOf("agent")) }
+    }
+    if (cards == null) {
+        if (agent != null) DesktopIcon("bot", size = size)
+        return
+    }
+    val slot = if (agent != null) size else with(density) { cards.slot.toDp() }
     Box(Modifier.width(slot).height(size).wrapContentSize(Alignment.TopStart, unbounded = true)) {
         Image(
             cards.image,

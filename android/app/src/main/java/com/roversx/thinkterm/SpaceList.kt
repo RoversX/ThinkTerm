@@ -218,22 +218,8 @@ fun SpaceList(
     val chat = inFront?.chatWith
     // A selection can close the chat before the cover finishes leaving.
     val chatTravel = remember(cover) { cover && chat != null }
-    val incoming = if (!cover) Modifier else Modifier.graphicsLayer {
-        val travel = if (chatTravel) size.width / 2f else 44.dp.toPx()
-        val offset = travel * (coverProgress().coerceAtLeast(0f) - 1f)
-        val limit = 8.dp.toPx()
-        translationX = when {
-            still -> 0f
-            offset > 0f -> limit * offset / (limit + offset)
-            else -> offset
-        }
-    }
-    val barMotion = if (!cover) Modifier else Modifier.graphicsLayer {
-        val t = ((coverProgress() - 0.35f) / 0.65f).coerceIn(0f, 1f)
-        alpha = t * t * (3f - 2f * t)
-        scaleX = if (still) 1f else 0.88f + 0.12f * alpha
-        scaleY = scaleX
-    }
+    val incoming = if (!cover) Modifier else sidebarIncoming(coverProgress, still, chatTravel)
+    val barMotion = if (!cover) Modifier else sidebarBarMotion(coverProgress, still)
     // Over the whole screen the list leaves its translucent ground to the
     // layer under it, so it is only painted once.
     val coverGround = if (cover) ground.copy(alpha = COVER_GROUND) else ground
@@ -671,7 +657,28 @@ fun SpaceList(
 
 /// How much of the ground a sidebar over the whole screen keeps: the rest
 /// is the screen under it, blurred. As on iOS.
-private const val COVER_GROUND = 0.4f
+internal const val COVER_GROUND = 0.4f
+
+internal fun sidebarIncoming(
+    progress: () -> Float, still: Boolean, chatTravel: Boolean = false, fromRight: Boolean = false,
+) = Modifier.graphicsLayer {
+    val travel = if (chatTravel) size.width / 2f else 44.dp.toPx()
+    val offset = travel * (progress().coerceAtLeast(0f) - 1f)
+    val limit = 8.dp.toPx()
+    val x = when {
+        still -> 0f
+        offset > 0f -> limit * offset / (limit + offset)
+        else -> offset
+    }
+    translationX = if (fromRight) -x else x
+}
+
+internal fun sidebarBarMotion(progress: () -> Float, still: Boolean) = Modifier.graphicsLayer {
+    val t = ((progress() - 0.35f) / 0.65f).coerceIn(0f, 1f)
+    alpha = t * t * (3f - 2f * t)
+    scaleX = if (still) 1f else 0.88f + 0.12f * alpha
+    scaleY = scaleX
+}
 
 /// Asked at the first tap on an agent a chat can be had with, on Threads or
 /// in the Agents list: whether such a tap opens its chat or its terminal

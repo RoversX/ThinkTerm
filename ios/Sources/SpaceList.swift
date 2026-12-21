@@ -191,7 +191,7 @@ struct SpaceList: View {
     private static let backdrop = Color.chromeBackdrop
     /// How much of the ground a sidebar over the whole screen keeps: the
     /// rest is the screen under it, blurred.
-    private static let coverGround: Double = 0.4
+    static let coverGround: Double = 0.4
     /// The header's row and the footer's, their padding included.
     private static let headerHeight: CGFloat = 60
     private static let footerHeight: CGFloat = 64
@@ -1193,15 +1193,16 @@ private extension EnvironmentValues {
     @Entry var coverBarProgress: CGFloat = 1
 }
 
-/// The glass stays edge to edge. Only the list moves in from the left.
-private struct ListGround: ViewModifier {
+/// The glass stays edge to edge. Only the list moves in from the side.
+struct ListGround: ViewModifier {
     let ground: Color
+    var fromRight = false
     @Environment(\.coverMotion) private var motion
     @Environment(\.accessibilityReduceMotion) private var still
 
     func body(content: Content) -> some View {
         if let motion {
-            content.modifier(CoverIn(shown: motion.shown, chatTravel: motion.chatTravel, ground: ground, still: still))
+            content.modifier(CoverIn(shown: motion.shown, chatTravel: motion.chatTravel, ground: ground, still: still, fromRight: fromRight))
         } else {
             content.background(ground.ignoresSafeArea())
         }
@@ -1212,6 +1213,7 @@ private struct ListGround: ViewModifier {
         let chatTravel: CGFloat?
         let ground: Color
         let still: Bool
+        let fromRight: Bool
 
         func body(content: Content) -> some View {
             let p = min(max(shown, 0), 1)
@@ -1224,7 +1226,7 @@ private struct ListGround: ViewModifier {
             let t = min(max((p - 0.35) / 0.65, 0), 1)
             content
                 .environment(\.coverBarProgress, t * t * (3 - 2 * t))
-                .offset(x: still ? 0 : x)
+                .offset(x: still ? 0 : (fromRight ? -x : x))
                 .background(ground.ignoresSafeArea())
                 .opacity(p)
         }
@@ -1232,7 +1234,7 @@ private struct ListGround: ViewModifier {
 }
 
 /// Each bar moves with the list as a unit. Its glass stays sharp.
-private struct CoverBars: ViewModifier {
+struct CoverBars: ViewModifier {
     @Environment(\.coverBarProgress) private var progress
     @Environment(\.accessibilityReduceMotion) private var still
 

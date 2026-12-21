@@ -39,6 +39,41 @@ struct TabIconCard: View {
     }
 }
 
+/// An agent may be in a different tab from the one on show. Prefer its
+/// own pane's card, then its program's built-in card and the generic bot.
+struct AgentIcon: View {
+    let core: Core
+    let paneCard: String?
+    let agent: String
+    let revision: UInt64
+    @Environment(\.displayScale) private var scale
+    @Environment(\.colorScheme) private var scheme
+    private let size: CGFloat = 34
+
+    private var picture: TabIconImages.Cards? {
+        for id in [paneCard, agent, "agent"].compactMap({ $0 }) where !id.isEmpty {
+            if let cards = TabIconImages.shared.cards([id], points: size, scale: scale, dark: scheme == .dark, glyphs: true, core: core) {
+                return cards
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        Group {
+            if let picture {
+                CardsImage(cards: picture)
+            } else {
+                Image(systemName: "cpu")
+                    .frame(width: size, height: size)
+                    .background(Color.primary.opacity(0.08), in: Circle())
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 /// What a thread runs, leading its row as the desktop's does: the first
 /// program's card, the second's small at its corner -- or, with more, how
 /// many more. One picture from the core, in the room every row keeps for
