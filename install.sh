@@ -633,8 +633,107 @@ signed_release_info() {
   return 1
 }
 
+# The API can return the whole release on one line. Keep each asset together
+# even when fields are reordered or its uploader has fields of the same name.
+# Emit the inventory columns (digest, size, name), plus the private download
+# URL when present. Minimal hosts already have awk, but may have no jq.
+parse_release_json() {
+  LC_ALL=C awk -v prefix="$api/assets/" '
+    function emit_asset() {
+      if (name !~ /^[A-Za-z0-9][A-Za-z0-9._+-]*$/) return
+      if (seen[name]++) exit 1
+      if (digest ~ /^sha256:[0-9a-f]+$/ && length(digest) == 71)
+        digest = substr(digest, 8)
+      else
+        digest = "-"
+      print digest, size, name, url
+    }
+
+    function token(t, value,    part) {
+      if (t == "}" || t == "]") {
+        if (!depth || t != closing[depth] || (state != "first" && state != "next")) exit 1
+        if (section[depth] == "asset") emit_asset()
+        depth--
+        state = "next"
+        return
+      }
+      if (state == "next") {
+        if (!depth || t != ",") exit 1
+        state = closing[depth] == "}" ? "key" : "value"
+        return
+      }
+      if (state == "key" || (state == "first" && closing[depth] == "}")) {
+        if (t != "string") exit 1
+        field = value
+        state = "colon"
+        return
+      }
+      if (state == "colon") {
+        if (t != ":") exit 1
+        state = "value"
+        return
+      }
+
+      if (!depth && t != "{") exit 1
+      if (t == "{" || t == "[") {
+        if (!depth) part = "release"
+        else if (section[depth] == "release" && field == "assets" && t == "[") part = "assets"
+        else if (section[depth] == "assets" && t == "{") {
+          part = "asset"
+          name = digest = url = ""
+          size = "-"
+        }
+        if (++depth > 64) exit 1
+        section[depth] = part
+        closing[depth] = t == "{" ? "}" : "]"
+        state = "first"
+        return
+      }
+      if (t != "string" && t != "literal") exit 1
+      if (section[depth] == "release" && field == "tag_name") {
+        if (t != "string" || value !~ /^[A-Za-z0-9._+-]+$/ || tag != "") exit 1
+        tag = value
+      } else if (section[depth] == "asset") {
+        if (field == "name" && t == "string") name = value
+        if (field == "digest" && t == "string") digest = value
+        if (field == "size" && t == "literal" && value ~ /^[0-9]+$/) size = value
+        if (field == "url" && t == "string" && index(tolower(value), tolower(prefix)) == 1 &&
+            substr(value, length(prefix) + 1) ~ /^[0-9]+$/) url = value
+      }
+      state = "next"
+    }
+
+    {
+      # Escaped quotes in release notes must not end a string. The fields
+      # we accept are plain ASCII and none of them can contain a question mark.
+      gsub(/\\./, "?")
+      n = split($0, pieces, /"/)
+      if (n && n % 2 == 0) exit 1
+      for (i = 1; i <= n; i++) {
+        if (i % 2 == 0) {
+          token("string", pieces[i])
+          continue
+        }
+        gsub(/[][{}:,]/, " & ", pieces[i])
+        gsub(/\r/, " ", pieces[i])
+        count = split(pieces[i], words, " ")
+        for (j = 1; j <= count; j++) {
+          word = words[j]
+          if (word ~ /^[][{}:,]$/) token(word)
+          else if (word ~ /^(null|true|false|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/)
+            token("literal", word)
+          else exit 1
+        }
+      }
+    }
+    END {
+      if (depth || tag == "") exit 1
+      print "version", tag
+    }
+  ' "$1"
+}
+
 if [ -z "$from" ]; then
-  release_json=""
   if [ -n "$release_info" ]; then
     [ -n "$tag" ] || die "client release metadata requires --version"
     validate_release_info "$release_info" 1 || die "invalid client release metadata or version mismatch"
@@ -644,11 +743,12 @@ if [ -z "$from" ]; then
     api_status=""
     if api_status=$(with_spinner "looking up release ${tag:-latest}" fetch --max-filesize 1048576 \
         -o "$tmp/release.json" -w '%{http_code}' "$api/$api_path"); then
-      release_json=$(cat "$tmp/release.json")
-      if [ -z "$tag" ]; then
-        tag=$(printf '%s' "$release_json" | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
-        [ -n "$tag" ] || die "could not read the release tag from the GitHub API response"
-      fi
+      release_info="$tmp/api-info"
+      parse_release_json "$tmp/release.json" > "$release_info" \
+        || die "could not read release metadata from the GitHub API (HTTP $api_status); expected a JSON release with a tag_name"
+      api_tag=$(awk '$1 == "version" { print $2; exit }' "$release_info")
+      [ -z "$tag" ] || [ "$tag" = "$api_tag" ] || die "GitHub API returned a different release version"
+      tag=$api_tag
     else
       case "$api_status" in
         404) warn "GitHub API did not find release ${tag:-latest} (HTTP 404)" ;;
@@ -671,56 +771,20 @@ if [ -z "$from" ]; then
   asset=$(asset_name "$version")
   if [ "$os/$variant" = linux/server ] && have xz; then
     xz_asset="${asset%.gz}.xz"
-    if { [ -n "$release_info" ] && awk -v name="$xz_asset" '$3 == name { found=1 } END { exit !found }' "$release_info"; } \
-        || { [ -n "$release_json" ] && printf '%s' "$release_json" | grep -qF "\"name\": \"$xz_asset\""; }; then
+    if [ -n "$release_info" ] && awk -v name="$xz_asset" '$3 == name { found=1 } END { exit !found }' "$release_info"; then
       asset="$xz_asset"
     fi
   fi
   url="https://github.com/$repo/releases/download/$tag/$asset"
   if [ -n "$release_info" ]; then
-    row=$(awk -v name="$asset" '$3 == name { print $1 " " $2 }' "$release_info")
+    row=$(awk -v name="$asset" '$3 == name { print $1, $2, $4; exit }' "$release_info")
     [ -n "$row" ] || die "release $version exists, but has no package $asset for this host"
-    digest=${row%% *}; size=${row#* }
+    read -r digest size api_url <<EOF
+$row
+EOF
     [ "$digest" != - ] || digest=""
-  elif [ -n "$release_json" ]; then
-    # GitHub stores a sha256 for every asset as it is uploaded and reports it
-    # on the API as "sha256:<hex>". Read it from the same authenticated API response.
-    # The asset object is the block between the "name" line naming our file and
-    # the next "name" line, and "digest" sits inside it.
-    digest=$(printf '%s' "$release_json" \
-      | awk -v want="\"name\": \"$asset\"" '
-          index($0, want)      { inside = 1; next }
-          inside && /"name":/  { exit }
-          inside && /"digest": *"sha256:/ {
-            sub(/.*"digest": *"sha256:/, ""); sub(/".*/, ""); print; exit
-          }')
-    # Anything but a hex string means the field was absent or null: install
-    # unverified with a warning rather than fail a good download against junk.
-    case "$digest" in *[!0-9a-f]* | "") digest="" ;; esac
-    [ "${#digest}" -eq 64 ] || digest=""
-    # Its size, from the same object, for the download bar.
-    size=$(printf '%s' "$release_json" \
-      | awk -v want="\"name\": \"$asset\"" '
-          index($0, want)      { inside = 1; next }
-          inside && /"name":/  { exit }
-          inside && /"size": *[0-9]/ { sub(/.*"size": */, ""); sub(/[^0-9].*/, ""); print; exit }')
-    # The asset's own API address, for a private repository: the download URL
-    # under github.com/.../releases/download answers only for public ones,
-    # while the API serves the bytes to a token with Accept: octet-stream. In
-    # the asset object "url" comes before "name", so it is the last "url"
-    # seen when the name line matches.
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-      asset_api_url=$(printf '%s' "$release_json" \
-        | awk -v want="\"name\": \"$asset\"" '
-            /^ *"url": *"https:\/\/api\.github\.com\/repos\/[^"]*\/releases\/assets\/[0-9]+"/ {
-              u = $0; sub(/.*"url": *"/, "", u); sub(/".*/, "", u)
-            }
-            index($0, want) { print u; exit }')
-    fi
-    if [ -z "$digest" ]; then
-      printf '%s' "$release_json" | grep -qF "\"name\": \"$asset\"" \
-        || die "release $version has no $asset; see https://github.com/$repo/releases/tag/$tag"
-    fi
+    [ "$size" != - ] || size=""
+    if [ -n "${GITHUB_TOKEN:-}" ]; then asset_api_url=$api_url; fi
   fi
 else
   # No release lookup, so the version comes from --version, or else from the

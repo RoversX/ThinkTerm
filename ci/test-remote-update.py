@@ -105,7 +105,8 @@ class InstallerTests(unittest.TestCase):
         (self.root / "requests").mkdir()
         for name in ("awk", "basename", "cat", "chmod", "cp", "cut", "date", "dirname", "find",
                      "grep", "gzip", "head", "id", "ln", "mkdir", "mktemp", "mv", "rm", "sed", "sh",
-                     "sort", "stty", "tar", "tr", "wc", "xz", "sha256sum", "shasum", "ssh-keygen", "sleep", "ditto"):
+                     "sort", "stty", "tar", "tr", "wc", "xz", "sha256sum", "shasum", "ssh-keygen", "sleep",
+                     "ditto", "stat", "uuidgen", "xattr"):
             tool = shutil.which(name)
             if tool:
                 (self.bin / name).symlink_to(tool)
@@ -184,9 +185,10 @@ class InstallerTests(unittest.TestCase):
         subprocess.run([keygen, "-Y", "sign", "-f", str(self.key), "-n", "thinkterm-release", str(info)],
                        check=True, capture_output=True)
 
-    def run_install(self, *args, success=True):
+    def run_install(self, *args, success=True, latest=False):
         (self.root / "network.json").write_text(json.dumps(self.network))
-        result = subprocess.run(["/bin/sh", str(self.script), "--server", "--version", TAG, *args],
+        version = [] if latest else ["--version", TAG]
+        result = subprocess.run(["/bin/sh", str(self.script), "--server", *version, *args],
                                 env=self.env, capture_output=True, text=True, timeout=35)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -199,6 +201,56 @@ class InstallerTests(unittest.TestCase):
     def requests(self):
         path = self.root / "requests"
         return [json.loads(entry.read_text()) for entry in sorted(path.iterdir())]
+
+    def test_latest_from_compact_json(self):
+        self.package(XZ)
+        self.write_api()
+        path = self.root / "release.json"
+        release = json.loads(path.read_text())
+        release["author"] = {"tag_name": "other"}
+        release["body"] = 'Example: {"tag_name":"example","assets":[]} with a backslash \\'
+        for asset in release["assets"]:
+            asset["uploader"] = {"name": "example", "size": 1, "digest": None}
+        path.write_text(json.dumps(release, sort_keys=True, separators=(",", ":")))
+        output = self.run_install("--mirror", "direct", latest=True)
+        self.assertIn(f"ThinkTerm {TAG} (latest)", output)
+        self.assertIn("verified SHA-256", output)
+        self.assertEqual([r["name"] for r in self.requests()], ["latest", XZ])
+
+    def test_pinned_release_checks_digest_in_compact_json(self):
+        path = self.root / "release.json"
+        release = json.loads(path.read_text())
+        release["assets"][0]["digest"] = "sha256:" + "0" * 64
+        path.write_text(json.dumps(release, separators=(",", ":")))
+        output = self.run_install("--mirror", "direct", success=False)
+        self.assertIn("checksum or size mismatch", output)
+
+    def test_release_fields_split_across_lines(self):
+        path = self.root / "release.json"
+        release = json.loads(path.read_text())
+        path.write_text(json.dumps(release, indent="\t", separators=(",", " :\r\n\t")))
+        output = self.run_install("--dry-run", latest=True)
+        self.assertIn(GZIP, output)
+        self.assertNotIn("no trusted checksum", output)
+
+    def test_pinned_release_rejects_another_tag(self):
+        path = self.root / "release.json"
+        release = json.loads(path.read_text())
+        release["tag_name"] = "other"
+        path.write_text(json.dumps(release))
+        output = self.run_install(success=False)
+        self.assertIn("different release version", output)
+        self.assertEqual([r["name"] for r in self.requests()], [TAG])
+
+    def test_invalid_release_response_stops_before_download(self):
+        path = self.root / "release.json"
+        truncated = path.read_text().rstrip()[:-1]
+        for response in ("<html>not a release</html>", truncated):
+            with self.subTest(response=response):
+                path.write_text(response)
+                output = self.run_install(latest=True, success=False)
+                self.assertIn("GitHub API", output)
+        self.assertEqual([r["name"] for r in self.requests()], ["latest", "latest"])
 
     def test_fast_github_never_contacts_mirrors(self):
         self.network["rates"] = {"github.com": 900000}
