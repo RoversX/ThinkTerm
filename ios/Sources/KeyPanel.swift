@@ -243,11 +243,9 @@ struct KeyPanel: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            // TerminalScreen already leaves room below the key bar.
+            .padding(.top, 8)
         }
-        // The panel makes room for the home indicator; the bar above it
-        // does not, as the prototype notes.
-        .padding(.bottom, 20)
         .frame(height: 268)
         .background(model.background)
         // Its words and keys over the terminal's own background, light or
