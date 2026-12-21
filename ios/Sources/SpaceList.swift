@@ -828,10 +828,10 @@ private extension View {
 // MARK: the head
 
 /// A session being checked or waiting for key approval is shown in orange.
-private enum HostDot: Equatable {
-    case up
-    case waiting
-    case failed
+enum HostDot: String {
+    case up = "green"
+    case waiting = "orange"
+    case failed = "red"
     case off
 
     init(_ model: TerminalModel?) {

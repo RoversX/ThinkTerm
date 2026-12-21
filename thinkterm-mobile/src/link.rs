@@ -290,6 +290,8 @@ impl SshLink {
     /// The transport went away, and why. A dial still waiting learns it
     /// failed; an open connection's close handler is told.
     pub fn closed(&self, reason: String) {
+        #[cfg(any(target_os = "ios", test))]
+        crate::performance::network::note(|s| s.ended(&reason, false));
         let was_open = self.0.open.get();
         self.0.open.set(false);
         *self.0.out.borrow_mut() = None;
@@ -510,6 +512,10 @@ impl SshLink {
                     }) {
                         let now = Instant::now();
                         self.0.terminal_answer.set(Some((now, ok)));
+                        #[cfg(any(target_os = "ios", test))]
+                        if ok && crate::performance::recording() {
+                            crate::performance::network::note(|s| s.response(_sent, now));
+                        }
                     }
                     reply.tx.send(pdu).is_ok()
                 });
@@ -632,10 +638,14 @@ impl Link for SshLink {
     }
 
     fn shutdown(&self) {
+        #[cfg(any(target_os = "ios", test))]
+        crate::performance::network::note(|s| s.ended("closed", false));
         self.let_go(Out::Close);
     }
 
     fn shutdown_unanswered(&self) {
+        #[cfg(any(target_os = "ios", test))]
+        crate::performance::network::note(|s| s.ended("", true));
         // Counted against QUIC now: the network thread counts it as it
         // ends the connection, maybe after a dial made since has picked
         // its way.

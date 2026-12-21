@@ -55,6 +55,13 @@ impl Dialed {
         self.connection.rtt()
     }
 
+    /// RTT is for the current path. Quinn keeps packet counts for the
+    /// whole connection, including paths used before a migration.
+    pub fn path_metrics(&self) -> (Duration, u64, u64) {
+        let path = self.connection.stats().path;
+        (path.rtt, path.sent_packets, path.lost_packets)
+    }
+
     /// Stream frames sent and acknowledgements received. A keepalive
     /// alone doesn't advance the stream.
     pub fn stream_progress(&self) -> (u64, u64) {

@@ -34,6 +34,8 @@ use thinkterm_web::attach::{answered_within, attach, Attached, ProtocolMismatch,
 use thinkterm_web::glyphs::GlyphCache;
 use thinkterm_web::gpu::Gpu;
 use thinkterm_web::host::AppHost;
+#[cfg(any(target_os = "ios", test))]
+use crate::performance::network;
 use thinkterm_web::keymap::{map_key, DomKey};
 use thinkterm_web::platform::{Link, Platform, PointerInput, WheelDelta, WheelInput};
 use wezterm_term::KeyModifiers;
@@ -690,6 +692,8 @@ struct ConnectionCheck {
     since: Option<Instant>,
     next: Option<Instant>,
     ready: bool,
+    #[cfg(any(target_os = "ios", test))]
+    reported: (&'static str, bool),
 }
 
 impl ConnectionCheck {
@@ -1205,6 +1209,8 @@ impl State {
     /// A reattach can reuse the same App and link serial. The next listing
     /// may be a while coming, particularly for a host off screen.
     fn begin_view_connection(&mut self) {
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| s.attached());
         if let Ok(mut published) = self.published.lock() {
             published.views = ViewSet {
                 revision: published.views.revision + 1,
@@ -1253,6 +1259,37 @@ impl State {
                     self.probe_session();
                 }
                 ready = false;
+            }
+        }
+        #[cfg(any(target_os = "ios", test))]
+        {
+            let reason = if ready {
+                "ready"
+            } else if !self.platform.shown() && !self.views_listed {
+                "unobserved"
+            } else if self.check.next.is_none() {
+                match self.conn {
+                    Conn::Connecting => "dial",
+                    Conn::Attaching => "attaching",
+                    _ => "offline",
+                }
+            } else if self.pending_submission.as_ref().is_some_and(|s| now >= s.sent + READY_FOR) {
+                "receipt"
+            } else if self.chat.is_some() && !chat_ready {
+                if self.chat.as_ref().is_some_and(|chat| chat.model.has_problem()) { "chat_error" } else { "chat_wait" }
+            } else {
+                "mux_wait"
+            };
+            if self.check.reported != (reason, chat_ready) {
+                self.check.reported = (reason, chat_ready);
+                network::note(|s| {
+                    if chat_ready {
+                        s.chat_ready();
+                    } else if reason == "chat_error" {
+                        s.chat_end(Some("agent error"));
+                    }
+                    s.readiness(reason);
+                });
             }
         }
         if ready != self.check.ready {
@@ -1680,6 +1717,14 @@ impl State {
         if matches!(cmd, ChatCmd::Open { .. } | ChatCmd::Close) { self.end_submission_unanswered(); }
         match cmd {
             ChatCmd::Open { pane, agent, subscription } => {
+                #[cfg(any(target_os = "ios", test))]
+                {
+                    self.check.reported.1 = false;
+                    network::note(|s| {
+                        s.chat_end(None);
+                        s.chat_open();
+                    });
+                }
                 self.views_dirty.set(true);
                 if let Some(chat) = self.chat.take() {
                     self.keep_chat(chat);
@@ -1730,6 +1775,8 @@ impl State {
                 }
             }
             ChatCmd::Close => {
+                #[cfg(any(target_os = "ios", test))]
+                network::note(|s| s.chat_end(None));
                 if let Some(app) = &self.app { app.set_chat_pane(None); }
                 self.views_dirty.set(true);
                 self.chat_owed = None;
@@ -1876,6 +1923,11 @@ impl State {
         self.chat_openings += 1;
         chat.generation = self.chat_openings;
         chat.since = Instant::now();
+        #[cfg(any(target_os = "ios", test))]
+        {
+            self.check.reported.1 = false;
+            network::note(|s| s.chat_open());
+        }
         chat.model.reconnecting();
         let opened = self.link.as_ref().is_some_and(|link| link.chat_open(chat.pane, chat.generation));
         if !opened {
@@ -1924,6 +1976,8 @@ impl State {
     /// reconnecting meanwhile -- unless its bridge said what is wrong,
     /// which a new channel would only say again, or it was tried enough.
     fn chat_ended(&mut self, missing: bool, reason: &str) {
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| s.chat_end(Some(reason)));
         self.end_submission_unanswered();
         let Some(chat) = self.chat.as_mut() else {
             return;
@@ -1949,6 +2003,8 @@ impl State {
     /// reconnecting while the connection comes back by itself; the chat
     /// opens after the mux handshake confirms its server.
     fn chat_cut(&mut self, reason: &str) {
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| s.chat_end(Some(reason)));
         self.end_submission_unanswered();
         self.chat_redial_at = None;
         self.forget_kept_channels();
@@ -1966,6 +2022,8 @@ impl State {
     /// failed for good, or was tried enough): a chat said as reconnecting
     /// says it was cut off, and a tap tries again.
     fn chat_off(&mut self, reason: &str) {
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| s.chat_end(Some(reason)));
         self.end_submission_unanswered();
         self.chat_redial_at = None;
         self.forget_kept_channels();
@@ -3170,6 +3228,11 @@ impl State {
     /// surface, if lent, is dropped: the shell re-attaches it by calling
     /// `attach_surface` again, which is what it does on any change anyway.
     fn disconnect(&mut self) {
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| {
+            s.chat_end(None);
+            s.disconnected();
+        });
         // What was on its way goes with the connection: its word that it
         // ended would come from the old link, and be dropped below.
         self.end_submission_unanswered();
@@ -3697,6 +3760,8 @@ impl State {
     }
 
     fn attach_failed(&mut self, error: String) {
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| s.ended(&error, false));
         self.fail(format!("attach: {error}"));
         // A link lost during the handshake may already have a more specific reason.
         let reason = match &self.conn {
@@ -6491,7 +6556,12 @@ mod tests {
     #[test]
     #[ignore = "requires a native GPU adapter"]
     fn the_dot_expires_before_the_unanswered_terminal_is_redialled() {
+        let _recording = crate::performance::tests::recording_session();
+        let history = Arc::new(network::Network::default());
+        network::bind_core(history.clone());
+        network::begin_dial();
         let (mut state, link, mut wire) = attached_while_another_device_holds_it(15_000.0);
+        history.take(true);
         let (tx, rx) = std::sync::mpsc::channel();
         state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(tx) });
         let now = Instant::now();
@@ -6515,12 +6585,21 @@ mod tests {
             ("ready".into(), "false".into()),
             ("link".into(), "down".into()),
         ]);
+        let sample: serde_json::Value = serde_json::from_str(&history.take(false)).unwrap();
+        assert_eq!(sample["timeouts"], 1);
+        assert_eq!(sample["replies"], 0);
+        let events = sample["events"].as_array().unwrap();
+        assert!(events.iter().any(|e| e["detail"] == "mux_wait"));
+        assert!(events.iter().any(|e| e["detail"] == "no_reply"));
     }
 
     #[test]
     #[ignore = "requires a native GPU adapter"]
     fn the_visible_chat_needs_history_but_a_lost_chat_does_not_drop_the_terminal() {
         use thinkterm_agent_chat::Ev;
+        let _recording = crate::performance::tests::recording_session();
+        let history = Arc::new(network::Network::default());
+        network::bind_core(history.clone());
         let (mut state, link, _wire) = attached_while_another_device_holds_it(15_000.0);
         link.lease_mut().server_id = Some("server-a".into());
         let now = Instant::now();
@@ -6545,6 +6624,12 @@ mod tests {
         state.chat_cmd(ChatCmd::Close);
         state.check_session(now);
         assert!(state.check.ready);
+        let sample: serde_json::Value = serde_json::from_str(&history.take(false)).unwrap();
+        let events = sample["events"].as_array().unwrap();
+        assert!(events.iter().any(|e| e["detail"] == "chat_wait"));
+        assert!(events.iter().any(|e| e["kind"] == "chat_ready" && e["duration_ms"].is_number()));
+        assert!(events.iter().any(|e| e["kind"] == "chat_failed" && e["detail"] == "closed"));
+        assert_eq!(sample["timeouts"], 0);
     }
 
     #[test]

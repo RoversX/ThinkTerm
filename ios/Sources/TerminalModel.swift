@@ -124,7 +124,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         var ended: Date?
     }
     @Published var status: StatusView?
-    @Published var connection = ""
+    @Published var connection = "" { didSet { noteConnection() } }
     /// The host's other address the connection went through, when it went
     /// through one (`Notify.onPublished` "via"); none while it is down.
     @Published var reachedVia: String?
@@ -169,9 +169,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// connection card says itself while it is up.
     @Published private(set) var toastSticky = false
     /// The App says its connection is down and it is redialing.
-    @Published private(set) var reconnecting = false
+    @Published private(set) var reconnecting = false { didSet { noteConnection() } }
     /// A recent mux answer, and the chat on show (if any) ready for input.
-    @Published private(set) var sessionReady = false
+    @Published private(set) var sessionReady = false { didSet { noteConnection() } }
     /// A redial just begun by itself: for its first moments nothing says
     /// so, and one back within them -- the usual one, on the way back to
     /// the app -- leaves the terminal as it was, without a word.
@@ -221,7 +221,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private var screenRevision: UInt64 = 0
     /// This connection's terminal is on screen, and the app in front: the
     /// core is told, so a session behind the screen takes nothing.
-    private var onScreen = false
+    private var onScreen = false { didSet { noteConnection() } }
     /// The app is in front (not in the background).
     private var inFront = true
     // A file picker or a coordinated copy can finish after the host was removed.
@@ -267,7 +267,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         /// did not: one to check is that host before the key is taken.
         var shownAt = ""
     }
-    @Published var pendingHostKey: HostKeyChallenge?
+    @Published var pendingHostKey: HostKeyChallenge? { didSet { noteConnection() } }
     private var activeRequestID: String?
     private var requestedEndpoint: (hostname: String, port: Int, hostID: UUID?)?
     /// The jump host as the request dialled it, if it went through one.
@@ -481,8 +481,16 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Record the UI decision on the main thread, independently of
+    /// the core's timestamps. Never pass the status text to history.
+    private func noteConnection() {
+        guard !isShutDown else { return }
+        MainActor.assumeIsolated { PerformanceHistory.shared.networkChanged(self) }
+    }
+
     func shutdown() {
         guard !isShutDown else { return }
+        MainActor.assumeIsolated { PerformanceHistory.shared.networkClosed(self) }
         isShutDown = true
         clearHostKeyRequest()
         displayLink?.invalidate()

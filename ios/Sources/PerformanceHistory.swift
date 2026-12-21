@@ -26,6 +26,81 @@ import UIKit
         let context: Context
     }
 
+    struct NetworkEvent: Codable {
+        let age_ms: Int
+        let kind: String
+        let detail: String
+        let duration_ms: Int?
+    }
+
+    /// Only numeric counters and fixed categories cross from the network
+    /// recorder. The key used to find the model never enters a sample.
+    struct NetworkReading: Codable {
+        let transport, route, ssh_route: String?
+        let readiness, chat: String
+        let waiting_ms, opening_ms, last_reply_ms: Int?
+        let reconnects, replies, timeouts: Int
+        let reply_us, max_reply_us: UInt64
+        let mux_rx, mux_tx, chat_rx, chat_tx, upload_tx: UInt64
+        let rtt_us, sent, lost: UInt64?
+        var omitted: Int
+        var events: [NetworkEvent]
+
+        var meanMS: Double? { replies > 0 ? Double(reply_us) / Double(replies) / 1000 : nil }
+        var maxMS: Double? { replies > 0 ? Double(max_reply_us) / 1000 : nil }
+        var rttMS: Double? { rtt_us.map { Double($0) / 1000 } }
+        var loss: Double? {
+            guard let sent, sent > 0, let lost else { return nil }
+            return 100 * Double(lost) / Double(sent)
+        }
+    }
+
+    struct HostSample: Codable {
+        let number: Int
+        let capturedMS: Int
+        let visible: Bool
+        let dot: String
+        let network: NetworkReading
+
+        var label: String {
+            var n = number, result = ""
+            repeat {
+                result = String(UnicodeScalar(65 + n % 26)!) + result
+                n = n / 26 - 1
+            } while n >= 0
+            return result
+        }
+
+        func offset(_ event: NetworkEvent) -> Double {
+            Double(max(0, capturedMS - event.age_ms)) / 1000
+        }
+    }
+
+    /// In memory only, scoped to a model. Keep the last transition when
+    /// many hosts or menus have been visited in rapid succession.
+    private struct Trace {
+        let number: Int
+        var dot: String?
+        var visible: Bool?
+        var changes: [(ContinuousClock.Instant, String, String)] = []
+        var omitted = 0
+
+        mutating func record(_ kind: String, _ detail: String) {
+            let change = (ContinuousClock.Instant.now, kind, detail)
+            if changes.count < 16 { changes.append(change) }
+            else { changes[15] = change; omitted += 1 }
+        }
+
+        mutating func observe(_ model: TerminalModel) {
+            let color = HostDot(model).rawValue
+            if dot != color { record("dot", color); dot = color }
+            if visible != model.isOnScreen {
+                if visible != nil || model.isOnScreen { record("visible", model.isOnScreen ? "yes" : "no") }
+                visible = model.isOnScreen
+            }
+        }
+    }
+
     struct Sample: Codable {
         let time: Date
         let seconds: Double
@@ -57,6 +132,10 @@ import UIKit
         var connectedSessions: Int?
         var reconnectingSessions: Int?
         var visibleSessionReconnecting: Bool?
+        var readySessions: Int?
+        var visibleSessionReady: Bool?
+        var hosts: [HostSample]?
+        var hostsOmitted: Int?
         var workerGroups: [String: PerformanceThreads.Interval]?
 
         var intervalLabel: String {
@@ -111,6 +190,11 @@ import UIKit
     private var snapshots = 0
     private var replies = 0
     private var warnings = 0
+    private var traces: [ObjectIdentifier: Trace] = [:]
+    private var nextHost = 0
+    private var closed: [HostSample] = []
+    private var hostsOmitted = 0
+    private static let hostLimit = 32
     private var pageRefreshPending = false
     private var keyboardVisible: Bool?
     private var powerObservers: [NSObjectProtocol] = []
@@ -204,6 +288,68 @@ import UIKit
         if timer != nil { warnings += 1 }
     }
 
+    private func startNetwork(_ sessions: Sessions) {
+        closed.removeAll()
+        hostsOmitted = 0
+        let ids = Set(sessions.all.map(ObjectIdentifier.init))
+        traces = traces.filter { ids.contains($0.key) }
+        for model in sessions.all {
+            _ = model.core.view(name: "network_reset")
+            let id = ObjectIdentifier(model)
+            if let number = traces[id]?.number { traces[id] = Trace(number: number) }
+            networkChanged(model)
+        }
+    }
+
+    func networkChanged(_ model: TerminalModel) {
+        guard baseline != nil, let sessions,
+              sessions.existing(model.host?.id ?? Sessions.probeId) === model else { return }
+        let id = ObjectIdentifier(model)
+        if traces[id] == nil {
+            traces[id] = Trace(number: nextHost)
+            nextHost += 1
+        }
+        traces[id]?.observe(model)
+    }
+
+    func networkClosed(_ model: TerminalModel) {
+        let id = ObjectIdentifier(model)
+        defer { traces[id] = nil }
+        guard let baseline, traces[id] != nil else { return }
+        traces[id]?.record("removed", "")
+        if let host = readNetwork(model, start: baseline.clock) {
+            if closed.count < Self.hostLimit { closed.append(host) }
+            else { hostsOmitted += 1 }
+        }
+    }
+
+    private func readNetwork(_ model: TerminalModel, start: ContinuousClock.Instant,
+                             captured: ContinuousClock.Instant = .now) -> HostSample? {
+        let id = ObjectIdentifier(model)
+        guard var trace = traces[id] else { return nil }
+        let raw = model.core.view(name: "network_interval")
+        defer {
+            trace.changes.removeAll(keepingCapacity: true)
+            trace.omitted = 0
+            traces[id] = trace
+        }
+        guard var reading = try? JSONDecoder().decode(NetworkReading.self, from: Data(raw.utf8)) else {
+            hostsOmitted += 1
+            return nil
+        }
+        func milliseconds(_ duration: Duration) -> Int {
+            let parts = duration.components
+            return max(0, Int(parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000))
+        }
+        reading.omitted += trace.omitted
+        reading.events += trace.changes.map { at, kind, detail in
+            NetworkEvent(age_ms: milliseconds(captured - at), kind: kind, detail: detail, duration_ms: nil)
+        }
+        reading.events.sort { $0.age_ms > $1.age_ms }
+        return HostSample(number: trace.number, capturedMS: milliseconds(captured - start),
+                          visible: model.isOnScreen, dot: HostDot(model).rawValue, network: reading)
+    }
+
     private func context(_ sessions: Sessions) -> Context {
         let models = sessions.all
         let visible = models.first(where: \.isOnScreen)
@@ -252,6 +398,7 @@ import UIKit
         if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 2 * 1024 * 1024,
            let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Sample].self, from: data) {
             samples = Array(saved.filter { Self.isRecent($0.time, now: now) && $0.seconds > 0 && $0.cpuSeconds >= 0 }.suffix(Self.limit))
+            nextHost = (samples.flatMap { $0.hosts ?? [] }.map(\.number).max() ?? -1) + 1
         } else {
             samples = []
         }
@@ -271,8 +418,11 @@ import UIKit
         loaded = true
         unsaved = 0
         samples.removeAll()
+        traces.removeAll()
+        nextHost = 0
         if let timer, let sessions {
             baseline = Reading()
+            startNetwork(sessions)
             firstInterval = true
             beginInterval(context(sessions))
             timer.fireDate = Date(timeIntervalSinceNow: timer.timeInterval)
@@ -284,7 +434,10 @@ import UIKit
         defaults.set(value, forKey: Self.preference)
         enabled = value
         if let sessions { updateRecording(sessions) }
-        if !value { pages.removeAll() }
+        if !value {
+            pages.removeAll()
+            traces.removeAll()
+        }
     }
 
     func foreground(_ sessions: Sessions) {
@@ -301,9 +454,10 @@ import UIKit
         guard enabled else { stop(sessions, reason: "recording_off"); return }
         guard timer == nil else { return }
         loadHistory()
-        setPerformanceRecording(enabled: true)
         observePower()
         baseline = Reading()
+        startNetwork(sessions)
+        setPerformanceRecording(enabled: true)
         firstInterval = true
         beginInterval(context(sessions))
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
@@ -325,6 +479,7 @@ import UIKit
         stopObservingPower()
         moments.removeAll()
         setPerformanceRecording(enabled: false)
+        closed.removeAll()
         baseline = nil
         save(flush: true)
     }
@@ -365,6 +520,20 @@ import UIKit
         row.connectedSessions = models.filter { $0.listReady && !$0.reconnecting }.count
         row.reconnectingSessions = models.filter(\.reconnecting).count
         row.visibleSessionReconnecting = visible?.reconnecting
+        row.readySessions = models.filter { HostDot($0) == .up }.count
+        row.visibleSessionReady = visible.map { HostDot($0) == .up }
+        var hosts = closed
+        closed.removeAll()
+        for model in models {
+            networkChanged(model)
+            if let host = readNetwork(model, start: previous.clock, captured: next.clock) { hosts.append(host) }
+        }
+        hosts.sort { a, b in
+            a.visible != b.visible ? a.visible : a.number < b.number
+        }
+        row.hosts = Array(hosts.prefix(Self.hostLimit))
+        row.hostsOmitted = hostsOmitted + max(0, hosts.count - Self.hostLimit)
+        hostsOmitted = 0
         row.segmentStart = firstInterval
         row.intervalEnd = end
         firstInterval = false
@@ -394,7 +563,17 @@ import UIKit
             unsaved = 0
             let rows = samples, url = file
             writer.async {
-                if let data = try? JSONEncoder().encode(rows) { try? data.write(to: url, options: .atomic) }
+                // Many hosts can outgrow the reader's file limit. Keep
+                // the newest complete intervals instead of losing all.
+                var keep = rows.count
+                let limit = 2 * 1024 * 1024
+                while keep > 0, let data = try? JSONEncoder().encode(rows.suffix(keep)) {
+                    if data.count <= limit {
+                        try? data.write(to: url, options: .atomic)
+                        break
+                    }
+                    keep = min(keep - 1, keep * limit / data.count)
+                }
             }
         }
         // Finish a queued checkpoint before iOS suspends the app.
@@ -454,13 +633,14 @@ import UIKit
         for sample in samples {
             references += sample.timeline?.count ?? 0
             if sample.workerGroups != nil { references += 1 }
+            for host in sample.hosts ?? [] { references += 1 + host.network.events.count }
         }
         let compact = references * 16 > legend.utf8.count + 3 + samples.count * 5
         let times = samples.map { stamp.string(from: $0.time) }
         let ids = compact ? samples.indices.map { "#\($0 + 1)" } : times
         let key = compact ? "#" : "interval_end_UTC"
         if compact { lines.append(legend) }
-        var intervals = PerformanceTable((compact ? "#," : "") + "time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end,reconnecting_sessions_at_end,visible_session_reconnecting_at_end")
+        var intervals = PerformanceTable((compact ? "#," : "") + "time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end,reconnecting_sessions_at_end,visible_session_reconnecting_at_end,ready_sessions_at_end,visible_session_ready_at_end,network_hosts_omitted")
         for (index, row) in samples.enumerated() {
             let measured = [times[index], number(row.seconds), number(row.cpu),
                             row.footprintMiB.map(String.init) ?? "NA", Self.thermalName(row.thermal), row.scene,
@@ -474,7 +654,10 @@ import UIKit
                                     mainCPU ?? "NA", row.segmentStart.map { String($0) } ?? "NA",
                                     row.intervalEnd ?? "NA", row.connectedSessions.map { String($0) } ?? "NA",
                                     row.reconnectingSessions.map { String($0) } ?? "NA",
-                                    row.visibleSessionReconnecting.map { String($0) } ?? "NA"]
+                                    row.visibleSessionReconnecting.map { String($0) } ?? "NA",
+                                    row.readySessions.map { String($0) } ?? "NA",
+                                    row.visibleSessionReady.map { String($0) } ?? "NA",
+                                    row.hostsOmitted.map { String($0) } ?? "NA"]
             intervals.rows.append((compact ? [ids[index]] : []) + measured + transfers + counts + status)
         }
         intervals.write(to: &lines, keep: ["time", "seconds", "cpu_percent", "footprint_MiB", "page_at_end", "interval", "main_thread_cpu_percent"])
@@ -519,7 +702,48 @@ import UIKit
             }
             workers.write(to: &lines, keep: ["residual_cpu_percent"])
         }
+        if samples.contains(where: { $0.hosts != nil }) {
+            lines += networkReport(samples, ids: ids, key: key)
+        }
         return lines.joined(separator: "\n")
+    }
+
+    nonisolated private static func networkReport(_ samples: [Sample], ids: [String], key: String) -> [String] {
+        let locale = Locale(identifier: "en_US_POSIX")
+        func decimal(_ value: Double?) -> String {
+            value.map { String(format: "%.3f", locale: locale, $0) } ?? "NA"
+        }
+        var rows = [
+            "Network by anonymous host. Letters identify sessions within a run. Ready counts use the green sidebar dot. Unobserved hosts have no active readiness check. Older samples have no host rows.",
+            "Transport and route describe the mux at capture. System may include a system VPN. The SSH route can differ for chat and uploads. QUIC RTT describes the current path. Packet counts and loss are cumulative for this connection across network changes. Payloads and successful terminal replies cover the interval across dials. Last reply age is for the current connection in this foreground segment. Timeouts count mux connections abandoned for no reply."
+        ]
+        var hosts = PerformanceTable(key + ",host,captured_at_s,visible,dot,core_readiness,unready_ms,transport,route,ssh_route,redials,mux_rx_B,mux_tx_B,chat_rx_B,chat_tx_B,upload_tx_B,terminal_replies,terminal_mean_ms,terminal_max_ms,last_terminal_reply_age_ms,mux_timeouts,chat,chat_opening_ms,quic_rtt_ms,quic_sent_packets,quic_lost_packets,quic_loss_percent,events_omitted")
+        var events = [
+            "Network events use seconds from interval start. Transport and attach timings start at dial. Chat timings cover opening to history, failure or close. Readiness durations cover observed waits. A missing start is NA.",
+            key + ",+seconds,host,event,detail,duration_ms"
+        ]
+        for (index, sample) in samples.enumerated() {
+            let id = ids[index]
+            for host in sample.hosts ?? [] {
+                let n = host.network
+                let state = [id, host.label, decimal(Double(host.capturedMS) / 1000), String(host.visible),
+                             host.dot, n.readiness.isEmpty ? "NA" : n.readiness, n.waiting_ms.map(String.init) ?? "NA",
+                             n.transport ?? "NA", n.route ?? "NA", n.ssh_route ?? "NA", String(n.reconnects)]
+                let bytes = [n.mux_rx, n.mux_tx, n.chat_rx, n.chat_tx, n.upload_tx].map(String.init)
+                let timing = [String(n.replies), decimal(n.meanMS), decimal(n.maxMS),
+                              n.last_reply_ms.map(String.init) ?? "NA", String(n.timeouts),
+                              n.chat.isEmpty ? "none" : n.chat, n.opening_ms.map(String.init) ?? "NA"]
+                let quic = [decimal(n.rttMS), n.sent.map(String.init) ?? "NA", n.lost.map(String.init) ?? "NA",
+                            decimal(n.loss), String(n.omitted)]
+                hosts.rows.append(state + bytes + timing + quic)
+                for event in n.events {
+                    events.append([id, "+" + decimal(host.offset(event)), host.label, event.kind,
+                                   event.detail, event.duration_ms.map(String.init) ?? "NA"].joined(separator: ","))
+                }
+            }
+        }
+        hosts.write(to: &rows, keep: ["host", "dot", "core_readiness", "transport", "route"])
+        return rows + events
     }
 }
 

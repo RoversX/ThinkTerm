@@ -13,6 +13,8 @@
 //! A remembered key that changes is always rejected.
 
 use crate::{addresses, icons};
+#[cfg(any(target_os = "ios", test))]
+use crate::performance::network;
 use crate::monitor::{SampleKind, MAX_PROCESS_ROWS};
 use anyhow::{anyhow, Context, Result};
 use russh::client::{self, Handler};
@@ -396,8 +398,8 @@ impl Chat {
         let mut bytes = line.as_bytes().to_vec();
         bytes.push(b'\n');
         self.writer.data(&bytes[..]).await.context("writing to the chat")?;
-        #[cfg(target_os = "ios")]
-        crate::performance::record(&crate::performance::CHAT_TX, bytes.len() as u64);
+        #[cfg(any(target_os = "ios", test))]
+        crate::performance::bytes(|t| &t.chat_tx, bytes.len() as u64);
         Ok(())
     }
 
@@ -424,8 +426,8 @@ impl Chat {
     fn take(&mut self, msg: Option<ChannelMsg>, deliver: &dyn Fn(Net)) -> Option<Net> {
         match msg {
             Some(ChannelMsg::Data { data }) => {
-                #[cfg(target_os = "ios")]
-                crate::performance::record(&crate::performance::CHAT_RX, data.len() as u64);
+                #[cfg(any(target_os = "ios", test))]
+                crate::performance::bytes(|t| &t.chat_rx, data.len() as u64);
                 self.partial.extend_from_slice(&data);
                 while let Some(at) = self.partial.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = self.partial.drain(..=at).collect();
@@ -1229,8 +1231,8 @@ async fn upload(
                     () = given_up(cancel) => anyhow::bail!("cancelled"),
                     written = writer.data(&chunk[..read]) => written.context("writing the file")?,
                 }
-                #[cfg(target_os = "ios")]
-                crate::performance::record(&crate::performance::UPLOAD_TX, read as u64);
+                #[cfg(any(target_os = "ios", test))]
+                crate::performance::bytes(|t| &t.upload_tx, read as u64);
                 sent += read as u64;
                 progress(sent, total);
             }
@@ -1334,9 +1336,13 @@ async fn tab_icons(session: &client::Handle<HostKeyCheck>) -> Result<WireCatalog
 /// to write; dropping it (or sending `Out::Close`) ends the session.
 pub fn spawn(params: SshParams, deliver: Box<dyn Fn(Net) + Send>) -> UnboundedSender<Out> {
     let (out_tx, out_rx) = unbounded_channel();
+    #[cfg(any(target_os = "ios", test))]
+    let binding = network::begin_dial();
     std::thread::Builder::new()
         .name("thinkterm-net".into())
         .spawn(move || {
+            #[cfg(any(target_os = "ios", test))]
+            if let Some(binding) = binding { network::bind(binding); }
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1840,6 +1846,17 @@ enum Way {
     Jump,
 }
 
+#[cfg(any(target_os = "ios", test))]
+impl Way {
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Tailnet => "tailnet",
+            Self::Jump => "jump",
+        }
+    }
+}
+
 /// A session signed in to the host, and what it took to reach it.
 struct SignedIn {
     session: client::Handle<HostKeyCheck>,
@@ -2202,6 +2219,15 @@ async fn run(
         };
         if let Some(carried) = carried {
             let via = signed.as_ref().and_then(|done| done.as_ref().ok()).and_then(|done| done.via.clone());
+            #[cfg(any(target_os = "ios", test))]
+            let _path = {
+                let path = Arc::new(carried.dialed.clone());
+                network::note(|s| {
+                    s.connected("system", Some(&path));
+                    if let Some(Ok(done)) = &signed { s.ssh_path(Some(done.way.label())); }
+                });
+                path
+            };
             let side = match signed {
                 Some(Ok(done)) => SideStart::Up(done.session),
                 Some(Err(err)) => SideStart::Failed(err),
@@ -2251,6 +2277,18 @@ async fn run(
         Took::Proxy(first) => Carrier::Ssh(channel, first),
     };
     let quic = matches!(carrier, Carrier::Quic(_));
+    #[cfg(any(target_os = "ios", test))]
+    let _path = {
+        let path = match &carrier {
+            Carrier::Quic(carried) => Some(Arc::new(carried.dialed.clone())),
+            Carrier::Ssh(..) => None,
+        };
+        network::note(|s| {
+            s.connected(way.label(), path.as_ref());
+            s.ssh_path(Some(way.label()));
+        });
+        path
+    };
     deliver(Net::Connected { via, quic });
     carry(&params, deliver, out_rx, carrier, SideStart::Up(session), _through, cli).await
 }
@@ -2302,6 +2340,8 @@ async fn over_ssh(
         Ok(asked) => asked,
         Err(err) => {
             if crate::quic::no_mux_server(&err) {
+                #[cfg(any(target_os = "ios", test))]
+                network::note(|s| s.quic_failed("mux server unavailable"));
                 log::info!("{}: mux server unavailable; staying on SSH", target.log);
             } else if timed_out(&err) {
                 target.failed("SSH channel timed out");
@@ -2478,6 +2518,8 @@ async fn carry<'a>(
             } else {
                 failure_kind(err)
             };
+            #[cfg(any(target_os = "ios", test))]
+            network::note(|s| s.ssh_failed(reason));
             log::info!("{log}: parallel SSH sign-in failed: {reason}");
         }
         Beside::Down {
@@ -2557,8 +2599,8 @@ async fn carry<'a>(
                                 break;
                             };
                             wrote?;
-                            #[cfg(target_os = "ios")]
-                            crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+                            #[cfg(any(target_os = "ios", test))]
+                            crate::performance::bytes(|t| &t.mux_tx, bytes.len() as u64);
                         }
                         Out::Close => break,
                         Out::Unanswered => {
@@ -2612,9 +2654,9 @@ async fn carry<'a>(
                                 wrote = write => Some(wrote),
                                 () = let_go_of(&out_rx) => None,
                             };
-                            #[cfg(target_os = "ios")]
+                            #[cfg(any(target_os = "ios", test))]
                             if matches!(wrote, Some(Ok(()))) {
-                                crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
+                                crate::performance::bytes(|t| &t.mux_tx, bytes.len() as u64);
                             }
                             wrote
                         }
@@ -2777,6 +2819,8 @@ async fn carry<'a>(
                          up_at: Option<tokio::time::Instant>,
                          signing: &mut Option<SigningIn<'a>>,
                          signed_in_at: &mut tokio::time::Instant| {
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| s.ssh_failed(why));
         if let Some(log) = quic_log {
             log::info!("{log}: {why}");
         }
@@ -2910,6 +2954,8 @@ async fn carry<'a>(
                             }
                         }
                         side_up_at = Some(tokio::time::Instant::now());
+                        #[cfg(any(target_os = "ios", test))]
+                        network::note(|s| s.ssh_path(Some(done.way.label())));
                         side_check.as_mut().reset(tokio::time::Instant::now() + SIDE_CHECK);
                         side_tx.send_replace(Beside::Up(Rc::new(done.session)));
                         deliver(Net::Via(done.via));
@@ -2974,8 +3020,8 @@ async fn carry<'a>(
             read = quic_read(&mut quic_in, &mut buf) => match read {
                 Ok(n) if n > 0 => {
                     answered = true;
-                    #[cfg(target_os = "ios")]
-                    crate::performance::record(&crate::performance::MUX_RX, n as u64);
+                    #[cfg(any(target_os = "ios", test))]
+                    crate::performance::bytes(|t| &t.mux_rx, n as u64);
                     deliver(Net::Data(buf[..n].to_vec()));
                 }
                 ended => {
@@ -2996,8 +3042,8 @@ async fn carry<'a>(
             msg = ssh_read(&mut ssh_in, &mut ssh_first) => match msg {
                 Some(ChannelMsg::WindowAdjusted { .. }) => deliver(Net::Window { upload: false }),
                 Some(ChannelMsg::Data { data }) => {
-                    #[cfg(target_os = "ios")]
-                    crate::performance::record(&crate::performance::MUX_RX, data.len() as u64);
+                    #[cfg(any(target_os = "ios", test))]
+                    crate::performance::bytes(|t| &t.mux_rx, data.len() as u64);
                     deliver(Net::Data(data.to_vec()));
                 }
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
@@ -4856,6 +4902,58 @@ mod quic_tests {
         bulk.later_writes = 2;
         bulk.observe(at(4), (32, 9));
         assert_eq!(bulk.moved, at(3));
+    }
+
+    #[tokio::test]
+    async fn performance_follows_the_real_carrier_and_the_ssh_side_channel() {
+        let _one = one_at_a_time();
+        let _recording = crate::performance::tests::recording_session();
+        let history = Arc::new(network::Network::default());
+        network::bind_core(history.clone());
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+
+        for quic in [true, false] {
+            let mut params = host.params();
+            params.quic = quic;
+            let (events, mut receive) = unbounded_channel();
+            let out = spawn(params, Box::new(move |net| { let _ = events.send(net); }));
+            let exchange = async {
+                let mut echo = vec![];
+                while let Some(net) = receive.recv().await {
+                    match net {
+                        Net::Connected { quic: actual, .. } => {
+                            assert_eq!(actual, quic);
+                            out.send(Out::Bytes(b"terminal".to_vec(), Default::default())).unwrap();
+                        }
+                        Net::Data(data) => {
+                            echo.extend(data);
+                            if echo == b"terminal" { break; }
+                        }
+                        Net::Closed(_) => panic!("connection closed before the echo"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(echo, b"terminal");
+            };
+            tokio::time::timeout(Duration::from_secs(10), exchange).await.unwrap();
+            let sample: serde_json::Value = serde_json::from_str(&history.take(false)).unwrap();
+            assert_eq!(sample["transport"], if quic { "quic" } else { "ssh" });
+            assert_eq!(sample["route"], "system");
+            assert_eq!(sample["ssh_route"], "system");
+            assert_eq!(sample["mux_rx"], 8);
+            assert_eq!(sample["mux_tx"], 8);
+            assert_eq!(sample["rtt_us"].is_number(), quic);
+            assert_eq!(sample["lost"].is_number(), quic);
+            assert_eq!(sample["sent"].as_u64().unwrap_or_default() > 0, quic);
+            out.send(Out::Close).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(net) = receive.recv().await {
+                    if matches!(net, Net::Closed(_)) { break; }
+                }
+            }).await.unwrap();
+        }
     }
 
     #[tokio::test]

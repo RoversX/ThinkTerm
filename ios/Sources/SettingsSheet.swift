@@ -969,6 +969,17 @@ private struct PerformanceTimeline: View {
                     } else {
                         Text(verbatim: row.scene)
                     }
+                    if let hosts = row.hosts, !hosts.isEmpty {
+                        Divider().padding(.vertical, 3)
+                        Text(tr("perf.net.summary", String(row.readySessions ?? 0), String(row.connectedSessions ?? 0)))
+                            .fontWeight(.medium)
+                        ForEach(hosts, id: \.number) { host in
+                            PerformanceHostRow(host: host)
+                        }
+                    }
+                    if let omitted = row.hostsOmitted, omitted > 0 {
+                        Text(tr("perf.net.omitted", String(omitted)))
+                    }
                 }
                 .font(.caption.monospacedDigit())
             }
@@ -1016,5 +1027,90 @@ private struct PerformanceTimeline: View {
             parts.append(tr(visible ? "keyboard.show" : "keyboard.hide"))
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+private struct PerformanceHostRow: View {
+    let host: PerformanceHistory.HostSample
+    private var data: PerformanceHistory.NetworkReading { host.network }
+
+    private func term(_ value: String) -> String {
+        switch value {
+        case "": return tr("perf.unknown")
+        case "ssh", "quic", "dns": return value.uppercased()
+        case "jump": return tr("f.jump")
+        case "offline": return tr("offline")
+        case "disconnect": return tr("conn.disconnected")
+        case "other": return tr("perf.unknown")
+        default: return tr("perf.net." + value)
+        }
+    }
+
+    private func eventLabel(_ event: PerformanceHistory.NetworkEvent) -> String {
+        var text = String(format: "+%.3f s  ", host.offset(event))
+        if event.kind == "readiness" || event.kind == "visible" {
+            text += term(event.detail)
+        } else {
+            text += term(event.kind)
+            if !event.detail.isEmpty { text += " · " + term(event.detail) }
+        }
+        if let ms = event.duration_ms { text += " · \(ms) ms" }
+        return text
+    }
+
+    private var title: String {
+        var parts = [tr("perf.net.host", host.label)]
+        if host.visible { parts.append(tr("perf.net.yes")) }
+        if let transport = data.transport { parts.append(term(transport)) }
+        if let route = data.route { parts.append(term(route)) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func bytes(_ value: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .binary)
+    }
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 5) {
+                if data.transport == "quic" {
+                    Text(verbatim: term("ssh_path") + " · " + term(data.ssh_route ?? ""))
+                }
+                if let wait = data.waiting_ms { Text(tr("perf.net.wait", String(wait))) }
+                if let opening = data.opening_ms {
+                    Text(tr("perf.net.opening", String(opening)))
+                } else if !data.chat.isEmpty {
+                    Text(verbatim: tr("chat.open") + " · " + term(data.chat == "opening" ? "dial" : data.chat))
+                }
+                Text(tr("perf.net.counts", String(data.reconnects), String(data.timeouts)))
+                if let age = data.last_reply_ms { Text(tr("perf.net.lastReply", String(age))) }
+                if let avg = data.meanMS, let max = data.maxMS {
+                    Text(tr("perf.net.latency", String(format: "%.1f", avg), String(format: "%.1f", max)))
+                }
+                if let rtt = data.rttMS {
+                    Text(verbatim: String(format: "RTT %.1f ms", rtt)
+                        + (data.loss.map { " · " + tr("perf.net.loss", String(format: "%.2f", $0)) } ?? ""))
+                }
+                Text(verbatim: "Mux ↓ \(bytes(data.mux_rx)) ↑ \(bytes(data.mux_tx))")
+                Text(verbatim: tr("chat.open") + " ↓ \(bytes(data.chat_rx)) ↑ \(bytes(data.chat_tx))")
+                if data.upload_tx > 0 { Text(tr("perf.net.upload", bytes(data.upload_tx))) }
+                ForEach(Array(data.events.enumerated()), id: \.offset) { _, event in
+                    Text(verbatim: eventLabel(event)).foregroundStyle(.secondary)
+                }
+                if data.omitted > 0 { Text(tr("perf.omitted", String(data.omitted))) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 5)
+        } label: {
+            HStack(spacing: 7) {
+                Circle().fill(HostDot(rawValue: host.dot)?.color ?? .secondary)
+                    .frame(width: 8, height: 8)
+                    .accessibilityLabel(term(host.dot))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title).fontWeight(.medium)
+                    Text(verbatim: term(data.readiness)).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 }

@@ -275,6 +275,8 @@ impl Target {
     /// QUIC failed for this host: it waits a while, and what its server
     /// said is no good any more.
     pub(crate) fn failed(&self, why: &'static str) {
+        #[cfg(any(target_os = "ios", test))]
+        crate::performance::network::note(|s| s.quic_failed(why));
         let mut kept = kept();
         kept.tickets.retain(|ticket| ticket.id != self.id);
         let (wait, failures) = note_failure(&mut kept.retry, &self.id, Instant::now());
@@ -468,7 +470,10 @@ impl Redial {
                 })
             }
             Err(err) => {
-                log::info!("{}: reconnect failed: {}; trying SSH", target.log, failure_kind(&err));
+                let reason = failure_kind(&err);
+                #[cfg(any(target_os = "ios", test))]
+                crate::performance::network::note(|s| s.quic_failed(reason));
+                log::info!("{}: reconnect failed: {reason}; trying SSH", target.log);
                 if thinkterm_quic::refused(&err) {
                     kept().tickets.retain(|ticket| ticket.id != target.id);
                 }

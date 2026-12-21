@@ -1,0 +1,522 @@
+//! Per-host foreground diagnostics. A core owns a dedicated thread, and
+//! each dial a current-thread Tokio runtime. Neither needs to send a
+//! command to the core or to the server to take a reading.
+use super::{Traffic, RECORDING};
+use serde::Serialize;
+use std::cell::OnceCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use thinkterm_quic::Dialed;
+
+const MAX_EVENTS: usize = 32;
+
+#[derive(Default)]
+pub(crate) struct Network {
+    traffic: Traffic,
+    state: Mutex<State>,
+}
+
+pub(crate) struct Binding {
+    network: Arc<Network>,
+    // The core follows every dial. An older network thread may still
+    // be finishing up, but must never change its successor's state.
+    dial: Option<u64>,
+}
+
+thread_local! {
+    static CURRENT: OnceCell<Binding> = const { OnceCell::new() };
+}
+
+pub(crate) fn bind_core(network: Arc<Network>) {
+    bind(Binding { network, dial: None });
+}
+
+pub(crate) fn bind(binding: Binding) {
+    CURRENT.with(|slot| {
+        let _ = slot.set(binding);
+    });
+}
+
+pub(crate) fn traffic(counter: fn(&Traffic) -> &AtomicU64, amount: u64) {
+    CURRENT.with(|slot| {
+        if let Some(b) = slot.get() {
+            counter(&b.network.traffic).fetch_add(amount, Relaxed);
+        }
+    });
+}
+
+pub(crate) fn begin_dial() -> Option<Binding> {
+    CURRENT.with(|slot| {
+        let network = slot.get()?.network.clone();
+        let dial = network.state.lock().ok()?.begin();
+        Some(Binding {
+            network,
+            dial: Some(dial),
+        })
+    })
+}
+
+pub(crate) fn note(f: impl FnOnce(&mut State)) {
+    CURRENT.with(|slot| {
+        let Some(b) = slot.get() else { return };
+        if let Ok(mut state) = b.network.state.lock() {
+            if b.dial.is_none_or(|dial| dial == state.dial && state.live) {
+                f(&mut state);
+            }
+        }
+    });
+}
+
+#[derive(Default, Serialize)]
+struct Interval {
+    reconnects: u32,
+    replies: u64,
+    reply_us: u64,
+    max_reply_us: u64,
+    timeouts: u32,
+    omitted: u32,
+    events: Vec<Event>,
+}
+
+#[derive(Serialize)]
+struct Event {
+    #[serde(skip)]
+    at: Instant,
+    age_ms: u64,
+    kind: &'static str,
+    detail: &'static str,
+    duration_ms: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    foreground_since: Option<Instant>,
+    last_reply: Option<Instant>,
+    dial: u64,
+    live: bool,
+    began: Option<Instant>,
+    attached: bool,
+    transport: Option<&'static str>,
+    route: Option<&'static str>,
+    ssh_route: Option<&'static str>,
+    quic: Weak<Dialed>,
+    readiness: &'static str,
+    waiting: Option<Instant>,
+    chat: &'static str,
+    opening: Option<Instant>,
+    interval: Interval,
+}
+
+fn ms(duration: Duration) -> u64 {
+    duration.as_millis() as u64
+}
+
+impl State {
+    fn event(&mut self, kind: &'static str, detail: &'static str, start: Option<Instant>) {
+        if !RECORDING.load(Relaxed) {
+            return;
+        }
+        let at = Instant::now();
+        let duration_ms = start.map(|t| ms(at.saturating_duration_since(t)));
+        let event = Event {
+            at,
+            age_ms: 0,
+            kind,
+            detail,
+            duration_ms,
+        };
+        if self.interval.events.len() < MAX_EVENTS {
+            self.interval.events.push(event);
+        } else {
+            self.interval.omitted += 1;
+            self.interval.events[MAX_EVENTS - 1] = event;
+        }
+    }
+
+    fn begin(&mut self) -> u64 {
+        let again = self.dial != 0;
+        self.clear_link();
+        self.dial += 1;
+        self.live = true;
+        self.began = RECORDING.load(Relaxed).then(Instant::now);
+        if again && self.began.is_some() {
+            self.interval.reconnects += 1;
+        }
+        self.event(if again { "redial" } else { "dial" }, "", None);
+        self.dial
+    }
+
+    pub(crate) fn connected(&mut self, route: &'static str, quic: Option<&Arc<Dialed>>) {
+        let transport = if quic.is_some() { "quic" } else { "ssh" };
+        self.transport = Some(transport);
+        self.route = Some(route);
+        self.quic = quic.map(Arc::downgrade).unwrap_or_default();
+        self.event(transport, route, self.began);
+    }
+
+    pub(crate) fn ssh_path(&mut self, route: Option<&'static str>) {
+        if self.ssh_route != route {
+            self.ssh_route = route;
+            self.event("ssh_path", route.unwrap_or("down"), None);
+        }
+    }
+
+    pub(crate) fn quic_failed(&mut self, why: &str) {
+        if RECORDING.load(Relaxed) {
+            self.event("quic_failed", failure(why), self.began);
+        }
+    }
+
+    pub(crate) fn ssh_failed(&mut self, why: &str) {
+        self.ssh_path(None);
+        if RECORDING.load(Relaxed) {
+            self.event("ssh_failed", failure(why), None);
+        }
+    }
+
+    pub(crate) fn attached(&mut self) {
+        self.attached = true;
+        self.event("attached", "", self.began);
+        self.began = None;
+    }
+
+    pub(crate) fn ended(&mut self, reason: &str, unanswered: bool) {
+        if !self.live {
+            return;
+        }
+        if RECORDING.load(Relaxed) {
+            let kind = if self.attached {
+                "link_down"
+            } else if self.transport.is_some() {
+                "attach_failed"
+            } else {
+                "dial_failed"
+            };
+            let reason = if unanswered { "no_reply" } else { failure(reason) };
+            if unanswered {
+                self.interval.timeouts += 1;
+            }
+            self.event(kind, reason, self.began);
+        }
+        self.clear_link();
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        if self.live {
+            self.event("disconnect", "", None);
+        }
+        self.clear_link();
+    }
+
+    fn clear_link(&mut self) {
+        self.live = false;
+        self.last_reply = None;
+        self.began = None;
+        self.attached = false;
+        self.transport = None;
+        self.route = None;
+        self.ssh_route = None;
+        self.quic = Weak::new();
+    }
+
+    pub(crate) fn response(&mut self, sent: Instant, now: Instant) {
+        // A reply queued while the app slept cannot tell us the latency
+        // of a request made in this foreground segment.
+        if self.foreground_since.is_some_and(|start| sent < start) {
+            return;
+        }
+        self.last_reply = Some(now);
+        let us = now.saturating_duration_since(sent).as_micros() as u64;
+        self.interval.replies += 1;
+        self.interval.reply_us += us;
+        self.interval.max_reply_us = self.interval.max_reply_us.max(us);
+    }
+
+    pub(crate) fn readiness(&mut self, status: &'static str) {
+        if status == self.readiness {
+            return;
+        }
+        self.readiness = status;
+        if matches!(status, "ready" | "unobserved") {
+            let since = self.waiting.take();
+            self.event("readiness", status, since);
+        } else {
+            if RECORDING.load(Relaxed) {
+                self.waiting.get_or_insert_with(Instant::now);
+            }
+            self.event("readiness", status, None);
+        }
+    }
+
+    pub(crate) fn chat_open(&mut self) {
+        if self.chat == "opening" {
+            return;
+        }
+        self.chat = "opening";
+        self.opening = RECORDING.load(Relaxed).then(Instant::now);
+        self.event("chat_open", "", None);
+    }
+
+    pub(crate) fn chat_ready(&mut self) {
+        if self.chat == "ready" {
+            return;
+        }
+        self.chat = "ready";
+        let since = self.opening.take();
+        self.event("chat_ready", "", since);
+    }
+
+    pub(crate) fn chat_end(&mut self, failure_reason: Option<&str>) {
+        if self.chat.is_empty() || (failure_reason.is_some() && self.chat == "down") {
+            return;
+        }
+        self.chat = if failure_reason.is_some() { "down" } else { "" };
+        let since = self.opening.take();
+        if !RECORDING.load(Relaxed) {
+            return;
+        }
+        if let Some(reason) = failure_reason {
+            self.event("chat_failed", failure(reason), since);
+        } else {
+            self.event("chat_close", "", since);
+        }
+    }
+}
+
+/// The source may contain addresses, command output or peer-supplied
+/// text. Only these fixed categories can enter history.
+fn failure(reason: &str) -> &'static str {
+    let lower = reason.to_ascii_lowercase();
+    for (needle, category) in [
+        ("host key", "host_key"),
+        ("key changed", "host_key"),
+        ("server key mismatch", "host_key"),
+        ("refused the login", "auth"),
+        ("agent error", "chat_error"),
+        ("authentication", "auth"),
+        ("permission denied", "auth"),
+        ("timed out", "timeout"),
+        ("timeout", "timeout"),
+        ("did not answer", "timeout"),
+        ("stopped answering", "timeout"),
+        ("unavailable", "unavailable"),
+        ("refused", "refused"),
+        ("unreachable", "unreachable"),
+        ("no route", "unreachable"),
+        ("resolve", "dns"),
+        ("dns", "dns"),
+        ("no thinkterm", "missing_cli"),
+        ("older thinkterm", "version"),
+        ("newer thinkterm", "version"),
+        ("reset", "reset"),
+        ("closed", "closed"),
+        ("dropped", "dropped"),
+        ("remote command ended", "remote_exit"),
+        ("tailnet", "tailnet"),
+    ] {
+        if lower.contains(needle) {
+            return category;
+        }
+    }
+    "other"
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    #[serde(flatten)]
+    interval: Interval,
+    mux_rx: u64,
+    mux_tx: u64,
+    chat_rx: u64,
+    chat_tx: u64,
+    upload_tx: u64,
+    transport: Option<&'static str>,
+    route: Option<&'static str>,
+    ssh_route: Option<&'static str>,
+    readiness: &'static str,
+    waiting_ms: Option<u64>,
+    last_reply_ms: Option<u64>,
+    chat: &'static str,
+    opening_ms: Option<u64>,
+    rtt_us: Option<u64>,
+    sent: Option<u64>,
+    lost: Option<u64>,
+}
+
+impl Network {
+    /// Drain interval counters only. A weak reference lets the reader
+    /// inspect Quinn without keeping a connection alive or sending data.
+    pub(crate) fn take(&self, reset: bool) -> String {
+        let Ok(mut s) = self.state.lock() else {
+            return "null".into();
+        };
+        let now = Instant::now();
+        let age = |t| ms(now.saturating_duration_since(t));
+        let t = &self.traffic;
+        let mut sample = Snapshot {
+            interval: std::mem::take(&mut s.interval),
+            mux_rx: t.mux_rx.swap(0, Relaxed),
+            mux_tx: t.mux_tx.swap(0, Relaxed),
+            chat_rx: t.chat_rx.swap(0, Relaxed),
+            chat_tx: t.chat_tx.swap(0, Relaxed),
+            upload_tx: t.upload_tx.swap(0, Relaxed),
+            transport: s.transport,
+            route: s.route,
+            ssh_route: s.ssh_route,
+            readiness: s.readiness,
+            waiting_ms: s.waiting.map(age),
+            last_reply_ms: s.last_reply.map(age),
+            chat: s.chat,
+            opening_ms: s.opening.map(age),
+            rtt_us: None,
+            sent: None,
+            lost: None,
+        };
+        if reset {
+            s.foreground_since = Some(now);
+            s.last_reply = None;
+            s.waiting = (!matches!(s.readiness, "" | "ready" | "unobserved")).then_some(now);
+            s.opening = None;
+            s.began = None;
+            return "null".into();
+        }
+        let quic = s.quic.upgrade();
+        drop(s);
+        if let Some(dialed) = quic {
+            let (rtt, sent, lost) = dialed.path_metrics();
+            sample.rtt_us = Some(rtt.as_micros() as u64);
+            sample.sent = Some(sent);
+            sample.lost = Some(lost);
+        }
+        for event in &mut sample.interval.events {
+            event.age_ms = age(event.at);
+        }
+        serde_json::to_string(&sample).unwrap_or_else(|_| "null".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::performance::{bytes, set_performance_recording, tests::recording_session};
+
+    fn sample(network: &Network) -> serde_json::Value {
+        serde_json::from_str(&network.take(false)).unwrap()
+    }
+
+    #[test]
+    fn readings_do_not_identify_a_host_or_merge_dials_and_other_hosts() {
+        let _recording = recording_session();
+        let a = Arc::new(Network::default());
+        let b = Network::default();
+        bind_core(a.clone());
+        let old = begin_dial().unwrap();
+        note(|s| {
+            s.connected("tailnet", None);
+            s.ssh_path(Some("tailnet"));
+            s.attached();
+            s.readiness("ready");
+            let now = Instant::now();
+            s.response(now - Duration::from_micros(4500), now);
+            s.response(now - Duration::from_micros(1500), now);
+        });
+        bytes(|t| &t.mux_rx, 50);
+        bytes(|t| &t.chat_tx, 7);
+        let first = sample(&a);
+        assert_eq!(first["route"], "tailnet");
+        assert_eq!(first["transport"], "ssh");
+        assert_eq!(first["mux_rx"], 50);
+        assert_eq!(first["chat_tx"], 7);
+        assert_eq!(first["replies"], 2);
+        assert_eq!(first["reply_us"], 6000);
+        assert_eq!(first["max_reply_us"], 4500);
+        assert!(first["last_reply_ms"].is_number());
+        assert!(first["rtt_us"].is_null());
+        assert_eq!(first["reconnects"], 0);
+        assert_eq!(sample(&b)["mux_rx"], 0);
+
+        note(|s| {
+            s.ended("private text from server-a", true);
+            s.ended("a second close", false);
+        });
+        let new = begin_dial().unwrap();
+        std::thread::spawn(move || {
+            bind(new);
+            note(|s| s.connected("jump", None));
+            bytes(|t| &t.upload_tx, 13);
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || {
+            bind(old);
+            note(|s| s.connected("system", None));
+        })
+        .join()
+        .unwrap();
+        note(|s| {
+            s.attached();
+            s.chat_open();
+            s.chat_ready();
+            s.chat_end(Some("private message from server-a timed out"));
+            s.ended("network unreachable for server-a", false);
+        });
+        let second = sample(&a);
+        assert_eq!(second["mux_rx"], 0);
+        assert_eq!(second["upload_tx"], 13);
+        assert_eq!(second["reconnects"], 1);
+        assert_eq!(second["timeouts"], 1);
+        assert_eq!(second["replies"], 0);
+        assert!(second["last_reply_ms"].is_null());
+        assert!(second["transport"].is_null());
+        let encoded = second.to_string();
+        assert!(!encoded.contains("private") && !encoded.contains("server-a"));
+        let events = second["events"].as_array().unwrap();
+        let details: Vec<_> = events.iter().map(|event| event["detail"].as_str().unwrap()).collect();
+        assert_eq!(details, ["no_reply", "", "jump", "", "", "", "timeout", "unreachable"]);
+        assert!(events[3]["duration_ms"].is_number() && events[5]["duration_ms"].is_number());
+        assert_eq!(sample(&a)["events"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn transitions_are_bounded_and_reset_cuts_off_the_previous_recording() {
+        let _recording = recording_session();
+        let network = Arc::new(Network::default());
+        bind_core(network.clone());
+        set_performance_recording(false);
+        begin_dial();
+        note(|s| s.connected("system", None));
+        bytes(|t| &t.mux_tx, 100);
+        set_performance_recording(true);
+        let first = sample(&network);
+        assert_eq!(first["transport"], "ssh");
+        assert_eq!(first["events"], serde_json::json!([]));
+        assert_eq!(first["mux_tx"], 0);
+
+        note(|s| {
+            for _ in 0..MAX_EVENTS {
+                s.readiness("mux_wait");
+                s.readiness("ready");
+            }
+        });
+        let busy = sample(&network);
+        assert_eq!(busy["omitted"], MAX_EVENTS);
+        assert_eq!(busy["events"].as_array().unwrap().len(), MAX_EVENTS);
+        assert_eq!(busy["events"][MAX_EVENTS - 1]["detail"], "ready");
+
+        note(|s| s.chat_open());
+        bytes(|t| &t.mux_tx, 3);
+        let before = Instant::now() - Duration::from_secs(1);
+        network.take(true);
+        note(|s| {
+            s.chat_ready();
+            s.response(before, Instant::now());
+        });
+        let reset = sample(&network);
+        assert_eq!(reset["events"].as_array().unwrap().len(), 1);
+        assert!(reset["events"][0]["duration_ms"].is_null());
+        assert_eq!(reset["mux_tx"], 0);
+        assert_eq!(reset["replies"], 0);
+        assert!(reset["last_reply_ms"].is_null());
+    }
+}
