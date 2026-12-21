@@ -243,20 +243,18 @@ impl FromDynamic for String {
     }
 }
 
+fn integer_error(err: impl ToString) -> Error {
+    Error::Message(err.to_string())
+}
+
 macro_rules! int {
     ($($ty:ty),* $(,)?) => {
         $(
 impl FromDynamic for $ty {
     fn from_dynamic(value: &Value, _options: FromDynamicOptions) -> Result<Self, Error> {
         match value {
-            Value::I64(n) => match (*n).try_into() {
-                Ok(n) => Ok(n),
-                Err(err) => Err(Error::Message(err.to_string())),
-            },
-            Value::U64(n) => match (*n).try_into() {
-                Ok(n) => Ok(n),
-                Err(err) => Err(Error::Message(err.to_string())),
-            },
+            Value::I64(n) => (*n).try_into().map_err(integer_error),
+            Value::U64(n) => (*n).try_into().map_err(integer_error),
             other => Err(Error::NoConversion{
                 source_type:other.variant_name().to_string(),
                 dest_type: stringify!($ty),

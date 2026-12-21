@@ -150,6 +150,7 @@ impl MobilePlatform {
         }
     }
 
+    #[cfg(test)]
     pub fn frame_pending(&self) -> bool {
         self.frame_requested.get()
     }
