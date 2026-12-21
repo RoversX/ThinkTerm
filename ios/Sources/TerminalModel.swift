@@ -68,7 +68,23 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published var sidebar: SidebarView?
     /// Moves when the tab icon cards change (`Core.tabIconsRevision`): the
     /// cards on show are drawn again.
-    @Published private(set) var iconsRevision: UInt64 = 0
+    @Published private(set) var iconsRevision: UInt64 = 0 {
+        didSet { threadRows.iconsRevision = iconsRevision }
+    }
+
+    /// State shared by thread rows. A row draws the tree's selection
+    /// only when the tree and the open chat agree on the pane.
+    @Observable final class ThreadRowState {
+        fileprivate(set) var iconsRevision: UInt64 = 0
+        fileprivate(set) var selectionMatches = true
+    }
+    let threadRows = ThreadRowState()
+
+    private func updateRowSelection() {
+        let matches = tree?.chat_pane == chatWith?.pane
+        if threadRows.selectionMatches != matches { threadRows.selectionMatches = matches }
+    }
+
     /// A menu action that ends something (`delete-thread:…`), awaiting a yes.
     @Published var confirming: String?
     /// Counts the sidebar's "+": the screen asks for the folder.
@@ -76,7 +92,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// Counts the agents a banner's tap went to (`AgentBanners`): the
     /// screen puts its sidebars away, as a tap on one of their rows does.
     @Published private(set) var agentShows = 0
-    @Published var tree: TreeView?
+    @Published var tree: TreeView? { didSet { updateRowSelection() } }
     @Published var navs: [NavView] = []
     /// The panes of the tab on show, for the switcher under the terminal.
     @Published var panes: PanesView?
@@ -102,7 +118,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         var ended: Date?
     }
     @Published var status: StatusView?
-    @Published var title = ""
     @Published var connection = ""
     /// The host's other address the connection went through, when it went
     /// through one (`Notify.onPublished` "via"); none while it is down.
@@ -1551,7 +1566,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     /// The chat on show, over the terminal of its agent's pane; nil when
     /// none is (`chat` is nil too until its first view comes).
-    @Published private(set) var chatWith: ChatTarget? { didSet { chatFeed.with = chatWith } }
+    @Published private(set) var chatWith: ChatTarget? {
+        didSet {
+            chatFeed.with = chatWith
+            updateRowSelection()
+        }
+    }
     private var chatSubscription: UInt64 = 0
     private var chatSnapshotRequested = false
 
@@ -2481,12 +2501,6 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    fileprivate func coreTitle(_ title: String) {
-        DispatchQueue.main.async {
-            if self.title != title { self.title = title }
-        }
-    }
-
     fileprivate func coreHostKeyRequired(_ requestID: String, _ fingerprint: String, _ jump: Bool, _ address: String) {
         DispatchQueue.main.async {
             if jump {
@@ -2979,7 +2993,8 @@ private final class NotifySink: Notify, @unchecked Sendable {
     func onFrameNeeded() { model?.coreWantsFrame() }
     func onStatus(status: String) { model?.coreStatus(status) }
     func onLog(line: String) { model?.coreLogged(line) }
-    func onTitle(title: String) { model?.coreTitle(title) }
+    // The phone reads titles from the tab and pane views. There is no window title to update.
+    func onTitle(title: String) {}
     /// On screen the display link reads the views' count each frame; off
     /// it, a list showing the host's threads is told.
     func onChange() { model?.coreChanged() }

@@ -1131,7 +1131,8 @@ private struct DrawerThreadPreference: PreferenceKey {
 /// its App's menu for it.
 private struct ThreadItem: View {
     @Environment(\.sidebarSelection) private var sidebarSelection
-    @ObservedObject var model: TerminalModel
+    // Observe just the state shared by the rows, not every terminal update.
+    let model: TerminalModel
     var thread: ThreadRow
     var subtitle: String? = nil
     /// Its project's list and the group of its siblings there, where it
@@ -1143,9 +1144,9 @@ private struct ThreadItem: View {
     var body: some View {
         let target = ThreadScrollID(host: ObjectIdentifier(model), thread: thread.id)
         let selected = sidebarSelection.map { $0.target == target }
-            ?? (thread.selected && model.tree?.chat_pane == model.chatWith?.pane)
+            ?? (thread.selected && model.threadRows.selectionMatches)
         SidebarRow(
-            lead: AnyView(ThreadCards(core: model.core, icons: thread.icons ?? [], revision: model.iconsRevision)),
+            lead: AnyView(ThreadCards(core: model.core, icons: thread.icons ?? [], revision: model.threadRows.iconsRevision)),
             mark: AnyView(ThreadMark(status: thread.markStatus, dot: thread.markDot(selected: selected), live: thread.live, size: 9)),
             title: thread.name,
             subtitle: subtitle,
@@ -1644,7 +1645,7 @@ private struct RepoTitle: View {
 /// A project's row -- its folder, folding the threads under it, and the +
 /// that starts one in it -- then its threads.
 private struct ProjectRows: View {
-    @ObservedObject var model: TerminalModel
+    let model: TerminalModel
     var host: UUID
     var space: TreeSpace
     var project: TreeProject
