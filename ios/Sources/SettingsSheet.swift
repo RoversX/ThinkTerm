@@ -875,6 +875,7 @@ struct ThemePicker: View {
 private struct PerformanceSection: View {
     @ObservedObject var history: PerformanceHistory
     @State private var copied = false
+    @State private var copyTask: Task<Void, Never>?
     @State private var confirmingClear = false
     @State private var clearFailed = false
 
@@ -889,11 +890,20 @@ private struct PerformanceSection: View {
                 }
                 NavigationLink(tr("perf.timeline")) { PerformanceTimeline(history: history) }
                 Button {
-                    UIPasteboard.general.string = history.report()
-                    copied = true
+                    copyTask = Task { @MainActor in
+                        let text = await history.report()
+                        guard !Task.isCancelled else { return }
+                        copyTask = nil
+                        UIPasteboard.general.string = text
+                        copied = true
+                    }
                 } label: {
-                    Label(tr(copied ? "copied" : "perf.copy"), systemImage: copied ? "checkmark" : "doc.on.doc")
+                    HStack {
+                        Label(tr(copied ? "copied" : "perf.copy"), systemImage: copied ? "checkmark" : "doc.on.doc")
+                        if copyTask != nil { ProgressView() }
+                    }
                 }
+                .disabled(copyTask != nil)
                 .task(id: copied) {
                     if copied {
                         try? await Task.sleep(for: .seconds(2))
@@ -907,6 +917,8 @@ private struct PerformanceSection: View {
                 .confirmationDialog(tr("perf.clear.confirm"), isPresented: $confirmingClear, titleVisibility: .visible) {
                     Button(tr("delete"), role: .destructive) {
                         do {
+                            copyTask?.cancel()
+                            copyTask = nil
                             try history.clearHistory()
                             copied = false
                         } catch {
@@ -921,6 +933,10 @@ private struct PerformanceSection: View {
             Text(tr("perf.foot"))
         }
         .onAppear { history.loadHistory() }
+        .onDisappear {
+            copyTask?.cancel()
+            copyTask = nil
+        }
         .alert(tr("perf.clear.failed"), isPresented: $clearFailed) {
             Button(tr("ok"), role: .cancel) {}
         }

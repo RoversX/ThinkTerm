@@ -406,7 +406,7 @@ import UIKit
         return seconds > 0 ? 100 * samples.reduce(0) { $0 + $1.cpuSeconds } / seconds : 0
     }
 
-    static func thermalName(_ level: Int) -> String {
+    nonisolated static func thermalName(_ level: Int) -> String {
         switch ProcessInfo.ThermalState(rawValue: level) {
         case .nominal: return "nominal"
         case .fair: return "fair"
@@ -416,14 +416,21 @@ import UIKit
         }
     }
 
-    func report() -> String {
+    func report() async -> String {
+        let rows = samples, mean = averageCPU, platform = About.platform
+        return await Task.detached(priority: .userInitiated) {
+            Self.report(rows, averageCPU: mean, platform: platform)
+        }.value
+    }
+
+    nonisolated private static func report(_ samples: [Sample], averageCPU: Double, platform: String) -> String {
         guard let peak = samples.max(by: { $0.cpu < $1.cpu }) else { return "" }
         let stamp = ISO8601DateFormatter()
         func number(_ value: Double) -> String { String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), value) }
         let memory = samples.compactMap(\.footprintMiB).max().map(String.init) ?? "NA"
         let worst = Self.thermalName(samples.map { max($0.thermal, $0.timeline?.map { $0.context.thermal }.max() ?? -1) }.max() ?? -1)
         var lines = [
-            "ThinkTerm iOS foreground performance | \(About.platform)",
+            "ThinkTerm iOS foreground performance | \(platform)",
             "CPU (100% = one core): mean \(number(averageCPU))%, peak interval \(number(peak.cpu))% at \(stamp.string(from: peak.time)) (\(peak.intervalLabel))",
             "Peak footprint: \(memory) MiB | Highest sampled system thermal state: \(worst)",
             "UTC times mark interval ends. Timeline offsets are seconds from interval start. Mixed intervals have no per-page CPU attribution.",
@@ -440,9 +447,22 @@ import UIKit
             let tx = group.reduce(0.0) { $0 + Double($1.sent) } / seconds / 1024
             lines.append("\(scene): \(number(seconds)) s, CPU \(number(cpu))%, \(number(fps)) terminal fps, mux RX/TX \(number(rx))/\(number(tx)) KiB/s")
         }
-        lines.append("time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end,reconnecting_sessions_at_end,visible_session_reconnecting_at_end")
-        for row in samples {
-            let measured = [stamp.string(from: row.time), number(row.seconds), number(row.cpu),
+        // A 20-byte timestamp becomes at most four bytes (#240). Use
+        // references only when they alone pay for the legend and IDs.
+        let legend = "Compact v1. # identifies an interval by its UTC end in the first table. Read CSV columns before |. After | headers give defaults (1-based position.name=value including #), rows override them (name=value). No carryover between rows. NA means unavailable."
+        var references = 0
+        for sample in samples {
+            references += sample.timeline?.count ?? 0
+            if sample.workerGroups != nil { references += 1 }
+        }
+        let compact = references * 16 > legend.utf8.count + 3 + samples.count * 5
+        let times = samples.map { stamp.string(from: $0.time) }
+        let ids = compact ? samples.indices.map { "#\($0 + 1)" } : times
+        let key = compact ? "#" : "interval_end_UTC"
+        if compact { lines.append(legend) }
+        var intervals = PerformanceTable((compact ? "#," : "") + "time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end,reconnecting_sessions_at_end,visible_session_reconnecting_at_end")
+        for (index, row) in samples.enumerated() {
+            let measured = [times[index], number(row.seconds), number(row.cpu),
                             row.footprintMiB.map(String.init) ?? "NA", Self.thermalName(row.thermal), row.scene,
                             String(row.reconnecting), String(row.tailnetEnabled), String(row.frames),
                             String(row.received), String(row.sent), row.build]
@@ -455,16 +475,20 @@ import UIKit
                                     row.intervalEnd ?? "NA", row.connectedSessions.map { String($0) } ?? "NA",
                                     row.reconnectingSessions.map { String($0) } ?? "NA",
                                     row.visibleSessionReconnecting.map { String($0) } ?? "NA"]
-            lines.append((measured + transfers + counts + status).joined(separator: ","))
+            intervals.rows.append((compact ? [ids[index]] : []) + measured + transfers + counts + status)
         }
-        lines.append("Timeline: interval_end_UTC,+seconds,page,agent_state,network,reconnecting,tailnet_enabled,thermal,low_power,charging,tailnet_state,keyboard_visible")
-        for row in samples {
+        intervals.write(to: &lines, keep: ["time", "seconds", "cpu_percent", "footprint_MiB", "page_at_end", "interval", "main_thread_cpu_percent"])
+        var timeline = PerformanceTable(key + ",+seconds,page,agent_state,network,reconnecting,tailnet_enabled,thermal,low_power,charging,tailnet_state,keyboard_visible")
+        for (index, row) in samples.enumerated() {
             for event in row.timeline ?? [] {
                 let c = event.context
-                lines.append("\(stamp.string(from: row.time)),+\(number(event.offset)),\(c.page),\(c.agent),\(c.network),\(c.reconnecting),\(c.tailnetEnabled),\(Self.thermalName(c.thermal)),\(c.lowPower),\(c.charging),\(c.tailnetState),\(c.keyboardVisible.map { String($0) } ?? "NA")")
+                timeline.rows.append([ids[index], "+" + number(event.offset), c.page, c.agent, c.network,
+                                      String(c.reconnecting), String(c.tailnetEnabled), Self.thermalName(c.thermal),
+                                      String(c.lowPower), c.charging, c.tailnetState, c.keyboardVisible.map { String($0) } ?? "NA"])
             }
-            if let n = row.omittedChanges, n > 0 { lines.append("  \(n) intermediate transitions omitted") }
+            if let n = row.omittedChanges, n > 0 { timeline.rows.append(["  \(n) intermediate transitions omitted"]) }
         }
+        timeline.write(to: &lines, keep: ["+seconds", "page", "agent_state"], prefix: "Timeline: ")
         if samples.contains(where: { $0.workerGroups != nil }) {
             lines.append("Worker CPU: only threads seen at both interval endpoints are attributed. Residual includes short-lived and unclassified work. "
                 + "ssh counts session threads, quic counts dedicated QUIC workers, and async_io counts the shared I/O driver. "
@@ -473,12 +497,12 @@ import UIKit
             let columns = PerformanceThreads.Role.allCases.flatMap { role in
                 ["cpu_percent", "seen_at_end", "newly_seen", "no_longer_seen"].map { role.rawValue + "_" + $0 }
             }
-            lines.append((["interval_end_UTC", "residual_cpu_percent"] + columns + ["tailnet_generations_seen_at_end", "older_tailnet_threads_seen_at_end", "older_tailnet_cpu_percent"]).joined(separator: ","))
-            for row in samples {
+            var workers = PerformanceTable(([key, "residual_cpu_percent"] + columns + ["tailnet_generations_seen_at_end", "older_tailnet_threads_seen_at_end", "older_tailnet_cpu_percent"]).joined(separator: ","))
+            for (index, row) in samples.enumerated() {
                 guard let groups = row.workerGroups else { continue }
                 let named = groups.values.reduce(0.0) { $0 + $1.cpuSeconds }
                 let residual = row.mainCPUSeconds.map { number(100 * max(0, row.cpuSeconds - $0 - named) / row.seconds) }
-                var values = [stamp.string(from: row.time), residual ?? "NA"]
+                var values = [ids[index], residual ?? "NA"]
                 for role in PerformanceThreads.Role.allCases {
                     if let group = groups[role.rawValue] {
                         values += [number(100 * group.cpuSeconds / row.seconds), String(group.liveAtEnd),
@@ -491,9 +515,66 @@ import UIKit
                 values.append(node?.liveGenerations.map { String($0) } ?? "NA")
                 values.append(node?.olderThreads.map { String($0) } ?? "NA")
                 values.append(node?.olderCPUSeconds.map { number(100 * $0 / row.seconds) } ?? "NA")
-                lines.append(values.joined(separator: ","))
+                workers.rows.append(values)
             }
+            workers.write(to: &lines, keep: ["residual_cpu_percent"])
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// Keep each pasted row readable with its header alone. Only move a
+/// column to the header when its exceptions still cost less in UTF-8.
+private struct PerformanceTable {
+    let columns: [String]
+    var rows: [[String]] = []
+
+    init(_ header: String) {
+        columns = header.components(separatedBy: ",")
+    }
+
+    func write(to lines: inout [String], keep: Set<String>, prefix: String = "") {
+        guard columns.first == "#" else {
+            lines.append(prefix + columns.joined(separator: ","))
+            for row in rows { lines.append(row.joined(separator: ",")) }
+            return
+        }
+        // Single-field lines are the timeline's omission notices.
+        let data = rows.filter { $0.count == columns.count }
+        var fixed: [(index: Int, value: String)] = []
+        var varying: [Int] = []
+        for (index, key) in columns.enumerated() {
+            if index != 0, !keep.contains(key), let value = commonValue(index, in: data) {
+                fixed.append((index, value))
+            } else {
+                varying.append(index)
+            }
+        }
+        func line(_ fields: [String], _ extras: [String]) -> String {
+            fields.joined(separator: ",") + (extras.isEmpty ? "" : " | " + extras.joined(separator: ","))
+        }
+        let defaults = fixed.map { "\($0.index + 1).\(columns[$0.index])=\($0.value)" }
+        lines.append(prefix + line(varying.map { columns[$0] }, defaults))
+        for row in rows {
+            if row.count == 1 { lines.append(row[0]); continue }
+            let overrides = fixed.compactMap { i, value in
+                row[i] == value ? nil : columns[i] + "=" + row[i]
+            }
+            lines.append(line(varying.map { row[$0] }, overrides))
+        }
+    }
+
+    private func commonValue(_ index: Int, in data: [[String]]) -> String? {
+        guard data.count > 1 else { return nil }
+        var counts: [String: Int] = [:]
+        for row in data {
+            let value = row[index]
+            if value.contains("|") || value.contains(",") { return nil }
+            counts[value, default: 0] += 1
+        }
+        guard let (value, count) = counts.first(where: { $0.value > data.count / 2 }) else { return nil }
+        let saved = (count - 1) * (value.utf8.count + 1)
+        let cost = 6 + (data.count - count) * (columns[index].utf8.count + 3)
+        return saved > cost ? value : nil
     }
 }
