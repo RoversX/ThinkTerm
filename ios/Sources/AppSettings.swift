@@ -125,9 +125,8 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(spaceHost, forKey: "spaces.host") }
     }
 
-    /// What Threads home shows: a Space (""), or every computer's projects
-    /// by the git repository they are in ("repos"), while those are asked
-    /// for (`byRepo`).
+    /// Threads home and the sidebar share "all" across host switches.
+    /// A single Space is "", and "repos" applies on Threads home only.
     @Published var homeView: String {
         didSet { defaults.set(homeView, forKey: "home.view") }
     }

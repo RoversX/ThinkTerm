@@ -200,6 +200,8 @@ struct SpaceList: View {
     /// How far a Space comes in from the side, and the one left goes.
     private static let slideBy: CGFloat = 120
 
+    private var allMachines: Bool { settings.homeView == "all" }
+
     var body: some View {
         let entries = listedHosts(store)
         let made = live || place == .home
@@ -211,7 +213,7 @@ struct SpaceList: View {
         let locating = drawerOpen || (cover && chatPane != nil && coverMotion?.phase == .dragging)
         let centered = centeredTarget != nil && (chatPane == nil || centeredTarget == active?.target)
         let selection = locating && !centered && !searching ? active : nil
-        let ready = chatPane == nil || selection?.space == inFront?.shownSpace?.id
+        let ready = allMachines || chatPane == nil || selection?.space == inFront?.shownSpace?.id
         // Keep the animated layer in place when a quick swipe mounts the
         // list and releases it within the same frame.
         ZStack {
@@ -242,8 +244,8 @@ struct SpaceList: View {
         // A cancelled pull must not switch Spaces or unfold projects.
         .onChange(of: drawerOpen ? selection : nil, initial: true) { _, selection in
             guard chatPane != nil, let selection else { return }
-            if selection.space != inFront?.shownSpace?.id { inFront?.setSpace(selection.space) }
-            if let project = selection.unfold { folded.remove("project:" + project) }
+            if !allMachines && selection.space != inFront?.shownSpace?.id { inFront?.setSpace(selection.space) }
+            if let project = selection.unfold { folded.remove(project) }
         }
         .onChange(of: chatPane) { centeredTarget = nil }
         // Reversing a close keeps the user's scroll position. Only the
@@ -279,9 +281,10 @@ struct SpaceList: View {
         for space in tree.spaces {
             for project in space.projects {
                 if let thread = project.threads.first(where: { matches ? $0.selected : $0.id == opened }) {
-                    let inRepo = settings.byRepo && project.repo?.remote != nil
+                    let inRepo = !allMachines && settings.byRepo && project.repo?.remote != nil
+                    let key = projectKey(host: model.host?.id ?? Sessions.probeId, project: project.id)
                     return DrawerSelection(target: ThreadScrollID(host: ObjectIdentifier(model), thread: thread.id),
-                                           space: space.id, unfold: thread.pinned || inRepo ? nil : project.id)
+                                           space: space.id, unfold: thread.pinned || inRepo ? nil : key)
                 }
             }
         }
@@ -306,14 +309,18 @@ struct SpaceList: View {
         // Threads home's view of every computer's projects by repository,
         // in place of a Space; a sidebar shows its Space, as ever.
         let reposView = place == .home && settings.byRepo && !searching && settings.homeView == "repos"
-        let title = shown.map { reposView ? tr("home.view.repos") : (space?.name ?? $0.name) }
+        let title = shown.map { allMachines ? tr("home.view.all") : reposView ? tr("home.view.repos") : (space?.name ?? $0.name) }
         let pinAfter = place == .home || cover ? titleHeight : 0
-        let key = reposView ? "repos" : (shown?.id.uuidString ?? "") + "/" + (spaceId ?? "")
-        let order = spaceOrder(entries, sessions: sessions)
+        let key = allMachines ? "all" : reposView ? "repos" : (shown?.id.uuidString ?? "") + "/" + (spaceId ?? "")
+        let order = allMachines ? [] : spaceOrder(entries, sessions: sessions)
         let at = order.firstIndex { $0.host == shown?.id && $0.space == spaceId }
         func pickFromSheet(_ id: UUID, _ space: String?) {
             let select = { pick(entries.first { $0.id == id }, space, shown: shown, order: order, at: at) }
-            if place == .home { settings.homeView = "" }
+            if allMachines && space == nil {
+                if let entry = entries.first(where: { $0.id == id }) { connect(entry) }
+                return
+            }
+            if place == .home || allMachines { settings.homeView = "" }
             // Replacing the terminal also replaces the sheet's presenter.
             if place == .panel && id != shown?.id { afterSheet = select } else { select() }
         }
@@ -366,8 +373,10 @@ struct SpaceList: View {
                 hosts: menuHosts(entries),
                 shown: shown?.id,
                 panel: place == .panel,
+                allShown: allMachines,
                 reposShown: reposView,
                 byRepo: place == .home && settings.byRepo,
+                pickAll: { settings.homeView = "all" },
                 pickRepos: { settings.homeView = "repos" },
                 pickSpace: pickFromSheet,
                 toggleConnection: { id in
@@ -420,8 +429,8 @@ struct SpaceList: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             if let title, let shown {
-                HomeTitle(title: title, under: reposView ? tr("home.view.repos.all") : shown.name,
-                          dot: reposView ? nil : HostDot(model), busy: !reposView && model?.onItsWay == true,
+                HomeTitle(title: title, under: allMachines ? nil : reposView ? tr("home.view.repos.all") : shown.name,
+                          dot: reposView || allMachines ? nil : HostDot(model), busy: !reposView && !allMachines && model?.onItsWay == true,
                           panel: place == .panel) { picking = true }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                         if height > 0 { titleHeight = height }
@@ -441,6 +450,17 @@ struct SpaceList: View {
             } else if let shown {
                 if searching {
                     Found(search: search, hosts: sessionsOf(entries), open: openRow)
+                } else if allMachines {
+                    if let overview {
+                        SidebarRow(icon: "grid-2x2", title: tr("overview"), selected: overview.on, action: overview.tap)
+                    }
+                    if place == .panel, let serverStatus, settings.serverStatus, model?.connectionUp == true {
+                        SidebarRow(icon: "cpu", title: tr("monitor.title")) { serverStatus(shown.id, shown.name) }
+                    }
+                    AllMachines(
+                        entries: entries, folded: $folded, connect: connect,
+                        open: { started(on: $0) }, openRow: openRow
+                    )
                 } else {
                     // A sidebar's repositories are above its Space; Threads
                     // home has a view of them of its own.
@@ -504,6 +524,12 @@ struct SpaceList: View {
         entries.compactMap { entry in
             sessions.existing(entry.id).map { HostSession(id: entry.id, name: entry.name, model: $0) }
         }
+    }
+
+    /// Connect in place, keeping the aggregate list and the active terminal.
+    private func connect(_ entry: ListedHost) {
+        let session = sessions.model(for: entry.host, store: store)
+        if !session.connectionUp && !session.onItsWay { session.connect() }
     }
 
     /// Shows a Space of a host -- or, with none, connects to the host --
@@ -772,7 +798,7 @@ struct SpaceList: View {
     /// the terminal on show reading its own and asking for itself.
     @ViewBuilder
     private func chores(_ entries: [ListedHost], shown: ListedHost?) -> some View {
-        let readAll = place == .home || picking || searching || settings.byRepo
+        let readAll = place == .home || picking || searching || allMachines || settings.byRepo
         ForEach(entries) { entry in
             if let listed = sessions.existing(entry.id), listed !== inFront {
                 // A session closed and made again is another one to read.
@@ -860,6 +886,100 @@ private struct MenuSpace: Equatable, Identifiable {
 
 // MARK: the rows
 
+/// Keep the store's host order and each server's Space order. In particular,
+/// reading a Space here must not make it the server's current Space.
+private struct AllMachines: View {
+    let entries: [ListedHost]
+    @Binding var folded: Set<String>
+    let connect: (ListedHost) -> Void
+    let open: (UUID) -> Void
+    let openRow: (UUID, TerminalModel, TreeSpace, TreeProject, ThreadRow) -> Void
+    @EnvironmentObject private var sessions: Sessions
+    @ObservedObject private var settings = AppSettings.shared
+
+    private struct Machine: Identifiable {
+        let entry: ListedHost
+        let model: TerminalModel?
+        let spaces: [TreeSpace]
+        var id: UUID { entry.id }
+    }
+
+    private var machines: [Machine] {
+        entries.compactMap { entry in
+            let model = sessions.existing(entry.id)
+            let spaces = model?.listReady == true ? model?.tree?.spaces ?? [] : []
+            let visible = settings.agentsOnly ? spaces.filter { space in
+                space.projects.contains { listedProject($0, agentsOnly: true) }
+                    || (space.current && model?.hasAgentWindow == true)
+            } : spaces
+            if settings.agentsOnly && visible.isEmpty { return nil }
+            return Machine(entry: entry, model: model, spaces: visible)
+        }
+    }
+
+    var body: some View {
+        let listed = machines
+        if listed.isEmpty {
+            ListSection(text: tr("home.agents.none"))
+        }
+        ForEach(listed) { machine in
+            let entry = machine.entry
+            if let model = machine.model, model.pendingHostKey != nil {
+                SidebarRow(icon: "key-round", title: entry.name + " · " + tr("hostkey.approve.title"), bold: true) {
+                    open(entry.id)
+                }
+            } else if let model = machine.model, model.listReady {
+                MachineHeading(name: entry.name, model: model)
+                ForEach(machine.spaces) { space in
+                    if (model.tree?.spaces.count ?? 0) > 1 {
+                        ListSection(text: space.name, bold: true)
+                    }
+                    // The sidebar snapshot has archives for the current Space
+                    // and unclaimed windows for the whole host. Show it once.
+                    SpaceRows(
+                        host: entry.id, model: model, spaceId: space.id, folded: $folded,
+                        skipGrouped: false, includeTail: space.id == model.shownSpace?.id,
+                        openHost: { open(entry.id) }, openRow: openRow
+                    )
+                }
+            } else {
+                let busy = machine.model?.onItsWay == true
+                SidebarRow(icon: "link-2", title: entry.name + " · " + tr(busy ? "connecting" : "host.notconnected"), dim: true) {
+                    connect(entry)
+                }
+            }
+        }
+    }
+}
+
+private extension TerminalModel {
+    var hasAgentWindow: Bool {
+        (sidebar?.rows ?? []).contains {
+            if case .window(_, _, _, let agent) = $0 { return agent }
+            return false
+        }
+    }
+}
+
+private struct MachineHeading: View {
+    let name: String
+    let model: TerminalModel
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Circle().fill(HostDot(model).color).frame(width: 7, height: 7)
+            Text(name)
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .accessibilityAddTraits(.isHeader)
+        .padding(.horizontal, 12)
+        .padding(.top, 18)
+        .padding(.bottom, 2)
+    }
+}
+
 /// The Space's rows: the overview (a sidebar's), its pinned threads, its
 /// projects and their threads, and what the desktop lists after them --
 /// archived projects, windows no thread claims. A host not attached says
@@ -874,6 +994,7 @@ private struct SpaceRows: View {
     /// With projects by repository, the ones in a repository are listed in
     /// theirs, above, and only the rest here.
     var skipGrouped: Bool
+    var includeTail = true
     var overview: (on: Bool, tap: () -> Void)?
     /// A sidebar: this computer's Server Status, a row under the
     /// overview's while it is connected and the page is not turned off.
@@ -948,6 +1069,7 @@ private struct SpaceRows: View {
             ListSection(text: tr("workspaces"))
             Spacer()
             Button {
+                if !space.current { model.setSpace(space.id) }
                 model.sideClick("new-project")
                 model.askName()
             } label: {
@@ -968,11 +1090,11 @@ private struct SpaceRows: View {
                 openHost: openHost, openRow: openRow, reorder: reorder, projectSiblings: siblings
             )
         }
-        tailRows
-        if let error = model.sidebar?.new_project_error {
+        if includeTail { tailRows }
+        if includeTail, let error = model.sidebar?.new_project_error {
             Text(error).font(.footnote).foregroundColor(.red).padding(.horizontal, 12).padding(.vertical, 8)
         }
-        if listed.isEmpty && !windowsShown {
+        if listed.isEmpty && !(includeTail && windowsShown) {
             // Said, not left blank: a Space with nothing in it reads as one
             // whose connection broke.
             Text(tr(emptyLine(space)))
@@ -1645,6 +1767,11 @@ private struct RepoTitle: View {
     }
 }
 
+/// Two machines can use the same project id.
+private func projectKey(host: UUID, project: String) -> String {
+    host.uuidString + "/" + project
+}
+
 /// A project's row -- its folder, folding the threads under it, and the +
 /// that starts one in it -- then its threads.
 private struct ProjectRows: View {
@@ -1670,7 +1797,7 @@ private struct ProjectRows: View {
     }
 
     private func rows(_ reorder: ListReorder?) -> some View {
-        let key = "project:" + project.id
+        let key = projectKey(host: host, project: project.id)
         let isFolded = folded.contains(key)
         // Picked up, its threads fold away under it.
         let carried = reorder?.isCarried("project", project.id) ?? false
@@ -1731,7 +1858,7 @@ private struct ProjectRows: View {
 /// (`HomeViewSheet`).
 private struct HomeTitle: View {
     let title: String
-    let under: String
+    let under: String?
     let dot: HostDot?
     let busy: Bool
     var panel = false
@@ -1749,16 +1876,18 @@ private struct HomeTitle: View {
                         DesktopIcon(name: "chevrons-up-down", size: 16)
                             .foregroundColor(.secondary)
                     }
-                    HStack(spacing: 6) {
-                        if busy {
-                            Spinner(color: .orange).frame(width: 10, height: 10)
-                        } else if let dot {
-                            Circle().fill(dot.color).frame(width: 8, height: 8)
+                    if let under {
+                        HStack(spacing: 6) {
+                            if busy {
+                                Spinner(color: .orange).frame(width: 10, height: 10)
+                            } else if let dot {
+                                Circle().fill(dot.color).frame(width: 8, height: 8)
+                            }
+                            Text(under)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
                         }
-                        Text(under)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1785,8 +1914,10 @@ private struct HomeViewSheet: View {
     let hosts: [MenuHost]
     let shown: UUID?
     let panel: Bool
+    let allShown: Bool
     let reposShown: Bool
     let byRepo: Bool
+    let pickAll: () -> Void
     let pickRepos: () -> Void
     let pickSpace: (UUID, String?) -> Void
     let toggleConnection: (UUID) -> Void
@@ -1818,8 +1949,15 @@ private struct HomeViewSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if byRepo {
-                    Section {
+                Section {
+                    Button {
+                        pickAll()
+                        dismiss()
+                    } label: {
+                        row("globe", tr("home.view.all"), on: allShown)
+                    }
+                    .buttonStyle(.plain)
+                    if byRepo {
                         Button {
                             pickRepos()
                             dismiss()
@@ -1838,7 +1976,7 @@ private struct HomeViewSheet: View {
                                     pickSpace(host.id, space.id)
                                     dismiss()
                                 } label: {
-                                    row("square.stack.3d.up", space.name, on: !reposShown && host.id == shown && space.current)
+                                    row("square.stack.3d.up", space.name, on: !allShown && !reposShown && host.id == shown && space.current)
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
@@ -2046,16 +2184,7 @@ private struct OtherProjects: View {
                         .map { Placed(space: space, project: $0) }
                 }
                 if !rest.isEmpty {
-                    HStack(spacing: 7) {
-                        Circle().fill(HostDot(model).color).frame(width: 7, height: 7)
-                        Text(entry.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 18)
-                    .padding(.bottom, 2)
+                    MachineHeading(name: entry.name, model: model)
                     ForEach(rest) { placed in
                         ProjectRows(
                             model: model,

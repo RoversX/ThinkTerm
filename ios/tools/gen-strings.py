@@ -84,6 +84,7 @@ EXTRA = {
     "close": ["Close", "关闭", "閉じる", "Fermer", "Schließen"],
     # Threads home's view, picked at its head
     "home.view.pick": ["Choose a View", "切换视图", "表示を選択", "Choisir une vue", "Ansicht wählen"],
+    "home.view.all": ["All Machines", "所有机器", "すべてのマシン", "Toutes les machines", "Alle Rechner"],
     "home.view.repos": ["By Project", "按项目", "プロジェクト別", "Par projet", "Nach Projekt"],
     "home.view.repos.all": ["All computers", "所有电脑", "すべてのコンピューター", "Tous les ordinateurs", "Alle Computer"],
     "space.new": ["New Space", "新建 Space", "新しい Space", "Nouveau Space", "Neuer Space"],

@@ -254,7 +254,8 @@ fun SpaceList(
     val backdrop = if (cover) rememberCombinedBackdrop(groundGlass, listLayer) else listLayer
     val bars = WindowInsets.statusBars.asPaddingValues()
     val foot = WindowInsets.navigationBars.asPaddingValues()
-    val byRepo = settings.byRepo && !searching
+    val allMachines = settings.homeView == "all"
+    val byRepo = settings.byRepo && !searching && !allMachines
     // Threads home's view of every computer's projects by repository, in
     // place of a Space; a sidebar shows its Space, as ever.
     val reposView = place == ListPlace.HOME && byRepo && settings.homeView == "repos"
@@ -268,10 +269,10 @@ fun SpaceList(
     var centeredDrawer by remember(positioning, inFront, chatPane, chatThread) { mutableStateOf(false) }
     val seekingRow = positioning && !centeredDrawer && !searching
     val selection = active.takeIf { seekingRow }
-    LaunchedEffect(selection, chatPane, drawerOpen) {
+    LaunchedEffect(selection, chatPane, drawerOpen, allMachines) {
         if (drawerOpen && inFront != null && selection != null && chatPane != null) {
-            if (selection.space != inFront.shownSpace()?.id) inFront.setSpace(selection.space)
-            selection.unfold?.let { folded.remove("project:" + it) }
+            if (!allMachines && selection.space != inFront.shownSpace()?.id) inFront.setSpace(selection.space)
+            selection.unfold?.let { folded.remove(projectKey(inFront, it)) }
         }
     }
 
@@ -280,7 +281,7 @@ fun SpaceList(
     // others' only while it looks at them (a search, the menu, the repos),
     // the terminal on show reading its own.
     var picking by remember { mutableStateOf(false) }
-    val readAll = place == ListPlace.HOME || searching || picking || byRepo
+    val readAll = place == ListPlace.HOME || searching || picking || byRepo || allMachines
     for (listed in entries.mapNotNull { Sessions.existing(it.id) }) key(listed) {
         if (listed !== inFront && (readAll || listed === model)) {
             LaunchedEffect(listed) { keepViewsListed(listed) }
@@ -293,6 +294,10 @@ fun SpaceList(
     fun pick(to: Host, spaceId: String?) {
         val session = Sessions.get(context, store, to)
         val down = !session.isConnected || (session.reconnecting && !session.autoReconnect)
+        if (allMachines && spaceId == null) {
+            if (down && !session.onItsWay()) session.connect()
+            return
+        }
         if (spaceId != null) session.setSpace(spaceId) else if (down) session.connect()
         if (place == ListPlace.PANEL && (to.id != host?.id || spaceId != session.shownSpace()?.id)) {
             session.preferChatOnEntry(spaceId)
@@ -346,9 +351,13 @@ fun SpaceList(
         // Threads home stays put, as does a sidebar over the whole screen:
         // their Spaces are picked from the menu at their head.
         val spaceId = model?.shownSpace()?.id
-        val shownKey = if (reposView) REPOS_KEY else (host?.id ?: "") + "/" + (spaceId ?: "")
+        val shownKey = when {
+            allMachines -> ALL_MACHINES_KEY
+            reposView -> REPOS_KEY
+            else -> (host?.id ?: "") + "/" + (spaceId ?: "")
+        }
         var compactTitle by remember(shownKey) { mutableStateOf(false) }
-        val order = swipeOrder(entries)
+        val order = if (allMachines) emptyList() else swipeOrder(entries)
         val at = order.indexOfFirst { it.first.id == host?.id && it.second == spaceId }
         val scope = rememberCoroutineScope()
         var drag by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
@@ -405,12 +414,13 @@ fun SpaceList(
                 (slideInHorizontally(spec) { if (forward) it / 3 else -it / 3 } + fadeIn(tween(240))) togetherWith
                     (slideOutHorizontally(spec) { if (forward) -it / 3 else it / 3 } + fadeOut(tween(200)))
             },
-            modifier = Modifier.fillMaxSize().then(if (cover) incoming else if (searching || place == ListPlace.HOME) Modifier else swipe)
+            modifier = Modifier.fillMaxSize().then(if (cover) incoming else if (allMachines || searching || place == ListPlace.HOME) Modifier else swipe)
                 .graphicsLayer { translationX = drag },
             label = "space",
         ) { key ->
             val repos = key == REPOS_KEY
-            val (keyHost, keySpace) = if (repos) "" to "" else key.split("/", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
+            val all = key == ALL_MACHINES_KEY
+            val (keyHost, keySpace) = if (repos || all) "" to "" else key.split("/", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
             val listHost = entries.firstOrNull { it.id == keyHost }
             val listModel = listHost?.let { Sessions.existing(it.id) }
             val listState = rememberLazyListState()
@@ -419,7 +429,7 @@ fun SpaceList(
                     snapshotFlow { listState.firstVisibleItemIndex > 0 }.collect { compactTitle = it }
                 }
             }
-            val seeking = selection != null && key == shownKey && (chatPane == null || keySpace == selection.space)
+            val seeking = selection != null && key == shownKey && (all || chatPane == null || keySpace == selection.space)
             var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
             var selectedRow by remember(seeking, selection) { mutableStateOf<LayoutCoordinates?>(null) }
             LaunchedEffect(seeking, selection, viewport, selectedRow) {
@@ -444,7 +454,9 @@ fun SpaceList(
             ) {
                 item(key = "head") {
                     Column {
-                        if (repos && entries.isNotEmpty()) {
+                        if (all && entries.isNotEmpty()) {
+                            HomeTitle(tr("home.view.all"), null, null, panel = place == ListPlace.PANEL) { picking = true }
+                        } else if (repos && entries.isNotEmpty()) {
                             HomeTitle(tr("home.view.repos"), tr("home.view.repos.all"), null) { picking = true }
                         } else if (listHost != null) {
                             HomeTitle(
@@ -473,6 +485,20 @@ fun SpaceList(
                         Column {
                             when {
                                 searching -> Found(entries, query, dark, ::openRow)
+                                all && entries.isNotEmpty() -> {
+                                    overview?.let { (on, tap) ->
+                                        HomeRow(icon = "grid-2x2", title = tr("overview"), selected = on, onClick = tap)
+                                    }
+                                    if (place == ListPlace.PANEL && host != null && model?.isConnected == true &&
+                                        settings.serverStatus && onServerStatus != null) {
+                                        HomeRow(icon = "cpu", title = tr("monitor.title")) { onServerStatus(host) }
+                                    }
+                                    AllMachines(entries, dark, folded, connect = { pick(it, null) }, onOpen = {
+                                        settings.spaceHost = it.id
+                                        done()
+                                        toTerminal(it)
+                                    }, onRow = ::openRow)
+                                }
                                 // Every computer's projects by repository, then
                                 // the rest, computer by computer.
                                 repos && entries.isNotEmpty() -> {
@@ -527,7 +553,11 @@ fun SpaceList(
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if ((place == ListPlace.HOME || cover) && host != null) {
                         CompactHomeTitle(
-                            if (reposView) tr("home.view.repos") else model?.shownSpace()?.name ?: host.display,
+                            when {
+                                allMachines -> tr("home.view.all")
+                                reposView -> tr("home.view.repos")
+                                else -> model?.shownSpace()?.name ?: host.display
+                            },
                             visible = compactTitle && !searching,
                         ) { picking = true }
                     }
@@ -615,14 +645,16 @@ fun SpaceList(
         HomeViewSheet(
             entries = entries,
             shown = host,
+            allShown = allMachines,
             reposShown = reposView,
-            byRepo = place == ListPlace.HOME && byRepo,
+            byRepo = place == ListPlace.HOME && settings.byRepo,
             panel = place == ListPlace.PANEL,
             onEditHost = onEditHost,
             dark = dark,
+            onAll = { settings.homeView = "all" },
             onRepos = { settings.homeView = "repos" },
             onPick = { to, space ->
-                if (place == ListPlace.HOME) settings.homeView = ""
+                if (allMachines && space != null || !allMachines && place == ListPlace.HOME) settings.homeView = ""
                 pick(to, space)
             },
             onOpen = { done(); toTerminal(it) },
@@ -665,6 +697,7 @@ internal fun ChatFirstAsk(settings: AppSettings, onDismiss: () -> Unit, then: ()
 /// The key of Threads home's view of every computer's repositories, in
 /// place of a host's Space.
 private const val REPOS_KEY = "\u0000repos"
+private const val ALL_MACHINES_KEY = "\u0000all"
 
 /// Keep both sizes of the title plain. A press softens the lettering
 /// without drawing a ripple behind it.
@@ -717,7 +750,7 @@ private fun CompactHomeTitle(title: String, visible: Boolean, onClick: () -> Uni
 /// its dot saying how its connection is). A tap picks another
 /// (`HomeViewSheet`).
 @Composable
-private fun HomeTitle(title: String, under: String, model: TerminalModel?, panel: Boolean = false, onClick: () -> Unit) {
+private fun HomeTitle(title: String, under: String?, model: TerminalModel?, panel: Boolean = false, onClick: () -> Unit) {
     val primary = MaterialTheme.colorScheme.onSurface
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     Box(Modifier.padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 8.dp)) {
@@ -735,7 +768,7 @@ private fun HomeTitle(title: String, under: String, model: TerminalModel?, panel
                 Spacer(Modifier.width(6.dp))
                 DesktopIcon("chevrons-up-down", size = 16.dp, tint = secondary)
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            if (under != null) Row(verticalAlignment = Alignment.CenterVertically) {
                 if (model != null) {
                     if (model.onItsWay()) {
                         CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = Color(0xFFFF9F0A))
@@ -763,11 +796,13 @@ private fun HomeTitle(title: String, under: String, model: TerminalModel?, panel
 private fun HomeViewSheet(
     entries: List<Host>,
     shown: Host?,
+    allShown: Boolean,
     reposShown: Boolean,
     panel: Boolean,
     onEditHost: (() -> Unit)?,
     byRepo: Boolean,
     dark: Boolean,
+    onAll: () -> Unit,
     onRepos: () -> Unit,
     onPick: (Host, String?) -> Unit,
     /// A host's terminal, for its key to be trusted there.
@@ -793,8 +828,9 @@ private fun HomeViewSheet(
             color = ink,
             modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp).semantics { heading() },
         )
-        if (byRepo) {
-            ViewCard(card) {
+        ViewCard(card) {
+            ViewRow("globe", tr("home.view.all"), null, allShown, ink, secondary) { then(onAll) }
+            if (byRepo) {
                 ViewRow("git-branch", tr("home.view.repos"), tr("home.view.repos.all"), reposShown, ink, secondary) { then(onRepos) }
             }
         }
@@ -870,7 +906,7 @@ private fun HomeViewSheet(
                                 "layers",
                                 space.name,
                                 null,
-                                !reposShown && entry.id == shown?.id && space.current,
+                                !allShown && !reposShown && entry.id == shown?.id && space.current,
                                 ink,
                                 secondary,
                                 onLongClick = { actions = true },
@@ -1041,6 +1077,14 @@ private fun OtherProjectsOf(
     onOpen: (Host) -> Unit,
     onRow: (Host, TerminalModel, TreeSpace, TreeProject, ThreadRow) -> Unit,
 ) {
+    MachineHeading(host, model)
+    for ((space, project) in rest) key(project.id) {
+        ProjectItem(model, space, project, folded, dark, agentsOnly, { onOpen(host) }) { thread -> onRow(host, model, space, project, thread) }
+    }
+}
+
+@Composable
+private fun MachineHeading(host: Host, model: TerminalModel) {
     Row(
         Modifier.padding(start = 12.dp, end = 12.dp, top = 18.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1049,8 +1093,53 @@ private fun OtherProjectsOf(
         Spacer(Modifier.width(7.dp))
         Text(host.display, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
-    for ((space, project) in rest) key(project.id) {
-        ProjectItem(model, space, project, folded, dark, agentsOnly, { onOpen(host) }) { thread -> onRow(host, model, space, project, thread) }
+}
+
+private fun projectKey(model: TerminalModel, project: String) = model.host.id + "/" + project
+
+/// Keep the store order, including each server's order of Spaces. Only a
+/// tap within a Space should switch the server to it.
+@Composable
+private fun AllMachines(
+    entries: List<Host>,
+    dark: Boolean,
+    folded: MutableList<String>,
+    connect: (Host) -> Unit,
+    onOpen: (Host) -> Unit,
+    onRow: (Host, TerminalModel, TreeSpace, TreeProject, ThreadRow) -> Unit,
+) {
+    val agentsOnly = AppSettings.shared.agentsOnly
+    val machines = entries.mapNotNull { host ->
+        val model = Sessions.existing(host.id)
+        val spaces = model?.takeIf { it.listReady() }?.tree?.spaces.orEmpty()
+        val visible = if (!agentsOnly) spaces else spaces.filter { space ->
+            space.projects.any { listedProject(it, true) } ||
+                (space.current && model?.sidebar?.rows.orEmpty().any { it is SideRow.Window && it.agent })
+        }
+        if (agentsOnly && visible.isEmpty()) null else Triple(host, model, visible)
+    }
+    if (machines.isEmpty()) SectionTitle(tr("home.agents.none"))
+    for ((host, model, spaces) in machines) key(host.id) {
+        when {
+            model?.pendingHostKey != null ->
+                HomeRow(icon = "key-round", title = host.display + " · " + tr("hostkey.approve.title"), bold = true) { onOpen(host) }
+            model == null || !model.listReady() -> {
+                val label = if (model?.onItsWay() == true) "connecting" else "host.notconnected"
+                HomeRow(icon = "link-2", title = host.display + " · " + tr(label), dim = true) { connect(host) }
+            }
+            else -> {
+                MachineHeading(host, model)
+                for (space in spaces) key(space.id) {
+                    if (model.tree?.spaces.orEmpty().size > 1) SectionTitle(space.name)
+                    SpaceRows(
+                        host, model, space.id, dark, folded, skipGrouped = false,
+                        includeTail = space.id == model.shownSpace()?.id,
+                        overview = null, serverStatus = null,
+                        onOpen = { onOpen(host) }, onRow = onRow, connect = { connect(host) },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1110,6 +1199,7 @@ private fun SpaceRows(
     dark: Boolean,
     folded: MutableList<String>,
     skipGrouped: Boolean,
+    includeTail: Boolean = true,
     overview: Pair<Boolean, () -> Unit>?,
     /// A sidebar: this computer's Server Status, a row under the
     /// overview's while it is connected and the page is not turned off.
@@ -1193,7 +1283,10 @@ private fun SpaceRows(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { SectionTitle(tr("workspaces")) }
                 Box(
-                    Modifier.size(36.dp).clip(CircleShape).clickable { model.sideClick("new-project") },
+                    Modifier.size(36.dp).clip(CircleShape).clickable {
+                        if (!space.current) model.setSpace(space.id)
+                        model.sideClick("new-project")
+                    },
                     contentAlignment = Alignment.Center,
                 ) {
                     DesktopIcon("project-add", size = 18.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1206,9 +1299,9 @@ private fun SpaceRows(
                     ProjectItem(model, space, project, folded, dark, agentsOnly, onOpen, reorder) { thread -> onRow(host, model, space, project, thread) }
                 }
             }
-            TailRows(model, agentsOnly, onOpen)
+            if (includeTail) TailRows(model, agentsOnly, onOpen)
 
-            val windows = (model.sidebar?.rows ?: emptyList()).filterIsInstance<SideRow.Window>()
+            val windows = if (includeTail) model.sidebar?.rows.orEmpty().filterIsInstance<SideRow.Window>() else emptyList()
             val none = space.projects.none { listedHere(it) } && (if (agentsOnly) windows.none { it.agent } else windows.isEmpty())
             // Only when the groups do list one of them: with the eye on, a
             // repository's projects without agents are in neither place.
@@ -1260,7 +1353,7 @@ private fun ProjectItem(
     reorder: Reorder? = null,
     onThread: (ThreadRow) -> Unit,
 ) {
-    val key = "project:" + project.id
+    val key = projectKey(model, project.id)
     val isFolded = key in folded
     var menu by remember(project.id) { mutableStateOf(false) }
     val group = "p:" + space.id
