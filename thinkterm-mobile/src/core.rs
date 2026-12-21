@@ -30,7 +30,7 @@ use thinkterm_agent_chat::view::{Chat as ChatModel, PendingSends, ViewChange};
 use thinkterm_agent_chat::{Choice as ChatChoice, Op as ChatOp};
 use thinkterm_render::pipeline::GpuTexture;
 use thinkterm_web::app::{build_session, grid_for, App, PaneCell, Setup};
-use thinkterm_web::attach::{answered_within, attach, Attached, ProtocolMismatch};
+use thinkterm_web::attach::{answered_within, attach, Attached, ProtocolMismatch, Unanswered};
 use thinkterm_web::glyphs::GlyphCache;
 use thinkterm_web::gpu::Gpu;
 use thinkterm_web::host::AppHost;
@@ -61,6 +61,11 @@ const VIEWS_EVERY: Duration = Duration::from_millis(16);
 const MOBILE_ATLAS_SIDE: u32 = 1024;
 const TERMINAL_LAYOUT_EVERY: Duration = Duration::from_secs(5);
 const LIST_LAYOUT_EVERY: Duration = Duration::from_secs(30);
+/// While a session is on show, give an idle pane two seconds to answer
+/// before its last confirmation expires. Keep the longer allowance for
+/// actually dropping a connection.
+const CHECK_PANE_AFTER: Duration = Duration::from_secs(3);
+const READY_FOR: Duration = Duration::from_secs(5);
 /// A dial that failed before its connection was up is made again by
 /// itself: first after this long, the wait doubling to `REDIAL_MOST`, for
 /// `REDIAL_TRIES` tries (some minutes); then once the phone comes back to
@@ -680,6 +685,51 @@ enum Conn {
     Disconnected(String),
 }
 
+#[derive(Default)]
+struct ConnectionCheck {
+    since: Option<Instant>,
+    next: Option<Instant>,
+    ready: bool,
+}
+
+impl ConnectionCheck {
+    /// Prefer the terminal's own traffic. Only an idle connection needs
+    /// an extra read, and only one can be outstanding.
+    fn terminal(&mut self, now: Instant, link: &SshLink, pane: usize, limit_ms: f64) -> Result<bool, Unanswered> {
+        let since = *self.since.get_or_insert(now);
+        let answer = link.terminal_answer();
+        let mut valid = answer.filter(|(_, ok)| *ok).map(|(at, _)| at + READY_FOR);
+        let timeout = Duration::from_millis(limit_ms as u64);
+        let mut waiting = link.terminal_deadline(since, timeout);
+        let probe = answer.map_or(now, |(at, _)| at + CHECK_PANE_AFTER);
+        if waiting.is_none() && now >= probe {
+            link.check_pane(pane);
+            waiting = Some((now, now + timeout));
+        }
+        let next = if let Some((sent, limit)) = waiting {
+            // An unanswered thread switch or keystroke takes precedence
+            // over other replies. Do not charge a suspended app for time
+            // away, or abandon a large response still coming in.
+            valid = valid.map(|until| until.min(sent + READY_FOR));
+            if now >= limit {
+                return Err(Unanswered { what: "the terminal request", limit_ms });
+            }
+            limit
+        } else {
+            probe
+        };
+        let fresh = valid.filter(|until| *until > now);
+        self.next = Some(fresh.map_or(next, |until| until.min(next)));
+        Ok(fresh.is_some())
+    }
+}
+
+struct PendingSubmission {
+    request: String,
+    sent: Instant,
+    probed: bool,
+}
+
 struct State {
     cmd_tx: Sender<Cmd>,
     /// Screen geometry for a host listed before its terminal is opened.
@@ -691,6 +741,7 @@ struct State {
     app: Option<Rc<MobileApp>>,
     /// The App's connection was down when last told (`report_link`).
     link_down: bool,
+    check: ConnectionCheck,
     /// The other address of the host's the connection went through, as
     /// last told the shell (`set_via`).
     via: Option<String>,
@@ -773,7 +824,9 @@ struct State {
     /// Openings of a chat's channel so far: each is numbered, and only the
     /// latest one's lines count.
     chat_openings: u64,
-    pending_submission: Option<String>,
+    /// Until the bridge acknowledges this request, the editor cannot
+    /// submit again. A slow agent reply has no bearing on this receipt.
+    pending_submission: Option<PendingSubmission>,
     /// Chats left a while ago, newest last.
     chats_kept: Vec<KeptChat>,
     pending_sends: PendingChats,
@@ -897,6 +950,7 @@ pub fn run(
             state.poll_idle_gpu();
             state.poll_layout_if_due();
             state.pool.run_until_stalled();
+            state.check_session(Instant::now());
             state.report_link();
             state.report_agents();
             state.report_notices();
@@ -935,6 +989,7 @@ impl State {
             gpu_poll_at: None,
             app: None,
             link_down: false,
+            check: ConnectionCheck::default(),
             via: None,
             quic: false,
             target: None,
@@ -1027,6 +1082,9 @@ impl State {
             wait = wait.min(due.saturating_duration_since(now));
         }
         if let Some(due) = self.next_layout_poll() {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        if let Some(due) = self.check.next {
             wait = wait.min(due.saturating_duration_since(now));
         }
         if let Some(due) = self.monitor.deadline() {
@@ -1155,6 +1213,52 @@ impl State {
             };
         }
         self.views_dirty.set(true);
+    }
+
+    /// A green dot needs a recent answer from the mux and, for an open
+    /// chat, its bridge. Keep the last listing available while checking.
+    fn check_session(&mut self, now: Instant) {
+        self.check.next = None;
+        let chat_ready = self.chat.as_ref().is_some_and(|chat| {
+            chat.model.history_ready() && self.chat_accepts(chat.model.binding())
+        });
+        let mut ready = match (&self.app, &self.link) {
+            (Some(app), Some(link))
+                if (self.platform.shown() || self.views_listed)
+                    && self.conn == Conn::Ready && app.connected() && link.is_open() =>
+            {
+                match self.check.terminal(now, link, app.focused_pane(), self.answer_limit_ms) {
+                    Ok(fresh) => fresh && (self.chat.is_none() || chat_ready),
+                    Err(err) => {
+                        app.on_close(err.to_string());
+                        link.shutdown_unanswered();
+                        false
+                    }
+                }
+            }
+            _ => {
+                self.check.since = None;
+                false
+            }
+        };
+        if let (Some(submission), Some(next)) = (&mut self.pending_submission, &mut self.check.next) {
+            let until = submission.sent + READY_FOR;
+            if now < until {
+                *next = (*next).min(until);
+            } else {
+                // SSH may have stopped carrying chat while QUIC still
+                // answers. Check once, without resending the message.
+                if !submission.probed {
+                    submission.probed = true;
+                    self.probe_session();
+                }
+                ready = false;
+            }
+        }
+        if ready != self.check.ready {
+            self.check.ready = ready;
+            self.notify.on_published("ready".into(), ready.to_string());
+        }
     }
 
     /// The App's connection went down -- redialing by itself, or left for
@@ -1495,8 +1599,8 @@ impl State {
 
     /// The host's answer to the submission waiting on it: taken or refused.
     fn end_submission(&mut self, accepted: bool) {
-        if let Some(request) = self.pending_submission.take() {
-            self.publish_submission(&request, accepted);
+        if let Some(submission) = self.pending_submission.take() {
+            self.publish_submission(&submission.request, accepted);
         }
     }
 
@@ -1507,8 +1611,8 @@ impl State {
     /// ones that may have been sent (`maybe_sent`), not to be sent twice
     /// unawares.
     fn end_submission_unanswered(&mut self) {
-        if let Some(request) = self.pending_submission.take() {
-            let result = serde_json::json!({"request": request, "accepted": false, "maybe_sent": true});
+        if let Some(submission) = self.pending_submission.take() {
+            let result = serde_json::json!({"request": submission.request, "accepted": false, "maybe_sent": true});
             self.notify.on_published("chat_submission".into(), result.to_string());
         }
     }
@@ -1563,7 +1667,7 @@ impl State {
         // Keep the editor's draft until the host confirms this exact request.
         let row = chat.model.sending(&text, &attachments);
         if self.chat_op_with_request(ChatOp::Send { text, attachments }, Some(&request)) {
-            self.pending_submission = Some(request);
+            self.pending_submission = Some(PendingSubmission { request, sent: Instant::now(), probed: false });
             self.chat.as_mut().unwrap().model.sent_as(row);
         } else {
             self.publish_submission(&request, false);
@@ -1618,7 +1722,7 @@ impl State {
                         self.chat_connect();
                     }
                 }
-                self.probe_for_chat();
+                self.probe_session();
             }
             ChatCmd::Snapshot(subscription) => {
                 if !self.chat.as_ref().is_some_and(|chat| chat.subscription == Some(subscription)) {
@@ -1690,7 +1794,7 @@ impl State {
             ChatCmd::Retry => {
                 self.chat_redial_reset();
                 self.chat_connect();
-                self.probe_for_chat();
+                self.probe_session();
             }
             ChatCmd::Toggle(row) => {
                 if let Some(chat) = self.chat.as_mut() {
@@ -1882,7 +1986,7 @@ impl State {
             return;
         }
         self.chat_connect();
-        self.probe_for_chat();
+        self.probe_session();
         self.publish_chat();
     }
 
@@ -2017,12 +2121,9 @@ impl State {
         }
     }
 
-    /// See whether the connection a chat opens on still carries: after the
-    /// phone was away (in the background, on another network) it may be
-    /// gone without having said so, and the chat's channel would wait on it
-    /// in vain. A dead one is found in seconds and dialled again, and the
-    /// chat opens again after the new connection identifies its server.
-    fn probe_for_chat(&self) {
+    /// A tap on a thread or chat should not wait for transport keepalives
+    /// to discover a dead path. Only mux answers can confirm readiness.
+    fn probe_session(&self) {
         if let Some(link) = &self.link {
             link.probe();
         }
@@ -2432,6 +2533,7 @@ impl State {
                     self.redial_at = Some(Instant::now());
                 }
                 if let Some(link) = &self.link {
+                    link.recheck_terminal();
                     link.probe();
                 }
                 if let Some(app) = self.app.clone() {
@@ -2466,6 +2568,9 @@ impl State {
             }
             Cmd::SideClick { kind, id, flag } => {
                 if let Some(app) = self.app.clone() {
+                    if kind == "thread" {
+                        self.probe_session();
+                    }
                     match thinkterm_web::commands::side_click(&kind, id, flag) {
                         Some(click) => app.on_side_click(click),
                         None => self
@@ -3295,6 +3400,9 @@ impl State {
             Net::Connected { .. } | Net::Via(_) | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
             // The session beside QUIC signed in to again: the server status
             // page's runs that failed with the one before open on it.
+            Net::Window { upload } => {
+                if !earlier { link.window_moved(upload, Instant::now()); }
+            }
             Net::Via(via) => {
                 self.set_via(via);
                 self.monitor.side_back(&link, &*self.notify);
@@ -3338,7 +3446,9 @@ impl State {
                 if let Some(chat) = self.chat.as_mut().filter(|chat| chat.generation == generation) {
                     if let Ok(event) = serde_json::from_str::<thinkterm_agent_chat::Ev>(&line) {
                         if let thinkterm_agent_chat::Ev::Submission { request, accepted } = &event {
-                            if self.pending_submission.as_ref() == Some(request) { self.end_submission(*accepted); }
+                            if self.pending_submission.as_ref().is_some_and(|s| s.request == *request) {
+                                self.end_submission(*accepted);
+                            }
                             return;
                         }
                         let rebound = match &event {
@@ -3404,7 +3514,7 @@ impl State {
                     // A channel that never opened is most often a connection
                     // gone quiet: looked at, and dialled again if it is.
                     if reason.contains("timed out") {
-                        self.probe_for_chat();
+                        self.probe_session();
                     }
                 } else if let Some(kept) = self.chats_kept.iter_mut().find(|kept| kept.channel.is_some_and(|(open, _)| open == generation)) {
                     // A chat left lost its channel: opened again, it opens
@@ -3438,7 +3548,10 @@ impl State {
                     }
                 }
             }
-            Net::Uploaded { id, result } => self.upload_ended(id, result),
+            Net::Uploaded { id, result } => {
+                if !earlier { link.upload_ended(result.is_ok()); }
+                self.upload_ended(id, result);
+            }
             Net::Closed(reason) => {
                 // Its own uploads: one on a dial given up on before it ends
                 // with that dial, which may yet get it there. Every one
@@ -4574,7 +4687,7 @@ mod tests {
             deliver(state, serial, generation, Ev::Binding { id: "session".into(), session_key: Some("session".into()) });
             deliver(state, serial, generation, Ev::Hello { protocol: 3, agent: "soul".into(), title: None, guessed: false });
             state.handle(Cmd::ChatSubmit { request: id.into(), subscription: 1, binding: Some("session".into()), text: id.into(), attachments: vec![] });
-            assert_eq!(state.pending_submission.as_deref(), Some(id));
+            assert_eq!(state.pending_submission.as_ref().map(|s| s.request.as_str()), Some(id));
             (serial, generation)
         };
         let receipts = || publications.try_iter().filter(|(key, _)| key == "chat_submission")
@@ -5601,11 +5714,228 @@ mod tests {
 
     /// The next request the link sent: its serial and what it asked.
     fn asked_on(wire: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>) -> (u64, Pdu) {
-        let Ok(crate::ssh::Out::Bytes(bytes)) = wire.try_recv() else {
+        let Ok(crate::ssh::Out::Bytes(bytes, _)) = wire.try_recv() else {
             panic!("expected a request on the wire")
         };
         let decoded = Pdu::decode(bytes.as_slice()).unwrap();
         (decoded.serial, decoded.pdu)
+    }
+
+    fn answer_dimensions(link: &SshLink, serial: u64, pane_id: usize) {
+        let mut bytes = vec![];
+        Pdu::GetPaneRenderableDimensionsResponse(codec::GetPaneRenderableDimensionsResponse {
+            pane_id,
+            cursor_position: Default::default(),
+            dimensions: Default::default(),
+        })
+        .encode(&mut bytes, serial)
+        .unwrap();
+        link.feed(&bytes).unwrap();
+    }
+
+    #[test]
+    fn an_idle_session_needs_a_recent_mux_answer_on_this_dial() {
+        let (link, mut wire) = crate::link::test_link_open();
+        let mut check = ConnectionCheck::default();
+        let ready = |check: &mut ConnectionCheck, now| check.terminal(now, &link, 7, 15_000.0).unwrap();
+        assert!(!ready(&mut check, Instant::now()));
+        let (first, asked) = asked_on(&mut wire);
+        assert!(matches!(asked, Pdu::GetPaneRenderableDimensions(r) if r.pane_id == 7));
+        answer_dimensions(&link, first, 7);
+        let at = link.terminal_answer().unwrap().0;
+        assert!(ready(&mut check, at));
+        assert_eq!(check.next, Some(at + CHECK_PANE_AFTER));
+        assert!(wire.try_recv().is_err());
+        assert!(ready(&mut check, at + CHECK_PANE_AFTER));
+        let (second, _) = asked_on(&mut wire);
+        assert!(ready(&mut check, at + Duration::from_millis(4999)));
+        assert!(!ready(&mut check, at + Duration::from_secs(5)));
+        assert!(wire.try_recv().is_err(), "only one check at a time");
+        assert!(link.is_open(), "a slow reply can still arrive");
+        answer_dimensions(&link, second, 7);
+        assert!(ready(&mut check, Instant::now()));
+
+        link.recheck_terminal();
+        assert!(!ready(&mut check, Instant::now()));
+        let (before, _) = asked_on(&mut wire);
+        let (_, mut later) = crate::link::test_dial(&link);
+        link.opened(false);
+        assert!(!ready(&mut check, Instant::now()));
+        let (after, _) = asked_on(&mut later);
+        answer_dimensions(&link, before, 7);
+        assert!(!ready(&mut check, Instant::now()), "last dial's reply");
+        answer_dimensions(&link, after, 7);
+        assert!(ready(&mut check, Instant::now()));
+    }
+
+    #[test]
+    fn a_different_pane_or_a_sidebar_refresh_cannot_confirm_the_terminal() {
+        use thinkterm_session::host::PduLink;
+        let (link, mut wire) = crate::link::test_link_open();
+        let mut check = ConnectionCheck::default();
+        link.check_pane(7);
+        let (serial, _) = asked_on(&mut wire);
+        answer_dimensions(&link, serial, 8);
+        assert!(matches!(link.terminal_answer(), Some((_, false))));
+        let _tree = link.request(Pdu::GetThinkTermTree(codec::GetThinkTermTree {}));
+        let (serial, asked) = asked_on(&mut wire);
+        let mut bytes = vec![];
+        threads_answer(&asked).unwrap().encode(&mut bytes, serial).unwrap();
+        link.feed(&bytes).unwrap();
+        assert!(!check.terminal(Instant::now(), &link, 7, 15_000.0).unwrap());
+        assert!(link.terminal_wait().is_none());
+    }
+
+    #[test]
+    fn pings_and_other_replies_do_not_clear_a_stuck_thread_listing() {
+        use thinkterm_session::host::PduLink;
+        let (link, mut wire) = crate::link::test_link_open();
+        let mut check = ConnectionCheck::default();
+        let _listing = link.request(Pdu::ListPanes(codec::ListPanes {}));
+        let (_, asked) = asked_on(&mut wire);
+        assert!(matches!(asked, Pdu::ListPanes(_)));
+        let at = link.terminal_wait().unwrap();
+        assert!(!check.terminal(at, &link, 7, 15_000.0).unwrap());
+        assert!(wire.try_recv().is_err(), "the listing already checks the mux");
+
+        link.check_pane(7);
+        let (other, _) = asked_on(&mut wire);
+        answer_dimensions(&link, other, 7);
+        let mut ping = Vec::new();
+        Pdu::Ping(codec::Ping {}).encode(&mut ping, 0).unwrap();
+        link.feed(&ping).unwrap();
+        assert!(matches!(asked_on(&mut wire), (0, Pdu::Pong(_))));
+        assert_eq!(link.terminal_wait(), Some(at));
+        assert!(!check.terminal(at + READY_FOR, &link, 7, 15_000.0).unwrap());
+        assert!(check.terminal(at + Duration::from_secs(15), &link, 7, 15_000.0).is_err());
+    }
+
+    #[test]
+    fn a_stalled_keystroke_is_never_replayed_by_the_check() {
+        use thinkterm_session::host::PduLink;
+        let (link, mut wire) = crate::link::test_link_open();
+        let mut check = ConnectionCheck::default();
+        let _input = link.request(Pdu::WriteToPane(codec::WriteToPane { pane_id: 7, data: vec![b'x'] }));
+        let (serial, _) = asked_on(&mut wire);
+        let sent = link.terminal_wait().unwrap();
+        assert!(!check.terminal(sent, &link, 7, 15_000.0).unwrap());
+        // A later answer comes in while input is still waiting.
+        link.check_pane(7);
+        let (other, _) = asked_on(&mut wire);
+        answer_dimensions(&link, other, 7);
+        assert!(!check.terminal(sent + READY_FOR, &link, 7, 15_000.0).unwrap());
+        assert!(wire.try_recv().is_err());
+        let mut bytes = vec![];
+        Pdu::UnitResponse(codec::UnitResponse {}).encode(&mut bytes, serial).unwrap();
+        link.feed(&bytes).unwrap();
+        assert!(check.terminal(Instant::now(), &link, 7, 15_000.0).unwrap());
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[test]
+    fn terminal_writes_have_separate_queue_and_reply_deadlines() {
+        use crate::ssh::Out;
+        use thinkterm_session::host::PduLink;
+        for quic in [false, true] {
+            let (link, mut wire) = crate::link::test_link_open();
+            link.opened(quic);
+            let mut check = ConnectionCheck::default();
+            link.check_pane(7);
+            let (first, _) = asked_on(&mut wire);
+            answer_dimensions(&link, first, 7);
+            let _paste = link.request(Pdu::SendPaste(codec::SendPaste { pane_id: 7, data: "example".repeat(4096) }));
+            let start = link.terminal_wait().unwrap();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            assert!(check.terminal(start, &link, 7, 15_000.0).unwrap());
+            let Ok(Out::Bytes(bytes, paste)) = wire.try_recv() else { panic!("no paste") };
+            let serial = Pdu::decode(bytes.as_slice()).unwrap().serial;
+            link.check_pane(8);
+            let Ok(Out::Bytes(_, next)) = wire.try_recv() else { panic!("no request") };
+            paste.advanced(at(4), false);
+            assert!(!check.terminal(at(5), &link, 7, 15_000.0).unwrap());
+            paste.advanced(at(17), false);
+            assert!(!check.terminal(at(19), &link, 7, 15_000.0).unwrap());
+            assert_eq!(check.next, Some(at(32)));
+            paste.advanced(at(21), true);
+            next.advanced(at(25), true);
+            assert!(!check.terminal(at(35), &link, 7, 15_000.0).unwrap());
+            assert_eq!(check.next, Some(at(36)), "later writes cannot hide a missing reply");
+            let mut reply = vec![];
+            Pdu::UnitResponse(codec::UnitResponse {}).encode(&mut reply, serial).unwrap();
+            link.feed(&reply).unwrap();
+            assert!(!check.terminal(at(36), &link, 7, 15_000.0).unwrap());
+            assert!(check.terminal(at(40), &link, 7, 15_000.0).is_err());
+            assert!(wire.is_empty(), "never resend the paste");
+        }
+    }
+
+    #[test]
+    fn only_a_shared_ssh_upload_can_delay_the_terminal() {
+        for quic in [false, true] {
+            let (link, _wire) = crate::link::test_link_open();
+            link.opened(quic);
+            let mut check = ConnectionCheck::default();
+            link.upload(1, "example".into(), "example".into()).unwrap();
+            link.check_pane(7);
+            let start = link.terminal_wait().unwrap();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            assert!(!check.terminal(start, &link, 7, 15_000.0).unwrap());
+            if quic {
+                link.window_moved(true, at(14));
+                assert!(check.terminal(at(15), &link, 7, 15_000.0).is_err());
+            } else {
+                assert!(!check.terminal(at(15), &link, 7, 15_000.0).unwrap());
+                link.window_moved(true, at(21));
+                assert!(!check.terminal(at(38), &link, 7, 15_000.0).unwrap());
+                assert!(check.terminal(at(51), &link, 7, 15_000.0).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_behind_a_slow_response_keeps_its_progress_when_the_buffer_drains() {
+        let (link, mut wire) = crate::link::test_link_open();
+        let mut check = ConnectionCheck::default();
+        link.check_pane(7);
+        let (first, _) = asked_on(&mut wire);
+        link.check_pane(8);
+        let (second, _) = asked_on(&mut wire);
+        let start = link.terminal_wait().unwrap();
+        check.terminal(start, &link, 7, 15_000.0).unwrap();
+        let mut bytes = vec![];
+        Pdu::GetPaneRenderableDimensionsResponse(codec::GetPaneRenderableDimensionsResponse {
+            pane_id: 7, cursor_position: Default::default(), dimensions: Default::default(),
+        }).encode(&mut bytes, first).unwrap();
+        link.feed(&bytes[..bytes.len() - 1]).unwrap();
+        let progress = link.partial_at().unwrap();
+        link.feed(&bytes[bytes.len() - 1..]).unwrap();
+        let due = link.terminal_wait().unwrap() + Duration::from_secs(15);
+        assert!(!check.terminal(due, &link, 7, 15_000.0).unwrap());
+        assert!(check.next.unwrap() >= progress + Duration::from_secs(15));
+        answer_dimensions(&link, second, 8);
+        assert!(check.terminal(Instant::now(), &link, 8, 15_000.0).unwrap());
+    }
+
+    #[test]
+    fn a_partial_answer_extends_the_drop_deadline_but_cannot_turn_the_dot_green() {
+        let (link, mut wire) = crate::link::test_link_open();
+        let mut check = ConnectionCheck::default();
+        let mut bytes = Vec::new();
+        link.check_pane(7);
+        let (serial, _) = asked_on(&mut wire);
+        Pdu::GetPaneRenderableDimensionsResponse(codec::GetPaneRenderableDimensionsResponse {
+            pane_id: 7,
+            cursor_position: Default::default(),
+            dimensions: Default::default(),
+        }).encode(&mut bytes, serial).unwrap();
+        let start = link.terminal_wait().unwrap();
+        check.terminal(start, &link, 7, 15_000.0).unwrap();
+        link.feed(&bytes[..bytes.len() - 1]).unwrap();
+        let partial = link.partial_at().unwrap();
+        assert!(!check.terminal(start + Duration::from_secs(15), &link, 7, 15_000.0).unwrap());
+        assert_eq!(check.next, Some(partial + Duration::from_secs(15)));
+        link.feed(&bytes[bytes.len() - 1..]).unwrap();
+        assert!(check.terminal(Instant::now(), &link, 7, 15_000.0).unwrap());
     }
 
     /// The server's version, asked for on `link` and given `limit_ms` to
@@ -6009,6 +6339,10 @@ mod tests {
         let mut reply = attached();
         reply.dims.cols = 80;
         reply.dims.viewport_rows = 24;
+        // Include the pane acknowledgement the real handshake receives.
+        link.check_pane(reply.pane_id);
+        let (serial, _) = asked_on(&mut wire);
+        answer_dimensions(&link, serial, reply.pane_id);
         state.on_attached(state.link_serial, Ok(reply));
         assert_eq!(state.conn, Conn::Ready);
         let mut threads_asked = false;
@@ -6017,7 +6351,7 @@ mod tests {
             state.pool.run_until_stalled();
             let mut fed = false;
             while let Ok(out) = wire.try_recv() {
-                let crate::ssh::Out::Bytes(bytes) = out else {
+                let crate::ssh::Out::Bytes(bytes, _) = out else {
                     panic!("let go of on attaching")
                 };
                 let asked = Pdu::decode(bytes.as_slice()).unwrap();
@@ -6079,7 +6413,7 @@ mod tests {
         claim_asked(&mut wire);
         let last = loop {
             match wire.try_recv() {
-                Ok(crate::ssh::Out::Bytes(_)) => continue,
+                Ok(crate::ssh::Out::Bytes(..)) => continue,
                 Ok(last) => break last,
                 Err(_) => {}
             }
@@ -6150,6 +6484,148 @@ mod tests {
         }
         assert!(link.is_open());
         assert!(state.app.as_ref().unwrap().connected());
+    }
+
+    /// The initial thread list answered; the next ListPanes never did.
+    /// A stream of pings does not mean this terminal can be used.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn the_dot_expires_before_the_unanswered_terminal_is_redialled() {
+        let (mut state, link, mut wire) = attached_while_another_device_holds_it(15_000.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(tx) });
+        let now = Instant::now();
+        state.check_session(now);
+        assert!(state.check.ready);
+        let mut ping = Vec::new();
+        Pdu::Ping(codec::Ping {}).encode(&mut ping, 0).unwrap();
+        for sec in 1..=15 {
+            link.feed(&ping).unwrap();
+            assert!(matches!(asked_on(&mut wire), (0, Pdu::Pong(_))));
+            state.check_session(now + Duration::from_secs(sec));
+            state.report_link();
+            assert_eq!(state.check.ready, sec < 5);
+            assert_eq!(state.link_down, sec == 15);
+        }
+        assert!(!link.is_open());
+        assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Unanswered)));
+        let events: Vec<_> = rx.try_iter().filter(|(k, _)| k == "ready" || k == "link").collect();
+        assert_eq!(events, vec![
+            ("ready".into(), "true".into()),
+            ("ready".into(), "false".into()),
+            ("link".into(), "down".into()),
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn the_visible_chat_needs_history_but_a_lost_chat_does_not_drop_the_terminal() {
+        use thinkterm_agent_chat::Ev;
+        let (mut state, link, _wire) = attached_while_another_device_holds_it(15_000.0);
+        link.lease_mut().server_id = Some("server-a".into());
+        let now = Instant::now();
+        state.check_session(now);
+        assert!(state.check.ready);
+        state.chat_cmd(ChatCmd::Open { pane: 1, agent: "pi".into(), subscription: Some(1) });
+        state.check_session(now);
+        assert!(!state.check.ready);
+        let generation = state.chat.as_ref().unwrap().generation;
+        let deliver = |state: &mut State, event: Ev| {
+            let line = serde_json::to_string(&event).unwrap();
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line });
+            state.check_session(now);
+        };
+        deliver(&mut state, Ev::Hello { protocol: 3, agent: "pi".into(), title: None, guessed: false });
+        assert!(!state.check.ready);
+        deliver(&mut state, Ev::History { reset: true, items: vec![], more: false });
+        assert!(state.check.ready);
+        state.chat_ended(false, "channel closed");
+        state.check_session(now);
+        assert!(!state.check.ready && link.is_open());
+        state.chat_cmd(ChatCmd::Close);
+        state.check_session(now);
+        assert!(state.check.ready);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_stalled_chat_receipt_cannot_hide_behind_a_responsive_terminal() {
+        check_receipt_probe(false);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_stalled_chat_receipt_is_probed_even_if_the_terminal_went_quiet_first() {
+        check_receipt_probe(true);
+    }
+
+    fn check_receipt_probe(quiet: bool) {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::Ev;
+        let (mut state, link, mut wire) = attached_while_another_device_holds_it(15_000.0);
+        link.lease_mut().server_id = Some("server-a".into());
+        state.chat_cmd(ChatCmd::Open { pane: 1, agent: "soul".into(), subscription: Some(1) });
+        let generation = state.chat.as_ref().unwrap().generation;
+        let deliver = |state: &mut State, event: Ev| {
+            let line = serde_json::to_string(&event).unwrap();
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line });
+        };
+        deliver(&mut state, Ev::Binding { id: "session".into(), session_key: Some("session".into()) });
+        deliver(&mut state, Ev::Hello { protocol: 3, agent: "soul".into(), title: None, guessed: false });
+        deliver(&mut state, Ev::History { reset: true, items: vec![], more: false });
+        state.chat_submit("one".into(), 1, Some("session".into()), "test".into(), vec![]);
+        let now = Instant::now();
+        let due = now + Duration::from_millis(1);
+        state.pending_submission.as_mut().unwrap().sent = due - READY_FOR;
+        state.check_session(now);
+        assert!(state.check.ready);
+        assert_eq!(state.check.next, Some(due));
+        let sent = std::iter::from_fn(|| wire.try_recv().ok()).filter(|m| matches!(m, Out::ChatLine { .. }));
+        assert_eq!(sent.count(), 1);
+        let check = if quiet {
+            link.recheck_terminal();
+            state.check_session(now);
+            assert!(!state.check.ready);
+            // The first listing may already have left a request pending.
+            if wire.is_empty() { link.check_pane(1); }
+            Some(asked_on(&mut wire))
+        } else {
+            None
+        };
+        state.check_session(due);
+        assert!(!state.check.ready && link.is_open());
+        assert!(matches!(wire.try_recv(), Ok(Out::Probe)));
+        if let Some((serial, Pdu::GetPaneRenderableDimensions(ask))) = check {
+            answer_dimensions(&link, serial, ask.pane_id);
+        }
+        deliver(&mut state, Ev::Submission { request: "old".into(), accepted: true });
+        state.check_session(due);
+        assert!(!state.check.ready);
+        assert!(wire.try_recv().is_err(), "no second probe or automatic resend");
+        deliver(&mut state, Ev::Submission { request: "one".into(), accepted: true });
+        state.check_session(due);
+        assert!(state.check.ready);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn hidden_time_cannot_expire_a_session_and_opening_a_thread_probes_it() {
+        let (mut state, link, mut wire) = attached_while_another_device_holds_it(15_000.0);
+        let now = Instant::now();
+        state.check_session(now);
+        state.platform.set_shown(false);
+        state.views_listed = false;
+        state.check_session(now);
+        assert!(state.check.next.is_none());
+        let back = now + Duration::from_secs(120);
+        state.check_session(back);
+        assert!(wire.try_recv().is_err());
+        state.views_listed = true;
+        state.check_session(back);
+        assert!(link.is_open() && !state.check.ready);
+        assert_eq!(state.check.next, Some(back + Duration::from_secs(15)));
+        state.handle(Cmd::SideClick { kind: "thread".into(), id: Some("example".into()), flag: None });
+        assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Probe)));
     }
 
     /// A chat open over a connection the App gives up on (here a press
@@ -6266,7 +6742,7 @@ mod tests {
         assert!(link.is_open());
         while let Ok(out) = wire.try_recv() {
             assert!(
-                matches!(out, crate::ssh::Out::Bytes(_)),
+                matches!(out, crate::ssh::Out::Bytes(..)),
                 "the connection stays"
             );
         }

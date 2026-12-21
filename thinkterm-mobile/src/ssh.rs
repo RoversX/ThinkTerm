@@ -21,8 +21,8 @@ use russh::ChannelMsg;
 use futures::FutureExt;
 use std::future::Future;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use thinkterm_quic::diagnostics::failure_kind;
 use thinkterm_tab_icons::WireCatalog;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -99,8 +99,106 @@ impl std::fmt::Debug for JumpParams {
     }
 }
 
+/// The queue is ordered. Until a request has been written, progress on
+/// earlier writes counts for it too. After that, later writes must not
+/// postpone its reply deadline.
+#[derive(Clone, Default)]
+pub(crate) struct Writes(Arc<Mutex<WriteState>>);
+
+#[derive(Default)]
+struct WriteState {
+    last: Option<Instant>,
+    bulk: Option<BulkWrite>,
+}
+
+/// Quinn can accept a whole paste locally before it crosses the wire.
+/// Only watch a large transfer while its own reply is outstanding.
+struct BulkWrite {
+    request: Weak<OnceLock<Instant>>,
+    dial: Weak<thinkterm_quic::Dialed>,
+    counters: (u64, u64),
+    later_writes: u64,
+    checked: Instant,
+    moved: Instant,
+}
+
+impl BulkWrite {
+    fn observe(&mut self, now: Instant, counters: (u64, u64)) {
+        // Connection counters also see subsequent messages, including
+        // replies to mux pings. Those cannot keep a stuck paste alive.
+        let frames = counters.0.saturating_sub(self.counters.0);
+        if frames > self.later_writes && counters.1 > self.counters.1 {
+            self.moved = now;
+        }
+        self.checked = now;
+        self.counters = counters;
+        self.later_writes = 0;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WriteMark {
+    queue: Writes,
+    finished: Option<Arc<OnceLock<Instant>>>,
+}
+
+impl Writes {
+    pub(crate) fn mark(&self, finished: Option<Arc<OnceLock<Instant>>>) -> WriteMark {
+        WriteMark { queue: self.clone(), finished }
+    }
+
+    pub(crate) fn progress(&self, finished: &Arc<OnceLock<Instant>>) -> Option<Instant> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let last = finished.get().copied().or(state.last);
+        if let Some(bulk) = &mut state.bulk {
+            if bulk.request.strong_count() == 0 {
+                state.bulk = None;
+            } else if bulk.request.as_ptr() == Arc::as_ptr(finished) {
+                if bulk.checked.elapsed() >= Duration::from_secs(1) {
+                    if let Some(dial) = bulk.dial.upgrade() {
+                        bulk.observe(Instant::now(), dial.stream_progress());
+                    }
+                }
+                return last.max(Some(bulk.moved));
+            }
+        }
+        last
+    }
+}
+
+impl WriteMark {
+    pub(crate) fn advanced(&self, now: Instant, done: bool) {
+        let mut state = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.last = Some(now);
+        if let Some(bulk) = &mut state.bulk {
+            if bulk.request.strong_count() == 0 {
+                state.bulk = None;
+            } else if self.finished.as_ref().is_none_or(|sent| Arc::as_ptr(sent) != bulk.request.as_ptr()) {
+                bulk.later_writes += 1;
+            }
+        }
+        if done {
+            if let Some(sent) = &self.finished { let _ = sent.set(now); }
+        }
+    }
+
+    fn watch_bulk(&self, dial: &Arc<thinkterm_quic::Dialed>) {
+        let Some(request) = &self.finished else { return };
+        let now = Instant::now();
+        let bulk = BulkWrite {
+            request: Arc::downgrade(request),
+            dial: Arc::downgrade(dial),
+            counters: dial.stream_progress(),
+            later_writes: 0,
+            checked: now,
+            moved: now,
+        };
+        self.queue.0.lock().unwrap_or_else(|e| e.into_inner()).bulk = Some(bulk);
+    }
+}
+
 pub enum Out {
-    Bytes(Vec<u8>),
+    Bytes(Vec<u8>, WriteMark),
     /// A file of this device's to leave on the host, beside the protocol
     /// (`upload`): read as it is sent, never held whole.
     Upload {
@@ -161,6 +259,8 @@ pub enum Net {
     /// after a network change.
     Via(Option<String>),
     Data(Vec<u8>),
+    /// SSH accepted more data, on the mux channel or an upload beside it.
+    Window { upload: bool },
     Stderr(String),
     Exit(u32),
     /// The host's tab icon cards, read beside the protocol, or why not.
@@ -252,6 +352,9 @@ struct Chat {
     /// Which opening of the chat this is: what it says is said under it,
     /// and an opening since makes it old news.
     generation: u64,
+    /// SSH accepted the command. Its bridge must still speak; once it
+    /// does, a quiet agent (including one waiting for a turn) is normal.
+    first_event: Option<tokio::time::Instant>,
     reader: russh::ChannelReadHalf,
     writer: russh::ChannelWriteHalf<client::Msg>,
     /// What came of a line not yet ended.
@@ -265,6 +368,9 @@ struct Chat {
 
 /// Longest line taken from the bridge; a longer one is dropped whole.
 const CHAT_LINE: usize = thinkterm_agent_chat::CHAT_LINE_BYTES;
+/// Agent initialization and thread discovery precede the first
+/// event. Codex alone allows 30 seconds per setup call.
+const CHAT_START: Duration = Duration::from_secs(120);
 /// Of the bridge's stderr this much of the end is kept: enough for clap's
 /// "unrecognized subcommand" over the usage and help lines it prints after.
 const CHAT_ERR_KEPT: usize = 4 << 10;
@@ -276,6 +382,7 @@ impl Chat {
         let (reader, writer) = channel.split();
         Ok(Self {
             generation,
+            first_event: Some(tokio::time::Instant::now() + CHAT_START),
             reader,
             writer,
             partial: Vec::new(),
@@ -295,8 +402,21 @@ impl Chat {
     }
 
     async fn close(self) {
-        let _ = self.writer.eof().await;
-        let _ = self.writer.close().await;
+        finish_ssh(async {
+            let _ = self.writer.eof().await;
+            let _ = self.writer.close().await;
+        }).await;
+    }
+
+    async fn read(&mut self) -> Result<Option<ChannelMsg>, ()> {
+        match self.first_event {
+            Some(until) => tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(until) => Err(()),
+                msg = self.reader.wait() => Ok(msg),
+            },
+            None => Ok(self.reader.wait().await),
+        }
     }
 
     /// Takes in what the channel said: its lines go on as they end; its
@@ -311,6 +431,9 @@ impl Chat {
                     let line: Vec<u8> = self.partial.drain(..=at).collect();
                     let line = String::from_utf8_lossy(&line[..line.len() - 1]).trim_end().to_string();
                     if !line.is_empty() {
+                        if self.first_event.is_some() && serde_json::from_str::<thinkterm_agent_chat::Ev>(&line).is_ok() {
+                            self.first_event = None;
+                        }
                         deliver(Net::ChatLine {
                             generation: self.generation,
                             line,
@@ -402,11 +525,11 @@ fn chat_by_login_shell(pane: u32) -> String {
 
 /// The next message of any open chat, and which one it is; never while
 /// none is open.
-async fn chat_wait(chats: &mut [Chat]) -> (usize, Option<ChannelMsg>) {
+async fn chat_wait(chats: &mut [Chat]) -> (usize, Result<Option<ChannelMsg>, ()>) {
     if chats.is_empty() {
         return std::future::pending().await;
     }
-    let waits = chats.iter_mut().map(|chat| Box::pin(chat.reader.wait()));
+    let waits = chats.iter_mut().map(|chat| Box::pin(chat.read()));
     let (msg, at, _) = futures::future::select_all(waits).await;
     (at, msg)
 }
@@ -459,6 +582,16 @@ async fn run_chat(
                 }
             },
             (at, msg) = chat_wait(&mut chats) => {
+                let Ok(msg) = msg else {
+                    let chat = chats.remove(at);
+                    deliver(Net::ChatEnded {
+                        generation: chat.generation,
+                        missing: false,
+                        reason: TimedOut("waiting for the chat to start").to_string(),
+                    });
+                    chat.close().await;
+                    continue;
+                };
                 if let Some(ended) = chats[at].take(msg, deliver) {
                     chats.remove(at);
                     deliver(ended);
@@ -1000,6 +1133,13 @@ const LET_GO_WRITE: Duration = Duration::from_secs(2);
 /// How often a write's wait looks at whether the core let go.
 const LET_GO_LOOK: Duration = Duration::from_millis(100);
 
+/// EOF, close and disconnect go through the same bounded SSH queue as
+/// data. Once the writer has finished or given up, a full queue must
+/// not keep the old network thread alive just to send its goodbye.
+async fn finish_ssh(notify: impl Future) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), notify).await;
+}
+
 /// Comes `LET_GO_WRITE` after the core let go of the connection -- its
 /// last word sent and its sender dropped (`SshLink::let_go`) -- however
 /// much of what it asked is still queued. A write waits for the remote's
@@ -1032,7 +1172,7 @@ fn let_go_unanswered(orders: &mut UnboundedReceiver<Out>) -> bool {
 /// window, half the window at a time (a megabyte, for OpenSSH): long
 /// enough for the first such step of three uploads started together on a
 /// line of a megabit a second, and no longer, for a connection that died.
-const UPLOAD_STILL: Duration = Duration::from_secs(30);
+pub(crate) const UPLOAD_STILL: Duration = Duration::from_secs(30);
 
 /// How many uploads go at once; the rest wait their turn. Each is a
 /// channel of the session's, and a host allows only so many (OpenSSH's
@@ -2396,17 +2536,27 @@ async fn carry<'a>(
                 let mut stuck = false;
                 while let Some(out) = out_rx.recv().await {
                     match out {
-                        Out::Bytes(bytes) => {
+                        Out::Bytes(bytes, mark) => {
+                            let write = async {
+                                let mut left = &bytes[..];
+                                while !left.is_empty() {
+                                    let n = left.len().min(UPLOAD_CHUNK);
+                                    writer.data(&left[..n]).await.context("writing to the channel")?;
+                                    left = &left[n..];
+                                    mark.advanced(Instant::now(), left.is_empty());
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            };
                             let wrote = tokio::select! {
                                 biased;
-                                wrote = writer.data(&bytes[..]) => Some(wrote),
+                                wrote = write => Some(wrote),
                                 () = let_go_of(&out_rx) => None,
                             };
                             let Some(wrote) = wrote else {
                                 (unanswered, stuck) = (let_go_unanswered(&mut out_rx), true);
                                 break;
                             };
-                            wrote.context("writing to the channel")?;
+                            wrote?;
                             #[cfg(target_os = "ios")]
                             crate::performance::record(&crate::performance::MUX_TX, bytes.len() as u64);
                         }
@@ -2421,8 +2571,10 @@ async fn carry<'a>(
                     }
                 }
                 if !stuck {
-                    let _ = writer.eof().await;
-                    let _ = writer.close().await;
+                    finish_ssh(async {
+                        let _ = writer.eof().await;
+                        let _ = writer.close().await;
+                    }).await;
                 }
                 Ok::<bool, anyhow::Error>(unanswered)
             })
@@ -2431,7 +2583,7 @@ async fn carry<'a>(
             let crate::quic::Carried { stream, dialed, target, began, .. } = carried;
             let (reader, mut writer) = futures::AsyncReadExt::split(stream);
             quic_in = Some(reader);
-            let probing = dialed.clone();
+            let probing = Arc::new(dialed.clone());
             quic = Some((dialed, target, began));
             let mut ping = Vec::new();
             codec::Pdu::Ping(codec::Ping {}).encode(&mut ping, 0).context("encoding a ping")?;
@@ -2443,10 +2595,21 @@ async fn carry<'a>(
                 let mut stuck = false;
                 while let Some(out) = out_rx.recv().await {
                     let wrote = match out {
-                        Out::Bytes(bytes) => {
+                        Out::Bytes(bytes, mark) => {
+                            if bytes.len() > UPLOAD_CHUNK { mark.watch_bulk(&probing); }
+                            let write = async {
+                                let mut left = &bytes[..];
+                                while !left.is_empty() {
+                                    let n = writer.write(left).await.context("writing over QUIC")?;
+                                    anyhow::ensure!(n > 0, "QUIC stream closed while writing");
+                                    left = &left[n..];
+                                    mark.advanced(Instant::now(), left.is_empty());
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            };
                             let wrote = tokio::select! {
                                 biased;
-                                wrote = writer.write_all(&bytes) => Some(wrote.context("writing over QUIC")),
+                                wrote = write => Some(wrote),
                                 () = let_go_of(&out_rx) => None,
                             };
                             #[cfg(target_os = "ios")]
@@ -2545,7 +2708,10 @@ async fn carry<'a>(
                     deliver(Net::UploadProgress { id, sent, total });
                 }
             };
-            let took = || moved.set(Some(std::time::Instant::now()));
+            let took = || {
+                moved.set(Some(Instant::now()));
+                if !over_quic { deliver(Net::Window { upload: true }); }
+            };
             // Given up while it waits for the session, it ends there.
             let session = tokio::select! {
                 biased;
@@ -2828,6 +2994,7 @@ async fn carry<'a>(
                 }
             },
             msg = ssh_read(&mut ssh_in, &mut ssh_first) => match msg {
+                Some(ChannelMsg::WindowAdjusted { .. }) => deliver(Net::Window { upload: false }),
                 Some(ChannelMsg::Data { data }) => {
                     #[cfg(target_os = "ios")]
                     crate::performance::record(&crate::performance::MUX_RX, data.len() as u64);
@@ -2875,7 +3042,7 @@ async fn carry<'a>(
     // The session goes with the writer; beside QUIC, with QUIC.
     if writer_ended || over_quic {
         if let Some(session) = side.up() {
-            let _ = session.disconnect(russh::Disconnect::ByApplication, "closed", "").await;
+            finish_ssh(session.disconnect(russh::Disconnect::ByApplication, "closed", "")).await;
         }
     }
     ended
@@ -4048,7 +4215,7 @@ mod install_tests {
         tokio::pin!(going);
         // Far more than the channel's window and the command's pipe hold.
         for _ in 0..256 {
-            out.send(Out::Bytes(vec![0; 64 * 1024])).unwrap();
+            out.send(Out::Bytes(vec![0; 64 * 1024], Default::default())).unwrap();
         }
         let early = tokio::time::timeout(Duration::from_secs(5), going.as_mut()).await;
         assert!(early.is_err(), "ended before it was let go of: {early:?}");
@@ -4632,6 +4799,66 @@ mod quic_tests {
     }
 
     #[tokio::test]
+    async fn a_large_mux_write_crosses_both_carriers_once_and_marks_completion() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        for quic in [true, false] {
+            let mut params = host.params();
+            params.quic = quic;
+            let (events, mut receive) = unbounded_channel();
+            let out = spawn(params, Box::new(move |net| { let _ = events.send(net); }));
+            let writes = Writes::default();
+            let sent = Arc::new(OnceLock::new());
+            let data: Vec<_> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+            let mut received = 0;
+            let mut window_moved = false;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(net) = receive.recv().await {
+                    match net {
+                        Net::Connected { quic: actual, .. } => {
+                            assert_eq!(actual, quic);
+                            out.send(Out::Bytes(data.clone(), writes.mark(Some(sent.clone())))).unwrap();
+                        }
+                        Net::Window { upload: false } => window_moved = true,
+                        Net::Data(chunk) => {
+                            let end = received + chunk.len();
+                            assert_eq!(chunk, &data[received..end]);
+                            received = end;
+                            if received == data.len() { out.send(Out::Close).unwrap(); }
+                        }
+                        Net::Closed(_) => break,
+                        _ => {}
+                    }
+                }
+            }).await.unwrap();
+            assert_eq!(received, data.len());
+            assert_eq!(window_moved, !quic);
+            assert!(sent.get().is_some());
+            assert!(writes.progress(&sent) >= sent.get().copied());
+        }
+    }
+
+    #[test]
+    fn quic_bulk_progress_needs_both_stream_data_and_acknowledgements() {
+        let start = Instant::now();
+        let mut bulk = BulkWrite {
+            request: Weak::new(), dial: Weak::new(), counters: (0, 0), later_writes: 0,
+            checked: start, moved: start,
+        };
+        let at = |s| start + Duration::from_secs(s);
+        bulk.observe(at(1), (12, 0));
+        bulk.observe(at(2), (12, 3));
+        assert_eq!(bulk.moved, start);
+        bulk.observe(at(3), (30, 7));
+        assert_eq!(bulk.moved, at(3));
+        bulk.later_writes = 2;
+        bulk.observe(at(4), (32, 9));
+        assert_eq!(bulk.moved, at(3));
+    }
+
+    #[tokio::test]
     async fn a_host_with_quic_is_carried_over_it_and_reached_again_without_asking() {
         let _one = one_at_a_time();
         let server = MuxServer::new(true);
@@ -4651,7 +4878,7 @@ mod quic_tests {
             let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
             assert!(early.is_none(), "{time}: ended before it connected: {early:?}");
             assert_eq!(told.connected(), Some(true), "{time}: over QUIC");
-            out.send(Out::Bytes(b"over quic".to_vec())).unwrap();
+            out.send(Out::Bytes(b"over quic".to_vec(), Default::default())).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"over quic").await;
             assert!(early.is_none(), "{time}: {early:?}");
             out.send(Out::Close).unwrap();
@@ -4683,7 +4910,7 @@ mod quic_tests {
             let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
             assert!(early.is_none(), "{time}: {early:?}");
             assert_eq!(told.connected(), Some(false), "{time}: over SSH");
-            out.send(Out::Bytes(b"over ssh".to_vec())).unwrap();
+            out.send(Out::Bytes(b"over ssh".to_vec(), Default::default())).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"over ssh").await;
             assert!(early.is_none(), "{time}: {early:?}");
             if time == "first" {
@@ -4753,7 +4980,7 @@ mod quic_tests {
             let (out, out_rx) = unbounded_channel();
             let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), refused(), None, Some(CLI.into()));
             tokio::pin!(going);
-            out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+            out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
             assert!(early.is_none(), "{code}: {early:?}");
             server.close_all(code);
@@ -4779,7 +5006,7 @@ mod quic_tests {
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
         let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
         tokio::pin!(going);
-        out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+        out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
         out.send(Out::Close).unwrap();
         assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
         assert!(target.may_try());
@@ -4807,7 +5034,7 @@ mod quic_tests {
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
         let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
         tokio::pin!(going);
-        out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+        out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
         out.send(Out::Close).unwrap();
         assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
         assert!(!target.may_try(), "QUIC waits");
@@ -4842,7 +5069,7 @@ mod quic_tests {
             let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
             tokio::pin!(going);
             let ping = a_ping();
-            out.send(Out::Bytes(ping.clone())).unwrap();
+            out.send(Out::Bytes(ping.clone(), Default::default())).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == ping).await;
             assert!(early.is_none(), "{early:?}");
             if counted_first {
@@ -4874,7 +5101,7 @@ mod quic_tests {
         let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
         tokio::pin!(going);
         let ping = a_ping();
-        out.send(Out::Bytes(ping.clone())).unwrap();
+        out.send(Out::Bytes(ping.clone(), Default::default())).unwrap();
         let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == ping).await;
         assert!(early.is_none(), "{early:?}");
         out.send(Out::Close).unwrap();
@@ -4904,7 +5131,7 @@ mod quic_tests {
         tokio::pin!(going);
         // Four times the most a stream may have in flight unread.
         for _ in 0..256 {
-            out.send(Out::Bytes(vec![0; 64 * 1024])).unwrap();
+            out.send(Out::Bytes(vec![0; 64 * 1024], Default::default())).unwrap();
         }
         assert!(runs_for(going.as_mut(), Duration::from_secs(1)).await.is_none(), "written as far as it goes");
         // As the link lets go (`SshLink::let_go`): its last word, then
@@ -4934,7 +5161,7 @@ mod quic_tests {
         let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
         tokio::pin!(going);
         for _ in 0..256 {
-            out.send(Out::Bytes(vec![0; 64 * 1024])).unwrap();
+            out.send(Out::Bytes(vec![0; 64 * 1024], Default::default())).unwrap();
         }
         let waited = runs_for(going.as_mut(), LET_GO_WRITE + Duration::from_secs(1)).await;
         assert!(waited.is_none(), "{waited:?}");
@@ -4956,7 +5183,7 @@ mod quic_tests {
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
         let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
         tokio::pin!(going);
-        out.send(Out::Bytes(b"hello".to_vec())).unwrap();
+        out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
         let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
         assert!(early.is_none(), "{early:?}");
         // While the path carries, a probe finds the connection there.
@@ -4999,7 +5226,7 @@ mod quic_tests {
         .await;
         assert!(early.is_none(), "QUIC goes on without the session: {early:?}");
         // And carries as before.
-        out.send(Out::Bytes(b"still here".to_vec())).unwrap();
+        out.send(Out::Bytes(b"still here".to_vec(), Default::default())).unwrap();
         let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"still here").await;
         assert!(early.is_none(), "{early:?}");
         out.send(Out::Close).unwrap();
@@ -5171,6 +5398,64 @@ R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
         assert!(!needs_someone(&Auth::Password("test-secret".into())));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ssh_shutdown_does_not_wait_forever_on_a_full_queue() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.send("data").await.unwrap();
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(LET_GO_WRITE, finish_ssh(tx.send("disconnect"))).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(rx.recv().await, Some("data"));
+        finish_ssh(tx.send("disconnect")).await;
+        assert_eq!(rx.recv().await, Some("disconnect"));
+    }
+
+    #[tokio::test]
+    async fn a_silent_chat_start_expires_without_cutting_a_working_terminal_or_an_idle_chat() {
+        let host = Host::new().await;
+        let mut params = host.params();
+        params.quic = false;
+        let told = Told::default();
+        let (out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let going = run(params, out_rx, &deliver);
+        tokio::pin!(going);
+        let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        for generation in 1..=4 {
+            out.send(Out::ChatOpen { pane: generation as u32, generation }).unwrap();
+        }
+        out.send(Out::ChatLine { generation: 1, line: "welcome\n{}".into() }).unwrap();
+        out.send(Out::ChatLine { generation: 2, line: r#"{"ev":"loading","wait":"turn"}"#.into() }).unwrap();
+        out.send(Out::ChatLine { generation: 3, line: r#"{"ev":"error","message":"example"}"#.into() }).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(5), || {
+            told.chat_lines(1) == 2 && told.chat_lines(2) == 1 && told.chat_lines(3) == 1
+        }).await;
+        assert!(early.is_none(), "{early:?}");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        out.send(Out::ChatLine { generation: 4, line: r#"{"ev":"conversation","id":"example"}"#.into() }).unwrap();
+        tokio::time::resume();
+        let early = until(going.as_mut(), Duration::from_secs(5), || told.chat_lines(4) == 1 || told.chat_ended(4).is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        assert_eq!(told.chat_ended(4), None, "a bridge may still be starting after 20 seconds");
+        assert_eq!(told.chat_lines(4), 1);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(180)).await;
+        let early = until(going.as_mut(), Duration::from_secs(2), || told.chat_ended(1).is_some()).await;
+        assert!(early.is_none(), "{early:?}");
+        assert!(told.chat_ended(1).unwrap().contains("timed out"));
+        assert_eq!(told.chat_ended(2), None);
+        assert_eq!(told.chat_ended(3), None);
+        assert_eq!(told.chat_ended(4), None);
+        tokio::time::resume();
+        out.send(Out::Bytes(b"still here".to_vec(), Default::default())).unwrap();
+        let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"still here").await;
+        assert!(early.is_none(), "{early:?}");
+        out.send(Out::Close).unwrap();
+        assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+    }
+
     #[tokio::test]
     async fn a_channel_that_finds_the_session_beside_quic_ended_waits_for_the_next() {
         let _one = one_at_a_time();
@@ -5297,7 +5582,7 @@ R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
         assert_eq!(told.chat_ended(1).as_deref(), Some(SIDE_LOST));
         assert_eq!(told.monitor_ended(7), None);
         assert_eq!(host.logins.load(Ordering::SeqCst), 2);
-        out.send(Out::Bytes(b"still here".to_vec())).unwrap();
+        out.send(Out::Bytes(b"still here".to_vec(), Default::default())).unwrap();
         let early = until(going.as_mut(), Duration::from_secs(4), || told.data().ends_with(b"still here")).await;
         assert!(early.is_none(), "{early:?}");
         out.send(Out::Close).unwrap();
@@ -5329,7 +5614,7 @@ R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
         assert!(early.is_none(), "QUIC goes on without the session: {early:?}");
         let why = told.chat_ended(1).expect("the chat said why");
         assert!(why.contains("timed out"), "{why}");
-        out.send(Out::Bytes(b"still here".to_vec())).unwrap();
+        out.send(Out::Bytes(b"still here".to_vec(), Default::default())).unwrap();
         let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"still here").await;
         assert!(early.is_none(), "{early:?}");
         out.send(Out::Close).unwrap();

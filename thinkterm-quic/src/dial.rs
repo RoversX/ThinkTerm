@@ -55,6 +55,13 @@ impl Dialed {
         self.connection.rtt()
     }
 
+    /// Stream frames sent and acknowledgements received. A keepalive
+    /// alone doesn't advance the stream.
+    pub fn stream_progress(&self) -> (u64, u64) {
+        let stats = self.connection.stats();
+        (stats.frame_tx.stream, stats.frame_rx.acks)
+    }
+
     /// When the server was last heard from on a stream, by the wall clock:
     /// at the latest, when the connection was made.
     pub fn last_heard(&self) -> Option<SystemTime> {

@@ -235,6 +235,11 @@ impl<W> SerialTable<W> {
     pub fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
+
+    /// Outstanding requests, removed with their answer or when the link closes.
+    pub fn waiters(&self) -> impl Iterator<Item = &W> {
+        self.waiting.values()
+    }
 }
 
 /// Application-level keepalive: a transport that died without a reset

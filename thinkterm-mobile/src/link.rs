@@ -18,7 +18,9 @@ use codec::Pdu;
 use futures::channel::oneshot;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use thinkterm_proto::TabId;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use thinkterm_proto::{PaneId, TabId};
 use thinkterm_session::connection::{Answer, SerialTable};
 use thinkterm_session::host::{LinkError, PduLink};
 use thinkterm_session::input::PaneLink;
@@ -69,6 +71,66 @@ pub(crate) fn test_link_open() -> (SshLink, tokio::sync::mpsc::UnboundedReceiver
     (link, rx)
 }
 
+struct Reply {
+    tx: oneshot::Sender<Pdu>,
+    /// Only asks that require the mux to handle the terminal. A ping can
+    /// be answered by the network thread alone.
+    terminal: Option<TerminalRequest>,
+}
+
+struct TerminalRequest {
+    queued: Instant,
+    written: Arc<OnceLock<Instant>>,
+    expected: TerminalReply,
+}
+
+enum TerminalReply {
+    Pane(PaneId),
+    Lines(PaneId),
+    Alive(PaneId),
+    Layout,
+    Thread,
+    Viewport(TabId),
+    Unit,
+    /// A stuck sidebar must time out, but refreshing it alone cannot
+    /// vouch for a terminal.
+    Sidebar,
+}
+
+impl TerminalReply {
+    fn expected(request: &Pdu) -> Option<Self> {
+        Some(match request {
+            Pdu::GetPaneRenderableDimensions(r) => Self::Pane(r.pane_id),
+            Pdu::GetLines(r) => Self::Lines(r.pane_id),
+            Pdu::GetPaneRenderChanges(r) => Self::Alive(r.pane_id),
+            Pdu::ListPanes(_) => Self::Layout,
+            Pdu::EnsureThinkTermThread(_) => Self::Thread,
+            Pdu::SetClientViewport(r) => Self::Viewport(r.tab_id),
+            Pdu::ClaimClientViewport(r) => Self::Viewport(r.tab_id),
+            Pdu::SetFocusedPane(_) | Pdu::SendKeyDown(_) | Pdu::WriteToPane(_)
+            | Pdu::SendMouseEvent(_) | Pdu::SendPaste(_) => Self::Unit,
+            Pdu::GetThinkTermTree(_) | Pdu::GetAgentStatuses(_)
+            | Pdu::GetForegroundPrograms(_) | Pdu::GetThinkTermSessionState(_) => Self::Sidebar,
+            _ => return None,
+        })
+    }
+
+    fn confirms(self, answer: &Pdu) -> Option<bool> {
+        Some(match (self, answer) {
+            (Self::Sidebar, _) => return None,
+            (Self::Pane(id), Pdu::GetPaneRenderableDimensionsResponse(r)) => r.pane_id == id,
+            (Self::Lines(id), Pdu::GetLinesResponse(r)) => r.pane_id == id,
+            (Self::Alive(id), Pdu::LivenessResponse(r)) => r.pane_id == id && r.is_alive,
+            (Self::Layout, Pdu::ListPanesResponse(r)) => !r.tabs.is_empty(),
+            (Self::Viewport(id), Pdu::ClientViewportState(r)) => r.tab_id == id,
+            (Self::Thread, Pdu::EnsureThinkTermThreadResponse(_))
+            | (Self::Alive(_), Pdu::UnitResponse(_))
+            | (Self::Unit, Pdu::UnitResponse(_)) => true,
+            _ => false,
+        })
+    }
+}
+
 struct Inner {
     /// What each dial is made with; the host key it holds the host to can
     /// be forgotten between them (`forget_host_key`).
@@ -77,7 +139,16 @@ struct Inner {
     /// marked with the dial it is of.
     deliver: Box<dyn Fn(u64) -> Box<dyn Fn(Net) + Send>>,
     out: RefCell<Option<UnboundedSender<Out>>>,
-    serials: RefCell<SerialTable<oneshot::Sender<Pdu>>>,
+    serials: RefCell<SerialTable<Reply>>,
+    /// The last terminal answer on this dial and whether it succeeded.
+    terminal_answer: Cell<Option<(Instant, bool)>>,
+    writes: RefCell<ssh::Writes>,
+    window_at: Cell<Option<Instant>>,
+    uploading: Cell<usize>,
+    upload_at: Cell<Option<Instant>>,
+    /// A long reply still arriving extends the wait without confirming
+    /// that the session is usable.
+    partial_at: Cell<Option<Instant>>,
     pushes: RefCell<Option<Box<dyn FnMut(Pdu)>>>,
     pending_pushes: RefCell<Vec<Pdu>>,
     on_close: RefCell<Option<Box<dyn FnMut(String)>>>,
@@ -109,6 +180,12 @@ impl SshLink {
             deliver,
             out: RefCell::new(None),
             serials: RefCell::new(SerialTable::new()),
+            terminal_answer: Cell::new(None),
+            writes: RefCell::default(),
+            window_at: Cell::new(None),
+            uploading: Cell::new(0),
+            upload_at: Cell::new(None),
+            partial_at: Cell::new(None),
             pushes: RefCell::new(None),
             pending_pushes: RefCell::new(Vec::new()),
             on_close: RefCell::new(None),
@@ -193,6 +270,12 @@ impl SshLink {
 
     /// The transport came up, over QUIC or not.
     pub fn opened(&self, quic: bool) {
+        self.0.terminal_answer.set(None);
+        *self.0.writes.borrow_mut() = Default::default();
+        self.0.window_at.set(None);
+        self.0.uploading.set(0);
+        self.0.upload_at.set(None);
+        self.0.partial_at.set(None);
         self.0.inbound.borrow_mut().clear();
         *self.0.stream.borrow_mut() = Default::default();
         self.0.serials.borrow_mut().drain();
@@ -241,7 +324,24 @@ impl SshLink {
         let out = self.0.out.borrow();
         let out = out.as_ref().filter(|_| self.0.open.get())?;
         out.send(Out::Upload { id, name, path }).ok()?;
+        if !self.0.quic.get() {
+            self.0.uploading.set(self.0.uploading.get() + 1);
+        }
         Some(self.0.dial.get())
+    }
+
+    pub fn upload_ended(&self, completed: bool) {
+        if completed { self.window_moved(true, Instant::now()); }
+        self.0.uploading.set(self.0.uploading.get().saturating_sub(1));
+    }
+
+    pub fn window_moved(&self, upload: bool, at: Instant) {
+        if self.0.quic.get() { return; }
+        if upload {
+            self.0.upload_at.set(Some(at));
+        } else {
+            self.0.window_at.set(Some(at));
+        }
     }
 
     /// Give upload `id` up.
@@ -312,9 +412,53 @@ impl SshLink {
         }
     }
 
+    pub fn terminal_answer(&self) -> Option<(Instant, bool)> {
+        self.0.terminal_answer.get()
+    }
+
+    pub fn recheck_terminal(&self) {
+        self.0.terminal_answer.set(None);
+    }
+
+    pub fn partial_at(&self) -> Option<Instant> {
+        self.0.partial_at.get()
+    }
+
+    /// The oldest unanswered terminal request. A later reply (including
+    /// one for a different pane) cannot settle an earlier thread switch.
+    pub fn terminal_deadline(&self, since: Instant, limit: Duration) -> Option<(Instant, Instant)> {
+        let serials = self.0.serials.borrow();
+        let request = serials.waiters().filter_map(|r| r.terminal.as_ref()).min_by_key(|r| r.queued)?;
+        let start = request.queued.max(since);
+        let written = self.0.writes.borrow().progress(&request.written);
+        let received = self.partial_at().max(self.0.window_at.get());
+        let mut deadline = written.max(received).unwrap_or(start).max(start) + limit;
+        // The mux and uploads share a bounded SSH queue. Window updates
+        // can be a megabyte apart. A QUIC mux never waits on these.
+        if self.0.uploading.get() > 0 {
+            let moved = self.0.upload_at.get().unwrap_or(start).max(start);
+            deadline = deadline.max(moved + ssh::UPLOAD_STILL);
+        } else if let Some(at) = self.0.upload_at.get() {
+            deadline = deadline.max(at + limit);
+        }
+        Some((request.queued, deadline))
+    }
+
+    #[cfg(test)]
+    pub fn terminal_wait(&self) -> Option<Instant> {
+        self.terminal_deadline(Instant::now(), Duration::ZERO).map(|(queued, _)| queued)
+    }
+
+    /// A small read handled on the mux thread. It neither sends input
+    /// nor changes which device owns the pane. Only the answer matters.
+    pub fn check_pane(&self, pane_id: PaneId) {
+        drop(self.request(Pdu::GetPaneRenderableDimensions(codec::GetPaneRenderableDimensions { pane_id })));
+    }
+
     /// Bytes from the wire. Decodes every whole PDU in them, answers
     /// requests and hands pushes on; a partial PDU waits for more.
     pub fn feed(&self, bytes: &[u8]) -> Result<()> {
+        let continuing = !self.0.inbound.borrow().is_empty();
         self.0.inbound.borrow_mut().extend_from_slice(bytes);
         let counted = self.0.stream.borrow_mut().feed(bytes);
         self.0.heard.set(self.0.heard.get() + counted);
@@ -323,7 +467,15 @@ impl SshLink {
                 let mut inbound = self.0.inbound.borrow_mut();
                 match Pdu::stream_decode(&mut inbound) {
                     Ok(Some(decoded)) => decoded,
-                    Ok(None) => return Ok(()),
+                    Ok(None) => {
+                        // The next reply may be queued behind the frame
+                        // just completed. Keep that last bit of progress.
+                        // Whole unrelated messages and pings don't count.
+                        if counted != 0 && (continuing || !inbound.is_empty()) {
+                            self.0.partial_at.set(Some(Instant::now()));
+                        }
+                        return Ok(());
+                    }
                     Err(err) => return Err(anyhow!("decoding the stream: {err:#}")),
                 }
             };
@@ -331,7 +483,7 @@ impl SshLink {
             if serial == 0 {
                 match pdu {
                     Pdu::Ping(_) => {
-                        let _ = self.send(&Pdu::Pong(codec::Pong {}), 0);
+                        let _ = self.send(&Pdu::Pong(codec::Pong {}), 0, None);
                     }
                     // The answer to the network thread's own ping, which
                     // looks whether QUIC still carries (`ssh::carry`).
@@ -352,7 +504,15 @@ impl SshLink {
                 .0
                 .serials
                 .borrow_mut()
-                .answer(serial, pdu, |tx, pdu| tx.send(pdu).is_ok());
+                .answer(serial, pdu, |reply, pdu| {
+                    if let Some((_sent, ok)) = reply.terminal.and_then(|request| {
+                        request.expected.confirms(&pdu).map(|ok| (request.queued, ok))
+                    }) {
+                        let now = Instant::now();
+                        self.0.terminal_answer.set(Some((now, ok)));
+                    }
+                    reply.tx.send(pdu).is_ok()
+                });
             if answer == Answer::Unmatched {
                 log::error!("the server answered serial {serial}, which nothing asked for");
             }
@@ -378,7 +538,7 @@ impl SshLink {
         }
     }
 
-    fn send(&self, pdu: &Pdu, serial: u64) -> Result<(), LinkError> {
+    fn send(&self, pdu: &Pdu, serial: u64, written: Option<Arc<OnceLock<Instant>>>) -> Result<(), LinkError> {
         let mut bytes = Vec::new();
         pdu.encode(&mut bytes, serial).map_err(|e| LinkError {
             message: format!("encoding {}: {e:#}", pdu.pdu_name()),
@@ -391,7 +551,7 @@ impl SshLink {
                 retryable: true,
             });
         };
-        out.send(Out::Bytes(bytes)).map_err(|_| LinkError {
+        out.send(Out::Bytes(bytes, self.0.writes.borrow().mark(written))).map_err(|_| LinkError {
             message: format!("sending {}: the network thread is gone", pdu.pdu_name()),
             retryable: false,
         })
@@ -418,8 +578,12 @@ impl PduLink for SshLink {
 
     fn request(&self, pdu: Pdu) -> Self::Request {
         let (tx, rx) = oneshot::channel();
-        let serial = self.0.serials.borrow_mut().register(tx);
-        let sent = self.send(&pdu, serial);
+        let terminal = TerminalReply::expected(&pdu).map(|expected| TerminalRequest {
+            queued: Instant::now(), expected, written: Arc::default(),
+        });
+        let written = terminal.as_ref().map(|r| r.written.clone());
+        let serial = self.0.serials.borrow_mut().register(Reply { tx, terminal });
+        let sent = self.send(&pdu, serial, written);
         if sent.is_err() {
             self.0
                 .serials
@@ -552,7 +716,7 @@ mod tests {
             lease.apply_access(&access(1, 1));
         }
         let mut read = || {
-            let Out::Bytes(bytes) = wire.try_recv().unwrap() else { panic!("expected mux request") };
+            let Out::Bytes(bytes, _) = wire.try_recv().unwrap() else { panic!("expected mux request") };
             Pdu::decode(bytes.as_slice()).unwrap()
         };
         let deliver = |serial, pdu: Pdu| {
@@ -565,16 +729,20 @@ mod tests {
             assert!(futures::poll!(&mut resize).is_pending());
             let first = read();
             assert!(matches!(first.pdu, Pdu::SetClientViewport(_)));
+            assert!(link.terminal_wait().is_some());
             // The other device takes over and changes the split while our
             // original report is in flight.
             deliver(0, Pdu::FrontendAccessState(access(2, 2)));
             deliver(first.serial, Pdu::ErrorResponse(codec::ErrorResponse { reason: "layout changed".into() }));
+            assert!(matches!(link.terminal_answer(), Some((_, false))));
             assert!(futures::poll!(&mut resize).is_pending());
             let retry = read();
             assert!(matches!(retry.pdu, Pdu::SetClientViewport(codec::SetClientViewport {
                 viewport: codec::ClientViewport::CellGrid { .. }, ..
             })));
             deliver(retry.serial, state(2, 2));
+            assert!(link.terminal_wait().is_none());
+            assert!(matches!(link.terminal_answer(), Some((_, true))));
             resize.await.unwrap();
             assert!(!link.lease().owns_viewport());
 
