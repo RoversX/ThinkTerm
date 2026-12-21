@@ -228,7 +228,9 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(keepSessionInBackground, forKey: "conn.background") }
     }
     /// Move a connection to QUIC once signed in over SSH, where the host's
-    /// ThinkTerm offers it; the next connection takes it. Off until turned on.
+    /// ThinkTerm offers it; the next connection takes it. On unless turned
+    /// off: only a change is stored, so a phone that turned it off keeps
+    /// it off.
     @Published var quic: Bool {
         didSet { defaults.set(quic, forKey: "conn.quic") }
     }
@@ -301,7 +303,7 @@ final class AppSettings: ObservableObject {
         autoReconnect = d.object(forKey: "conn.autoreconnect") as? Bool ?? true
         keepAliveSeconds = d.object(forKey: "conn.keepalive") as? Int ?? 30
         keepSessionInBackground = d.object(forKey: "conn.background") as? Bool ?? true
-        quic = d.object(forKey: "conn.quic") as? Bool ?? false
+        quic = d.object(forKey: "conn.quic") as? Bool ?? true
         serverStatus = d.object(forKey: "monitor.enabled") as? Bool ?? true
         downloadSource = d.string(forKey: "install.source") ?? "auto"
         keepSessionsOnUpdate = d.object(forKey: "install.keepsessions") as? Bool ?? true

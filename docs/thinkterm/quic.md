@@ -273,10 +273,11 @@ verify.
 ## On the phone
 
 The Android and iPhone apps move a connection to QUIC as the desktop does,
-when the host's ThinkTerm offers it. It is off by default. To turn it on, go
-to **Settings → Connection → Use QUIC When Available**. It takes effect at
-the next connection. While QUIC carries a connection, the host's line in the
-host list and on its page ends in "QUIC".
+when the host's ThinkTerm offers it. It is on by default since 0.7.2. To turn
+it off, go to **Settings → Connection → Use QUIC When Available**; a phone
+where it was turned off before keeps it off. It takes effect at the next
+connection. While QUIC carries a connection, the host's line in the host
+list and on its page ends in "QUIC".
 
 The app tries QUIC only for a host it reaches straight over the phone's own
 network. A host behind a jump host, one reached through the app's own
