@@ -4,7 +4,7 @@ import Foundation
 /// A snapshot of this process only. Thread identities exist only until the next sample.
 struct PerformanceThreads {
     enum Role: String, CaseIterable, Codable {
-        case tailnet, holder, ssh, core
+        case tailnet, holder, ssh, core, quic, asyncIO = "async_io"
     }
 
     private static func classify(_ name: UnsafeRawBufferPointer) -> (Role, UInt64?)? {
@@ -13,6 +13,10 @@ struct PerformanceThreads {
         if bytes.elementsEqual("tailnet-holder".utf8) { return (.holder, nil) }
         if bytes.elementsEqual("thinkterm-net".utf8) { return (.ssh, nil) }
         if bytes.elementsEqual("thinkterm-core".utf8) { return (.core, nil) }
+        // thinkterm_quic::runtime starts at most two workers. The async I/O
+        // driver is shared, so its time is counted separately.
+        if bytes.elementsEqual("quic-0".utf8) || bytes.elementsEqual("quic-1".utf8) { return (.quic, nil) }
+        if bytes.elementsEqual("async-io".utf8) { return (.asyncIO, nil) }
         let prefix = "tailnet-".utf8
         guard bytes.starts(with: prefix) else { return nil }
         let digits = bytes.dropFirst(prefix.count)

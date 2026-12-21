@@ -426,7 +426,8 @@ import UIKit
             "ThinkTerm iOS foreground performance | \(About.platform)",
             "CPU (100% = one core): mean \(number(averageCPU))%, peak interval \(number(peak.cpu))% at \(stamp.string(from: peak.time)) (\(peak.intervalLabel))",
             "Peak footprint: \(memory) MiB | Highest sampled system thermal state: \(worst)",
-            "UTC times mark interval ends. Timeline offsets are seconds from interval start. Mixed intervals have no per-page CPU attribution. Bytes are SSH channel payloads, excluding transport overhead.",
+            "UTC times mark interval ends. Timeline offsets are seconds from interval start. Mixed intervals have no per-page CPU attribution.",
+            "Mux bytes include payloads over SSH or QUIC. Chat and upload bytes are SSH channel payloads. All byte counts exclude transport overhead.",
             "Reconnecting covers any session. Current rows count connected sessions after mux attach and exclude lost links. Older rows without a reconnecting-session count could include a session still dialing.",
         ]
         for scene in Set(samples.map(\.intervalLabel)).sorted() {
@@ -465,7 +466,10 @@ import UIKit
             if let n = row.omittedChanges, n > 0 { lines.append("  \(n) intermediate transitions omitted") }
         }
         if samples.contains(where: { $0.workerGroups != nil }) {
-            lines.append("Worker CPU: only threads seen at both interval endpoints are attributed. Residual includes short-lived and unclassified work. Older tailnet CPU is a subset of tailnet CPU when an earlier node overlaps a newer node.")
+            lines.append("Worker CPU: only threads seen at both interval endpoints are attributed. Residual includes short-lived and unclassified work. "
+                + "ssh counts session threads, quic counts dedicated QUIC workers, and async_io counts the shared I/O driver. "
+                + "Groups missing from older samples are marked NA and their CPU remains in residual. "
+                + "Older tailnet CPU is a subset of tailnet CPU when an earlier node overlaps a newer node.")
             let columns = PerformanceThreads.Role.allCases.flatMap { role in
                 ["cpu_percent", "seen_at_end", "newly_seen", "no_longer_seen"].map { role.rawValue + "_" + $0 }
             }
