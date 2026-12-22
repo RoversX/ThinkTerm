@@ -396,8 +396,11 @@ rules, with these differences:
   does not count against QUIC, unless the host never answered on it. The
   15 seconds a connection must last to count as working include any time
   the phone slept.
-- The app's key is in memory only. After the app is closed, its next
-  connection asks over SSH again.
+- Each time the phone requests QUIC access over SSH it makes a fresh
+  client key. Only a fast reconnect to that host reuses the key. This
+  keeps separate hosts from seeing a shared client key. The phone keeps
+  the key in memory with the host's reconnect details and discards them
+  together. After the app is closed, its next connection asks over SSH again.
 
 QUIC keeps a quiet connection alive with a packet every 10 seconds, because
 some NATs forget a UDP flow after 30 seconds. SSH's keepalive is every 30

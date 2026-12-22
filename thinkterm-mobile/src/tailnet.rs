@@ -1071,7 +1071,6 @@ mod held {
         fn a_restarting_node_can_still_redial_a_short_name() {
             let _one = crate::quic::one_at_a_time();
             let _wanted = WantedNotStarted::coming_in();
-            crate::quic::identity().unwrap();
             for host in ["box", "box.private.corp"] {
                 let params = crate::ssh::SshParams {
                     request_id: "test".into(),
@@ -1183,7 +1182,6 @@ mod held {
             }
             // What a reconnect would dial over the phone's network leaves the
             // tailnet's addresses out, and is not dialed with none left.
-            crate::quic::identity().unwrap();
             let key = [7; thinkterm_quic::PUBLIC_KEY_LEN];
             let in_tailnet: std::net::SocketAddr = "100.100.1.2:60001".parse().unwrap();
             let elsewhere: std::net::SocketAddr = "192.0.2.7:60001".parse().unwrap();

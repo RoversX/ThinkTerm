@@ -2373,7 +2373,9 @@ async fn over_ssh(
     cli: &str,
 ) -> Result<Took> {
     target.asked_again();
-    let asked = match crate::quic::identity() {
+    // Only a reconnect with this host's ticket reuses a client key.
+    // A different server must never receive the same client identifier.
+    let asked = match thinkterm_quic::Identity::generate() {
         Ok(identity) => quic_creds(session, cli, &identity).await.map(|asked| (identity, asked)),
         Err(err) => Err(err),
     };
@@ -4411,9 +4413,17 @@ mod quic_tests {
     /// -- unless told to say nothing.
     struct MuxServer {
         identity: Identity,
+        admitted: Arc<thinkterm_quic::Admitted>,
         endpoint: thinkterm_quic::Endpoint,
         at: SocketAddr,
         connections: Arc<Mutex<Vec<thinkterm_quic::Connection>>>,
+    }
+
+    /// An SSH response and the server which must admit the requested key.
+    #[derive(Clone)]
+    struct FakeCreds {
+        reply: Vec<u8>,
+        admitted: Arc<thinkterm_quic::Admitted>,
     }
 
     /// What a stand-in does with what comes on a stream.
@@ -4440,8 +4450,7 @@ mod quic_tests {
         fn serving(serves: Serves) -> Self {
             let identity = Identity::generate().unwrap();
             let admitted = Arc::new(thinkterm_quic::Admitted::new(Duration::from_secs(60 * 60)));
-            admitted.admit(crate::quic::identity().unwrap().public_key()).unwrap();
-            let config = thinkterm_quic::server_config(&identity, admitted).unwrap();
+            let config = thinkterm_quic::server_config(&identity, Arc::clone(&admitted)).unwrap();
             let (endpoint, port) = thinkterm_quic::bind_server(Ipv4Addr::LOCALHOST.into(), 0..=0, config).unwrap();
             let connections = Arc::new(Mutex::new(Vec::new()));
             let (accepting, kept) = (endpoint.clone(), Arc::clone(&connections));
@@ -4476,10 +4485,23 @@ mod quic_tests {
             .detach();
             Self {
                 identity,
+                admitted,
                 endpoint,
                 at: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
                 connections,
             }
+        }
+
+        /// Tests that dial directly arrange admission without the SSH fixture.
+        fn admit_client(&self) -> Identity {
+            let client = Identity::generate().unwrap();
+            self.admitted.admit(client.public_key()).unwrap();
+            client
+        }
+
+        fn keep_ticket(&self, target: &crate::quic::Target, at: SocketAddr) {
+            let client = crate::quic::keep_a_ticket(target, self.identity.public_key(), &[at]);
+            self.admitted.admit(client.public_key()).unwrap();
         }
 
         /// What the server says over SSH for it to be reached at `at`.
@@ -4492,12 +4514,12 @@ mod quic_tests {
         }
 
         /// What `cli quic-creds` prints for it.
-        fn creds(&self, port: u16) -> Vec<u8> {
+        fn creds(&self, port: u16) -> FakeCreds {
             self.creds_at("127.0.0.1", port)
         }
 
         /// The same, said for `address`.
-        fn creds_at(&self, address: &str, port: u16) -> Vec<u8> {
+        fn creds_at(&self, address: &str, port: u16) -> FakeCreds {
             let mut out = Vec::new();
             codec::Pdu::GetQuicCredsResponse(codec::GetQuicCredsResponse {
                 server_key: self.identity.public_key().to_vec(),
@@ -4507,7 +4529,7 @@ mod quic_tests {
             })
             .encode(&mut out, 0)
             .unwrap();
-            out
+            FakeCreds { reply: out, admitted: Arc::clone(&self.admitted) }
         }
 
         fn connections(&self) -> usize {
@@ -4619,7 +4641,7 @@ mod quic_tests {
     struct FakeHost {
         logins: Arc<AtomicUsize>,
         commands: Arc<Mutex<Vec<String>>>,
-        creds: Arc<Mutex<Option<Vec<u8>>>>,
+        creds: Arc<Mutex<Option<FakeCreds>>>,
         echoing: HashSet<russh::ChannelId>,
         drop_after_login: Arc<AtomicBool>,
         kill: Arc<tokio::sync::Notify>,
@@ -4672,7 +4694,15 @@ mod quic_tests {
                 }
                 match self.creds.lock().unwrap().clone() {
                     Some(creds) => {
-                        session.data(channel, creds)?;
+                        // Like quic-creds, only admit the key sent by this SSH client.
+                        let (_, hex) = command.split_once("--client-key ").context("client key")?;
+                        anyhow::ensure!(hex.len() == 2 * thinkterm_quic::PUBLIC_KEY_LEN, "client key length");
+                        let mut key = Vec::new();
+                        for pair in hex.as_bytes().chunks_exact(2) {
+                            key.push(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?);
+                        }
+                        creds.admitted.admit(&key)?;
+                        session.data(channel, creds.reply)?;
                         session.exit_status_request(channel, 0)?;
                     }
                     None => {
@@ -4704,7 +4734,7 @@ mod quic_tests {
         fingerprint: String,
         logins: Arc<AtomicUsize>,
         commands: Arc<Mutex<Vec<String>>>,
-        creds: Arc<Mutex<Option<Vec<u8>>>>,
+        creds: Arc<Mutex<Option<FakeCreds>>>,
         drop_after_login: Arc<AtomicBool>,
         stall_login: Arc<AtomicBool>,
         login_asked: Arc<tokio::sync::Notify>,
@@ -5047,6 +5077,46 @@ mod quic_tests {
     }
 
     #[tokio::test]
+    async fn hosts_receive_distinct_quic_keys_and_redial_with_their_own() {
+        let _one = one_at_a_time();
+        let (first, second) = (Host::new().await, Host::new().await);
+        let (a, b) = (MuxServer::new(true), MuxServer::new(true));
+        *first.creds.lock().unwrap() = Some(a.creds(a.at.port()));
+        *second.creds.lock().unwrap() = Some(b.creds(b.at.port()));
+
+        async fn connect(host: &Host) {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(host.params(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            assert_eq!(told.connected(), Some(true));
+            out.send(Out::Close).unwrap();
+            ended(going.as_mut(), Duration::from_secs(5)).await.unwrap();
+        }
+
+        let key = |host: &Host| {
+            host.commands.lock().unwrap().iter().rev()
+                .find_map(|cmd| cmd.split_once("--client-key ").map(|(_, key)| key.to_owned()))
+                .expect("client key sent over SSH")
+        };
+        connect(&first).await;
+        connect(&second).await;
+        let original = key(&first);
+        assert_ne!(original, key(&second));
+        connect(&first).await;
+        assert_eq!(first.asked(), (1, 0));
+
+        crate::quic::forget(&first.params());
+        connect(&first).await;
+        assert_ne!(original, key(&first));
+        connect(&second).await;
+        assert_eq!(second.asked(), (1, 0));
+    }
+
+    #[tokio::test]
     async fn a_host_with_quic_is_carried_over_it_and_reached_again_without_asking() {
         let _one = one_at_a_time();
         let server = MuxServer::new(true);
@@ -5122,7 +5192,7 @@ mod quic_tests {
         for (n, (what, forget)) in forgotten.into_iter().enumerate() {
             let path = Path::to(server.at);
             let target = crate::quic::target(&params).unwrap();
-            crate::quic::keep_a_ticket(&target, server.identity.public_key(), &[path.at]);
+            server.keep_ticket(&target, path.at);
             path.cut.store(true, Ordering::SeqCst);
             let told = Told::default();
             let deliver = |net| told.tell(net);
@@ -5433,7 +5503,7 @@ mod quic_tests {
             let params = through_node(&host);
             let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
             let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
-            let identity = crate::quic::identity().unwrap();
+            let identity = server.admit_client();
             // Just made: ended by itself so soon, it would count against QUIC.
             let carried = crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap();
             let told = Told::default();
@@ -5474,7 +5544,7 @@ mod quic_tests {
             let params = through_node(&host);
             let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
             let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
-            let identity = crate::quic::identity().unwrap();
+            let identity = server.admit_client();
             let dial = tokio::spawn(crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()));
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(!dial.is_finished(), "still under way");
@@ -5631,7 +5701,7 @@ mod quic_tests {
                 let params = through_node(&host);
                 let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
                 let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
-                let identity = crate::quic::identity().unwrap();
+                let identity = server.admit_client();
                 let carried = crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap();
                 let told = Told::default();
                 let deliver = |net| told.tell(net);
@@ -5709,15 +5779,14 @@ mod quic_tests {
                 let over = crate::quic::target(&params).unwrap();
                 let through = over.through_tailnet(TAILNET_NAME).unwrap();
                 let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
-                let identity = crate::quic::identity().unwrap();
                 let carried = if reconnect {
-                    crate::quic::keep_a_ticket(&through, server.identity.public_key(), &[at]);
+                    server.keep_ticket(&through, at);
                     let redial = crate::quic::redial(&over).expect("through the node");
                     node.restart();
                     redial.dial().await.unwrap()
                 } else {
                     node.restart();
-                    crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap()
+                    crate::quic::dial(server.admit_client(), server.asked(at), through.clone(), CLI.into()).await.unwrap()
                 };
                 let told = Told::default();
                 let deliver = |net| told.tell(net);
@@ -5759,7 +5828,7 @@ mod quic_tests {
                 ..through_node(&host)
             };
             let over = crate::quic::target(&params).unwrap();
-            crate::quic::keep_a_ticket(&over, server.identity.public_key(), &[path.at]);
+            server.keep_ticket(&over, path.at);
             // Slow last time: the reconnect gives QUIC its longest head start.
             crate::quic::set_ticket_rtt(&over, Duration::from_secs(1));
             let head_start = crate::quic::redial(&over).expect("over the phone's network").head_start;
@@ -5789,13 +5858,13 @@ mod quic_tests {
         for (n, change) in changes.into_iter().enumerate() {
             let target = crate::quic::target(&params).unwrap();
             change();
-            let identity = crate::quic::identity().unwrap();
+            let identity = server.admit_client();
             let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
             assert!(!crate::quic::has_ticket(&target), "{n}");
             crate::quic::let_go(&carried);
             // One begun after it keeps what it learns.
             let target = crate::quic::target(&params).unwrap();
-            let identity = crate::quic::identity().unwrap();
+            let identity = server.admit_client();
             let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
             assert!(crate::quic::has_ticket(&target), "{n}");
             crate::quic::let_go(&carried);
@@ -5805,7 +5874,7 @@ mod quic_tests {
         let other = SshParams { port: 2, ..params.clone() };
         let target = crate::quic::target(&other).unwrap();
         crate::quic::forget(&params);
-        let identity = crate::quic::identity().unwrap();
+        let identity = server.admit_client();
         let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
         assert!(crate::quic::redial(&target).is_some());
         crate::quic::let_go(&carried);
@@ -5815,7 +5884,7 @@ mod quic_tests {
     /// in over SSH to the host on `port`.
     async fn carried(server: &MuxServer, at: SocketAddr, port: u16) -> crate::quic::Carried {
         let target = crate::quic::target(&params(port, Some("SHA256:test".into()))).unwrap();
-        let identity = crate::quic::identity().unwrap();
+        let identity = server.admit_client();
         crate::quic::dial(identity, server.asked(at), target, CLI.into()).await.unwrap()
     }
 
@@ -5839,7 +5908,7 @@ mod quic_tests {
             // node, kept since by another connection.
             let both_ways = SshParams { quic_tailnet: true, ..params(port, Some("SHA256:test".into())) };
             let other_way = crate::quic::target(&both_ways).unwrap().through_tailnet("127.0.0.1").unwrap();
-            crate::quic::keep_a_ticket(&other_way, server.identity.public_key(), &[server.at]);
+            server.keep_ticket(&other_way, server.at);
             let told = Told::default();
             let deliver = |net| told.tell(net);
             let params = params(port, None);
@@ -6190,7 +6259,7 @@ mod quic_tests {
         // shows: the reconnect dials QUIC at once, and the sign-in beside it
         // stops at the key.
         let approved = crate::quic::target(&elsewhere).unwrap();
-        crate::quic::keep_a_ticket(&approved, server.identity.public_key(), &[server.at]);
+        server.keep_ticket(&approved, server.at);
         assert!(crate::quic::redial(&approved).is_some());
         let told = Told::default();
         let (_out, out_rx) = unbounded_channel();
@@ -6232,8 +6301,7 @@ mod quic_tests {
             ..host.params()
         };
         let target = crate::quic::target(&approved).unwrap();
-        crate::quic::identity().unwrap();
-        crate::quic::keep_a_ticket(&target, server.identity.public_key(), &[path.at]);
+        server.keep_ticket(&target, path.at);
         assert!(crate::quic::redial(&target).is_some());
 
         // QUIC no longer gets through either: the sign-in beside the

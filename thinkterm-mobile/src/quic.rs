@@ -2,7 +2,7 @@
 //! (`wezterm-client/src/quic_way.rs`; `docs/thinkterm/quic.md`).
 //!
 //! Signed in over SSH, the phone runs `thinkterm cli quic-creds` on the
-//! host with a key of its own, made here and kept in memory, and is told
+//! host with a fresh key kept in memory for that host's reconnects, and is told
 //! where the host's mux server listens for QUIC and the key it answers
 //! with. It connects, accepting that key and no other (`thinkterm_quic`),
 //! and the protocol goes over QUIC from then on. The SSH session stays
@@ -282,6 +282,9 @@ struct Ticket {
     /// approved (`Target::host_key`), when it was said.
     names: Arc<[String]>,
     host_key: String,
+    /// The client key admitted by this server over SSH. Its lifetime and
+    /// scope are exactly those of the ticket, including on fast reconnects.
+    identity: Identity,
     server_key: Vec<u8>,
     addresses: Vec<SocketAddr>,
     idle_lifetime: Duration,
@@ -318,11 +321,8 @@ impl Ticket {
     }
 }
 
-/// What QUIC keeps for every connection of the app's: the key it connects
-/// with, made the first time; what each host's server said last; the hosts
-/// it failed for lately, each way; and the dials still in flight.
+/// Reconnect tickets, recent failures on each path and dials in flight.
 struct Kept {
-    identity: Option<Identity>,
     tickets: Vec<Ticket>,
     retry: Vec<(String, Retry)>,
     /// A token for each endpoint with live targets. Removing it revokes
@@ -348,7 +348,6 @@ impl Kept {
 }
 
 static KEPT: Mutex<Kept> = Mutex::new(Kept {
-    identity: None,
     tickets: Vec::new(),
     retry: Vec::new(),
     generations: Vec::new(),
@@ -564,17 +563,6 @@ pub(crate) fn unapproved(params: &SshParams) {
     }
 }
 
-/// The key the app connects with, made the first time it is asked for.
-pub(crate) fn identity() -> Result<Identity> {
-    let mut kept = kept();
-    if let Some(identity) = &kept.identity {
-        return Ok(identity.clone());
-    }
-    let identity = Identity::generate()?;
-    kept.identity = Some(identity.clone());
-    Ok(identity)
-}
-
 /// The command that asks the host's mux server, through its CLI at `cli`,
 /// to let `identity` in over QUIC, starting the server if need be.
 pub(crate) fn creds_command(cli: &str, identity: &Identity) -> String {
@@ -732,7 +720,6 @@ pub(crate) fn redial(target: &Target) -> Option<Redial> {
     if !kept.current(target) {
         return None;
     }
-    let identity = kept.identity.clone()?;
     let at = kept.tickets.iter().position(|ticket| ticket.base == target.base)?;
     let ticket = &kept.tickets[at];
     let going = match &ticket.path {
@@ -756,7 +743,7 @@ pub(crate) fn redial(target: &Target) -> Option<Redial> {
     }
     let ticket = &kept.tickets[at];
     Some(Redial {
-        identity,
+        identity: ticket.identity.clone(),
         server_key: ticket.server_key.clone(),
         addresses,
         cli: ticket.cli.clone(),
@@ -917,6 +904,7 @@ pub(crate) async fn dial(identity: Identity, asked: Asked, mut target: Target, c
         path: target.path.clone(),
         names: target.names.clone(),
         host_key: target.host_key.clone(),
+        identity,
         server_key: asked.server_key,
         addresses: kept_addresses,
         idle_lifetime: asked.idle_lifetime,
@@ -1058,7 +1046,6 @@ pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
     // clears it (`tailnet_changed`).
     crate::tailnet::tailnet_use_system_network(false);
     let mut kept = kept();
-    kept.identity = None;
     kept.tickets.clear();
     kept.retry.clear();
     kept.generations.clear();
@@ -1074,12 +1061,14 @@ pub(crate) fn has_ticket(target: &Target) -> bool {
 /// Keeps what a server with `server_key` at `addresses` would have said for
 /// `target`, the way it goes and under its host key, for tests.
 #[cfg(test)]
-pub(crate) fn keep_a_ticket(target: &Target, server_key: &[u8], addresses: &[SocketAddr]) {
+pub(crate) fn keep_a_ticket(target: &Target, server_key: &[u8], addresses: &[SocketAddr]) -> Identity {
+    let identity = Identity::generate().unwrap();
     kept().tickets.push(Ticket {
         base: target.base.clone(),
         path: target.path.clone(),
         names: target.names.clone(),
         host_key: target.host_key.clone(),
+        identity: identity.clone(),
         server_key: server_key.to_vec(),
         addresses: addresses.to_vec(),
         idle_lifetime: Duration::from_secs(60 * 60),
@@ -1087,6 +1076,7 @@ pub(crate) fn keep_a_ticket(target: &Target, server_key: &[u8], addresses: &[Soc
         cli: "/opt/tt/bin/thinkterm".into(),
         rtt: Duration::ZERO,
     });
+    identity
 }
 
 /// Sets the round trip kept for `target`, the way it goes, as if its last
@@ -1191,7 +1181,6 @@ mod tests {
     #[test]
     fn what_the_server_said_goes_with_the_host_key_it_was_said_under() {
         let _one = one_at_a_time();
-        identity().unwrap();
         let target = target(&params()).unwrap();
         kept().tickets.push(ticket(&target, Duration::ZERO));
         assert!(redial(&target).is_some());
@@ -1222,7 +1211,6 @@ mod tests {
     #[test]
     fn what_the_server_said_goes_once_the_host_s_addresses_are_edited() {
         let _one = one_at_a_time();
-        identity().unwrap();
         let host = |others: &str| target(&SshParams { other_addresses: vec![others.into()], ..params() }).unwrap();
         let before = host("192.0.2.7, host.lan:2222");
         kept().tickets.push(ticket(&before, Duration::ZERO));
@@ -1243,7 +1231,6 @@ mod tests {
     #[test]
     fn a_connection_with_no_key_approved_forgets_what_was_said_under_the_last() {
         let _one = one_at_a_time();
-        identity().unwrap();
         let approved = target(&params()).unwrap();
         kept().tickets.push(ticket(&approved, Duration::ZERO));
         unapproved(&params());
@@ -1412,6 +1399,7 @@ mod tests {
             path: target.path.clone(),
             names: target.names.clone(),
             host_key: target.host_key.clone(),
+            identity: Identity::generate().unwrap(),
             server_key: Identity::generate().unwrap().public_key().to_vec(),
             addresses: vec![at.parse().unwrap()],
             idle_lifetime: Duration::from_secs(60 * 60),
@@ -1436,7 +1424,6 @@ mod tests {
     fn what_a_reconnect_would_dial_goes_once_asked_again_or_the_tailnet_changes() {
         let _one = one_at_a_time();
         let target = target(&params()).unwrap();
-        identity().unwrap();
         kept().tickets.push(ticket(&target, Duration::from_millis(500)));
         let redial = redial(&target).expect("kept");
         assert_eq!(redial.head_start, Duration::from_millis(1550));
@@ -1478,7 +1465,6 @@ mod tests {
     #[test]
     fn a_removed_alternate_cannot_choose_the_tailnet_route_on_reconnect() {
         let _one = one_at_a_time();
-        identity().unwrap();
         let name = "box.private.ts.net";
         let _node = crate::tailnet::stand_in::put_in_place(name, "100.100.1.2".parse().unwrap(), 22);
         let mut params = SshParams { quic_tailnet: true, other_addresses: vec![name.into()], ..params() };
@@ -1495,7 +1481,6 @@ mod tests {
     #[test]
     fn a_reconnect_goes_the_way_the_last_connection_went_while_that_way_is() {
         let _one = one_at_a_time();
-        identity().unwrap();
         let name = "box.example.ts.net";
         let params = SshParams {
             host: name.into(),
@@ -1531,7 +1516,6 @@ mod tests {
     fn a_way_given_up_on_waits_from_then_and_its_end_counts_it_once() {
         let _one = one_at_a_time();
         let target = target(&params()).unwrap();
-        identity().unwrap();
         kept().tickets.push(ticket(&target, Duration::from_millis(500)));
         unanswered(&params(), target.path());
         assert!(!target.may_try(), "nothing dialled from now goes over QUIC");

@@ -5574,7 +5574,6 @@ mod tests {
         let target = crate::quic::target(&params).unwrap();
         state.last_host = Some((params.host.clone(), params.port, params.user.clone()));
         state.ssh = Some(params.clone());
-        crate::quic::identity().unwrap();
         crate::quic::keep_a_ticket(&target, &[7; thinkterm_quic::PUBLIC_KEY_LEN], &["192.0.2.7:60001".parse().unwrap()]);
         state.handle(Cmd::Disconnect);
         assert!(state.ssh.is_none());
