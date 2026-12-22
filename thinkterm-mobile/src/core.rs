@@ -76,6 +76,11 @@ const REDIAL_FIRST: Duration = Duration::from_secs(1);
 const REDIAL_MOST: Duration = Duration::from_secs(15);
 const REDIAL_TRIES: u32 = 20;
 
+/// The shell's settings that are the core's own, for its dials -- whether
+/// they may move to QUIC, and through the app's own tailnet node too
+/// (`Cmd::SetSetting`): the App has no such settings.
+const CORE_SETTINGS: &[&str] = &["quic", "quic_tailnet"];
+
 /// The chat's view is made again at most this often from what its bridge
 /// sends: words written as they come are a few refreshes a second, and
 /// the lines of a chat opening one. Each is the whole chat, made here and
@@ -783,7 +788,7 @@ struct State {
     /// anew, which a reconnect of the App's own can meet. An entry goes
     /// when its upload ends.
     upload_panes: std::collections::HashMap<u64, (thinkterm_proto::PaneId, Option<String>)>,
-    /// The host each upload begun was begun on (`icons_host` then): one
+    /// The host each upload begun was begun on (`last_host` then): one
     /// whose host has changed by the time its file is ready -- edited and
     /// connected to again -- is not sent to the new one.
     upload_hosts: std::collections::HashMap<u64, Option<(String, u16, String)>>,
@@ -900,8 +905,9 @@ struct State {
     /// The tab icon cards on show, shared with the shell's thread, which
     /// draws them: the built-in ones, then the host's (`Net::TabIcons`).
     icons: Arc<icons::Shown>,
-    /// The host (address, port, user) whose cards those are.
-    icons_host: Option<(String, u16, String)>,
+    /// Last endpoint (address, port, user). Retain it across disconnects
+    /// for the icon cache and host-key invalidation, without retaining a login.
+    last_host: Option<(String, u16, String)>,
     /// A frame was painted since: the rows may have changed.
     screen_dirty: bool,
     /// The shell just asked for the rows: the next made go out as new.
@@ -1063,7 +1069,7 @@ impl State {
             layout_polled: Instant::now(),
             repos_wanted: false,
             icons,
-            icons_host: None,
+            last_host: None,
             screen_dirty: false,
             screen_fresh: false,
             views_made: Instant::now(),
@@ -2521,7 +2527,7 @@ impl State {
                 if let Some(app) = &self.app {
                     self.upload_panes.insert(id, (app.focused_pane(), app.server_id()));
                 }
-                self.upload_hosts.insert(id, self.icons_host.clone());
+                self.upload_hosts.insert(id, self.last_host.clone());
             }
             Cmd::Upload { id, name, path } => {
                 // The pane focused as it was begun; one begun with no App
@@ -2529,7 +2535,7 @@ impl State {
                 if let Some(app) = &self.app {
                     self.upload_panes.entry(id).or_insert_with(|| (app.focused_pane(), app.server_id()));
                 }
-                let moved = self.upload_hosts.remove(&id).is_some_and(|begun| begun != self.icons_host);
+                let moved = self.upload_hosts.remove(&id).is_some_and(|begun| begun != self.last_host);
                 if moved {
                     self.upload_ended(id, Err("the host changed".into()));
                 } else {
@@ -2554,8 +2560,15 @@ impl State {
                 }
             }
             // Forgotten for the dials made again by itself too: they ask
-            // for the key the host has now.
+            // for the key the host has now. What the host's server said for
+            // QUIC under the old key goes with it.
             Cmd::ForgetHostKey => {
+                if let Some(ssh) = self.ssh.as_ref() {
+                    crate::quic::forget(ssh);
+                } else if let Some((host, port, user)) = &self.last_host {
+                    // Disconnect drops credentials, but keeps this endpoint.
+                    crate::quic::forget_endpoint(host, *port, user);
+                }
                 if let Some(link) = &self.link {
                     link.forget_host_key();
                 }
@@ -2831,13 +2844,14 @@ impl State {
                 // The core's own: the connection up now stays as it is, and
                 // its next dials follow the setting. The App has no such
                 // setting.
-                if key == "quic" {
-                    let quic = self.quic_allowed();
+                if CORE_SETTINGS.contains(&key.as_str()) {
+                    let (quic, quic_tailnet) = (self.quic_allowed(), self.quic_tailnet_allowed());
                     if let Some(link) = &self.link {
-                        link.set_quic(quic);
+                        link.set_quic(quic, quic_tailnet);
                     }
                     if let Some(ssh) = self.ssh.as_mut() {
                         ssh.quic = quic;
+                        ssh.quic_tailnet = quic_tailnet;
                     }
                     return;
                 }
@@ -3140,10 +3154,22 @@ impl State {
     /// Whether a connection may move to QUIC: the shell's `quic` setting,
     /// off unless it turns it on.
     fn quic_allowed(&self) -> bool {
+        self.setting_on("quic")
+    }
+
+    /// Whether a connection signed in to through the app's own tailnet node
+    /// may move to QUIC through the node: the shell's `quic_tailnet`
+    /// setting, off unless it turns it on, and only with `quic` on too.
+    fn quic_tailnet_allowed(&self) -> bool {
+        self.quic_allowed() && self.setting_on("quic_tailnet")
+    }
+
+    /// Whether the shell set `key` to "true".
+    fn setting_on(&self, key: &str) -> bool {
         self.settings
             .iter()
             .rev()
-            .find(|(key, _)| key == "quic")
+            .find(|(set, _)| set == key)
             .is_some_and(|(_, value)| value == "true")
     }
 
@@ -3167,16 +3193,17 @@ impl State {
         // No host's cards on another's tabs: the built-in ones until this
         // host's are read. The same host again keeps its own meanwhile.
         let host = (params.ssh.host.clone(), params.ssh.port, params.ssh.user.clone());
-        if self.icons_host.as_ref() != Some(&host) {
+        if self.last_host.as_ref() != Some(&host) {
             self.monitor.forget_host();
             self.show_icons(icons::catalog());
-            self.icons_host = Some(host);
+            self.last_host = Some(host);
             // Another host's panes are other agents.
             self.chats_kept.clear();
             self.pending_sends.clear();
         }
         let mut params = params;
         params.ssh.quic = self.quic_allowed();
+        params.ssh.quic_tailnet = self.quic_tailnet_allowed();
         self.device_id = params.device_id.clone();
         self.fonts = Some(Rc::new(load_fonts(&params.font_paths)?));
         self.size_pt = params.size_pt;
@@ -3490,8 +3517,8 @@ impl State {
             }
             Net::Connected { via, quic } => {
                 self.set_via(via);
-                self.set_quic(quic);
-                if quic {
+                self.set_quic(quic.is_some());
+                if quic.is_some() {
                     self.notify.on_log("connected over QUIC".into());
                 }
                 link.opened(quic);
@@ -3944,9 +3971,9 @@ impl State {
             app.visibility_changed(false);
         }
         app.composing(self.composing);
-        // "quic" is the core's own (`Cmd::SetSetting`): the App has no such
-        // setting.
-        for (key, value) in self.settings.iter().filter(|(key, _)| key != "quic") {
+        // QUIC's are the core's own (`Cmd::SetSetting`): the App has no such
+        // settings.
+        for (key, value) in self.settings.iter().filter(|(key, _)| !CORE_SETTINGS.contains(&key.as_str())) {
             if let Err(err) = app.set_setting(key, value) {
                 self.notify.on_log(format!("setting {key}: {err}"));
             }
@@ -4939,7 +4966,7 @@ mod tests {
         assert_eq!(state.chat.as_ref().unwrap().server.as_deref(), Some("server-a"));
 
         state.conn = Conn::Attaching;
-        state.on_net(state.link_serial, 0, Net::Connected { via: None, quic: false });
+        state.on_net(state.link_serial, 0, Net::Connected { via: None, quic: None });
         state.chat_cmd(ChatCmd::Retry);
         assert_eq!(state.chat.as_ref().unwrap().generation, original);
         state.conn = Conn::Ready;
@@ -5407,6 +5434,7 @@ mod tests {
             jump: None,
             other_addresses: Vec::new(),
             quic: false,
+            quic_tailnet: false,
         });
         state.conn = Conn::Disconnected("connection refused".into());
         assert!(state.dial_failed("ssh transport: Connection refused (os error 111)"));
@@ -5476,6 +5504,85 @@ mod tests {
         assert!(state.quic_allowed());
         state.handle(set("false"));
         assert!(!state.quic_allowed());
+    }
+
+    fn quic_params() -> SshParams {
+        SshParams {
+            request_id: String::new(),
+            host: "box.example".into(),
+            port: 22,
+            user: "someone".into(),
+            auth: crate::ssh::Auth::Password(String::new()),
+            known_host: Some("SHA256:old".into()),
+            remote_command: String::new(),
+            keepalive_secs: 0,
+            jump: None,
+            other_addresses: Vec::new(),
+            quic: false,
+            quic_tailnet: false,
+        }
+    }
+
+    /// QUIC through the app's own tailnet node has a switch of its own, off
+    /// unless the shell turns it on, and goes only with QUIC itself on: the
+    /// next dial follows both.
+    #[test]
+    fn quic_through_the_tailnet_is_off_until_both_switches_are_on() {
+        let mut state = state();
+        state.ssh = Some(quic_params());
+        assert!(!state.quic_tailnet_allowed(), "no setting given: off");
+        let set = |key: &str, value: &str| Cmd::SetSetting {
+            key: key.into(),
+            value: value.into(),
+        };
+        state.handle(set("quic_tailnet", "true"));
+        assert!(!state.quic_tailnet_allowed(), "not without QUIC itself");
+        assert!(!state.ssh.as_ref().unwrap().quic_tailnet);
+        state.handle(set("quic", "true"));
+        let ssh = state.ssh.as_ref().unwrap();
+        assert!(ssh.quic && ssh.quic_tailnet, "the next dial follows both");
+        state.handle(set("quic", "false"));
+        let ssh = state.ssh.as_ref().unwrap();
+        assert!(!ssh.quic && !ssh.quic_tailnet, "QUIC off: none through the tailnet either");
+        state.handle(set("quic", "true"));
+        state.handle(set("quic_tailnet", "false"));
+        let ssh = state.ssh.as_ref().unwrap();
+        assert!(ssh.quic && !ssh.quic_tailnet);
+    }
+
+    /// A host key forgotten takes what the host's server said for QUIC with
+    /// it: the next connection signs in first, and asks again.
+    #[test]
+    fn a_forgotten_host_key_takes_what_quic_kept_for_the_host() {
+        let _one = crate::quic::one_at_a_time();
+        let mut state = state();
+        let params = SshParams { quic: true, ..quic_params() };
+        state.ssh = Some(params.clone());
+        let target = crate::quic::target(&params).unwrap();
+        crate::quic::keep_a_ticket(&target, &[7; thinkterm_quic::PUBLIC_KEY_LEN], &["192.0.2.7:60001".parse().unwrap()]);
+        assert!(crate::quic::has_ticket(&target));
+        state.handle(Cmd::ForgetHostKey);
+        assert!(!crate::quic::has_ticket(&target));
+        assert_eq!(state.ssh.as_ref().unwrap().known_host, None);
+    }
+
+    #[test]
+    fn forgetting_a_disconnected_host_revokes_its_quic_ticket() {
+        let _one = crate::quic::one_at_a_time();
+        let mut state = state();
+        let params = SshParams { quic: true, ..quic_params() };
+        let target = crate::quic::target(&params).unwrap();
+        state.last_host = Some((params.host.clone(), params.port, params.user.clone()));
+        state.ssh = Some(params.clone());
+        crate::quic::identity().unwrap();
+        crate::quic::keep_a_ticket(&target, &[7; thinkterm_quic::PUBLIC_KEY_LEN], &["192.0.2.7:60001".parse().unwrap()]);
+        state.handle(Cmd::Disconnect);
+        assert!(state.ssh.is_none());
+        assert!(crate::quic::has_ticket(&target));
+        state.handle(Cmd::ForgetHostKey);
+        assert!(!crate::quic::has_ticket(&target));
+        let approved_again = crate::quic::target(&params).unwrap();
+        assert!(crate::quic::redial(&approved_again).is_none());
     }
 
     #[test]
@@ -5752,7 +5859,7 @@ mod tests {
         state.handle(Cmd::Disconnect);
         // Install a successor without opening a real SSH connection or GPU.
         let link = crate::link::test_link();
-        link.opened(false);
+        link.opened(None);
         state.link = Some(link.clone());
         state.conn = Conn::Connecting;
         state.set_status("new connection");
@@ -5824,7 +5931,7 @@ mod tests {
         assert!(!ready(&mut check, Instant::now()));
         let (before, _) = asked_on(&mut wire);
         let (_, mut later) = crate::link::test_dial(&link);
-        link.opened(false);
+        link.opened(None);
         assert!(!ready(&mut check, Instant::now()));
         let (after, _) = asked_on(&mut later);
         answer_dimensions(&link, before, 7);
@@ -5903,7 +6010,7 @@ mod tests {
         use thinkterm_session::host::PduLink;
         for quic in [false, true] {
             let (link, mut wire) = crate::link::test_link_open();
-            link.opened(quic);
+            link.opened(quic.then_some(crate::quic::Path::System));
             let mut check = ConnectionCheck::default();
             link.check_pane(7);
             let (first, _) = asked_on(&mut wire);
@@ -5938,7 +6045,7 @@ mod tests {
     fn only_a_shared_ssh_upload_can_delay_the_terminal() {
         for quic in [false, true] {
             let (link, _wire) = crate::link::test_link_open();
-            link.opened(quic);
+            link.opened(quic.then_some(crate::quic::Path::System));
             let mut check = ConnectionCheck::default();
             link.upload(1, "example".into(), "example".into()).unwrap();
             link.check_pane(7);
@@ -6770,7 +6877,7 @@ mod tests {
             dial,
             Net::Connected {
                 via: None,
-                quic: false,
+                quic: None,
             },
         );
         state.chat_say("are you there?".into(), vec![]);
@@ -6871,14 +6978,14 @@ mod tests {
         let link = crate::link::test_link();
         state.link = Some(link.clone());
         let (first, _) = link.begin_dial();
-        let lan = Net::Connected { via: Some("192.168.1.10".into()), quic: false };
+        let lan = Net::Connected { via: Some("192.168.1.10".into()), quic: None };
         state.handle(Cmd::Net { serial, dial: first, net: lan });
         // Down: none until it is back.
         state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("gone".into()) });
         // The App's own redial leaves the status as it was; through another
         // of the host's addresses, the shell hears of it all the same.
         let (second, _) = link.begin_dial();
-        let public = || Net::Connected { via: Some("203.0.113.7:2222".into()), quic: true };
+        let public = || Net::Connected { via: Some("203.0.113.7:2222".into()), quic: Some(crate::quic::Path::System) };
         state.handle(Cmd::Net { serial, dial: second, net: public() });
         state.handle(Cmd::Net { serial, dial: second, net: public() });
         // Ended by the person: its close never comes through, the label goes.
@@ -6902,7 +7009,7 @@ mod tests {
         let serial = state.link_serial;
         let link = crate::link::test_link();
         state.link = Some(link.clone());
-        let up = |via: &str| Net::Connected { via: Some(via.into()), quic: true };
+        let up = |via: &str| Net::Connected { via: Some(via.into()), quic: Some(crate::quic::Path::System) };
         let (first, _) = link.begin_dial();
         state.handle(Cmd::Net { serial, dial: first, net: up("192.0.2.10") });
         // Given up on by the App: its close comes after it was let go of.
@@ -6942,7 +7049,7 @@ mod tests {
         let serial = state.link_serial;
         let link = crate::link::test_link();
         state.link = Some(link.clone());
-        let up = || Net::Connected { via: None, quic: false };
+        let up = || Net::Connected { via: None, quic: None };
         // The first dial, up, carrying an upload; then given up on.
         let (first, mut first_wire) = crate::link::test_dial(&link);
         state.handle(Cmd::Net { serial, dial: first, net: up() });
@@ -6980,7 +7087,7 @@ mod tests {
         let (first, mut first_wire) = crate::link::test_dial(&link);
         let up = Net::Connected {
             via: None,
-            quic: false,
+            quic: None,
         };
         state.handle(Cmd::Net {
             serial,
@@ -7025,13 +7132,13 @@ mod tests {
         let serial = state.link_serial;
         let link = crate::link::test_link();
         let (first, _) = link.begin_dial();
-        link.opened(false);
+        link.opened(None);
         state.link = Some(link.clone());
         // The App lets the reconnect go, then dials again on the same link
         // before the first dial's thread has said goodbye.
         link.shutdown();
         let (second, mut answer) = link.begin_dial();
-        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected { via: None, quic: false } });
+        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected { via: None, quic: None } });
         state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("let go".into()) });
         assert!(matches!(answer.try_recv(), Ok(None)), "the second dial still waits for its own");
         assert!(!link.is_open());

@@ -157,6 +157,10 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     /// off: only a change is stored, so a phone that turned it off keeps
     /// it off.
     var quic by pref("conn.quic", true) { Sessions.all.forEach { it.applyQuic() } }
+    /// Move a host reached through the app's own tailnet to QUIC through
+    /// it too, with `quic` on; the next connection takes it. Off unless
+    /// turned on.
+    var quicTailnet by pref("conn.quictailnet", false) { Sessions.all.forEach { it.applyQuic() } }
     /// A connected computer's menu offers its Server Status page.
     var serverStatus by pref("monitor.enabled", true)
     /// The Server Status page's seconds between samples (3, 5 or 7), and

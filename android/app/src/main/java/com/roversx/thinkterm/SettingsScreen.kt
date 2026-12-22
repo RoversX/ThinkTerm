@@ -71,6 +71,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -514,6 +515,15 @@ private fun SettingsSection(
                 Group(footer = tr("c.quic.foot")) {
                     SwitchRow(tr("c.quic"), settings.quic) { settings.quic = it }
                 }
+                // Hosts through the app's own tailnet node: a switch of
+                // their own, that goes only with QUIC's.
+                if (TailnetStore.supported) {
+                    Group(footer = tr("c.quic.tailnet.foot")) {
+                        SwitchRow(tr("c.quic.tailnet"), settings.quicTailnet, enabled = settings.quic) {
+                            settings.quicTailnet = it
+                        }
+                    }
+                }
                 Group(footer = tr("monitor.setting.foot")) {
                     SwitchRow(tr("monitor.setting"), settings.serverStatus) { settings.serverStatus = it }
                 }
@@ -738,14 +748,22 @@ private fun PushRow(title: String, value: String, swatch: Color? = null, onClick
 }
 
 /// A switch row: the whole row toggles it, and TalkBack reads it as one switch.
+/// Not `enabled`: greyed, as iOS greys a disabled one, and TalkBack says so.
 @Composable
-internal fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun SwitchRow(title: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     val touch = remember { MutableInteractionSource() }
-    RowFrame(Modifier.toggleable(checked, touch, indication = null, role = Role.Switch, onValueChange = onChange)) {
-        RowTitle(title)
-        IosSwitch(checked, interactionSource = touch, onChange = null)
+    RowFrame(
+        Modifier.toggleable(checked, touch, indication = null, enabled = enabled, role = Role.Switch, onValueChange = onChange),
+    ) {
+        RowTitle(title, color = if (enabled) null else groupedColors().tertiary)
+        Box(if (enabled) Modifier else Modifier.alpha(DISABLED_ALPHA)) {
+            IosSwitch(checked, interactionSource = touch, onChange = null)
+        }
     }
 }
+
+/// How much of a disabled switch shows, as iOS draws one.
+private const val DISABLED_ALPHA = 0.5f
 
 /// A value with a − / + stepper; a side greys out at its limit.
 @Composable

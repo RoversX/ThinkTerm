@@ -63,6 +63,10 @@ pub struct SshParams {
     /// Whether the protocol may move to QUIC where the host's ThinkTerm
     /// offers it (`quic`): the app's setting.
     pub quic: bool,
+    /// Whether, with `quic`, a host signed in to through the app's own
+    /// tailnet node may move to QUIC through the node too: the app's
+    /// setting, off by default.
+    pub quic_tailnet: bool,
 }
 
 /// A host the connection goes through on its way, as `ssh -J` has it: it
@@ -91,7 +95,10 @@ impl std::fmt::Debug for Auth {
 
 impl std::fmt::Debug for SshParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SshParams").field("quic", &self.quic).finish_non_exhaustive()
+        f.debug_struct("SshParams")
+            .field("quic", &self.quic)
+            .field("quic_tailnet", &self.quic_tailnet)
+            .finish_non_exhaustive()
     }
 }
 
@@ -250,11 +257,11 @@ pub enum Net {
     },
     /// Signed in, the proxy running. `via` is the address the connection
     /// went through when it was one of the host's others (`addresses`),
-    /// as a person writes it; `quic` when QUIC carries the protocol
-    /// (`quic`), SSH what goes beside it.
+    /// as a person writes it. `quic` is this dial's actual QUIC path,
+    /// independent of any SSH session beside it.
     Connected {
         via: Option<String>,
-        quic: bool,
+        quic: Option<crate::quic::Path>,
     },
     /// The SSH session beside QUIC signed in to (again), as `via` in
     /// `Connected`: QUIC may connect before it, and it may go another way
@@ -1800,7 +1807,7 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
     let several = candidates.len() > 1;
     let reach = |host: String, port: u16| async move {
         match crate::tailnet::dial(&host, port).await {
-            Some(Ok(stream)) => Ok((Box::new(stream) as Stream, Duration::ZERO, ())),
+            Some(Ok((stream, _))) => Ok((Box::new(stream) as Stream, Duration::ZERO, ())),
             Some(Err(err)) => Err(err.context("reaching the jump host through the tailnet")),
             None => {
                 let began = std::time::Instant::now();
@@ -1840,8 +1847,9 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
 enum Way {
     /// Over the phone's own network.
     System,
-    /// Through the app's own tailnet node.
-    Tailnet,
+    /// Through the app's own tailnet node, the one taken when `nodes_gone`
+    /// of them had gone (`tailnet::dial`).
+    Tailnet { nodes_gone: u64 },
     /// Through a channel on the jump host's session.
     Jump,
 }
@@ -1851,10 +1859,19 @@ impl Way {
     fn label(self) -> &'static str {
         match self {
             Self::System => "system",
-            Self::Tailnet => "tailnet",
+            Self::Tailnet { .. } => "tailnet",
             Self::Jump => "jump",
         }
     }
+}
+
+/// Whether a session that reached its host `way` went where QUIC goes by
+/// `path`: over the phone's own network, or through the app's own node.
+fn same_way(path: &crate::quic::Path, way: Way) -> bool {
+    matches!(
+        (path, way),
+        (crate::quic::Path::System, Way::System) | (crate::quic::Path::Tailnet { .. }, Way::Tailnet { .. })
+    )
 }
 
 /// A session signed in to the host, and what it took to reach it.
@@ -1866,6 +1883,9 @@ struct SignedIn {
     /// writes it (`addresses`).
     via: Option<String>,
     way: Way,
+    /// The name or address of the host's that got through: through the
+    /// app's own node, the one the node has the machine by.
+    reached: String,
 }
 
 /// Reach the host and sign in, as every connection to it is made: through
@@ -1898,7 +1918,9 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
         let jump_login = jump_login.clone();
         async move {
             match crate::tailnet::dial(&host, port).await {
-                Some(Ok(stream)) => return Ok((Box::new(stream) as Stream, Duration::ZERO, Way::Tailnet)),
+                Some(Ok((stream, nodes_gone))) => {
+                    return Ok((Box::new(stream) as Stream, Duration::ZERO, Way::Tailnet { nodes_gone }))
+                }
                 Some(Err(err)) => return Err(err.context("reaching the machine through the tailnet")),
                 None => {}
             }
@@ -1981,6 +2003,7 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
         _through,
         via,
         way: reached_by,
+        reached: address.0,
     })
 }
 
@@ -2170,6 +2193,9 @@ async fn run(
     out_rx: UnboundedReceiver<Out>,
     deliver: &dyn Fn(Net),
 ) -> Result<String> {
+    // A key forgotten where the core was not told leaves nothing of what
+    // was said under it to come back with.
+    crate::quic::unapproved(&params);
     let target = crate::quic::target(&params);
     let mut sign_in: SigningIn<'_> = Box::pin(signed_in(&params, deliver));
     // A reconnect with what the host's server said last time goes over QUIC
@@ -2180,15 +2206,16 @@ async fn run(
     let redial = target
         .as_ref()
         .filter(|_| !needs_someone(&params.auth))
-        .and_then(|target| Some((target, crate::quic::redial(target)?)));
-    if let Some((target, redial)) = redial {
+        .and_then(crate::quic::redial);
+    if let Some(redial) = redial {
         // Once signed in, QUIC has its head start and no more: where it
         // does not answer, the server is asked again over SSH, as on a
         // first connection.
         let wait = redial.head_start;
+        let target = redial.target().clone();
         let head_start = tokio::time::sleep(wait);
         tokio::pin!(head_start);
-        let dial = redial.dial(target);
+        let dial = redial.dial();
         tokio::pin!(dial);
         let carried = loop {
             tokio::select! {
@@ -2200,11 +2227,12 @@ async fn run(
                         target.asked_again();
                         return Err(err);
                     }
-                    // A host the sign-in reached through the app's tailnet
-                    // stays on SSH, as on a first connection: the tailnet
-                    // may have come up since QUIC last carried it.
-                    Ok(done) if done.way != Way::System => {
-                        log::info!("{}: signed in through the app's tailnet; staying on SSH", target.log);
+                    // Signed in another way than QUIC went last time --
+                    // through the app's tailnet now, or no longer: the
+                    // server is asked again over SSH, as on a first
+                    // connection, the way the sign-in went.
+                    Ok(done) if !same_way(target.path(), done.way) => {
+                        log::info!("{}: signed in another way than last time; asking over SSH", target.log);
                         target.asked_again();
                         signed = Some(Ok(done));
                         break None;
@@ -2223,7 +2251,7 @@ async fn run(
             let _path = {
                 let path = Arc::new(carried.dialed.clone());
                 network::note(|s| {
-                    s.connected("system", Some(&path));
+                    s.connected(carried.target.path().label(), Some(&path));
                     if let Some(Ok(done)) = &signed { s.ssh_path(Some(done.way.label())); }
                 });
                 path
@@ -2234,7 +2262,7 @@ async fn run(
                 None => SideStart::Signing(sign_in),
             };
             let cli = Some(carried.cli.clone());
-            deliver(Net::Connected { via, quic: true });
+            deliver(Net::Connected { via, quic: Some(carried.target.path().clone()) });
             return carry(&params, deliver, out_rx, Carrier::Quic(carried), side, None, cli).await;
         }
     }
@@ -2243,6 +2271,7 @@ async fn run(
         _through,
         via,
         way,
+        reached,
     } = match signed {
         Some(done) => done?,
         None => sign_in.await?,
@@ -2260,8 +2289,17 @@ async fn run(
         params.remote_command.clone()
     };
     // QUIC, where the host may have it: asked for over this session, the
-    // proxy started beside it should it take long.
-    let took = match (target.filter(|target| way == Way::System && target.may_try()), &cli) {
+    // proxy started beside it should it take long. It goes the way the
+    // sign-in went: over the phone's own network, at those of the host's
+    // names the app's own node does not have; or through the node, where
+    // the person lets it, to the machine the sign-in reached. Never through
+    // a jump host.
+    let routed = target.and_then(|target| match way {
+        Way::System => Some(target.over_system_network()?.reached_by(&reached)),
+        Way::Tailnet { nodes_gone } => Some(target.through_tailnet(&reached)?.signed_in_through(nodes_gone)),
+        Way::Jump => None,
+    });
+    let took = match (routed.filter(crate::quic::Target::may_try), &cli) {
         (Some(target), Some(found)) => over_ssh(&session, &mut channel, &command, target, found).await?,
         _ => {
             bounded("exec", channel.exec(true, command)).await?;
@@ -2276,7 +2314,10 @@ async fn run(
         }
         Took::Proxy(first) => Carrier::Ssh(channel, first),
     };
-    let quic = matches!(carrier, Carrier::Quic(_));
+    let quic = match &carrier {
+        Carrier::Quic(carried) => Some(carried.target.path().clone()),
+        Carrier::Ssh(..) => None,
+    };
     #[cfg(any(target_os = "ios", test))]
     let _path = {
         let path = match &carrier {
@@ -2344,9 +2385,9 @@ async fn over_ssh(
                 network::note(|s| s.quic_failed("mux server unavailable"));
                 log::info!("{}: mux server unavailable; staying on SSH", target.log);
             } else if timed_out(&err) {
-                target.failed("SSH channel timed out");
+                target.not_connected("SSH channel timed out");
             } else {
-                target.failed("QUIC credentials unavailable");
+                target.not_connected("QUIC credentials unavailable");
             }
             return Ok(Took::Proxy(start_proxy(channel, command).await?));
         }
@@ -2378,7 +2419,7 @@ async fn over_ssh(
         Raced::Quic(carried) => Ok(Took::Quic(carried)),
         // SSH carries it, at once.
         Raced::QuicFailed(err) => {
-            target.failed(failure_kind(&err));
+            target.not_connected(failure_kind(&err));
             now.notify_one();
             Ok(Took::Proxy(proxy.await?))
         }
@@ -2394,7 +2435,7 @@ async fn over_ssh(
                         log::info!("{}: closing late connection after SSH proxy started", target.log);
                         crate::quic::let_go(&carried);
                     }
-                    Ok(Err(err)) => target.failed(failure_kind(&err)),
+                    Ok(Err(err)) => target.not_connected(failure_kind(&err)),
                     Err(_) => {}
                 }
             });
@@ -2404,7 +2445,7 @@ async fn over_ssh(
         Raced::Proxy(Err(why)) => match dial.await {
             Ok(Ok(carried)) => Ok(Took::Quic(carried)),
             Ok(Err(err)) => {
-                target.failed(failure_kind(&err));
+                target.not_connected(failure_kind(&err));
                 Err(why)
             }
             Err(_) => Err(why),
@@ -2946,10 +2987,12 @@ async fn carry<'a>(
                         if let Some(log) = quic_log {
                             log::info!("{log}: parallel SSH signed in");
                         }
-                        // Through the app's tailnet now: the host's next
-                        // connection stays on SSH, as a first one would.
-                        if done.way != Way::System {
-                            if let Some((_, target, _)) = quic.as_ref() {
+                        // Another way than QUIC goes -- through the app's
+                        // tailnet now, or no longer: the host's next
+                        // connection is asked over SSH, as a first one
+                        // would be, the way it goes then.
+                        if let Some((_, target, _)) = quic.as_ref() {
+                            if !same_way(target.path(), done.way) {
                                 target.asked_again();
                             }
                         }
@@ -3033,7 +3076,10 @@ async fn carry<'a>(
                             break Ok("closed by the client".into());
                         }
                     }
+                    // Gone with the app's own node: no word from the server.
+                    let with_node = quic.as_ref().is_some_and(|(_, target, _)| target.node_went());
                     break Ok(match ended {
+                        Ok(_) if with_node => "the tailnet's node stopped".into(),
                         Ok(_) => "the host's mux server closed the connection".into(),
                         Err(err) => format!("the connection dropped: {err}"),
                     });
@@ -3207,6 +3253,7 @@ mod host_key_tests {
             keepalive_secs: 0,
             jump: None,
             quic: false,
+            quic_tailnet: false,
         };
         // The server refuses a session after the login.
         let result = tokio::time::timeout(
@@ -3257,6 +3304,7 @@ mod host_key_tests {
             keepalive_secs: 0,
             jump: None,
             quic: false,
+            quic_tailnet: false,
         };
         let result = tokio::time::timeout(Duration::from_secs(5), run(params, receiver, &|_| {}))
             .await
@@ -3286,6 +3334,7 @@ mod host_key_tests {
             keepalive_secs: 0,
             jump: None,
             quic: false,
+            quic_tailnet: false,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3327,6 +3376,7 @@ mod host_key_tests {
             keepalive_secs: 0,
             jump: None,
             quic: false,
+            quic_tailnet: false,
         };
         let err = format!("{:#}", run(params, receiver, &|_| {}).await.unwrap_err());
         assert!(err.starts_with("none of the host's addresses answered: "), "{err}");
@@ -3383,6 +3433,7 @@ mod host_key_tests {
                 jump: None,
                 other_addresses: Vec::new(),
                 quic: false,
+                quic_tailnet: false,
             };
             // The server intentionally refuses opening a session after auth.
             let result = tokio::time::timeout(
@@ -3571,6 +3622,7 @@ mod jump_tests {
             jump: Some(jump),
             other_addresses: Vec::new(),
             quic: false,
+            quic_tailnet: false,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(10),
@@ -3995,6 +4047,7 @@ mod security_key_tests {
             keepalive_secs: 0,
             jump: None,
             quic: false,
+            quic_tailnet: false,
         };
         let (_sender, receiver) = unbounded_channel();
         let events = std::cell::RefCell::new(Vec::new());
@@ -4131,6 +4184,7 @@ mod post_quantum_tests {
             keepalive_secs: 0,
             jump: None,
             quic: false,
+            quic_tailnet: false,
         };
         let (_sender, receiver) = unbounded_channel();
         let events = std::cell::RefCell::new(Vec::new());
@@ -4239,6 +4293,7 @@ mod install_tests {
             keepalive_secs: 0,
             jump: None,
             quic: false,
+            quic_tailnet: false,
         };
         Some((params, server))
     }
@@ -4268,7 +4323,7 @@ mod install_tests {
         assert!(told
             .borrow()
             .iter()
-            .any(|net| matches!(net, Net::Connected { quic: false, .. })));
+            .any(|net| matches!(net, Net::Connected { quic: None, .. })));
         // As the link lets go (`SshLink::let_go`): its last word, then its
         // sender dropped.
         out.send(Out::Unanswered).unwrap();
@@ -4438,10 +4493,15 @@ mod quic_tests {
 
         /// What `cli quic-creds` prints for it.
         fn creds(&self, port: u16) -> Vec<u8> {
+            self.creds_at("127.0.0.1", port)
+        }
+
+        /// The same, said for `address`.
+        fn creds_at(&self, address: &str, port: u16) -> Vec<u8> {
             let mut out = Vec::new();
             codec::Pdu::GetQuicCredsResponse(codec::GetQuicCredsResponse {
                 server_key: self.identity.public_key().to_vec(),
-                address: "127.0.0.1".into(),
+                address: address.into(),
                 port,
                 idle_lifetime_secs: 60 * 60,
             })
@@ -4457,6 +4517,17 @@ mod quic_tests {
         /// How many of its connections are open still.
         fn open(&self) -> usize {
             self.connections.lock().unwrap().iter().filter(|connection| connection.close_reason().is_none()).count()
+        }
+
+        /// Waits until it has heard that every connection it had is closed.
+        /// The app's goodbye goes out by itself, after its end of the
+        /// connection is done: a path cut at once may take it too.
+        async fn all_closed(&self) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while self.open() > 0 {
+                assert!(tokio::time::Instant::now() < deadline, "{} open still", self.open());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
 
         /// Closes every connection it has with `code`.
@@ -4530,6 +4601,7 @@ mod quic_tests {
             keepalive_secs: 0,
             jump: None,
             quic: true,
+            quic_tailnet: false,
         }
     }
 
@@ -4541,8 +4613,9 @@ mod quic_tests {
     /// it takes in and never answers. It notes
     /// every command, and the sessions it has, to cut them; while
     /// `drop_after_login` holds, ends each session soon after letting it
-    /// in (`kill`), as a host that allows no more does; and while
-    /// `stall_login` holds, never answers a login, saying it was asked.
+    /// in (`kill`), as a host that allows no more does; and answers a
+    /// login, saying it was asked, once `stall_login` no longer holds, and
+    /// `quic-creds` once `stall_creds` does not.
     struct FakeHost {
         logins: Arc<AtomicUsize>,
         commands: Arc<Mutex<Vec<String>>>,
@@ -4552,6 +4625,7 @@ mod quic_tests {
         kill: Arc<tokio::sync::Notify>,
         stall_login: Arc<AtomicBool>,
         login_asked: Arc<tokio::sync::Notify>,
+        stall_creds: Arc<AtomicBool>,
     }
 
     impl russh::server::Handler for FakeHost {
@@ -4559,7 +4633,9 @@ mod quic_tests {
         async fn auth_password(&mut self, user: &str, password: &str) -> Result<Answer> {
             if self.stall_login.load(Ordering::SeqCst) {
                 self.login_asked.notify_one();
-                std::future::pending::<()>().await;
+            }
+            while self.stall_login.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             if user != "someone" || password != "test-secret" {
                 return Ok(Answer::reject());
@@ -4591,6 +4667,9 @@ mod quic_tests {
                 return Ok(());
             }
             if command.contains(" quic-creds ") {
+                while self.stall_creds.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 match self.creds.lock().unwrap().clone() {
                     Some(creds) => {
                         session.data(channel, creds)?;
@@ -4629,6 +4708,7 @@ mod quic_tests {
         drop_after_login: Arc<AtomicBool>,
         stall_login: Arc<AtomicBool>,
         login_asked: Arc<tokio::sync::Notify>,
+        stall_creds: Arc<AtomicBool>,
         /// The way to each session, and where to tell it to go quiet.
         sessions: Arc<Mutex<Vec<(tokio::task::AbortHandle, Arc<tokio::sync::Notify>)>>>,
     }
@@ -4658,6 +4738,7 @@ mod quic_tests {
                 drop_after_login: Default::default(),
                 stall_login: Default::default(),
                 login_asked: Default::default(),
+                stall_creds: Default::default(),
                 sessions: Default::default(),
             };
             let (logins, commands, creds, drop_after_login, sessions) = (
@@ -4668,6 +4749,7 @@ mod quic_tests {
                 Arc::clone(&host.sessions),
             );
             let (stall_login, login_asked) = (Arc::clone(&host.stall_login), Arc::clone(&host.login_asked));
+            let stall_creds = Arc::clone(&host.stall_creds);
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let kill = Arc::new(tokio::sync::Notify::new());
@@ -4680,6 +4762,7 @@ mod quic_tests {
                         kill: Arc::clone(&kill),
                         stall_login: Arc::clone(&stall_login),
                         login_asked: Arc::clone(&login_asked),
+                        stall_creds: Arc::clone(&stall_creds),
                     };
                     // The session runs on a task of russh's own: what can
                     // be cut is the way to it.
@@ -4749,7 +4832,14 @@ mod quic_tests {
         /// Whether it said it connected, and over QUIC.
         fn connected(&self) -> Option<bool> {
             self.0.borrow().iter().find_map(|net| match net {
-                Net::Connected { quic, .. } => Some(*quic),
+                Net::Connected { quic, .. } => Some(quic.is_some()),
+                _ => None,
+            })
+        }
+
+        fn quic_path(&self) -> Option<crate::quic::Path> {
+            self.0.borrow().iter().find_map(|net| match net {
+                Net::Connected { quic, .. } => quic.clone(),
                 _ => None,
             })
         }
@@ -4864,7 +4954,7 @@ mod quic_tests {
                 while let Some(net) = receive.recv().await {
                     match net {
                         Net::Connected { quic: actual, .. } => {
-                            assert_eq!(actual, quic);
+                            assert_eq!(actual.is_some(), quic);
                             out.send(Out::Bytes(data.clone(), writes.mark(Some(sent.clone())))).unwrap();
                         }
                         Net::Window { upload: false } => window_moved = true,
@@ -4924,7 +5014,7 @@ mod quic_tests {
                 while let Some(net) = receive.recv().await {
                     match net {
                         Net::Connected { quic: actual, .. } => {
-                            assert_eq!(actual, quic);
+                            assert_eq!(actual.is_some(), quic);
                             out.send(Out::Bytes(b"terminal".to_vec(), Default::default())).unwrap();
                         }
                         Net::Data(data) => {
@@ -4975,7 +5065,7 @@ mod quic_tests {
             // read there.
             let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
             assert!(early.is_none(), "{time}: ended before it connected: {early:?}");
-            assert_eq!(told.connected(), Some(true), "{time}: over QUIC");
+            assert_eq!(told.quic_path(), Some(crate::quic::Path::System), "{time}");
             out.send(Out::Bytes(b"over quic".to_vec(), Default::default())).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"over quic").await;
             assert!(early.is_none(), "{time}: {early:?}");
@@ -4987,6 +5077,75 @@ mod quic_tests {
             assert_eq!(server.connections(), if time == "first" { 1 } else { 2 });
         }
         assert_eq!(host.logins.load(Ordering::SeqCst), 2, "each signed in over SSH beside QUIC");
+    }
+
+    /// A host whose addresses were edited is asked again over SSH, as on a
+    /// first connection: a reconnect by what its server said before would
+    /// still go by an address taken off it.
+    #[tokio::test]
+    async fn a_host_whose_addresses_were_edited_is_asked_again() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+        for (others, asked) in [("localhost", 1), ("localhost", 1), ("", 2), ("", 2)] {
+            let params = SshParams { other_addresses: vec![others.into()], ..host.params() };
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(params, out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+            assert!(early.is_none(), "{others:?}: {early:?}");
+            assert_eq!(told.quic_path(), Some(crate::quic::Path::System), "{others:?}");
+            assert_eq!(host.asked(), (asked, 0), "{others:?}");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        }
+    }
+
+    /// A reconnect dialling by what the host said before is no connection
+    /// once that is forgotten, with the host's key or as the app's own
+    /// tailnet changed, though the dial gets through: with SSH out of reach
+    /// too, there is none.
+    #[tokio::test]
+    async fn a_reconnect_by_what_is_forgotten_meanwhile_carries_nothing() {
+        let _one = one_at_a_time();
+        let _recording = crate::performance::tests::recording_session();
+        let report = Arc::new(network::Network::default());
+        network::bind_core(report.clone());
+        let server = MuxServer::new(true);
+        // No sshd listens there.
+        let params = params(1, Some("SHA256:test".into()));
+        let forgotten: [(&str, &dyn Fn()); 2] =
+            [("the key", &|| crate::quic::forget(&params)), ("the tailnet", &crate::quic::tailnet_changed)];
+        for (n, (what, forget)) in forgotten.into_iter().enumerate() {
+            let path = Path::to(server.at);
+            let target = crate::quic::target(&params).unwrap();
+            crate::quic::keep_a_ticket(&target, server.identity.public_key(), &[path.at]);
+            path.cut.store(true, Ordering::SeqCst);
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let (out, out_rx) = unbounded_channel();
+            out.send(Out::Bytes(b"after it was forgotten".to_vec(), Default::default())).unwrap();
+            let going = run(params.clone(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = runs_for(going.as_mut(), Duration::from_millis(100)).await;
+            assert!(early.is_none(), "{what}: dialling still: {early:?}");
+
+            forget();
+            path.cut.store(false, Ordering::SeqCst);
+            let why = ended(going.as_mut(), crate::quic::REDIAL_TIMEOUT + Duration::from_secs(5)).await;
+            assert!(why.is_err(), "{what}: {why:?}");
+            assert!(told.connected().is_none(), "{what}");
+            assert_eq!(server.connections(), n + 1, "{what}: the dial got through");
+            server.all_closed().await;
+            assert!(!crate::quic::has_ticket(&target), "{what}");
+            assert!(target.may_try(), "{what}: QUIC did not fail");
+            // The performance report says QUIC was tried all the same.
+            let said = report.take(false);
+            assert!(said.contains(r#""kind":"quic_failed","detail":"other""#), "{what}: {said}");
+        }
     }
 
     #[tokio::test]
@@ -5048,10 +5207,614 @@ mod quic_tests {
         assert_eq!(host.asked(), (2, 3), "asked each time QUIC was on");
     }
 
+    /// QUIC through the app's own tailnet node, by a stand-in for the node
+    /// (`tailnet::stand_in`), which only unix systems have.
+    #[cfg(unix)]
+    mod tailnet_node {
+        use super::*;
+
+        /// The name and address in the tailnet a stand-in for the app's own
+        /// node has the stand-in host by (`tailnet::stand_in`).
+        const TAILNET_NAME: &str = "box.example.ts.net";
+        const TAILNET_AT: &str = "100.100.1.2";
+
+        /// The stand-in host, as reached through the app's own tailnet node,
+        /// QUIC let go through the node.
+        fn through_node(host: &Host) -> SshParams {
+            SshParams {
+                host: TAILNET_NAME.into(),
+                quic_tailnet: true,
+                ..host.params()
+            }
+        }
+
+        /// A stand-in for the app's own node, its one machine the stand-in
+        /// host.
+        fn node_for(host: &Host) -> crate::tailnet::stand_in::InPlace {
+            crate::tailnet::stand_in::put_in_place(TAILNET_NAME, TAILNET_AT.parse().unwrap(), host.port)
+        }
+
+        /// Connects with `params`, expecting QUIC to carry it; sends a line,
+        /// sees it come back, and closes, within the times the first test
+        /// allows.
+        async fn connected_over_quic(params: &SshParams, time: &str) {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(params.clone(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
+            assert!(early.is_none(), "{time}: ended before it connected: {early:?}");
+            assert_eq!(told.quic_path(), Some(crate::quic::Path::Tailnet { host: TAILNET_NAME.into() }), "{time}");
+            out.send(Out::Bytes(b"over quic".to_vec(), Default::default())).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"over quic").await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client", "{time}");
+        }
+
+        /// Connects with `params`, expecting SSH to carry it; sends a line, sees
+        /// it come back, waits up to `within` for `until_then` to hold while it
+        /// is up, and closes.
+        async fn connected_over_ssh(params: &SshParams, time: &str, within: Duration, until_then: impl Fn() -> bool) {
+            let told = Told::default();
+            let (out, out_rx) = unbounded_channel();
+            let deliver = |net| told.tell(net);
+            let going = run(params.clone(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            assert_eq!(told.connected(), Some(false), "{time}: over SSH");
+            out.send(Out::Bytes(b"over ssh".to_vec(), Default::default())).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"over ssh").await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            let early = until(going.as_mut(), within, until_then).await;
+            assert!(early.is_none(), "{time}: {early:?}");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client", "{time}");
+        }
+
+        /// Signed in through the app's own tailnet node, the host moves to QUIC
+        /// through the node: its server, at the address it gave in the tailnet
+        /// -- one no name of the host's is looked up for -- is reached by the
+        /// node's datagrams alone, sent nowhere else; what it said is kept for
+        /// that way, and the reconnect comes back through the node without
+        /// asking over SSH.
+        #[tokio::test]
+        async fn through_the_app_s_tailnet_quic_goes_by_the_node_alone() {
+            let _one = one_at_a_time();
+            let _recording = crate::performance::tests::recording_session();
+            let report = Arc::new(network::Network::default());
+            network::bind_core(report.clone());
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+            let node = node_for(&host);
+            let params = through_node(&host);
+            let over = crate::quic::target(&params).unwrap();
+            let through = over.through_tailnet(TAILNET_NAME).unwrap();
+            for time in ["first", "again"] {
+                connected_over_quic(&params, time).await;
+                // As the performance report has it.
+                let sample: serde_json::Value = serde_json::from_str(&report.take(false)).unwrap();
+                assert_eq!(sample["transport"], "quic", "{time}");
+                assert_eq!(sample["route"], "tailnet", "{time}");
+                assert_eq!(sample["ssh_route"], "tailnet", "{time}");
+                assert!(crate::quic::has_ticket(&through), "{time}: kept, for the way through the node");
+                assert!(!crate::quic::has_ticket(&over), "{time}");
+                assert_eq!(host.asked(), (1, 0), "{time}: asked over SSH the first time only");
+                assert_eq!(server.connections(), if time == "first" { 1 } else { 2 });
+            }
+            // Signed in through the node each time, and every datagram went
+            // through it, to the server alone.
+            assert_eq!(node.dials.load(Ordering::SeqCst), 2);
+            assert!(node.datagrams.load(Ordering::SeqCst) >= 4);
+            assert_eq!(node.strays.load(Ordering::SeqCst), 0);
+        }
+
+        /// Through the app's tailnet with its own switch off, or with QUIC off
+        /// altogether, the host stays on SSH through the node: QUIC is not
+        /// asked for.
+        #[tokio::test]
+        async fn without_its_switch_a_host_through_the_app_s_tailnet_stays_on_ssh() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+            let node = node_for(&host);
+            for (quic, quic_tailnet) in [(true, false), (false, true)] {
+                let params = SshParams {
+                    quic,
+                    quic_tailnet,
+                    ..through_node(&host)
+                };
+                connected_over_ssh(&params, &format!("{quic}, {quic_tailnet}"), Duration::ZERO, || true).await;
+            }
+            assert_eq!(host.asked(), (0, 2));
+            assert_eq!(node.dials.load(Ordering::SeqCst), 2);
+            assert_eq!(node.datagrams.load(Ordering::SeqCst), 0);
+            assert_eq!(server.connections(), 0);
+        }
+
+        /// A node that turns UDP down leaves the host on SSH through the node,
+        /// at once; QUIC through the node waits after failing, and QUIC over
+        /// the phone's own network does not.
+        #[tokio::test]
+        async fn udp_the_node_turns_down_leaves_ssh_through_it_and_quic_through_it_waits() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+            let node = node_for(&host);
+            node.refuse.store(true, Ordering::SeqCst);
+            let params = through_node(&host);
+            let over = crate::quic::target(&params).unwrap();
+            let through = over.through_tailnet(TAILNET_NAME).unwrap();
+            for time in ["first", "again"] {
+                connected_over_ssh(&params, time, Duration::ZERO, || true).await;
+                assert!(!through.may_try(), "{time}");
+            }
+            // Asked the first time only: the second waits.
+            assert_eq!(host.asked(), (1, 2));
+            assert!(over.may_try());
+            assert_eq!((node.dials.load(Ordering::SeqCst), node.datagrams.load(Ordering::SeqCst)), (2, 0));
+            assert_eq!(server.connections(), 0);
+        }
+
+        /// Signed in through a node made anew since the connection began -- the
+        /// phone's network changed as the app reconnected -- QUIC that fails
+        /// through it has failed: where the tailnet lets no UDP through, every
+        /// change of network would have it tried all over.
+        #[tokio::test]
+        async fn quic_that_fails_through_the_node_made_anew_since_the_connection_began_waits() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+            let node = node_for(&host);
+            node.refuse.store(true, Ordering::SeqCst);
+            node.coming.store(true, Ordering::SeqCst);
+            let params = through_node(&host);
+            let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let (_out, out_rx) = unbounded_channel();
+            let going = run(params, out_rx, &deliver);
+            tokio::pin!(going);
+            assert!(runs_for(going.as_mut(), Duration::from_millis(200)).await.is_none(), "waits for the node");
+
+            node.restart();
+            node.coming.store(false, Ordering::SeqCst);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            assert_eq!(told.connected(), Some(false), "over SSH");
+            assert!(!through.may_try());
+            assert_eq!(crate::quic::failures(&through), 1);
+        }
+
+        /// Once UDP no longer gets through the node -- the tailnet's access
+        /// rules -- a reconnect through it that QUIC does not answer is asked
+        /// again over SSH through the node, which carries it after the head
+        /// start; QUIC through the node then waits.
+        #[tokio::test]
+        async fn where_udp_through_the_node_is_cut_ssh_through_it_carries_and_quic_waits() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+            let node = node_for(&host);
+            let params = through_node(&host);
+            let over = crate::quic::target(&params).unwrap();
+            let through = over.through_tailnet(TAILNET_NAME).unwrap();
+            connected_over_quic(&params, "first").await;
+            assert!(crate::quic::has_ticket(&through));
+
+            node.cut.store(true, Ordering::SeqCst);
+            // The dial goes on beside it until its time is up; QUIC through the
+            // node then waits.
+            connected_over_ssh(&params, "cut", Duration::from_secs(8), || !through.may_try()).await;
+            assert_eq!(host.asked(), (2, 1), "asked again over SSH, whose proxy carried it");
+            assert!(!crate::quic::has_ticket(&through));
+            assert!(over.may_try());
+            assert_eq!(node.strays.load(Ordering::SeqCst), 0);
+        }
+
+        /// A node made anew -- a network change -- ends QUIC through it at
+        /// once, not after QUIC's idle timeout; and, as a network change, says
+        /// nothing against QUIC once the server answered on it, however soon:
+        /// what the server said is kept, and the reconnect goes through the
+        /// node in its place without asking over SSH.
+        #[tokio::test]
+        async fn a_node_made_anew_ends_quic_through_it_at_once_and_the_reconnect_comes_back() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            let node = node_for(&host);
+            let params = through_node(&host);
+            let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
+            let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
+            let identity = crate::quic::identity().unwrap();
+            // Just made: ended by itself so soon, it would count against QUIC.
+            let carried = crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap();
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let (out, out_rx) = unbounded_channel();
+            let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+            tokio::pin!(going);
+            out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
+            let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
+            assert!(early.is_none(), "{early:?}");
+
+            let restarted = tokio::time::Instant::now();
+            node.restart();
+            let why = ended(going.as_mut(), Duration::from_secs(5)).await.unwrap();
+            assert!(restarted.elapsed() < Duration::from_secs(3), "ended at once: {:?}", restarted.elapsed());
+            // Said as what it was: the server said nothing.
+            assert_eq!(why, "the tailnet's node stopped");
+            assert!(through.may_try());
+            assert!(crate::quic::has_ticket(&through));
+            connected_over_quic(&params, "again").await;
+            assert_eq!(host.asked(), (0, 0), "back without asking over SSH");
+            assert_eq!(server.connections(), 2);
+        }
+
+        /// A node made anew while QUIC is dialled through it, before the
+        /// server answered, takes the dial with it; and, as SSH through the
+        /// node in its place, QUIC through it may go at once: what failed
+        /// was not QUIC.
+        #[tokio::test]
+        async fn a_node_made_anew_during_a_dial_through_it_does_not_count_against_quic() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            let node = node_for(&host);
+            // Nothing gets through yet: the dial waits on.
+            node.cut.store(true, Ordering::SeqCst);
+            let params = through_node(&host);
+            let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
+            let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
+            let identity = crate::quic::identity().unwrap();
+            let dial = tokio::spawn(crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!dial.is_finished(), "still under way");
+
+            node.restart();
+            let Err(err) = dial.await.unwrap() else {
+                panic!("connected with nothing through");
+            };
+            through.not_connected(failure_kind(&err));
+            assert!(through.may_try());
+            assert_eq!(crate::quic::failures(&through), 0);
+            assert_eq!(node.strays.load(Ordering::SeqCst), 0);
+        }
+
+        /// A node made anew while the host is asked for QUIC through it -- the
+        /// apps do so two seconds after the phone's network changed, as they
+        /// reconnect -- takes the sign-in and the asking with it, whether it
+        /// goes then or was on its way out since the sign-in: what failed was
+        /// not QUIC, and the next connection, through the node in its place,
+        /// goes over it.
+        #[tokio::test]
+        async fn a_node_made_anew_as_the_host_is_asked_does_not_count_against_quic() {
+            for on_its_way_out in [false, true] {
+                let _one = one_at_a_time();
+                let server = MuxServer::new(true);
+                let host = Host::new().await;
+                *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+                host.stall_login.store(true, Ordering::SeqCst);
+                host.stall_creds.store(true, Ordering::SeqCst);
+                let node = node_for(&host);
+                let params = through_node(&host);
+                let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
+                let told = Told::default();
+                let deliver = |net| told.tell(net);
+                let (_out, out_rx) = unbounded_channel();
+                let going = run(params.clone(), out_rx, &deliver);
+                tokio::pin!(going);
+                tokio::select! {
+                    early = going.as_mut() => panic!("{on_its_way_out}: {early:?}"),
+                    () = host.login_asked.notified() => {}
+                }
+                if on_its_way_out {
+                    node.going();
+                }
+                host.stall_login.store(false, Ordering::SeqCst);
+                let early = until(going.as_mut(), Duration::from_secs(10), || host.asked().0 == 1).await;
+                assert!(early.is_none(), "{on_its_way_out}: {early:?}");
+
+                if !on_its_way_out {
+                    node.going();
+                }
+                node.gone();
+                let why = ended(going.as_mut(), Duration::from_secs(5)).await;
+                assert!(why.is_err(), "{on_its_way_out}: the sign-in went with the node");
+                assert!(told.connected().is_none(), "{on_its_way_out}");
+                assert!(through.may_try(), "{on_its_way_out}");
+                assert_eq!(crate::quic::failures(&through), 0, "{on_its_way_out}");
+                host.stall_creds.store(false, Ordering::SeqCst);
+                connected_over_quic(&params, "through the node in its place").await;
+            }
+        }
+
+        /// A host's key forgotten while a reconnect dials through the node by
+        /// what the host said under it: the dial gets through and carries
+        /// nothing. The sign-in beside it goes on, and has the host asked
+        /// again; what it says then is not kept either, as the next connection
+        /// asks for its key first.
+        #[tokio::test]
+        async fn a_reconnect_by_what_is_forgotten_meanwhile_has_the_host_asked_again() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+            let node = node_for(&host);
+            let params = through_node(&host);
+            connected_over_quic(&params, "first").await;
+            assert_eq!((server.connections(), host.asked()), (1, (1, 0)));
+            server.all_closed().await;
+
+            host.stall_login.store(true, Ordering::SeqCst);
+            node.cut.store(true, Ordering::SeqCst);
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let (out, out_rx) = unbounded_channel();
+            let going = run(params.clone(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = runs_for(going.as_mut(), Duration::from_millis(100)).await;
+            assert!(early.is_none(), "dialling still: {early:?}");
+            crate::quic::forget(&params);
+            node.cut.store(false, Ordering::SeqCst);
+            let got_through = || server.connections() == 2 && server.open() == 0;
+            let early = until(going.as_mut(), Duration::from_secs(5), got_through).await;
+            assert!(early.is_none(), "signing in still: {early:?}");
+            assert!(told.connected().is_none(), "the dial got through, and carries nothing");
+
+            host.stall_login.store(false, Ordering::SeqCst);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            assert_eq!(told.quic_path(), Some(crate::quic::Path::Tailnet { host: TAILNET_NAME.into() }));
+            assert_eq!((server.connections(), host.asked()), (3, (2, 0)), "asked again");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+            assert!(crate::quic::redial(&crate::quic::target(&params).unwrap()).is_none());
+        }
+
+        /// A QUIC dial the node took with it is not counted where the
+        /// connection hears of it: at once, or once the proxy got ahead of it.
+        #[tokio::test]
+        async fn a_dial_the_node_took_with_it_is_not_counted_by_the_connection() {
+            for at_once in [true, false] {
+                let _one = one_at_a_time();
+                let server = MuxServer::new(true);
+                let host = Host::new().await;
+                *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+                host.stall_creds.store(true, Ordering::SeqCst);
+                let node = node_for(&host);
+                let turned_down = if at_once { &node.refuse } else { &node.cut };
+                turned_down.store(true, Ordering::SeqCst);
+                let params = through_node(&host);
+                let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
+                let told = Told::default();
+                let deliver = |net| told.tell(net);
+                let (_out, out_rx) = unbounded_channel();
+                let going = run(params, out_rx, &deliver);
+                tokio::pin!(going);
+                let early = until(going.as_mut(), Duration::from_secs(10), || host.asked().0 == 1).await;
+                assert!(early.is_none(), "{at_once}: {early:?}");
+                node.going();
+                host.stall_creds.store(false, Ordering::SeqCst);
+                let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+                assert!(early.is_none(), "{at_once}: {early:?}");
+                assert_eq!(told.connected(), Some(false), "{at_once}: over SSH, while it lasts");
+                if !at_once {
+                    // The dial goes on until its time is up.
+                    let early = runs_for(going.as_mut(), crate::quic::DIAL_TIMEOUT).await;
+                    assert!(early.is_none(), "{early:?}");
+                }
+                assert!(through.may_try(), "{at_once}");
+                assert_eq!(crate::quic::failures(&through), 0, "{at_once}");
+            }
+        }
+
+        /// A node made anew just after QUIC connected through it, before the
+        /// server had the time to say anything over it, says no more against
+        /// QUIC than one made anew later: whether the connection ended with it
+        /// or a look taken as the phone's network changed found it gone.
+        #[tokio::test]
+        async fn a_node_made_anew_before_the_server_answered_does_not_count_against_quic() {
+            for looked in [false, true] {
+                let _one = one_at_a_time();
+                let server = MuxServer::new(false);
+                let host = Host::new().await;
+                let node = node_for(&host);
+                let params = through_node(&host);
+                let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
+                let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
+                let identity = crate::quic::identity().unwrap();
+                let carried = crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap();
+                let told = Told::default();
+                let deliver = |net| told.tell(net);
+                let (out, out_rx) = unbounded_channel();
+                let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+                let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+                tokio::pin!(going);
+                out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
+                assert!(runs_for(going.as_mut(), Duration::from_millis(300)).await.is_none(), "{looked}");
+
+                if looked {
+                    // On its way out, with nothing through it any more.
+                    node.cut.store(true, Ordering::SeqCst);
+                    node.going();
+                    out.send(Out::Probe).unwrap();
+                } else {
+                    node.restart();
+                }
+                let why = ended(going.as_mut(), PROBE_WAIT + Duration::from_secs(5)).await.unwrap();
+                assert_eq!(why, if looked { "the connection dropped" } else { "the tailnet's node stopped" });
+                assert!(told.data().is_empty(), "{looked}: never answered");
+                assert!(through.may_try(), "{looked}");
+                assert_eq!(crate::quic::failures(&through), 0, "{looked}");
+                assert!(crate::quic::has_ticket(&through), "{looked}");
+            }
+        }
+
+        /// A host that is not the tailnet's, reached by its name over the
+        /// phone's own network, goes over QUIC while the app's own node is made
+        /// anew: the name the sign-in has just gone by is looked up at once,
+        /// not once the node can say it is none of its machines'.
+        #[tokio::test]
+        async fn a_host_that_is_not_the_tailnet_s_does_not_wait_for_the_node_made_anew() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
+            host.stall_creds.store(true, Ordering::SeqCst);
+            let params = SshParams {
+                host: "localhost".into(),
+                quic_tailnet: true,
+                ..host.params()
+            };
+            let told = Told::default();
+            let deliver = |net| told.tell(net);
+            let (out, out_rx) = unbounded_channel();
+            let going = run(params.clone(), out_rx, &deliver);
+            tokio::pin!(going);
+            let early = until(going.as_mut(), Duration::from_secs(10), || host.asked().0 == 1).await;
+            assert!(early.is_none(), "{early:?}");
+
+            let _coming_in = crate::tailnet::stand_in::coming_in();
+            host.stall_creds.store(false, Ordering::SeqCst);
+            let early = until(going.as_mut(), Duration::from_secs(10), || told.connected().is_some()).await;
+            assert!(early.is_none(), "{early:?}");
+            assert_eq!(told.quic_path(), Some(crate::quic::Path::System));
+            assert_eq!(host.asked(), (1, 0), "the proxy never ran");
+            out.send(Out::Close).unwrap();
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+        }
+
+        /// Through the node, only the node's going is let off: a connection the
+        /// server ended as soon as it began counts against QUIC through the
+        /// node, as it would over the phone's own network. The node is the one
+        /// QUIC connected through, though it was made anew since the sign-in,
+        /// or since the reconnect began.
+        #[tokio::test]
+        async fn through_the_node_one_the_server_ended_as_soon_as_it_began_counts_against_quic() {
+            for reconnect in [false, true] {
+                let _one = one_at_a_time();
+                let server = MuxServer::new(true);
+                let host = Host::new().await;
+                let node = node_for(&host);
+                let params = through_node(&host);
+                let over = crate::quic::target(&params).unwrap();
+                let through = over.through_tailnet(TAILNET_NAME).unwrap();
+                let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
+                let identity = crate::quic::identity().unwrap();
+                let carried = if reconnect {
+                    crate::quic::keep_a_ticket(&through, server.identity.public_key(), &[at]);
+                    let redial = crate::quic::redial(&over).expect("through the node");
+                    node.restart();
+                    redial.dial().await.unwrap()
+                } else {
+                    node.restart();
+                    crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap()
+                };
+                let told = Told::default();
+                let deliver = |net| told.tell(net);
+                let (out, out_rx) = unbounded_channel();
+                let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
+                let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+                tokio::pin!(going);
+                out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
+                let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
+                assert!(early.is_none(), "{reconnect}: {early:?}");
+                server.close_all(thinkterm_quic::CLOSE_DONE);
+                let why = ended(going.as_mut(), Duration::from_secs(5)).await.unwrap();
+                assert_eq!(why, "the host's mux server closed the connection", "{reconnect}");
+                assert!(!crate::quic::has_ticket(&through), "{reconnect}");
+                assert!(!through.may_try(), "{reconnect}");
+                // QUIC over the phone's own network does not wait for it.
+                assert!(over.may_try(), "{reconnect}");
+            }
+        }
+
+        /// A host whose last connection went over the phone's own network, by
+        /// a way that no longer gets through, and that the sign-in now reaches
+        /// through the app's own node: asked again over SSH at once -- not once
+        /// the reconnect's head start is out -- it goes through the node, and
+        /// what is kept is for that way.
+        #[tokio::test]
+        async fn a_host_reached_another_way_now_is_asked_again_and_goes_that_way() {
+            let _one = one_at_a_time();
+            let server = MuxServer::new(true);
+            let path = Path::to(server.at);
+            path.cut.store(true, Ordering::Release);
+            let host = Host::new().await;
+            *host.creds.lock().unwrap() = Some(server.creds_at(TAILNET_AT, server.at.port()));
+            let node = node_for(&host);
+            // At an address of the phone's own network too, which this one has
+            // no way to: the sign-in goes through the node.
+            let params = SshParams {
+                other_addresses: vec!["192.0.2.7".into()],
+                ..through_node(&host)
+            };
+            let over = crate::quic::target(&params).unwrap();
+            crate::quic::keep_a_ticket(&over, server.identity.public_key(), &[path.at]);
+            // Slow last time: the reconnect gives QUIC its longest head start.
+            crate::quic::set_ticket_rtt(&over, Duration::from_secs(1));
+            let head_start = crate::quic::redial(&over).expect("over the phone's network").head_start;
+            assert_eq!(head_start, crate::quic::REDIAL_TIMEOUT);
+            let began = std::time::Instant::now();
+            connected_over_quic(&params, "through the node").await;
+            assert!(began.elapsed() < head_start, "asked again at once: {:?}", began.elapsed());
+            assert_eq!(host.asked(), (1, 0));
+            let through = over.through_tailnet(TAILNET_NAME).unwrap();
+            assert!(crate::quic::has_ticket(&through));
+            assert!(!crate::quic::has_ticket(&over));
+            // The way given up on did not fail.
+            assert!(over.may_try() && through.may_try());
+            assert!(node.datagrams.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    /// What a dial learns is not kept once the app's tailnet changed, or
+    /// the host's key was forgotten, while it went on: a reconnect would
+    /// otherwise come back by a way, or under a key, no longer so.
+    #[tokio::test]
+    async fn what_a_dial_learns_is_not_kept_once_what_it_began_under_changed() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let params = params(1, Some("SHA256:test".into()));
+        let changes: [&dyn Fn(); 2] = [&crate::quic::tailnet_changed, &|| crate::quic::forget(&params)];
+        for (n, change) in changes.into_iter().enumerate() {
+            let target = crate::quic::target(&params).unwrap();
+            change();
+            let identity = crate::quic::identity().unwrap();
+            let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
+            assert!(!crate::quic::has_ticket(&target), "{n}");
+            crate::quic::let_go(&carried);
+            // One begun after it keeps what it learns.
+            let target = crate::quic::target(&params).unwrap();
+            let identity = crate::quic::identity().unwrap();
+            let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
+            assert!(crate::quic::has_ticket(&target), "{n}");
+            crate::quic::let_go(&carried);
+        }
+
+        // An unrelated host can still finish a dial and save its ticket.
+        let other = SshParams { port: 2, ..params.clone() };
+        let target = crate::quic::target(&other).unwrap();
+        crate::quic::forget(&params);
+        let identity = crate::quic::identity().unwrap();
+        let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
+        assert!(crate::quic::redial(&target).is_some());
+        crate::quic::let_go(&carried);
+    }
+
     /// The connection over QUIC to `server`, at `at`, as made after signing
     /// in over SSH to the host on `port`.
     async fn carried(server: &MuxServer, at: SocketAddr, port: u16) -> crate::quic::Carried {
-        let target = crate::quic::target(&params(port, None)).unwrap();
+        let target = crate::quic::target(&params(port, Some("SHA256:test".into()))).unwrap();
         let identity = crate::quic::identity().unwrap();
         crate::quic::dial(identity, server.asked(at), target, CLI.into()).await.unwrap()
     }
@@ -5072,6 +5835,11 @@ mod quic_tests {
             let server = MuxServer::new(true);
             let carried = carried(&server, server.at, port).await;
             let target = carried.target.clone();
+            // What the same server said the other way, through the app's own
+            // node, kept since by another connection.
+            let both_ways = SshParams { quic_tailnet: true, ..params(port, Some("SHA256:test".into())) };
+            let other_way = crate::quic::target(&both_ways).unwrap().through_tailnet("127.0.0.1").unwrap();
+            crate::quic::keep_a_ticket(&other_way, server.identity.public_key(), &[server.at]);
             let told = Told::default();
             let deliver = |net| told.tell(net);
             let params = params(port, None);
@@ -5086,6 +5854,11 @@ mod quic_tests {
             assert_eq!(why, "the host's mux server closed the connection", "{code}");
             assert_eq!(crate::quic::has_ticket(&target), kept, "{code}: kept");
             assert_eq!(!target.may_try(), waits, "{code}: waits");
+            // A server that went, or forgot the app's key, took what it said
+            // either way with it.
+            if matches!(code, thinkterm_quic::CLOSE_GOING_AWAY | thinkterm_quic::CLOSE_REFUSED) {
+                assert!(!crate::quic::has_ticket(&other_way), "{code}: the other way's goes too");
+            }
         }
     }
 
@@ -5171,7 +5944,7 @@ mod quic_tests {
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == ping).await;
             assert!(early.is_none(), "{early:?}");
             if counted_first {
-                crate::quic::unanswered(&params);
+                crate::quic::unanswered(&params, target.path());
             }
             out.send(Out::Unanswered).unwrap();
             assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
@@ -5396,11 +6169,29 @@ mod quic_tests {
         }
         assert!(crate::quic::has_ticket(&target));
 
-        // The key the host shows is not the one seen before.
+        // Another key approved since, not the one the host shows: what the
+        // server said under the old one is not dialed with, and goes; the
+        // sign-in stops at the key.
         let elsewhere = SshParams {
             known_host: Some("SHA256:not-the-key-the-host-shows".into()),
             ..host.params()
         };
+        let before = server.connections();
+        let told = Told::default();
+        let (_out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let err = ended(std::pin::pin!(run(elsewhere.clone(), out_rx, &deliver)), Duration::from_secs(10)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        assert_eq!(told.connected(), None);
+        assert_eq!(server.connections(), before, "no QUIC with what was said under the old key");
+        assert!(!crate::quic::has_ticket(&target));
+
+        // What was said under the key approved now, which the host no longer
+        // shows: the reconnect dials QUIC at once, and the sign-in beside it
+        // stops at the key.
+        let approved = crate::quic::target(&elsewhere).unwrap();
+        crate::quic::keep_a_ticket(&approved, server.identity.public_key(), &[server.at]);
+        assert!(crate::quic::redial(&approved).is_some());
         let told = Told::default();
         let (_out, out_rx) = unbounded_channel();
         let deliver = |net| told.tell(net);
@@ -5415,8 +6206,8 @@ mod quic_tests {
             waited += Duration::from_millis(20);
         }
         assert_eq!(server.open(), 0);
-        assert!(!crate::quic::has_ticket(&target));
-        assert!(target.may_try());
+        assert!(!crate::quic::has_ticket(&approved));
+        assert!(approved.may_try());
         // And stops at the key before it connects, as one over SSH does.
         let before = server.connections();
         let told = Told::default();
@@ -5434,38 +6225,68 @@ mod quic_tests {
         let server = MuxServer::new(true);
         let path = Path::to(server.at);
         let host = Host::new().await;
-        *host.creds.lock().unwrap() = Some(server.creds(path.at.port()));
+        // What the server said under the key approved, which the host no
+        // longer shows.
+        let approved = SshParams {
+            known_host: Some("SHA256:not-the-key-the-host-shows".into()),
+            ..host.params()
+        };
+        let target = crate::quic::target(&approved).unwrap();
+        crate::quic::identity().unwrap();
+        crate::quic::keep_a_ticket(&target, server.identity.public_key(), &[path.at]);
+        assert!(crate::quic::redial(&target).is_some());
+
+        // QUIC no longer gets through either: the sign-in beside the
+        // reconnect stops at the key while QUIC is still being dialled.
+        path.cut.store(true, Ordering::Release);
+        let told = Told::default();
+        let (_out, out_rx) = unbounded_channel();
+        let deliver = |net| told.tell(net);
+        let err = ended(std::pin::pin!(run(approved, out_rx, &deliver)), Duration::from_secs(5)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        assert_eq!(told.connected(), None);
+        assert!(!crate::quic::has_ticket(&target));
+        assert!(target.may_try());
+    }
+
+    /// A host's key forgotten with no connection open to it -- in the host
+    /// list -- comes to the core as a connection that begins with no key
+    /// approved: what the server said under the key goes then, so that the
+    /// same key approved again signs in over SSH and asks the server again.
+    #[tokio::test]
+    async fn a_key_forgotten_with_no_connection_open_brings_back_nothing_said_under_it() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(true);
+        let host = Host::new().await;
+        *host.creds.lock().unwrap() = Some(server.creds(server.at.port()));
         let target = crate::quic::target(&host.params()).unwrap();
-        {
+        for time in ["first", "approved again"] {
             let told = Told::default();
             let (out, out_rx) = unbounded_channel();
             let deliver = |net| told.tell(net);
             let going = run(host.params(), out_rx, &deliver);
             tokio::pin!(going);
             let early = until(going.as_mut(), Duration::from_secs(10), || told.icons().is_some()).await;
-            assert!(early.is_none(), "{early:?}");
-            assert_eq!(told.connected(), Some(true));
+            assert!(early.is_none(), "{time}: {early:?}");
+            assert_eq!(told.connected(), Some(true), "{time}: over QUIC");
             out.send(Out::Close).unwrap();
-            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client");
+            assert_eq!(ended(going.as_mut(), Duration::from_secs(5)).await.unwrap(), "closed by the client", "{time}");
+            assert!(crate::quic::has_ticket(&target), "{time}");
+            if time == "first" {
+                // Forgotten: the next connection stops at the host's key.
+                let forgotten = SshParams { known_host: None, ..host.params() };
+                let before = server.connections();
+                let told = Told::default();
+                let (_out, out_rx) = unbounded_channel();
+                let deliver = |net| told.tell(net);
+                let err = ended(std::pin::pin!(run(forgotten, out_rx, &deliver)), Duration::from_secs(10)).await.unwrap_err();
+                assert!(format!("{err:#}").contains("host key approval required"), "{err:#}");
+                assert_eq!(server.connections(), before);
+                assert!(!crate::quic::has_ticket(&target));
+                assert!(crate::quic::redial(&crate::quic::target(&host.params()).unwrap()).is_none());
+            }
         }
-        assert!(crate::quic::has_ticket(&target));
-
-        // QUIC no longer gets through, and the key the host shows is not
-        // the one seen before: the sign-in beside the reconnect stops at the
-        // key while QUIC is still being dialled.
-        path.cut.store(true, Ordering::Release);
-        let elsewhere = SshParams {
-            known_host: Some("SHA256:not-the-key-the-host-shows".into()),
-            ..host.params()
-        };
-        let told = Told::default();
-        let (_out, out_rx) = unbounded_channel();
-        let deliver = |net| told.tell(net);
-        let err = ended(std::pin::pin!(run(elsewhere, out_rx, &deliver)), Duration::from_secs(5)).await.unwrap_err();
-        assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
-        assert_eq!(told.connected(), None);
-        assert!(!crate::quic::has_ticket(&target));
-        assert!(target.may_try());
+        assert_eq!(host.asked(), (2, 0), "asked over SSH each time");
     }
 
     #[test]

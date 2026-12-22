@@ -120,6 +120,8 @@ config.quic_over_tailnet = true
 ```
 
 Once the switch has been used, the desktop app follows it, not this option.
+The phone apps have a switch of their own, also off by default (see "On the
+phone").
 
 On the host it is on by default, when its built-in tailnet takes SSH in
 (`thinkterm tailnet up --serve-ssh`): its mux server then listens for QUIC
@@ -279,15 +281,77 @@ where it was turned off before keeps it off. It takes effect at the next
 connection. While QUIC carries a connection, the host's line in the host
 list and on its page ends in "QUIC".
 
-The app tries QUIC only for a host it reaches straight over the phone's own
-network. A host behind a jump host, one reached through the app's own
-tailnet, or one with a remote command of its own stays on SSH. A host on the
-Tailscale app is on the phone's network, as on the desktop. When the app's
-own tailnet settings change, the app forgets what hosts said for
-reconnects, so a host that the tailnet now reaches stays on SSH. If a
-reconnect signs in through the app's tailnet all the same, the app forgets
-what that host said, and the connection stays on SSH unless QUIC already
-carries it.
+The app tries QUIC for a host it reaches straight over the phone's own
+network. A host it reaches through its own tailnet moves to QUIC only with
+a switch of its own on, as below. A host behind a jump host, or one with a
+remote command of its own, stays on SSH. A host on the Tailscale app is on
+the phone's network, as on the desktop.
+
+QUIC through the app's own tailnet is off by default. Turn it on in
+**Settings → Connection → Use QUIC for Hosts in the Tailnet**. It works only
+with **Use QUIC When Available** on, and takes effect at the next
+connection. The host's end is as for a desktop (see "Over the built-in
+tailnet"): its mux server must listen for QUIC at its address in the
+tailnet, through its ThinkTerm's own node or, on the Tailscale app, as on
+any network. The tailnet's access rules must let UDP through to its QUIC
+ports.
+
+SSH decides who gets in, through the app's node, and the host answers with
+its address in the tailnet. The app sends there only once its node has that
+address for the name the app signed in at, and every datagram goes through
+the node. That name is not looked up on the phone's DNS, and no datagram
+goes over the phone's own network around the tailnet.
+
+While the app's own tailnet is on, and **Connect through the Tailscale app**
+is off, QUIC over the phone's own network keeps away from the tailnet's
+machines, as SSH does. It skips any of a host's names and addresses that
+the node reaches: a name in the tailnet, a machine's name, the address of a
+machine the node lists. It also skips such an address when the phone's DNS
+gives it for one of the host's other names. So with the Tailscale app
+running as well, QUIC does not go around the app's node through it.
+
+While the node is starting, for up to 15 seconds, or is being made anew, it
+cannot tell yet. QUIC then skips every address in the tailnet's ranges,
+100.64.0.0/10 and fd7a:115c:a1e0::/48. It also waits for the node before it
+looks up the host's names, for at most the 3 seconds it has to look them
+up. It does not wait for the name SSH has just reached the host by over the
+phone's own network: the phone's DNS has had that one already, and a host
+outside the tailnet goes over QUIC as it would without one. An address in
+those ranges that none of the node's machines has belongs to another
+network, and QUIC tries it over the phone's own network, as SSH reaches it
+there.
+
+What a host said for reconnects is kept for the way the connection went,
+through the node or over the phone's own network, for the addresses the host
+had in the app then, and for the host key approved then. A reconnect goes the
+same way while that way is still open to it. When the host's addresses are
+edited, what it said goes, so no reconnect uses an address taken off the
+host. When the app's own tailnet settings change, for one when it is turned
+off or **Connect through the Tailscale app** is switched, the app forgets
+what every host said. When a host's key is forgotten, what that host said
+goes with it, also when the key is forgotten in the host list with no
+connection to the host open. Each time the next connection signs in first
+and asks again. A reconnect that is dialing QUIC while the key is forgotten,
+or while those settings change, does not use that QUIC connection, even when
+the host answers: the app closes it, and the sign-in over SSH beside it goes
+on.
+A reconnect that signs in another way than last time asks again over SSH,
+for the way it signed in, unless QUIC already carries it.
+
+When the node turns down a UDP port, the connection goes on over SSH
+through the same node at once. When QUIC does not answer through the node,
+the connection goes on over SSH through the same node after the head start
+described below. Either way QUIC through the node then waits as after any
+failure, apart from QUIC to the same host over the phone's own network.
+
+When the node is made anew, as after a network change, a QUIC connection
+through it ends at once, not after QUIC's idle timeout, with "the tailnet's
+node stopped" as the reason. SSH through the old node ends with it, and the
+app reconnects through the new one. What the old node took with it does not
+count against QUIC: a connection, unless the host had left it unanswered for
+15 seconds, a QUIC dial, or the question to the host over SSH before one.
+When the node is made anew while QUIC asks it for a UDP port, the app asks
+the new node once, as SSH through the node does.
 
 After signing in over SSH, the app asks the host for QUIC as the desktop
 does, with the same 1.2-second head start before it starts the SSH proxy
@@ -352,8 +416,9 @@ their connections close, and only SSH lets them back.
 
 ## Limits
 
-- The phone apps keep a host behind a jump host, or reached through the
-  app's own tailnet, on SSH (see "On the phone").
+- The phone apps keep a host behind a jump host on SSH, and a host reached
+  through the app's own tailnet too unless its switch is on (see "On the
+  phone").
 - A host is listened for at the addresses SSH connections arrive at, at most
   8 of them, not at every address it has.
 - A host reached at a link-local IPv6 address (`fe80::`) stays on SSH: its

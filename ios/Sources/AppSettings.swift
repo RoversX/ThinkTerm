@@ -234,6 +234,12 @@ final class AppSettings: ObservableObject {
     @Published var quic: Bool {
         didSet { defaults.set(quic, forKey: "conn.quic") }
     }
+    /// Move a host reached through the app's own tailnet to QUIC through
+    /// it too, with `quic` on; the next connection takes it. Off unless
+    /// turned on.
+    @Published var quicTailnet: Bool {
+        didSet { defaults.set(quicTailnet, forKey: "conn.quictailnet") }
+    }
     /// A connected computer's menu offers its Server Status page.
     @Published var serverStatus: Bool {
         didSet { defaults.set(serverStatus, forKey: "monitor.enabled") }
@@ -304,6 +310,7 @@ final class AppSettings: ObservableObject {
         keepAliveSeconds = d.object(forKey: "conn.keepalive") as? Int ?? 30
         keepSessionInBackground = d.object(forKey: "conn.background") as? Bool ?? true
         quic = d.object(forKey: "conn.quic") as? Bool ?? true
+        quicTailnet = d.object(forKey: "conn.quictailnet") as? Bool ?? false
         serverStatus = d.object(forKey: "monitor.enabled") as? Bool ?? true
         downloadSource = d.string(forKey: "install.source") ?? "auto"
         keepSessionsOnUpdate = d.object(forKey: "install.keepsessions") as? Bool ?? true

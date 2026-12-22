@@ -46,6 +46,7 @@ pub(crate) fn test_link() -> SshLink {
             jump: None,
             other_addresses: Vec::new(),
             quic: false,
+            quic_tailnet: false,
         },
         Box::new(|_| panic!("this test must not open a network connection")),
     )
@@ -163,8 +164,8 @@ struct Inner {
     heard: Cell<u64>,
     stream: RefCell<thinkterm_web::heard::Heard>,
     open: Cell<bool>,
-    /// Whether QUIC carries the dial open now (`opened`).
-    quic: Cell<bool>,
+    /// The path of this dial, independent of other links to the same host.
+    quic: RefCell<Option<crate::quic::Path>>,
     generation: Cell<u64>,
     /// The dial whose network thread speaks for this link now. A thread
     /// of one since shut down or replaced may still be saying goodbye, and
@@ -196,7 +197,7 @@ impl SshLink {
             heard: Cell::new(0),
             stream: RefCell::default(),
             open: Cell::new(false),
-            quic: Cell::new(false),
+            quic: RefCell::new(None),
             generation: Cell::new(0),
             dial: Cell::new(0),
         }))
@@ -223,6 +224,7 @@ impl SshLink {
         let dial = self.0.dial.get() + 1;
         self.0.dial.set(dial);
         self.0.open.set(false);
+        self.0.quic.take();
         self.0.serials.borrow_mut().drain();
         (dial, rx)
     }
@@ -241,7 +243,7 @@ impl SshLink {
         // since; they are not that dial's.
         self.0.dial.set(self.0.dial.get() + 1);
         self.0.open.set(false);
-        self.0.quic.set(false);
+        self.0.quic.take();
         self.0.serials.borrow_mut().drain();
         // A reconnect task can still hold this link alive. Its dial must
         // finish without waiting for network events the core now discards.
@@ -255,10 +257,13 @@ impl SshLink {
         self.0.params.borrow_mut().known_host = None;
     }
 
-    /// Whether the dials after this one may move to QUIC (`quic`). The
-    /// connection up now stays as it is.
-    pub fn set_quic(&self, quic: bool) {
-        self.0.params.borrow_mut().quic = quic;
+    /// Whether the dials after this one may move to QUIC (`quic`), and
+    /// through the app's own tailnet node too. The connection up now stays
+    /// as it is.
+    pub fn set_quic(&self, quic: bool, quic_tailnet: bool) {
+        let mut params = self.0.params.borrow_mut();
+        params.quic = quic;
+        params.quic_tailnet = quic_tailnet;
     }
 
     /// As `forget_host_key`, for the jump host the host is reached through.
@@ -269,7 +274,7 @@ impl SshLink {
     }
 
     /// The transport came up, over QUIC or not.
-    pub fn opened(&self, quic: bool) {
+    pub fn opened(&self, quic: Option<crate::quic::Path>) {
         self.0.terminal_answer.set(None);
         *self.0.writes.borrow_mut() = Default::default();
         self.0.window_at.set(None);
@@ -280,7 +285,7 @@ impl SshLink {
         *self.0.stream.borrow_mut() = Default::default();
         self.0.serials.borrow_mut().drain();
         self.0.open.set(true);
-        self.0.quic.set(quic);
+        self.0.quic.replace(quic);
         self.0.generation.set(self.0.generation.get() + 1);
         if let Some(tx) = self.0.connecting.borrow_mut().take() {
             let _ = tx.send(Ok(()));
@@ -294,6 +299,7 @@ impl SshLink {
         crate::performance::network::note(|s| s.ended(&reason, false));
         let was_open = self.0.open.get();
         self.0.open.set(false);
+        self.0.quic.take();
         *self.0.out.borrow_mut() = None;
         self.0.serials.borrow_mut().drain();
         if let Some(tx) = self.0.connecting.borrow_mut().take() {
@@ -326,7 +332,7 @@ impl SshLink {
         let out = self.0.out.borrow();
         let out = out.as_ref().filter(|_| self.0.open.get())?;
         out.send(Out::Upload { id, name, path }).ok()?;
-        if !self.0.quic.get() {
+        if self.0.quic.borrow().is_none() {
             self.0.uploading.set(self.0.uploading.get() + 1);
         }
         Some(self.0.dial.get())
@@ -338,7 +344,7 @@ impl SshLink {
     }
 
     pub fn window_moved(&self, upload: bool, at: Instant) {
-        if self.0.quic.get() { return; }
+        if self.0.quic.borrow().is_some() { return; }
         if upload {
             self.0.upload_at.set(Some(at));
         } else {
@@ -649,8 +655,8 @@ impl Link for SshLink {
         // Counted against QUIC now: the network thread counts it as it
         // ends the connection, maybe after a dial made since has picked
         // its way.
-        if self.0.open.get() && self.0.quic.get() {
-            crate::quic::unanswered(&self.0.params.borrow());
+        if let Some(path) = self.0.quic.take() {
+            crate::quic::unanswered(&self.0.params.borrow(), &path);
         }
         self.let_go(Out::Unanswered);
     }
@@ -792,6 +798,43 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 
+    #[test]
+    fn unanswered_links_to_one_endpoint_only_retire_their_own_path() {
+        use crate::quic::{self, Path};
+
+        let _one = quic::one_at_a_time();
+        for older_is_system in [true, false] {
+            let (older, _first) = test_link_open();
+            let (newer, _second) = test_link_open();
+            for link in [&older, &newer] {
+                let mut params = link.0.params.borrow_mut();
+                params.quic = true;
+                params.quic_tailnet = true;
+                params.known_host = Some("SHA256:test".into());
+                params.port = if older_is_system { 22 } else { 2222 };
+            }
+            let system = quic::target(&older.0.params.borrow()).unwrap();
+            let tailnet = system.through_tailnet("unused").unwrap();
+            let (first, second) = if older_is_system { (&system, &tailnet) } else { (&tailnet, &system) };
+            older.opened(Some(first.path().clone()));
+            newer.opened(Some(second.path().clone()));
+            let at = match second.path() {
+                Path::System => "192.0.2.7:60001",
+                Path::Tailnet { .. } => "100.100.1.2:60001",
+            };
+            quic::keep_a_ticket(second, &[7; thinkterm_quic::PUBLIC_KEY_LEN], &[at.parse().unwrap()]);
+            older.set_quic(false, false);
+            older.shutdown_unanswered();
+            assert!(!first.may_try());
+            assert!(second.may_try());
+            assert!(quic::has_ticket(second));
+            assert!(newer.is_open());
+            newer.shutdown_unanswered();
+            assert!(!quic::has_ticket(second));
+            assert!(!second.may_try());
+        }
+    }
+
     /// Given up on for want of an answer, a dial over QUIC counts against
     /// QUIC then and there: the dial made next, maybe before the network
     /// thread has ended the connection, does not take QUIC again. One over
@@ -802,8 +845,9 @@ mod tests {
         for quic in [false, true] {
             let (link, mut wire) = test_link_open();
             link.0.params.borrow_mut().quic = true;
+            link.0.params.borrow_mut().known_host = Some("SHA256:test".into());
             let target = crate::quic::target(&link.0.params.borrow()).unwrap();
-            link.opened(quic);
+            link.opened(quic.then_some(crate::quic::Path::System));
             link.shutdown_unanswered();
             assert!(matches!(wire.try_recv(), Ok(Out::Unanswered)));
             assert_eq!(target.may_try(), !quic, "over QUIC: {quic}");

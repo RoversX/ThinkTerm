@@ -698,7 +698,9 @@
     "status.on": "Ein",
     "status.off": "Aus",
     "step.down": "Verringern",
-    "step.up": "Erhöhen"
+    "step.up": "Erhöhen",
+    "c.quic.tailnet": "QUIC für Hosts im Tailnet verwenden",
+    "c.quic.tailnet.foot": "Hosts, die ThinkTerm selbst über das Tailnet erreicht, nicht über die Tailscale-App, wechseln ab der nächsten Verbindung ebenfalls von SSH zu QUIC, innerhalb des Tailnets. Setzt „QUIC verwenden, wenn verfügbar“ voraus. Bleibt einer bei SSH, bietet der Host es vielleicht nicht an (ein älteres ThinkTerm, oder dort ausgeschaltet), oder die Zugriffsregeln des Tailnets lassen UDP 60000–61000 nicht durch."
   },
   "en-US": {
     "about.build": "Build",
@@ -1399,7 +1401,9 @@
     "status.on": "On",
     "status.off": "Off",
     "step.down": "Decrease",
-    "step.up": "Increase"
+    "step.up": "Increase",
+    "c.quic.tailnet": "Use QUIC for Hosts in the Tailnet",
+    "c.quic.tailnet.foot": "Hosts that ThinkTerm itself reaches through the tailnet, not through the Tailscale app, move from SSH to QUIC too, inside the tailnet, from the next connection. Needs “Use QUIC When Available”. One that stays on SSH may not offer it (an older ThinkTerm, or turned off there), or the tailnet’s access rules may not let UDP 60000–61000 through."
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -2100,7 +2104,9 @@
     "status.on": "Activé",
     "status.off": "Désactivé",
     "step.down": "Diminuer",
-    "step.up": "Augmenter"
+    "step.up": "Augmenter",
+    "c.quic.tailnet": "Utiliser QUIC pour les hôtes du tailnet",
+    "c.quic.tailnet.foot": "Les hôtes que ThinkTerm joint lui-même par le tailnet, et non via l’app Tailscale, passent aussi de SSH à QUIC, à l’intérieur du tailnet, dès la prochaine connexion. Nécessite « Utiliser QUIC si disponible ». Si l’un reste en SSH, l’hôte ne le propose peut-être pas (un ThinkTerm plus ancien, ou désactivé de son côté), ou les règles d’accès du tailnet ne laissent pas passer l’UDP 60000–61000."
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -2801,7 +2807,9 @@
     "status.on": "オン",
     "status.off": "オフ",
     "step.down": "減らす",
-    "step.up": "増やす"
+    "step.up": "増やす",
+    "c.quic.tailnet": "tailnet 内のホストに QUIC を使う",
+    "c.quic.tailnet.foot": "ThinkTerm が自分で tailnet 経由で接続するホスト（Tailscale アプリ経由ではないもの）も、次の接続から SSH ではなく QUIC を tailnet 内で使います。「利用できるときは QUIC を使う」をオンにしておく必要があります。SSH のままなら、ホスト側で有効になっていない（ThinkTerm が古い、またはホスト側でオフ）、tailnet のアクセスルールが UDP 60000–61000 を通していない、などの理由が考えられます。"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -3502,6 +3510,8 @@
     "status.on": "开",
     "status.off": "关",
     "step.down": "减少",
-    "step.up": "增加"
+    "step.up": "增加",
+    "c.quic.tailnet": "tailnet 里的主机走 QUIC",
+    "c.quic.tailnet.foot": "ThinkTerm 自己经 tailnet 连的主机（不经 Tailscale App），下次连接起也从 SSH 改走 QUIC，仍在 tailnet 里走。需要打开“可用时使用 QUIC”。如果还是走 SSH，可能是主机那头没开（ThinkTerm 版本旧，或那头关了），或 tailnet 的访问规则没放行 UDP 60000–61000。"
   }
 }

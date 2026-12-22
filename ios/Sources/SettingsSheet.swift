@@ -444,6 +444,16 @@ struct SettingsPageView: View {
             } footer: {
                 Text(tr("c.quic.foot"))
             }
+            // Hosts through the app's own tailnet node: a switch of their
+            // own, that goes only with QUIC's.
+            if TailnetStore.shared.supported {
+                Section {
+                    Toggle(tr("c.quic.tailnet"), isOn: $settings.quicTailnet)
+                        .disabled(!settings.quic)
+                } footer: {
+                    Text(tr("c.quic.tailnet.foot"))
+                }
+            }
             Section {
                 Toggle(tr("monitor.setting"), isOn: $settings.serverStatus)
             } footer: {

@@ -66,6 +66,9 @@ wezterm-color-types.workspace = true
 wezterm-term = { workspace = true, features = ["use_serde"] }
 wgpu.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+socket2 = { workspace = true, features = ["all"] }
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2.workspace = true
 
@@ -82,3 +85,6 @@ tempfile.workspace = true
 thinkterm-update.workspace = true
 thinkterm-security-key = { path = "../thinkterm-security-key", features = ["soft"] }
 tokio = { workspace = true, features = ["test-util"] }
+# Two of the tailnet node's network stacks joined, for QUIC through the
+# app's own node end to end (`tailnet`), as the engine's tests have them.
+ts_netstack_smoltcp = { version = "0.7.1", features = ["tokio"] }

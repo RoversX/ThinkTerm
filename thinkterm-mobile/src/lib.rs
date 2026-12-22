@@ -699,6 +699,7 @@ impl Core {
                     // As the app's setting says, once the core has it
                     // (`core::State::connect`).
                     quic: true,
+                    quic_tailnet: false,
                 },
                 font_paths,
                 size_pt,

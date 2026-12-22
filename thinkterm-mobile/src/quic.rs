@@ -17,15 +17,23 @@
 //! connection: a reconnect dials it at once, beside the SSH sign-in, and
 //! the terminal is back in a couple of round trips.
 //!
-//! Only a host reached straight over the phone's own network is tried: one
-//! behind a jump host, reached through the app's own tailnet node, or run
-//! with a remote command of its own stays on SSH.
+//! A host reached over the phone's own network is tried there, at those of
+//! its names and addresses that are not the app's own tailnet's. One the
+//! sign-in reached through the app's own tailnet node is tried through the
+//! node too, where the person lets it (`SshParams::quic_tailnet`), as the
+//! desktop tries one (`over_tailnet` there): its datagrams go to the one
+//! address the node has for the machine, through the node alone, never by
+//! the phone's own network. What the host's server said, and how long QUIC
+//! waits after failing, are each way's own, and what was said is kept for
+//! the host's addresses and its key as approved then, and for the tailnet
+//! as it was. A host behind a jump host, or run with a remote command of
+//! its own, stays on SSH.
 
 use crate::ssh::SshParams;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use codec::Pdu;
-use std::net::SocketAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use thinkterm_quic::diagnostics::{failure_kind, ConnectionLog};
 use thinkterm_quic::{Dialed, Identity, QuicStream};
@@ -114,23 +122,86 @@ impl Began {
 /// (`ServerUnreachable` in `wezterm/src/cli/mod.rs`).
 const CLI_SERVER_UNREACHABLE: u32 = 4;
 
+/// The way QUIC goes to a host, which tells it apart from the same host
+/// reached the other way: what its server said, and how long QUIC waits
+/// after failing, are each way's own, as on the desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Path {
+    /// Over the phone's own network.
+    System,
+    /// Through the app's own tailnet node, to the machine it has by `host`:
+    /// the name, or address, the sign-in reached it by.
+    Tailnet { host: String },
+}
+
+impl Path {
+    /// What QUIC keeps knows the host `base` by, this way.
+    fn id(&self, base: &str) -> String {
+        match self {
+            Self::System => base.to_string(),
+            Self::Tailnet { .. } => format!("tailnet:{base}"),
+        }
+    }
+
+    /// What the performance report calls it, as it does SSH's way
+    /// (`ssh::Way::label`).
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Tailnet { .. } => "tailnet",
+        }
+    }
+}
+
 /// Where QUIC may be tried for a host: who signs in where, which tells
-/// hosts apart, and the names it goes by.
+/// hosts apart, the way it goes and the names it goes by.
 #[derive(Clone)]
 pub(crate) struct Target {
     pub(crate) log: ConnectionLog,
-    /// `user@host:port`.
+    /// `user@host:port`, whichever way the host is reached.
+    base: String,
+    path: Path,
+    /// `base` as the way has it (`Path::id`): what QUIC keeps knows the
+    /// host by.
     id: String,
-    /// The host's own name, then those of its other addresses.
+    /// The names QUIC asks the host's addresses of: the host's own, then
+    /// those of its other addresses; through the node, the one the sign-in
+    /// reached it by.
     hosts: Vec<String>,
+    /// Every name and address the person has for the host, whichever way it
+    /// goes: what the server says is kept for these alone, as on the
+    /// desktop.
+    names: Arc<[String]>,
+    /// The host's key as approved (`SshParams::known_host`): what the
+    /// server says is kept for that key alone.
+    host_key: String,
+    /// Shared with the other dials for this endpoint until its key is
+    /// forgotten or the tailnet settings change.
+    generation: Arc<()>,
+    /// Whether QUIC may go through the app's own tailnet node
+    /// (`SshParams::quic_tailnet`).
+    tailnet: bool,
+    /// How many of the app's nodes had gone when the one it goes through
+    /// was taken (`node_went`): the sign-in's (`signed_in_through`), then
+    /// the one QUIC connected through (`open_through_node`); before either,
+    /// when the connection began.
+    nodes_gone: u64,
+    /// The name the sign-in has just reached the host by over the phone's
+    /// own network, if it has (`system_lookup`).
+    reached: Option<String>,
 }
 
-/// Where QUIC may be tried for a connection made with `params`: none when
-/// it is turned off, or the connection goes through a jump host or runs a
-/// command of its own in place of the proxy. One reached through the app's
-/// tailnet is left out later, once that is known (`ssh::signed_in`).
+/// Where QUIC may be tried for a connection made with `params`, over the
+/// phone's own network: none when it is turned off, the host's key is not
+/// approved, or the connection goes through a jump host or runs a command
+/// of its own in place of the proxy. The way it goes is told once the
+/// sign-in has gone one (`Target::over_system_network`,
+/// `Target::through_tailnet`).
 pub(crate) fn target(params: &SshParams) -> Option<Target> {
-    let id = quic_id(params)?;
+    let base = quic_id(params)?;
+    // Signing in needs it: never asked of a host whose key nobody approved.
+    let host_key = params.known_host.as_deref().map(str::trim).filter(|key| !key.is_empty())?;
     let mut hosts = vec![params.host.trim().to_string()];
     let others = params.other_addresses.iter().flat_map(|entry| entry.split([',', ' ', '\t', '\n']));
     for (name, _) in others.filter_map(|address| crate::addresses::parse_address(address, params.port)) {
@@ -138,36 +209,57 @@ pub(crate) fn target(params: &SshParams) -> Option<Target> {
             hosts.push(name);
         }
     }
+    let generation = kept().generation_for(&base);
     Some(Target {
         log: ConnectionLog::begin(),
-        id,
+        id: Path::System.id(&base),
+        base,
+        path: Path::System,
+        names: hosts.clone().into(),
         hosts,
+        host_key: host_key.to_string(),
+        generation,
+        tailnet: params.quic_tailnet,
+        nodes_gone: crate::tailnet::nodes_gone(),
+        reached: None,
     })
 }
 
 /// The host `params` dial as what QUIC keeps knows it, `user@host:port`;
-/// none where QUIC is not tried for it (`target`).
+/// none for a host with no name.
+fn base_id(params: &SshParams) -> Option<String> {
+    endpoint_id(&params.host, params.port, &params.user)
+}
+
+fn endpoint_id(host: &str, port: u16, user: &str) -> Option<String> {
+    let host = host.trim();
+    (!host.is_empty()).then(|| format!("{user}@{host}:{port}"))
+}
+
+/// `base_id`, where QUIC is tried for the host (`target`).
 fn quic_id(params: &SshParams) -> Option<String> {
-    let host = params.host.trim();
-    if !params.quic || params.jump.is_some() || !params.remote_command.trim().is_empty() || host.is_empty() {
+    if !params.quic || params.jump.is_some() || !params.remote_command.trim().is_empty() {
         return None;
     }
-    Some(format!("{}@{}:{}", params.user, host, params.port))
+    base_id(params)
 }
 
 /// The core gave up on a connection over QUIC to the host `params` dial
 /// for want of an answer (`Ended::Unanswered`): QUIC waits for that host
-/// from now, and what its server said goes. The connection's own end,
-/// which counts it again -- once, as it changes nothing more -- and says
-/// so in the log, comes on its thread: maybe after the dial made next has
-/// picked its way, which must not be the way that did not answer.
-pub(crate) fn unanswered(params: &SshParams) {
-    let Some(id) = quic_id(params) else {
+/// from now, the way the connection went, and what its server said goes.
+/// The connection's own end, which counts it again -- once, as it changes
+/// nothing more -- and says so in the log, comes on its thread: maybe after
+/// the dial made next has picked its way, which must not be the way that
+/// did not answer.
+pub(crate) fn unanswered(params: &SshParams, path: &Path) {
+    // The settings may have changed since this dial opened. Its path
+    // belongs to this link, even if another link reached the same host.
+    let Some(base) = base_id(params) else {
         return;
     };
     let mut kept = kept();
-    kept.tickets.retain(|ticket| ticket.id != id);
-    note_failure(&mut kept.retry, &id, Instant::now());
+    kept.tickets.retain(|ticket| ticket.base != base || ticket.path != *path);
+    note_failure(&mut kept.retry, &path.id(&base), Instant::now());
 }
 
 /// When QUIC may be tried again for a host it failed for, and how long
@@ -179,11 +271,17 @@ struct Retry {
     failures: u32,
 }
 
-/// What a host's server said last time, for a reconnect without SSH.
+/// What a host's server said last time, for a reconnect without SSH: one
+/// for each host, the way its last connection went.
 #[derive(Clone)]
 struct Ticket {
-    /// The host it was said for (`Target::id`).
-    id: String,
+    /// The host it was said for (`Target::base`), and the way.
+    base: String,
+    path: Path,
+    /// The host's names and addresses (`Target::names`), and its key as
+    /// approved (`Target::host_key`), when it was said.
+    names: Arc<[String]>,
+    host_key: String,
     server_key: Vec<u8>,
     addresses: Vec<SocketAddr>,
     idle_lifetime: Duration,
@@ -200,6 +298,17 @@ struct Ticket {
 }
 
 impl Ticket {
+    /// Whether it was said for the host as `target` has it: by the same
+    /// names and addresses, under the same key.
+    fn is_of_host(&self, target: &Target) -> bool {
+        self.base == target.base && self.names == target.names && self.host_key == target.host_key
+    }
+
+    /// Whether it was said for `target`, the way `target` goes.
+    fn is_for(&self, target: &Target) -> bool {
+        self.path == target.path && self.is_of_host(target)
+    }
+
     /// How long a reconnect with it goes alone (`REDIAL_HEAD_START_MARGIN`).
     fn head_start(&self) -> Duration {
         self.rtt
@@ -210,18 +319,39 @@ impl Ticket {
 }
 
 /// What QUIC keeps for every connection of the app's: the key it connects
-/// with, made the first time; what each host's server said last; and the
-/// hosts it failed for lately.
+/// with, made the first time; what each host's server said last; the hosts
+/// it failed for lately, each way; and the dials still in flight.
 struct Kept {
     identity: Option<Identity>,
     tickets: Vec<Ticket>,
     retry: Vec<(String, Retry)>,
+    /// A token for each endpoint with live targets. Removing it revokes
+    /// every outstanding dial for that endpoint, including late answers.
+    generations: Vec<(String, Arc<()>)>,
+}
+
+impl Kept {
+    fn generation_for(&mut self, base: &str) -> Arc<()> {
+        // Tickets can outlive every dial. Only live dials need a token.
+        self.generations.retain(|(_, token)| Arc::strong_count(token) > 1);
+        if let Some((_, token)) = self.generations.iter().find(|(host, _)| host == base) {
+            return Arc::clone(token);
+        }
+        let token = Arc::new(());
+        self.generations.push((base.to_owned(), Arc::clone(&token)));
+        token
+    }
+
+    fn current(&self, target: &Target) -> bool {
+        self.generations.iter().any(|(_, token)| Arc::ptr_eq(token, &target.generation))
+    }
 }
 
 static KEPT: Mutex<Kept> = Mutex::new(Kept {
     identity: None,
     tickets: Vec::new(),
     retry: Vec::new(),
+    generations: Vec::new(),
 });
 
 /// What the lock guards is whole after any one statement.
@@ -266,22 +396,105 @@ fn note_failure(hosts: &mut Vec<(String, Retry)>, id: &str, now: Instant) -> (Du
 }
 
 impl Target {
-    /// Whether QUIC may be tried for this host now: not while it waits
-    /// after failing.
+    /// The way it goes.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The same host, QUIC to go over the phone's own network, at those of
+    /// its names that the app's own tailnet node does not have
+    /// (`tailnet::routes_through_node`): the network's DNS server is not
+    /// asked about a name of the tailnet's, nor a datagram sent to one of
+    /// its machines by the phone's own network. None when no name is left.
+    pub(crate) fn over_system_network(&self) -> Option<Target> {
+        let hosts: Vec<String> = self
+            .hosts
+            .iter()
+            .filter(|host| !crate::tailnet::routes_through_node(host))
+            .cloned()
+            .collect();
+        if hosts.is_empty() {
+            return None;
+        }
+        Some(self.going(Path::System, hosts))
+    }
+
+    /// The same host, QUIC to go through the app's own tailnet node to the
+    /// machine it has by `host`, the name the sign-in reached it by: none
+    /// unless the person lets QUIC go so (`SshParams::quic_tailnet`).
+    pub(crate) fn through_tailnet(&self, host: &str) -> Option<Target> {
+        let host = host.trim().to_string();
+        if !self.tailnet || host.is_empty() || !self.hosts.contains(&host) {
+            return None;
+        }
+        Some(self.going(Path::Tailnet { host: host.clone() }, vec![host]))
+    }
+
+    fn going(&self, path: Path, hosts: Vec<String>) -> Target {
+        Target {
+            id: path.id(&self.base),
+            path,
+            hosts,
+            ..self.clone()
+        }
+    }
+
+    /// The same, the sign-in having gone through the node taken when
+    /// `nodes_gone` of them had gone (`tailnet::dial`).
+    pub(crate) fn signed_in_through(self, nodes_gone: u64) -> Target {
+        Target { nodes_gone, ..self }
+    }
+
+    /// The same, the sign-in having just reached the host by `name` over
+    /// the phone's own network.
+    pub(crate) fn reached_by(self, name: &str) -> Target {
+        Target {
+            reached: Some(name.trim().to_string()),
+            ..self
+        }
+    }
+
+    /// Whether the app's own node it goes through went -- stopped, or made
+    /// anew -- since it was taken: what failed or ended meanwhile went with
+    /// the node, and says nothing of QUIC.
+    pub(crate) fn node_went(&self) -> bool {
+        matches!(self.path, Path::Tailnet { .. }) && crate::tailnet::nodes_gone() != self.nodes_gone
+    }
+
+    /// Whether QUIC may be tried for this host now, this way: not while it
+    /// waits after failing.
     pub(crate) fn may_try(&self) -> bool {
         may_try_at(&kept().retry, &self.id, Instant::now())
     }
 
-    /// QUIC failed for this host: it waits a while, and what its server
-    /// said is no good any more.
+    /// QUIC failed for this host, this way: it waits a while, and what its
+    /// server said is no good any more. It waits whatever changed since the
+    /// dial began -- QUIC failed all the same -- but what was said goes only
+    /// where nothing did: a ticket kept since is a later sign-in's.
     pub(crate) fn failed(&self, why: &'static str) {
         #[cfg(any(target_os = "ios", test))]
         crate::performance::network::note(|s| s.quic_failed(why));
         let mut kept = kept();
-        kept.tickets.retain(|ticket| ticket.id != self.id);
+        if kept.current(self) {
+            kept.tickets.retain(|ticket| !ticket.is_for(self));
+        }
         let (wait, failures) = note_failure(&mut kept.retry, &self.id, Instant::now());
         drop(kept);
         self.log.failed(why, failures, wait);
+    }
+
+    /// QUIC was asked for, or dialled, and did not connect, for `why`: it
+    /// has failed (`failed`), unless the node went meanwhile (`node_went`)
+    /// -- the host may be asked, and dialled, through the one in its place
+    /// at once, as SSH goes through it.
+    pub(crate) fn not_connected(&self, why: &'static str) {
+        if self.node_went() {
+            #[cfg(any(target_os = "ios", test))]
+            crate::performance::network::note(|s| s.quic_failed("the tailnet's node stopped"));
+            log::info!("{}: {why}, as the tailnet's node went; QUIC may be tried again", self.log);
+            return;
+        }
+        self.failed(why);
     }
 
     /// A connection that worked: the failures before it are forgotten,
@@ -291,18 +504,64 @@ impl Target {
     }
 
     /// The host's server is asked again over SSH: what it said before goes,
-    /// whatever it answers -- if it answers no mux server, there is none
-    /// left to reconnect to.
+    /// whichever way it was said and whatever it answers -- if it answers
+    /// no mux server, there is none left to reconnect to.
     pub(crate) fn asked_again(&self) {
-        kept().tickets.retain(|ticket| ticket.id != self.id);
+        let mut kept = kept();
+        if kept.current(self) {
+            kept.tickets.retain(|ticket| ticket.base != self.base);
+        }
+    }
+
+    /// The names it goes by, for tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hosts(&self) -> &[String] {
+        &self.hosts
     }
 }
 
-/// The app's own tailnet changed: a host reached straight over the phone's
-/// network before may now be reached through it, and stays on SSH then
-/// (`ssh::run`), so nothing a reconnect would dial at once is kept.
+/// Whether QUIC over the phone's own network may send to `ip`: not to an
+/// address the app's own tailnet node has (`tailnet::routes_through_node`).
+pub(crate) fn by_system_network(ip: &IpAddr) -> bool {
+    !crate::tailnet::routes_through_node(&ip.to_string())
+}
+
+/// The app's own tailnet changed -- the node, or whether the tailnet's
+/// machines go through it or through the Tailscale app: a host may be
+/// reached another way now, so nothing a reconnect would dial at once is
+/// kept, nor what a dial under way learns; and a reconnect dialling by it
+/// already carries nothing (`Redial::dial`).
 pub(crate) fn tailnet_changed() {
-    kept().tickets.clear();
+    let mut kept = kept();
+    kept.tickets.clear();
+    kept.generations.clear();
+}
+
+/// The host's key, as `params` held it, was forgotten: what its server said
+/// goes, whatever QUIC was set to, and so does what a dial under way learns
+/// -- the same key approved again brings none of it back. A reconnect
+/// dialling by it already carries nothing (`Redial::dial`).
+pub(crate) fn forget(params: &SshParams) {
+    forget_endpoint(&params.host, params.port, &params.user);
+}
+
+pub(crate) fn forget_endpoint(host: &str, port: u16, user: &str) {
+    let Some(base) = endpoint_id(host, port, user) else {
+        return;
+    };
+    let mut kept = kept();
+    kept.tickets.retain(|ticket| ticket.base != base);
+    kept.generations.retain(|(host, _)| *host != base);
+}
+
+/// A connection to the host `params` dial begins with no key of the
+/// host's approved: one forgotten where the core was not told -- the host
+/// list, with no connection open -- is forgotten here too (`forget`), so
+/// that the same key approved again brings back nothing said under it.
+pub(crate) fn unapproved(params: &SshParams) {
+    if params.known_host.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        forget(params);
+    }
 }
 
 /// The key the app connects with, made the first time it is asked for.
@@ -382,9 +641,41 @@ pub(crate) fn no_mux_server(err: &anyhow::Error) -> bool {
 /// Connects to the server at `addresses` and opens the protocol's stream,
 /// all by `deadline`.
 async fn open(identity: &Identity, server_key: &[u8], addresses: &[SocketAddr], deadline: Instant) -> Result<(QuicStream, Dialed)> {
+    let timeout = time_left(deadline)?;
+    let dialed = thinkterm_quic::dial(identity, server_key, addresses, timeout).await?;
+    open_stream(dialed, deadline).await
+}
+
+/// The time left until `deadline`; none left is a timeout.
+fn time_left(deadline: Instant) -> Result<Duration> {
     let timeout = deadline.saturating_duration_since(Instant::now());
     anyhow::ensure!(!timeout.is_zero(), std::io::Error::from(std::io::ErrorKind::TimedOut));
-    let dialed = thinkterm_quic::dial(identity, server_key, addresses, timeout).await?;
+    Ok(timeout)
+}
+
+/// Connects to the server at `at` through the app's own tailnet node, to
+/// the machine it has by `host`, and opens the protocol's stream, all by
+/// `deadline`: the datagrams go through the node to `at` alone, once the
+/// node has `host` at that very address (`tailnet::datagrams`), and never
+/// by the phone's own network. A node that goes takes the connection with
+/// it (`thinkterm_quic::end_with`): beside the connection, how many had
+/// gone when this one was taken (`Target::nodes_gone`).
+async fn open_through_node(
+    identity: &Identity,
+    server_key: &[u8],
+    host: &str,
+    at: SocketAddr,
+    deadline: Instant,
+) -> Result<((QuicStream, Dialed), u64)> {
+    let through = crate::tailnet::datagrams(host, at, time_left(deadline)?).await?;
+    let relay = thinkterm_quic::Relay::start(through.carrier, through.local, Some(at))
+        .context("relaying QUIC through the tailnet")?;
+    let dialed = thinkterm_quic::dial_through(identity, server_key, relay, at, time_left(deadline)?).await?;
+    Ok((open_stream(dialed, deadline).await?, through.nodes_gone))
+}
+
+/// Opens the protocol's stream on `dialed` by `deadline`.
+async fn open_stream(dialed: Dialed, deadline: Instant) -> Result<(QuicStream, Dialed)> {
     // A peer can finish the handshake and never let a stream open: that
     // shares the dial's time, so that SSH still carries it.
     match tokio::time::timeout_at(deadline.into(), dialed.open_stream()).await {
@@ -424,48 +715,111 @@ pub(crate) struct Redial {
     /// How long it goes alone once signed in over SSH beside it
     /// (`Ticket::head_start`).
     pub(crate) head_start: Duration,
+    /// The host, the way it went last time.
+    target: Target,
 }
 
 /// What the server for `target` said last time, if it may be dialed with
-/// now: kept, not past the time the server keeps the key, and QUIC not
-/// waiting after failing for the host.
+/// now: kept, the way the last connection went and that way still is --
+/// through the app's own tailnet node only where the person lets it and
+/// the node has the host -- for the host's addresses and its key as approved
+/// now, not past the time the server keeps the app's key, and QUIC not
+/// waiting after failing for the host that way. What is no good any more
+/// goes: an address taken off the host is not dialed again.
 pub(crate) fn redial(target: &Target) -> Option<Redial> {
     let mut kept = kept();
-    if !may_try_at(&kept.retry, &target.id, Instant::now()) {
+    // A stale dial must not consume or remove a later sign-in's ticket.
+    if !kept.current(target) {
         return None;
     }
     let identity = kept.identity.clone()?;
-    let at = kept.tickets.iter().position(|ticket| ticket.id == target.id)?;
-    if kept.tickets[at].good_until.is_some_and(|until| SystemTime::now() >= until) {
+    let at = kept.tickets.iter().position(|ticket| ticket.base == target.base)?;
+    let ticket = &kept.tickets[at];
+    let going = match &ticket.path {
+        Path::System => target.over_system_network().and_then(|going| {
+            let addresses: Vec<SocketAddr> =
+                ticket.addresses.iter().copied().filter(|address| by_system_network(&address.ip())).collect();
+            (!addresses.is_empty()).then_some((going, addresses))
+        }),
+        Path::Tailnet { host } => target
+            .through_tailnet(host)
+            .filter(|_| crate::tailnet::can_redial_through_node(host))
+            .map(|going| (going, ticket.addresses.clone())),
+    };
+    let stale = ticket.good_until.is_some_and(|until| SystemTime::now() >= until) || !ticket.is_of_host(target);
+    let Some((going, addresses)) = going.filter(|_| !stale) else {
         kept.tickets.remove(at);
+        return None;
+    };
+    if !may_try_at(&kept.retry, &going.id, Instant::now()) {
         return None;
     }
     let ticket = &kept.tickets[at];
     Some(Redial {
         identity,
         server_key: ticket.server_key.clone(),
-        addresses: ticket.addresses.clone(),
+        addresses,
         cli: ticket.cli.clone(),
         head_start: ticket.head_start(),
+        target: going,
     })
 }
 
 impl Redial {
-    /// Dials the server it is for, within `REDIAL_TIMEOUT`. A server that
-    /// turned it away, or answered with another key, is asked again over
-    /// SSH next time; one that did not answer is kept: the network may
-    /// not be up yet.
-    pub(crate) async fn dial(self, target: &Target) -> Result<Carried> {
+    /// The host it dials, the way it goes.
+    pub(crate) fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Where it dials, for tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
+    /// Dials the server it is for, the way it went last time, within
+    /// `REDIAL_TIMEOUT`. A server that turned it away, or answered with
+    /// another key, is asked again over SSH next time; one that did not
+    /// answer is kept: the network, or the node, may not be up yet. What it
+    /// dials by may be forgotten meanwhile, with the host's key (`forget`)
+    /// or as the tailnet changed: it is no connection then, answered or not.
+    pub(crate) async fn dial(self) -> Result<Carried> {
         let deadline = Instant::now() + REDIAL_TIMEOUT;
-        match open(&self.identity, &self.server_key, &self.addresses, deadline).await {
+        let Redial {
+            identity,
+            server_key,
+            addresses,
+            cli,
+            mut target,
+            ..
+        } = self;
+        let opened = match (&target.path, addresses.first()) {
+            (Path::Tailnet { host }, Some(at)) => {
+                let opened = open_through_node(&identity, &server_key, host, *at, deadline).await;
+                opened.map(|(opened, nodes_gone)| {
+                    target.nodes_gone = nodes_gone;
+                    opened
+                })
+            }
+            (Path::Tailnet { .. }, None) => Err(anyhow!("no address of the host to try QUIC at")),
+            (Path::System, _) => open(&identity, &server_key, &addresses, deadline).await,
+        };
+        match opened {
             Ok((stream, dialed)) => {
+                if !connected(&target, &dialed) {
+                    dialed.close();
+                    let reason = "what the host had said was forgotten meanwhile";
+                    #[cfg(any(target_os = "ios", test))]
+                    crate::performance::network::note(|s| s.quic_failed(reason));
+                    log::info!("{}: {reason}; trying SSH", target.log);
+                    return Err(anyhow!(reason));
+                }
                 target.log.connected("reconnected without SSH", dialed.rtt());
-                connected(target, &dialed);
                 Ok(Carried {
                     stream,
                     dialed,
-                    target: target.clone(),
-                    cli: self.cli,
+                    target,
+                    cli,
                     began: Began::now(),
                 })
             }
@@ -475,7 +829,10 @@ impl Redial {
                 crate::performance::network::note(|s| s.quic_failed(reason));
                 log::info!("{}: reconnect failed: {reason}; trying SSH", target.log);
                 if thinkterm_quic::refused(&err) {
-                    kept().tickets.retain(|ticket| ticket.id != target.id);
+                    let mut kept = kept();
+                    if kept.current(&target) {
+                        kept.tickets.retain(|ticket| !ticket.is_for(&target));
+                    }
                 }
                 Err(err)
             }
@@ -484,43 +841,82 @@ impl Redial {
 }
 
 /// A connection with what was kept for `target` is open, `dialed`: its time
-/// counts from when it ends.
-fn connected(target: &Target, dialed: &Dialed) {
-    if let Some(ticket) = kept().tickets.iter_mut().find(|ticket| ticket.id == target.id) {
+/// counts from when it ends. Not one with what was forgotten since it was
+/// dialled (`Kept::current`): false.
+fn connected(target: &Target, dialed: &Dialed) -> bool {
+    let mut kept = kept();
+    if !kept.current(target) {
+        return false;
+    }
+    if let Some(ticket) = kept.tickets.iter_mut().find(|ticket| ticket.is_for(target)) {
         ticket.good_until = None;
         ticket.rtt = dialed.rtt();
     }
+    true
+}
+
+/// The node may have learned a peer while SSH was getting credentials.
+/// Check when the lookup is first polled, before handing a name to DNS --
+/// and not before the node can say (`tailnet::settled`): one coming in, or
+/// made anew, has no machine list yet, and a short name of the tailnet's
+/// would go to the network's DNS server. The lookups' own time bounds the
+/// wait (`dial`). The name the sign-in has just `reached` the host by over
+/// that network is not waited for: its DNS server has had it already, and
+/// a host that is not the tailnet's would lose QUIC to a node made anew.
+pub(crate) async fn system_lookup(host: &str, port: u16, reached: Option<&str>) -> std::io::Result<Vec<SocketAddr>> {
+    let through_node = match crate::tailnet::node_says(host) {
+        None if reached == Some(host) && host.parse::<IpAddr>().is_err() => false,
+        None => crate::tailnet::settled(host).await,
+        Some(through) => through,
+    };
+    if through_node {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    tokio::net::lookup_host((host, port)).await.map(Iterator::collect)
 }
 
 /// Connects to the server `asked` names for `target`, as signed in over
-/// SSH with `identity` and found at `cli`, within `DIAL_TIMEOUT`: at the
-/// host's own addresses, looked up here, where the server said first if it
-/// is one of them (`thinkterm_quic::candidates`). Owns what it is given,
-/// so that it may be left to end by itself once SSH got there first.
-pub(crate) async fn dial(identity: Identity, asked: Asked, target: Target, cli: String) -> Result<Carried> {
+/// SSH with `identity` and found at `cli`, within `DIAL_TIMEOUT`. Over the
+/// phone's own network, at the host's own addresses, looked up here, where
+/// the server said first if it is one of them (`thinkterm_quic::candidates`),
+/// and none the app's own tailnet node has. Through the node, where the
+/// server said and nowhere else, once the node has the host there: nothing
+/// is looked up by the system's resolver. Owns what it is given, so that it
+/// may be left to end by itself once SSH got there first.
+pub(crate) async fn dial(identity: Identity, asked: Asked, mut target: Target, cli: String) -> Result<Carried> {
     let deadline = Instant::now() + DIAL_TIMEOUT;
-    let port = asked.server.port();
-    let lookups = target.hosts.clone().into_iter().map(|host| async move {
-        tokio::net::lookup_host((host.as_str(), port)).await.map(|found| found.collect::<Vec<_>>())
-    });
-    let resolve_by = tokio::time::Instant::from_std(deadline.min(Instant::now() + RESOLVE_TIMEOUT));
-    let ((stream, dialed), addresses) = thinkterm_quic::dial_as_resolved(
-        lookups,
-        tokio::time::sleep_until(resolve_by),
-        asked.server,
-        |_| true,
-        |addresses| {
-            let (identity, server_key) = (&identity, &asked.server_key);
-            async move { open(identity, server_key, &addresses, deadline).await }
-        },
-    )
-    .await?;
+    let ((stream, dialed), addresses) = match &target.path {
+        Path::Tailnet { host } => {
+            let (opened, nodes_gone) = open_through_node(&identity, &asked.server_key, host, asked.server, deadline).await?;
+            target.nodes_gone = nodes_gone;
+            (opened, vec![asked.server])
+        }
+        Path::System => {
+            let port = asked.server.port();
+            let lookups = target.hosts.iter().map(|host| system_lookup(host, port, target.reached.as_deref()));
+            let resolve_by = tokio::time::Instant::from_std(deadline.min(Instant::now() + RESOLVE_TIMEOUT));
+            thinkterm_quic::dial_as_resolved(
+                lookups,
+                tokio::time::sleep_until(resolve_by),
+                asked.server,
+                by_system_network,
+                |addresses| {
+                    let (identity, server_key) = (&identity, &asked.server_key);
+                    async move { open(identity, server_key, &addresses, deadline).await }
+                },
+            )
+            .await?
+        }
+    };
     target.log.connected("connected", dialed.rtt());
     // The one that answered first, then the rest.
     let mut kept_addresses = vec![dialed.remote_address()];
     kept_addresses.extend(addresses.into_iter().filter(|a| *a != dialed.remote_address()));
     let ticket = Ticket {
-        id: target.id.clone(),
+        base: target.base.clone(),
+        path: target.path.clone(),
+        names: target.names.clone(),
+        host_key: target.host_key.clone(),
         server_key: asked.server_key,
         addresses: kept_addresses,
         idle_lifetime: asked.idle_lifetime,
@@ -529,11 +925,15 @@ pub(crate) async fn dial(identity: Identity, asked: Asked, target: Target, cli: 
         rtt: dialed.rtt(),
     };
     let mut kept = kept();
-    kept.tickets.retain(|kept| kept.id != ticket.id);
-    if kept.tickets.len() >= HOSTS_KEPT {
-        kept.tickets.remove(0);
+    // Kept unless the tailnet changed, or the host's key was forgotten,
+    // since the connection began.
+    if kept.current(&target) {
+        kept.tickets.retain(|kept| kept.base != ticket.base);
+        if kept.tickets.len() >= HOSTS_KEPT {
+            kept.tickets.remove(0);
+        }
+        kept.tickets.push(ticket);
     }
-    kept.tickets.push(ticket);
     drop(kept);
     Ok(Carried {
         stream,
@@ -548,7 +948,11 @@ pub(crate) async fn dial(identity: Identity, asked: Asked, target: Target, cli: 
 /// server said kept, counted from now.
 pub(crate) fn let_go(carried: &Carried) {
     carried.dialed.close();
-    if let Some(ticket) = kept().tickets.iter_mut().find(|ticket| ticket.id == carried.target.id) {
+    let mut kept = kept();
+    if !kept.current(&carried.target) {
+        return;
+    }
+    if let Some(ticket) = kept.tickets.iter_mut().find(|ticket| ticket.is_for(&carried.target)) {
         ticket.good_until = Some(SystemTime::now() + ticket.idle_lifetime.saturating_sub(TICKET_MARGIN));
         ticket.rtt = carried.dialed.rtt();
     }
@@ -557,7 +961,8 @@ pub(crate) fn let_go(carried: &Carried) {
 /// How a connection over QUIC came to its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ended {
-    /// Let go of: the core closed it.
+    /// Let go of: the core closed it, or the app's own node it went
+    /// through went (`ended`).
     LetGo,
     /// Let go of by the core because the server did not answer on it in
     /// time (`ssh::Out::Unanswered`): QUIC failed, whatever came on it
@@ -586,6 +991,14 @@ pub(crate) enum Ended {
 /// keeps the key for its idle lifetime, from when the connection ended for
 /// it: no sooner than the phone last heard from it.
 pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: bool, how: Ended) {
+    // One the app's own node took with it -- made anew on the phone's new
+    // network, say -- was let go of with the node, and neither lost by QUIC
+    // nor ended by the server: maybe before the server had the time to
+    // answer on it.
+    let how = match how {
+        Ended::Lost | Ended::Probed if target.node_went() => Ended::LetGo,
+        how => how,
+    };
     let closed_with = dialed.close_reason().as_ref().and_then(thinkterm_quic::closed_by_peer_with);
     let (heard, rtt) = (dialed.last_heard(), dialed.rtt());
     dialed.close();
@@ -597,13 +1010,21 @@ pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: 
         Ended::Lost => !answered || !lasted,
     };
     let mut kept = kept();
+    // How QUIC did counts whatever changed since the connection began;
+    // what its server said is touched only where nothing did: a ticket
+    // kept since is a later sign-in's (`Kept::current`).
+    let current = kept.current(target);
     if answered && lasted && !failed {
         target.succeeded(&mut kept, started.at);
     }
     let why = match closed_with {
         Some(thinkterm_quic::CLOSE_TURNED_OFF) => Some("the host stopped taking QUIC"),
+        // The server went, or forgot the app's key: what it said goes,
+        // whichever way it was said, as when it is asked again.
         Some(thinkterm_quic::CLOSE_GOING_AWAY | thinkterm_quic::CLOSE_REFUSED) => {
-            kept.tickets.retain(|ticket| ticket.id != target.id);
+            if current {
+                kept.tickets.retain(|ticket| ticket.base != target.base);
+            }
             None
         }
         _ if failed => Some(match (how, answered) {
@@ -612,7 +1033,7 @@ pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: 
             (_, false) => "the host's mux server never answered over it",
         }),
         _ => {
-            if let Some(ticket) = kept.tickets.iter_mut().find(|ticket| ticket.id == target.id) {
+            if let Some(ticket) = kept.tickets.iter_mut().find(|ticket| current && ticket.is_for(target)) {
                 let heard = heard.unwrap_or_else(SystemTime::now);
                 ticket.good_until = Some(heard + ticket.idle_lifetime.saturating_sub(TICKET_MARGIN));
                 ticket.rtt = rtt;
@@ -632,17 +1053,49 @@ pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: 
 pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    // Nor with the tailnet's machines left on the system's network by a
+    // test that failed before it put them back. Before `kept`: the switch
+    // clears it (`tailnet_changed`).
+    crate::tailnet::tailnet_use_system_network(false);
     let mut kept = kept();
     kept.identity = None;
     kept.tickets.clear();
     kept.retry.clear();
+    kept.generations.clear();
     guard
 }
 
 /// Whether a ticket is kept for `target`, for tests.
 #[cfg(test)]
 pub(crate) fn has_ticket(target: &Target) -> bool {
-    kept().tickets.iter().any(|ticket| ticket.id == target.id)
+    kept().tickets.iter().any(|ticket| ticket.is_for(target))
+}
+
+/// Keeps what a server with `server_key` at `addresses` would have said for
+/// `target`, the way it goes and under its host key, for tests.
+#[cfg(test)]
+pub(crate) fn keep_a_ticket(target: &Target, server_key: &[u8], addresses: &[SocketAddr]) {
+    kept().tickets.push(Ticket {
+        base: target.base.clone(),
+        path: target.path.clone(),
+        names: target.names.clone(),
+        host_key: target.host_key.clone(),
+        server_key: server_key.to_vec(),
+        addresses: addresses.to_vec(),
+        idle_lifetime: Duration::from_secs(60 * 60),
+        good_until: None,
+        cli: "/opt/tt/bin/thinkterm".into(),
+        rtt: Duration::ZERO,
+    });
+}
+
+/// Sets the round trip kept for `target`, the way it goes, as if its last
+/// connection had it, for tests: a reconnect's head start follows it.
+#[cfg(all(test, unix))]
+pub(crate) fn set_ticket_rtt(target: &Target, rtt: Duration) {
+    for ticket in kept().tickets.iter_mut().filter(|ticket| ticket.is_for(target)) {
+        ticket.rtt = rtt;
+    }
 }
 
 /// The failures counted for `target` in a row, for tests.
@@ -664,11 +1117,12 @@ mod tests {
             other_addresses: vec!["192.0.2.7, host.lan:2222".into(), "[2001:db8::7]:22".into()],
             user: "someone".into(),
             auth: Auth::Password(String::new()),
-            known_host: None,
+            known_host: Some("SHA256:test".into()),
             remote_command: String::new(),
             keepalive_secs: 30,
             jump: None,
             quic: true,
+            quic_tailnet: false,
         }
     }
 
@@ -681,7 +1135,7 @@ mod tests {
         };
         host.known_host = Some("test fingerprint".into());
         assert_eq!(format!("{:?}", host.auth), "Auth(..)");
-        assert_eq!(format!("{host:?}"), "SshParams { quic: true, .. }");
+        assert_eq!(format!("{host:?}"), "SshParams { quic: true, quic_tailnet: false, .. }");
     }
 
     #[test]
@@ -705,6 +1159,168 @@ mod tests {
             ..params()
         };
         assert!(super::target(&jump).is_none());
+        // Nor without the host's key approved: the sign-in stops at it.
+        for known_host in [None, Some(String::new()), Some("  ".into())] {
+            assert!(super::target(&SshParams { known_host, ..params() }).is_none());
+        }
+    }
+
+    /// Over the phone's network and through the app's own tailnet node, a
+    /// host is two to QUIC, as on the desktop: each way waits after failing
+    /// on its own. Through the node only where the person lets QUIC go so.
+    #[test]
+    fn each_way_to_a_host_waits_on_its_own() {
+        let _one = one_at_a_time();
+        assert!(target(&params()).unwrap().through_tailnet("box.example").is_none());
+        let over = target(&SshParams { quic_tailnet: true, ..params() }).unwrap();
+        let through = over.through_tailnet("box.example").unwrap();
+        assert_eq!(over.id, "someone@box.example:22");
+        assert_eq!(through.id, "tailnet:someone@box.example:22");
+        assert_eq!(through.hosts, ["box.example"]);
+        through.failed("timed out");
+        assert!(!through.may_try());
+        assert!(over.may_try());
+        over.failed("timed out");
+        assert_eq!((failures(&over), failures(&through)), (1, 1));
+    }
+
+    /// What the server said is for the host's key as it was approved then:
+    /// another key approved since, or the key forgotten, and it goes -- the
+    /// same key approved again brings none of it back, nor does a dial that
+    /// was under way. Forgotten whatever QUIC was set to.
+    #[test]
+    fn what_the_server_said_goes_with_the_host_key_it_was_said_under() {
+        let _one = one_at_a_time();
+        identity().unwrap();
+        let target = target(&params()).unwrap();
+        kept().tickets.push(ticket(&target, Duration::ZERO));
+        assert!(redial(&target).is_some());
+        let other = super::target(&SshParams { known_host: Some("SHA256:other".into()), ..params() }).unwrap();
+        assert!(redial(&other).is_none());
+        assert!(!has_ticket(&target), "another key's ticket goes");
+
+        kept().tickets.push(ticket(&target, Duration::ZERO));
+        let under_way = super::target(&params()).unwrap();
+        forget(&SshParams { quic: false, ..params() });
+        assert!(!has_ticket(&target));
+        // A stale dial cannot consume or delete a ticket from a new sign-in.
+        let fresh = super::target(&params()).unwrap();
+        kept().tickets.push(ticket(&fresh, Duration::ZERO));
+        assert!(redial(&under_way).is_none());
+        assert!(redial(&fresh).is_some());
+        // Another host's stays.
+        let elsewhere = super::target(&SshParams { host: "other.example".into(), ..params() }).unwrap();
+        kept().tickets.push(ticket(&elsewhere, Duration::ZERO));
+        forget(&params());
+        // The other dial was already under way when this host was forgotten.
+        assert!(redial(&elsewhere).is_some());
+    }
+
+    /// What the server said is for the host's addresses as they were then:
+    /// with one taken off, a reconnect would still go by it, and with one
+    /// added it would not know of it.
+    #[test]
+    fn what_the_server_said_goes_once_the_host_s_addresses_are_edited() {
+        let _one = one_at_a_time();
+        identity().unwrap();
+        let host = |others: &str| target(&SshParams { other_addresses: vec![others.into()], ..params() }).unwrap();
+        let before = host("192.0.2.7, host.lan:2222");
+        kept().tickets.push(ticket(&before, Duration::ZERO));
+        // The same ones, written otherwise.
+        assert!(redial(&host(" 192.0.2.7:22,host.lan ")).is_some());
+        for others in ["host.lan", "192.0.2.7, host.lan, 192.0.2.8", ""] {
+            assert!(redial(&host(others)).is_none(), "{others:?}");
+            assert!(!has_ticket(&before), "{others:?}");
+            kept().tickets.push(ticket(&before, Duration::ZERO));
+        }
+    }
+
+    /// A key forgotten where the core was not told -- the host list, with
+    /// no connection open -- reaches it as a connection that begins with
+    /// none approved: what was said under the key goes then, and the same
+    /// key approved again brings none of it back. A connection under an
+    /// approved key keeps it.
+    #[test]
+    fn a_connection_with_no_key_approved_forgets_what_was_said_under_the_last() {
+        let _one = one_at_a_time();
+        identity().unwrap();
+        let approved = target(&params()).unwrap();
+        kept().tickets.push(ticket(&approved, Duration::ZERO));
+        unapproved(&params());
+        assert!(has_ticket(&approved), "approved: kept");
+        for known_host in [None, Some(" ".to_string())] {
+            unapproved(&SshParams { known_host: known_host.clone(), ..params() });
+            assert!(!has_ticket(&approved), "{known_host:?}");
+            assert!(redial(&target(&params()).unwrap()).is_none(), "{known_host:?}");
+            kept().tickets.push(ticket(&approved, Duration::ZERO));
+        }
+    }
+
+    /// QUIC failing counts however what the dial began under changed since
+    /// -- the tailnet, or the host's key forgotten -- so that it waits as it
+    /// would have; what a later sign-in keeps stays.
+    #[test]
+    fn a_failure_counts_whatever_changed_while_the_dial_went_on() {
+        let _one = one_at_a_time();
+        let changes: [&dyn Fn(); 2] = [&tailnet_changed, &|| forget(&params())];
+        for (n, change) in changes.into_iter().enumerate() {
+            kept().retry.clear();
+            let under_way = target(&params()).unwrap();
+            change();
+            let fresh = target(&params()).unwrap();
+            kept().tickets.push(ticket(&fresh, Duration::ZERO));
+            under_way.failed("timed out");
+            assert!(!under_way.may_try(), "{n}");
+            assert_eq!(failures(&fresh), 1, "{n}");
+            assert!(has_ticket(&fresh), "{n}: a later sign-in's");
+            kept().tickets.clear();
+        }
+    }
+
+    /// What failed as the app's own node went says nothing of QUIC through
+    /// it, and is not counted; what failed through the node in its place
+    /// is, as is what failed over the phone's own network, node or no node.
+    #[cfg(unix)]
+    #[test]
+    fn what_fails_as_the_node_goes_does_not_count_against_quic() {
+        let _one = one_at_a_time();
+        let _recording = crate::performance::tests::recording_session();
+        let report = Arc::new(crate::performance::network::Network::default());
+        crate::performance::network::bind_core(report.clone());
+        let node = crate::tailnet::stand_in::put_in_place("box", "100.100.1.2".parse().unwrap(), 22);
+        let params = SshParams { quic_tailnet: true, ..params() };
+        let signed_in = || target(&params).unwrap().through_tailnet("box.example").unwrap();
+        let (over, through) = (target(&params).unwrap().over_system_network().unwrap(), signed_in());
+        node.restart();
+        through.not_connected("timed out");
+        assert!(through.may_try());
+        assert_eq!(failures(&through), 0);
+        // The performance report says what it was.
+        let said = report.take(false);
+        assert!(said.contains(r#""kind":"quic_failed","detail":"tailnet""#), "{said}");
+        // Signed in through the node in its place.
+        let through = signed_in();
+        through.not_connected("timed out");
+        assert!(!through.may_try());
+        assert!(over.may_try());
+        over.not_connected("timed out");
+        assert!(!over.may_try(), "no node carried it");
+    }
+
+    /// Given up on for want of an answer, a connection through the node
+    /// has QUIC through the node wait, and leaves QUIC over the phone's own
+    /// network alone.
+    #[test]
+    fn a_connection_given_up_on_waits_the_way_it_went() {
+        let _one = one_at_a_time();
+        let params = SshParams { quic_tailnet: true, ..params() };
+        let over = target(&params).unwrap();
+        let through = over.through_tailnet("box.example").unwrap();
+        kept().tickets.push(ticket(&over, Duration::ZERO));
+        unanswered(&params, through.path());
+        assert!(!through.may_try());
+        assert!(over.may_try());
+        assert!(has_ticket(&over));
     }
 
     #[test]
@@ -785,11 +1401,19 @@ mod tests {
         );
     }
 
-    fn ticket(id: &str, rtt: Duration) -> Ticket {
+    /// What a server said for `target`, the way it goes.
+    fn ticket(target: &Target, rtt: Duration) -> Ticket {
+        let at = match target.path {
+            Path::System => "192.0.2.7:60001",
+            Path::Tailnet { .. } => "100.100.1.2:60001",
+        };
         Ticket {
-            id: id.into(),
+            base: target.base.clone(),
+            path: target.path.clone(),
+            names: target.names.clone(),
+            host_key: target.host_key.clone(),
             server_key: Identity::generate().unwrap().public_key().to_vec(),
-            addresses: vec!["192.0.2.7:60001".parse().unwrap()],
+            addresses: vec![at.parse().unwrap()],
             idle_lifetime: Duration::from_secs(60 * 60),
             good_until: None,
             cli: "/opt/tt/bin/thinkterm".into(),
@@ -804,7 +1428,7 @@ mod tests {
             (Duration::from_millis(500), Duration::from_millis(1550)),
             (Duration::from_secs(2), REDIAL_TIMEOUT),
         ] {
-            assert_eq!(ticket("someone@box.example:22", rtt).head_start(), head_start, "{rtt:?}");
+            assert_eq!(ticket(&target(&params()).unwrap(), rtt).head_start(), head_start, "{rtt:?}");
         }
     }
 
@@ -813,15 +1437,94 @@ mod tests {
         let _one = one_at_a_time();
         let target = target(&params()).unwrap();
         identity().unwrap();
-        kept().tickets.push(ticket(&target.id, Duration::from_millis(500)));
+        kept().tickets.push(ticket(&target, Duration::from_millis(500)));
         let redial = redial(&target).expect("kept");
         assert_eq!(redial.head_start, Duration::from_millis(1550));
+        assert_eq!(redial.target().path(), &Path::System);
         target.asked_again();
         assert!(super::redial(&target).is_none());
-        kept().tickets.push(ticket(&target.id, Duration::ZERO));
-        kept().tickets.push(ticket("someone@other.example:22", Duration::ZERO));
+        kept().tickets.push(ticket(&target, Duration::ZERO));
+        let other = super::target(&SshParams { host: "other.example".into(), ..params() }).unwrap();
+        kept().tickets.push(ticket(&other, Duration::ZERO));
         tailnet_changed();
         assert!(kept().tickets.is_empty());
+        // Nor is what a connection that began before keeps.
+        kept().tickets.push(ticket(&target, Duration::ZERO));
+        assert!(super::redial(&target).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_learned_during_the_credentials_exchange_is_not_looked_up_on_the_system() {
+        use futures::FutureExt;
+
+        let _one = one_at_a_time();
+        let name = "box";
+        let params = SshParams { other_addresses: vec![name.into()], ..params() };
+        let routed = target(&params).unwrap().over_system_network().unwrap();
+        assert!(routed.hosts.iter().any(|h| h == name));
+        let lookups = [None, Some(name)].map(|reached| system_lookup(name, 60001, reached));
+        let _node = crate::tailnet::stand_in::put_in_place(name, "100.100.1.2".parse().unwrap(), 22);
+        // Nor when the sign-in went by it before.
+        for lookup in lookups {
+            let blocked = lookup.now_or_never().expect("rejected before the resolver can run");
+            assert_eq!(blocked.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let public = system_lookup("192.0.2.7", 60001, None).now_or_never().expect("literal IP");
+        assert_eq!(public.unwrap(), ["192.0.2.7:60001".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_alternate_cannot_choose_the_tailnet_route_on_reconnect() {
+        let _one = one_at_a_time();
+        identity().unwrap();
+        let name = "box.private.ts.net";
+        let _node = crate::tailnet::stand_in::put_in_place(name, "100.100.1.2".parse().unwrap(), 22);
+        let mut params = SshParams { quic_tailnet: true, other_addresses: vec![name.into()], ..params() };
+        let through = target(&params).unwrap().through_tailnet(name).unwrap();
+        kept().tickets.push(ticket(&through, Duration::ZERO));
+        assert!(redial(&target(&params).unwrap()).is_some());
+        params.other_addresses.clear();
+        assert!(redial(&target(&params).unwrap()).is_none());
+        assert!(!has_ticket(&through));
+    }
+
+    /// A reconnect may reuse its previous route only while enabled.
+    #[cfg(unix)]
+    #[test]
+    fn a_reconnect_goes_the_way_the_last_connection_went_while_that_way_is() {
+        let _one = one_at_a_time();
+        identity().unwrap();
+        let name = "box.example.ts.net";
+        let params = SshParams {
+            host: name.into(),
+            other_addresses: Vec::new(),
+            quic_tailnet: true,
+            ..params()
+        };
+        let through = target(&params).unwrap().through_tailnet(name).unwrap();
+        // No node has the host: none through it.
+        kept().tickets.push(ticket(&through, Duration::ZERO));
+        assert!(redial(&target(&params).unwrap()).is_none());
+        assert!(!has_ticket(&through));
+
+        let node = crate::tailnet::stand_in::put_in_place(name, "100.100.1.2".parse().unwrap(), 22);
+        kept().tickets.push(ticket(&through, Duration::ZERO));
+        let redial = redial(&target(&params).unwrap()).expect("through the node");
+        assert_eq!(redial.target().path(), &Path::Tailnet { host: name.into() });
+        assert_eq!(redial.target().id, "tailnet:someone@box.example.ts.net:22");
+        assert_eq!(redial.addresses, ["100.100.1.2:60001".parse::<SocketAddr>().unwrap()]);
+        // The person no longer lets QUIC go through the node.
+        let off = SshParams { quic_tailnet: false, ..params.clone() };
+        assert!(super::redial(&target(&off).unwrap()).is_none());
+        assert!(!has_ticket(&through));
+        // Waiting after failing that way: kept, not dialed.
+        through.failed("timed out");
+        kept().tickets.push(ticket(&through, Duration::ZERO));
+        assert!(super::redial(&target(&params).unwrap()).is_none());
+        assert!(has_ticket(&through));
+        drop(node);
     }
 
     #[test]
@@ -829,18 +1532,14 @@ mod tests {
         let _one = one_at_a_time();
         let target = target(&params()).unwrap();
         identity().unwrap();
-        kept().tickets.push(ticket(&target.id, Duration::from_millis(500)));
-        unanswered(&params());
+        kept().tickets.push(ticket(&target, Duration::from_millis(500)));
+        unanswered(&params(), target.path());
         assert!(!target.may_try(), "nothing dialled from now goes over QUIC");
         assert!(redial(&target).is_none() && !has_ticket(&target));
         assert_eq!(failures(&target), 1);
         // The connection's own end, on its thread, later.
         target.failed("the host's mux server did not answer over it in time");
         assert_eq!(failures(&target), 1, "counted once");
-        // Nothing for a host QUIC is not tried for.
-        let off = SshParams { quic: false, ..params() };
-        unanswered(&off);
-        assert_eq!(kept().retry.len(), 1);
     }
 
     #[test]

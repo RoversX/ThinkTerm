@@ -365,6 +365,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         settings.$resizeMode.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$autoReconnect.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$quic.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
+        settings.$quicTailnet.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$paneBars.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         settings.$language.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.applyTerminalPrefs() }.store(in: &subscriptions)
         // The server is asked which git repository each project is in only
@@ -1375,8 +1376,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         core.setSetting(key: "min-contrast", value: String(contrast))
         core.setSetting(key: "resize-mode", value: settings.resizeMode == "release" ? "\"release\"" : "\"live\"")
         applyAutoReconnect()
-        // The next connections may move to QUIC; one up now stays as it is.
+        // The next connections may move to QUIC, and those through the app's
+        // own tailnet too; one up now stays as it is.
         core.setSetting(key: "quic", value: settings.quic ? "true" : "false")
+        core.setSetting(key: "quic_tailnet", value: settings.quicTailnet ? "true" : "false")
         core.setSetting(key: "pane-bars", value: settings.paneBars ? "true" : "false")
         // The core's own menus and messages follow the app's language.
         core.setSetting(key: "language", value: "\"\(L10n.currentTag)\"")

@@ -90,10 +90,12 @@ class TerminalModel(
         core.setSetting("auto-reconnect", autoReconnect.toString())
     }
 
-    /// Whether the next connections may move to QUIC (`AppSettings.quic`);
-    /// one up now stays as it is.
+    /// Whether the next connections may move to QUIC (`AppSettings.quic`),
+    /// and those through the app's own tailnet too (`quicTailnet`); one up
+    /// now stays as it is.
     internal fun applyQuic() {
         core.setSetting("quic", settings.quic.toString())
+        core.setSetting("quic_tailnet", settings.quicTailnet.toString())
     }
 
     /// The server is asked which git repository each project is in only
