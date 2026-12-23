@@ -8207,7 +8207,10 @@ impl TermWindow {
             .await;
             let domain_name_for_cleanup = domain_name.clone();
             if let Err(err) = result {
-                log::error!("reconnect {domain_name}: {err:#}");
+                log::error!(
+                    "reconnecting a host failed: {}",
+                    wezterm_client::domain::attach_failure(&err)
+                );
             }
             window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                 term_window

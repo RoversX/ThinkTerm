@@ -7725,7 +7725,10 @@ impl super::TermWindow {
                                 }
                             })));
                         }
-                        _ => log::error!("connect {name}: {err:#}"),
+                        _ => log::error!(
+                            "connecting to a host failed: {}",
+                            wezterm_client::domain::attach_failure(&err)
+                        ),
                     }
                     return;
                 }
@@ -8336,7 +8339,10 @@ impl super::TermWindow {
                             })));
                         }
                         Err(err) => {
-                            log::error!("attaching {domain_name} for thread switch: {err:#}");
+                            log::error!(
+                                "attaching a host for a thread switch failed: {}",
+                                wezterm_client::domain::attach_failure(&err)
+                            );
                             window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                                 term_window.note_space_connection_page_gave_up(page_window_id);
                             })));

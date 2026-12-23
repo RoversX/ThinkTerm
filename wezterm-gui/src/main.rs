@@ -28,7 +28,9 @@ use termwiz::surface::{Line, SEQ_ZERO};
 use unicode_normalization::UnicodeNormalization;
 use wezterm_bidi::Direction;
 pub(crate) use wezterm_client::domain::AttachRetryOutcome;
-use wezterm_client::domain::{is_fatal_attach_error, ClientDomain, ATTACH_MAX_ATTEMPTS};
+use wezterm_client::domain::{
+    attach_failure, is_fatal_attach_error, ClientDomain, ATTACH_MAX_ATTEMPTS,
+};
 use wezterm_font::shaper::PresentationWidth;
 use wezterm_font::FontConfiguration;
 use wezterm_gui_subcommands::*;
@@ -910,7 +912,11 @@ pub(crate) async fn connect_domain_into_space(
                 }
             }
             Err(err) => {
-                log::error!("attaching {domain_name} failed: {err:#}");
+                log::error!(
+                    "attaching domain {} failed: {}",
+                    domain.domain_id(),
+                    attach_failure(&err)
+                );
                 // The host has no ThinkTerm and the person chose not to
                 // install it: nothing is left to show in this window, and
                 // the caller that can reach the host with plain ssh needs
@@ -1064,7 +1070,11 @@ async fn connect_to_auto_connect_domains() -> anyhow::Result<()> {
                 ui.close();
             }
             Err(err) if is_fatal_attach_error(&err) => {
-                log::error!("auto-connect {}: {err:#}", dom.domain_name());
+                log::error!(
+                    "auto-connect of domain {}: {}",
+                    dom.domain_id(),
+                    attach_failure(&err)
+                );
             }
             Err(err) => {
                 // A domain that is unreachable at login (VPN routes not up
@@ -1072,13 +1082,14 @@ async fn connect_to_auto_connect_domains() -> anyhow::Result<()> {
                 // auto-connect domains down with it: keep retrying in the
                 // background and let startup proceed.
                 log::error!(
-                    "auto-connect {}: {err:#}; retrying in the background",
-                    dom.domain_name()
+                    "auto-connect of domain {}: {}; retrying in the background",
+                    dom.domain_id(),
+                    attach_failure(&err)
                 );
                 let domain = Arc::clone(&dom);
                 let gate_domain = Arc::clone(&dom);
                 promise::spawn::spawn(async move {
-                    let name = domain.domain_name().to_string();
+                    let id = domain.domain_id();
                     match attach_domain_with_retry(
                         domain,
                         None,
@@ -1094,7 +1105,10 @@ async fn connect_to_auto_connect_domains() -> anyhow::Result<()> {
                     {
                         Ok(_) => {}
                         Err(err) => {
-                            log::error!("auto-connect {name}: giving up: {err:#}");
+                            log::error!(
+                                "auto-connect of domain {id}: giving up: {}",
+                                attach_failure(&err)
+                            );
                         }
                     }
                 })

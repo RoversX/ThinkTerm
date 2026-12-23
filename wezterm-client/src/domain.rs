@@ -113,14 +113,39 @@ impl<T: Clone> RemoteMirror<T> {
 #[error("mux attachment request did not complete within {0:?}")]
 pub(crate) struct AttachTimeout(Duration);
 
-// Attach errors may include a domain name or the server's own text.
-// Show those to the connection UI only.
-fn attach_failure(err: &anyhow::Error) -> &'static str {
-    if err.is::<AttachTimeout>() {
-        "request timed out"
-    } else {
-        thinkterm_quic::diagnostics::failure_kind(err)
-    }
+/// What went wrong with an attach, in words for the log. The error itself may
+/// hold a domain's name, a host's address or the server's own text: the
+/// connection UI shows it, and the log has it at Debug alone.
+pub fn attach_failure(err: &anyhow::Error) -> &'static str {
+    use crate::client::{
+        IncompatibleVersionError, RemoteInstallDeclined, RemoteMuxMissing, RemoteMuxNotFound,
+        RemoteMuxNotRunning, VersionHandshakeStalled,
+    };
+    let kind = thinkterm_quic::diagnostics::failure_kind(err);
+    err.chain()
+        .find_map(|cause| {
+            if cause.is::<AttachTimeout>() || cause.is::<VersionHandshakeStalled>() {
+                Some("request timed out")
+            } else if cause.is::<RemoteMuxNotRunning>() {
+                Some("no session server is running there")
+            } else if cause.is::<RemoteMuxMissing>()
+                || cause.is::<RemoteMuxNotFound>()
+                || cause.is::<RemoteInstallDeclined>()
+            {
+                Some("no ThinkTerm there")
+            } else if cause.is::<IncompatibleVersionError>() {
+                Some("another version there")
+            } else if cause.is::<mux::ssh::AuthCancelledError>() {
+                Some("sign-in cancelled")
+            } else if cause.is::<mux::ssh::StoredPasswordRefused>() {
+                Some("stored password refused")
+            } else if cause.is::<wezterm_ssh::HostVerificationFailed>() {
+                Some("host key mismatch")
+            } else {
+                None
+            }
+        })
+        .unwrap_or(kind)
 }
 
 async fn with_attach_timeout<T>(
@@ -590,10 +615,10 @@ where
             }
             Err(err) if is_fatal_attach_error(&err) => return Err(err),
             Err(err) => {
+                let why = attach_failure(&err);
+                log::debug!("attaching {domain_name}: attempt {attempt_no} failed");
                 if max_attempts.is_some_and(|max| attempt_no >= max) {
-                    log::error!(
-                        "attaching {domain_name} failed after {attempt_no} attempt(s): {err:#}"
-                    );
+                    log::error!("attaching failed after {attempt_no} attempt(s): {why}");
                     ui.output_str(&format!(
                         "\r\nGiving up after {attempt_no} attempt(s): {err:#}\r\n"
                     ));
@@ -601,8 +626,8 @@ where
                 }
                 if max_total.is_some_and(|limit| start.elapsed() + backoff >= limit) {
                     log::error!(
-                        "attaching {domain_name} failed after {attempt_no} attempt(s) \
-                         within the time budget: {err:#}"
+                        "attaching failed after {attempt_no} attempt(s) \
+                         within the time budget: {why}"
                     );
                     ui.output_str(&format!(
                         "\r\nGiving up after {attempt_no} attempt(s) (time limit): {err:#}\r\n"
@@ -613,10 +638,7 @@ where
                     Some(max) => format!("{attempt_no}/{max}"),
                     None => attempt_no.to_string(),
                 };
-                log::error!(
-                    "attaching {domain_name} failed (attempt {label}): {err:#}; \
-                     retrying in {backoff:?}"
-                );
+                log::error!("attaching failed (attempt {label}): {why}; retrying in {backoff:?}");
                 ui.output_str(&format!(
                     "Attempt {label} failed. Will retry in {backoff:?}...\n"
                 ));
@@ -5243,7 +5265,7 @@ impl ClientDomain {
 mod tests {
     use super::{
         accepts_generation, acknowledge_recovery_target, active_remote_tabs_by_workspace,
-        attach_with_retry_loop, consistent_remote_tab_id, is_fatal_attach_error,
+        attach_failure, attach_with_retry_loop, consistent_remote_tab_id, is_fatal_attach_error,
         next_attach_backoff, owns_remote_viewport_from_states, place_in_listed_order,
         remote_frontend_gate_from_state, remote_move_pane_id, server_runtime_replaced,
         stale_mirrors_to_reap, thread_id_for_workspace, AttachAttemptOutcome, AttachProgress,
@@ -5882,7 +5904,11 @@ mod tests {
         ];
         for err in fatal_errors {
             assert!(is_fatal_attach_error(&err), "{}", format!("{err:#}"));
+            // The log has a word of its own for each, and no name of a host.
+            assert_ne!(attach_failure(&err), "connection failed", "{err:#}");
         }
+        let other = anyhow::anyhow!("server-a:22 refused").context("server-a:22");
+        assert_eq!(attach_failure(&other), "connection failed");
     }
 
     #[test]
@@ -5913,6 +5939,7 @@ mod tests {
             anyhow::Error::new(crate::client::VersionHandshakeStalled { timeout_secs: 60 })
                 .context("Checking server version");
         assert!(!is_fatal_attach_error(&stalled));
+        assert_eq!(attach_failure(&stalled), "request timed out");
         assert!(!is_fatal_attach_error(&anyhow::anyhow!(
             "Connection failed: No route to host (os error 65)"
         )));
