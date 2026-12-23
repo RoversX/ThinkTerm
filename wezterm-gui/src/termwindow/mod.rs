@@ -12009,10 +12009,10 @@ impl TermWindow {
             }
         };
         let mut candidates: Vec<String> = Vec::new();
-        // One directory once, written with a trailing slash or without.
+        // One directory once, however it is written.
         let mut add = |path: String| {
-            let key = |p: &str| p.trim_end_matches('/').to_string();
-            if !path.is_empty() && !candidates.iter().any(|c| key(c) == key(&path)) {
+            use thinkterm_proto::host::same_folder;
+            if !path.is_empty() && !candidates.iter().any(|c| same_folder(c, &path)) {
                 candidates.push(path);
             }
         };
@@ -12028,9 +12028,10 @@ impl TermWindow {
             if remote_domain.is_none() && !url_host_is_this_machine(url.host_str()) {
                 continue;
             }
-            // OSC 7 sends the path percent-encoded: "My%20Project".
+            // OSC 7 sends the path percent-encoded: "My%20Project"; and one
+            // of a Windows computer's with a slash before the drive.
             if let Ok(path) = percent_encoding::percent_decode_str(url.path()).decode_utf8() {
-                add(path.into_owned());
+                add(thinkterm_proto::host::windows_path(&path).unwrap_or(path.into_owned()));
             }
         }
         for path in crate::workspace_threads::project_paths_for_space(&self.active_space_id) {
@@ -12041,7 +12042,7 @@ impl TermWindow {
         let description = match &remote_domain {
             Some(domain_name) => format!(
                 "Add a project on {domain_name}: pick a remote directory below,\n\
-                 type to filter, or type a path (~/dir or /dir)."
+                 type to filter, or type a path (~/dir, /dir or C:\\dir)."
             ),
             None => "No folder picker could be opened. Type or paste a project\n\
                      directory (~/dir or /dir), or pick one below."
@@ -12261,9 +12262,9 @@ impl TermWindow {
         let Some(parent) = old.parent() else {
             return;
         };
-        // join_name refuses separators, `..` and NUL; anything else is the
-        // server's to accept or reject.
-        let new = match parent.join_name(new_name) {
+        // join_new_name refuses separators, `..` and NUL, and what is no name
+        // on Windows there; anything else is the server's to accept or reject.
+        let new = match parent.join_new_name(new_name) {
             Ok(new) => new,
             Err(err) => {
                 self.right_sidebar_remote_files.error_message = Some(err);

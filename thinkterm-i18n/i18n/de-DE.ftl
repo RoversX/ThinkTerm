@@ -1976,6 +1976,8 @@ remote-files-cannot-delete-files = Über diese Verbindung können keine Dateien 
 remote-files-cannot-delete-folders = Über diese Verbindung können keine Ordner gelöscht werden
 remote-files-cannot-rename = Über diese Verbindung kann nichts umbenannt werden
 remote-files-cannot-run = Über diese Verbindung können keine Programme laufen
+remote-files-not-a-windows-name = „{ $name }“ kann unter Windows kein Name sein
+remote-files-path-not-typed = Der Pfad von „{ $name }“ wurde nicht eingegeben: Eine Shell unter Windows könnte einen Teil davon ausführen
 remote-files-cannot-look = Über diese Verbindung können keine Dateien angesehen werden
 remote-files-listing-timed-out = Die Liste der entfernten Dateien hat zu lange gedauert
 remote-files-listing-exec-failed = Die entfernten Dateien können nicht aufgelistet werden
@@ -2005,6 +2007,7 @@ upload-card-uploading = Wird hochgeladen
 upload-completed = Upload abgeschlossen
 upload-card-failed = Upload fehlgeschlagen
 upload-card-uploaded-to = Hochgeladen nach { $path }
+upload-card-path-not-typed = Pfad nicht eingegeben: in einer Windows-Shell unsicher
 
 ## Why a plugin's ask was not done. Plugins show these as they are.
 plugin-answer-no-terminal = neben dem Panel ist kein Terminal

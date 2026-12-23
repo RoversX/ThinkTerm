@@ -3506,10 +3506,14 @@ impl super::TermWindow {
                 if !self.remote_operation_origin_matches_pane(&origin, pane.pane_id()) {
                     return;
                 }
-                // POSIX-quoted regardless of `quote_dropped_files` — that
-                // setting is about the local shell, and this path is on a
-                // server by construction.
-                self.paste_remote_path_to_pane(pane.pane_id(), &path);
+                if !self.paste_remote_path_to_pane(pane.pane_id(), &path) {
+                    // Said in the panel it was dragged from.
+                    let mut args = fluent_bundle::FluentArgs::new();
+                    args.set("name", path.file_name().to_string());
+                    self.right_sidebar_remote_files.error_message =
+                        Some(crate::i18n::tr_args("remote-files-path-not-typed", &args));
+                    self.invalidate_window();
+                }
             }
         }
     }

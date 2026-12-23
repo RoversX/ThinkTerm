@@ -223,12 +223,12 @@ impl TransferToast {
         let remote_path = transfer
             .remote_destination
             .as_ref()
-            .map(|path| path.as_str().to_string());
+            .map(|path| path.on_its_host());
         let remote_dir = transfer
             .remote_destination
             .as_ref()
             .and_then(|path| path.parent())
-            .map(|path| path.as_str().to_string());
+            .map(|path| path.on_its_host());
         let is_folder = item_count.is_some()
             || matches!(
                 &transfer.source,
@@ -283,6 +283,14 @@ impl TransferToast {
         }
         toast.leftover = leftover;
         Some(toast)
+    }
+
+    /// Say `note` first on the card: its line is cut at the end.
+    fn say_first(&mut self, note: String) {
+        self.completion_detail = Some(match self.completion_detail.take() {
+            Some(detail) => format!("{note} · {detail}"),
+            None => note,
+        });
     }
 
     /// When a success goes quiet; it stays after, as a failure does, until
@@ -341,6 +349,15 @@ impl crate::TermWindow {
         self.transfer_toasts.retain(|toast| toast.id != id);
         self.trim_remote_transfers();
         self.invalidate_window();
+    }
+
+    /// Say on the card of upload `id` that its path was not typed into the
+    /// terminal it was dropped on. The card has the path to copy, and the
+    /// Files panel may not be open.
+    pub(crate) fn say_path_not_typed(&mut self, id: u64) {
+        if let Some(toast) = self.transfer_toasts.iter_mut().find(|toast| toast.id == id) {
+            toast.say_first(crate::i18n::tr("upload-card-path-not-typed"));
+        }
     }
 
     /// Put an uploaded item's remote path on the clipboard. Downloads use
@@ -1034,5 +1051,44 @@ mod tests {
         assert!(detail.starts_with("1.2 KB"));
         assert!(detail.contains("/srv/project"));
         assert_eq!(toast.kind, RemoteTransferKind::Upload);
+    }
+
+    #[test]
+    fn an_upload_whose_path_was_not_typed_says_so_and_has_it_to_copy() {
+        let destination =
+            crate::termwindow::remote_files::RemotePath::from_server_absolute("/C:/Users/me/a$b")
+                .unwrap();
+        for (detail, folder) in [
+            ("Uploaded", false),
+            ("Uploaded (1 symlink(s) skipped)", true),
+        ] {
+            let mut transfer = folder_transfer(
+                RemoteTransferKind::Upload,
+                RemoteTransferStatus::Done(detail.into()),
+            );
+            if !folder {
+                transfer.progress = RemoteTransferProgress::default();
+            }
+            transfer.remote_destination = Some(destination.clone());
+            let mut toast = TransferToast::from_transfer(&transfer, Instant::now()).unwrap();
+            assert_eq!(toast.remote_path.as_deref(), Some("C:\\Users\\me\\a$b"));
+            toast.say_first("not typed".into());
+            let first = if folder {
+                format!("not typed · {detail} · ")
+            } else {
+                "not typed · ".to_string()
+            };
+            let content = card_content(&CardView::Toast(toast.clone()));
+            assert!(content.detail.starts_with(&first), "{}", content.detail);
+            assert!(
+                content.detail.contains("C:\\Users\\me"),
+                "{}",
+                content.detail
+            );
+            assert!(content
+                .actions
+                .iter()
+                .any(|action| action.item == UIItemType::TransferCardCopyPath(toast.id)));
+        }
     }
 }

@@ -3324,7 +3324,9 @@ pub fn thread_for_start(
             let had = store
                 .projects
                 .iter()
-                .find(|project| project.space_id == space_id && project.path == path)
+                .find(|project| {
+                    project.space_id == space_id && is_same_folder(&project.path, &path)
+                })
                 .map(|project| project.id.clone());
             let thread_id = store.create_project_from_path(space_id, path);
             persist_locked(&store);
@@ -8946,7 +8948,7 @@ impl WorkspaceThreadStore {
         if let Some(existing_project_id) = self
             .projects
             .iter_mut()
-            .find(|project| project.space_id == space_id && project.path == path)
+            .find(|project| project.space_id == space_id && is_same_folder(&project.path, &path))
             .map(|project| {
                 // Opening the folder again is an unambiguous intent to
                 // un-hide it; a duplicate row on the same path would break
@@ -8972,7 +8974,7 @@ impl WorkspaceThreadStore {
         if let Some(project) = self
             .projects
             .iter_mut()
-            .find(|project| project.space_id == space_id && project.path == path)
+            .find(|project| project.space_id == space_id && is_same_folder(&project.path, &path))
         {
             return project.archived_at.take().is_some();
         }
@@ -12754,6 +12756,12 @@ mod spawn_domain_tests {
     }
 }
 
+/// Whether `a` and `b` are one project's folder. Windows, here or on a host,
+/// takes either slash and either case.
+fn is_same_folder(a: &Path, b: &Path) -> bool {
+    a == b || thinkterm_proto::host::same_folder(&a.to_string_lossy(), &b.to_string_lossy())
+}
+
 fn project_id_for_path(space_id: &str, path: &Path) -> ProjectId {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in space_id
@@ -12950,9 +12958,13 @@ fn new_project_for_path(
     project_id: ProjectId,
     path: PathBuf,
 ) -> (Project, WorkspaceThreadId) {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
+    // A folder of a Windows host is no path of this computer's.
+    let of_windows = path
+        .to_str()
+        .filter(|path| thinkterm_proto::host::windows_path(path).is_some())
+        .and_then(thinkterm_proto::host::last_part);
+    let name = of_windows
+        .or_else(|| path.file_name().and_then(|name| name.to_str()))
         .filter(|name| !name.is_empty())
         .unwrap_or("Project")
         .to_string();
@@ -13608,12 +13620,9 @@ pub fn adopt_orphan_remote_thread_windows(space_id: &str) -> bool {
 /// Create a project in a mux-domain Space. The path names a directory on the
 /// remote server, so it must not be resolved or canonicalized locally.
 pub fn create_remote_project_from_path(space_id: &str, path: &str) -> Result<WorkspaceThreadId> {
-    let trimmed = path.trim();
-    ensure!(!trimmed.is_empty(), "project path is empty");
-    ensure!(
-        trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with('/'),
-        "remote project path must be absolute or start with ~: {trimmed}"
-    );
+    ensure!(!path.trim().is_empty(), "project path is empty");
+    let folder = thinkterm_proto::host::folder_given(path)
+        .with_context(|| format!("remote project path must be absolute or start with ~: {path}"))?;
     let mut store = THREAD_STORE.lock();
     let domain = tree_domain_for_space(&store, space_id)
         .with_context(|| format!("Space {space_id} is not a remote Space"))?;
@@ -13622,7 +13631,7 @@ pub fn create_remote_project_from_path(space_id: &str, path: &str) -> Result<Wor
         "{domain} is disconnected"
     );
     store.normalize_after_load();
-    let thread_id = store.create_project_from_path(space_id, PathBuf::from(trimmed));
+    let thread_id = store.create_project_from_path(space_id, PathBuf::from(folder));
     persist_locked(&store);
     drop(store);
     // create_project_from_path either adds a project and its first thread or
@@ -17056,6 +17065,40 @@ mod tests {
             Some("stored-project-id")
         );
         assert_eq!(store.projects.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_of_a_windows_host_is_named_by_its_last_part() {
+        for (path, name) in [
+            ("C:\\src\\app", "app"),
+            ("C:\\", "C:"),
+            ("/srv/app", "app"),
+            ("~", "~"),
+            ("/", "Project"),
+        ] {
+            let (project, _) = new_project_for_path("space", "id".into(), PathBuf::from(path));
+            assert_eq!(project.name, name, "{}", path);
+        }
+    }
+
+    #[test]
+    fn a_folder_of_a_windows_host_is_one_project_however_it_is_written() {
+        let space_id = default_space_id();
+        let mut store = test_store();
+        let first = store.create_project_from_path(&space_id, PathBuf::from("C:\\Src\\App"));
+        for written in ["c:\\src\\app", "C:/Src/App"] {
+            let path = PathBuf::from(written);
+            assert_eq!(
+                store.create_project_from_path(&space_id, path.clone()),
+                first
+            );
+            assert!(!store.add_project_for_path(&space_id, path));
+        }
+        assert_eq!(store.projects.len(), 1);
+        // Another computer tells two such folders apart.
+        store.create_project_from_path(&space_id, PathBuf::from("/srv/App"));
+        assert!(store.add_project_for_path(&space_id, PathBuf::from("/srv/app")));
+        assert_eq!(store.projects.len(), 3);
     }
 
     #[test]

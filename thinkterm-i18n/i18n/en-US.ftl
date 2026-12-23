@@ -1976,6 +1976,8 @@ remote-files-cannot-delete-files = This connection cannot delete files
 remote-files-cannot-delete-folders = This connection cannot delete folders
 remote-files-cannot-rename = This connection cannot rename
 remote-files-cannot-run = This connection cannot run programs
+remote-files-not-a-windows-name = “{ $name }” cannot be a name on Windows
+remote-files-path-not-typed = The path of “{ $name }” was not typed: a shell on Windows could run part of it
 remote-files-cannot-look = This connection cannot look at files
 remote-files-listing-timed-out = The remote file listing timed out
 remote-files-listing-exec-failed = Unable to run the remote file listing
@@ -2005,6 +2007,7 @@ upload-card-uploading = Uploading
 upload-completed = Upload completed
 upload-card-failed = Upload failed
 upload-card-uploaded-to = Uploaded to { $path }
+upload-card-path-not-typed = Path not typed: unsafe in a Windows shell
 
 ## Why a plugin's ask was not done. Plugins show these as they are.
 plugin-answer-no-terminal = no terminal is beside the panel

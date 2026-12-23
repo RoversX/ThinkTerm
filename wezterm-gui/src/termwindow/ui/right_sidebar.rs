@@ -15530,11 +15530,13 @@ impl crate::TermWindow {
                 self.start_remote_folder_upload(path, directory.clone(), anchor, Some(pane_id));
                 continue;
             }
-            let Some(name) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-            else {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()).map(|name| {
+                match directory.is_on_windows() {
+                    // One its path can be typed with there.
+                    true => thinkterm_proto::host::windows_name(name),
+                    false => name.to_string(),
+                }
+            }) else {
                 self.push_remote_transfer_failure(
                     RemoteTransferKind::Upload,
                     path.to_string_lossy().to_string(),
@@ -15617,30 +15619,30 @@ impl crate::TermWindow {
         .detach();
     }
 
-    /// Put a landed file's remote path on the pane's command line.
-    ///
-    /// Always POSIX-quoted, regardless of `quote_dropped_files`: that setting
-    /// is about the LOCAL platform's shell, while this path is by construction
-    /// on a POSIX server. The distinction bites immediately — the default
-    /// SpacesOnly mode leaves `(` bare, and our collision names (` (1)`) put
-    /// parentheses in every re-dropped screenshot. Verified live: bash chokes
-    /// on the unquoted form.
-    pub(crate) fn paste_remote_path_to_pane(&mut self, pane_id: PaneId, remote: &RemotePath) {
+    /// Put a landed file's remote path on the pane's command line, as one
+    /// word of the shell there (`RemotePath::typed`). False where it cannot
+    /// be one: nothing is typed then, and the caller says so.
+    #[must_use]
+    pub(crate) fn paste_remote_path_to_pane(
+        &mut self,
+        pane_id: PaneId,
+        remote: &RemotePath,
+    ) -> bool {
         let Some(pane) = Mux::get().get_pane(pane_id) else {
             // The pane closed while the upload ran; the transfer row already
             // says where the file went.
-            return;
+            return true;
         };
-        let text = format!(
-            "{} ",
-            config::DroppedFileQuoting::Posix.escape(remote.as_str())
-        );
-        if let Err(err) = self.send_paste_to_pane(&pane, &text) {
+        let Some(word) = remote.typed() else {
+            return false;
+        };
+        if let Err(err) = self.send_paste_to_pane(&pane, &format!("{word} ")) {
             log::error!(
                 "failed to paste the uploaded path {}: {err:#}",
                 remote.as_str()
             );
         }
+        true
     }
 
     /// Take files dropped onto the remote tree and upload them. Returns false
@@ -15715,7 +15717,7 @@ impl crate::TermWindow {
             // Build the destination from the *name* only: a local path could
             // carry separators (or a drive letter) that must never be spliced
             // into a remote path.
-            let remote = match directory.join_name(name) {
+            let remote = match directory.join_new_name(name) {
                 Ok(remote) => remote,
                 Err(err) => {
                     self.push_remote_transfer_failure(
@@ -15767,7 +15769,7 @@ impl crate::TermWindow {
             self.pick_remote_upload_paths(true, true, directory, origin, anchor);
             return;
         }
-        let path = directory.as_str().to_string();
+        let path = directory.on_its_host();
         let items = vec![
             self.context_menu_application_item_with_icon(
                 right_sidebar_arg("right-upload-files-to", "path", path.clone()),
@@ -15867,10 +15869,11 @@ impl crate::TermWindow {
         let aimed_at = self.current_remote_operation_origin();
         promise::spawn::spawn(async move {
             let planned = promise::spawn::spawn_into_new_thread(move || {
-                Ok::<_, anyhow::Error>((source.clone(), plan_transfer(&source)))
+                let plan = plan_remote_folder_upload(&source, &directory);
+                Ok::<_, anyhow::Error>((source, directory, plan))
             })
             .await;
-            let Ok((source, plan)) = planned else {
+            let Ok((source, directory, plan)) = planned else {
                 return;
             };
             window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
@@ -15885,10 +15888,7 @@ impl crate::TermWindow {
         &mut self,
         source: PathBuf,
         directory: RemotePath,
-        plan: Result<
-            crate::termwindow::transfer_walk::TransferPlan,
-            crate::termwindow::transfer_walk::TransferPlanError,
-        >,
+        plan: Result<crate::termwindow::transfer_walk::TransferPlan, String>,
         aimed_at: Option<RemoteOperationOrigin>,
         anchor: Point,
         paste_to: Option<PaneId>,
@@ -15920,7 +15920,7 @@ impl crate::TermWindow {
                 self.push_remote_transfer_failure(
                     RemoteTransferKind::Upload,
                     name,
-                    err.message(),
+                    err,
                     None,
                 );
                 return;
@@ -16077,7 +16077,9 @@ impl crate::TermWindow {
                 term_window.finish_remote_transfer(id, status);
                 if succeeded {
                     if let Some((pane_id, folder_remote)) = paste_target {
-                        term_window.paste_remote_path_to_pane(pane_id, &folder_remote);
+                        if !term_window.paste_remote_path_to_pane(pane_id, &folder_remote) {
+                            term_window.say_path_not_typed(id);
+                        }
                     }
                 }
                 // Re-list either way: a partial upload leaves real files the
@@ -16124,13 +16126,11 @@ impl crate::TermWindow {
             Some(RemoteTransferSource::Upload { remote, .. }) => Some(remote.clone()),
             _ => None,
         };
-        let remote_path = remote_destination
-            .as_ref()
-            .map(|path| path.as_str().to_string());
+        let remote_path = remote_destination.as_ref().map(|path| path.on_its_host());
         let remote_dir = remote_destination
             .as_ref()
             .and_then(|path| path.parent())
-            .map(|path| path.as_str().to_string());
+            .map(|path| path.on_its_host());
         let is_folder = matches!(&source, Some(RemoteTransferSource::DownloadFolder { .. }))
             || matches!(&source, Some(RemoteTransferSource::Upload { local, .. }) if local.is_dir());
         let retryable = source.is_some() && origin.is_some();
@@ -16257,7 +16257,9 @@ impl crate::TermWindow {
                         // A drop on a remote terminal wants the file's REMOTE
                         // path on the command line, exactly where a local drop
                         // would have pasted the local one.
-                        term_window.paste_remote_path_to_pane(pane_id, &remote);
+                        if !term_window.paste_remote_path_to_pane(pane_id, &remote) {
+                            term_window.say_path_not_typed(id);
+                        }
                     }
                 }
                 // Re-list either way. On failure the directory may now hold a
@@ -16304,7 +16306,7 @@ impl crate::TermWindow {
         // Every operation needs a live lease; offering one without would only
         // produce a failure row.
         let enabled = self.right_sidebar_remote_files_lease.is_some();
-        let path_string = path.as_str().to_string();
+        let path_string = path.on_its_host();
 
         // One pass: beginning the block clears the action table, so a second
         // call mid-assembly would turn the earlier items into dead entries.
@@ -16682,7 +16684,7 @@ impl crate::TermWindow {
         let has_text = self.right_sidebar_file_preview_image.is_none()
             && !self.right_sidebar_file_preview_lines.is_empty();
         let can_download = self.right_sidebar_remote_files_lease.is_some();
-        let path_string = path.as_str().to_string();
+        let path_string = path.on_its_host();
 
         // Every application action has to be minted in one pass: beginning the
         // block clears the whole table, so a second call mid-assembly would
@@ -22522,21 +22524,12 @@ async fn upload_tree(
                 entries.len()
             )));
         }
-        // Rebuild the remote path one component at a time: a local relative
-        // path may hold separators this platform accepts but SFTP must not see
-        // spliced in, and `join_name` rejects `..` and empty components.
-        let mut destination = directory.clone();
-        for component in entry.relative.components() {
-            let Some(name) = component.as_os_str().to_str() else {
-                return Err(TransferFailure::new(format!(
-                    "{} is not a valid name to send",
-                    entry.relative.display()
-                )));
-            };
-            destination = destination
-                .join_name(name)
-                .map_err(|err| TransferFailure::new(err))?;
-        }
+        // The remote path is rebuilt one component at a time: a local
+        // relative path may hold separators this platform accepts but SFTP
+        // must not see spliced in, and `..` and empty components are refused.
+        let destination = directory
+            .join_new_names(&entry.relative)
+            .map_err(TransferFailure::new)?;
 
         match entry.kind {
             TransferEntryKind::Directory => {
@@ -22767,7 +22760,7 @@ async fn pick_free_remote_name(
     file_name: &str,
 ) -> Result<RemotePath, String> {
     for candidate in download_name_candidates(file_name) {
-        let remote = directory.join_name(&candidate)?;
+        let remote = directory.join_new_name(&candidate)?;
         if !backend.exists(remote.clone()).await? {
             return Ok(remote);
         }
@@ -22957,6 +22950,21 @@ fn failed_folder_download(
         failure.leftover = Some(destination.display().to_string());
     }
     failure
+}
+
+/// Validate every component on the same worker that walks the source.
+/// Large trees can have up to 100,000 paths to join before confirmation.
+fn plan_remote_folder_upload(
+    source: &Path,
+    directory: &RemotePath,
+) -> Result<crate::termwindow::transfer_walk::TransferPlan, String> {
+    let plan = plan_transfer(source).map_err(|err| err.message())?;
+    if directory.is_on_windows() {
+        for entry in &plan.entries {
+            directory.join_new_names(&entry.relative)?;
+        }
+    }
+    Ok(plan)
 }
 
 /// Walk every dropped path and find what already exists, all off the GUI
@@ -24813,6 +24821,24 @@ mod tests {
         // the pane, so both width reads are already tree-only. The Preview view
         // marker must still force the terminal to reclaim the old pane width.
         assert!(file_preview_close_requires_reflow(true, 320, 320));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_upload_planning_rejects_nested_windows_device_names_on_the_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("folder");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/CON.txt"), b"test").unwrap();
+        let windows = RemotePath::from_server_absolute("/C:/work").unwrap();
+        let unix = RemotePath::from_server_absolute("/work").unwrap();
+        std::thread::spawn(move || {
+            assert!(super::plan_remote_folder_upload(&source, &windows).is_err());
+            let plan = super::plan_remote_folder_upload(&source, &unix).unwrap();
+            assert_eq!(plan.file_count(), 1);
+            fs::rename(source.join("nested/CON.txt"), source.join("nested/notes.txt")).unwrap();
+            assert!(super::plan_remote_folder_upload(&source, &windows).is_ok());
+        }).join().unwrap();
     }
 
     #[test]

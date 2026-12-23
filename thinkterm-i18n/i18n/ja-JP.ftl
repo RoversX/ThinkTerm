@@ -1918,6 +1918,8 @@ remote-files-cannot-delete-files = この接続ではファイルを削除でき
 remote-files-cannot-delete-folders = この接続ではフォルダを削除できません
 remote-files-cannot-rename = この接続では名前を変更できません
 remote-files-cannot-run = この接続ではプログラムを実行できません
+remote-files-not-a-windows-name = 「{ $name }」は Windows では名前に使えません
+remote-files-path-not-typed = 「{ $name }」のパスは入力されませんでした。Windows のシェルがその一部を実行するおそれがあります
 remote-files-cannot-look = この接続ではファイルを確認できません
 remote-files-listing-timed-out = リモートのファイル一覧の取得がタイムアウトしました
 remote-files-listing-exec-failed = リモートでファイル一覧を取得できません
@@ -1944,6 +1946,7 @@ upload-card-uploading = アップロード中
 upload-completed = アップロードが完了しました
 upload-card-failed = アップロードに失敗しました
 upload-card-uploaded-to = { $path } にアップロードしました
+upload-card-path-not-typed = パスは未入力：Windows のシェルでは安全でないため
 
 ## Why a plugin's ask was not done. Plugins show these as they are.
 plugin-answer-no-terminal = パネルの隣にターミナルがありません

@@ -40,8 +40,7 @@ use crate::plugins::{self, PanelNews};
 use crate::quad::{HeapQuadAllocator, QuadClipRect, QuadTrait, TripleLayerQuadAllocator};
 use crate::termwindow::remote_files::{
     authorize_remote_source, remote_connection_key, remote_connection_manager,
-    remote_source_is_authorized, run_command_line, RemoteAcquireError, RemoteFileKind,
-    RemoteFilesState, RemotePath,
+    remote_source_is_authorized, RemoteAcquireError, RemoteFileKind, RemoteFilesState, RemotePath,
 };
 use crate::termwindow::render::corners::{
     BOTTOM_LEFT_ROUNDED_CORNER_OUTLINE, BOTTOM_RIGHT_ROUNDED_CORNER_OUTLINE,
@@ -2504,8 +2503,7 @@ async fn ask_there(reach: Reach, ask: Ask) -> Answer {
     let within = |limit: u64| usize::try_from(limit).unwrap_or(usize::MAX).min(ASK_BYTES);
     match ask {
         Ask::Run { args, cwd, limit } => {
-            let line = run_command_line(&cwd, &args);
-            match backend.run(line, within(limit), ASK_RUN_WAIT).await {
+            match backend.run(cwd, args, within(limit), ASK_RUN_WAIT).await {
                 Ok(ran) => Answer::Ran {
                     status: ran.status.and_then(|status| i32::try_from(status).ok()),
                     out: Bytes(ran.out),

@@ -13,6 +13,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use thinkterm_proto::host::{
+    is_windows_name, quote, through_sh, typed, windows_path, word, System,
+};
 use wezterm_ssh::{Session, SessionEvent, SftpChannelError, SftpError};
 
 pub(crate) const REMOTE_FILE_TREE_ROW_LIMIT: usize = 2_000;
@@ -84,6 +87,59 @@ impl RemotePath {
         Ok(Self(joined))
     }
 
+    /// [`Self::join_name`], for something new there: on a Windows computer
+    /// also no name that would be another file's stream (`a:b`), a device,
+    /// or not quite the one asked for.
+    pub(crate) fn join_new_name(&self, name: &str) -> Result<Self, String> {
+        let path = self.join_name(name)?;
+        if self.is_on_windows() && !is_windows_name(name) {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("name", name.to_string());
+            return Err(crate::i18n::tr_args(
+                "remote-files-not-a-windows-name",
+                &args,
+            ));
+        }
+        Ok(path)
+    }
+
+    /// [`Self::join_new_name`] for each part of `relative`, a path of this
+    /// computer's below what is sent.
+    pub(crate) fn join_new_names(&self, relative: &Path) -> Result<Self, String> {
+        relative.components().try_fold(self.clone(), |path, part| {
+            let name = part
+                .as_os_str()
+                .to_str()
+                .ok_or_else(|| format!("{} is not a valid name to send", relative.display()))?;
+            path.join_new_name(name)
+        })
+    }
+
+    /// Whether this is on a drive of a Windows computer, as its SFTP server
+    /// spells it: `/C:/src`.
+    pub(crate) fn is_on_windows(&self) -> bool {
+        windows_path(&self.0).is_some()
+    }
+
+    /// This path as its host writes it, to be read or copied: `C:\src` for
+    /// `/C:/src`.
+    pub(crate) fn on_its_host(&self) -> String {
+        windows_path(&self.0).unwrap_or_else(|| self.0.clone())
+    }
+
+    /// This path as one word of the shell in a terminal on its host, to be
+    /// typed there. None where a shell on Windows could run part of it.
+    ///
+    /// Quoted whatever `quote_dropped_files` says: that is about the shells
+    /// of this computer. SpacesOnly leaves `(` bare, which bash does not
+    /// take, and a name given to a file sent twice (` (1)`) has one.
+    pub(crate) fn typed(&self) -> Option<String> {
+        match windows_path(&self.0) {
+            Some(path) => typed(&path),
+            None => Some(config::DroppedFileQuoting::Posix.escape(&self.0)),
+        }
+    }
+
     pub(crate) fn is_descendant_of(&self, parent: &Self) -> bool {
         if parent.0 == "/" {
             self.0.len() > 1 && self.0.starts_with('/')
@@ -134,6 +190,8 @@ where
 /// server answered with something odd" from "this project's stored path cannot
 /// be browsed", and so traversal components never reach the server.
 fn remote_root_from_absolute(requested: &str) -> Result<RemotePath, String> {
+    let on_windows = windows_root(requested);
+    let requested = on_windows.as_deref().unwrap_or(requested);
     if !requested.starts_with('/') {
         return Err(format!(
             "Unsupported remote project path {requested:?}: expected an absolute path or ~"
@@ -145,6 +203,15 @@ fn remote_root_from_absolute(requested: &str) -> Result<RemotePath, String> {
         ));
     }
     RemotePath::from_server_absolute(requested)
+}
+
+/// A folder of a Windows host as its SFTP server spells it: `C:\src\app`,
+/// which is how that computer's own ThinkTerm keeps a project's folder, is
+/// `/C:/src/app` there.
+fn windows_root(requested: &str) -> Option<String> {
+    let path = windows_path(requested)?;
+    // A share has no name there.
+    (!path.starts_with('\\')).then(|| format!("/{}", path.replace('\\', "/")))
 }
 
 /// Flatten an error and everything it wraps into one line. libssh and ssh2
@@ -776,12 +843,19 @@ pub(crate) trait RemoteFileBackend: Send + Sync {
         Box::pin(async { Err(crate::i18n::tr("remote-files-cannot-create-folders")) })
     }
 
-    /// Runs `command`, a line for the remote user's shell, keeping at most
-    /// `limit` bytes of what it prints; killed once it has run for `wait`.
-    /// For a plugin's panel beside a terminal there (`plugin_panel`). The
-    /// default refuses, as the other operations beyond reading do.
-    fn run(&self, command: String, limit: usize, wait: Duration) -> RemoteFuture<RemoteRun> {
-        let _ = (command, limit, wait);
+    /// Runs `args`, a program and its arguments, in the directory `cwd`
+    /// there, keeping at most `limit` bytes of what it prints; killed once
+    /// it has run for `wait`. For a plugin's panel beside a terminal there
+    /// (`plugin_panel`). The default refuses, as the other operations beyond
+    /// reading do.
+    fn run(
+        &self,
+        cwd: String,
+        args: Vec<String>,
+        limit: usize,
+        wait: Duration,
+    ) -> RemoteFuture<RemoteRun> {
+        let _ = (cwd, args, limit, wait);
         Box::pin(async { Err(crate::i18n::tr("remote-files-cannot-run")) })
     }
 
@@ -852,25 +926,33 @@ pub(crate) fn remote_listing_failure_is_transport(message: &str) -> bool {
         || remote_listing_failed_with(message, "remote-files-listing-read-failed")
 }
 
-/// Quote `value` for a POSIX shell: the command line an ssh exec runs goes
-/// through the remote user's shell.
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 /// The command line that runs `args` -- a program and its arguments -- in
-/// the directory `cwd` on the remote host: under `sh`, whatever the login
-/// shell is, every word quoted for the shell that reads the line. The
-/// program reads nothing: the channel's input stays open while it runs
-/// ([`close_remote_exec`]), and one that read it would wait.
-pub(crate) fn run_command_line(cwd: &str, args: &[String]) -> String {
-    let mut line = String::from("sh -c 'cd \"$1\" && shift && exec \"$@\" </dev/null' sh ");
-    line.push_str(&shell_quote(cwd));
-    for arg in args {
-        line.push(' ');
-        line.push_str(&shell_quote(arg));
+/// the directory `cwd` on a host that runs `system`: under `sh`, whatever
+/// the login shell is, every word quoted for the shell that reads the line.
+/// None where that is not known to be a Unix's: the directory is whatever
+/// the terminal's output last said, and to cmd what is quoted is more of the
+/// command. The program reads nothing: the channel's input stays open while
+/// it runs ([`close_remote_exec`]), and one that read it would wait.
+fn run_command_line(system: Option<System>, cwd: &str, args: &[String]) -> Option<String> {
+    if system != Some(System::Unix) {
+        return None;
     }
-    line
+    // No word can have a line's end in it (`quote`). What is before one and
+    // what is after it are two, and `sh` puts them together.
+    let mut words = Vec::new();
+    let mut put_together = |text: &str| {
+        let parts = text.split('\n').map(|part| {
+            words.push(quote(part)?);
+            Some(format!("${{{}}}", words.len()))
+        });
+        let parts = parts.collect::<Option<Vec<_>>>()?;
+        Some(format!("\"{}\"", parts.join("$n")))
+    };
+    let cwd = put_together(cwd)?;
+    let args = args.iter().map(|arg| put_together(arg));
+    let args = args.collect::<Option<Vec<_>>>()?.join(" ");
+    let script = format!("n=$(printf \"\\n.\"); n=${{n%.}}; cd {cwd} && exec {args} </dev/null");
+    Some(format!("{} sh {}", through_sh(&script), words.join(" ")))
 }
 
 /// How long a program on another machine that was killed -- it printed
@@ -947,32 +1029,49 @@ fn read_remote_run(
     Ok(RemoteRun { out, cut, status })
 }
 
-/// The command that lists `root` on the remote host: the host's configured
-/// `remote_wezterm_path` when there is one, as the mux proxy runs it; else
-/// `thinkterm` from where the proxy and the mobile probe look (an exec's shell
-/// does not read the startup files that put it on PATH). The search runs
-/// under `sh`, whatever the login shell is, and exits 127 when it finds none.
+/// The command that lists `root` on a host that runs `system`: the host's
+/// configured `remote_wezterm_path` when there is one, as the mux proxy runs
+/// it; else `thinkterm` from where the proxy and the mobile probe look (an
+/// exec's shell does not read the startup files that put it on PATH). The
+/// search runs under `sh`, whatever the login shell is, and exits 127 when it
+/// finds none.
+///
+/// The root is quoted only for a Unix's shell. Any other, a Windows
+/// computer's, is given one plain command, the root a word that no shell
+/// reads anything into: a folder may be called `R&D`, or worse. So is a Unix's
+/// where the root cannot be quoted (`quote`).
 fn list_files_command(
+    system: System,
     root: &RemotePath,
     respect_gitignore: bool,
     remote_command: Option<&str>,
 ) -> String {
-    let mut args = format!("list-files --time-limit {REMOTE_LISTING_TIME_LIMIT_SECS}");
-    if respect_gitignore {
-        args.push_str(" --respect-gitignore");
-    }
-    let root = shell_quote(root.as_str());
-    if let Some(command) = remote_command {
-        return format!("{command} {args} -- {root}");
+    let args = list_files_args(respect_gitignore);
+    let quoted = quote(root.as_str()).filter(|_| system == System::Unix);
+    let root = match quoted {
+        Some(root) => format!("-- {root}"),
+        None => format!("--root-word {}", word(root.as_str())),
+    };
+    if system != System::Unix || remote_command.is_some() {
+        let command = remote_command.unwrap_or("thinkterm");
+        return format!("{command} {args} {root}");
     }
     // No single quotes or `!` inside: it is single-quoted for every shell.
     let search = format!(
         "for p in \"$HOME/.local/bin/thinkterm\" \"$(command -v thinkterm)\" \
          /usr/local/bin/thinkterm /opt/homebrew/bin/thinkterm \
          /Applications/ThinkTerm.app/Contents/MacOS/thinkterm; do \
-         [ -n \"$p\" ] && [ -x \"$p\" ] && exec \"$p\" {args} -- \"$1\"; done; exit 127"
+         [ -n \"$p\" ] && [ -x \"$p\" ] && exec \"$p\" {args} \"$@\"; done; exit 127"
     );
     format!("sh -c '{search}' sh {root}")
+}
+
+fn list_files_args(respect_gitignore: bool) -> String {
+    let mut args = format!("list-files --time-limit {REMOTE_LISTING_TIME_LIMIT_SECS}");
+    if respect_gitignore {
+        args.push_str(" --respect-gitignore");
+    }
+    args
 }
 
 /// Make sense of what `list_files_command` produced. A missing `thinkterm`
@@ -1044,29 +1143,166 @@ mod listing_tests {
     #[test]
     fn a_program_run_there_is_quoted_word_by_word() {
         let args = ["git".to_string(), "it's".to_string(), "$HOME".to_string()];
-        assert_eq!(
-            run_command_line("/srv/a b", &args),
-            "sh -c 'cd \"$1\" && shift && exec \"$@\" </dev/null' sh '/srv/a b' 'git' 'it'\\''s' '$HOME'"
+        let line = run_command_line(Some(System::Unix), "/srv/a b", &args).unwrap();
+        assert!(
+            line.ends_with(
+                "cd \"${1}\" && exec \"${2}\" \"${3}\" \"${4}\" </dev/null' \
+                 sh '/srv/a b' 'git' 'it'\\''s' '$HOME'"
+            ),
+            "{}",
+            line
         );
+        let args = ["git".to_string(), "a\0b".to_string()];
+        assert_eq!(run_command_line(Some(System::Unix), "/srv", &args), None);
+    }
+
+    /// Run by `sh`, as every login shell on such a host has it do.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_given_each_word_whole_and_its_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("a 'b'\n$(touch ran)\n");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = std::fs::canonicalize(&folder).unwrap();
+        let words = [
+            "",
+            "\n",
+            "it's\n",
+            "\n-n\n\nx",
+            "\\(touch ran)",
+            "`touch ran`!",
+        ];
+        let args: Vec<String> = ["sh", "-c", "pwd; printf '%s|' \"$@\"", "sh"]
+            .iter()
+            .chain(&words)
+            .map(|word| word.to_string())
+            .collect();
+        let line = run_command_line(Some(System::Unix), folder.to_str().unwrap(), &args).unwrap();
+        // A line's end in it would end the command there in tcsh.
+        assert!(!line.contains('\n'), "{}", line);
+        let ran = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&line)
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            format!("{}\n{}|", folder.display(), words.join("|"))
+        );
+        assert!(!home.path().join("ran").exists() && !folder.join("ran").exists());
+    }
+
+    /// The directory is whatever the terminal's output last said it is, and
+    /// cmd would run what is after the `&`.
+    #[test]
+    fn a_panel_runs_nothing_where_the_shell_may_not_be_a_unix_one() {
+        let args = ["git".to_string(), "status".to_string()];
+        for system in [None, Some(System::Unknown), Some(System::Windows)] {
+            assert_eq!(
+                run_command_line(system, "/C:/x&calc&y", &args),
+                None,
+                "{:?}",
+                system
+            );
+        }
     }
 
     #[test]
     fn roots_are_quoted_for_the_shell() {
-        assert_eq!(shell_quote("/srv/app"), "'/srv/app'");
-        assert_eq!(shell_quote("/srv/it's here"), "'/srv/it'\\''s here'");
         let root = RemotePath::from_server_absolute("/srv/a b;rm -rf ~").unwrap();
+        let list_files_command = |root: &RemotePath, respect_gitignore, remote_command| {
+            list_files_command(System::Unix, root, respect_gitignore, remote_command)
+        };
         let command = list_files_command(&root, true, None);
         assert!(command.starts_with("sh -c '"));
-        assert!(command.ends_with("' sh '/srv/a b;rm -rf ~'"));
-        assert!(command.contains("--respect-gitignore -- \"$1\""));
+        assert!(command.ends_with("' sh -- '/srv/a b;rm -rf ~'"));
+        assert!(command.contains("--respect-gitignore \"$@\""));
         assert!(!list_files_command(&root, false, None).contains("--respect-gitignore"));
         // The script is one single-quoted word for any shell.
-        let script = &command["sh -c '".len()..command.len() - "' sh '/srv/a b;rm -rf ~'".len()];
+        let script = &command["sh -c '".len()..command.len() - "' sh -- '/srv/a b;rm -rf ~'".len()];
         assert!(!script.contains('\'') && !script.contains('!'));
         assert_eq!(
             list_files_command(&root, false, Some("/opt/tt/thinkterm")),
             "/opt/tt/thinkterm list-files --time-limit 20 -- '/srv/a b;rm -rf ~'"
         );
+        // One no quoting makes a word of goes as another host's does.
+        let root = RemotePath::from_server_absolute("/srv/a\nb").unwrap();
+        let word = thinkterm_proto::host::word("/srv/a\nb");
+        let command = list_files_command(&root, false, None);
+        assert!(command.ends_with(&format!("' sh --root-word {word}")));
+        assert_eq!(
+            list_files_command(&root, false, Some("/opt/tt/thinkterm")),
+            format!("/opt/tt/thinkterm list-files --time-limit 20 --root-word {word}")
+        );
+    }
+
+    /// Whatever it answered, but a Unix's name.
+    #[test]
+    fn a_host_that_is_no_unix_is_given_words_and_nothing_to_quote() {
+        let root = remote_root_from_absolute("C:\\src\\R&D 'x' & del").unwrap();
+        assert_eq!(root.as_str(), "/C:/src/R&D 'x' & del");
+        for system in [System::Windows, System::Unknown] {
+            let command = list_files_command(system, &root, true, None);
+            let word = command
+                .strip_prefix(
+                    "thinkterm list-files --time-limit 20 --respect-gitignore --root-word ",
+                )
+                .expect(&command);
+            assert_eq!(
+                thinkterm_proto::host::unword(word).as_deref(),
+                Some(root.as_str())
+            );
+            assert!(
+                list_files_command(system, &root, false, Some("C:/tt/thinkterm.exe"))
+                    .starts_with("C:/tt/thinkterm.exe list-files --time-limit 20 --root-word ")
+            );
+        }
+        // One that does not know the word is one to update.
+        assert_eq!(
+            interpret_remote_listing(
+                b"",
+                "error: unexpected argument '--root-word' found\r\n\r\nUsage: thinkterm list-files <ROOT>\r\n",
+                Some(2)
+            )
+            .unwrap(),
+            RemoteProjectListing::NeedsUpdate
+        );
+    }
+
+    #[test]
+    fn only_a_drive_makes_a_folder_a_windows_one() {
+        for (typed, spelled) in [
+            ("C:\\", Some("/C:")),
+            ("d:/src", Some("/d:/src")),
+            ("/C:/src/", Some("/C:/src")),
+            ("\\\\server\\share", None),
+            ("/srv/C:/x", Some("/srv/C:/x")),
+            ("C:src", None),
+            ("src", None),
+            ("C:\\src\\..\\x", None),
+        ] {
+            let root = remote_root_from_absolute(typed).ok();
+            assert_eq!(
+                root.as_ref().map(|root| root.as_str()),
+                spelled,
+                "{}",
+                typed
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_is_shown_as_its_host_writes_it() {
+        for (path, shown) in [
+            ("/C:/Users/me/a b.txt", "C:\\Users\\me\\a b.txt"),
+            ("/C:", "C:\\"),
+            ("/srv/a\\b.txt", "/srv/a\\b.txt"),
+            ("/", "/"),
+        ] {
+            let path = RemotePath::from_server_absolute(path).unwrap();
+            assert_eq!(path.on_its_host(), shown);
+        }
     }
 
     #[test]
@@ -1286,15 +1522,81 @@ struct SftpRemoteFileBackend {
     sftp: wezterm_ssh::Sftp,
     /// The host's `remote_wezterm_path`, for `list-files`.
     remote_command: Option<String>,
+    /// What the host runs, asked once: what a name is quoted for.
+    system: Arc<smol::lock::OnceCell<System>>,
+}
+
+/// What the host of `session` runs, asked for the first time and kept in
+/// `known`; none where it did not say in time.
+async fn system_of(
+    session: &Arc<Session>,
+    known: &smol::lock::OnceCell<System>,
+) -> anyhow::Result<Option<System>> {
+    let asked = known.get_or_try_init(|| {
+        let session = Arc::clone(session);
+        async move {
+            match smol::unblock(move || wezterm_client::host_shell::system_of(&session)).await {
+                Ok(Some(system)) => Ok(system),
+                Ok(None) => Err(None),
+                Err(err) => Err(Some(err)),
+            }
+        }
+    });
+    match asked.await {
+        Ok(system) => Ok(Some(*system)),
+        Err(None) => Ok(None),
+        Err(Some(err)) => Err(err),
+    }
+}
+
+/// `command`, a project's listing, run on an exec channel of `session`, and
+/// read back.
+async fn list_over(session: &Session, command: &str) -> Result<RemoteProjectListing, String> {
+    let wezterm_ssh::ExecResult {
+        stdin,
+        stdout,
+        stderr,
+        child,
+    } = session
+        .exec(command, None)
+        .await
+        .map_err(|err| format!("{}: {err:#}", remote_listing_exec_failed()))?;
+    // The remote walk stops itself at its time limit, but only between
+    // entries; one stuck on a dead mount must not hold the search.
+    let mut killer = portable_pty::ChildKiller::clone_killer(&child);
+    let listing = smol::unblock(move || run_remote_listing(stdout, stderr, child));
+    let timeout = async {
+        smol::Timer::after(Duration::from_secs(
+            REMOTE_LISTING_TIME_LIMIT_SECS + REMOTE_LISTING_GRACE_SECS,
+        ))
+        .await;
+        let _ = killer.kill();
+        (Err(remote_listing_timed_out()), true)
+    };
+    let (listing, killed) = smol::future::or(listing, timeout).await;
+    close_remote_exec(stdin, killed);
+    listing
 }
 
 impl RemoteFileBackend for SftpRemoteFileBackend {
-    fn run(&self, command: String, limit: usize, wait: Duration) -> RemoteFuture<RemoteRun> {
+    fn run(
+        &self,
+        cwd: String,
+        args: Vec<String>,
+        limit: usize,
+        wait: Duration,
+    ) -> RemoteFuture<RemoteRun> {
         // An exec channel on the session this backend already holds, as the
         // search listing's.
         let session = Arc::clone(&self.session);
+        let system = Arc::clone(&self.system);
         let sftp = self.sftp.clone();
         Box::pin(async move {
+            let system = system_of(&session, &system)
+                .await
+                .map_err(|err| format!("Unable to run it there: {err:#}"))?;
+            let command = run_command_line(system, &cwd, &args)
+                .ok_or_else(|| crate::i18n::tr("remote-files-cannot-run"))?;
             let wezterm_ssh::ExecResult {
                 stdin,
                 stdout,
@@ -1370,31 +1672,28 @@ impl RemoteFileBackend for SftpRemoteFileBackend {
         // An exec channel on the session this backend already holds: no second
         // login, and it closes when the listing is read.
         let session = Arc::clone(&self.session);
-        let command = list_files_command(&root, respect_gitignore, self.remote_command.as_deref());
+        let system = Arc::clone(&self.system);
+        let remote_command = self.remote_command.clone();
         Box::pin(async move {
-            let wezterm_ssh::ExecResult {
-                stdin,
-                stdout,
-                stderr,
-                child,
-            } = session
-                .exec(&command, None)
+            // Before the root's name is in any line for its shell.
+            let system = system_of(&session, &system)
                 .await
-                .map_err(|err| format!("{}: {err:#}", remote_listing_exec_failed()))?;
-            // The remote walk stops itself at its time limit, but only between
-            // entries; one stuck on a dead mount must not hold the search.
-            let mut killer = portable_pty::ChildKiller::clone_killer(&child);
-            let listing = smol::unblock(move || run_remote_listing(stdout, stderr, child));
-            let timeout = async {
-                smol::Timer::after(Duration::from_secs(
-                    REMOTE_LISTING_TIME_LIMIT_SECS + REMOTE_LISTING_GRACE_SECS,
-                ))
-                .await;
-                let _ = killer.kill();
-                (Err(remote_listing_timed_out()), true)
-            };
-            let (listing, killed) = smol::future::or(listing, timeout).await;
-            close_remote_exec(stdin, killed);
+                .map_err(|err| format!("{}: {err:#}", remote_listing_exec_failed()))?
+                .ok_or_else(remote_listing_timed_out)?;
+            let remote_command = remote_command.as_deref();
+            let command = list_files_command(system, &root, respect_gitignore, remote_command);
+            let listing = list_over(&session, &command).await;
+            // A Unix's `sh` says with its exit code that it found no
+            // ThinkTerm. cmd and PowerShell say it in words of the system's
+            // language.
+            let refused = matches!(&listing, Err(why)
+                if !remote_listing_is_timed_out(why) && !remote_listing_failure_is_transport(why));
+            if refused && system != System::Unix && remote_command.is_none() {
+                let has_it = move || wezterm_client::host_shell::answers_by_name(&session);
+                if !smol::unblock(has_it).await {
+                    return Ok(RemoteProjectListing::NeedsUpdate);
+                }
+            }
             listing
         })
     }
@@ -2020,6 +2319,7 @@ impl RemoteFileConnector for SshRemoteFileConnector {
                             sftp: session.sftp(),
                             session: Arc::new(session),
                             remote_command: config.domain.remote_wezterm_path.clone(),
+                            system: Arc::default(),
                         });
                         return Ok(backend);
                     }
@@ -3564,7 +3864,7 @@ mod tests {
     #[test]
     fn relative_roots_are_rejected_with_a_clear_message() {
         let probe = with_home();
-        for bad in ["relative/path", "", "C:/windows"] {
+        for bad in ["relative/path", "", "C:windows"] {
             let err = probe.resolve(bad).unwrap_err();
             assert!(
                 err.contains("absolute path or ~"),
@@ -3575,6 +3875,45 @@ mod tests {
         }
         // The failure is decided locally; no home lookup was attempted.
         assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn something_new_on_a_windows_computer_has_a_name_it_can_have() {
+        let there = RemotePath::from_server_absolute("/C:/src").unwrap();
+        let on_unix = RemotePath::from_server_absolute("/srv").unwrap();
+        for name in [".env", "a b (1).png", "$x"] {
+            assert!(there.join_new_name(name).is_ok(), "{}", name);
+        }
+        for name in ["a:b.txt", "NUL", "end.", "a\\b"] {
+            assert!(there.join_new_name(name).is_err(), "{}", name);
+            // What is there already is shown all the same.
+            assert!(there.join_name(name).is_ok(), "{}", name);
+            assert!(on_unix.join_new_name(name).is_ok(), "{}", name);
+        }
+        let sent = |relative: &str| there.join_new_names(Path::new(relative));
+        assert_eq!(
+            sent("app/src/a.rs").unwrap().as_str(),
+            "/C:/src/app/src/a.rs"
+        );
+        for refused in ["app/aux/a.rs", "../a.rs", "/a.rs"] {
+            assert!(sent(refused).is_err(), "{}", refused);
+        }
+    }
+
+    #[test]
+    fn a_path_is_typed_as_the_shells_of_its_host_read_it() {
+        for (path, typed) in [
+            ("/srv/a.png", Some("/srv/a.png")),
+            ("/srv/a&b (1).png", Some("'/srv/a&b (1).png'")),
+            (
+                "/C:/Users/me/a&b (1).png",
+                Some("\"C:\\Users\\me\\a&b (1).png\""),
+            ),
+            ("/C:/Users/me/$(calc).png", None),
+        ] {
+            let path = RemotePath::from_server_absolute(path).unwrap();
+            assert_eq!(path.typed().as_deref(), typed, "{}", path.as_str());
+        }
     }
 
     #[test]

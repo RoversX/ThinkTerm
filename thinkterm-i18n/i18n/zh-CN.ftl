@@ -1918,6 +1918,8 @@ remote-files-cannot-delete-files = 这个连接不能删除文件
 remote-files-cannot-delete-folders = 这个连接不能删除文件夹
 remote-files-cannot-rename = 这个连接不能重命名
 remote-files-cannot-run = 这个连接不能运行程序
+remote-files-not-a-windows-name = “{ $name }”不能用作 Windows 上的名字
+remote-files-path-not-typed = 没有输入“{ $name }”的路径：Windows 的 shell 可能会运行其中一部分
 remote-files-cannot-look = 这个连接不能查看文件
 remote-files-listing-timed-out = 列出远程文件超时了
 remote-files-listing-exec-failed = 无法在远程列出文件
@@ -1944,6 +1946,7 @@ upload-card-uploading = 正在上传
 upload-completed = 上传完成
 upload-card-failed = 上传失败
 upload-card-uploaded-to = 已上传到 { $path }
+upload-card-path-not-typed = 路径没有输入：在 Windows 的 shell 里不安全
 
 ## Why a plugin's ask was not done. Plugins show these as they are.
 plugin-answer-no-terminal = 面板旁边没有终端

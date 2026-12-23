@@ -136,12 +136,15 @@ fn with_paste(input: &str, path: &str) -> String {
 /// for the candidate list)?
 fn looks_like_path(input: &str) -> bool {
     let input = input.trim_start();
-    input.starts_with('/') || input.starts_with('~') || input.starts_with('.')
+    input.starts_with('/')
+        || input.starts_with('~')
+        || input.starts_with('.')
+        || thinkterm_proto::host::windows_path(input).is_some()
 }
 
 /// An interactive line prompt with a candidate list: Up/Down (or Ctrl-P/N)
 /// moves the selection, typing fuzzy-filters the candidates, and text that
-/// looks like a path (`~/...`, `/...`, `./...`) is offered verbatim as the
+/// looks like a path (`~/...`, `/...`, `./...`, `C:\...`) is offered verbatim as the
 /// first entry. Enter confirms the highlighted entry; Esc or Ctrl-C cancels.
 /// Returns the chosen string, or None when cancelled.
 pub fn pick_path_prompt_overlay(
@@ -358,6 +361,12 @@ mod tests {
             "/home/me/proj"
         );
         assert_eq!(pasted_path(" \n\t"), "");
+    }
+
+    #[test]
+    fn a_windows_hosts_folder_is_a_path_too() {
+        assert_eq!(with_paste("app", "C:\\src\\app"), "C:\\src\\app");
+        assert_eq!(with_paste("a", "pp"), "app");
     }
 
     #[test]
