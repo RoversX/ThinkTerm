@@ -1066,8 +1066,7 @@ fn search_path_terms(path: &str) -> String {
     if let Some((scheme, rest)) = path.split_once("://") {
         return format!("{scheme} {}", rest.replace(['@', '/'], " "));
     }
-    path.rsplit('/')
-        .filter(|part| !part.is_empty())
+    thinkterm_proto::host::parts_from_last(path)
         .take(2)
         .collect::<Vec<_>>()
         .join(" ")
@@ -3432,6 +3431,8 @@ mod tests {
 
     #[test]
     fn path_terms_keep_the_user_and_host_of_a_remote_root() {
+        assert_eq!(search_path_terms("C:\\Users\\alice\\src\\app"), "app src");
+
         let terms = search_path_terms("ssh://alice@192.0.2.10");
         assert!(terms.contains("alice"));
         assert!(terms.contains("192.0.2.10"));

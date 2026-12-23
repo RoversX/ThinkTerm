@@ -97,13 +97,7 @@ fn folder_of(path: &str) -> Option<PathBuf> {
     if path.is_empty() || path.contains("://") {
         return None;
     }
-    Some(if path == "~" {
-        config::HOME_DIR.to_path_buf()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        config::HOME_DIR.join(rest)
-    } else {
-        PathBuf::from(path)
-    })
+    Some(thinkterm_proto::host::folder_here(path, &config::HOME_DIR))
 }
 
 /// Every few seconds while a client asks: let go of the folders no project

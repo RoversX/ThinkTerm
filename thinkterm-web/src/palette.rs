@@ -102,8 +102,10 @@ pub fn commands() -> Vec<Entry> {
 /// The last two components of a project path, as the desktop indexes it
 /// (`search_path_terms`): "users"/"documents" must not hit every project.
 pub fn path_terms(path: &str) -> String {
-    let parts: Vec<&str> = path.trim_end_matches('/').rsplit('/').filter(|p| !p.is_empty()).take(2).collect();
-    parts.join(" ")
+    thinkterm_proto::host::parts_from_last(path)
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn haystack(entry: &Entry) -> String {
@@ -191,6 +193,7 @@ mod tests {
     #[test]
     fn path_terms_keep_the_last_two_components() {
         assert_eq!(path_terms("/Users/me/Documents/GitHub/thinkterm/"), "thinkterm GitHub");
+        assert_eq!(path_terms(r"C:\Users\me\src\app"), "app src");
         assert_eq!(path_terms("~"), "~");
     }
 

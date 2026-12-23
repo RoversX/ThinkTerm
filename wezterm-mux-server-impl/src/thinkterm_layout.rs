@@ -1042,16 +1042,10 @@ fn usable_directory(path: Option<&str>) -> Option<String> {
     if path.is_empty() || path.starts_with("wezterm-mux://") {
         return None;
     }
-    let expanded = if path == "~" {
-        config::HOME_DIR.to_path_buf()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        config::HOME_DIR.join(rest)
-    } else {
-        PathBuf::from(path)
-    };
-    expanded
+    let folder = thinkterm_proto::host::folder_here(path, &config::HOME_DIR);
+    folder
         .is_dir()
-        .then(|| expanded.to_string_lossy().to_string())
+        .then(|| folder.to_string_lossy().to_string())
 }
 
 fn domain_for_entry(

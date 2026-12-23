@@ -17,8 +17,9 @@ use crate::cli::{printable, CliOutputFormatKind, NoSuchTarget, UsageError};
 use anyhow::Context;
 use clap::Parser;
 use codec::{MutateThinkTermTree, ThinkTermTree, TreeOp, TtProject, TtSpace, TtThread};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tabout::{tabulate_output, Alignment, Column};
+use thinkterm_proto::host::{folder_given, last_part, same_folder};
 use wezterm_client::client::Client;
 
 /// The name of the thread a project is made with.
@@ -1049,7 +1050,7 @@ fn project_for_folder<'a>(
         project.space_id == space_id
             && project_dir(project).is_some_and(|dir| match &wanted {
                 Some(wanted) => dir == path || local_dir(&dir).is_some_and(|dir| dir == *wanted),
-                None => server_path(&dir) == path,
+                None => same_folder(&dir, path),
             })
     };
     let mut found = tree.projects.iter().filter(of_folder);
@@ -1101,28 +1102,18 @@ fn local_folder(given: &str) -> anyhow::Result<String> {
 /// machine cannot see: taken as it is, and so only when given in full, as
 /// the sidebar takes a remote project's folder.
 fn server_folder(given: &str) -> anyhow::Result<String> {
-    let path = server_path(given);
-    if path.is_empty() {
+    let given = given.trim();
+    if given.is_empty() {
         return Err(UsageError("a project needs a folder".to_string()).into());
     }
-    if path == "~" || path.starts_with("~/") || path.starts_with('/') {
-        return Ok(path.to_string());
-    }
-    Err(UsageError(format!(
-        "the server is reached through a proxy, so its folder is given in full: an absolute \
-         path, or one that starts with ~, not {}",
-        quoted(path)
-    ))
-    .into())
-}
-
-/// A server's folder as text, without the slash a folder may end in.
-fn server_path(path: &str) -> &str {
-    let path = path.trim();
-    match path.trim_end_matches('/') {
-        "" if path.starts_with('/') => "/",
-        trimmed => trimmed,
-    }
+    folder_given(given).ok_or_else(|| {
+        UsageError(format!(
+            "the server is reached through a proxy, so its folder is given in full: an absolute \
+             path, or one that starts with ~, not {}",
+            quoted(given)
+        ))
+        .into()
+    })
 }
 
 /// The folder of this machine a project's path names, `~` expanded and
@@ -1152,12 +1143,7 @@ fn expand_home(path: &str) -> PathBuf {
 /// The name a folder's project gets, as the sidebar names it: the folder's
 /// own ("~" for a server's home folder given so).
 fn folder_name(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Project")
-        .to_string()
+    last_part(path).unwrap_or("Project").to_string()
 }
 
 /// `path` as the desktop keeps a project's folder: on Windows, without the
@@ -1632,6 +1618,9 @@ mod test {
         assert_eq!(server_folder("~/app").unwrap(), "~/app");
         assert_eq!(server_folder("~/").unwrap(), "~");
         assert_eq!(server_folder("/").unwrap(), "/");
+        // One of a Windows computer, whatever this one runs.
+        assert_eq!(server_folder("C:\\src\\app\\").unwrap(), "C:\\src\\app");
+        assert_eq!(server_folder("/C:/src/app").unwrap(), "C:\\src\\app");
         for relative in ["app", "./app", "~user/app"] {
             let err = server_folder(relative).unwrap_err();
             assert!(err.downcast_ref::<UsageError>().is_some(), "{:#}", err);
@@ -1643,6 +1632,7 @@ mod test {
     fn a_project_is_named_for_its_folder() {
         assert_eq!(folder_name("/src/app"), "app");
         assert_eq!(folder_name("~/src/app"), "app");
+        assert_eq!(folder_name("C:\\src\\app"), "app");
         // As the sidebar names a server's home folder given so.
         assert_eq!(folder_name("~"), "~");
         assert_eq!(folder_name("/"), "Project");

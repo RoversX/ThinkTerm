@@ -914,12 +914,9 @@ pub fn create_thread(project_id: &str, thread_id: String, now: i64) -> Intent {
 
 /// The directory's own name, as the desktop names a project.
 pub fn project_name_for_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if name.is_empty() || name == "~" {
-        "Home".to_string()
-    } else {
-        name.to_string()
+    match thinkterm_proto::host::last_part(path) {
+        None | Some("~") => "Home".to_string(),
+        Some(name) => name.to_string(),
     }
 }
 
@@ -1079,6 +1076,7 @@ mod tests {
         assert_eq!(intent.expect.check(&tree).unwrap_err(), "the last project of a Space cannot be archived");
         assert_eq!(project_name_for_path("~"), "Home");
         assert_eq!(project_name_for_path("/srv/app/"), "app");
+        assert_eq!(project_name_for_path(r"C:\src\app"), "app");
         assert!(new_id("thread", || 0xabcd).starts_with("thread-0000abcd"));
     }
 

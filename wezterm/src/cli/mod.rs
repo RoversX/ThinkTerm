@@ -93,7 +93,7 @@ pub struct ServerUnreachable;
 
 impl std::fmt::Display for ServerUnreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("could not reach the ThinkTerm server")
+        f.write_str(thinkterm_proto::host::UNREACHABLE)
     }
 }
 

@@ -17,6 +17,7 @@ pub mod image;
 pub mod client;
 pub mod command;
 pub mod file;
+pub mod host;
 pub mod keyassignment;
 pub mod layout;
 pub mod page;
