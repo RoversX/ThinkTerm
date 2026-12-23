@@ -6857,6 +6857,197 @@ mod tests {
         assert!(said.contains(crate::ssh::NO_SERVER), "{said}");
     }
 
+    /// A listing of one pane, `size` large.
+    fn one_pane_listed(size: wezterm_term::TerminalSize) -> Pdu {
+        use thinkterm_proto::layout::{PaneEntry, PaneNode};
+        Pdu::ListPanesResponse(codec::ListPanesResponse {
+            tabs: vec![PaneNode::Leaf(PaneEntry {
+                window_id: 3,
+                tab_id: 2,
+                pane_id: 1,
+                title: String::new(),
+                size,
+                working_dir: None,
+                is_active_pane: true,
+                is_zoomed_pane: false,
+                alt_screen: false,
+                workspace: String::new(),
+                cursor_pos: Default::default(),
+                physical_top: 0,
+                top_row: 0,
+                left_col: 0,
+                tty_name: None,
+            })],
+            tab_titles: vec![String::new()],
+            window_titles: Default::default(),
+            pane_labels: Default::default(),
+            pane_machines: Default::default(),
+            pane_pages: Default::default(),
+        })
+    }
+
+    /// The push of that pane, with a word its program wrote in its first row.
+    fn one_pane_drawn(size: wezterm_term::TerminalSize, seqno: usize) -> Pdu {
+        let word = wezterm_term::Line::from_text("ready", &Default::default(), seqno, None);
+        Pdu::GetPaneRenderChangesResponse(codec::GetPaneRenderChangesResponse {
+            pane_id: 1,
+            mouse_grabbed: false,
+            alt_screen: false,
+            keyboard_encoding: Default::default(),
+            bracketed_paste: false,
+            cursor_position: Default::default(),
+            dimensions: thinkterm_proto::RenderableDimensions {
+                cols: size.cols,
+                viewport_rows: size.rows,
+                scrollback_rows: size.rows,
+                pixel_width: size.pixel_width,
+                pixel_height: size.pixel_height,
+                dpi: size.dpi,
+                ..Default::default()
+            },
+            dirty_lines: vec![],
+            title: String::new(),
+            working_dir: None,
+            bonus_lines: vec![(0, word)].into(),
+            input_serial: None,
+            seqno,
+        })
+    }
+
+    fn told(link: &SshLink, serial: u64, pdu: Pdu) {
+        let mut bytes = vec![];
+        pdu.encode(&mut bytes, serial).unwrap();
+        link.feed(&bytes).unwrap();
+    }
+
+    /// A program that writes nothing as its pane is resized brings no push
+    /// of the new size: the listing alone says it, and the pane is asked
+    /// after, once. Drawn by the size it had, a pane made shorter showed the
+    /// foot of the taller one: nothing at all.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_pane_resized_without_a_word_is_asked_after() {
+        let size = |rows| wezterm_term::TerminalSize {
+            cols: 80,
+            rows,
+            ..Default::default()
+        };
+        let (mut state, link, mut wire) = attached_on(
+            crate::link::test_link_open(),
+            15_000.0,
+            |asked| match asked {
+                Pdu::ListPanes(_) => Some(one_pane_listed(size(24))),
+                _ => threads_answer(asked),
+            },
+        );
+        let app = state.app.clone().unwrap();
+        // How often the pane is asked after, listed with `rows`.
+        let mut asked_after = |rows: usize| {
+            let mut times = 0;
+            app.refresh_layout();
+            loop {
+                state.pool.run_until_stalled();
+                let mut answers = vec![];
+                while let Ok(crate::ssh::Out::Bytes(bytes, _)) = wire.try_recv() {
+                    let asked = Pdu::decode(bytes.as_slice()).unwrap();
+                    match asked.pdu {
+                        Pdu::ListPanes(_) => {
+                            answers.push((asked.serial, one_pane_listed(size(rows))))
+                        }
+                        Pdu::GetPaneRenderChanges(_) => {
+                            times += 1;
+                            let there = codec::LivenessResponse {
+                                pane_id: 1,
+                                is_alive: true,
+                            };
+                            answers.push((asked.serial, Pdu::LivenessResponse(there)));
+                        }
+                        _ => {}
+                    }
+                }
+                if answers.is_empty() {
+                    return times;
+                }
+                for (serial, answer) in answers {
+                    told(&link, serial, answer);
+                }
+            }
+        };
+        assert_eq!(asked_after(24), 0, "it is as its session has it");
+        assert_eq!(asked_after(12), 1);
+        assert_eq!(asked_after(12), 0, "the push is still on its way");
+        told(&link, 0, one_pane_drawn(size(12), 1));
+        assert_eq!(asked_after(12), 0, "its push has come");
+        assert_eq!(asked_after(30), 1, "a taller one as well");
+        assert_eq!(asked_after(20), 1, "a different size before the push");
+        assert_eq!(asked_after(20), 0, "one request for the new size");
+    }
+
+    /// Made shorter by this phone, the pane goes on showing what it holds,
+    /// as it will be, until the push of its new size has come: over a slow
+    /// connection that is later than the server is given to agree.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_pane_made_shorter_without_a_word_stays_drawn() {
+        let mut size = wezterm_term::TerminalSize {
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        let (mut state, link, mut wire) = attached_on(
+            crate::link::test_link_open(),
+            15_000.0,
+            |asked| match asked {
+                Pdu::ListPanes(_) => Some(one_pane_listed(size)),
+                _ => threads_answer(asked),
+            },
+        );
+        link.lease_mut().apply_access(&handed_to(1, 2));
+        told(&link, 0, one_pane_drawn(size, 1));
+        state.pool.run_until_stalled();
+        let app = state.app.clone().unwrap();
+        let shown = || app.screen_text().unwrap();
+        assert!(shown().text.contains("ready"));
+
+        state.platform.set_viewport(1170, 700, 3.0);
+        app.resize();
+        for (waited, still) in [(0, "resized"), (1_700, "its push is late")] {
+            std::thread::sleep(Duration::from_millis(waited));
+            app.refresh_layout();
+            state.pool.run_until_stalled();
+            while let Ok(crate::ssh::Out::Bytes(bytes, _)) = wire.try_recv() {
+                let asked = Pdu::decode(bytes.as_slice()).unwrap();
+                let answer = match asked.pdu {
+                    // The server makes the pane what this phone asks for.
+                    Pdu::SetClientViewport(codec::SetClientViewport {
+                        viewport: codec::ClientViewport::Native { size: whole, panes },
+                        ..
+                    }) => {
+                        size = panes[0].size;
+                        Pdu::ClientViewportState(codec::ClientViewportState {
+                            tab_id: 2,
+                            owner: Some(device(1)),
+                            canonical_size: whole,
+                            view: None,
+                            generation: 2,
+                            access: handed_to(1, 2),
+                        })
+                    }
+                    Pdu::ListPanes(_) => one_pane_listed(size),
+                    _ => continue,
+                };
+                told(&link, asked.serial, answer);
+                state.pool.run_until_stalled();
+            }
+            assert!(size.rows < 24, "{size:?}");
+            assert_eq!(shown().rows, size.rows);
+            assert!(shown().text.contains("ready"), "{still}");
+        }
+        told(&link, 0, one_pane_drawn(size, 2));
+        state.pool.run_until_stalled();
+        assert!(shown().text.contains("ready"));
+    }
+
     /// The control: all of them answered, what is asked after them (left
     /// unanswered here) waits on no limit, and the connection stays.
     #[test]

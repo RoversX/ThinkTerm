@@ -550,6 +550,9 @@ pub struct PaneCell<P: Platform, L: Link> {
     /// A live-resize preview in force: its epoch, size, and when it
     /// began, so one the server never confirms is not kept for good.
     pub preview: Option<(u64, TerminalSize, f64)>,
+    /// Grid and request time while waiting for a resize push. The liveness
+    /// reply alone does not carry the new dimensions.
+    resize_asked: Option<(usize, usize, f64)>,
     /// Parked through a reconnect: its rows may have moved on without
     /// this page hearing, so it is polled afresh when next shown.
     pub reconnect_stale: bool,
@@ -559,6 +562,7 @@ impl<P: Platform, L: Link> PaneCell<P, L> {
     pub fn new(session: Arc<PaneSession<AppHost<P, L>>>, title: &str) -> Self {
         Self {
             preview: None,
+            resize_asked: None,
             reconnect_stale: false,
             session,
             scroll_from_bottom: 0,
@@ -2770,13 +2774,15 @@ impl<P: Platform, L: Link> App<P, L> {
             for pane in owners { inner.graphics.set_selections(pane, &[]); }
             inner.frame_control.clear();
             inner.animation_clock = crate::graphics::AnimationClock::default();
-            for cell in inner.panes.values() {
+            for cell in inner.panes.values_mut() {
+                cell.resize_asked = None;
                 cell.session.set_dead(false);
                 cell.session.make_all_stale();
             }
             // A parked pane's rows may have moved while the socket was
             // down; it is polled again when it comes back on show.
             for cell in inner.parked.values_mut() {
+                cell.resize_asked = None;
                 cell.session.set_dead(false);
                 cell.session.make_all_stale();
                 cell.reconnect_stale = true;
@@ -3299,6 +3305,16 @@ impl<P: Platform, L: Link> App<P, L> {
             .collect()
     }
 
+    /// Whether the server lists a pane at another grid than its pushes have
+    /// told of. They come with what the program in it writes, and one that
+    /// writes nothing as it is resized brings none: the rows on show would
+    /// go on being picked by the old screen, below all that is written once
+    /// that is the taller one.
+    fn resized_unheard(cell: &PaneCell<P, L>, listed: TerminalSize) -> bool {
+        let heard = cell.session.server_dimensions();
+        (heard.cols, heard.viewport_rows) != (listed.cols, listed.rows)
+    }
+
     /// A listing is the server's word on every pane's size: a preview it
     /// confirms ends; one it contradicts is moved to the listed size, rows
     /// kept, so the change never shows as a blank pane.
@@ -3325,6 +3341,10 @@ impl<P: Platform, L: Link> App<P, L> {
                     cell.session.end_frontend_preview(epoch, true);
                     cell.preview = None;
                 }
+                // The server has met it, and only the push that says so is
+                // still to come (`show` asks after it): what is known of the
+                // pane until then is the size it no longer has.
+                Some((_, size, _)) if size == listed && Self::resized_unheard(cell, listed) => {}
                 Some((epoch, _, at)) if now - at > Self::PREVIEW_PATIENCE_MS => {
                     log::info!("pane {}: the server never met the previewed size; showing its own", place.pane_id);
                     cell.session.end_frontend_preview(epoch, false);
@@ -5296,7 +5316,7 @@ impl<P: Platform, L: Link> App<P, L> {
             lease.fit = false;
         }
         let tab_id = layout.tab_id;
-        let (fresh, changed, first_layout) = {
+        let (unheard, changed, first_layout) = {
             let mut inner = self.inner.borrow_mut();
             inner.tree.apply_panes(&list);
             let listed: std::collections::HashSet<PaneId> = list
@@ -5332,11 +5352,35 @@ impl<P: Platform, L: Link> App<P, L> {
             }
             inner.platform.set_title(inner.title());
             Self::render_strip(&inner);
-            (fresh, changed, first_layout)
+            let mut unheard = fresh;
+            let inner = &mut *inner;
+            let now = inner.platform.monotonic_ms();
+            for place in inner.tab_layout.iter().flat_map(|layout| &layout.panes) {
+                let id = place.pane_id;
+                let Some(cell) = inner.panes.get_mut(&id) else { continue };
+                if !Self::resized_unheard(cell, place.size) {
+                    cell.resize_asked = None;
+                    continue;
+                }
+                // Layout reports can arrive back to back. Retry only if the
+                // push has gone missing or the listed grid has changed.
+                let (cols, rows) = (place.size.cols, place.size.rows);
+                let pending = cell.resize_asked.is_some_and(|(c, r, at)| {
+                    (c, r) == (cols, rows) && now - at < 5_000.0
+                });
+                let already_asking = unheard.contains(&id);
+                if already_asking || !pending {
+                    cell.resize_asked = Some((cols, rows, now));
+                    if !already_asking {
+                        unheard.push(id);
+                    }
+                }
+            }
+            (unheard, changed, first_layout)
         };
         self.mark_focused_program_status_seen();
         self.sync_frame_control();
-        self.ask_after(fresh);
+        self.ask_after(unheard);
         if tab_changed {
             // The tab from the listing and the lease used by its button must
             // agree even while a report is in flight or if the report fails.
@@ -5408,9 +5452,9 @@ impl<P: Platform, L: Link> App<P, L> {
         }
     }
 
-    /// A pane's first push comes when something asks after it: one
-    /// liveness poll for each of `panes`, new to the page, and the answer
-    /// is not waited for.
+    /// A pane's first push comes when something asks after it, and so does
+    /// the one that says it was resized, if its program writes nothing: one
+    /// liveness poll for each of `panes`, and the answer is not waited for.
     fn ask_after(self: &Rc<Self>, panes: Vec<PaneId>) {
         let link = self.inner.borrow().link.clone();
         for pane_id in panes {
