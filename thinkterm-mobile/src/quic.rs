@@ -29,6 +29,7 @@
 //! as it was. A host behind a jump host, or run with a remote command of
 //! its own, stays on SSH.
 
+use crate::cli::Cli;
 use crate::ssh::SshParams;
 use anyhow::{anyhow, Context, Result};
 use codec::Pdu;
@@ -295,7 +296,7 @@ struct Ticket {
     good_until: Option<SystemTime>,
     /// The CLI on the host the connection was asked for with, for the
     /// channels beside a reconnect that does not ask for it again.
-    cli: String,
+    cli: Cli,
     /// The round trip to the server, as the last connection had it.
     rtt: Duration,
 }
@@ -563,15 +564,13 @@ pub(crate) fn unapproved(params: &SshParams) {
     }
 }
 
-/// The command that asks the host's mux server, through its CLI at `cli`,
-/// to let `identity` in over QUIC, starting the server if need be.
-pub(crate) fn creds_command(cli: &str, identity: &Identity) -> String {
+/// The command that asks the host's mux server, through its CLI `cli`, to
+/// let `identity` in over QUIC, starting the server where one may be
+/// (`Cli::mux`).
+pub(crate) fn creds_command(cli: &Cli, identity: &Identity) -> String {
     // Hex, so nothing in it means anything to a shell.
     let key: String = identity.public_key().iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "exec {} cli --prefer-mux quic-creds --client-key {key}",
-        crate::ssh::shell_quote(cli)
-    )
+    cli.mux(&format!("quic-creds --client-key {key}"))
 }
 
 /// The host's ThinkTerm found no mux server to ask.
@@ -601,8 +600,10 @@ impl std::fmt::Debug for Asked {
     }
 }
 
-/// Only the protocol response and exit status tell us how to proceed.
-pub(crate) fn read_creds(out: &[u8], status: Option<u32>) -> Result<Asked> {
+/// Only the protocol response, the exit status and whether the command said
+/// there is `no_server` tell us how to proceed: PowerShell on a Windows host
+/// hands on a status of its own.
+pub(crate) fn read_creds(out: &[u8], status: Option<u32>, no_server: bool) -> Result<Asked> {
     let mut buffer = out.to_vec();
     if let Ok(Some(decoded)) = Pdu::stream_decode(&mut buffer) {
         return match decoded.pdu {
@@ -615,6 +616,7 @@ pub(crate) fn read_creds(out: &[u8], status: Option<u32>) -> Result<Asked> {
         };
     }
     Err(match status {
+        _ if no_server => anyhow::Error::new(NoMuxServer),
         Some(CLI_SERVER_UNREACHABLE) => anyhow::Error::new(NoMuxServer),
         _ => anyhow!("QUIC credentials unavailable"),
     })
@@ -686,7 +688,7 @@ pub(crate) struct Carried {
     pub(crate) dialed: Dialed,
     pub(crate) target: Target,
     /// The CLI on the host, for the channels beside it.
-    pub(crate) cli: String,
+    pub(crate) cli: Cli,
     /// When it was made, before the core hears it is connected: a handshake
     /// the core times from then and gives up on after `SHORT_SESSION` finds
     /// it lasted, so one the server never answered on counts against QUIC
@@ -699,7 +701,7 @@ pub(crate) struct Redial {
     identity: Identity,
     server_key: Vec<u8>,
     addresses: Vec<SocketAddr>,
-    cli: String,
+    cli: Cli,
     /// How long it goes alone once signed in over SSH beside it
     /// (`Ticket::head_start`).
     pub(crate) head_start: Duration,
@@ -863,14 +865,19 @@ pub(crate) async fn system_lookup(host: &str, port: u16, reached: Option<&str>) 
 }
 
 /// Connects to the server `asked` names for `target`, as signed in over
-/// SSH with `identity` and found at `cli`, within `DIAL_TIMEOUT`. Over the
+/// SSH with `identity` through its CLI `cli`, within `DIAL_TIMEOUT`. Over the
 /// phone's own network, at the host's own addresses, looked up here, where
 /// the server said first if it is one of them (`thinkterm_quic::candidates`),
 /// and none the app's own tailnet node has. Through the node, where the
 /// server said and nowhere else, once the node has the host there: nothing
 /// is looked up by the system's resolver. Owns what it is given, so that it
 /// may be left to end by itself once SSH got there first.
-pub(crate) async fn dial(identity: Identity, asked: Asked, mut target: Target, cli: String) -> Result<Carried> {
+pub(crate) async fn dial(
+    identity: Identity,
+    asked: Asked,
+    mut target: Target,
+    cli: Cli,
+) -> Result<Carried> {
     let deadline = Instant::now() + DIAL_TIMEOUT;
     let ((stream, dialed), addresses) = match &target.path {
         Path::Tailnet { host } => {
@@ -1073,7 +1080,7 @@ pub(crate) fn keep_a_ticket(target: &Target, server_key: &[u8], addresses: &[Soc
         addresses: addresses.to_vec(),
         idle_lifetime: Duration::from_secs(60 * 60),
         good_until: None,
-        cli: "/opt/tt/bin/thinkterm".into(),
+        cli: Cli::At("/opt/tt/bin/thinkterm".into()),
         rtt: Duration::ZERO,
     });
     identity
@@ -1360,31 +1367,44 @@ mod tests {
     #[test]
     fn what_the_server_says_is_read_and_checked() {
         let key = Identity::generate().unwrap().public_key().to_vec();
-        let asked = read_creds(&creds_pdu(key.clone(), "192.0.2.7", 60001), Some(0)).unwrap();
+        let asked =
+            read_creds(&creds_pdu(key.clone(), "192.0.2.7", 60001), Some(0), false).unwrap();
         assert_eq!(asked.server, "192.0.2.7:60001".parse().unwrap());
         assert_eq!(asked.server_key, key);
         // Counted on no longer than a week, whatever the server says.
         assert_eq!(asked.idle_lifetime, TICKET_MOST);
         assert_eq!(format!("{asked:?}"), "Asked { .. }");
-        assert!(read_creds(&creds_pdu(vec![1, 2, 3], "192.0.2.7", 60001), None).is_err());
-        assert!(read_creds(&creds_pdu(key.clone(), "192.0.2.7", 0), None).is_err());
-        assert!(read_creds(&creds_pdu(key, "box.example", 60001), None).is_err());
+        assert!(read_creds(&creds_pdu(vec![1, 2, 3], "192.0.2.7", 60001), None, false).is_err());
+        assert!(read_creds(&creds_pdu(key.clone(), "192.0.2.7", 0), None, false).is_err());
+        assert!(read_creds(&creds_pdu(key, "box.example", 60001), None, false).is_err());
         // A missing server is told apart without quoting the host.
-        let err = read_creds(b"alice@box.example", Some(2)).unwrap_err();
+        let err = read_creds(b"alice@box.example", Some(2), false).unwrap_err();
         assert_eq!(format!("{err:#}"), "QUIC credentials unavailable");
         assert!(!no_mux_server(&err));
-        let err = read_creds(b"", Some(CLI_SERVER_UNREACHABLE)).unwrap_err();
-        assert!(no_mux_server(&err));
+        for (status, said) in [(Some(CLI_SERVER_UNREACHABLE), false), (Some(1), true)] {
+            assert!(no_mux_server(&read_creds(b"", status, said).unwrap_err()));
+        }
     }
 
     #[test]
     fn the_command_carries_the_key_in_hex_to_the_hosts_cli() {
         let identity = Identity::generate().unwrap();
-        let command = creds_command("/home/someone/.local/bin/thinkterm", &identity);
-        let hex: String = identity.public_key().iter().map(|b| format!("{b:02x}")).collect();
+        let command = creds_command(
+            &Cli::At("/home/someone/.local/bin/thinkterm".into()),
+            &identity,
+        );
+        let hex: String = identity
+            .public_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert_eq!(
             command,
             format!("exec '/home/someone/.local/bin/thinkterm' cli --prefer-mux quic-creds --client-key {hex}")
+        );
+        assert_eq!(
+            creds_command(&Cli::Named, &identity),
+            format!("thinkterm cli --prefer-mux --no-auto-start quic-creds --client-key {hex}")
         );
     }
 
@@ -1404,7 +1424,7 @@ mod tests {
             addresses: vec![at.parse().unwrap()],
             idle_lifetime: Duration::from_secs(60 * 60),
             good_until: None,
-            cli: "/opt/tt/bin/thinkterm".into(),
+            cli: Cli::At("/opt/tt/bin/thinkterm".into()),
             rtt,
         }
     }

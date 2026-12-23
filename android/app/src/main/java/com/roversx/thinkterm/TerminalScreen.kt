@@ -2406,6 +2406,12 @@ private fun hintFor(reason: String): String? {
         r.contains("refused the login") || r.contains("auth") -> tr("hint.auth")
         r.contains("key changed") -> tr("hint.keychanged")
         r.contains("timed out") || r.contains("connection refused") || r.contains("unreachable") || r.contains("no route") -> tr("hint.unreachable")
+        // A host nothing can be installed on from here, as a Windows
+        // computer: what to do there is said, before the lines for one with
+        // no ThinkTerm and with another version.
+        r.contains("no thinkterm answers") -> tr("hint.noanswer")
+        r.contains("no session server is running") -> tr("hint.noserver")
+        r.contains("is an older version") -> tr("hint.updatethere")
         r.contains("not found") || r.contains("exit 127") || r.contains("no such file") || r.contains("no thinkterm") -> tr("hint.notfound")
         r.contains("older thinkterm") || r.contains("newer thinkterm") -> tr("hint.version")
         r.contains("codec") || r.contains("version") -> tr("hint.version")

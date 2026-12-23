@@ -176,6 +176,9 @@ class TerminalModel(
     /// App takes it back.
     var toastText by mutableStateOf<String?>(null)
         private set
+    var chatCleanupWarning by mutableStateOf(false)
+        private set
+    private val hideCleanupWarning = Runnable { chatCleanupWarning = false }
     /// `toastText` is the App's sticky word on the connection, which the
     /// connection card says itself while it is up.
     var toastSticky by mutableStateOf(false)
@@ -665,7 +668,7 @@ class TerminalModel(
         if (draftsOf != h.id) {
             chatDrafts.clear()
             chatDraft = ChatDraft()
-            for (files in draftFiles.values) for (file in files) chatDetach(file)
+            for (files in draftFiles.values) for (file in files) chatDetach(file, discard = false)
             draftFiles.clear()
             draftsOf = h.id
         }
@@ -1382,6 +1385,7 @@ class TerminalModel(
         val total: ULong = 0uL,
         val path: String? = null,
         val error: String? = null,
+        val maybeSent: Boolean = false,
     )
 
     /// What goes with what is said next.
@@ -1438,7 +1442,7 @@ class TerminalModel(
             if (ready.isNotEmpty()) draftFiles[key] = ready
             chatFiles.removeAll(ready.toSet())
         }
-        for (file in chatFiles.toList()) chatDetach(file)
+        for (file in chatFiles.toList()) chatDetach(file, discard = false)
     }
     private var draftsOf: String? = null
 
@@ -1533,7 +1537,7 @@ class TerminalModel(
                     core.cancelUpload(id)
                     note(tr("upload.unread", clean))
                 } else {
-                    core.uploadFile(id, clean, file.path)
+                    core.uploadChatFile(id, clean, file.path)
                     chatCopies[id] = file
                     chatFiles.add(ChatFile(id, clean, image, file.length(), preview))
                     main.removeCallbacks(pollChatFiles)
@@ -1545,8 +1549,12 @@ class TerminalModel(
 
     /// Take a picked file off what goes next; one still on its way is
     /// given up.
-    fun chatDetach(file: ChatFile) {
-        if (file.path == null && file.error == null) core.cancelUpload(file.id)
+    fun chatDetach(file: ChatFile, discard: Boolean = true) {
+        // A disappearing chip may refer to a file already sent or parked.
+        val current = if (discard) chatFiles.find { it.id == file.id } ?: return else file
+        if (discard && chatSubmitting) return
+        if (!discard && current.path == null && current.error == null) core.cancelUpload(file.id)
+        core.finishChatUpload(file.id, discard && !current.maybeSent)
         chatFiles.removeAll { it.id == file.id }
         chatCopies.remove(file.id)?.parentFile?.deleteRecursively()
     }
@@ -1561,7 +1569,7 @@ class TerminalModel(
             return
         }
         val id = core.uploadBegin()
-        core.uploadFile(id, file.name, copy.path)
+        core.uploadChatFile(id, file.name, copy.path)
         chatCopies[id] = copy
         val at = chatFiles.indexOfFirst { it.id == file.id }
         val again = file.copy(id = id, sent = 0uL, total = 0uL, path = null, error = null)
@@ -1601,14 +1609,27 @@ class TerminalModel(
         val ready = chatFiles.filter { it.path != null }
         val attachments = ready.map { ChatAttachment(it.name, it.image, requireNotNull(it.path)) }
         val key = fileDraftKey(chat)
-        submitChat(text, binding, attachments, refused) {
+        val ids = ready.mapTo(mutableSetOf()) { it.id }
+        submitChat(text, binding, attachments, { maybe ->
+            if (maybe) {
+                // The receipt can go missing after a switch to another chat.
+                for (id in ids) core.finishChatUpload(id, false)
+                for (i in chatFiles.indices) {
+                    if (chatFiles[i].id in ids) chatFiles[i] = chatFiles[i].copy(maybeSent = true)
+                }
+                if (key != null) draftFiles[key]?.let { parked ->
+                    draftFiles[key] = parked.map { if (it.id in ids) it.copy(maybeSent = true) else it }
+                }
+            }
+            refused(maybe)
+        }) {
             for (file in ready) {
+                core.finishChatUpload(file.id, false)
                 val copy = chatCopies.remove(file.id) ?: continue
                 if (file.image) chatPictures[requireNotNull(file.path)] = copy else copy.parentFile?.deleteRecursively()
             }
-            val sent = ready.toSet()
-            chatFiles.removeAll(sent)
-            if (key != null) draftFiles[key]?.let { draftFiles[key] = it.filterNot(sent::contains) }
+            chatFiles.removeAll { it.id in ids }
+            if (key != null) draftFiles[key]?.let { draftFiles[key] = it.filterNot { file -> file.id in ids } }
             accepted()
         }
     }
@@ -1858,10 +1879,16 @@ class TerminalModel(
                     upload.file.parentFile?.deleteRecursively()
                     if (status.error.isEmpty()) {
                         next = next.copy(path = status.path)
-                        // Into the pane it was started from, not
-                        // whichever has the focus now.
-                        onLineDisturbed?.invoke()
-                        core.pasteUpload(upload.id, status.paste)
+                        if (status.paste.isEmpty()) {
+                            // The file is there all the same.
+                            core.uploadUnpasted(upload.id)
+                            note(tr("upload.untyped", status.path))
+                        } else {
+                            // Into the pane it was started from, not
+                            // whichever has the focus now.
+                            onLineDisturbed?.invoke()
+                            core.pasteUpload(upload.id, status.paste)
+                        }
                     } else {
                         next = next.copy(error = status.error)
                     }
@@ -2071,6 +2098,15 @@ class TerminalModel(
                     if (picture != null) {
                         val (pane, key, bitmap) = picture
                         if (bitmap != null) main.post { if (chatWith?.pane == pane) keepThumb(key, bitmap) }
+                    }
+                }
+                "draft_cleanup_failed" -> main.post {
+                    // A chat covers the terminal's status capsule.
+                    if (chatWith == null) note(tr("chat.cleanup_failed"))
+                    else {
+                        chatCleanupWarning = true
+                        main.removeCallbacks(hideCleanupWarning)
+                        main.postDelayed(hideCleanupWarning, 4000)
                     }
                 }
                 "chat_submission" -> {

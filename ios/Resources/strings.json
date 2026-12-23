@@ -511,6 +511,7 @@
     "sk.error.enrollment_uncertain": "Der Sicherheitsschlüssel hat den neuen Zugang möglicherweise gespeichert. Lade zuerst die gespeicherten Schlüssel, bevor du einen weiteren erstellst.",
     "sk.error.cannot_list": "Dieser Sicherheitsschlüssel kann seine gespeicherten Schlüssel nicht auflisten",
     "sk.error.none_kept": "Auf diesem Sicherheitsschlüssel sind keine SSH-Schlüssel gespeichert",
+    "chat.cleanup_failed": "Der Anhang ist möglicherweise noch auf dem Host. Prüfe ThinkTerm_Uploads.",
     "chat.maybe_sent": "Das wurde vielleicht schon gesendet. Erneut senden nur, wenn es nicht ankam.",
     "agent.banner.finished": "%@ ist fertig",
     "agent.banner.failed": "%@ wurde mit einem Fehler beendet",
@@ -527,7 +528,7 @@
     "monitor.waiting": "Warte auf die Verbindung…",
     "monitor.starting": "Server wird gelesen…",
     "monitor.disconnected": "Getrennt. Es geht weiter, sobald die Verbindung zurück ist.",
-    "monitor.unsupported": "Serverstatus unterstützt Linux und macOS. Dieser Computer läuft mit %@.",
+    "monitor.unsupported": "Serverstatus unterstützt Linux, macOS und Windows. Dieser Computer läuft mit %@.",
     "monitor.failed": "Server konnte nicht gelesen werden",
     "monitor.retry": "Erneut versuchen",
     "monitor.every": "Alle %d s",
@@ -700,7 +701,13 @@
     "step.down": "Verringern",
     "step.up": "Erhöhen",
     "c.quic.tailnet": "QUIC für Hosts im Tailnet verwenden",
-    "c.quic.tailnet.foot": "Hosts, die ThinkTerm selbst über das Tailnet erreicht, nicht über die Tailscale-App, wechseln ab der nächsten Verbindung ebenfalls von SSH zu QUIC, innerhalb des Tailnets. Setzt „QUIC verwenden, wenn verfügbar“ voraus. Bleibt einer bei SSH, bietet der Host es vielleicht nicht an (ein älteres ThinkTerm, oder dort ausgeschaltet), oder die Zugriffsregeln des Tailnets lassen UDP 60000–61000 nicht durch."
+    "c.quic.tailnet.foot": "Hosts, die ThinkTerm selbst über das Tailnet erreicht, nicht über die Tailscale-App, wechseln ab der nächsten Verbindung ebenfalls von SSH zu QUIC, innerhalb des Tailnets. Setzt „QUIC verwenden, wenn verfügbar“ voraus. Bleibt einer bei SSH, bietet der Host es vielleicht nicht an (ein älteres ThinkTerm, oder dort ausgeschaltet), oder die Zugriffsregeln des Tailnets lassen UDP 60000–61000 nicht durch.",
+    "hint.noanswer": "ThinkTerm ist auf dem Host nicht installiert oder nicht im PATH. Auf einem Windows-Computer installieren Sie ThinkTerm dort, öffnen es einmal und verbinden sich dann erneut.",
+    "hint.noserver": "Auf dem Host läuft der Sitzungsserver von ThinkTerm nicht. Öffnen Sie ThinkTerm dort und verbinden Sie sich erneut. Ist es schon geöffnet, schalten Sie den Sitzungsserver dort unter „Einstellungen > Allgemein > Sitzungsserver“ ein und starten Sie ThinkTerm neu.",
+    "hint.updatethere": "Auf dem Host läuft ein älteres ThinkTerm als diese App. Aktualisieren Sie es auf diesem Computer und verbinden Sie sich dann erneut.",
+    "install.why.windows": "Das ist ein Windows-Computer. Installiere oder aktualisiere ThinkTerm direkt auf diesem Computer und verbinde dich dann erneut.",
+    "perf.net.no_server": "Sitzungsserver läuft nicht",
+    "upload.untyped": "Pfad nicht eingegeben, in einer Windows-Shell unsicher: %@"
   },
   "en-US": {
     "about.build": "Build",
@@ -1214,6 +1221,7 @@
     "sk.error.enrollment_uncertain": "The token may have saved the new credential. Load its keys before trying to create another.",
     "sk.error.cannot_list": "This security key can’t list the keys kept on it",
     "sk.error.none_kept": "This security key keeps no SSH keys",
+    "chat.cleanup_failed": "The attachment may still be on the host. Check ThinkTerm_Uploads.",
     "chat.maybe_sent": "This may have been sent already. Send it again only if it didn't arrive.",
     "agent.banner.finished": "%@ finished",
     "agent.banner.failed": "%@ stopped with an error",
@@ -1230,7 +1238,7 @@
     "monitor.waiting": "Waiting for the connection…",
     "monitor.starting": "Reading the server…",
     "monitor.disconnected": "Disconnected. It picks up again when the connection is back.",
-    "monitor.unsupported": "Server Status supports Linux and macOS. This computer runs %@.",
+    "monitor.unsupported": "Server Status supports Linux, macOS and Windows. This computer runs %@.",
     "monitor.failed": "Couldn’t read the server",
     "monitor.retry": "Try Again",
     "monitor.every": "Every %d s",
@@ -1403,7 +1411,13 @@
     "step.down": "Decrease",
     "step.up": "Increase",
     "c.quic.tailnet": "Use QUIC for Hosts in the Tailnet",
-    "c.quic.tailnet.foot": "Hosts that ThinkTerm itself reaches through the tailnet, not through the Tailscale app, move from SSH to QUIC too, inside the tailnet, from the next connection. Needs “Use QUIC When Available”. One that stays on SSH may not offer it (an older ThinkTerm, or turned off there), or the tailnet’s access rules may not let UDP 60000–61000 through."
+    "c.quic.tailnet.foot": "Hosts that ThinkTerm itself reaches through the tailnet, not through the Tailscale app, move from SSH to QUIC too, inside the tailnet, from the next connection. Needs “Use QUIC When Available”. One that stays on SSH may not offer it (an older ThinkTerm, or turned off there), or the tailnet’s access rules may not let UDP 60000–61000 through.",
+    "hint.noanswer": "ThinkTerm is not installed on the host, or not on its PATH. On a Windows computer, install ThinkTerm there and open it once, then connect again.",
+    "hint.noserver": "ThinkTerm’s session server is not running on the host. Open ThinkTerm there, then connect again. If it is already open, turn on the session server there under Settings > General > Session server, and restart ThinkTerm.",
+    "hint.updatethere": "The host runs an older ThinkTerm than this app. Update it on that computer, then connect again.",
+    "install.why.windows": "This is a Windows computer. Install or update ThinkTerm on that computer itself, then connect again.",
+    "perf.net.no_server": "Session server not running",
+    "upload.untyped": "Path not typed, unsafe in a Windows shell: %@"
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -1917,6 +1931,7 @@
     "sk.error.enrollment_uncertain": "La clé de sécurité a peut-être enregistré le nouvel identifiant. Chargez ses clés avant d’en créer un autre.",
     "sk.error.cannot_list": "Cette clé de sécurité ne peut pas lister les clés qu’elle garde",
     "sk.error.none_kept": "Cette clé de sécurité ne garde aucune clé SSH",
+    "chat.cleanup_failed": "La pièce jointe est peut-être encore sur l’hôte. Vérifiez ThinkTerm_Uploads.",
     "chat.maybe_sent": "Ce message est peut-être déjà parti. Renvoyez-le seulement s'il n'est pas arrivé.",
     "agent.banner.finished": "%@ a terminé",
     "agent.banner.failed": "%@ s’est arrêté sur une erreur",
@@ -1933,7 +1948,7 @@
     "monitor.waiting": "En attente de la connexion…",
     "monitor.starting": "Lecture du serveur…",
     "monitor.disconnected": "Déconnecté. Reprend quand la connexion revient.",
-    "monitor.unsupported": "État du serveur prend en charge Linux et macOS. Cet ordinateur utilise %@.",
+    "monitor.unsupported": "État du serveur prend en charge Linux, macOS et Windows. Cet ordinateur utilise %@.",
     "monitor.failed": "Impossible de lire le serveur",
     "monitor.retry": "Réessayer",
     "monitor.every": "Toutes les %d s",
@@ -2106,7 +2121,13 @@
     "step.down": "Diminuer",
     "step.up": "Augmenter",
     "c.quic.tailnet": "Utiliser QUIC pour les hôtes du tailnet",
-    "c.quic.tailnet.foot": "Les hôtes que ThinkTerm joint lui-même par le tailnet, et non via l’app Tailscale, passent aussi de SSH à QUIC, à l’intérieur du tailnet, dès la prochaine connexion. Nécessite « Utiliser QUIC si disponible ». Si l’un reste en SSH, l’hôte ne le propose peut-être pas (un ThinkTerm plus ancien, ou désactivé de son côté), ou les règles d’accès du tailnet ne laissent pas passer l’UDP 60000–61000."
+    "c.quic.tailnet.foot": "Les hôtes que ThinkTerm joint lui-même par le tailnet, et non via l’app Tailscale, passent aussi de SSH à QUIC, à l’intérieur du tailnet, dès la prochaine connexion. Nécessite « Utiliser QUIC si disponible ». Si l’un reste en SSH, l’hôte ne le propose peut-être pas (un ThinkTerm plus ancien, ou désactivé de son côté), ou les règles d’accès du tailnet ne laissent pas passer l’UDP 60000–61000.",
+    "hint.noanswer": "ThinkTerm n’est pas installé sur l’hôte, ou n’est pas dans son PATH. Sur un ordinateur Windows, installez-y ThinkTerm, ouvrez-le une fois, puis reconnectez-vous.",
+    "hint.noserver": "Le serveur de sessions de ThinkTerm ne tourne pas sur l’hôte. Ouvrez-y ThinkTerm, puis reconnectez-vous. S’il est déjà ouvert, activez le serveur de sessions dans « Réglages > Général > Serveur de sessions » sur cet ordinateur, puis redémarrez ThinkTerm.",
+    "hint.updatethere": "L’hôte utilise un ThinkTerm plus ancien que cette app. Mettez-le à jour sur cet ordinateur, puis reconnectez-vous.",
+    "install.why.windows": "C’est un ordinateur Windows. Installez ou mettez à jour ThinkTerm directement sur cet ordinateur, puis reconnectez-vous.",
+    "perf.net.no_server": "Serveur de sessions arrêté",
+    "upload.untyped": "Chemin non saisi, risqué dans un shell Windows : %@"
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -2620,6 +2641,7 @@
     "sk.error.enrollment_uncertain": "新しい認証情報が保存された可能性があります。再作成する前にキーから鍵を読み込んでください。",
     "sk.error.cannot_list": "このセキュリティキーは保存した鍵を一覧できません",
     "sk.error.none_kept": "このセキュリティキーには SSH 鍵が保存されていません",
+    "chat.cleanup_failed": "添付ファイルがホストに残っている可能性があります。ThinkTerm_Uploads を確認してください。",
     "chat.maybe_sent": "すでに送信された可能性があります。届いていない場合だけ送り直してください。",
     "agent.banner.finished": "%@ が完了しました",
     "agent.banner.failed": "%@ がエラーで停止しました",
@@ -2636,7 +2658,7 @@
     "monitor.waiting": "接続を待っています…",
     "monitor.starting": "サーバーを読み取っています…",
     "monitor.disconnected": "切断されました。接続が戻ると再開します。",
-    "monitor.unsupported": "サーバーの状態は Linux と macOS に対応しています。このコンピュータは %@ です。",
+    "monitor.unsupported": "サーバーの状態は Linux、macOS、Windows に対応しています。このコンピュータは %@ です。",
     "monitor.failed": "サーバーを読み取れません",
     "monitor.retry": "再試行",
     "monitor.every": "%d 秒ごと",
@@ -2809,7 +2831,13 @@
     "step.down": "減らす",
     "step.up": "増やす",
     "c.quic.tailnet": "tailnet 内のホストに QUIC を使う",
-    "c.quic.tailnet.foot": "ThinkTerm が自分で tailnet 経由で接続するホスト（Tailscale アプリ経由ではないもの）も、次の接続から SSH ではなく QUIC を tailnet 内で使います。「利用できるときは QUIC を使う」をオンにしておく必要があります。SSH のままなら、ホスト側で有効になっていない（ThinkTerm が古い、またはホスト側でオフ）、tailnet のアクセスルールが UDP 60000–61000 を通していない、などの理由が考えられます。"
+    "c.quic.tailnet.foot": "ThinkTerm が自分で tailnet 経由で接続するホスト（Tailscale アプリ経由ではないもの）も、次の接続から SSH ではなく QUIC を tailnet 内で使います。「利用できるときは QUIC を使う」をオンにしておく必要があります。SSH のままなら、ホスト側で有効になっていない（ThinkTerm が古い、またはホスト側でオフ）、tailnet のアクセスルールが UDP 60000–61000 を通していない、などの理由が考えられます。",
+    "hint.noanswer": "ホストに ThinkTerm が入っていないか、PATH にありません。Windows コンピュータの場合は、そのコンピュータに ThinkTerm を入れて一度開いてから、もう一度接続してください。",
+    "hint.noserver": "ホストで ThinkTerm のセッションサーバーが動いていません。そのコンピュータで ThinkTerm を開いてから、もう一度接続してください。すでに開いている場合は、「設定 > 一般 > セッションサーバー」でオンにして、ThinkTerm を再起動してください。",
+    "hint.updatethere": "ホストの ThinkTerm はこのアプリより古いバージョンです。そのコンピュータで更新してから、もう一度接続してください。",
+    "install.why.windows": "これは Windows コンピュータです。そのコンピュータで直接 ThinkTerm をインストールまたは更新してから、もう一度接続してください。",
+    "perf.net.no_server": "セッションサーバー停止中",
+    "upload.untyped": "パスは未入力です（Windows のシェルでは安全でないため）：%@"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -3323,6 +3351,7 @@
     "sk.error.enrollment_uncertain": "安全钥匙可能已经保存了新凭据。请先加载钥匙中的密钥，再决定是否重新创建。",
     "sk.error.cannot_list": "这把安全钥匙不能列出它存的密钥",
     "sk.error.none_kept": "这把安全钥匙里没有存 SSH 密钥",
+    "chat.cleanup_failed": "附件可能仍在主机上，请检查 ThinkTerm_Uploads 文件夹。",
     "chat.maybe_sent": "这条可能已经发出去了，确认对方没收到再发。",
     "agent.banner.finished": "%@ 完成了",
     "agent.banner.failed": "%@ 出错停下了",
@@ -3339,7 +3368,7 @@
     "monitor.waiting": "等待连接…",
     "monitor.starting": "正在读取服务器…",
     "monitor.disconnected": "已断开，连接恢复后自动继续。",
-    "monitor.unsupported": "服务器状态支持 Linux 和 macOS，这台电脑是 %@。",
+    "monitor.unsupported": "服务器状态支持 Linux、macOS 和 Windows，这台电脑是 %@。",
     "monitor.failed": "无法读取服务器",
     "monitor.retry": "重试",
     "monitor.every": "每 %d 秒",
@@ -3512,6 +3541,12 @@
     "step.down": "减少",
     "step.up": "增加",
     "c.quic.tailnet": "tailnet 里的主机走 QUIC",
-    "c.quic.tailnet.foot": "ThinkTerm 自己经 tailnet 连的主机（不经 Tailscale App），下次连接起也从 SSH 改走 QUIC，仍在 tailnet 里走。需要打开“可用时使用 QUIC”。如果还是走 SSH，可能是主机那头没开（ThinkTerm 版本旧，或那头关了），或 tailnet 的访问规则没放行 UDP 60000–61000。"
+    "c.quic.tailnet.foot": "ThinkTerm 自己经 tailnet 连的主机（不经 Tailscale App），下次连接起也从 SSH 改走 QUIC，仍在 tailnet 里走。需要打开“可用时使用 QUIC”。如果还是走 SSH，可能是主机那头没开（ThinkTerm 版本旧，或那头关了），或 tailnet 的访问规则没放行 UDP 60000–61000。",
+    "hint.noanswer": "主机上没装 ThinkTerm，或者它不在 PATH 里。如果是 Windows 电脑，先在那台电脑上装好 ThinkTerm 并打开一次，再重新连接。",
+    "hint.noserver": "主机上 ThinkTerm 的后台会话没有在运行。先在那台电脑上打开 ThinkTerm，再重新连接。如果已经开着，就在它的“设置 > 通用 > 后台会话”里打开开关，然后重启 ThinkTerm。",
+    "hint.updatethere": "主机上的 ThinkTerm 比这个 App 旧。在那台电脑上更新它，再重新连接。",
+    "install.why.windows": "这是一台 Windows 电脑。请直接在那台电脑上安装或更新 ThinkTerm，再重新连接。",
+    "perf.net.no_server": "后台会话没有运行",
+    "upload.untyped": "路径没有输入，在 Windows 的 shell 里不安全：%@"
   }
 }

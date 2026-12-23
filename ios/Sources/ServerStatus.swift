@@ -116,7 +116,8 @@ struct MonitorGPU: Decodable {
 struct MonitorGPUProcess: Decodable, Identifiable {
     let pid: Int
     let name: String
-    let mem: Double
+    /// None where the driver does not say, as on Windows.
+    let mem: Double?
     var id: Int { pid }
 }
 
@@ -701,6 +702,8 @@ private struct OSMark: View {
     static func mark(id: String, kind: String) -> (name: String, brand: Bool, color: Color, ink: Color) {
         switch kind == "macos" ? "macos" : id {
         case "macos": return ("apple.logo", false, Color(hex: 0x1c1c1e), .white)
+        // The app carries no Windows mark.
+        case "windows": return ("pc", false, Color(hex: 0x0078d4), .white)
         case "ubuntu": return ("ubuntu", true, Color(hex: 0xe95420), .white)
         case "debian": return ("debian", true, Color(hex: 0xa81d33), .white)
         case "raspbian": return ("raspberrypi", true, Color(hex: 0xa22846), .white)
@@ -1310,7 +1313,8 @@ private struct NetworkCard: View {
         } content: {
             if let primary {
                 HStack {
-                    Image(systemName: primary.name.hasPrefix("w") ? "wifi" : "cable.connector")
+                    // "wlan0", "wlp3s0"; on Windows "Wi-Fi", "WLAN".
+                    Image(systemName: primary.name.lowercased().hasPrefix("w") ? "wifi" : "cable.connector")
                         .foregroundStyle(.secondary)
                     Text(primary.name).font(.subheadline.monospaced())
                     Spacer()
@@ -1335,20 +1339,33 @@ private struct NetworkCard: View {
                 VStack(spacing: 8) {
                     ForEach(interfaces.filter { $0.id != primary?.id }) { nic in
                         HStack {
-                            Text(nic.name).font(.footnote.monospaced())
-                            if let ip = nic.ip {
-                                Text(ip).font(.caption.monospaced()).foregroundStyle(.tertiary)
+                            // Windows gives an interface a name of several
+                            // words: the rates keep their place, and an
+                            // address with no room beside the name goes
+                            // under it.
+                            ViewThatFits(in: .horizontal) {
+                                HStack { nameAndAddress(nic) }
+                                VStack(alignment: .leading, spacing: 0) { nameAndAddress(nic) }
                             }
                             Spacer()
                             Text("↑ " + MonitorFormat.rate(nic.tx) + "  ↓ " + MonitorFormat.rate(nic.rx))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
+                                .layoutPriority(1)
                         }
                         .lineLimit(1)
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func nameAndAddress(_ nic: MonitorInterface) -> some View {
+        Text(nic.name).font(.footnote.monospaced()).truncationMode(.middle)
+        if let ip = nic.ip {
+            Text(ip).font(.caption.monospaced()).foregroundStyle(.tertiary)
         }
     }
 }
@@ -1535,7 +1552,7 @@ private struct GPUBox: View {
                             // cannot see (another namespace's).
                             Text(app.name.hasPrefix("[") ? "—" : app.name).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            Text(MonitorFormat.memory(app.mem)).fontWeight(.semibold).monospacedDigit()
+                            Text(app.mem.map(MonitorFormat.memory) ?? "—").fontWeight(.semibold).monospacedDigit()
                         }
                         .font(.footnote)
                     }

@@ -2462,6 +2462,11 @@ impl<P: Platform, L: Link> App<P, L> {
         {
             let mut inner = self.inner.borrow_mut();
             if inner.disconnected.is_some() {
+                // A connection made anew that went before the page was
+                // back: why it did is what keeps the page away now.
+                if inner.reconnect_running {
+                    inner.disconnected = Some(reason);
+                }
                 return;
             }
             inner.disconnected = Some(reason.clone());
@@ -5015,16 +5020,14 @@ impl<P: Platform, L: Link> App<P, L> {
     /// refused here; a directory the tree already has is opened rather
     /// than added twice, as the desktop's `create_project_from_path`
     /// does; anything else is a project and its `main` thread.
-    fn add_workspace(self: &Rc<Self>, path: &str) {
-        if path.is_empty() {
-            self.refuse_workspace(thinkterm_i18n::tr("web-add-workspace-empty"));
+    fn add_workspace(self: &Rc<Self>, given: &str) {
+        let Some(path) = thinkterm_proto::host::folder_given(given) else {
+            self.refuse_workspace(thinkterm_i18n::tr(match given.trim() {
+                "" => "web-add-workspace-empty",
+                _ => "web-add-workspace-relative",
+            }));
             return;
-        }
-        if !(path.starts_with('/') || path.starts_with('~')) {
-            self.refuse_workspace(thinkterm_i18n::tr("web-add-workspace-relative"));
-            return;
-        }
-        let trimmed = path.trim_end_matches('/');
+        };
         let (space, existing) = {
             let inner = self.inner.borrow();
             let space = inner.tree.current_space().map(|s| s.id.clone());
@@ -5032,7 +5035,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 s.projects
                     .iter()
                     .filter(|p| space.as_deref().is_none_or(|id| p.space_id == id))
-                    .find(|p| p.path.trim_end_matches('/') == trimmed && !trimmed.is_empty())
+                    .find(|p| thinkterm_proto::host::same_folder(&p.path, &path))
                     .and_then(|p| p.threads.first())
                     .map(|t| t.id.clone())
             });
@@ -5051,7 +5054,13 @@ impl<P: Platform, L: Link> App<P, L> {
         }
         let project = self.new_id("project");
         let thread = self.new_id("thread");
-        let intent = crate::tree::create_project(space.as_deref(), project, thread.clone(), path, self.now_secs());
+        let intent = crate::tree::create_project(
+            space.as_deref(),
+            project,
+            thread.clone(),
+            &path,
+            self.now_secs(),
+        );
         self.mutate_or(
             intent,
             move |app| app.activate_thread(thread),

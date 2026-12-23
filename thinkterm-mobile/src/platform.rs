@@ -49,6 +49,7 @@ pub struct MobilePlatform {
     shown: Cell<bool>,
     /// The shell shows one pane at a time (`Platform::one_pane`).
     one_pane: Cell<bool>,
+    host_windows: Cell<bool>,
 }
 
 impl MobilePlatform {
@@ -77,7 +78,18 @@ impl MobilePlatform {
             backing: Cell::new((0, 0)),
             shown: Cell::new(true),
             one_pane: Cell::new(false),
+            host_windows: Cell::new(false),
         }
+    }
+
+    /// Whether the host connected to is a Windows computer, whose ThinkTerm
+    /// is updated there and not from here.
+    pub fn set_host_windows(&self, windows: bool) {
+        self.host_windows.set(windows);
+    }
+
+    pub fn host_windows(&self) -> bool {
+        self.host_windows.get()
     }
 
     /// Returns whether it changed.
@@ -192,7 +204,7 @@ impl Platform for MobilePlatform {
     /// A reconnect that finds the host on another release says it as the
     /// first connection does: which side to update.
     fn protocol_mismatch_text(&self, mismatch: &thinkterm_web::attach::ProtocolMismatch) -> Option<String> {
-        Some(crate::core::mismatch_text(mismatch))
+        Some(crate::core::mismatch_text(mismatch, self.host_windows()))
     }
 
     fn spawn(&self, fut: LocalFuture<()>) {

@@ -12,10 +12,11 @@
 //! asks for explicit approval and retries with that exact fingerprint pinned.
 //! A remembered key that changes is always rejected.
 
+use crate::cli::{self, by_name, Cli, Said};
 use crate::{addresses, icons};
 #[cfg(any(target_os = "ios", test))]
 use crate::performance::network;
-use crate::monitor::{SampleKind, MAX_PROCESS_ROWS};
+use crate::monitor::{SampleKind, Watch, MAX_PROCESS_ROWS};
 use anyhow::{anyhow, Context, Result};
 use russh::client::{self, Handler};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -25,6 +26,9 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use thinkterm_proto::host::{
+    quote_line, says_not_running, system, windows_path, word, System, SYSTEM, UPLOADED, UPLOADS,
+};
 use thinkterm_quic::diagnostics::failure_kind;
 use thinkterm_tab_icons::WireCatalog;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -214,7 +218,9 @@ pub enum Out {
         id: u64,
         name: String,
         path: String,
+        draft: bool,
     },
+    DiscardDraft { id: u64, file: DraftFile },
     /// Give upload `id` up: what reached the host of it is removed there.
     CancelUpload(u64),
     /// See whether the connection still carries anything (`PROBE_WAIT`):
@@ -230,10 +236,13 @@ pub enum Out {
     ChatLine { generation: u64, line: String },
     /// Close the channel of opening `generation`.
     ChatClose(u64),
-    /// Run `command` on a channel of its own for the server status page,
-    /// as `generation`, and again each time it ends by itself
-    /// (`monitor`).
-    MonitorOpen { generation: u64, kind: SampleKind, command: String },
+    /// Have the host print what `watch` asks for, on a channel of its own
+    /// for the server status page, as `generation`, and again each time it
+    /// ends by itself (`monitor`).
+    MonitorOpen {
+        generation: u64,
+        watch: Watch,
+    },
     /// Close the server status channel `generation`.
     MonitorClose(u64),
     Close,
@@ -258,10 +267,13 @@ pub enum Net {
     /// Signed in, the proxy running. `via` is the address the connection
     /// went through when it was one of the host's others (`addresses`),
     /// as a person writes it. `quic` is this dial's actual QUIC path,
-    /// independent of any SSH session beside it.
+    /// independent of any SSH session beside it. `windows` where the host is
+    /// a Windows computer (`Cli::Named`): ThinkTerm is neither installed nor
+    /// updated there from here.
     Connected {
         via: Option<String>,
         quic: Option<crate::quic::Path>,
+        windows: bool,
     },
     /// The SSH session beside QUIC signed in to (again), as `via` in
     /// `Connected`: QUIC may connect before it, and it may go another way
@@ -284,7 +296,9 @@ pub enum Net {
     Uploaded {
         id: u64,
         result: Result<String, String>,
+        draft: Option<DraftFile>,
     },
+    DraftDiscarded { id: u64, removed: bool },
     /// A line from the chat's bridge, under the opening it came from.
     ChatLine { generation: u64, line: String },
     /// The chat's channel ended; `missing` when the host's ThinkTerm has
@@ -332,20 +346,31 @@ impl Handler for HostKeyCheck {
     }
 }
 
-/// Asked of the user's login shell: where the host keeps its ThinkTerm.
-/// An exec session runs with the daemon's bare PATH (on macOS without
-/// /usr/local/bin, where the desktop's CLI lives); the login shell's
-/// profile sets the user's own. The usual places come after, for a
-/// profile that sets nothing. Prints the path, or exits 127.
-const PROBE: &str = "for b in thinkterm wezterm; do \
-    p=$(command -v \"$b\" 2>/dev/null) && { printf %s\\\\n \"$p\"; exit 0; }; done; \
-    for p in \"$HOME/.local/bin/thinkterm\" /usr/local/bin/thinkterm /opt/homebrew/bin/thinkterm \
-    /Applications/ThinkTerm.app/Contents/MacOS/thinkterm; do \
-    [ -x \"$p\" ] && { printf %s\\\\n \"$p\"; exit 0; }; done; exit 127";
+/// Adds `data` to the end of a command's stderr that is kept, `most` bytes of
+/// it.
+fn keep_end(kept: &mut String, data: &[u8], most: usize) {
+    kept.push_str(&String::from_utf8_lossy(data));
+    if kept.len() > most {
+        let mut cut = kept.len() - most;
+        while !kept.is_char_boundary(cut) {
+            cut += 1;
+        }
+        kept.drain(..cut);
+    }
+}
 
-/// A word for the remote shell, whatever is in it.
-pub(crate) fn shell_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
+/// What a command beside the protocol said went wrong: the last line of its
+/// stderr. A Windows host's ThinkTerm from before `thinkterm host` says it
+/// knows no such thing, over the usage it knows.
+fn went_wrong(err: &str) -> Option<String> {
+    if err.contains("unrecognized subcommand 'host'") {
+        return Some("ThinkTerm on the host is too old for this: update it there".into());
+    }
+    err.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .next_back()
+        .map(str::to_string)
 }
 
 /// What the network thread is asked of the chat (`Out::Chat*`).
@@ -455,14 +480,7 @@ impl Chat {
                 None
             }
             Some(ChannelMsg::ExtendedData { data, .. }) => {
-                self.err.push_str(&String::from_utf8_lossy(&data));
-                if self.err.len() > CHAT_ERR_KEPT {
-                    let mut cut = self.err.len() - CHAT_ERR_KEPT;
-                    while !self.err.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    self.err.drain(..cut);
-                }
+                keep_end(&mut self.err, &data, CHAT_ERR_KEPT);
                 None
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => {
@@ -491,15 +509,28 @@ impl Chat {
 
 /// Whether the bridge was missing (an older ThinkTerm, whose CLI knows no
 /// `agent chat`: clap names the subcommand it does not know and exits with
-/// 2), and the line of stderr that says what went wrong: clap's `error:`
-/// line, else the last there is.
+/// 2, which PowerShell on a Windows host hands on as 1; on Windows it knew
+/// the word before it had a bridge there), and the line of stderr that says
+/// what went wrong: clap's `error:` line, else the last there is.
 fn chat_ended(exit: Option<u32>, err: &str) -> (bool, Option<String>) {
-    let lines: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let error = lines.iter().find(|l| l.starts_with("error:")).or(lines.last());
-    let missing = exit == Some(2)
+    const NO_BRIDGE: [&str; 3] = [
+        "unrecognized subcommand",
+        "unexpected argument",
+        "agent chat is not available on this system",
+    ];
+    let lines: Vec<&str> = err
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let error = lines
+        .iter()
+        .find(|l| l.starts_with("error:"))
+        .or(lines.last());
+    let missing = exit.is_some_and(|code| code != 0)
         && lines
             .iter()
-            .any(|l| l.contains("unrecognized subcommand") || l.contains("unexpected argument"));
+            .any(|l| NO_BRIDGE.iter().any(|said| l.contains(said)));
     (missing, error.map(|l| l.to_string()))
 }
 
@@ -507,9 +538,9 @@ fn chat_ended(exit: Option<u32>, err: &str) -> (bool, Option<String>) {
 /// it was found; the remote command set by hand, with the chat in place of
 /// its proxy, when it is the CLI's proxy (its mux options kept, so the pane
 /// is the same mux's); else whatever CLI the login shell finds.
-fn chat_command(cli: Option<&str>, remote_command: &str, pane: u32) -> String {
+fn chat_command(cli: Option<&Cli>, remote_command: &str, pane: u32) -> String {
     if let Some(cli) = cli {
-        return format!("exec {} cli --prefer-mux agent chat --pane {pane}", shell_quote(cli));
+        return cli.mux(&format!("agent chat --pane {pane}"));
     }
     let set = remote_command.trim();
     if let Some(head) = set.strip_suffix(" proxy") {
@@ -550,7 +581,7 @@ async fn chat_wait(chats: &mut [Chat]) -> (usize, Result<Option<ChannelMsg>, ()>
 /// at once.
 async fn run_chat(
     side: &Side,
-    cli: Option<String>,
+    cli: Option<Cli>,
     remote_command: String,
     mut asks: UnboundedReceiver<ChatAsk>,
     deliver: &dyn Fn(Net),
@@ -562,7 +593,7 @@ async fn run_chat(
             ask = asks.recv() => match ask {
                 None => break,
                 Some(ChatAsk::Open { pane, generation }) => {
-                    let command = chat_command(cli.as_deref(), &remote_command, pane);
+                    let command = chat_command(cli.as_ref(), &remote_command, pane);
                     let opened = match side.session().await {
                         Ok(session) => {
                             let opened = Chat::open(&session, command, generation).await;
@@ -634,7 +665,7 @@ async fn run_chat(
 /// What the network thread is asked of the server status page's channels
 /// (`Out::Monitor*`).
 enum MonitorAsk {
-    Open { generation: u64, kind: SampleKind, command: String },
+    Open { generation: u64, watch: Watch },
     Close(u64),
 }
 
@@ -754,7 +785,7 @@ mod monitor_frame_tests {
 /// (`monitor`).
 struct Watched {
     generation: u64,
-    command: String,
+    watch: Watch,
     reader: russh::ChannelReadHalf,
     writer: russh::ChannelWriteHalf<client::Msg>,
     frame: MonitorFrame,
@@ -785,17 +816,19 @@ impl Watched {
     async fn open(
         session: &client::Handle<HostKeyCheck>,
         generation: u64,
-        kind: SampleKind,
-        command: String,
+        watch: Watch,
+        cli: Option<&Cli>,
     ) -> Result<(Self, u32)> {
+        let kind = watch.kind();
+        let command = watch.command(cli);
         let asked = std::time::Instant::now();
         let channel = bounded("opening the server status channel", session.channel_open_session()).await?;
         let latency = asked.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        bounded("starting the server status", channel.exec(true, command.clone())).await?;
+        bounded("starting the server status", channel.exec(true, command)).await?;
         let (reader, writer) = channel.split();
         let watched = Self {
             generation,
-            command,
+            watch,
             reader,
             writer,
             frame: MonitorFrame::new(kind),
@@ -827,14 +860,7 @@ impl Watched {
                 result.err().map(Err)
             }
             Some(ChannelMsg::ExtendedData { data, .. }) => {
-                self.err.push_str(&String::from_utf8_lossy(&data));
-                if self.err.len() > MONITOR_ERR_KEPT {
-                    let mut cut = self.err.len() - MONITOR_ERR_KEPT;
-                    while !self.err.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    self.err.drain(..cut);
-                }
+                keep_end(&mut self.err, &data, MONITOR_ERR_KEPT);
                 None
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => {
@@ -843,14 +869,11 @@ impl Watched {
             }
             Some(ChannelMsg::Close) | None => Some(match self.exit {
                 Some(0) if self.frame.last_sample.is_some() => Ok(()),
-                exit => {
-                    let said = self.err.lines().map(str::trim).filter(|l| !l.is_empty()).last();
-                    Err(match (exit, said) {
-                        (_, Some(said)) => said.to_string(),
-                        (Some(code), None) => format!("the host's script ended with status {code}"),
-                        (None, None) => "the host ended the server status".to_string(),
-                    })
-                }
+                exit => Err(match (exit, went_wrong(&self.err)) {
+                    (_, Some(said)) => said,
+                    (Some(code), None) => format!("the host's script ended with status {code}"),
+                    (None, None) => "the host ended the server status".to_string(),
+                }),
             }),
             Some(_) => None,
         }
@@ -881,10 +904,13 @@ async fn run_monitor(
 ) {
     let mut watched: Vec<Watched> = Vec::new();
     let mut side_now = side.now.clone();
-    let open = |generation: u64, kind: SampleKind, command: String| async move {
+    let open = |generation: u64, watch: Watch| async move {
         let opened = match side.session().await {
             Ok(session) => {
-                let opened = Watched::open(&session, generation, kind, command).await;
+                let opened = async {
+                    let cli = side.commands(&session).await?;
+                    Watched::open(&session, generation, watch, cli).await
+                }.await;
                 side.came_to(&session, &opened);
                 opened.map(|(watched, latency)| (Watched { on: Some(session), ..watched }, latency))
             }
@@ -906,11 +932,11 @@ async fn run_monitor(
         tokio::select! {
             ask = asks.recv() => match ask {
                 None => break,
-                Some(MonitorAsk::Open { generation, kind, command }) => {
+                Some(MonitorAsk::Open { generation, watch }) => {
                     if let Some(at) = watched.iter().position(|w| w.generation == generation) {
                         watched.remove(at).close().await;
                     }
-                    if let Some(opened) = open(generation, kind, command).await {
+                    if let Some(opened) = open(generation, watch).await {
                         watched.push(opened);
                     }
                 }
@@ -928,12 +954,12 @@ async fn run_monitor(
                     let lost = done.on.as_ref().is_some_and(|on| on.is_closed()) || !side.still_on(done.on.as_ref());
                     match ended {
                         _ if lost => {
-                            if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
+                            if let Some(opened) = open(done.generation, done.watch).await {
                                 watched.push(opened);
                             }
                         }
                         Ok(()) if done.started.elapsed() >= MONITOR_RUN_MIN => {
-                            if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
+                            if let Some(opened) = open(done.generation, done.watch).await {
                                 watched.push(opened);
                             }
                         }
@@ -977,7 +1003,7 @@ async fn run_monitor(
                     }
                 }
                 for done in lost {
-                    if let Some(opened) = open(done.generation, done.frame.kind, done.command).await {
+                    if let Some(opened) = open(done.generation, done.watch).await {
                         watched.push(opened);
                     }
                 }
@@ -989,50 +1015,113 @@ async fn run_monitor(
     }
 }
 
-/// The CLI's path on the host, from the probe. Only the probe runs in
-/// the login shell: a profile may print, and on the channel that
-/// carries the protocol that would be corruption. The last line that
-/// looks like a path is the answer, whatever came before it.
-async fn find_cli(session: &client::Handle<HostKeyCheck>) -> Result<String> {
+/// What the host said to a question.
+struct Reply {
+    out: String,
+    err: String,
+    status: Option<u32>,
+}
+
+/// How much of what a host says to a question is kept: its end, as an answer
+/// comes after whatever a profile printed.
+const REPLY_KEPT: usize = 64 << 10;
+
+/// Puts `question` to the host's login shell, on a channel of its own: a
+/// profile may print, and on the channel that carries the protocol that
+/// would be corruption. A shell that waits, or prints for ever, is ended
+/// with its channel.
+async fn ask(session: &client::Handle<HostKeyCheck>, question: String) -> Result<Reply> {
     let mut probe = bounded("opening the probe channel", session.channel_open_session()).await?;
-    let command = format!("exec \"${{SHELL:-/bin/sh}}\" -lc '{PROBE}'");
-    bounded("probing for thinkterm", probe.exec(true, command)).await?;
     let (mut out, mut err, mut status) = (Vec::new(), String::new(), None);
-    loop {
-        match tokio::time::timeout(STEP, probe.wait()).await {
-            Ok(Some(ChannelMsg::Data { data })) => out.extend_from_slice(&data),
-            Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
-                err.push_str(&String::from_utf8_lossy(&data));
-            }
-            Ok(Some(ChannelMsg::ExitStatus { exit_status })) => status = Some(exit_status),
-            Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
-            Ok(Some(_)) => {}
-            Err(_) => anyhow::bail!("probing for thinkterm timed out"),
-        }
-    }
-    let text = String::from_utf8_lossy(&out);
-    let found = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| l.starts_with('/') && (l.ends_with("/thinkterm") || l.ends_with("/wezterm")));
-    match found {
-        Some(path) => Ok(path.to_string()),
-        None => {
-            let err = err.trim();
-            let detail = if err.is_empty() {
-                match status {
-                    Some(127) | None => String::new(),
-                    Some(code) => format!(" (the shell exited with {code})"),
+    let read = async {
+        bounded("probing for thinkterm", probe.exec(true, question)).await?;
+        loop {
+            match tokio::time::timeout(STEP, probe.wait()).await {
+                Ok(Some(ChannelMsg::Data { data })) => {
+                    out.extend_from_slice(&data);
+                    out.drain(..out.len().saturating_sub(REPLY_KEPT));
                 }
-            } else {
-                format!(": {}", err.lines().last().unwrap_or(""))
-            };
-            anyhow::bail!(
-                "no thinkterm on the host{detail}. Install it there, or set the host's remote command"
-            )
+                Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                    keep_end(&mut err, &data, REPLY_KEPT)
+                }
+                Ok(Some(ChannelMsg::ExitStatus { exit_status })) => status = Some(exit_status),
+                Ok(Some(ChannelMsg::Close)) | Ok(None) => return Ok::<(), anyhow::Error>(()),
+                Ok(Some(_)) => {}
+                Err(_) => anyhow::bail!("probing for thinkterm timed out"),
+            }
+        }
+    };
+    // Each message re-arms the step's timeout; this bounds them all.
+    let read = match tokio::time::timeout(OUTPUT_DEADLINE, read).await {
+        Ok(read) => read,
+        Err(_) => Err(anyhow!("probing for thinkterm timed out")),
+    };
+    if read.is_err() {
+        let _ = probe.close().await;
+    }
+    read.map(|()| Reply {
+        out: String::from_utf8_lossy(&out).into_owned(),
+        err,
+        status,
+    })
+}
+
+/// That the host has no ThinkTerm, by what it said to a question. The apps
+/// offer to install it by these words.
+fn no_cli(said: &Reply) -> anyhow::Error {
+    let detail = match (said.err.trim().lines().last(), said.status) {
+        (Some(line), _) => format!(": {line}"),
+        (None, Some(127) | None) => String::new(),
+        (None, Some(code)) => format!(" (the shell exited with {code})"),
+    };
+    anyhow!("no thinkterm on the host{detail}. Install it there, or set the host's remote command")
+}
+
+/// How the host's ThinkTerm is run: from the path the login shell finds it
+/// at; where that shell cannot read the question (fish, tcsh), from the one
+/// `sh` finds; and by its name on a Windows computer, which has no `sh`.
+async fn find_cli(session: &client::Handle<HostKeyCheck>) -> Result<Cli> {
+    let first = ask(session, cli::ask_login_shell()).await?;
+    let mut windows = match cli::said(&first.out) {
+        Said::Found(path) => return Ok(Cli::At(path)),
+        Said::Missing => return Err(no_cli(&first)),
+        Said::Windows => true,
+        Said::Nothing => false,
+    };
+    // Asked together: a shell that is slow to start is waited for once.
+    let through_sh = async {
+        match windows {
+            true => None,
+            false => Some(ask(session, cli::ask_sh()).await),
+        }
+    };
+    let (through_sh, named) = tokio::join!(through_sh, ask(session, cli::ASK_BY_NAME.into()));
+    // A host that takes one command at a time turned one of them away: it is
+    // put again. One with an `sh` that is slow to answer is not taken for a
+    // Windows computer, whose shell says at once that it knows none.
+    if let Some(said) = through_sh {
+        let said = match said {
+            Ok(said) => said,
+            Err(_) => ask(session, cli::ask_sh()).await?,
+        };
+        match cli::said(&said.out) {
+            Said::Found(path) => return Ok(Cli::At(path)),
+            Said::Missing => return Err(no_cli(&said)),
+            Said::Windows => windows = true,
+            Said::Nothing => {}
         }
     }
+    let named = match named {
+        Ok(named) => named,
+        Err(_) => ask(session, cli::ASK_BY_NAME.into()).await?,
+    };
+    if cli::names_itself(&named.out) {
+        return Ok(Cli::Named);
+    }
+    // A shell that read the plain command names what it does not know. The
+    // apps do not offer to install it: Windows has its own installer.
+    anyhow::ensure!(!windows && !named.err.contains("thinkterm"), NO_ANSWER);
+    Err(no_cli(&first))
 }
 
 /// The longest a command beside the protocol may take, all told.
@@ -1070,14 +1159,6 @@ async fn output(session: &client::Handle<HostKeyCheck>, command: String, limit: 
     read.map(|()| out)
 }
 
-/// Where the desktop leaves what is dropped on a remote terminal, under
-/// the login's home (`native_settings::DEFAULT_REMOTE_DROP_DESTINATION`).
-const UPLOADS: &str = "ThinkTerm_Uploads";
-
-/// The line the upload's answer is on: whatever a profile says comes
-/// before it.
-const UPLOADED: &str = "thinkterm-upload ";
-
 /// The longest an upload may take, all told: a large file over a slow
 /// line. One that hangs is given up by whoever watches its progress.
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(6 * 3600);
@@ -1094,6 +1175,28 @@ pub fn upload_name(name: &str) -> String {
     }
 }
 
+/// Two drafts containing the same bytes can belong to different messages.
+/// Give each its own name, even if a previous upload has been moved away.
+/// Keep the random part at the front so host name limits can't truncate it.
+fn draft_name(name: &str, windows: bool) -> Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut random = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| anyhow!("could not generate an attachment name"))?;
+    let id = u128::from_be_bytes(random);
+    Ok(thinkterm_proto::host::clean_name(&format!("tt-{id:032x}-{name}"), windows))
+}
+
+/// A custom proxy command tells us nothing about the login shell. Only a
+/// confirmed Unix gets shell scripts. Otherwise use the plain CLI with
+/// encoded arguments, including for process searches and tab icons.
+async fn by_hand(session: &client::Handle<HostKeyCheck>) -> Result<Option<Cli>> {
+    let said = output(session, SYSTEM.into(), UPLOAD_SAID).await?;
+    let unix = system(&String::from_utf8_lossy(&said)) == System::Unix;
+    Ok((!unix).then_some(Cli::Named))
+}
+
 /// Leaves what it reads in the uploads folder under `$1` -- or under
 /// that name with ` (1)`, ` (2)`... before its extension where one is
 /// there already, the desktop's collision names -- and prints where. It
@@ -1102,12 +1205,103 @@ pub fn upload_name(name: &str) -> String {
 /// connection, leaves nothing behind. The name is claimed by creating it
 /// (`set -C`, which fails on one that is there), so two uploads of one
 /// name ending together never both take it. `/bin/sh` runs it, whatever
-/// the login shell is.
-fn upload_command(name: &str, size: u64) -> String {
+/// the login shell is; a Windows computer's ThinkTerm does the same.
+fn upload_command(cli: Option<&Cli>, name: &str, size: u64, draft: bool) -> String {
+    if let Some(cli @ Cli::Named) = cli {
+        return cli.run(&format!("host upload --name {} --size {size}", word(name)));
+    }
+    // Drafts can contain private material before the user presses Send.
+    // mktemp creates the file with owner-only access, even in a shared
+    // uploads folder. Keep the user's umask for regular terminal uploads.
+    let temporary = if draft {
+        r#"umask 077; t=$(mktemp "$d/.thinkterm-upload.XXXXXXXX") || exit 1"#
+    } else {
+        r#"t="$d/.thinkterm-upload.$$""#
+    };
     format!(
-        r#"/bin/sh -c 'd="$HOME/{UPLOADS}"; mkdir -p "$d" || exit 1; n=$1; t="$d/.thinkterm-upload.$$"; cat > "$t" || {{ rm -f "$t"; exit 1; }}; if [ "$(wc -c < "$t" | tr -d " ")" != "$2" ]; then rm -f "$t"; exit 1; fi; b=${{n%.*}}; e=${{n##*.}}; if [ "$b" = "$n" ]; then e=; else e=.$e; fi; p="$d/$n"; i=1; while :; do if [ ! -e "$p" ] && [ ! -L "$p" ]; then (set -C; : > "$p") 2>/dev/null && break; [ -e "$p" ] || [ -L "$p" ] || {{ rm -f "$t"; exit 1; }}; fi; p="$d/$b ($i)$e"; i=$((i+1)); done; mv -f "$t" "$p" || {{ rm -f "$t" "$p"; exit 1; }}; printf "\n{UPLOADED}%s\n" "$p"' sh {} {size}"#,
-        shell_quote(name)
+        r#"/bin/sh -c 'd="$HOME/{UPLOADS}"; mkdir -p "$d" || exit 1; n=$1; {temporary}; cat > "$t" || {{ rm -f "$t"; exit 1; }}; if [ "$(wc -c < "$t" | tr -d " ")" != "$2" ]; then rm -f "$t"; exit 1; fi; b=${{n%.*}}; e=${{n##*.}}; if [ "$b" = "$n" ]; then e=; else e=.$e; fi; p="$d/$n"; i=1; while :; do if [ ! -e "$p" ] && [ ! -L "$p" ]; then (set -C; : > "$p") 2>/dev/null && break; [ -e "$p" ] || [ -L "$p" ] || {{ rm -f "$t"; exit 1; }}; fi; p="$d/$b ($i)$e"; i=$((i+1)); done; mv -f "$t" "$p" || {{ rm -f "$t" "$p"; exit 1; }}; printf "\n{UPLOADED}%s\n" "$p"' sh {} {size}"#,
+        quote_line(name)
     )
+}
+
+/// Takes away a file an upload left there.
+fn remove_command(cli: Option<&Cli>, path: &str) -> String {
+    match cli {
+        Some(cli @ Cli::Named) => cli.run(&format!("host upload-remove {}", word(path))),
+        _ => format!("rm -f -- {}", quote_line(path)),
+    }
+}
+
+/// Only the uploader can issue a receipt. A draft may outlive the SSH
+/// channel, and its path may have been reused before the user removes it.
+pub(crate) struct DraftFile {
+    path: String,
+    digest: String,
+    windows: bool,
+}
+
+impl std::fmt::Debug for DraftFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DraftFile").finish_non_exhaustive()
+    }
+}
+
+impl DraftFile {
+    pub(crate) fn new(path: &str, hash: ring::digest::Context, windows: bool) -> Self {
+        use std::fmt::Write;
+        let mut digest = String::with_capacity(64);
+        for byte in hash.finish().as_ref() {
+            write!(digest, "{byte:02x}").unwrap();
+        }
+        Self {
+            path: path.into(),
+            digest,
+            windows,
+        }
+    }
+
+    fn command(&self) -> Option<String> {
+        if self.windows {
+            return Some(Cli::Named.run(&format!(
+                "host upload-remove --if-sha256 {} {}",
+                self.digest,
+                word(&self.path)
+            )));
+        }
+        // Unix hosts include older releases without the host subcommand.
+        // Compare the still-open file with the name after hashing. On macOS
+        // stat without a path examines stdin. Enter the directory before
+        // testing existence so lack of search permission isn't "missing".
+        // As in host upload-remove, recheck after moving the entry aside.
+        let path = thinkterm_proto::host::quote(&self.path)?;
+        let script = concat!(
+            r#"p=$1; d="$HOME/$3"; [ "${p%/*}" = "$d" ] && [ ! -L "$d" ] && [ -d "$d" ] && [ -x "$d" ] && cd -P "$d" || exit 1; "#,
+            r#"p="./${p##*/}"; [ ! -L "$p" ] || exit 1; "#,
+            r#"same() { [ -f "$1" ] && [ ! -L "$1" ] || return 1; "#,
+            r#"if [ -d /proc/self/fd ]; then [ "$1" -ef /proc/self/fd/3 ]; "#,
+            r#"else opened=$(stat -f "%d:%i" <&3) && named=$(stat -f "%d:%i" "$1") && [ -n "$opened" ] && [ "$opened" = "$named" ]; fi; }; "#,
+            r#"if [ -e "$p" ]; then [ -f "$p" ] || exit 1; exec 3< "$p" || exit 1; "#,
+            r#"if command -v sha256sum >/dev/null; then h=$(sha256sum <&3) || exit 1; "#,
+            r#"else h=$(shasum -a 256 <&3) || exit 1; fi; "#,
+            r#"[ "${h%% *}" = "$2" ] && same "$p" || exit 1; "#,
+            r#"q=$(mktemp -d ./.thinkterm-discard-XXXXXXXX) || exit 1; f="$q/file"; "#,
+            r#"mv "$p" "$f" || { rmdir "$q"; exit 1; }; "#,
+            r#"if ! same "$f"; then [ ! -e "$p" ] && [ ! -L "$p" ] && ln "$f" "$p" && rm "$f" && rmdir "$q"; exit 1; fi; "#,
+            r#"rm "$f" && rmdir "$q" || exit 1; else [ -x . ] || exit 1; fi; echo thinkterm-discarded"#,
+        );
+        Some(format!(
+            "/bin/sh -c {} sh {path} {} {UPLOADS}",
+            quote_line(script),
+            self.digest
+        ))
+    }
+
+    async fn discard(&self, session: &client::Handle<HostKeyCheck>) -> bool {
+        let Some(command) = self.command() else { return false };
+        output(session, command, UPLOAD_SAID).await.is_ok_and(|out| {
+            out.split(|b| *b == b'\n').any(|line| line.trim_ascii() == b"thinkterm-discarded")
+        })
+    }
 }
 
 /// Where the upload's answer says the file is.
@@ -1116,7 +1310,7 @@ fn uploaded_path(out: &[u8]) -> Option<String> {
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix(UPLOADED))
-        .filter(|path| path.starts_with('/'))
+        .filter(|path| path.starts_with('/') || windows_path(path).is_some())
         .map(str::to_string)
 }
 
@@ -1127,6 +1321,9 @@ const UPLOAD_CHUNK: usize = 32 * 1024;
 /// The most of the host's own words an upload keeps: its answer is the
 /// last line, and whatever a login profile prints comes before it.
 const UPLOAD_SAID: usize = 64 * 1024;
+
+/// And of the end of what it says went wrong.
+const UPLOAD_ERR_KEPT: usize = 4 << 10;
 
 /// How long a connection has to show it still carries anything when asked
 /// (`Out::Probe`): long enough for a slow line, short of what a person
@@ -1201,29 +1398,37 @@ async fn given_up(cancel: &tokio::sync::watch::Receiver<bool>) {
 /// own beside the protocol's, and say where it is. It is read as it goes;
 /// `progress` hears how much has gone, `took` each time the host says it
 /// took more in, and `cancel` set ends it -- at once, wherever the upload
-/// is, and a file that had already landed is removed again.
+/// is, and tries to remove a file that already landed.
 async fn upload(
     session: &client::Handle<HostKeyCheck>,
+    cli: Option<&Cli>,
     name: &str,
     path: &str,
+    draft: bool,
     cancel: &tokio::sync::watch::Receiver<bool>,
     progress: &dyn Fn(u64, u64),
     took: &dyn Fn(),
-) -> Result<String> {
+) -> Result<(String, Option<DraftFile>)> {
     use std::io::Read as _;
     let cancelled = || *cancel.borrow();
     let mut file = std::fs::File::open(path).context("opening the file")?;
     let total = file.metadata().context("reading the file's size")?.len();
+    let windows = matches!(cli, Some(Cli::Named));
+    let mut name = upload_name(name);
+    if draft {
+        name = draft_name(&name, windows)?;
+    }
     let channel = bounded("opening a channel", session.channel_open_session()).await?;
-    let command = upload_command(&upload_name(name), total);
+    let command = upload_command(cli, &name, total, draft);
+    let mut hash = draft.then(|| ring::digest::Context::new(&ring::digest::SHA256));
     let send = async {
         bounded("exec", channel.exec(true, command)).await?;
         // As the protocol's channel: the writer waits for the remote's
         // window, which grows only as the reader takes messages in.
         let (mut reader, writer) = channel.split();
+        let mut sent = 0u64;
         let write = async {
             let mut chunk = vec![0u8; UPLOAD_CHUNK];
-            let mut sent = 0u64;
             progress(0, total);
             loop {
                 anyhow::ensure!(!cancelled(), "cancelled");
@@ -1240,6 +1445,9 @@ async fn upload(
                 }
                 #[cfg(any(target_os = "ios", test))]
                 crate::performance::bytes(|t| &t.upload_tx, read as u64);
+                if let Some(hash) = &mut hash {
+                    hash.update(&chunk[..read]);
+                }
                 sent += read as u64;
                 progress(sent, total);
             }
@@ -1277,7 +1485,9 @@ async fn upload(
                             out.drain(..out.len() - UPLOAD_SAID);
                         }
                     }
-                    Some(ChannelMsg::ExtendedData { data, .. }) => err = String::from_utf8_lossy(&data).to_string(),
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        keep_end(&mut err, &data, UPLOAD_ERR_KEPT)
+                    }
                     Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
                     // The host took more of the file in: the connection
                     // carries, however slowly.
@@ -1288,22 +1498,48 @@ async fn upload(
             }
             match uploaded_path(&out) {
                 Some(path) if status.unwrap_or(0) == 0 => Ok(path),
-                _ => {
-                    let said = err.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
-                    match said.is_empty() {
-                        true => Err(anyhow!("the host did not take the file")),
-                        false => Err(anyhow!("{said}")),
-                    }
+                _ => Err(anyhow!(
+                    went_wrong(&err).unwrap_or_else(|| "the host did not take the file".into())
+                )),
+            }
+        };
+        // A host that rejects the command may close the channel without
+        // ever granting the writer more window. Stop writing on rejection.
+        // Success still requires a complete write and the host's reply.
+        let (written, read) = {
+            tokio::pin!(write, read);
+            tokio::select! {
+                biased;
+                written = &mut write => (written, read.await),
+                reply = &mut read => {
+                    let written = if reply.is_ok() { write.await } else { Ok(()) };
+                    (written, reply)
                 }
             }
         };
-        let (written, read) = tokio::join!(write, read);
+        // A host reply naming some other upload cannot authorize deletion,
+        // even if we were cancelled while waiting for it.
+        let receipt = match (hash, &read) {
+            (Some(hash), Ok(landed)) => {
+                let leaf = landed.rsplit(['/', '\\']).next().unwrap_or_default();
+                anyhow::ensure!(leaf == name, "the host returned a different attachment name");
+                Some(DraftFile::new(landed, hash, windows))
+            }
+            _ => None,
+        };
         if cancelled() {
             let _ = writer.close().await;
             // Given up after the last of it went: the host may have put
             // the file in its place already, and it is taken away again.
-            if let Ok(landed) = &read {
-                let _ = output(session, format!("rm -f -- {}", shell_quote(landed)), UPLOAD_SAID).await;
+            if let Some(file) = receipt {
+                anyhow::ensure!(file.discard(session).await, "draft cleanup failed");
+            } else if draft && sent == total {
+                // All bytes went out, but there is no confirmed path to check.
+                anyhow::bail!("draft cleanup unconfirmed");
+            } else if !draft {
+                if let Ok(landed) = &read {
+                    let _ = output(session, remove_command(cli, landed), UPLOAD_SAID).await;
+                }
             }
             anyhow::bail!("cancelled");
         }
@@ -1311,7 +1547,7 @@ async fn upload(
         // made of a file that came short.
         match (written, read) {
             (Err(err), _) => Err(err),
-            (Ok(()), read) => read,
+            (Ok(()), read) => read.map(|path| (path, receipt)),
         }
     };
     match tokio::time::timeout(UPLOAD_DEADLINE, send).await {
@@ -1322,20 +1558,33 @@ async fn upload(
 
 /// The host desktop's tab icon cards, as its server gives a page them
 /// (`icons`): its settings, then the glyphs it imported that they name.
-async fn tab_icons(session: &client::Handle<HostKeyCheck>) -> Result<WireCatalog> {
+async fn tab_icons(
+    session: &client::Handle<HostKeyCheck>,
+    cli: Option<&Cli>,
+) -> Result<WireCatalog> {
     // Room for what a login profile prints before the file.
-    let out = output(session, icons::settings_command(), icons::SETTINGS_LIMIT + 64 * 1024).await?;
-    let cards = icons::desktop_cards(&out).ok_or_else(|| anyhow!("no answer from /bin/sh on the host"))?;
-    let hashes = icons::imported(&cards);
-    // Glyphs that cannot be read are left out and the cards kept, as the
-    // host's server sends them to a page.
-    let svgs = match hashes.is_empty() {
-        true => Default::default(),
-        false => output(session, icons::svgs_command(&hashes), icons::svgs_limit(hashes.len()))
-            .await
-            .map(|out| icons::imported_svgs(&out, &hashes))
-            .unwrap_or_default(),
-    };
+    let out = output(
+        session,
+        icons::settings_command(cli),
+        icons::SETTINGS_LIMIT + 64 * 1024,
+    )
+    .await?;
+    let cards = icons::desktop_cards(&out).ok_or_else(|| anyhow!("no answer from the host"))?;
+    let mut svgs = std::collections::HashMap::new();
+    for hashes in icons::imported(&cards).chunks(icons::SVGS_AT_ONCE) {
+        // Glyphs that cannot be read are left out and the cards kept, as
+        // the host's server sends them to a page.
+        let Ok(out) = output(
+            session,
+            icons::svgs_command(cli, hashes),
+            icons::svgs_limit(hashes.len()),
+        )
+        .await
+        else {
+            break;
+        };
+        svgs.extend(icons::imported_svgs(&out, hashes));
+    }
     Ok(cards.wire(|hash| svgs.get(hash).cloned()))
 }
 
@@ -2042,12 +2291,19 @@ const SIDE_RETRY: Duration = Duration::from_secs(10);
 /// for it while it is down, and where they say it may be gone.
 #[derive(Clone)]
 struct Side {
+    commands: Rc<tokio::sync::OnceCell<Option<Cli>>>,
     now: tokio::sync::watch::Receiver<Beside>,
     want: UnboundedSender<()>,
     suspect: UnboundedSender<Rc<client::Handle<HostKeyCheck>>>,
 }
 
 impl Side {
+    /// All auxiliary channels share the same answer for this connection.
+    /// A failed probe propagates to the caller without choosing a shell.
+    async fn commands(&self, session: &client::Handle<HostKeyCheck>) -> Result<Option<&Cli>> {
+        self.commands.get_or_try_init(|| by_hand(session)).await.map(Option::as_ref)
+    }
+
     /// The session once it is up: waited for while it is being signed in
     /// to -- each step of a sign-in has its time -- and asked for while it
     /// is down, where a channel's asking signs in again. One that ended
@@ -2262,7 +2518,11 @@ async fn run(
                 None => SideStart::Signing(sign_in),
             };
             let cli = Some(carried.cli.clone());
-            deliver(Net::Connected { via, quic: Some(carried.target.path().clone()) });
+            deliver(Net::Connected {
+                via,
+                quic: Some(carried.target.path().clone()),
+                windows: by_name(cli.as_ref()),
+            });
             return carry(&params, deliver, out_rx, Carrier::Quic(carried), side, None, cli).await;
         }
     }
@@ -2278,11 +2538,11 @@ async fn run(
     };
 
     let mut channel = bounded("opening a session channel", session.channel_open_session()).await?;
-    // The CLI's path, when found, runs the chat's bridge too.
+    // The CLI, when it was looked for, runs the chat's bridge too.
     let mut cli = None;
     let command = if params.remote_command.trim().is_empty() {
         let found = find_cli(&session).await?;
-        let command = format!("exec {} cli --prefer-mux proxy", shell_quote(&found));
+        let command = found.mux("proxy");
         cli = Some(found);
         command
     } else {
@@ -2330,8 +2590,21 @@ async fn run(
         });
         path
     };
-    deliver(Net::Connected { via, quic });
-    carry(&params, deliver, out_rx, carrier, SideStart::Up(session), _through, cli).await
+    deliver(Net::Connected {
+        via,
+        quic,
+        windows: by_name(cli.as_ref()),
+    });
+    carry(
+        &params,
+        deliver,
+        out_rx,
+        carrier,
+        SideStart::Up(session),
+        _through,
+        cli,
+    )
+    .await
 }
 
 /// What carries the protocol, as `over_ssh` leaves it.
@@ -2355,7 +2628,7 @@ async fn start_proxy(channel: &mut russh::Channel<client::Msg>, command: &str) -
     }
 }
 
-/// Asks the host's mux server for QUIC over `session`, with the CLI at
+/// Asks the host's mux server for QUIC over `session`, through its CLI
 /// `cli`, and connects. Should QUIC not connect within its head start, the
 /// proxy `command` is started on `channel` beside it, and the first there
 /// carries the protocol: QUIC's connection, or the proxy once the host
@@ -2370,7 +2643,7 @@ async fn over_ssh(
     channel: &mut russh::Channel<client::Msg>,
     command: &str,
     target: crate::quic::Target,
-    cli: &str,
+    cli: &Cli,
 ) -> Result<Took> {
     target.asked_again();
     // Only a reconnect with this host's ticket reuses a client key.
@@ -2394,7 +2667,12 @@ async fn over_ssh(
             return Ok(Took::Proxy(start_proxy(channel, command).await?));
         }
     };
-    let mut dial = tokio::spawn(crate::quic::dial(identity, asked, target.clone(), cli.to_string()));
+    let mut dial = tokio::spawn(crate::quic::dial(
+        identity,
+        asked,
+        target.clone(),
+        cli.clone(),
+    ));
     enum Raced {
         Quic(crate::quic::Carried),
         QuicFailed(anyhow::Error),
@@ -2455,31 +2733,35 @@ async fn over_ssh(
     }
 }
 
-/// Asks the host's mux server, through its CLI at `cli` over `session`, to
-/// let `identity` in over QUIC, within `CREDS_TIMEOUT`: what it answered,
-/// checked. Discard stderr: it can contain user names, paths and commands.
+/// Asks the host's mux server, through its CLI `cli` over `session`, to let
+/// `identity` in over QUIC, within `CREDS_TIMEOUT`: what it answered,
+/// checked. Of stderr only one thing is taken, that there is no server to
+/// ask, and the rest dropped: it can contain user names, paths and commands.
 async fn quic_creds(
     session: &client::Handle<HostKeyCheck>,
-    cli: &str,
+    cli: &Cli,
     identity: &thinkterm_quic::Identity,
 ) -> Result<crate::quic::Asked> {
     let command = crate::quic::creds_command(cli, identity);
     let mut channel = bounded("opening a channel for QUIC", session.channel_open_session()).await?;
     let read = async {
         bounded("asking for QUIC", channel.exec(true, command)).await?;
-        let (mut out, mut status) = (Vec::new(), None);
+        let (mut out, mut err, mut status) = (Vec::new(), String::new(), None);
         loop {
             match channel.wait().await {
                 Some(ChannelMsg::Data { data }) => {
                     out.extend_from_slice(&data);
                     anyhow::ensure!(out.len() <= crate::quic::CREDS_MAX, "the host said more than a QUIC answer");
                 }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    keep_end(&mut err, &data, crate::quic::CREDS_MAX)
+                }
                 Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
                 Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             }
         }
-        crate::quic::read_creds(&out, status)
+        crate::quic::read_creds(&out, status, says_not_running(&err, true))
     };
     let asked = match tokio::time::timeout(crate::quic::CREDS_TIMEOUT, read).await {
         Ok(asked) => asked,
@@ -2528,6 +2810,18 @@ async fn quic_read(
     }
 }
 
+/// How much of the end of the proxy's stderr is kept, for the reason it
+/// ended.
+const PROXY_ERR_KEPT: usize = 4 << 10;
+
+/// Why no connection is made to a Windows computer without ThinkTerm. The apps
+/// know it by its words, and below them say what to do in the person's language.
+pub(crate) const NO_ANSWER: &str = "no thinkterm answers on the host";
+
+/// Why the connection to a Windows computer ends that has no session server
+/// to speak with (`Cli::mux`).
+pub(crate) const NO_SERVER: &str = "no session server is running on the host; open ThinkTerm there";
+
 /// Carries the protocol between the core and the host until either ends,
 /// with the channels beside it -- the tab icons, uploads, probes, the
 /// chat, the server status page -- on the SSH session beside it.
@@ -2543,7 +2837,7 @@ async fn carry<'a>(
     carrier: Carrier,
     side: SideStart<'a>,
     _through: Option<Arc<client::Handle<HostKeyCheck>>>,
-    cli: Option<String>,
+    cli: Option<Cli>,
 ) -> Result<String> {
     // The SSH session beside the protocol, as the channels see it, and
     // the sign-in under way for it.
@@ -2585,6 +2879,7 @@ async fn carry<'a>(
     let (want_tx, mut want_rx) = unbounded_channel::<()>();
     let (suspect_tx, mut suspect_rx) = unbounded_channel::<Rc<client::Handle<HostKeyCheck>>>();
     let side = Side {
+        commands: Rc::new(tokio::sync::OnceCell::new_with(cli.clone().map(Some))),
         now: side_now,
         want: want_tx,
         suspect: suspect_tx,
@@ -2743,8 +3038,8 @@ async fn carry<'a>(
     // Whether the server sent anything over QUIC.
     let mut answered = false;
     let mut buf = vec![0u8; 64 * 1024];
-    // What the command last said and how it ended: the reason a session
-    // that dies at once gives, instead of a bare "ended".
+    // The end of what the command said and how it ended: the reason a
+    // session that dies at once gives, instead of a bare "ended".
     let (mut last_err, mut exit) = (String::new(), None);
     // The host's tab icons come on channels of their own while the
     // terminal is already in use.
@@ -2762,7 +3057,10 @@ async fn carry<'a>(
     // Uploads under way, each on its channel while the terminal goes on,
     // and those waiting their turn.
     let mut uploads = futures::stream::FuturesUnordered::new();
-    let mut waiting: std::collections::VecDeque<(u64, String, String)> = Default::default();
+    let mut waiting = std::collections::VecDeque::new();
+    // One cleanup channel at a time, beside normal uploads and the chat.
+    let mut discards = std::collections::VecDeque::<(u64, DraftFile)>::new();
+    let mut discarding = futures::stream::FuturesUnordered::new();
     // Each one's word that it was given up, until it ends.
     let mut cancels: std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>> = Default::default();
     // A look at whether the SSH session still carries anything: a channel
@@ -2780,45 +3078,60 @@ async fn carry<'a>(
     let monitors = run_monitor(&side, monitor_rx, deliver);
     tokio::pin!(monitors);
     let mut monitors_done = false;
-    let start = |id: u64, name: String, path: String, cancels: &mut std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>| {
-        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
-        cancels.insert(id, cancel_tx);
-        let (side, moved) = (&side, &moved);
-        async move {
-            // Told at each hundredth, not at each message.
-            let last = std::cell::Cell::new(u64::MAX);
-            let progress = |sent: u64, total: u64| {
-                let step = if total == 0 { 100 } else { sent * 100 / total };
-                if last.replace(step) != step {
-                    deliver(Net::UploadProgress { id, sent, total });
-                }
-            };
-            let took = || {
-                moved.set(Some(Instant::now()));
-                if !over_quic { deliver(Net::Window { upload: true }); }
-            };
-            // Given up while it waits for the session, it ends there.
-            let session = tokio::select! {
-                biased;
-                () = given_up(&cancel) => Err(anyhow!("cancelled")),
-                session = side.session() => session,
-            };
-            let result = match session {
-                Ok(session) => {
-                    // Its session lost beside QUIC, it ends with it: the
-                    // host it was writing to may no longer answer.
-                    let result = tokio::select! {
-                        result = upload(&session, &name, &path, &cancel, &progress, &took) => result,
-                        () = side.gone(&session) => Err(anyhow!(SIDE_LOST)),
-                    };
-                    side.came_to(&session, &result);
-                    result
-                }
-                Err(err) => Err(err),
-            };
-            (id, result.map_err(|err| format!("{err:#}")))
-        }
-    };
+    let start =
+        |id: u64,
+         name: String,
+         path: String,
+         draft: bool,
+         cancels: &mut std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>| {
+            let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+            cancels.insert(id, cancel_tx);
+            let (side, moved) = (&side, &moved);
+            async move {
+                // Told at each hundredth, not at each message.
+                let last = std::cell::Cell::new(u64::MAX);
+                let progress = |sent: u64, total: u64| {
+                    let step = if total == 0 { 100 } else { sent * 100 / total };
+                    if last.replace(step) != step {
+                        deliver(Net::UploadProgress { id, sent, total });
+                    }
+                };
+                let took = || {
+                    moved.set(Some(Instant::now()));
+                    if !over_quic {
+                        deliver(Net::Window { upload: true });
+                    }
+                };
+                // Given up while it waits for the session, it ends there.
+                let session = tokio::select! {
+                    biased;
+                    () = given_up(&cancel) => Err(anyhow!("cancelled")),
+                    session = side.session() => session,
+                };
+                let result = match session {
+                    Ok(session) => {
+                        let send = async {
+                            let cli = tokio::select! {
+                                biased;
+                                () = given_up(&cancel) => Err(anyhow!("cancelled")),
+                                known = side.commands(&session) => known,
+                            }?;
+                            upload(&session, cli, &name, &path, draft, &cancel, &progress, &took).await
+                        };
+                        // Its session lost beside QUIC, it ends with it: the
+                        // host it was writing to may no longer answer.
+                        let result = tokio::select! {
+                            result = send => result,
+                            () = side.gone(&session) => Err(anyhow!(SIDE_LOST)),
+                        };
+                        side.came_to(&session, &result);
+                        result
+                    }
+                    Err(err) => Err(err),
+                };
+                (id, result.map_err(|err| format!("{err:#}")))
+            }
+        };
     // A look at whether the session `session` still answers: a channel
     // opened and closed again.
     let look_at = |session: Rc<client::Handle<HostKeyCheck>>| {
@@ -2888,19 +3201,35 @@ async fn carry<'a>(
     // Let go of for want of an answer (`Out::Unanswered`).
     let mut unanswered = false;
     let ended: Result<String> = loop {
+        if discarding.is_empty() {
+            if let Some((id, file)) = discards.pop_front() {
+                let side = &side;
+                discarding.push(async move {
+                    let removed = match side.session().await {
+                        Ok(session) => file.discard(&session).await,
+                        Err(_) => false,
+                    };
+                    (id, removed)
+                });
+            }
+        }
         tokio::select! {
+            Some((id, removed)) = futures::StreamExt::next(&mut discarding), if !discarding.is_empty() => {
+                deliver(Net::DraftDiscarded { id, removed });
+            }
             (read, wanting) = &mut cards, if !cards_read => {
                 cards_read = true;
                 cards_wanting = wanting;
                 deliver(Net::TabIcons(read.map_err(|err| format!("{err:#}"))));
             }
             Some(asked) = upload_rx.recv() => match asked {
-                Out::Upload { id, name, path } => {
+                Out::DiscardDraft { id, file } => discards.push_back((id, file)),
+                Out::Upload { id, name, path, draft } => {
                     if uploads.len() < UPLOADS_AT_ONCE {
-                        uploads.push(start(id, name, path, &mut cancels));
+                        uploads.push(start(id, name, path, draft, &mut cancels));
                         going.set(uploads.len());
                     } else {
-                        waiting.push_back((id, name, path));
+                        waiting.push_back((id, name, path, draft));
                     }
                 }
                 Out::Probe => {
@@ -2911,7 +3240,7 @@ async fn carry<'a>(
                 Out::CancelUpload(id) => {
                     if let Some(at) = waiting.iter().position(|(waiting, ..)| *waiting == id) {
                         waiting.remove(at);
-                        deliver(Net::Uploaded { id, result: Err("cancelled".into()) });
+                        deliver(Net::Uploaded { id, result: Err("cancelled".into()), draft: None });
                     } else if let Some(cancel) = cancels.get(&id) {
                         let _ = cancel.send(true);
                     }
@@ -2925,8 +3254,8 @@ async fn carry<'a>(
                 Out::ChatClose(generation) => {
                     let _ = chat_tx.send(ChatAsk::Close(generation));
                 }
-                Out::MonitorOpen { generation, kind, command } => {
-                    let _ = monitor_tx.send(MonitorAsk::Open { generation, kind, command });
+                Out::MonitorOpen { generation, watch } => {
+                    let _ = monitor_tx.send(MonitorAsk::Open { generation, watch });
                 }
                 Out::MonitorClose(generation) => {
                     let _ = monitor_tx.send(MonitorAsk::Close(generation));
@@ -2975,9 +3304,13 @@ async fn carry<'a>(
             }
             Some((id, result)) = futures::StreamExt::next(&mut uploads), if !uploads.is_empty() => {
                 cancels.remove(&id);
-                deliver(Net::Uploaded { id, result });
-                if let Some((id, name, path)) = waiting.pop_front() {
-                    uploads.push(start(id, name, path, &mut cancels));
+                let (result, draft) = match result {
+                    Ok((path, draft)) => (Ok(path), draft),
+                    Err(error) => (Err(error), None),
+                };
+                deliver(Net::Uploaded { id, result, draft });
+                if let Some((id, name, path, draft)) = waiting.pop_front() {
+                    uploads.push(start(id, name, path, draft, &mut cancels));
                 }
                 going.set(uploads.len());
             }
@@ -3095,11 +3428,11 @@ async fn carry<'a>(
                     deliver(Net::Data(data.to_vec()));
                 }
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    let text = String::from_utf8_lossy(&data).to_string();
-                    if let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
-                        last_err = line.trim().to_string();
+                    keep_end(&mut last_err, &data, PROXY_ERR_KEPT);
+                    // Said below, in words without the path this names.
+                    if !says_not_running(&last_err, by_name(cli.as_ref())) {
+                        deliver(Net::Stderr(String::from_utf8_lossy(&data).to_string()))
                     }
-                    deliver(Net::Stderr(text))
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     exit = Some(exit_status);
@@ -3109,13 +3442,16 @@ async fn carry<'a>(
                 // The session itself ended under the channel, with no
                 // word from the host: the connection was cut.
                 None if exit.is_none() => break Ok("the connection dropped".into()),
+                Some(ChannelMsg::Close) | None if says_not_running(&last_err, by_name(cli.as_ref())) => {
+                    break Ok(NO_SERVER.into());
+                }
                 Some(ChannelMsg::Close) | None => {
                     let mut reason = String::from("the remote command ended");
                     if let Some(code) = exit.filter(|c| *c != 0) {
                         reason.push_str(&format!(" with status {code}"));
                     }
-                    if !last_err.is_empty() {
-                        reason.push_str(&format!(": {last_err}"));
+                    if let Some(line) = last_err.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+                        reason.push_str(&format!(": {line}"));
                     }
                     break Ok(reason);
                 }
@@ -3150,7 +3486,10 @@ async fn side_icons(side: &Side) -> (Result<WireCatalog>, bool) {
         Ok(session) => session,
         Err(err) => return (Err(err), true),
     };
-    let read = tab_icons(&session).await;
+    let read = async {
+        let cli = side.commands(&session).await?;
+        tab_icons(&session, cli).await
+    }.await;
     side.came_to(&session, &read);
     let wanting = read.as_ref().is_err_and(timed_out);
     (read, wanting)
@@ -3170,13 +3509,23 @@ mod chat_tests {
         assert!(!missing);
         assert_eq!(said.as_deref(), Some("something broke"));
         assert_eq!(chat_ended(None, ""), (false, None));
+        // PowerShell hands on a 1 for whatever a program ended with.
+        assert!(chat_ended(Some(1), err).0);
+        assert!(!chat_ended(Some(0), err).0);
+        // One for Windows from before it had a bridge there.
+        let err = "12:34:56.789  ERROR  thinkterm > agent chat is not available on this system; terminating\r\n";
+        assert!(chat_ended(Some(1), err).0);
     }
 
     #[test]
     fn the_chat_runs_where_the_proxy_does() {
         assert_eq!(
-            chat_command(Some("/opt/tt/thinkterm"), "", 3),
+            chat_command(Some(&Cli::At("/opt/tt/thinkterm".into())), "", 3),
             "exec '/opt/tt/thinkterm' cli --prefer-mux agent chat --pane 3"
+        );
+        assert_eq!(
+            chat_command(Some(&Cli::Named), "", 3),
+            "thinkterm cli --prefer-mux --no-auto-start agent chat --pane 3"
         );
         assert_eq!(
             chat_command(None, "thinkterm cli --unix-socket /run/me/mux2 proxy", 4),
@@ -3557,7 +3906,7 @@ mod jump_tests {
         }
     }
 
-    fn new_key() -> (russh::keys::PrivateKey, String) {
+    pub(super) fn new_key() -> (russh::keys::PrivateKey, String) {
         let key = russh::keys::PrivateKey::random(
             &mut crate::SysRng(ring::rand::SystemRandom::new()),
             russh::keys::Algorithm::Ed25519,
@@ -3569,7 +3918,7 @@ mod jump_tests {
 
     /// A server on a port of its own for as long as the test runs, taking
     /// every connection that comes.
-    async fn serve<H: russh::server::Handler + Send + 'static>(
+    pub(super) async fn serve<H: russh::server::Handler + Send + 'static>(
         key: russh::keys::PrivateKey,
         handler: impl Fn() -> H + Send + 'static,
     ) -> u16 {
@@ -3763,8 +4112,224 @@ mod upload_tests {
         assert_eq!(upload_name("../"), "file");
         // Whatever the name, the command is one shell word for the script
         // and one for the name.
-        let command = upload_command("it's (1).png", 42);
-        assert!(command.starts_with("/bin/sh -c '") && command.ends_with(r"sh 'it'\''s (1).png' 42"), "{command}");
+        let command = upload_command(None, "it's (1).png", 42, false);
+        assert!(
+            command.starts_with("/bin/sh -c '") && command.ends_with(r"sh 'it'\''s (1).png' 42"),
+            "{command}"
+        );
+        assert_eq!(
+            command,
+            upload_command(Some(&Cli::At("/opt/thinkterm".into())), "it's (1).png", 42, false)
+        );
+        // A Windows computer is given both in words its shells leave alone.
+        assert_eq!(
+            upload_command(Some(&Cli::Named), "a&b.png", 42, false),
+            "thinkterm host upload --name 6126622e706e67 --size 42"
+        );
+        assert_eq!(
+            remove_command(Some(&Cli::Named), r"C:\a b"),
+            "thinkterm host upload-remove 433a5c612062"
+        );
+        assert_eq!(
+            remove_command(None, "/home/user/it's"),
+            r"rm -f -- '/home/user/it'\''s'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_checks_the_draft_and_never_follows_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(UPLOADS);
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("café it's $HOME (1) !.png");
+        let outside = home.path().join("outside");
+        let receipt = |path: &std::path::Path| {
+            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+            hash.update(b"draft");
+            DraftFile::new(path.to_str().unwrap(), hash, false)
+        };
+        let discard = |path| {
+            let result = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(receipt(path).command().unwrap())
+                .env("HOME", home.path())
+                .output().unwrap();
+            result.status.success() && result.stdout == b"thinkterm-discarded\n"
+        };
+        std::fs::write(&outside, b"draft").unwrap();
+        assert!(!discard(&outside));
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(!discard(&path));
+        assert!(path.is_symlink());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        assert!(!discard(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+        std::fs::write(&path, b"draft").unwrap();
+        assert!(discard(&path));
+        assert!(!path.exists());
+        assert!(discard(&path));
+        assert!(outside.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_uploads_do_not_confirm_removal() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(UPLOADS);
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("photo");
+        std::fs::write(&path, b"draft").unwrap();
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(b"draft");
+        let command = DraftFile::new(path.to_str().unwrap(), hash, false)
+            .command()
+            .unwrap();
+        let run = || {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&command)
+                .env("HOME", home.path())
+                .output()
+                .unwrap()
+        };
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A privileged test runner can still search this directory.
+        let result = path.try_exists().is_err().then(run);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(output) = result {
+            assert!(!output.status.success() && output.stdout.is_empty());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"draft");
+        std::fs::rename(&folder, home.path().join("moved")).unwrap();
+        std::fs::write(&folder, b"not a directory").unwrap();
+        let output = run();
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_draft_between_the_last_check_and_move_keeps_the_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(UPLOADS);
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("photo");
+        std::fs::write(&path, b"draft").unwrap();
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(b"draft");
+        let receipt = DraftFile::new(path.to_str().unwrap(), hash, false);
+        let tool = home.path().join("mv");
+        std::fs::write(
+            &tool,
+            concat!(
+                "#!/bin/sh\n",
+                "/bin/mv \"$1\" \"$1.old\" && printf new > \"$1\" && /bin/mv \"$1\" \"$2\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(receipt.command().unwrap())
+            .env("HOME", home.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .output()
+            .unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(folder.join("photo.old")).unwrap(), b"draft");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_replaced_during_the_checksum_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(UPLOADS);
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("file");
+        std::fs::write(&path, b"draft").unwrap();
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(b"draft");
+        let receipt = DraftFile::new(path.to_str().unwrap(), hash, false);
+        let tool = home.path().join("sha256sum");
+        std::fs::write(&tool, format!(
+            "#!/bin/sh\nmv \"$FILE\" \"$FILE.old\" && echo other > \"$FILE\" && echo '{}  -'\n",
+            receipt.digest,
+        )).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |command: &str| std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .env("HOME", home.path())
+            .env("FILE", &path)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .output().unwrap();
+        let command = receipt.command().unwrap();
+        assert!(!run(&command).status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other\n");
+
+        // Exercise the no-procfs branch on Linux too. Model BSD stat's
+        // implicit fstat(stdin) with GNU stat on the inherited descriptor.
+        #[cfg(target_os = "linux")]
+        {
+            let command = command.replace("/proc/self/fd", "/no-proc-here");
+            let stat = home.path().join("stat");
+            std::fs::write(&stat, concat!(
+                "#!/bin/sh\n",
+                "[ \"$1\" = -f ] && [ \"$2\" = '%d:%i' ] || exit 1\n",
+                "exec /usr/bin/stat -L -c '%d:%i' \"${3:-/proc/self/fd/0}\"\n",
+            )).unwrap();
+            std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(&path, b"draft").unwrap();
+            assert!(!run(&command).status.success());
+            assert_eq!(std::fs::read(&path).unwrap(), b"other\n");
+            std::fs::remove_file(&tool).unwrap();
+            std::fs::write(&path, b"draft").unwrap();
+            assert!(run(&command).status.success());
+            assert!(!path.exists());
+            std::fs::write(&path, b"draft").unwrap();
+            std::fs::write(&stat, "#!/bin/sh\nexit 1\n").unwrap();
+            assert!(!run(&command).status.success());
+            assert_eq!(std::fs::read(&path).unwrap(), b"draft");
+        }
+    }
+
+    #[test]
+    fn drafts_never_reuse_an_earlier_uploads_name() {
+        for windows in [false, true] {
+            for name in ["photo.png", &format!("{}.png", "€".repeat(300))] {
+                let first = draft_name(name, windows).unwrap();
+                let second = draft_name(name, windows).unwrap();
+                assert_ne!(first, second);
+                assert_eq!(first, thinkterm_proto::host::clean_name(&first, windows));
+                assert!(first.ends_with(".png"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_parked_draft_keeps_an_identical_later_upload() {
+        let home = tempfile::tempdir().unwrap();
+        let run = |command| std::process::Command::new("/bin/sh")
+            .arg("-c").arg(command).env("HOME", home.path()).output().unwrap();
+        let send = || {
+            let name = draft_name("photo.png", false).unwrap();
+            let command = upload_command(None, &name, 3, true);
+            uploaded_path(&run(format!("printf abc | {command}")).stdout).unwrap()
+        };
+        let path = send();
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(b"abc");
+        let draft = DraftFile::new(&path, hash, false);
+        std::fs::remove_file(path).unwrap();
+        let sent = send();
+        assert!(run(draft.command().unwrap()).status.success());
+        assert_eq!(std::fs::read(sent).unwrap(), b"abc");
     }
 
     #[test]
@@ -3775,6 +4340,60 @@ mod upload_tests {
         );
         assert_eq!(uploaded_path(b"sh: cat: write error\n"), None);
         assert_eq!(uploaded_path(b"thinkterm-upload relative\n"), None);
+        for path in [
+            r"C:\Users\alice\ThinkTerm_Uploads\a (1).png",
+            r"\\server\share\a.png",
+            "D:/up/a.png",
+        ] {
+            assert_eq!(
+                uploaded_path(format!("\r\n\nthinkterm-upload {path}\n").as_bytes()).as_deref(),
+                Some(path)
+            );
+        }
+        for path in [r"C:a.png", r"\a.png", "1:/a.png", ""] {
+            assert_eq!(
+                uploaded_path(format!("thinkterm-upload {path}\n").as_bytes()),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_went_wrong_is_the_last_the_host_said() {
+        assert_eq!(went_wrong("one\n two \n\n").as_deref(), Some("two"));
+        assert_eq!(went_wrong(" \n"), None);
+        // An older ThinkTerm on a Windows computer, by clap's words.
+        let clap = "error: unrecognized subcommand 'host'\n\nUsage: thinkterm [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n";
+        assert_eq!(
+            went_wrong(clap).as_deref(),
+            Some("ThinkTerm on the host is too old for this: update it there")
+        );
+        // The end is what is kept, whole characters of it.
+        let mut kept = String::new();
+        keep_end(&mut kept, "€✓".as_bytes(), 8);
+        keep_end(&mut kept, b"abc", 8);
+        assert_eq!(kept, "✓abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_attachment_is_private_even_with_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        for draft in [true, false] {
+            let command = upload_command(None, "photo.png", 3, draft);
+            let result = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("umask 022; printf abc | {command}"))
+                .env("HOME", home.path())
+                .output().unwrap();
+            assert!(result.status.success());
+            let path = uploaded_path(&result.stdout).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, if draft { 0o600 } else { 0o644 });
+        }
     }
 
     #[cfg(unix)]
@@ -3785,7 +4404,7 @@ mod upload_tests {
         let send = |name: &str, bytes: &[u8], size: u64| {
             let mut child = std::process::Command::new("/bin/sh")
                 .arg("-c")
-                .arg(upload_command(name, size))
+                .arg(upload_command(None, name, size, false))
                 .env("HOME", home.path())
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -3823,7 +4442,11 @@ mod upload_tests {
                 continue;
             }
             let home = tempfile::tempdir().unwrap();
-            let command = upload_command("same.txt", 2).replacen("/bin/sh -c", &format!("{shell} -c"), 1);
+            let command = upload_command(None, "same.txt", 2, false).replacen(
+                "/bin/sh -c",
+                &format!("{shell} -c"),
+                1,
+            );
             let mut children = Vec::new();
             let mut inputs = Vec::new();
             for i in 0..16 {
@@ -3852,6 +4475,681 @@ mod upload_tests {
             let kept = std::fs::read_dir(home.path().join(UPLOADS)).unwrap().count();
             assert_eq!(kept, 16, "{shell}: one file each, nothing else left");
         }
+    }
+}
+
+/// Hosts whose login shell does not read what `sh` does: a Windows computer's,
+/// and fish or tcsh.
+#[cfg(test)]
+mod other_shell_tests {
+    use super::jump_tests::{new_key, serve};
+    use super::*;
+    use russh::server::{Auth as Answer, ChannelOpenHandle, Msg, Session};
+    use russh::ChannelId;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+
+    const NO_SH: &str = "'exec' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n";
+    const NOT_THERE: &str = "'thinkterm' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n";
+    const VERSION: &str = "thinkterm 20261221-010203-0a1b2c3d\r\n";
+
+    /// What a stand-in host does with a command.
+    enum Does {
+        /// Prints this and ends with this status.
+        Says(String, u32),
+        /// Says this on stderr and ends with this status.
+        Fails(String, u32),
+        /// Gives back what it is sent, until it is closed.
+        Echoes,
+        /// Says nothing, and does not end.
+        Hangs,
+        /// Prints this again and again.
+        Repeats(String),
+    }
+
+    fn says(out: &str) -> Does {
+        Does::Says(out.into(), 0)
+    }
+
+    #[derive(Clone)]
+    struct FakeHost {
+        shell: fn(&str) -> Does,
+        /// How many channels it allows at a time.
+        room: usize,
+        ran: Arc<Mutex<Vec<String>>>,
+        open: HashSet<ChannelId>,
+        echoing: HashSet<ChannelId>,
+    }
+
+    impl russh::server::Handler for FakeHost {
+        type Error = anyhow::Error;
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<Answer> {
+            Ok(Answer::Accept)
+        }
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<()> {
+            if self.open.len() >= self.room {
+                reply
+                    .reject(russh::ChannelOpenFailure::ResourceShortage)
+                    .await;
+            } else {
+                self.open.insert(channel.id());
+                reply.accept().await;
+            }
+            Ok(())
+        }
+        async fn channel_close(&mut self, channel: ChannelId, _: &mut Session) -> Result<()> {
+            self.open.remove(&channel);
+            Ok(())
+        }
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            command: &[u8],
+            session: &mut Session,
+        ) -> Result<()> {
+            let command = String::from_utf8_lossy(command).to_string();
+            self.ran.lock().unwrap().push(command.clone());
+            session.channel_success(channel)?;
+            match (self.shell)(&command) {
+                Does::Echoes => {
+                    self.echoing.insert(channel);
+                    return Ok(());
+                }
+                Does::Hangs => return Ok(()),
+                Does::Repeats(out) => {
+                    let handle = session.handle();
+                    tokio::spawn(async move {
+                        while handle.data(channel, out.clone().into_bytes()).await.is_ok() {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    });
+                    return Ok(());
+                }
+                Does::Says(out, status) => {
+                    session.data(channel, out.into_bytes())?;
+                    session.exit_status_request(channel, status)?;
+                }
+                Does::Fails(err, status) => {
+                    session.extended_data(channel, 1, err.into_bytes())?;
+                    session.exit_status_request(channel, status)?;
+                }
+            }
+            session.eof(channel)?;
+            session.close(channel)?;
+            self.open.remove(&channel);
+            Ok(())
+        }
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<()> {
+            if self.echoing.contains(&channel) {
+                session.data(channel, data.to_vec())?;
+            }
+            Ok(())
+        }
+    }
+
+    struct Met {
+        ended: Result<String>,
+        told: Vec<Net>,
+        ran: Vec<String>,
+    }
+
+    impl Met {
+        /// Whether it said it connected, and to a Windows computer.
+        fn windows(&self) -> Option<bool> {
+            self.told.iter().find_map(|net| match net {
+                Net::Connected { windows, .. } => Some(*windows),
+                _ => None,
+            })
+        }
+    }
+
+    /// Connects to a host with `shell`, asks it for `asks` once connected,
+    /// and lets go of it when `enough` of what came back is there.
+    async fn meet(
+        shell: fn(&str) -> Does,
+        room: usize,
+        asks: Vec<Out>,
+        enough: impl Fn(&[Net]) -> bool,
+    ) -> Met {
+        meet_through("", shell, room, asks, enough).await
+    }
+
+    /// The same through a remote command, one set by hand where there is any.
+    async fn meet_through(
+        remote_command: &str,
+        shell: fn(&str) -> Does,
+        room: usize,
+        asks: Vec<Out>,
+        enough: impl Fn(&[Net]) -> bool,
+    ) -> Met {
+        let (key, print) = new_key();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let host = FakeHost {
+            shell,
+            room,
+            ran: Arc::clone(&ran),
+            open: HashSet::new(),
+            echoing: HashSet::new(),
+        };
+        let port = serve(key, move || host.clone()).await;
+        let params = SshParams {
+            request_id: "shell".into(),
+            host: "127.0.0.1".into(),
+            port,
+            user: "test".into(),
+            auth: Auth::Password("test".into()),
+            known_host: Some(print),
+            remote_command: remote_command.into(),
+            keepalive_secs: 0,
+            jump: None,
+            other_addresses: Vec::new(),
+            quic: false,
+            quic_tailnet: false,
+        };
+        let (out, out_rx) = unbounded_channel();
+        let (asks, told) = (RefCell::new(asks), RefCell::new(Vec::new()));
+        let deliver = |net: Net| {
+            if matches!(net, Net::Connected { .. }) {
+                asks.borrow_mut()
+                    .drain(..)
+                    .for_each(|ask| out.send(ask).unwrap());
+            }
+            told.borrow_mut().push(net);
+            if enough(&told.borrow()) {
+                let _ = out.send(Out::Close);
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), run(params, out_rx, &deliver))
+            .await
+            .expect("it ends in time");
+        let ran = ran.lock().unwrap().clone();
+        Met {
+            ended,
+            told: told.into_inner(),
+            ran,
+        }
+    }
+
+    /// cmd on a Windows computer that has ThinkTerm: it knows one plain
+    /// command, and of `sh`'s words not the first.
+    fn windows(command: &str) -> Does {
+        let Some(args) = command.strip_prefix("thinkterm ") else {
+            return Does::Fails(NO_SH.into(), 1);
+        };
+        match args {
+            "--version" => says(VERSION),
+            args if args.ends_with(" proxy") || args.contains(" agent chat ") => Does::Echoes,
+            "host tab-icons" => says("\nthinkterm-tab-icons\n\nthinkterm-tab-icons-end\n"),
+            args if args.starts_with("host upload ") => {
+                let name = thinkterm_proto::host::unword(args.split_whitespace().nth(3).unwrap()).unwrap();
+                let landed = if name.starts_with("tt-") { name.as_str() } else { "a.png" };
+                says(&format!("\nthinkterm-upload C:\\Users\\user\\ThinkTerm_Uploads\\{landed}\n"))
+            }
+            args if args.starts_with("host stats ") => says("@windows\n@t\n@e\n"),
+            _ => Does::Fails("error: unexpected argument\n".into(), 2),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_windows_computer_is_asked_everything_in_plain_words() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "x").unwrap();
+        let asks = vec![
+            Out::Bytes(b"to the server".to_vec(), Default::default()),
+            Out::Upload {
+                draft: false,
+                id: 1,
+                name: "a b.png".into(),
+                path: file.path().display().to_string(),
+            },
+            Out::ChatOpen {
+                pane: 3,
+                generation: 1,
+            },
+            Out::ChatLine {
+                generation: 1,
+                line: "hello".into(),
+            },
+            Out::MonitorOpen {
+                generation: 1,
+                watch: Watch::Stats { interval: 5 },
+            },
+        ];
+        let met = meet(windows, 10, asks, |told| {
+            let seen = |of: fn(&Net) -> bool| told.iter().any(of);
+            seen(|net| matches!(net, Net::Data(data) if data == b"to the server"))
+                && seen(|net| matches!(net, Net::TabIcons(Ok(_))))
+                && seen(|net| matches!(net, Net::Uploaded { .. }))
+                && seen(|net| matches!(net, Net::ChatLine { line, .. } if line == "hello"))
+                && seen(|net| matches!(net, Net::MonitorLines { .. }))
+        })
+        .await;
+        assert_eq!(met.ended.unwrap(), "closed by the client");
+        assert_eq!(
+            met.told
+                .iter()
+                .filter(|net| matches!(net, Net::Connected { windows: true, .. }))
+                .count(),
+            1
+        );
+        assert!(met
+            .told
+            .iter()
+            .any(|net| matches!(net, Net::Uploaded { result: Ok(path), draft: None, .. }
+            if path == r"C:\Users\user\ThinkTerm_Uploads\a.png")));
+        // Asked what it is in `sh`'s words, and then nothing but plain ones.
+        assert_eq!(met.ran[0], cli::ask_login_shell());
+        let mut second = met.ran[1..3].to_vec();
+        second.sort();
+        assert_eq!(second, [cli::ask_sh(), cli::ASK_BY_NAME.to_string()]);
+        let mut rest = met.ran[3..].to_vec();
+        rest.sort();
+        rest.dedup();
+        assert_eq!(
+            rest,
+            [
+                "thinkterm cli --prefer-mux --no-auto-start agent chat --pane 3",
+                "thinkterm cli --prefer-mux --no-auto-start proxy",
+                "thinkterm host stats --interval 5 --samples 12",
+                "thinkterm host tab-icons",
+                "thinkterm host upload --name 6120622e706e67 --size 1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_windows_draft_is_removed_only_by_a_checked_command() {
+        fn updated(command: &str) -> Does {
+            if command.starts_with("thinkterm host upload-remove --if-sha256 ") {
+                says("thinkterm-discarded\r\n")
+            } else {
+                windows(command)
+            }
+        }
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), b"abc").unwrap();
+        for (host, expected) in [(updated as fn(&str) -> Does, true), (windows, false)] {
+            let upload = Out::Upload {
+                id: 3,
+                draft: true,
+                name: "a.png".into(),
+                path: temp.path().display().to_string(),
+            };
+            let sent = meet(host, 10, vec![upload], |told| {
+                told.iter().any(|net| matches!(net, Net::Uploaded { .. }))
+            }).await;
+            let file = sent.told.into_iter().find_map(|net| match net {
+                Net::Uploaded { id: 3, result: Ok(_), draft } => draft,
+                _ => None,
+            }).expect("a completed draft has a receipt");
+            assert!(file.path.starts_with(r"C:\Users\user\ThinkTerm_Uploads\tt-"));
+            assert!(file.path.ends_with("-a.png"));
+            let encoded = word(&file.path);
+            let remove = Out::DiscardDraft { id: 3, file };
+            let removed = meet(host, 10, vec![remove], |told| {
+                told.iter().any(|net| matches!(net, Net::DraftDiscarded { .. }))
+            }).await;
+            assert!(removed.told.iter().any(|net| matches!(net,
+                Net::DraftDiscarded { id: 3, removed } if *removed == expected
+            )));
+            // An old host rejecting the option must never get an unchecked retry.
+            let commands: Vec<_> = removed.ran.iter().filter(|c| c.contains("upload-remove")).collect();
+            assert_eq!(commands, [&format!(
+                "thinkterm host upload-remove --if-sha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad {}",
+                encoded
+            )]);
+        }
+    }
+
+    /// A command set by hand says nothing of the shell it is run by, and a
+    /// file may be called what is more of the command to one of them.
+    #[tokio::test]
+    async fn a_file_s_name_is_quoted_only_for_a_host_that_says_it_is_a_unix() {
+        fn of(command: &str, name: Does) -> Does {
+            match command {
+                "/opt/run proxy" => Does::Echoes,
+                SYSTEM => name,
+                c if c.starts_with("/bin/sh -c 'd=") || c.starts_with("thinkterm host upload ") => {
+                    says("\nthinkterm-upload /home/user/ThinkTerm_Uploads/a\n")
+                }
+                _ => Does::Fails("not that\n".into(), 1),
+            }
+        }
+        let shells: [(fn(&str) -> Does, bool); 4] = [
+            (|command| of(command, says("Welcome\nLinux\n")), true),
+            (|command| of(command, Does::Fails(NO_SH.into(), 1)), false),
+            (|command| of(command, says("MINGW64_NT-10.0-22631\n")), false),
+            (|command| of(command, says("Something OS\n")), false),
+        ];
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "x").unwrap();
+        for (shell, unix) in shells {
+            let upload = |id| Out::Upload {
+                draft: false,
+                id,
+                name: "a&b'.png".into(),
+                path: file.path().display().to_string(),
+            };
+            let uploads = vec![upload(1), upload(2)];
+            let met = meet_through("/opt/run proxy", shell, 10, uploads, |told| {
+                let done = |net: &&Net| matches!(net, Net::Uploaded { result: Ok(_), .. });
+                told.iter().filter(done).count() == 2
+            })
+            .await;
+            assert_eq!(met.ended.unwrap(), "closed by the client");
+            let asked = |command: &&String| *command == SYSTEM;
+            assert_eq!(met.ran.iter().filter(asked).count(), 1, "{:?}", met.ran);
+            let sent: Vec<&String> = met
+                .ran
+                .iter()
+                .filter(|command| command.contains("upload"))
+                .collect();
+            assert_eq!(sent.len(), 2, "{:?}", met.ran);
+            for sent in sent {
+                match unix {
+                    true => assert!(sent.ends_with(r"' sh 'a&b'\''.png' 1"), "{sent}"),
+                    false => assert_eq!(
+                        sent,
+                        "thinkterm host upload --name 612662272e706e67 --size 1"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_proxies_classify_the_host_before_icons_and_status() {
+        fn reply(command: &str, answer: Does) -> Does {
+            match command {
+                "custom proxy" => Does::Echoes,
+                SYSTEM => answer,
+                c if c == "thinkterm host tab-icons" || c.contains("thinkterm-tab-icons") =>
+                    says("\nthinkterm-tab-icons\n\nthinkterm-tab-icons-end\n"),
+                _ => says("@windows\n@t\n@e\n"),
+            }
+        }
+        let hosts: [(fn(&str) -> Does, bool); 3] = [
+            (|c| reply(c, Does::Fails(NO_SH.into(), 1)), false),
+            (|c| reply(c, says("MINGW64_NT-10.0-22631\n")), false),
+            (|c| reply(c, says("Linux\n")), true),
+        ];
+        let query = "one & two";
+        for (host, unix) in hosts {
+            let stats = Watch::Stats { interval: 5 };
+            let processes = Watch::Processes { interval: 5, query: query.into() };
+            let cli = (!unix).then_some(Cli::Named);
+            let expected = [
+                icons::settings_command(cli.as_ref()),
+                stats.command(cli.as_ref()),
+                processes.command(cli.as_ref()),
+            ];
+            let asks = vec![
+                Out::MonitorOpen { generation: 1, watch: stats },
+                Out::MonitorOpen { generation: 2, watch: processes },
+            ];
+            let met = meet_through("custom proxy", host, 10, asks, |told| {
+                told.iter().any(|net| matches!(net, Net::TabIcons(_)))
+                    && told.iter().filter(|net| matches!(net, Net::MonitorEnded { .. })).count() == 2
+            }).await;
+            assert_eq!(met.ended.unwrap(), "closed by the client");
+            assert_eq!(&met.ran[..2], ["custom proxy", SYSTEM]);
+            assert_eq!(met.ran.len(), 5);
+            for command in expected {
+                assert!(met.ran.contains(&command));
+                if !unix {
+                    assert!(command.starts_with("thinkterm host "));
+                    assert!(!command.contains('&'));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_with_room_for_one_question_beside_the_protocol_is_asked_again() {
+        let met = meet(windows, 2, vec![], |told| {
+            told.iter().any(|net| matches!(net, Net::Connected { .. }))
+        })
+        .await;
+        assert_eq!(met.windows(), Some(true), "{:?} {:?}", met.ended, met.ran);
+        assert_eq!(
+            met.ran[..3],
+            [
+                cli::ask_login_shell(),
+                cli::ask_sh(),
+                cli::ASK_BY_NAME.to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_thinkterm_on_a_windows_computer_says_it_is_to_be_updated() {
+        fn older(command: &str) -> Does {
+            match command.starts_with("thinkterm host ") {
+                true => Does::Fails(
+                    "error: unrecognized subcommand 'host'\n\nUsage: thinkterm [COMMAND]\n".into(),
+                    1,
+                ),
+                false => windows(command),
+            }
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // The host rejects the command without reading stdin. Make the file
+        // larger than its receive window so a writer cannot finish on its own.
+        let window = russh::server::Config::default().window_size;
+        file.as_file().set_len(u64::from(window) * 2).unwrap();
+        let asks = vec![
+            Out::Upload {
+                draft: false,
+                id: 1,
+                name: "a".into(),
+                path: file.path().display().to_string(),
+            },
+            Out::MonitorOpen {
+                generation: 1,
+                watch: Watch::Stats { interval: 5 },
+            },
+        ];
+        let met = meet(older, 10, asks, |told| {
+            told.iter().any(|net| matches!(net, Net::Uploaded { .. }))
+                && told
+                    .iter()
+                    .any(|net| matches!(net, Net::MonitorEnded { .. }))
+        })
+        .await;
+        let reasons: Vec<&str> = met
+            .told
+            .iter()
+            .filter_map(|net| match net {
+                Net::Uploaded {
+                    result: Err(reason),
+                    ..
+                }
+                | Net::MonitorEnded { reason, .. } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            ["ThinkTerm on the host is too old for this: update it there"; 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_windows_computer_that_runs_no_server_says_what_to_do_there() {
+        fn no_server(command: &str) -> Does {
+            match command.ends_with(" proxy") {
+                true => Does::Fails(
+                    "ERROR  thinkterm > could not reach the ThinkTerm server: connecting to sock; terminating\r\n".into(),
+                    1,
+                ),
+                false => windows(command),
+            }
+        }
+        let met = meet(no_server, 10, vec![], |_| false).await;
+        assert_eq!(met.ended.unwrap(), NO_SERVER);
+        // Its own words name a path of the person's: they are not passed on.
+        assert!(!met.told.iter().any(|net| matches!(net, Net::Stderr(_))));
+    }
+
+    /// A session with a host of `shell` that goes through memory alone, so
+    /// that nothing but the test's own clock is waited on; and what it ran.
+    async fn in_memory(
+        shell: fn(&str) -> Does,
+    ) -> (client::Handle<HostKeyCheck>, Arc<Mutex<Vec<String>>>) {
+        let (key, print) = new_key();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let host = FakeHost {
+            shell,
+            room: 10,
+            ran: Arc::clone(&ran),
+            open: HashSet::new(),
+            echoing: HashSet::new(),
+        };
+        let config = Arc::new(russh::server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let (near, far) = tokio::io::duplex(64 << 10);
+        tokio::spawn(async move {
+            if let Ok(session) = russh::server::run_stream(config, far, host).await {
+                let _ = session.await;
+            }
+        });
+        let known = HostKeyCheck {
+            known: Some(print),
+            seen: Default::default(),
+        };
+        let mut session = client::connect_stream(Default::default(), near, known)
+            .await
+            .unwrap();
+        assert!(session
+            .authenticate_password("test", "test")
+            .await
+            .unwrap()
+            .success());
+        (session, ran)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_does_not_end_its_answer_is_not_waited_for_nor_taken_for_windows() {
+        fn silent(_: &str) -> Does {
+            Does::Hangs
+        }
+        fn endless(_: &str) -> Does {
+            Does::Repeats("x".repeat(8 << 10))
+        }
+        // Its login shell knows none of the first question, and its `sh`
+        // does not come to an answer.
+        fn slow_sh(command: &str) -> Does {
+            match command.starts_with("sh -c ") {
+                true => Does::Hangs,
+                false if command == cli::ASK_BY_NAME => says(VERSION),
+                false => Does::Fails("fish: Variables cannot be bracketed.\n".into(), 127),
+            }
+        }
+        for (shell, asked, within) in [
+            (silent as fn(&str) -> Does, 1, STEP),
+            (endless, 1, OUTPUT_DEADLINE),
+            (slow_sh, 4, STEP * 2),
+        ] {
+            let (session, ran) = in_memory(shell).await;
+            let since = tokio::time::Instant::now();
+            let err = format!("{:#}", find_cli(&session).await.unwrap_err());
+            assert_eq!(err, "probing for thinkterm timed out");
+            assert!(
+                since.elapsed() <= within + Duration::from_secs(1),
+                "{:?}",
+                since.elapsed()
+            );
+            let ran = ran.lock().unwrap();
+            assert_eq!(ran.len(), asked, "{ran:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_without_thinkterm_says_so_and_a_windows_one_is_not_offered_it() {
+        fn bare_windows(command: &str) -> Does {
+            Does::Fails(
+                if command.starts_with("thinkterm ") {
+                    NOT_THERE
+                } else {
+                    NO_SH
+                }
+                .into(),
+                1,
+            )
+        }
+        fn with_an_sh(command: &str) -> Does {
+            match command.starts_with("thinkterm ") {
+                true => Does::Fails(NOT_THERE.into(), 1),
+                false => says("thinkterm-windows\nthinkterm-missing\n"),
+            }
+        }
+        for shell in [bare_windows, with_an_sh] {
+            let err = format!(
+                "{:#}",
+                meet(shell, 10, vec![], |_| false).await.ended.unwrap_err()
+            );
+            assert_eq!(err, NO_ANSWER);
+        }
+        fn bare(_: &str) -> Does {
+            Does::Says("thinkterm-missing\n".into(), 127)
+        }
+        fn no_shell(_: &str) -> Does {
+            Does::Says("This account is currently not available.\n".into(), 1)
+        }
+        for (shell, asked) in [(bare as fn(&str) -> Does, 1), (no_shell, 3)] {
+            let met = meet(shell, 10, vec![], |_| false).await;
+            let err = format!("{:#}", met.ended.unwrap_err());
+            assert!(err.starts_with("no thinkterm on the host"), "{err}");
+            assert_eq!(met.ran.len(), asked, "{:?}", met.ran);
+        }
+        // What a shell of another kind made of the question is not the reason.
+        fn bare_fish(command: &str) -> Does {
+            match command.starts_with("sh -c ") {
+                true => bare(command),
+                false => Does::Fails("fish: Unknown command\n".into(), 127),
+            }
+        }
+        let met = meet(bare_fish, 10, vec![], |_| false).await;
+        let err = format!("{:#}", met.ended.unwrap_err());
+        assert_eq!(
+            err,
+            "no thinkterm on the host. Install it there, or set the host's remote command"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shell_of_another_kind_with_an_sh_beside_it_runs_the_program_from_its_path() {
+        fn fish(command: &str) -> Does {
+            match command {
+                c if c.starts_with("sh -c ") => says("/home/user/.local/bin/thinkterm\n"),
+                "exec '/home/user/.local/bin/thinkterm' cli --prefer-mux proxy" => Does::Echoes,
+                c if c.starts_with("/bin/sh -c ") => {
+                    says("\nthinkterm-tab-icons\n\nthinkterm-tab-icons-end\n")
+                }
+                _ => Does::Fails(
+                    "fish: Variables cannot be bracketed. In fish, please use {$SHELL}.\n".into(),
+                    127,
+                ),
+            }
+        }
+        let met = meet(fish, 10, vec![], |told| {
+            told.iter().any(|net| matches!(net, Net::TabIcons(Ok(_))))
+        })
+        .await;
+        assert_eq!(met.ended.as_ref().unwrap(), "closed by the client");
+        assert_eq!(met.windows(), Some(false));
     }
 }
 
@@ -4408,6 +5706,11 @@ mod quic_tests {
     /// Where the app's CLI is on the stand-in host.
     const CLI: &str = "/opt/tt/bin/thinkterm";
 
+    /// The CLI there, as the app finds it.
+    fn the_cli() -> Cli {
+        Cli::At(CLI.into())
+    }
+
     /// A stand-in for the host's mux server over QUIC, on this machine's
     /// loopback: it lets the app's key in, and sends back what it reads
     /// -- unless told to say nothing.
@@ -4895,7 +6198,7 @@ mod quic_tests {
 
         fn uploaded(&self, id: u64) -> Option<Result<String, String>> {
             self.0.borrow().iter().find_map(|net| match net {
-                Net::Uploaded { id: done, result } if *done == id => Some(result.clone()),
+                Net::Uploaded { id: done, result, .. } if *done == id => Some(result.clone()),
                 _ => None,
             })
         }
@@ -5505,12 +6808,22 @@ mod quic_tests {
             let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
             let identity = server.admit_client();
             // Just made: ended by itself so soon, it would count against QUIC.
-            let carried = crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap();
+            let carried = crate::quic::dial(identity, server.asked(at), through.clone(), the_cli())
+                .await
+                .unwrap();
             let told = Told::default();
             let deliver = |net| told.tell(net);
             let (out, out_rx) = unbounded_channel();
             let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+            let going = carry(
+                &params,
+                &deliver,
+                out_rx,
+                Carrier::Quic(carried),
+                side,
+                None,
+                Some(the_cli()),
+            );
             tokio::pin!(going);
             out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
@@ -5545,7 +6858,12 @@ mod quic_tests {
             let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
             let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
             let identity = server.admit_client();
-            let dial = tokio::spawn(crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()));
+            let dial = tokio::spawn(crate::quic::dial(
+                identity,
+                server.asked(at),
+                through.clone(),
+                the_cli(),
+            ));
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(!dial.is_finished(), "still under way");
 
@@ -5702,12 +7020,23 @@ mod quic_tests {
                 let through = crate::quic::target(&params).unwrap().through_tailnet(TAILNET_NAME).unwrap();
                 let at = SocketAddr::new(TAILNET_AT.parse().unwrap(), server.at.port());
                 let identity = server.admit_client();
-                let carried = crate::quic::dial(identity, server.asked(at), through.clone(), CLI.into()).await.unwrap();
+                let carried =
+                    crate::quic::dial(identity, server.asked(at), through.clone(), the_cli())
+                        .await
+                        .unwrap();
                 let told = Told::default();
                 let deliver = |net| told.tell(net);
                 let (out, out_rx) = unbounded_channel();
                 let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-                let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+                let going = carry(
+                    &params,
+                    &deliver,
+                    out_rx,
+                    Carrier::Quic(carried),
+                    side,
+                    None,
+                    Some(the_cli()),
+                );
                 tokio::pin!(going);
                 out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
                 assert!(runs_for(going.as_mut(), Duration::from_millis(300)).await.is_none(), "{looked}");
@@ -5786,13 +7115,28 @@ mod quic_tests {
                     redial.dial().await.unwrap()
                 } else {
                     node.restart();
-                    crate::quic::dial(server.admit_client(), server.asked(at), through.clone(), CLI.into()).await.unwrap()
+                    crate::quic::dial(
+                        server.admit_client(),
+                        server.asked(at),
+                        through.clone(),
+                        the_cli(),
+                    )
+                    .await
+                    .unwrap()
                 };
                 let told = Told::default();
                 let deliver = |net| told.tell(net);
                 let (out, out_rx) = unbounded_channel();
                 let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-                let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+                let going = carry(
+                    &params,
+                    &deliver,
+                    out_rx,
+                    Carrier::Quic(carried),
+                    side,
+                    None,
+                    Some(the_cli()),
+                );
                 tokio::pin!(going);
                 out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
                 let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
@@ -5859,13 +7203,19 @@ mod quic_tests {
             let target = crate::quic::target(&params).unwrap();
             change();
             let identity = server.admit_client();
-            let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
+            let carried =
+                crate::quic::dial(identity, server.asked(server.at), target.clone(), the_cli())
+                    .await
+                    .unwrap();
             assert!(!crate::quic::has_ticket(&target), "{n}");
             crate::quic::let_go(&carried);
             // One begun after it keeps what it learns.
             let target = crate::quic::target(&params).unwrap();
             let identity = server.admit_client();
-            let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
+            let carried =
+                crate::quic::dial(identity, server.asked(server.at), target.clone(), the_cli())
+                    .await
+                    .unwrap();
             assert!(crate::quic::has_ticket(&target), "{n}");
             crate::quic::let_go(&carried);
         }
@@ -5875,7 +7225,10 @@ mod quic_tests {
         let target = crate::quic::target(&other).unwrap();
         crate::quic::forget(&params);
         let identity = server.admit_client();
-        let carried = crate::quic::dial(identity, server.asked(server.at), target.clone(), CLI.into()).await.unwrap();
+        let carried =
+            crate::quic::dial(identity, server.asked(server.at), target.clone(), the_cli())
+                .await
+                .unwrap();
         assert!(crate::quic::redial(&target).is_some());
         crate::quic::let_go(&carried);
     }
@@ -5885,7 +7238,9 @@ mod quic_tests {
     async fn carried(server: &MuxServer, at: SocketAddr, port: u16) -> crate::quic::Carried {
         let target = crate::quic::target(&params(port, Some("SHA256:test".into()))).unwrap();
         let identity = server.admit_client();
-        crate::quic::dial(identity, server.asked(at), target, CLI.into()).await.unwrap()
+        crate::quic::dial(identity, server.asked(at), target, the_cli())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -5913,7 +7268,15 @@ mod quic_tests {
             let deliver = |net| told.tell(net);
             let params = params(port, None);
             let (out, out_rx) = unbounded_channel();
-            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), refused(), None, Some(CLI.into()));
+            let going = carry(
+                &params,
+                &deliver,
+                out_rx,
+                Carrier::Quic(carried),
+                refused(),
+                None,
+                Some(the_cli()),
+            );
             tokio::pin!(going);
             out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
@@ -5944,7 +7307,15 @@ mod quic_tests {
         let params = params(port, None);
         let (out, out_rx) = unbounded_channel();
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        let going = carry(
+            &params,
+            &deliver,
+            out_rx,
+            Carrier::Quic(carried),
+            side,
+            None,
+            Some(the_cli()),
+        );
         tokio::pin!(going);
         out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
         out.send(Out::Close).unwrap();
@@ -5972,7 +7343,15 @@ mod quic_tests {
         let params = params(port, None);
         let (out, out_rx) = unbounded_channel();
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        let going = carry(
+            &params,
+            &deliver,
+            out_rx,
+            Carrier::Quic(carried),
+            side,
+            None,
+            Some(the_cli()),
+        );
         tokio::pin!(going);
         out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
         out.send(Out::Close).unwrap();
@@ -6006,7 +7385,15 @@ mod quic_tests {
             let params = params(port, None);
             let (out, out_rx) = unbounded_channel();
             let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+            let going = carry(
+                &params,
+                &deliver,
+                out_rx,
+                Carrier::Quic(carried),
+                side,
+                None,
+                Some(the_cli()),
+            );
             tokio::pin!(going);
             let ping = a_ping();
             out.send(Out::Bytes(ping.clone(), Default::default())).unwrap();
@@ -6038,7 +7425,15 @@ mod quic_tests {
         let params = params(port, None);
         let (out, out_rx) = unbounded_channel();
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        let going = carry(
+            &params,
+            &deliver,
+            out_rx,
+            Carrier::Quic(carried),
+            side,
+            None,
+            Some(the_cli()),
+        );
         tokio::pin!(going);
         let ping = a_ping();
         out.send(Out::Bytes(ping.clone(), Default::default())).unwrap();
@@ -6067,7 +7462,15 @@ mod quic_tests {
         let params = params(port, None);
         let (out, out_rx) = unbounded_channel();
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        let going = carry(
+            &params,
+            &deliver,
+            out_rx,
+            Carrier::Quic(carried),
+            side,
+            None,
+            Some(the_cli()),
+        );
         tokio::pin!(going);
         // Four times the most a stream may have in flight unread.
         for _ in 0..256 {
@@ -6098,7 +7501,15 @@ mod quic_tests {
         let params = params(port, None);
         let (out, out_rx) = unbounded_channel();
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        let going = carry(
+            &params,
+            &deliver,
+            out_rx,
+            Carrier::Quic(carried),
+            side,
+            None,
+            Some(the_cli()),
+        );
         tokio::pin!(going);
         for _ in 0..256 {
             out.send(Out::Bytes(vec![0; 64 * 1024], Default::default())).unwrap();
@@ -6121,7 +7532,15 @@ mod quic_tests {
         let params = params(port, None);
         let (out, out_rx) = unbounded_channel();
         let side = SideStart::Failed(anyhow!("ssh transport: Connection refused"));
-        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        let going = carry(
+            &params,
+            &deliver,
+            out_rx,
+            Carrier::Quic(carried),
+            side,
+            None,
+            Some(the_cli()),
+        );
         tokio::pin!(going);
         out.send(Out::Bytes(b"hello".to_vec(), Default::default())).unwrap();
         let early = until(going.as_mut(), Duration::from_secs(5), || told.data() == b"hello").await;
@@ -6185,7 +7604,15 @@ mod quic_tests {
             let params = params(port, None);
             let (out, out_rx) = unbounded_channel();
             let side = SideStart::Failed(anyhow!("{said}"));
-            let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+            let going = carry(
+                &params,
+                &deliver,
+                out_rx,
+                Carrier::Quic(carried),
+                side,
+                None,
+                Some(the_cli()),
+            );
             tokio::pin!(going);
             // Asked for at once: too soon after the sign-in that failed, or
             // one that would fail again.
@@ -6193,7 +7620,7 @@ mod quic_tests {
             assert!(early.is_none(), "{early:?}");
             let why = told.icons().unwrap().unwrap_err();
             assert!(why.contains("the SSH session beside QUIC") && why.contains(said), "{why}");
-            out.send(Out::Upload { id: 7, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() }).unwrap();
+            out.send(Out::Upload { draft: false, id: 7, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() }).unwrap();
             let early = until(going.as_mut(), Duration::from_secs(5), || told.uploaded(7).is_some()).await;
             assert!(early.is_none(), "{early:?}");
             let why = told.uploaded(7).unwrap().unwrap_err();
@@ -6490,7 +7917,7 @@ R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
         assert!(early.is_none(), "{early:?}");
         // All of the file goes; the host says nothing of it.
         let name = "notes.txt".to_string();
-        out.send(Out::Upload { id: 7, name, path: path.to_string_lossy().into() }).unwrap();
+        out.send(Out::Upload { draft: false, id: 7, name, path: path.to_string_lossy().into() }).unwrap();
         let all = Some((size as u64, size as u64));
         let early = until(going.as_mut(), Duration::from_secs(5), || told.upload_sent(7) == all).await;
         assert!(early.is_none(), "{early:?}");
@@ -6549,7 +7976,11 @@ R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
         out.send(Out::ChatOpen { pane: 1, generation: 1 }).unwrap();
         out.send(Out::ChatLine { generation: 1, line: "{}".into() }).unwrap();
         let watch = "hold the server status".to_string();
-        out.send(Out::MonitorOpen { generation: 7, kind: SampleKind::Stats, command: watch }).unwrap();
+        out.send(Out::MonitorOpen {
+            generation: 7,
+            watch: Watch::Command(watch),
+        })
+        .unwrap();
         let early = until(going.as_mut(), Duration::from_secs(6), || {
             told.chat_lines(1) == 1 && told.monitor_opened(7) == 1
         })
@@ -6655,9 +8086,17 @@ R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
             tokio::time::sleep(Duration::from_secs(60)).await;
             Err::<SignedIn, _>(anyhow!("never"))
         }));
-        let going = carry(&params, &deliver, out_rx, Carrier::Quic(carried), side, None, Some(CLI.into()));
+        let going = carry(
+            &params,
+            &deliver,
+            out_rx,
+            Carrier::Quic(carried),
+            side,
+            None,
+            Some(the_cli()),
+        );
         tokio::pin!(going);
-        out.send(Out::Upload { id: 7, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() }).unwrap();
+        out.send(Out::Upload { draft: false, id: 7, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() }).unwrap();
         assert!(runs_for(going.as_mut(), Duration::from_millis(300)).await.is_none());
         assert_eq!(told.uploaded(7), None, "waiting for the session");
         out.send(Out::CancelUpload(7)).unwrap();

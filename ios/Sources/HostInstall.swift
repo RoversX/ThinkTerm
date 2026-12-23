@@ -72,6 +72,7 @@ struct HostInstall: Decodable, Equatable {
             case "dev": return tr("install.why.dev")
             case "remote_command": return tr("install.why.remote")
             case "refused": return tr("install.why.refused")
+            case "windows": return tr("install.why.windows")
             case "lookup": return tr("install.why.lookup")
             case "installer": return tr("install.why.installer")
             default: return tr("install.why.error")

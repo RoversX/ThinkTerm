@@ -64,6 +64,7 @@ data class HostInstall(
                 "dev" -> tr("install.why.dev")
                 "remote_command" -> tr("install.why.remote")
                 "refused" -> tr("install.why.refused")
+                "windows" -> tr("install.why.windows")
                 "lookup" -> tr("install.why.lookup")
                 "installer" -> tr("install.why.installer")
                 else -> tr("install.why.error")

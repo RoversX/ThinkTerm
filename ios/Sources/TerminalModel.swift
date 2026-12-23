@@ -601,7 +601,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if draftsOf != host.id {
             chatDrafts = [:]
             chatDraft = ChatDraft()
-            for files in draftFiles.values { for file in files { chatDetach(file) } }
+            for files in draftFiles.values { for file in files { chatDetach(file, discard: false) } }
             draftFiles.removeAll()
             draftsOf = host.id
         }
@@ -1108,10 +1108,16 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             try? FileManager.default.removeItem(at: uploads[index].file.deletingLastPathComponent())
             if status.error.isEmpty {
                 uploads[index].path = status.path
-                inputView?.lineDisturbed()
-                // Into the pane it was started from, not whichever has
-                // the focus now.
-                core.pasteUpload(id: uploads[index].id, text: status.paste)
+                if status.paste.isEmpty {
+                    // The file is there all the same.
+                    core.uploadUnpasted(id: uploads[index].id)
+                    note(tr("upload.untyped", status.path))
+                } else {
+                    inputView?.lineDisturbed()
+                    // Into the pane it was started from, not whichever has
+                    // the focus now.
+                    core.pasteUpload(id: uploads[index].id, text: status.paste)
+                }
             } else {
                 uploads[index].error = status.error
             }
@@ -1270,6 +1276,19 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             )
             DispatchQueue.main.async {
                 if self.chatWith?.pane == shown.pane, self.chatFeed.chat?.binding == shown.binding { self.keepShown(file) }
+            }
+        case "draft_cleanup_failed":
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.chatWith != nil else {
+                    self.note(tr("chat.cleanup_failed"))
+                    return
+                }
+                let id = UUID()
+                self.chatFeed.cleanupWarning = id
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    if self?.chatFeed.cleanupWarning == id { self?.chatFeed.cleanupWarning = nil }
+                }
             }
         case "chat_submission":
             guard let receipt = ViewJSON.decode(ChatSubmissionReceipt.self, value) else { return }
@@ -1676,6 +1695,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// only when the chat changes.
     final class ChatFeed: ObservableObject {
         @Published fileprivate(set) var with: ChatTarget?
+        @Published fileprivate(set) var cleanupWarning: UUID?
         @Published fileprivate(set) var snapshot: ChatPublication<ChatState>? {
             didSet { noteTasks() }
         }
@@ -1917,12 +1937,13 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             if !ready.isEmpty { draftFiles[key] = ready }
             chatFiles.removeAll { $0.path != nil }
         }
-        for file in chatFiles { chatDetach(file) }
+        for file in chatFiles { chatDetach(file, discard: false) }
     }
 
     /// A receipt can go missing after the person has switched chats.
     private func markFilesMaybeSent(_ ids: Set<UInt64>, draftKey: String?) {
         guard !ids.isEmpty else { return }
+        for id in ids { core.finishChatUpload(id: id, discard: false) }
         func mark(_ files: inout [ChatFile]) {
             for index in files.indices where ids.contains(files[index].id) {
                 files[index].maybeSent = true
@@ -2004,8 +2025,16 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     /// Take a picked file off what goes next; one still on its way is
     /// given up.
-    func chatDetach(_ file: ChatFile) {
-        if file.path == nil && file.error == nil { core.cancelUpload(id: file.id) }
+    func chatDetach(_ file: ChatFile, discard: Bool = true) {
+        // A disappearing chip may refer to a file already sent or parked.
+        if discard {
+            guard pendingChatSubmission == nil,
+                  let current = chatFiles.first(where: { $0.id == file.id }) else { return }
+            core.finishChatUpload(id: file.id, discard: !current.maybeSent)
+        } else {
+            if file.path == nil && file.error == nil { core.cancelUpload(id: file.id) }
+            core.finishChatUpload(id: file.id, discard: false)
+        }
         chatFiles.removeAll { $0.id == file.id }
         try? FileManager.default.removeItem(at: file.file.deletingLastPathComponent())
     }
@@ -2020,7 +2049,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             return
         }
         let id = core.uploadBegin()
-        core.uploadFile(id: id, name: file.name, path: file.file.path)
+        core.uploadChatFile(id: id, name: file.name, path: file.file.path)
         var again = ChatFile(id: id, name: file.name, image: file.image, size: file.size, preview: file.preview, file: file.file)
         again.sent = 0
         if let at = chatFiles.firstIndex(where: { $0.id == file.id }) {
@@ -2050,7 +2079,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     private func startChatFile(id: UInt64, name: String, image: Bool, file: URL) {
-        core.uploadFile(id: id, name: file.lastPathComponent, path: file.path)
+        core.uploadChatFile(id: id, name: file.lastPathComponent, path: file.path)
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0
         let preview = image ? UIImage(contentsOfFile: file.path)?.preparingThumbnail(of: CGSize(width: 240, height: 240)) : nil
         chatFiles.append(ChatFile(id: id, name: file.lastPathComponent, image: image, size: size, preview: preview, file: file))
@@ -2100,6 +2129,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }) { [weak self] in
             guard let self else { return }
             for file in ready {
+                self.core.finishChatUpload(id: file.id, discard: false)
                 if file.image, let path = file.path { self.chatPictures[path] = file.file }
                 else { try? FileManager.default.removeItem(at: file.file.deletingLastPathComponent()) }
             }

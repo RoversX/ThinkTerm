@@ -19,6 +19,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
+use thinkterm_proto::host::{says_windows, system, through_sh, System, SYSTEM, WINDOWS_VERSION};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
@@ -168,8 +169,13 @@ const GUI_PROBE: &str = "if command -v thinkterm-gui >/dev/null 2>&1 \
 
 /// A command whose input is cut: the input of ours stays open until it has
 /// finished, and it must not wait on it.
-fn without_input(command: &str) -> String {
+fn input_cut(command: &str) -> String {
     format!("{{ {command}; }} </dev/null")
+}
+
+/// `input_cut`, run by `sh`, whatever the login shell is.
+fn without_input(command: &str) -> String {
+    through_sh(&input_cut(command))
 }
 
 /// The oldest glibc the Linux release binaries of `variant` load on.
@@ -749,6 +755,8 @@ pub enum Why {
     RemoteCommand,
     /// The host cannot run a release binary.
     Refused,
+    /// The host is a Windows computer, which has an installer of its own.
+    Windows,
     /// The release could not be looked up.
     Lookup,
     /// The installer failed on the host.
@@ -804,6 +812,18 @@ async fn release_for(web: &impl Web, version: &str, source: Source, say: &dyn Fn
     }
 }
 
+/// Whether `host` is a Windows computer, by its own word.
+async fn is_windows(host: &impl Host) -> bool {
+    match host.capture(SYSTEM).await.as_deref().map(system) {
+        Ok(System::Windows) => true,
+        Ok(System::Unknown) => host
+            .capture(WINDOWS_VERSION)
+            .await
+            .is_ok_and(|said| says_windows(&said)),
+        _ => false,
+    }
+}
+
 /// Install ThinkTerm on the host, or bring its own to the app's release,
 /// as the desktop does: asked first, the host checked, the release looked
 /// up, the installer run there, then for an update the running server
@@ -823,6 +843,13 @@ pub(crate) async fn run<H: Host>(
     };
     let host_name = job.host.as_str();
     let version = job.version.as_str();
+    let on_windows = || {
+        say(format!(
+            "{host_name} answers as a Windows computer does. ThinkTerm is installed and updated there with its own \
+             installer, not from here."
+        ));
+        Done::Unavailable(Why::Windows)
+    };
 
     if job.update && job.remote_command {
         say(format!(
@@ -854,6 +881,9 @@ pub(crate) async fn run<H: Host>(
             }
         };
         tell(Event::Step(Step::Probing));
+        if is_windows(&reached).await {
+            return on_windows();
+        }
         let manifest = reached.capture(&without_input(VARIANT_READ)).await.unwrap_or_default();
         let host_probe = reached.capture(&without_input(HOST_PROBE)).await.unwrap_or_default();
         let gui_probe = reached.capture(&without_input(GUI_PROBE)).await.unwrap_or_default();
@@ -908,6 +938,9 @@ pub(crate) async fn run<H: Host>(
                 }
             };
             tell(Event::Step(Step::Probing));
+            if is_windows(&reached).await {
+                return on_windows();
+            }
             let probe = reached.capture(&without_input(HOST_PROBE)).await.unwrap_or_default();
             if let Some(reason) = release_refusal(&probe, variant) {
                 say(format!(
@@ -1021,7 +1054,9 @@ async fn install<H: Host>(
         "No verified online installer available; sending the bundled installer over SSH...".into()
     });
     let (command, payload) = payload_for_script(variant, release, &script, source)?;
-    let status = host.relay(&command, payload, &mut |line| say(line)).await?;
+    let status = host
+        .relay(&through_sh(&command), payload, &mut |line| say(line))
+        .await?;
     Ok(status == Some(0))
 }
 
@@ -1127,6 +1162,7 @@ impl Sheet {
             Why::Dev => "dev",
             Why::RemoteCommand => "remote_command",
             Why::Refused => "refused",
+            Why::Windows => "windows",
             Why::Lookup => "lookup",
             Why::Installer => "installer",
             Why::Error => "error",
@@ -1378,11 +1414,11 @@ mod tests {
         let release = release();
         let (payload_command, _) = payload_for_script("server", &release, "x", Source::Mirror("ghfast.top")).unwrap();
         for command in [
-            without_input(HOST_PROBE),
-            without_input(VARIANT_READ),
-            without_input(GUI_PROBE),
-            without_input(STOP_COMMAND),
-            without_input(TAKEOVER_COMMAND),
+            input_cut(HOST_PROBE),
+            input_cut(VARIANT_READ),
+            input_cut(GUI_PROBE),
+            input_cut(STOP_COMMAND),
+            input_cut(TAKEOVER_COMMAND),
             install_command("server", "9.9.9", Source::Mirror("ghfast.top")),
             payload_command,
         ] {
@@ -1658,6 +1694,7 @@ mod tests {
     /// asked, and runs nothing.
     struct FakeHost {
         probe: &'static str,
+        windows: &'static str,
         manifest: &'static str,
         gui: &'static str,
         /// How the installer, each takeover and the stop exit, in turn.
@@ -1669,6 +1706,7 @@ mod tests {
         fn new(exits: &[Option<u32>]) -> Self {
             Self {
                 probe: "Linux\nx86_64\nglibc 2.35\n",
+                windows: "",
                 manifest: "",
                 gui: "",
                 exits: RefCell::new(exits.iter().rev().copied().collect()),
@@ -1680,7 +1718,9 @@ mod tests {
     impl Host for &FakeHost {
         async fn capture(&self, command: &str) -> Result<String> {
             self.ran.borrow_mut().push(command.into());
-            Ok(if command.contains("uname") {
+            Ok(if command == WINDOWS_VERSION {
+                self.windows
+            } else if command.contains("uname") {
                 self.probe
             } else if command.contains("install-manifest") {
                 self.manifest
@@ -1766,8 +1806,15 @@ mod tests {
         // Asked before anything, as the server variant.
         assert_eq!(run.events[0], Event::Ask { variant: "server", package: Package::Absent });
         let ran = host.ran.borrow();
-        assert!(ran[0].contains("uname"), "the host checked: {ran:?}");
-        assert!(ran[1].contains("--server --version 9.9.9 --release-info"), "{}", ran[1]);
+        assert!(
+            ran[0] == SYSTEM && ran[1].contains("uname -m"),
+            "the host checked: {ran:?}"
+        );
+        assert!(
+            ran[2].contains("--server --version 9.9.9 --release-info"),
+            "{}",
+            ran[2]
+        );
         assert!(run.lines().contains("from the host"));
         assert!(run.lines().ends_with("Installed; connecting."), "{}", run.lines());
     }
@@ -1813,6 +1860,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_windows_computer_is_left_to_its_own_installer() {
+        let web = api_web("9.9.9", &["thinkterm-server-9.9.9-linux-x86_64.tar.gz"]);
+        for (system, asked) in [
+            ("", &[SYSTEM, WINDOWS_VERSION][..]),
+            ("\r\n", &[SYSTEM, WINDOWS_VERSION]),
+            ("MINGW64_NT-10.0-22631\n", &[SYSTEM]),
+            ("CYGWIN_NT-10.0-22631\n", &[SYSTEM]),
+        ] {
+            for update in [false, true] {
+                let mut host = FakeHost::new(&[]);
+                (host.probe, host.windows) =
+                    (system, "\r\nMicrosoft Windows [Version 10.0.22631.1]\r\n");
+                let run = run_job(job(update, "9.9.9"), &web, Some(&host), vec![GO]).await;
+                assert_eq!(run.done, Done::Unavailable(Why::Windows), "{system:?}");
+                assert_eq!(
+                    *host.ran.borrow(),
+                    asked,
+                    "nothing else is asked of it, or left there"
+                );
+                assert!(run.lines().contains("Windows"), "{}", run.lines());
+            }
+        }
+        // A host of another kind is asked on, whatever its login prints, and
+        // one that gives no name at all.
+        for (system, asked) in [
+            ("Welcome to SRV_NT01\nLinux\nx86_64\nglibc 2.35\n", 1),
+            ("", 2),
+        ] {
+            let mut host = FakeHost::new(&[Some(0), Some(0)]);
+            host.probe = system;
+            let run = run_job(job(true, "9.9.9"), &web, Some(&host), vec![GO]).await;
+            assert_ne!(run.done, Done::Unavailable(Why::Windows));
+            assert!(host.ran.borrow().len() > asked, "{system:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_update_says_what_it_installs_and_hands_the_sessions_over() {
         let web = api_web("9.9.9", &["thinkterm-9.9.9-linux-x86_64.tar.gz", "thinkterm-server-9.9.9-linux-x86_64.tar.gz"]);
         let mut host = FakeHost::new(&[Some(0), Some(0)]);
@@ -1854,7 +1938,11 @@ mod tests {
         .await;
         assert_eq!(run.done, Done::Restarted);
         assert!(!host.ran.borrow().iter().any(|c| c.contains("--takeover")));
-        assert!(host.ran.borrow()[3].contains("--mirror direct"), "{:?}", host.ran.borrow());
+        assert!(
+            host.ran.borrow()[4].contains("--mirror direct"),
+            "{:?}",
+            host.ran.borrow()
+        );
         assert!(run.lines().contains("No running mux server was found"));
     }
 
@@ -1876,7 +1964,11 @@ mod tests {
         let host = FakeHost::new(&[Some(0)]);
         let run = run_job(job(false, "9.9.9.1"), &web, Some(&host), vec![GO]).await;
         assert_eq!(run.done, Done::Installed);
-        assert!(host.ran.borrow()[1].contains("--version 9.9.9 "), "{:?}", host.ran.borrow());
+        assert!(
+            host.ran.borrow()[2].contains("--version 9.9.9 "),
+            "{:?}",
+            host.ran.borrow()
+        );
         // A fix with no release of its own at all, likewise.
         let base = api_web("9.9.9", &["thinkterm-server-9.9.9-linux-x86_64.tar.gz"]);
         let host = FakeHost::new(&[Some(0)]);
@@ -1935,8 +2027,11 @@ mod tests {
         let done = run(job(false, "9.9.9"), &web, async { Ok::<_, anyhow::Error>(&host) }, &mut rx, &tell).await;
         assert_eq!(done, Done::Declined);
         let ran = host.ran.borrow();
-        assert_eq!(ran.len(), 1, "probed, nothing run after: {ran:?}");
-        assert!(ran[0].contains("uname"));
+        assert_eq!(
+            *ran,
+            [SYSTEM.to_string(), without_input(HOST_PROBE)],
+            "probed, nothing run after"
+        );
         // The sheet gone (its sender dropped) is a no too.
         let host = FakeHost::new(&[]);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1951,7 +2046,7 @@ mod tests {
         };
         let done = run(job(false, "9.9.9"), &web, async { Ok::<_, anyhow::Error>(&host) }, &mut rx, &tell).await;
         assert_eq!(done, Done::Declined);
-        assert_eq!(host.ran.borrow().len(), 1);
+        assert_eq!(host.ran.borrow().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

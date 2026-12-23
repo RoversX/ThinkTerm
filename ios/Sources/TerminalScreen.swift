@@ -2424,6 +2424,18 @@ struct ConnectionCard: View {
         if r.contains("timed out") || r.contains("connection refused") || r.contains("unreachable") || r.contains("no route") {
             return tr("hint.unreachable")
         }
+        // A host nothing can be installed on from here, as a Windows
+        // computer: what to do there is said, before the lines for one with
+        // no ThinkTerm and with another version.
+        if r.contains("no thinkterm answers") {
+            return tr("hint.noanswer")
+        }
+        if r.contains("no session server is running") {
+            return tr("hint.noserver")
+        }
+        if r.contains("is an older version") {
+            return tr("hint.updatethere")
+        }
         if r.contains("not found") || r.contains("exit 127") || r.contains("no such file") || r.contains("no thinkterm") {
             return tr("hint.notfound")
         }

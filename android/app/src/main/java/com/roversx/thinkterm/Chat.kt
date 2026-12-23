@@ -1345,6 +1345,20 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
                 ChatField(chat, target, model, backdrop, dark, out, onSend = { follow = true })
             }
         }
+        // Keep this above the composer even when the editor is expanded.
+        if (model.chatCleanupWarning) {
+            Text(
+                tr("chat.cleanup_failed"),
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                textAlign = TextAlign.Center,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = with(density) { headerPx.toDp() }, start = 12.dp, end = 12.dp)
+                    .background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(18.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
     }
 }
 
@@ -2829,7 +2843,8 @@ private fun FileSheet(path: String, model: TerminalModel, dark: Boolean, onDismi
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        file?.name ?: path.trimEnd('/').substringAfterLast('/'),
+                        // One of a Windows computer's may have no slash.
+                        file?.name ?: path.trimEnd('/').substringAfterLast(if ('/' in path) '/' else '\\'),
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = ink,
@@ -3379,7 +3394,7 @@ private fun ChatField(chat: ChatView?, target: TerminalModel.ChatTarget, model: 
                 Box(Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp)) { PickedFiles(picked, model, dark) }
             }
             // Came back with no word whether it arrived: may be there.
-            if (maybeSent?.let { text.contains(it) } == true) {
+            if (files.any { it.maybeSent } || maybeSent?.let { text.contains(it) } == true) {
                 Text(
                     tr("chat.maybe_sent"),
                     fontSize = 12.sp,
@@ -4140,7 +4155,7 @@ private fun PickedFiles(files: List<TerminalModel.ChatFile>, model: TerminalMode
                         .size(22.dp)
                         .clip(CircleShape)
                         .background(if (dark) Color(0xFF48484A) else Color(0xFFC7C7CC))
-                        .clickable(role = Role.Button) { model.chatDetach(file) }
+                        .clickable(enabled = !model.chatSubmitting, role = Role.Button) { model.chatDetach(file) }
                         .semantics { contentDescription = remove },
                     contentAlignment = Alignment.Center,
                 ) {

@@ -7,32 +7,30 @@
 //! restyled and imported ones live in its desktop's settings, which the
 //! network thread reads over the connection's own ssh session (`ssh`), as
 //! a page gets them from its server. The commands it runs and what they
-//! print are here.
+//! print are here: scripts, or on a Windows computer `thinkterm host ...`,
+//! which prints the same.
 
+use crate::cli::Cli;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use thinkterm_proto::host::{TAB_ICONS, TAB_ICONS_END, TAB_ICON_SVG_LIMIT};
 use thinkterm_tab_icons::{Catalog, GlyphKey, TabIconSettings, WireCard, WireCatalog};
 
 /// The largest glyph a shell may ask for, in pixels.
 pub const MAX_SIZE: u32 = 512;
 
-/// The line the commands' answer starts with, on a line of its own:
-/// whatever a login profile says comes before it.
-const MARKER: &[u8] = b"thinkterm-tab-icons\n";
-/// The line it ends with: whatever the shell says on its way out comes
-/// after, and an answer cut short has none.
-const END: &[u8] = b"thinkterm-tab-icons-end\n";
-
 /// The most of a settings file read; one larger does not parse, and is no
 /// settings.
 pub const SETTINGS_LIMIT: usize = 4 << 20;
-/// The largest imported glyph the desktop keeps, and a page is sent.
-const SVG_LIMIT: usize = 256 * 1024;
+
+/// How many glyphs one command names: Windows' cmd takes a line of 8191
+/// characters at most.
+pub const SVGS_AT_ONCE: usize = 100;
 
 /// The most `svgs_command` may print for `count` glyphs.
 pub fn svgs_limit(count: usize) -> usize {
-    count * (SVG_LIMIT + 128) + 1024
+    count * (TAB_ICON_SVG_LIMIT + 128) + 1024
 }
 
 /// The built-in cards, as a page receives them.
@@ -43,32 +41,44 @@ pub fn catalog() -> WireCatalog {
 /// Prints the desktop's settings file, where the desktop keeps it under
 /// the login's home (`config::native_settings_path`), or nothing on a
 /// machine without one. `/bin/sh` runs it, whatever the login shell is.
-pub fn settings_command() -> String {
+/// Before it comes a line of its own, whatever a login profile says before
+/// that; and one after, which an answer cut short has not.
+pub fn settings_command(cli: Option<&Cli>) -> String {
+    if let Some(cli @ Cli::Named) = cli {
+        return cli.run("host tab-icons");
+    }
     format!(
-        r#"/bin/sh -c 'printf "\nthinkterm-tab-icons\n"; f="$HOME/.config/thinkterm/settings.json"; [ -f "$f" ] && head -c {SETTINGS_LIMIT} "$f"; printf "\nthinkterm-tab-icons-end\n"; exit 0'"#
+        r#"/bin/sh -c 'printf "\n{TAB_ICONS}\n"; f="$HOME/.config/thinkterm/settings.json"; [ -f "$f" ] && head -c {SETTINGS_LIMIT} "$f"; printf "\n{TAB_ICONS_END}\n"; exit 0'"#
     )
 }
 
 /// Prints the imported glyphs `hashes` names, each as a line with its hash
 /// and length and then the file as it is (a gzipped `.svgz` has NULs in
 /// it). One gone, or larger than the desktop keeps, is left out.
-pub fn svgs_command(hashes: &[String]) -> String {
+pub fn svgs_command(cli: Option<&Cli>, hashes: &[String]) -> String {
     // Hashes are hex (`is_svg_id`): nothing in them for a shell to read.
     let names = hashes.join(" ");
+    if let Some(cli @ Cli::Named) = cli {
+        return cli.run(&format!("host tab-icon-files {names}"));
+    }
     format!(
-        r#"/bin/sh -c 'printf "\nthinkterm-tab-icons\n"; cd "$HOME/.config/thinkterm/tab-icons" 2>/dev/null && for h in {names}; do [ -f "$h.svg" ] || continue; n=$(wc -c < "$h.svg" | tr -d " "); [ "$n" -le {SVG_LIMIT} ] || continue; printf "%s %s\n" "$h" "$n"; head -c "$n" "$h.svg"; done; printf "thinkterm-tab-icons-end\n"; exit 0'"#
+        r#"/bin/sh -c 'printf "\n{TAB_ICONS}\n"; cd "$HOME/.config/thinkterm/tab-icons" 2>/dev/null && for h in {names}; do [ -f "$h.svg" ] || continue; n=$(wc -c < "$h.svg" | tr -d " "); [ "$n" -le {TAB_ICON_SVG_LIMIT} ] || continue; printf "%s %s\n" "$h" "$n"; head -c "$n" "$h.svg"; done; printf "{TAB_ICONS_END}\n"; exit 0'"#
     )
 }
 
-/// What follows the marker in a command's output; None if it never came
-/// (no `/bin/sh` ran it). The commands print a newline first, so the
-/// marker starts a line whatever a profile printed before it.
+/// What follows the first line of a command's output; None if it never came
+/// (nothing ran it). The commands print a newline first, so it is a line of
+/// its own whatever a profile printed before it.
 fn payload(out: &[u8]) -> Option<&[u8]> {
+    let marker = format!("{TAB_ICONS}\n").into_bytes();
     let mut from = 0;
     loop {
-        let at = from + out[from..].windows(MARKER.len()).position(|w| w == MARKER)?;
+        let at = from
+            + out[from..]
+                .windows(marker.len())
+                .position(|w| w == marker)?;
         if at == 0 || out[at - 1] == b'\n' {
-            return Some(&out[at + MARKER.len()..]);
+            return Some(&out[at + marker.len()..]);
         }
         from = at + 1;
     }
@@ -86,8 +96,8 @@ pub fn desktop_cards(out: &[u8]) -> Option<Catalog> {
     }
     let text = payload(out)?;
     // Up to the end line: an answer without one was cut short.
-    let end = [&b"\n"[..], END].concat();
-    let file = &text[..text.windows(end.len()).rposition(|w| w == end.as_slice())?];
+    let end = format!("\n{TAB_ICONS_END}\n").into_bytes();
+    let file = &text[..text.windows(end.len()).rposition(|w| w == end)?];
     let settings = serde_json::from_slice::<Settings>(file).unwrap_or_default();
     // Names are the desktop's to show; the phone draws only the icons.
     Some(Catalog::build(&settings.tab_icons, |key| key.to_string()))
@@ -116,7 +126,7 @@ pub fn imported_svgs(out: &[u8], hashes: &[String]) -> HashMap<String, String> {
     let Some(mut rest) = payload(out) else {
         return svgs;
     };
-    while !rest.starts_with(END) {
+    while !rest.starts_with(TAB_ICONS_END.as_bytes()) {
         // A line of hash and length, then that many bytes; anything else
         // is an answer cut short, and what came before it stands.
         let Some(eol) = rest.iter().position(|&b| b == b'\n') else {
@@ -125,7 +135,11 @@ pub fn imported_svgs(out: &[u8], hashes: &[String]) -> HashMap<String, String> {
         let Some((hash, len)) = std::str::from_utf8(&rest[..eol]).ok().and_then(|line| line.split_once(' ')) else {
             break;
         };
-        let Some(len) = len.parse::<usize>().ok().filter(|&len| len <= SVG_LIMIT && eol + 1 + len <= rest.len()) else {
+        let Some(len) = len
+            .parse::<usize>()
+            .ok()
+            .filter(|&len| len <= TAB_ICON_SVG_LIMIT && eol + 1 + len <= rest.len())
+        else {
             break;
         };
         if !hashes.iter().any(|h| h == hash) {
@@ -370,19 +384,26 @@ mod tests {
         let svgs = imported_svgs(out.as_bytes(), &hashes);
         assert_eq!(svgs.keys().collect::<Vec<_>>(), vec![&a]);
         // A length past the desktop's limit is not believed.
-        let out = format!("\nthinkterm-tab-icons\n{a} {}\n", SVG_LIMIT + 1);
+        let out = format!("\nthinkterm-tab-icons\n{a} {}\n", TAB_ICON_SVG_LIMIT + 1);
         assert!(imported_svgs(out.as_bytes(), &hashes).is_empty());
     }
 
     #[test]
     fn the_commands_name_only_hex_inside_their_quotes() {
         let hash = "0123456789abcdef".repeat(4);
-        let command = svgs_command(std::slice::from_ref(&hash));
+        let command = svgs_command(None, std::slice::from_ref(&hash));
         assert!(command.contains(&format!("for h in {hash};")));
-        for command in [settings_command(), command] {
+        for command in [settings_command(None), command] {
             assert!(command.starts_with("/bin/sh -c '") && command.ends_with('\''));
             assert_eq!(command.matches('\'').count(), 2, "{command}");
         }
+        assert_eq!(
+            settings_command(Some(&Cli::Named)),
+            "thinkterm host tab-icons"
+        );
+        let command = svgs_command(Some(&Cli::Named), &vec![hash.clone(); SVGS_AT_ONCE]);
+        assert!(command.starts_with(&format!("thinkterm host tab-icon-files {hash} {hash} ")));
+        assert!(command.len() < 8191, "cmd takes no longer line");
     }
 
     #[cfg(unix)]
@@ -408,12 +429,21 @@ mod tests {
             format!(r#"{{"tab_icons":{{"cards":[{{"id":"custom-1","svg":"{gz}"}},{{"id":"custom-2","svg":"{text}"}}]}}}}"#),
         )
         .unwrap();
-        std::fs::write(dir.join("tab-icons").join(format!("{gz}.svg")), [0x1f, 0x8b, 0x08, 0x00, 0x00]).unwrap();
-        std::fs::write(dir.join("tab-icons").join(format!("{text}.svg")), "<svg id='mine'/>").unwrap();
-        let cards = desktop_cards(&run(home.path(), settings_command())).expect("the command ran");
+        std::fs::write(
+            dir.join("tab-icons").join(format!("{gz}.svg")),
+            [0x1f, 0x8b, 0x08, 0x00, 0x00],
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tab-icons").join(format!("{text}.svg")),
+            "<svg id='mine'/>",
+        )
+        .unwrap();
+        let cards =
+            desktop_cards(&run(home.path(), settings_command(None))).expect("the command ran");
         let hashes = imported(&cards);
         assert_eq!(hashes, vec![gz.clone(), text.clone()]);
-        let out = run(home.path(), svgs_command(&hashes));
+        let out = run(home.path(), svgs_command(None, &hashes));
         assert!(out.len() <= svgs_limit(hashes.len()));
         let svgs = imported_svgs(&out, &hashes);
         assert_eq!(svgs.keys().collect::<Vec<_>>(), vec![&text]);
@@ -421,9 +451,10 @@ mod tests {
 
         // A home with no desktop: the built-in cards, and no glyphs to read.
         let bare = tempfile::tempdir().unwrap();
-        let cards = desktop_cards(&run(bare.path(), settings_command())).expect("the command ran");
+        let cards =
+            desktop_cards(&run(bare.path(), settings_command(None))).expect("the command ran");
         assert_eq!(cards.wire(|_| None), catalog());
-        assert!(imported_svgs(&run(bare.path(), svgs_command(&hashes)), &hashes).is_empty());
+        assert!(imported_svgs(&run(bare.path(), svgs_command(None, &hashes)), &hashes).is_empty());
     }
 
     #[test]

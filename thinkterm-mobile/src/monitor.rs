@@ -14,14 +14,17 @@
 //! rolling history stays in memory after that, at most an hour.
 //!
 //! Linux reads `/proc` and `/sys`; macOS `sysctl`, `vm_stat`, `netstat`,
-//! `iostat` and `ps`. Programs are shown by their names only, never their
-//! arguments.
+//! `iostat` and `ps`. A Windows computer has no `sh`: its ThinkTerm is
+//! asked (`thinkterm host stats`), and says what Windows does in `/proc`'s
+//! words. Programs are shown by their names only, never their arguments.
 
+use crate::cli::Cli;
 use crate::link::SshLink;
 use crate::Notify;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
+use thinkterm_proto::host::{quote_line, word};
 
 const KEEP_SAMPLING: Duration = Duration::from_secs(60);
 
@@ -45,11 +48,53 @@ const QUERY_MAX: usize = 64;
 /// process list holds (a search, as many of those that match).
 const TOP: u32 = 30;
 pub(crate) const MAX_PROCESS_ROWS: usize = TOP as usize * 2;
+/// The most sensors, addresses and interfaces taken in of a host, each: more
+/// than any has, and an end for one that goes on listing them.
+const LISTED: usize = 1024;
+/// The most processors taken in of a host: as many as Windows runs on,
+/// more than nearly any machine has, and few enough for both apps to draw
+/// a row for each. A Mac's count beyond it is none a system gives, and is
+/// taken for none.
+const CORES: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SampleKind {
     Stats,
     Processes,
+}
+
+/// What one of the page's channels has the host print.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Watch {
+    Stats {
+        interval: u32,
+    },
+    Processes {
+        interval: u32,
+        query: String,
+    },
+    /// A test's own command, taken for the stats'.
+    #[cfg(test)]
+    Command(String),
+}
+
+impl Watch {
+    pub(crate) fn kind(&self) -> SampleKind {
+        match self {
+            Self::Processes { .. } => SampleKind::Processes,
+            _ => SampleKind::Stats,
+        }
+    }
+
+    /// The command that has it printed, by a host whose ThinkTerm is `cli`.
+    pub(crate) fn command(&self, cli: Option<&Cli>) -> String {
+        match self {
+            Self::Stats { interval } => stats_command(cli, *interval),
+            Self::Processes { interval, query } => processes_command(cli, *interval, query),
+            #[cfg(test)]
+            Self::Command(command) => command.clone(),
+        }
+    }
 }
 
 fn interval_of(asked: u32) -> u32 {
@@ -63,8 +108,7 @@ fn samples_per_run(interval: u32) -> u32 {
 
 /// A script as one line for `/bin/sh -c`, whatever the login shell is: its
 /// lines joined with a space, each ending its own statement where it must.
-/// It holds no backslash before a quote or another backslash, which fish
-/// would read inside single quotes, and no newline, which csh refuses.
+/// No newline is left in it: csh refuses one even between quotes.
 fn one_line(script: &str) -> String {
     script.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ")
 }
@@ -208,29 +252,44 @@ esac
 
 /// The command that has the host print its stats every `interval`
 /// seconds for about a minute.
-pub fn stats_command(interval: u32) -> String {
+fn stats_command(cli: Option<&Cli>, interval: u32) -> String {
     let interval = interval_of(interval);
+    let samples = samples_per_run(interval);
+    if let Some(cli @ Cli::Named) = cli {
+        return cli.run(&format!(
+            "host stats --interval {interval} --samples {samples}"
+        ));
+    }
     format!(
-        "/bin/sh -c {} sh {interval} {}",
-        crate::ssh::shell_quote(&one_line(STATS)),
-        samples_per_run(interval)
+        "/bin/sh -c {} sh {interval} {samples}",
+        quote_line(&one_line(STATS))
     )
 }
 
 /// The command that has the host print its busiest programs every
 /// `interval` seconds for about a minute, those whose names hold `query`
 /// when there is one.
-pub fn processes_command(interval: u32, query: &str) -> String {
+fn processes_command(cli: Option<&Cli>, interval: u32, query: &str) -> String {
     let interval = interval_of(interval);
+    let samples = samples_per_run(interval);
+    let query = clean_query(query);
+    if let Some(cli @ Cli::Named) = cli {
+        let command = cli.run(&format!(
+            "host processes --interval {interval} --samples {samples}"
+        ));
+        return match query.is_empty() {
+            true => command,
+            false => format!("{command} --find {}", word(&query)),
+        };
+    }
     let script = one_line(PROCS)
         .replace("k=TOP", &format!("k={TOP}"))
         .replace("LINUX SHOW", &one_line(&format!("{PROCS_LINUX}{PROCS_SHOW}")))
         .replace("MAC SHOW", &one_line(&format!("{PROCS_MAC}{PROCS_SHOW}")));
     format!(
-        "/bin/sh -c {} sh {interval} {} {}",
-        crate::ssh::shell_quote(&script),
-        samples_per_run(interval),
-        crate::ssh::shell_quote(&clean_query(query))
+        "/bin/sh -c {} sh {interval} {samples} {}",
+        quote_line(&script),
+        quote_line(&query)
     )
 }
 
@@ -252,7 +311,7 @@ fn clean_query(query: &str) -> String {
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct System {
-    /// "linux" or "macos".
+    /// "linux", "macos" or "windows".
     pub kind: String,
     pub host: String,
     pub os: String,
@@ -358,8 +417,9 @@ pub struct Gpu {
 pub struct GpuProcess {
     pub pid: u32,
     pub name: String,
-    /// Bytes of the GPU's memory.
-    pub mem: u64,
+    /// Bytes of the GPU's memory; none where the driver does not say
+    /// (Windows, where the system shares it out).
+    pub mem: Option<u64>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -503,8 +563,8 @@ impl CpuTimes {
 /// What a sample said, before it is set against the one before.
 #[derive(Clone, Debug, Default)]
 struct Raw {
-    /// Seconds since the host started, from the host's clock (Linux) or
-    /// worked out from its start (macOS).
+    /// Seconds since the host started, from the host's clock (Linux,
+    /// Windows) or worked out from its start (macOS).
     uptime: Option<f64>,
     load: Option<[f32; 3]>,
     cpus: Vec<(String, CpuTimes)>,
@@ -697,10 +757,11 @@ impl Stats {
                 "swap" if self.in_sample => self.raw.swap = mac_swap(value),
                 // A run of the script begins: what it says of the system
                 // replaces what the run before said.
-                "linux" | "macos" => {
+                "linux" | "macos" | "windows" => {
                     self.system.kind = tag.into();
                     self.sensors.clear();
                     self.ips.clear();
+                    self.nics.clear();
                 }
                 "osid" => self.system.os_id = value.to_lowercase(),
                 "ip" => {
@@ -711,8 +772,18 @@ impl Stats {
                             (false, Some(prefix)) => format!("{addr}/{prefix}"),
                             _ => addr.to_string(),
                         };
-                        if !self.ips.iter().any(|(n, _)| n == name) {
+                        if self.ips.len() < LISTED && !self.ips.iter().any(|(n, _)| n == name) {
                             self.ips.push((name.to_string(), addr));
+                        }
+                    }
+                }
+                // Windows' interfaces have spaces in their names, so each
+                // name is the rest of its line.
+                "nic" if self.nics.len() < LISTED => self.nics.push(value.to_string()),
+                "addr" => {
+                    if let Some((addr, name)) = value.split_once(' ') {
+                        if self.ips.len() < LISTED && !self.ips.iter().any(|(n, _)| n == name) {
+                            self.ips.push((name.to_string(), addr.to_string()));
                         }
                     }
                 }
@@ -728,14 +799,14 @@ impl Stats {
                 "arch" => self.system.arch = value.to_string(),
                 "os" => self.system.os = value.trim_matches('"').trim().to_string(),
                 "cpu" => self.system.cpu_model = squash(value),
-                "ncpu" => self.system.cores = value.parse().unwrap_or(0),
+                "ncpu" => self.system.cores = value.parse::<u32>().ok().filter(|n| *n as usize <= CORES).unwrap_or(0),
                 "memsize" => self.memsize = value.parse().ok(),
                 "boot" => self.boot = value.parse().ok(),
                 "container" => self.system.container = Some(value.to_string()).filter(|c| !c.is_empty()),
                 "cpumax" => self.system.cpu_limit = cpu_limit(value),
                 "nics" => self.nics = value.split_whitespace().map(str::to_string).collect(),
                 "disks" => self.disks = value.split_whitespace().map(str::to_string).collect(),
-                "sensor" => {
+                "sensor" if self.sensors.len() < LISTED => {
                     let (file, name) = value.split_once(' ').unwrap_or((value, ""));
                     self.sensors.push((file.to_string(), name.trim().to_string()));
                 }
@@ -764,6 +835,8 @@ impl Stats {
                         raw.load = Some([n[0], n[1], n[2]]);
                     }
                 }
+                // The total, then each processor's, up to the most taken in.
+                "/proc/stat" if raw.cpus.len() > CORES => {}
                 "/proc/stat" => {
                     if let Some(times) = CpuTimes::parse(&fields[1..]) {
                         raw.cpus.push((fields[0].to_string(), times));
@@ -832,7 +905,10 @@ impl Stats {
                 let [uuid, pid, mib, path] = cols.as_slice() else { return };
                 let Ok(pid) = pid.parse() else { return };
                 let name = path.rsplit('/').next().unwrap_or(path);
-                let mem = mib.parse::<u64>().map_or(0, |mib| mib.saturating_mul(1 << 20));
+                let mem = mib
+                    .parse::<u64>()
+                    .ok()
+                    .map(|mib| mib.saturating_mul(1 << 20));
                 if let Some(apps) = raw.gpu_apps.as_mut() {
                     apps.push((uuid.to_string(), GpuProcess { pid, name: name.to_string(), mem }));
                 }
@@ -900,6 +976,7 @@ impl Stats {
     /// Sets a sample against the one before: rates, shares, the charts.
     fn sample(&mut self, raw: Raw, at: Instant) {
         let mac = self.system.kind == "macos";
+        let windows = self.system.kind == "windows";
         // The host's own clock where it gives one; a host started again
         // since starts the counts over.
         let before = self.before.take().filter(|(b, _)| match (b.uptime, raw.uptime) {
@@ -955,9 +1032,10 @@ impl Stats {
                         total: round1(all.iter().sum::<f32>().min(100.0)),
                         user: all[0],
                         system: all[1],
-                        nice: Some(all[2]),
-                        iowait: Some(all[3]),
-                        steal: Some(all[4]),
+                        // Windows counts none of these.
+                        nice: (!windows).then_some(all[2]),
+                        iowait: (!windows).then_some(all[3]),
+                        steal: (!windows).then_some(all[4]),
                         cores: raw
                             .cpus
                             .iter()
@@ -965,6 +1043,11 @@ impl Stats {
                             .map(|(n, t)| share(n, t).unwrap_or_default())
                             .collect(),
                     });
+                } else {
+                    // Counts that began anew tell nothing until the next
+                    // sample: what was known last stays, and with it the
+                    // page's card.
+                    now.cpu = self.now.as_ref().and_then(|was| was.cpu.clone());
                 }
             }
         }
@@ -978,7 +1061,7 @@ impl Stats {
             let physical = |name: &str| {
                 if mac {
                     name.starts_with("en")
-                } else if self.nics.is_empty() {
+                } else if !windows && self.nics.is_empty() {
                     !virtual_interface(name)
                 } else {
                     self.nics.iter().any(|n| n == name)
@@ -987,8 +1070,11 @@ impl Stats {
             let mut network = Network::default();
             let mut listed = Vec::new();
             for (name, rx, tx) in &raw.net {
-                // Nor one that never carried anything: a port with no cable.
-                if loopback(name) || virtual_interface(name) && !physical(name) || *rx == 0 && *tx == 0 {
+                // Windows supplies the hardware flag and excludes loopback
+                // at source. A tunnel can have any name, including "tap".
+                if (!windows && (loopback(name) || virtual_interface(name) && !physical(name)))
+                    || (*rx == 0 && *tx == 0)
+                {
                     continue;
                 }
                 let Some((rx0, tx0)) = was.get(name.as_str()) else { continue };
@@ -1003,7 +1089,7 @@ impl Stats {
             }
             // A machine whose own interfaces cannot be told (a container's
             // are virtual): all it has but the loopback.
-            if !listed.iter().any(|(own, _)| *own) {
+            if !windows && !listed.iter().any(|(own, _)| *own) {
                 network.rx = listed.iter().map(|(_, i)| i.rx).sum();
                 network.tx = listed.iter().map(|(_, i)| i.tx).sum();
             }
@@ -1014,7 +1100,11 @@ impl Stats {
 
         // Disks.
         if let Some(mounts) = raw.mounts.clone() {
-            self.mounts = if mac { mac_mounts(mounts) } else { linux_mounts(mounts) };
+            self.mounts = match self.system.kind.as_str() {
+                "macos" => mac_mounts(mounts),
+                "windows" => windows_mounts(mounts),
+                _ => linux_mounts(mounts),
+            };
         }
         let rates = if mac {
             raw.io.as_ref().map(|(_, bytes)| (bytes.round(), 0.0))
@@ -1294,6 +1384,17 @@ fn linux_mounts(mounts: Vec<(String, Mount)>) -> Vec<Mount> {
     }
     let mut kept: Vec<Mount> = by_device.into_iter().map(|(_, m)| m).collect();
     kept.sort_by(|a, b| (a.path != "/").cmp(&(b.path != "/")).then_with(|| a.path.cmp(&b.path)));
+    kept
+}
+
+/// Windows' drives, and the volumes it has in folders of others, by name.
+fn windows_mounts(mounts: Vec<(String, Mount)>) -> Vec<Mount> {
+    let mut kept: Vec<Mount> = mounts
+        .into_iter()
+        .map(|(_, m)| m)
+        .filter(|m| m.total > 0)
+        .collect();
+    kept.sort_by(|a, b| a.path.cmp(&b.path));
     kept
 }
 
@@ -1635,9 +1736,17 @@ impl Monitor {
             run.reader = kept.reader;
             run.state = kept.state;
         }
-        if stats.is_some() && link.is_some_and(|link| {
-            link.monitor_open(generation, SampleKind::Processes, processes_command(interval, &query))
-        }) {
+        if stats.is_some()
+            && link.is_some_and(|link| {
+                link.monitor_open(
+                    generation,
+                    Watch::Processes {
+                        interval,
+                        query: query.clone(),
+                    },
+                )
+            })
+        {
             run.opened = true;
             if run.state == "waiting" || run.state == "failed" || run.state == "disconnected" {
                 run.state = "starting";
@@ -1650,7 +1759,14 @@ impl Monitor {
     fn open_stats(&mut self, link: Option<&SshLink>) {
         let Some(run) = self.stats.as_mut() else { return };
         run.reason = None;
-        run.state = match link.is_some_and(|link| link.monitor_open(run.generation, SampleKind::Stats, stats_command(run.stats.interval))) {
+        run.state = match link.is_some_and(|link| {
+            link.monitor_open(
+                run.generation,
+                Watch::Stats {
+                    interval: run.stats.interval,
+                },
+            )
+        }) {
             true => "starting",
             false => "waiting",
         };
@@ -1845,23 +1961,35 @@ mod tests {
 
     #[test]
     fn the_scripts_are_one_line_any_login_shell_reads_alike() {
-        for command in [stats_command(2), processes_command(2, "it's \\ odd"), processes_command(5, "")] {
+        for command in [
+            stats_command(None, 2),
+            processes_command(None, 2, "it's \\ odd"),
+            processes_command(None, 5, ""),
+        ] {
             assert!(script_of(&command), "{command}");
             assert!(!command.contains('\n'), "csh refuses a newline in quotes");
-            // fish reads these two inside single quotes.
-            assert!(!command.contains("\\\\"), "a doubled backslash");
-            let unquoted = command.replace("'\\''", "");
-            assert!(!unquoted.contains("\\'"), "a backslash before a quote");
+            let mut quoted = false;
+            let mut chars = command.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\'' => quoted = !quoted,
+                    // Between the quotes fish reads the one, and tcsh the other.
+                    '\\' | '!' if quoted => panic!("{c} in quotes: {command}"),
+                    '\\' => drop(chars.next()),
+                    _ => {}
+                }
+            }
+            assert!(!quoted, "{command}");
         }
     }
 
     #[test]
     fn a_search_reaches_the_host_as_one_quoted_word() {
-        let command = processes_command(2, "a'b; rm -rf /\u{7}");
+        let command = processes_command(None, 2, "a'b; rm -rf /\u{7}");
         assert!(command.ends_with(" 'ab; rm -rf /'"), "{command}");
         // fish reads a backslash before a quote even inside single quotes:
         // neither reaches the host.
-        let command = processes_command(2, "x\\';touch /tmp/p;#");
+        let command = processes_command(None, 2, "x\\';touch /tmp/p;#");
         assert!(command.ends_with(" 'x;touch /tmp/p;#'"), "{command}");
         assert_eq!(clean_query(&"x".repeat(200)).len(), QUERY_MAX);
     }
@@ -1961,9 +2089,34 @@ mod tests {
         assert_eq!(interval_of(60), 7);
         for (asked, seconds, samples) in [(1, 3, 20), (3, 3, 20), (4, 3, 20), (5, 5, 12), (6, 5, 12), (7, 7, 9)] {
             assert_eq!(interval_of(asked), seconds);
-            assert!(stats_command(asked).ends_with(&format!(" sh {seconds} {samples}")));
-            assert!(processes_command(asked, "").ends_with(&format!(" sh {seconds} {samples} ''")));
+            assert!(stats_command(None, asked).ends_with(&format!(" sh {seconds} {samples}")));
+            assert!(processes_command(None, asked, "")
+                .ends_with(&format!(" sh {seconds} {samples} ''")));
         }
+    }
+
+    #[test]
+    fn a_windows_computer_is_asked_in_words_its_shells_leave_alone() {
+        let windows = Some(&Cli::Named);
+        assert_eq!(
+            stats_command(windows, 5),
+            "thinkterm host stats --interval 5 --samples 12"
+        );
+        assert_eq!(
+            processes_command(windows, 7, " "),
+            "thinkterm host processes --interval 7 --samples 9"
+        );
+        assert_eq!(
+            processes_command(windows, 3, "A&b"),
+            "thinkterm host processes --interval 3 --samples 20 --find 612662"
+        );
+        // Any other is given the scripts, wherever its program is.
+        let at = Cli::At("/opt/thinkterm".into());
+        assert_eq!(stats_command(Some(&at), 5), stats_command(None, 5));
+        assert_eq!(
+            processes_command(Some(&at), 5, "x"),
+            processes_command(None, 5, "x")
+        );
     }
 
     fn feed(stats: &mut Stats, text: &str, at: Instant) -> usize {
@@ -2066,6 +2219,25 @@ mod tests {
     }
 
     #[test]
+    fn the_processors_stay_on_the_page_as_their_counts_begin_anew() {
+        let mut stats = Stats::new(2);
+        let t0 = Instant::now();
+        feed(&mut stats, LINUX_INFO, t0);
+        let mut used = |uptime: f64, busy: u64, idle: u64| {
+            feed(
+                &mut stats,
+                &linux_sample(uptime, busy, idle, 10_000, 4_000, 1_000, false),
+                t0,
+            );
+            stats.now().unwrap().cpu.as_ref().map(|cpu| cpu.total)
+        };
+        assert_eq!(used(1000.0, 1000, 9000), None, "one sample tells no share");
+        assert_eq!(used(1002.0, 1050, 9050), Some(50.0));
+        assert_eq!(used(1004.0, 10, 90), Some(50.0), "as it was last known");
+        assert_eq!(used(1006.0, 35, 165), Some(25.0));
+    }
+
+    #[test]
     fn a_sample_cut_off_by_a_new_run_is_dropped() {
         let mut stats = Stats::new(2);
         let t0 = Instant::now();
@@ -2162,6 +2334,163 @@ mod tests {
     }
 
     #[test]
+    fn no_more_processors_are_taken_in_than_a_machine_may_have() {
+        // A Mac's count past the most is none.
+        for (said, cores) in [("12", 12), ("2048", 2048), ("2049", 0), ("4294967295", 0), ("-1", 0)] {
+            let mut stats = Stats::new(2);
+            feed(&mut stats, &MAC_INFO.replace("@ncpu 12", &format!("@ncpu {said}")), Instant::now());
+            assert_eq!(stats.system().unwrap().cores, cores, "{said}");
+        }
+        // Linux's lines: the total and each processor's up to the most.
+        let sample = |busy: u64| {
+            let mut s = format!("@t\n@f /proc/uptime\n{} 0\n@f /proc/stat\ncpu {busy} 0 0 100 0 0 0 0 0 0\n", 1000 + busy);
+            for n in 0..CORES + 10 {
+                s.push_str(&format!("cpu{n} {busy} 0 0 100 0 0 0 0 0 0\n"));
+            }
+            s + "@e\n"
+        };
+        let mut stats = Stats::new(2);
+        let t0 = Instant::now();
+        feed(&mut stats, LINUX_INFO, t0);
+        feed(&mut stats, &sample(0), t0);
+        feed(&mut stats, &sample(100), t0 + Duration::from_secs(2));
+        assert_eq!(stats.system().unwrap().cores, CORES as u32);
+        let cpu = stats.now().unwrap().cpu.clone().unwrap();
+        assert_eq!((cpu.total, cpu.cores.len()), (100.0, CORES));
+    }
+
+    /// What a Windows computer's ThinkTerm prints (`thinkterm host stats`).
+    const WINDOWS_INFO: &str = "@windows\n@osid windows\n@host PC-1\n@kernel 10.0.22631\n@arch x86_64\n@os Windows 11 Pro\n\
+        @cpu Example(R)  CPU\n@nic Ethernet 2\n@addr 10.0.0.5/24 Ethernet 2\n@addr 192.168.50.1/28 vEthernet (Default Switch)\n";
+
+    fn windows_sample(
+        uptime: f64,
+        user: u64,
+        idle: u64,
+        rx: u64,
+        sectors: u64,
+        df: bool,
+    ) -> String {
+        let mut s = format!(
+            "@t\n@f /proc/uptime\n{uptime:.2}\n@f /proc/stat\ncpu {user} 0 100 {idle} 0 0 0 0\n\
+             cpu0 {user} 0 100 {idle} 0 0 0 0\n@f /proc/meminfo\nMemTotal: 8000000 kB\nMemFree: 1000000 kB\n\
+             MemAvailable: 5000000 kB\nCached: 4000000 kB\nSwapTotal: 1000000 kB\nSwapFree: 750000 kB\n\
+             @f /proc/net/dev\nEthernet 2: {rx} 0 0 0 0 0 0 0 {rx} 0 0 0 0 0 0 0\n\
+             vEthernet (Default Switch): {rx} 0 0 0 0 0 0 0 {rx} 0 0 0 0 0 0 0\n\
+             @f /proc/diskstats\n0 0 C:\\ 0 0 {sectors} 0 0 0 {sectors}\n0 0 D:\\ 0 0 {sectors} 0 0 0 {sectors}\n"
+        );
+        if df {
+            s.push_str(
+                "@df\nD:\\ 1000000 400000 600000 40% D:\\\nC:\\ 1000000 400000 600000 40% C:\\\n\
+                 C:\\My_Disk\\ 2000000 0 2000000 0% C:\\My Disk\\\n",
+            );
+        }
+        s.push_str("@e\n");
+        s
+    }
+
+    #[test]
+    fn windows_tunnels_are_visible_but_never_counted_as_hardware() {
+        for hardware in ["", "@nic Ethernet 2\n"] {
+            let mut stats = Stats::new(5);
+            let t0 = Instant::now();
+            feed(
+                &mut stats,
+                &format!("@windows\n{hardware}@addr 10.1.2.3/24 tap VPN\n"),
+                t0,
+            );
+            for n in 0..2 {
+                let sample = windows_sample(1000.0 + n as f64, 100, 900, 100 + n * 40, 0, false)
+                    .replace("vEthernet (Default Switch)", "tap VPN");
+                feed(&mut stats, &sample, t0 + Duration::from_secs(n));
+            }
+            let net = stats.now().unwrap().network.as_ref().unwrap();
+            let vpn = net.interfaces.iter().find(|i| i.name == "tap VPN").unwrap();
+            assert_eq!(vpn.ip.as_deref(), Some("10.1.2.3/24"));
+            assert_eq!(vpn.rx, 40.0);
+            assert_eq!(net.rx, if hardware.is_empty() { 0.0 } else { 40.0 });
+        }
+    }
+
+    #[test]
+    fn windows_says_the_same_in_its_own_names() {
+        let mut stats = Stats::new(5);
+        let t0 = Instant::now();
+        for _ in 0..2 {
+            stats.restarted();
+            feed(&mut stats, WINDOWS_INFO, t0);
+        }
+        assert_eq!(stats.nics, ["Ethernet 2"], "a new run says them again");
+        feed(
+            &mut stats,
+            &windows_sample(1000.0, 100, 900, 10_000, 1_000, true),
+            t0,
+        );
+        feed(
+            &mut stats,
+            &windows_sample(1002.0, 150, 950, 30_000, 3_000, false),
+            t0,
+        );
+        let system = stats.system().unwrap();
+        assert_eq!(
+            (system.kind.as_str(), system.os_id.as_str(), system.cores),
+            ("windows", "windows", 1)
+        );
+        assert_eq!(
+            (system.kernel.as_str(), system.cpu_model.as_str()),
+            ("10.0.22631", "Example(R) CPU")
+        );
+        let now = stats.now().unwrap();
+        assert_eq!((now.uptime, now.load), (Some(1002.0), None));
+        let cpu = now.cpu.as_ref().unwrap();
+        assert_eq!((cpu.total, cpu.user, cpu.system), (50.0, 50.0, 0.0));
+        assert_eq!((cpu.nice, cpu.iowait, cpu.steal), (None, None, None));
+        let memory = now.memory.as_ref().unwrap();
+        assert_eq!(
+            (memory.used, memory.cache),
+            (3_000_000 * 1024, 4_000_000 * 1024)
+        );
+        // What goes through a virtual switch goes through the card too, and
+        // counts once.
+        let network = now.network.as_ref().unwrap();
+        assert_eq!((network.rx, network.tx), (10_000.0, 10_000.0));
+        let interfaces: Vec<_> = network
+            .interfaces
+            .iter()
+            .map(|i| (i.name.as_str(), i.ip.as_deref()))
+            .collect();
+        assert_eq!(
+            interfaces,
+            [
+                ("Ethernet 2", Some("10.0.0.5/24")),
+                ("vEthernet (Default Switch)", Some("192.168.50.1/28"))
+            ]
+        );
+        // Two drives with the same numbers are two drives.
+        let disk = now.disk.as_ref().unwrap();
+        assert_eq!((disk.read, disk.combined), (1_024_000.0, false));
+        assert_eq!(
+            disk.mounts
+                .iter()
+                .map(|m| m.path.as_str())
+                .collect::<Vec<_>>(),
+            ["C:\\", "C:\\My Disk\\", "D:\\"]
+        );
+        assert_eq!(disk.mounts[0].total, 1_000_000 * 1024);
+
+        let mut reader = ProcessReader::default();
+        for line in ["@p 1 200", "4242 -1.0 2048 NETWORK\u{a0}SERVICE My App.exe"] {
+            assert!(!reader.line(line));
+        }
+        assert!(reader.line("@e"));
+        let row = &reader.rows[0];
+        assert_eq!(
+            (row.user.as_str(), row.name.as_str(), row.cpu),
+            ("NETWORK\u{a0}SERVICE", "My App.exe", None)
+        );
+    }
+
+    #[test]
     fn a_system_the_script_does_not_know_says_so() {
         let mut stats = Stats::new(2);
         stats.line("@unsupported FreeBSD");
@@ -2196,14 +2525,27 @@ mod tests {
             &mut stats,
             "@t\n@gpu\nExample GPU, 35, 900, 16000, 60, [N/A], 123.45, 250.00, GPU-a\n\
              Example GPU, 0, 12000, 16000, 52, 30, 27.46, 250.00, GPU-b\n\
-             @gpuapps\ndevice unavailable\nGPU-a, 4242, 400, /opt/example/bin/worker\nGPU-b, 7, 35, python3\n@e\n",
+             @gpuapps\ndevice unavailable\nGPU-a, 4242, 400, /opt/example/bin/worker\nGPU-b, 7, [N/A], python3\n@e\n",
             t0,
         );
         let gpus = &stats.now().unwrap().gpus;
-        assert_eq!((gpus[0].fan, gpus[0].power, gpus[0].power_limit), (None, Some(123.45), Some(250.0)));
-        assert_eq!(gpus[0].processes, vec![GpuProcess { pid: 4242, name: "worker".into(), mem: 400 << 20 }]);
+        assert_eq!(
+            (gpus[0].fan, gpus[0].power, gpus[0].power_limit),
+            (None, Some(123.45), Some(250.0))
+        );
+        assert_eq!(
+            gpus[0].processes,
+            vec![GpuProcess {
+                pid: 4242,
+                name: "worker".into(),
+                mem: Some(400 << 20)
+            }]
+        );
         assert_eq!(gpus[1].fan, Some(30.0));
-        assert_eq!(gpus[1].processes[0].name, "python3");
+        assert_eq!(
+            (gpus[1].processes[0].name.as_str(), gpus[1].processes[0].mem),
+            ("python3", None)
+        );
         // The programs stay between the samples that read them.
         feed(&mut stats, "@t\n@gpu\nX, 1, 1, 2, 3, 4, 5, 6, GPU-a\n@e\n", t0);
         assert_eq!(stats.now().unwrap().gpus[0].processes.len(), 1);
@@ -2309,7 +2651,9 @@ mod tests {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                crate::ssh::Out::MonitorOpen { generation, command, .. } => out.push((generation, command)),
+                crate::ssh::Out::MonitorOpen { generation, watch } => {
+                    out.push((generation, watch.command(None)))
+                }
                 crate::ssh::Out::MonitorClose(generation) => out.push((generation, "close".into())),
                 _ => {}
             }

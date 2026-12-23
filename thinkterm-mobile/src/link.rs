@@ -65,7 +65,22 @@ pub(crate) fn test_dial(link: &SshLink) -> (u64, tokio::sync::mpsc::UnboundedRec
 /// [`test_link`], open, with what it would send handed to the test.
 #[cfg(test)]
 pub(crate) fn test_link_open() -> (SshLink, tokio::sync::mpsc::UnboundedReceiver<Out>) {
-    let link = test_link();
+    opened_for_test(test_link())
+}
+
+/// As `test_link_open`, on a link that may dial again: it finds no port
+/// there, on this computer, and what it would say of that is dropped. The
+/// test says how each dial goes (`SshLink::opened`, `SshLink::closed`).
+#[cfg(test)]
+pub(crate) fn test_link_that_redials() -> (SshLink, tokio::sync::mpsc::UnboundedReceiver<Out>) {
+    let mut nowhere = test_link().0.params.borrow().clone();
+    nowhere.host = "127.0.0.1".into();
+    nowhere.port = 0;
+    opened_for_test(SshLink::new(nowhere, Box::new(|_| Box::new(|_| {}))))
+}
+
+#[cfg(test)]
+fn opened_for_test(link: SshLink) -> (SshLink, tokio::sync::mpsc::UnboundedReceiver<Out>) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     *link.0.out.borrow_mut() = Some(tx);
     link.0.open.set(true);
@@ -328,13 +343,19 @@ impl SshLink {
     /// (`Net::UploadProgress`) and how it ended (`Net::Uploaded`) for
     /// `id`. The dial it went on, whose end is its end too; none when
     /// there is no connection to send it on.
-    pub fn upload(&self, id: u64, name: String, path: String) -> Option<u64> {
+    pub fn upload(&self, id: u64, name: String, path: String, draft: bool) -> Option<u64> {
         let out = self.0.out.borrow();
         let out = out.as_ref().filter(|_| self.0.open.get())?;
-        out.send(Out::Upload { id, name, path }).ok()?;
+        out.send(Out::Upload { id, name, path, draft }).ok()?;
         if self.0.quic.borrow().is_none() {
             self.0.uploading.set(self.0.uploading.get() + 1);
         }
+        Some(self.0.dial.get())
+    }
+
+    pub fn discard_draft(&self, id: u64, file: ssh::DraftFile) -> Option<u64> {
+        let out = self.0.out.borrow();
+        out.as_ref().filter(|_| self.0.open.get())?.send(Out::DiscardDraft { id, file }).ok()?;
         Some(self.0.dial.get())
     }
 
@@ -389,15 +410,15 @@ impl SshLink {
         }
     }
 
-    /// Run the server status script `command` on a channel beside the
+    /// Have the host print what `watch` asks for on a channel beside the
     /// protocol's, as `generation`: its lines come back as
     /// `Net::MonitorLines`, a failure as `Net::MonitorEnded`; a run that
     /// ends by itself is started again until closed. False when there is
     /// no connection to open it on.
-    pub fn monitor_open(&self, generation: u64, kind: crate::monitor::SampleKind, command: String) -> bool {
+    pub fn monitor_open(&self, generation: u64, watch: crate::monitor::Watch) -> bool {
         let out = self.0.out.borrow();
         match out.as_ref().filter(|_| self.0.open.get()) {
-            Some(out) => out.send(Out::MonitorOpen { generation, kind, command }).is_ok(),
+            Some(out) => out.send(Out::MonitorOpen { generation, watch }).is_ok(),
             None => false,
         }
     }

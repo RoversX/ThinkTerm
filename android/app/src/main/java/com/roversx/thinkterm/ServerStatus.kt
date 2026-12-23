@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -149,7 +150,8 @@ class MonitorMount(val path: String, val used: Double, val total: Double)
 
 class MonitorDisk(val read: Double, val write: Double, val combined: Boolean, val mounts: List<MonitorMount>)
 
-class MonitorGpuProcess(val pid: Int, val name: String, val mem: Double)
+/// `mem`: null where the driver does not say, as on Windows.
+class MonitorGpuProcess(val pid: Int, val name: String, val mem: Double?)
 
 class MonitorGpu(
     val name: String,
@@ -295,7 +297,7 @@ object MonitorViews {
                         g.optDoubleOrNull("fan"),
                         g.optDoubleOrNull("power"),
                         g.optDoubleOrNull("power_limit"),
-                        g.optJSONArray("processes").list { MonitorGpuProcess(it.getInt("pid"), it.getString("name"), it.getDouble("mem")) },
+                        g.optJSONArray("processes").list { MonitorGpuProcess(it.getInt("pid"), it.getString("name"), it.optDoubleOrNull("mem")) },
                     )
                 },
                 temps = n.optJSONArray("temps").list { MonitorTemp(it.getString("name"), it.getDouble("celsius")) },
@@ -827,6 +829,8 @@ private fun osMark(id: String, kind: String): OsMarkLook {
     fun Mark(name: String, brand: Boolean, color: Color, ink: Color = Color.White) = OsMarkLook(name, brand, color, ink)
     return when (if (kind == "macos") "macos" else id) {
         "macos" -> Mark("apple", true, Color(0xFF1C1C1E))
+        // The app carries no Windows mark.
+        "windows" -> Mark("monitor", false, Color(0xFF0078D4))
         "ubuntu" -> Mark("ubuntu", true, Color(0xFFE95420))
         "debian" -> Mark("debian", true, Color(0xFFA81D33))
         "raspbian" -> Mark("raspberrypi", true, Color(0xFFA22846))
@@ -1313,7 +1317,8 @@ private fun NetworkCard(network: MonitorNetwork?, snapshot: MonitorSnapshot, ink
     MonitorCard("network", tr("monitor.network.title"), ink.network, "network", network?.let { "↑ " + MonitorFormat.rate(it.tx) + "  ↓ " + MonitorFormat.rate(it.rx) } ?: "–") {
         if (primary != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                DesktopIcon(if (primary.name.startsWith("w")) "wifi" else "cable", size = 16.dp, tint = colors.secondary)
+                // "wlan0", "wlp3s0"; on Windows "Wi-Fi", "WLAN".
+                DesktopIcon(if (primary.name.startsWith("w", ignoreCase = true)) "wifi" else "cable", size = 16.dp, tint = colors.secondary)
                 Spacer(Modifier.width(6.dp))
                 Text(primary.name, color = colors.primary, fontSize = 15.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
                 primary.ip?.let { Text(it, color = colors.secondary, fontSize = 15.sp, fontFamily = FontFamily.Monospace) }
@@ -1336,12 +1341,20 @@ private fun NetworkCard(network: MonitorNetwork?, snapshot: MonitorSnapshot, ink
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (nic in others) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(nic.name, color = colors.primary, fontSize = 13.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
-                        nic.ip?.let {
-                            Spacer(Modifier.width(6.dp))
-                            Text(it, color = colors.tertiary, fontSize = 11.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+                        // Windows gives an interface a name of several words:
+                        // the rates keep their place, and an address with no
+                        // room beside the name goes under it.
+                        FlowRow(
+                            Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(nic.name, color = colors.primary, fontSize = 13.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                            nic.ip?.let {
+                                Text(it, color = colors.tertiary, fontSize = 11.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+                            }
                         }
-                        Spacer(Modifier.weight(1f))
+                        Spacer(Modifier.width(8.dp))
                         Text("↑ " + MonitorFormat.rate(nic.tx) + "  ↓ " + MonitorFormat.rate(nic.rx), color = colors.secondary, fontSize = 12.sp, maxLines = 1)
                     }
                 }
@@ -1480,7 +1493,7 @@ private fun GpuBox(index: Int, gpu: MonitorGpu, snapshot: MonitorSnapshot, ink: 
                         Text("${app.pid}", color = colors.primary, fontSize = 13.sp, modifier = Modifier.width(64.dp))
                         // nvidia-smi says "[Not Found]" of a program it cannot see (another namespace's).
                         Text(app.name.takeUnless { it.startsWith("[") } ?: "—", color = colors.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, modifier = Modifier.weight(1f))
-                        Text(MonitorFormat.memory(app.mem), color = colors.primary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(app.mem?.let { MonitorFormat.memory(it) } ?: "—", color = colors.primary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

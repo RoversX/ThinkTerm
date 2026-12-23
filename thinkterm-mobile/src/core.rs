@@ -293,7 +293,9 @@ pub enum Cmd {
         id: u64,
         name: String,
         path: String,
+        draft: bool,
     },
+    FinishChatUpload { id: u64, discard: bool },
     CancelUpload(u64),
     /// An upload whose path goes elsewhere (a chat) than into a pane.
     UploadUnpasted(u64),
@@ -739,6 +741,27 @@ struct PendingSubmission {
     probed: bool,
 }
 
+/// Never use a pathname from the composer as authority to remove a file.
+/// The receipt comes from a chat upload on a pinned host and account.
+#[derive(PartialEq, Eq)]
+struct UploadOwner {
+    host: String,
+    port: u16,
+    user: String,
+    fingerprint: String,
+}
+
+enum DraftUpload {
+    Uploading {
+        owner: Option<UploadOwner>,
+        discard: bool,
+        /// All bytes have been sent. The final path may still be in flight.
+        sent_all: bool,
+    },
+    Ready(Option<UploadOwner>, crate::ssh::DraftFile),
+    Removing(u64),
+}
+
 struct State {
     cmd_tx: Sender<Cmd>,
     /// Screen geometry for a host listed before its terminal is opened.
@@ -796,6 +819,7 @@ struct State {
     /// it ends as that dial's connection does, not as one before or after
     /// it does. An entry goes when its upload ends.
     upload_dials: std::collections::HashMap<u64, u64>,
+    draft_uploads: std::collections::HashMap<u64, DraftUpload>,
     /// The tab the App before zoomed for want of room, and the server it
     /// is on: handed to the next App on that server, which puts it back
     /// when it leaves it (`App::one_pane_zoomed`).
@@ -1023,6 +1047,7 @@ impl State {
             upload_panes: Default::default(),
             upload_hosts: Default::default(),
             upload_dials: Default::default(),
+            draft_uploads: Default::default(),
             one_pane_zoomed: None,
             server_palette: None,
             observed_runs: None,
@@ -2529,7 +2554,7 @@ impl State {
                 }
                 self.upload_hosts.insert(id, self.last_host.clone());
             }
-            Cmd::Upload { id, name, path } => {
+            Cmd::Upload { id, name, path, draft } => {
                 // The pane focused as it was begun; one begun with no App
                 // yet, the one focused now.
                 if let Some(app) = &self.app {
@@ -2539,9 +2564,15 @@ impl State {
                 if moved {
                     self.upload_ended(id, Err("the host changed".into()));
                 } else {
-                    match self.link.as_ref().and_then(|link| link.upload(id, name, path)) {
+                    match self.link.as_ref().and_then(|link| link.upload(id, name, path, draft)) {
                         Some(dial) => {
                             self.upload_dials.insert(id, dial);
+                            if draft {
+                                let owner = self.upload_owner();
+                                self.draft_uploads.insert(id, DraftUpload::Uploading {
+                                    owner, discard: false, sent_all: false,
+                                });
+                            }
                         }
                         None => self.upload_ended(id, Err("not connected".into())),
                     }
@@ -2611,6 +2642,7 @@ impl State {
                     app.reconnect_now();
                 }
             }
+            Cmd::FinishChatUpload { id, discard } => self.finish_chat_upload(id, discard),
             Cmd::UploadUnpasted(id) => {
                 self.upload_panes.remove(&id);
             }
@@ -2618,7 +2650,11 @@ impl State {
                 // Its pane too, for one begun whose file never came.
                 self.upload_panes.remove(&id);
                 self.upload_hosts.remove(&id);
-                if let Some(link) = &self.link {
+                if self.draft_uploads.contains_key(&id) {
+                    // The app can still see an unfinished attachment after
+                    // its receipt arrived, until its next status poll.
+                    self.finish_chat_upload(id, true);
+                } else if let Some(link) = &self.link {
                     link.cancel_upload(id);
                 }
             }
@@ -3088,8 +3124,15 @@ impl State {
     fn upload_ended(&mut self, id: u64, result: Result<String, String>) {
         self.upload_hosts.remove(&id);
         self.upload_dials.remove(&id);
-        if result.is_err() {
+        if let Err(reason) = &result {
             self.upload_panes.remove(&id);
+            if let Some(DraftUpload::Uploading { discard, sent_all, .. }) = self.draft_uploads.remove(&id) {
+                // With no receipt we have no safe path to remove. Warn now,
+                // even if the user later retries or closes the failed draft.
+                if (discard || sent_all) && reason != "cancelled" {
+                    self.draft_cleanup_failed();
+                }
+            }
         }
         if let Ok(mut published) = self.published.lock() {
             if let Some(upload) = published.uploads.get_mut(&id) {
@@ -3102,9 +3145,72 @@ impl State {
         }
     }
 
+    fn upload_owner(&self) -> Option<UploadOwner> {
+        let host = self.ssh.as_ref()?;
+        Some(UploadOwner {
+            host: host.host.clone(),
+            port: host.port,
+            user: host.user.clone(),
+            fingerprint: host.known_host.clone()?,
+        })
+    }
+
+    fn draft_cleanup_failed(&self) {
+        self.notify.on_published("draft_cleanup_failed".into(), String::new());
+    }
+
+    fn finish_chat_upload(&mut self, id: u64, discard: bool) {
+        let Some(draft) = self.draft_uploads.remove(&id) else { return };
+        self.upload_panes.remove(&id);
+        if let Ok(mut published) = self.published.lock() {
+            published.uploads.remove(&id);
+        }
+        match draft {
+            // Still on its way, it goes into no message, whatever the app
+            // says: what lands is taken away again, and where that cannot be
+            // checked the person is warned (`upload_ended`). The final reply
+            // may already be on its way to the core.
+            DraftUpload::Uploading { owner, discard: given_up, sent_all }
+                if discard || self.upload_dials.contains_key(&id) =>
+            {
+                self.draft_uploads.insert(id, DraftUpload::Uploading { owner, discard: true, sent_all });
+                if !given_up {
+                    if let Some(link) = &self.link {
+                        link.cancel_upload(id);
+                    }
+                }
+            }
+            // Only an uncancelled, completed upload can be sent or kept.
+            // A subsequent finish(false) cannot retract a pending cleanup.
+            DraftUpload::Ready(..) if !discard => {}
+            DraftUpload::Ready(owner, file) => {
+                let dial = self.link.as_ref()
+                    .filter(|_| owner.is_some() && owner == self.upload_owner())
+                    .and_then(|link| link.discard_draft(id, file));
+                if let Some(dial) = dial {
+                    self.draft_uploads.insert(id, DraftUpload::Removing(dial));
+                } else {
+                    self.draft_cleanup_failed();
+                }
+            }
+            pending => { self.draft_uploads.insert(id, pending); }
+        }
+    }
+
+    fn end_cleanup(&mut self, dial: Option<u64>) {
+        let before = self.draft_uploads.len();
+        self.draft_uploads.retain(|_, draft| {
+            !matches!(draft, DraftUpload::Removing(on) if dial.is_none_or(|d| d == *on))
+        });
+        if self.draft_uploads.len() < before {
+            self.draft_cleanup_failed();
+        }
+    }
+
     /// The uploads under way on `dial` end, for `reason`: its connection
     /// ended, and took its side of them with it.
     fn end_uploads_on(&mut self, dial: u64, reason: &str) {
+        self.end_cleanup(Some(dial));
         let on: Vec<u64> = self.upload_dials.iter().filter(|(_, on)| **on == dial).map(|(id, _)| *id).collect();
         for id in on {
             self.upload_ended(id, Err(reason.to_string()));
@@ -3113,11 +3219,15 @@ impl State {
 
     /// Every upload not yet over ends, for `reason`.
     fn end_unfinished_uploads(&mut self, reason: &str) {
-        let unfinished: Vec<u64> = self
+        self.end_cleanup(None);
+        let mut unfinished: std::collections::HashSet<u64> = self
             .published
             .lock()
             .map(|published| published.uploads.iter().filter(|(_, upload)| !upload.done).map(|(id, _)| *id).collect())
             .unwrap_or_default();
+        // A removed chip no longer polls for status, but an upload might
+        // still be finishing or waiting for the host to confirm cancellation.
+        unfinished.extend(self.upload_dials.keys().copied());
         for id in unfinished {
             self.upload_ended(id, Err(reason.to_string()));
         }
@@ -3399,7 +3509,14 @@ impl State {
         let said = reason.to_ascii_lowercase();
         let lasting = crate::ssh::SIGN_IN_LASTING
             .iter()
-            .chain(&["no thinkterm on the host", "runs a newer thinkterm", "runs an older thinkterm"])
+            .chain(&[
+                "no thinkterm on the host",
+                "no thinkterm answers on the host",
+                "no session server is running on the host",
+                "runs a newer thinkterm",
+                "runs an older thinkterm",
+                "is an older version",
+            ])
             .any(|word| said.contains(word));
         if lasting {
             self.redial_lasting = true;
@@ -3515,7 +3632,8 @@ impl State {
                 }
                 self.notify.on_log(format!("an earlier dial ended: {reason}"));
             }
-            Net::Connected { via, quic } => {
+            Net::Connected { via, quic, windows } => {
+                self.platform.set_host_windows(windows);
                 self.set_via(via);
                 self.set_quic(quic.is_some());
                 if quic.is_some() {
@@ -3632,14 +3750,30 @@ impl State {
             Net::TabIcons(Ok(cards)) => self.show_icons(cards),
             Net::TabIcons(Err(err)) => self.notify.on_log(format!("tab icons: {err}")),
             Net::UploadProgress { id, sent, total } => {
+                if sent == total {
+                    if let Some(DraftUpload::Uploading { sent_all, .. }) = self.draft_uploads.get_mut(&id) {
+                        *sent_all = true;
+                    }
+                }
                 if let Ok(mut published) = self.published.lock() {
                     if let Some(upload) = published.uploads.get_mut(&id) {
                         (upload.sent, upload.total) = (sent, total);
                     }
                 }
             }
-            Net::Uploaded { id, result } => {
+            Net::DraftDiscarded { id, removed } => {
+                if self.draft_uploads.remove(&id).is_some() && !removed {
+                    self.draft_cleanup_failed();
+                }
+            }
+            Net::Uploaded { id, result, draft } => {
                 if !earlier { link.upload_ended(result.is_ok()); }
+                if let Some(file) = draft {
+                    if let Some(DraftUpload::Uploading { owner, discard, .. }) = self.draft_uploads.remove(&id) {
+                        self.draft_uploads.insert(id, DraftUpload::Ready(owner, file));
+                        if discard { self.finish_chat_upload(id, true); }
+                    }
+                }
                 self.upload_ended(id, result);
             }
             Net::Closed(reason) => {
@@ -3773,11 +3907,10 @@ impl State {
             if outcome.as_ref().is_err_and(|err| err.is::<thinkterm_web::attach::Unanswered>()) {
                 link.shutdown_unanswered();
             }
-            let outcome = outcome
-                .map_err(|e| match e.downcast_ref::<ProtocolMismatch>() {
-                    Some(mismatch) => mismatch_text(mismatch),
-                    None => format!("{e:#}"),
-                });
+            let outcome = outcome.map_err(|e| match e.downcast_ref::<ProtocolMismatch>() {
+                Some(mismatch) => mismatch_text(mismatch, platform.host_windows()),
+                None => format!("{e:#}"),
+            });
             let _ = tx.send(Cmd::Attached { serial, outcome });
         });
         if let Err(err) = spawned {
@@ -4418,8 +4551,10 @@ fn json<T: serde::Serialize>(value: &T) -> String {
 /// the first connection and on a reconnect (`MobilePlatform`). The two
 /// speak one protocol version only, so one of them has to move to the
 /// other's release; the numbers only go up, so they say which. An iPhone
-/// gets the app from TestFlight.
-pub(crate) fn mismatch_text(mismatch: &ProtocolMismatch) -> String {
+/// gets the app from TestFlight. The apps offer to update a host by the
+/// words that it "runs an older ThinkTerm": not said of a Windows computer,
+/// which has an installer of its own.
+pub(crate) fn mismatch_text(mismatch: &ProtocolMismatch, windows: bool) -> String {
     let host = &mismatch.server_version;
     if mismatch.theirs > mismatch.ours {
         let update = if cfg!(target_os = "ios") {
@@ -4428,6 +4563,8 @@ pub(crate) fn mismatch_text(mismatch: &ProtocolMismatch) -> String {
             "Update the app to the same release"
         };
         format!("the host runs a newer ThinkTerm ({host}) than this app. {update}.")
+    } else if windows {
+        format!("ThinkTerm on the host is an older version ({host}) than this app's.")
     } else {
         format!(
             "the host runs an older ThinkTerm ({host}) than this app. Update ThinkTerm on the host to the app's release."
@@ -4565,12 +4702,24 @@ mod tests {
             theirs,
             server_version: "0.5.2".into(),
         };
-        let newer = mismatch_text(&mismatch(90));
+        let newer = mismatch_text(&mismatch(90), false);
+        assert_eq!(newer, mismatch_text(&mismatch(90), true));
         assert!(newer.contains("newer ThinkTerm (0.5.2)"), "{newer}");
         assert!(newer.contains("Update the app"), "{newer}");
-        let older = mismatch_text(&mismatch(88));
-        assert!(older.contains("older ThinkTerm (0.5.2)"), "{older}");
+        let older = mismatch_text(&mismatch(88), false);
+        assert!(older.contains("runs an older ThinkTerm (0.5.2)"), "{older}");
         assert!(older.contains("on the host"), "{older}");
+        // A Windows computer is updated there: no word the apps take for an
+        // offer to do it from here, but the ones they know it by.
+        let there = mismatch_text(&mismatch(88), true);
+        assert!(
+            there.contains("ThinkTerm on the host is an older version (0.5.2)"),
+            "{there}"
+        );
+        assert!(
+            !there.to_lowercase().contains("runs an older thinkterm"),
+            "{there}"
+        );
 
         // Through anyhow, as the handshake returns it.
         let err: anyhow::Error = mismatch(90).into();
@@ -4966,7 +5115,15 @@ mod tests {
         assert_eq!(state.chat.as_ref().unwrap().server.as_deref(), Some("server-a"));
 
         state.conn = Conn::Attaching;
-        state.on_net(state.link_serial, 0, Net::Connected { via: None, quic: None });
+        state.on_net(
+            state.link_serial,
+            0,
+            Net::Connected {
+                via: None,
+                quic: None,
+                windows: false,
+            },
+        );
         state.chat_cmd(ChatCmd::Retry);
         assert_eq!(state.chat.as_ref().unwrap().generation, original);
         state.conn = Conn::Ready;
@@ -5466,6 +5623,14 @@ mod tests {
         assert!(state.redial_at.is_none() && state.redial_lasting);
         state.handle(Cmd::CheckConnection);
         assert!(state.redial_at.is_none(), "what fails again is not made again");
+        // Nor does a Windows computer without its session server start one.
+        for reason in [crate::ssh::NO_ANSWER, crate::ssh::NO_SERVER] {
+            state.redial_lasting = false;
+            assert!(
+                !state.dial_failed(reason) && state.redial_lasting,
+                "{reason}"
+            );
+        }
 
         // The auto-reconnect setting turned off: no wait for a dial.
         state.redial_lasting = false;
@@ -6046,7 +6211,7 @@ mod tests {
             let (link, _wire) = crate::link::test_link_open();
             link.opened(quic.then_some(crate::quic::Path::System));
             let mut check = ConnectionCheck::default();
-            link.upload(1, "example".into(), "example".into()).unwrap();
+            link.upload(1, "example".into(), "example".into(), false).unwrap();
             link.check_pane(7);
             let start = link.terminal_wait().unwrap();
             let at = |seconds| start + Duration::from_secs(seconds);
@@ -6467,6 +6632,25 @@ mod tests {
         SshLink,
         tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>,
     ) {
+        attached_on(crate::link::test_link_open(), limit_ms, |asked| {
+            threads_answer(asked).filter(|_| answered(asked))
+        })
+    }
+
+    /// As [`attached_answering`], over `link` and what it puts on the wire,
+    /// each ask given what `answer` has for it.
+    fn attached_on(
+        (link, mut wire): (
+            SshLink,
+            tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>,
+        ),
+        limit_ms: f64,
+        answer: impl Fn(&Pdu) -> Option<Pdu>,
+    ) -> (
+        State,
+        SshLink,
+        tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>,
+    ) {
         use thinkterm_web::raster::{GlyphPlatform, ScratchGeometry, TextPainter};
         struct NoPainter;
         impl GlyphPlatform for NoPainter {
@@ -6478,7 +6662,6 @@ mod tests {
             }
         }
         let mut state = state();
-        let (link, mut wire) = crate::link::test_link_open();
         {
             let size = wezterm_term::TerminalSize {
                 cols: 80,
@@ -6528,9 +6711,8 @@ mod tests {
                 let asked = Pdu::decode(bytes.as_slice()).unwrap();
                 threads_asked |= matches!(asked.pdu, Pdu::GetThinkTermTree(_));
                 // Left unanswered: what is asked after the threads, which
-                // waits on no limit, and what `answered` passes over.
-                let Some(answer) = threads_answer(&asked.pdu).filter(|_| answered(&asked.pdu))
-                else {
+                // waits on no limit, and what `answer` passes over.
+                let Some(answer) = answer(&asked.pdu) else {
                     continue;
                 };
                 let mut bytes = vec![];
@@ -6637,6 +6819,42 @@ mod tests {
             app.lost_because().as_deref(),
             Some("the server did not answer the request for its threads within 0.1 s")
         );
+    }
+
+    /// A connection lost and made anew, each time to go again before the
+    /// App is back on it: what is said is why it goes now, not how the first
+    /// went. A Windows computer that was started anew has no session server
+    /// until ThinkTerm is opened there.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn what_ends_a_new_try_is_what_is_said_of_a_lost_connection() {
+        let (mut state, link, _wire) = attached_on(
+            crate::link::test_link_that_redials(),
+            15_000.0,
+            threads_answer,
+        );
+        let app = state.app.clone().unwrap();
+        link.closed("the remote command ended".into());
+        assert_eq!(
+            app.lost_because().as_deref(),
+            Some("the remote command ended")
+        );
+        // Heard of the one that is gone, before any new try: no news.
+        app.on_close("closed".into());
+        assert_eq!(
+            app.lost_because().as_deref(),
+            Some("the remote command ended")
+        );
+
+        fire_after(&mut state, Duration::from_millis(5));
+        link.opened(None);
+        state.pool.run_until_stalled();
+        link.closed(crate::ssh::NO_SERVER.into());
+        state.pool.run_until_stalled();
+        assert!(!app.connected());
+        assert_eq!(app.lost_because().as_deref(), Some(crate::ssh::NO_SERVER));
+        let said = app.status_view().summary;
+        assert!(said.contains(crate::ssh::NO_SERVER), "{said}");
     }
 
     /// The control: all of them answered, what is asked after them (left
@@ -6877,6 +7095,7 @@ mod tests {
             Net::Connected {
                 via: None,
                 quic: None,
+                windows: false,
             },
         );
         state.chat_say("are you there?".into(), vec![]);
@@ -6977,16 +7196,36 @@ mod tests {
         let link = crate::link::test_link();
         state.link = Some(link.clone());
         let (first, _) = link.begin_dial();
-        let lan = Net::Connected { via: Some("192.168.1.10".into()), quic: None };
-        state.handle(Cmd::Net { serial, dial: first, net: lan });
+        let lan = Net::Connected {
+            via: Some("192.168.1.10".into()),
+            quic: None,
+            windows: false,
+        };
+        state.handle(Cmd::Net {
+            serial,
+            dial: first,
+            net: lan,
+        });
         // Down: none until it is back.
         state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("gone".into()) });
         // The App's own redial leaves the status as it was; through another
         // of the host's addresses, the shell hears of it all the same.
         let (second, _) = link.begin_dial();
-        let public = || Net::Connected { via: Some("203.0.113.7:2222".into()), quic: Some(crate::quic::Path::System) };
-        state.handle(Cmd::Net { serial, dial: second, net: public() });
-        state.handle(Cmd::Net { serial, dial: second, net: public() });
+        let public = || Net::Connected {
+            via: Some("203.0.113.7:2222".into()),
+            quic: Some(crate::quic::Path::System),
+            windows: false,
+        };
+        state.handle(Cmd::Net {
+            serial,
+            dial: second,
+            net: public(),
+        });
+        state.handle(Cmd::Net {
+            serial,
+            dial: second,
+            net: public(),
+        });
         // Ended by the person: its close never comes through, the label goes.
         state.disconnect();
         state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("ended".into()) });
@@ -7008,7 +7247,11 @@ mod tests {
         let serial = state.link_serial;
         let link = crate::link::test_link();
         state.link = Some(link.clone());
-        let up = |via: &str| Net::Connected { via: Some(via.into()), quic: Some(crate::quic::Path::System) };
+        let up = |via: &str| Net::Connected {
+            via: Some(via.into()),
+            quic: Some(crate::quic::Path::System),
+            windows: false,
+        };
         let (first, _) = link.begin_dial();
         state.handle(Cmd::Net { serial, dial: first, net: up("192.0.2.10") });
         // Given up on by the App: its close comes after it was let go of.
@@ -7038,8 +7281,171 @@ mod tests {
     fn upload_on(state: &mut State, wire: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>, id: u64) {
         let status = crate::UploadStatus { total: 10, ..Default::default() };
         state.published.lock().unwrap().uploads.insert(id, status);
-        state.handle(Cmd::Upload { id, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() });
+        state.handle(Cmd::Upload { draft: false, id, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() });
         assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Upload { id: sent, .. }) if sent == id));
+    }
+
+    #[test]
+    fn losing_the_upload_reply_warns_once_without_guessing_a_path() {
+        use crate::ssh::Out;
+        for (sent, total, draft, warn) in [(9, 10, true, false), (10, 10, true, true),
+                                           (0, 0, true, true), (10, 10, false, false)] {
+            let mut state = state();
+            let mut wire = chat_link(&mut state);
+            let (notices, seen) = std::sync::mpsc::channel();
+            state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
+            state.ssh = Some(quic_params());
+            let id = 42;
+            state.handle(Cmd::Upload { id, name: "photo".into(), path: "/phone".into(), draft });
+            assert!(matches!(wire.try_recv(), Ok(Out::Upload { .. })));
+            let dial = state.upload_dials[&id];
+            state.on_net(state.link_serial, dial, Net::UploadProgress { id, sent, total });
+            state.end_uploads_on(dial, "connection lost");
+            state.handle(Cmd::FinishChatUpload { id, discard: true });
+            assert_eq!(seen.try_iter().filter(|(key, _)| key == "draft_cleanup_failed").count(), usize::from(warn));
+            assert!(wire.try_recv().is_err());
+            assert!(state.draft_uploads.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_draft_can_only_be_discarded_on_its_pinned_account() {
+        use crate::ssh::{DraftFile, Out};
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let (notices, seen) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
+        let begin = |state: &mut State, id| {
+            state.ssh = Some(quic_params());
+            state.handle(Cmd::Upload { id, name: "photo".into(), path: "/phone".into(), draft: true });
+        };
+        let landed = |state: &mut State, id| {
+            let path = "/home/me/ThinkTerm_Uploads/photo";
+            let hash = ring::digest::Context::new(&ring::digest::SHA256);
+            let net = Net::Uploaded {
+                id, result: Ok(path.into()), draft: Some(DraftFile::new(path, hash, false)),
+            };
+            state.on_net(state.link_serial, state.upload_dials[&id], net);
+        };
+        let discard = |id| Cmd::FinishChatUpload { id, discard: true };
+        for id in 1..=6 {
+            begin(&mut state, id);
+            assert!(matches!(wire.try_recv(), Ok(Out::Upload { draft: true, .. })));
+            landed(&mut state, id);
+            let params = state.ssh.as_mut().unwrap();
+            match id {
+                1 => params.user = "different account".into(),
+                2 => params.host = "different.example".into(),
+                3 => params.port += 1,
+                4 => params.known_host = Some("changed".into()),
+                5 => params.known_host = None,
+                // Sent or uncertain: the receipt is relinquished for good.
+                _ => state.handle(Cmd::FinishChatUpload { id, discard: false }),
+            }
+            state.handle(discard(id));
+            assert!(wire.try_recv().is_err());
+            assert!(state.draft_uploads.is_empty());
+        }
+        assert_eq!(seen.try_iter().filter(|(key, _)| key == "draft_cleanup_failed").count(), 5);
+
+        // Removal before the upload reply, and after it, both clean up once.
+        for id in [7, 8] {
+            begin(&mut state, id);
+            assert!(matches!(wire.try_recv(), Ok(Out::Upload { draft: true, .. })));
+            let dial = state.upload_dials[&id];
+            if id == 7 {
+                state.handle(discard(id));
+                assert!(matches!(wire.try_recv(), Ok(Out::CancelUpload(7))));
+            }
+            landed(&mut state, id);
+            state.handle(discard(id));
+            assert!(matches!(wire.try_recv(), Ok(Out::DiscardDraft { id: got, .. }) if got == id));
+            assert!(wire.try_recv().is_err());
+            state.on_net(state.link_serial, dial, Net::DraftDiscarded { id, removed: id == 7 });
+            assert!(state.draft_uploads.is_empty());
+        }
+        assert_eq!(seen.try_iter().filter(|(key, _)| key == "draft_cleanup_failed").count(), 1);
+    }
+
+    /// A file still on its way when its chat closes or the host changes:
+    /// the app gives it up (cancel, then finish without discarding), and the
+    /// core still sees it to its end. What lands is taken away again; a
+    /// cleanup that cannot be checked is warned of; a clean cancel is not.
+    #[test]
+    fn abandoning_a_draft_cleans_up_even_if_the_receipt_won_the_race() {
+        use crate::ssh::{DraftFile, Out};
+        for reply_at in 0..=2 {
+            let mut state = state();
+            let mut wire = chat_link(&mut state);
+            let (notices, seen) = std::sync::mpsc::channel();
+            state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
+            state.ssh = Some(quic_params());
+            let id = 1;
+            state.handle(Cmd::Upload { id, name: "a".into(), path: "/phone".into(), draft: true });
+            assert!(matches!(wire.try_recv(), Ok(Out::Upload { .. })));
+            let dial = state.upload_dials[&id];
+            let path = "/home/me/ThinkTerm_Uploads/a";
+            // Both clients cancel then release when the chip still shows progress.
+            for step in 0..=2 {
+                if step == reply_at {
+                    let hash = ring::digest::Context::new(&ring::digest::SHA256);
+                    state.on_net(state.link_serial, dial, Net::Uploaded {
+                        id, result: Ok(path.into()), draft: Some(DraftFile::new(path, hash, false)),
+                    });
+                }
+                match step {
+                    0 => state.handle(Cmd::CancelUpload(id)),
+                    1 => state.handle(Cmd::FinishChatUpload { id, discard: false }),
+                    _ => {}
+                }
+            }
+            if reply_at != 0 {
+                assert!(matches!(wire.try_recv(), Ok(Out::CancelUpload(1))));
+            }
+            assert!(matches!(wire.try_recv(), Ok(Out::DiscardDraft { id: 1, .. })));
+            assert!(wire.try_recv().is_err());
+            state.on_net(state.link_serial, dial, Net::DraftDiscarded { id, removed: false });
+            assert!(state.draft_uploads.is_empty());
+            assert_eq!(seen.try_iter().filter(|(key, _)| key == "draft_cleanup_failed").count(), 1);
+        }
+    }
+
+    #[test]
+    fn an_upload_given_up_on_its_way_is_still_cleaned_up_or_warned_of() {
+        use crate::ssh::{DraftFile, Out};
+        let path = "/home/me/ThinkTerm_Uploads/photo";
+        let receipt = || Some(DraftFile::new(path, ring::digest::Context::new(&ring::digest::SHA256), false));
+        for (end, removes, warns) in [
+            (Net::Uploaded { id: 1, result: Err("draft cleanup unconfirmed".into()), draft: None }, false, true),
+            (Net::Uploaded { id: 1, result: Err("draft cleanup failed".into()), draft: None }, false, true),
+            (Net::Uploaded { id: 1, result: Err("cancelled".into()), draft: None }, false, false),
+            (Net::Uploaded { id: 1, result: Ok(path.into()), draft: receipt() }, true, false),
+        ] {
+            let mut state = state();
+            let mut wire = chat_link(&mut state);
+            let (notices, seen) = std::sync::mpsc::channel();
+            state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
+            state.ssh = Some(quic_params());
+            let id = 1;
+            state.handle(Cmd::Upload { id, name: "photo".into(), path: "/phone".into(), draft: true });
+            assert!(matches!(wire.try_recv(), Ok(Out::Upload { draft: true, .. })));
+            let dial = state.upload_dials[&id];
+            state.on_net(state.link_serial, dial, Net::UploadProgress { id, sent: 10, total: 10 });
+            state.handle(Cmd::CancelUpload(id));
+            state.handle(Cmd::FinishChatUpload { id, discard: false });
+            while let Ok(out) = wire.try_recv() {
+                assert!(matches!(out, Out::CancelUpload(1)));
+            }
+            state.on_net(state.link_serial, dial, end);
+            if removes {
+                assert!(matches!(wire.try_recv(), Ok(Out::DiscardDraft { id: 1, .. })));
+                state.on_net(state.link_serial, dial, Net::DraftDiscarded { id, removed: true });
+            }
+            assert!(wire.try_recv().is_err());
+            assert!(state.draft_uploads.is_empty());
+            let warned = seen.try_iter().filter(|(key, _)| key == "draft_cleanup_failed").count();
+            assert_eq!(warned, usize::from(warns));
+        }
     }
 
     #[test]
@@ -7048,7 +7454,11 @@ mod tests {
         let serial = state.link_serial;
         let link = crate::link::test_link();
         state.link = Some(link.clone());
-        let up = || Net::Connected { via: None, quic: None };
+        let up = || Net::Connected {
+            via: None,
+            quic: None,
+            windows: false,
+        };
         // The first dial, up, carrying an upload; then given up on.
         let (first, mut first_wire) = crate::link::test_dial(&link);
         state.handle(Cmd::Net { serial, dial: first, net: up() });
@@ -7068,7 +7478,7 @@ mod tests {
         assert_eq!((going.sent, going.total), (4, 10));
         state.handle(Cmd::Net { serial, dial: second, net: Net::UploadProgress { id: 2, sent: 10, total: 10 } });
         let path = "~/ThinkTerm_Uploads/notes.txt";
-        state.handle(Cmd::Net { serial, dial: second, net: Net::Uploaded { id: 2, result: Ok(path.into()) } });
+        state.handle(Cmd::Net { serial, dial: second, net: Net::Uploaded { draft: None, id: 2, result: Ok(path.into()) } });
         let done = upload_now(&state, 2);
         assert!(done.done && done.error.is_empty() && done.path == path);
         assert_eq!(done.sent, 10);
@@ -7087,6 +7497,7 @@ mod tests {
         let up = Net::Connected {
             via: None,
             quic: None,
+            windows: false,
         };
         state.handle(Cmd::Net {
             serial,
@@ -7108,6 +7519,7 @@ mod tests {
         );
         let path = "~/ThinkTerm_Uploads/notes.txt";
         let got_there = Net::Uploaded {
+            draft: None,
             id: 1,
             result: Ok(path.into()),
         };
@@ -7137,9 +7549,24 @@ mod tests {
         // before the first dial's thread has said goodbye.
         link.shutdown();
         let (second, mut answer) = link.begin_dial();
-        state.handle(Cmd::Net { serial, dial: first, net: Net::Connected { via: None, quic: None } });
-        state.handle(Cmd::Net { serial, dial: first, net: Net::Closed("let go".into()) });
-        assert!(matches!(answer.try_recv(), Ok(None)), "the second dial still waits for its own");
+        state.handle(Cmd::Net {
+            serial,
+            dial: first,
+            net: Net::Connected {
+                via: None,
+                quic: None,
+                windows: false,
+            },
+        });
+        state.handle(Cmd::Net {
+            serial,
+            dial: first,
+            net: Net::Closed("let go".into()),
+        });
+        assert!(
+            matches!(answer.try_recv(), Ok(None)),
+            "the second dial still waits for its own"
+        );
         assert!(!link.is_open());
         // Its own close still ends it.
         state.handle(Cmd::Net { serial, dial: second, net: Net::Closed("refused".into()) });

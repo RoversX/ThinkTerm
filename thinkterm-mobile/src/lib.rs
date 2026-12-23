@@ -16,6 +16,7 @@
 //! publishes them after a change, and [`Core::views`] reads the latest.
 
 mod addresses;
+mod cli;
 mod core;
 mod icons;
 mod install;
@@ -399,7 +400,9 @@ pub fn thread_mark(status: String, dot: String, live: bool, size: u32, dark: boo
 /// How an upload stands (`Core::upload_status`): how much of it has gone,
 /// and once it is `done` where the file is on the host and that path as a
 /// shell reads it, a space after it -- what the desktop pastes for a file
-/// dropped on a remote terminal -- or why there is none.
+/// dropped on a remote terminal -- or why there is none. `paste` is empty for
+/// a file that is there all the same, under a path no shell there reads as a
+/// word: it is only not to be typed.
 #[derive(uniffi::Record, Clone, Default)]
 pub struct UploadStatus {
     pub sent: u64,
@@ -408,6 +411,27 @@ pub struct UploadStatus {
     pub path: String,
     pub paste: String,
     pub error: String,
+}
+
+impl UploadStatus {
+    /// With `paste` filled in for one whose file is on the host.
+    fn with_paste(mut self) -> Self {
+        if self.done && self.error.is_empty() {
+            self.paste = pasted(&self.path).map_or_else(String::new, |word| word + " ");
+        }
+        self
+    }
+}
+
+/// `path`, where an upload landed, as one word of the shell in the terminal
+/// it is typed into; none for one that cannot be. A Windows computer's
+/// ThinkTerm leaves out of a file's name what its shells would read
+/// (`thinkterm host upload`); a folder above it may still hold some.
+fn pasted(path: &str) -> Option<String> {
+    match thinkterm_proto::host::windows_path(path) {
+        Some(path) => thinkterm_proto::host::typed(&path),
+        None => shlex::try_quote(path).ok().map(Into::into),
+    }
 }
 
 /// A file sent with what is said in a chat: one uploaded first
@@ -845,36 +869,33 @@ impl Core {
     /// be any size; it must stay where it is until the upload is done.
     /// Returns at once.
     pub fn upload_file(&self, id: u64, name: String, path: String) {
-        let total = std::fs::metadata(&path).map(|file| file.len()).unwrap_or(0);
-        if let Ok(mut published) = self.published.lock() {
-            published.uploads.insert(id, UploadStatus { total, ..Default::default() });
-        }
-        if self.tx.send(core::Cmd::Upload { id, name, path }).is_err() {
-            if let Ok(mut published) = self.published.lock() {
-                published.uploads.remove(&id);
-            }
-        }
+        self.start_upload(id, name, path, false);
+    }
+
+    /// Pre-upload an attachment while the user composes a message.
+    pub fn upload_chat_file(&self, id: u64, name: String, path: String) {
+        self.start_upload(id, name, path, true);
+    }
+
+    /// Discard only an explicitly removed, definitely unsent attachment.
+    /// Otherwise forget the receipt without touching the host's copy.
+    pub fn finish_chat_upload(&self, id: u64, discard: bool) {
+        let _ = self.tx.send(core::Cmd::FinishChatUpload { id, discard });
     }
 
     /// How upload `id` stands; none for one there is no word of. One
     /// that is done is forgotten once this has said so.
     pub fn upload_status(&self, id: u64) -> Option<UploadStatus> {
         let mut published = self.published.lock().ok()?;
-        let mut status = published.uploads.get(&id)?.clone();
+        let status = published.uploads.get(&id)?.clone();
         if status.done {
             published.uploads.remove(&id);
-            if status.error.is_empty() {
-                match shlex::try_quote(&status.path) {
-                    Ok(quoted) => status.paste = format!("{quoted} "),
-                    Err(_) => status.error = "the host named the file oddly".into(),
-                }
-            }
         }
-        Some(status)
+        Some(status.with_paste())
     }
 
-    /// Give upload `id` up: nothing of it is kept on the host. Also for
-    /// one begun whose file could not be made ready.
+    /// Stop a pending upload, including one whose file could not be prepared.
+    /// Cleanup is best effort if the connection fails as the file lands.
     pub fn cancel_upload(&self, id: u64) {
         let _ = self.tx.send(core::Cmd::CancelUpload(id));
     }
@@ -1459,11 +1480,89 @@ impl Core {
 }
 
 impl Core {
+    fn start_upload(&self, id: u64, name: String, path: String, draft: bool) {
+        let total = std::fs::metadata(&path).map(|file| file.len()).unwrap_or(0);
+        if let Ok(mut published) = self.published.lock() {
+            published.uploads.insert(id, UploadStatus { total, ..Default::default() });
+        }
+        if self.tx.send(core::Cmd::Upload { id, name, path, draft }).is_err() {
+            if let Ok(mut published) = self.published.lock() {
+                published.uploads.remove(&id);
+            }
+        }
+    }
+
     /// The first read of the views has the core publish them from then on,
     /// starting with the ones it has now.
     fn mark_views_read(&self) {
         if !self.views_read.swap(true, Ordering::Relaxed) {
             let _ = self.tx.send(core::Cmd::ViewsRead);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pasted, UploadStatus};
+
+    #[test]
+    fn an_uploads_path_is_typed_as_one_word() {
+        for (path, word) in [
+            (
+                "/home/user/ThinkTerm_Uploads/a.png",
+                "/home/user/ThinkTerm_Uploads/a.png",
+            ),
+            ("/home/user/it's.png", r#""/home/user/it's.png""#),
+            (
+                r"C:\Users\user\ThinkTerm_Uploads\a-1.png",
+                r#""C:\Users\user\ThinkTerm_Uploads\a-1.png""#,
+            ),
+            ("C:\\u\\é.png", "\"C:\\u\\é.png\""),
+            // Nothing in it is another command's beginning.
+            (r"C:\u\a&calc (1).png", r#""C:\u\a&calc (1).png""#),
+            (r"\\server\home\a b.png", r#""\\server\home\a b.png""#),
+        ] {
+            assert_eq!(pasted(path).as_deref(), Some(word), "{path}");
+        }
+        for path in [
+            "C:\\u\\a\".png",
+            "C:\\u\\a\nb.png",
+            r"C:\Users\a$(calc)\b.png",
+            "/home/user/a\0.png",
+        ] {
+            assert_eq!(pasted(path), None, "{path:?}");
+        }
+    }
+
+    /// A chat takes it by its path; a terminal is only not typed into.
+    #[test]
+    fn a_landed_upload_is_no_failure_where_its_path_cannot_be_typed() {
+        let landed = |path: &str| {
+            let status = UploadStatus {
+                done: true,
+                path: path.into(),
+                ..Default::default()
+            };
+            status.with_paste()
+        };
+        let status = landed("C:\\Users\\user$D\\ThinkTerm_Uploads\\a.png");
+        assert_eq!((status.paste.as_str(), status.error.as_str()), ("", ""));
+        assert_eq!(status.path, "C:\\Users\\user$D\\ThinkTerm_Uploads\\a.png");
+        assert_eq!(
+            landed("/home/me/ThinkTerm_Uploads/a b.png").paste,
+            "'/home/me/ThinkTerm_Uploads/a b.png' "
+        );
+        // One on its way, or that failed, has nothing to type.
+        let going = UploadStatus {
+            path: "/a".into(),
+            ..Default::default()
+        };
+        assert_eq!(going.with_paste().paste, "");
+        let failed = UploadStatus {
+            done: true,
+            error: "no".into(),
+            ..Default::default()
+        };
+        assert_eq!(failed.with_paste().paste, "");
     }
 }

@@ -779,6 +779,20 @@ struct ChatPage: View {
         // system's text size make it; the bars keep theirs.
         .environment(\.chatTextScale, scale)
         .background(Color.chromeBackdrop.ignoresSafeArea())
+        // A full-screen composer also covers the ordinary chat notices.
+        .overlay(alignment: .top) {
+            if feed.cleanupWarning != nil {
+                Text(tr("chat.cleanup_failed"))
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .padding(.horizontal, 12)
+                    .padding(.top, 52)
+                    .allowsHitTesting(false)
+            }
+        }
         .fullScreenCover(item: $shownPictures) { shown in
             PictureView(
                 pages: shown.pictures.map { picture in
@@ -2105,6 +2119,7 @@ private struct ChatComposer: View, Equatable {
             VStack(alignment: .leading, spacing: 0) {
                 if !files.isEmpty {
                     PickedFiles(files: files, retry: { model.chatRetry($0) }) { model.chatDetach($0) }
+                        .disabled(model.chatFeed.submitting)
                         .padding(.horizontal, 10)
                         .padding(.top, 10)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -4050,7 +4065,8 @@ private struct FileSheet: View {
                     .padding(.bottom, 8)
                     .frame(maxWidth: .infinity)
             }
-            .navigationTitle(file?.name ?? (path as NSString).lastPathComponent)
+            // One of a Windows computer's may have no slash.
+            .navigationTitle(file?.name ?? path.split(separator: path.contains("/") ? "/" : "\\").last.map(String.init) ?? path)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
