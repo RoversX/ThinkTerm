@@ -191,7 +191,18 @@ pub fn stream(endpoint: &Endpoint, path: &str, wait: Duration, quiet: Duration) 
 }
 
 /// This machine's own addresses: those of its network interfaces.
-fn own_addresses() -> Vec<IpAddr> {
+#[cfg(windows)]
+pub fn own_addresses() -> Vec<IpAddr> {
+    // Asked for no name, Windows gives them all (`getaddrinfo`).
+    ("", 0)
+        .to_socket_addrs()
+        .map(|found| found.map(|at| at.ip()).collect())
+        .unwrap_or_default()
+}
+
+/// This machine's own addresses: those of its network interfaces.
+#[cfg(unix)]
+pub fn own_addresses() -> Vec<IpAddr> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list` with a list it allocates, read here
@@ -468,6 +479,18 @@ mod tests {
         let endpoint = Endpoint::parse("http://192.0.2.1:4096", Some(Endpoint::basic("opencode", "pw"))).unwrap();
         let err = request(&endpoint, "GET", "/api/info", None, Duration::from_secs(1)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    #[test]
+    fn this_machines_own_addresses_are_its_own() {
+        let own = own_addresses();
+        assert!(!own.is_empty());
+        for address in own {
+            // One of a single link is bound only with that link's number.
+            if !matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+                TcpListener::bind((address, 0)).unwrap();
+            }
+        }
     }
 
     #[test]

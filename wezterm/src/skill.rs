@@ -198,11 +198,10 @@ impl SkillCommand {
             SkillSubCommand::Refresh => {
                 // Quietly: a machine without them has nothing to do.
                 refresh_skills();
-                #[cfg(unix)]
+                if let Err(err) =
+                    thinkterm_agent_chat::host::refresh_claude_mod(&Agent::Claude.home())
                 {
-                    if let Err(err) = thinkterm_agent_chat::host::refresh_claude_mod(&Agent::Claude.home()) {
-                        log::debug!("bringing the chat plugin in Claude Code up to date: {err:#}");
-                    }
+                    log::debug!("bringing the chat plugin in Claude Code up to date: {err:#}");
                 }
                 Ok(())
             }
@@ -351,11 +350,8 @@ fn setup(agents: &[Agent], dry_run: bool) -> Result<()> {
         println!("  skill  {line}  {}", shown(&skill));
 
         let hooks = agent.hooks_file();
-        if cfg!(windows) {
-            println!("  hook   not on Windows yet");
-            continue;
-        }
         let line = match read_settings(&hooks) {
+            _ if cfg!(windows) => "not on Windows yet".to_string(),
             Err(err) => format!("left alone: {err:#}"),
             Ok(settings) => {
                 let updated = with_hook(settings.clone());
@@ -373,20 +369,20 @@ fn setup(agents: &[Agent], dry_run: bool) -> Result<()> {
 
         // The phone chat's plugin, in place before any chat: a Claude
         // started from now on runs it, with no reload to have it take it in.
-        #[cfg(unix)]
-        {
-            if agent == Agent::Claude {
-                let line = if dry_run {
-                    "would be brought up to date".to_string()
-                } else {
-                    match thinkterm_agent_chat::host::install_claude_mod(&agent.home()) {
-                        Ok(true) => "written".to_string(),
-                        Ok(false) => "up to date".to_string(),
-                        Err(err) => format!("left alone: {err:#}"),
-                    }
-                };
-                println!("  chat   {line}  {}", shown(&agent.home().join("skills").join("thinkterm-chat")));
-            }
+        if agent == Agent::Claude {
+            let line = if dry_run {
+                "would be brought up to date".to_string()
+            } else {
+                match thinkterm_agent_chat::host::install_claude_mod(&agent.home()) {
+                    Ok(true) => "written".to_string(),
+                    Ok(false) => "up to date".to_string(),
+                    Err(err) => format!("left alone: {err:#}"),
+                }
+            };
+            println!(
+                "  chat   {line}  {}",
+                shown(&agent.home().join("skills").join("thinkterm-chat"))
+            );
         }
     }
     if !dry_run {
@@ -416,12 +412,12 @@ fn status(agents: &[Agent]) -> Result<()> {
             hook_state(&hooks).label()
         };
         println!("  hook   {state}  {}", shown(&hooks));
-        #[cfg(unix)]
-        {
-            if agent == Agent::Claude {
-                let state = thinkterm_agent_chat::host::claude_mod_state(&agent.home());
-                println!("  chat   {state}  {}", shown(&agent.home().join("skills").join("thinkterm-chat")));
-            }
+        if agent == Agent::Claude {
+            let state = thinkterm_agent_chat::host::claude_mod_state(&agent.home());
+            println!(
+                "  chat   {state}  {}",
+                shown(&agent.home().join("skills").join("thinkterm-chat"))
+            );
         }
     }
     Ok(())
@@ -476,16 +472,16 @@ fn remove(agents: &[Agent]) -> Result<()> {
         println!("  hook   {line}  {}", shown(&hooks));
 
         // The phone chat's plugin, which `setup` puts in.
-        #[cfg(unix)]
-        {
-            if agent == Agent::Claude {
-                let line = match thinkterm_agent_chat::host::remove_claude_mod(&agent.home()) {
-                    Ok(true) => "removed".to_string(),
-                    Ok(false) => "not there".to_string(),
-                    Err(err) => format!("left alone: {err:#}"),
-                };
-                println!("  chat   {line}  {}", shown(&agent.home().join("skills").join("thinkterm-chat")));
-            }
+        if agent == Agent::Claude {
+            let line = match thinkterm_agent_chat::host::remove_claude_mod(&agent.home()) {
+                Ok(true) => "removed".to_string(),
+                Ok(false) => "not there".to_string(),
+                Err(err) => format!("left alone: {err:#}"),
+            };
+            println!(
+                "  chat   {line}  {}",
+                shown(&agent.home().join("skills").join("thinkterm-chat"))
+            );
         }
     }
     Ok(())

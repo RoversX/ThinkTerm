@@ -6,18 +6,29 @@
 
 mod claude;
 mod codex;
+// Compiled for the tests of every system, used on Windows.
+#[cfg(any(windows, test))]
+mod door;
+#[cfg(unix)]
 mod soul;
 mod files;
 mod http;
+mod js;
 mod opencode;
 pub mod pi;
+mod private;
 mod rollout;
 mod thumb;
 use crate::ws;
 pub use crate::process::Target;
-use crate::process::{pane_env, pane_procs, listening_ports, connected_ports, environ_of, has_ended, is_mine, started_at, same_path, PaneProc};
+pub use http::own_addresses;
+use crate::process::{
+    alive, connected_ports, folder_of, listening_ports, pane_env, pane_procs, program_of, runs_in,
+    same_path, PaneProc, Watched,
+};
 
 use crate::{Ev, Need, Op, MAX_LINE};
+use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
@@ -28,7 +39,20 @@ use std::sync::{mpsc, Arc, Mutex};
 /// with it connects without having it reload its plugins. Whether that
 /// changed anything.
 pub fn install_claude_mod(claude: &std::path::Path) -> anyhow::Result<bool> {
+    ready_chat_dir(true)?;
     claude::install_into(claude)
+}
+
+/// Has the chat folder there, for this person alone, before an agent leaves
+/// something in it: that one would make it as any other folder.
+fn ready_chat_dir(required: bool) -> io::Result<()> {
+    if let Err(err) = private::own_dir(&pi::chat_dir()) {
+        if cfg!(windows) && required {
+            return Err(err);
+        }
+        log::debug!("making the chat folder: {err}");
+    }
+    Ok(())
 }
 
 /// [`install_claude_mod`], only where ours is in place already: brought up
@@ -187,6 +211,13 @@ impl Place {
         *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(at.into());
     }
 
+    /// Only called with the PID matched to this pane by the agent bridge.
+    /// A non-local OSC 7 URL alone must never authorize a network share.
+    fn use_process_folder(&self, pid: Option<u32>) {
+        let cwd = pid.and_then(folder_of).filter(|path| path.is_absolute());
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = cwd;
+    }
+
     fn get(&self) -> Option<PathBuf> {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
@@ -273,7 +304,11 @@ pub fn run(
     out: Out,
     pane: Option<Box<dyn PaneControl>>,
 ) -> anyhow::Result<()> {
+    if let Err(err) = ready_chat_dir(matches!(target.agent.as_str(), "pi" | "omp" | "claude")) {
+        return Ok(out.error(None, format!("cannot protect the agent chat folder: {err}"))?);
+    }
     match target.agent.as_str() {
+        #[cfg(unix)]
         "soul" => soul::run(&target, input, out),
         "codex" => codex::run(&target, input, out),
         // OMP (Oh My Pi) is a fork of Pi: the same extension speaks for it.
@@ -284,14 +319,76 @@ pub fn run(
     }
 }
 
-/// A process that has exited may still be waiting for its parent to reap it.
-fn alive(pid: u32) -> bool {
-    let Ok(raw) = libc::pid_t::try_from(pid) else {
+/// Whether the pane holds a program on this machine that may be its agent,
+/// going by the names agents run under, and by what `node` and `bun` run.
+pub fn runs_here(target: &Target) -> bool {
+    let programs = match target.agent.as_str() {
+        "codex" => codex::PROGRAMS,
+        "pi" | "omp" => pi::PROGRAMS,
+        "opencode" => opencode::PROGRAMS,
+        "claude" => claude::PROGRAMS,
+        _ => return false,
+    };
+    pane_procs(target, programs)
+        .iter()
+        .any(|proc| is_an_agent(&proc.argv))
+}
+
+/// Whether a program's arguments, its own name first, may be an agent's:
+/// `node` and `bun` run any script, and those agents that are one.
+fn is_an_agent(argv: &[String]) -> bool {
+    /// Claude Code's package, and that of Pi and OMP.
+    const PACKAGES: [&str; 2] = ["claude-code", "pi-coding-agent"];
+    fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
+        path.split(['/', '\\'])
+    }
+    let Some((program, args)) = argv.split_first() else {
         return false;
     };
-    // Signal 0 checks without sending. EPERM means the process is there.
-    let sent = unsafe { libc::kill(raw, 0) };
-    (sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)) && !has_ended(pid)
+    let name = parts(program)
+        .next_back()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(name.strip_suffix(".exe").unwrap_or(&name), "node" | "bun") {
+        return true;
+    }
+    let script = args.iter().find(|arg| !arg.starts_with('-'));
+    script.is_some_and(|script| parts(script).any(|part| PACKAGES.contains(&part)))
+}
+
+/// The variable that names a person's own folder.
+const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+/// The person's own folder.
+fn home() -> PathBuf {
+    std::env::var_os(HOME)
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Moves a file written aside to where it goes: one that cannot be (Windows
+/// replaces none that a program holds open) does not stay beside it.
+fn put_in_place(staged: &std::path::Path, file: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    private::move_onto(staged, file)
+        .inspect_err(|_| drop(std::fs::remove_file(staged)))
+        .with_context(|| format!("putting {} in place", file.display()))
+}
+
+/// `path` as the system itself has it, its links followed. Windows says that
+/// in a form of its own (`\\?\C:\a`), which programs do not read as the
+/// folder they were given.
+fn real_path(path: &std::path::Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    #[cfg(windows)]
+    if let Some(plain) = real.to_str().and_then(|real| real.strip_prefix(r"\\?\")) {
+        return Some(match plain.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}").into(),
+            None => plain.into(),
+        });
+    }
+    Some(real)
 }
 
 /// Unix seconds now.
@@ -331,6 +428,80 @@ pub(crate) fn names_with(text: &str, sign: char, name: &str) -> bool {
     })
 }
 
+/// What a tool is given, all of it, as the question whether it may be used
+/// shows it: who says yes to it has read what it is. Each part on a line of
+/// its own under its name, even the only one.
+pub(crate) fn all_given(name: &str, input: &Value) -> String {
+    let given = given(input);
+    if given.is_empty() {
+        if input.is_null() || input.is_object() {
+            return name.to_string();
+        }
+        return format!("{name}: {}", set_in(&said_whole(input)));
+    }
+    let mut body = name.to_string();
+    for (key, value) in given {
+        body.push('\n');
+        body.push_str(&key);
+        body.push_str(": ");
+        body.push_str(&value);
+    }
+    body
+}
+
+/// The parts of what a tool is given, by their names, as they are shown:
+/// no name or value reads as another part. A name that is not plain is in
+/// quotes with its odd letters written out, and the lines of a value after
+/// its first are set in.
+pub(crate) fn given(input: &Value) -> Vec<(String, String)> {
+    input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| (named(key), set_in(&said_whole(value))))
+        .collect()
+}
+
+fn said_whole(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string)
+}
+
+/// A part's name as it is shown: as it is when it is plain, else in quotes
+/// with what is not plain in it written out (`"a: b\n"`).
+fn named(key: &str) -> String {
+    let plain = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if plain {
+        key.to_string()
+    } else {
+        format!("\"{}\"", key.escape_debug())
+    }
+}
+
+/// `text` with each line after its first set in by two spaces, so that none
+/// of them reads as a part of its own (`url: …`). Whatever a screen may start
+/// a line at is a line's end here: `\r`, and the separators of lines and
+/// paragraphs.
+fn set_in(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                out.push_str("\n  ")
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The head of `text`: at most `max` bytes, on a character boundary.
 pub(crate) fn head(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -357,6 +528,76 @@ mod tests {
 
         let mut long = io::Cursor::new(vec![b'x'; MAX_LINE + 2]);
         assert!(read_line(&mut long).is_err());
+    }
+
+    #[test]
+    fn a_matched_process_can_supply_an_unknown_folder() {
+        let place = Place::new(None);
+        let reader = place.clone();
+        place.use_process_folder(Some(std::process::id()));
+        if cfg!(any(windows, target_os = "linux")) {
+            assert_eq!(reader.get(), Some(std::env::current_dir().unwrap()));
+        }
+        place.use_process_folder(None);
+        assert_eq!(reader.get(), None);
+    }
+
+    #[test]
+    fn what_node_and_bun_run_tells_an_agent_from_any_other_script() {
+        let says = |line: &str| {
+            let argv: Vec<String> = line.split('|').map(str::to_string).collect();
+            is_an_agent(&argv)
+        };
+        for line in [
+            "claude",
+            r"C:\Users\me\.local\bin\claude.exe|--resume",
+            r"node|C:\Users\me\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js",
+            r"C:\Program Files\nodejs\Node.exe|--no-warnings|C:/npm/node_modules/@anthropic-ai/claude-code/cli.js|-c",
+            r"bun.exe|C:\Users\me\.bun\install\global\node_modules\@oh-my-pi\pi-coding-agent\dist\cli.js",
+        ] {
+            assert!(says(line), "{line}");
+        }
+        for line in [
+            "node",
+            "bun|run|dev",
+            r"node|C:\src\claude-experiments\server.js",
+            r"node|server.js|--root|C:\src\claude-code",
+        ] {
+            assert!(!says(line), "{line}");
+        }
+        assert!(!is_an_agent(&[]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_in_the_pane_is_told_from_one_elsewhere() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let codex = dir.path().join("codex");
+        std::os::unix::fs::symlink("/bin/sleep", &codex).unwrap();
+        let mut running = std::process::Command::new(&codex)
+            .arg0("sleep")
+            .arg("60")
+            .env("WEZTERM_PANE", "7")
+            .spawn()
+            .unwrap();
+        let target = |pane, agent: &str| Target {
+            pane,
+            agent: agent.into(),
+            ..Target::default()
+        };
+        // It has its name once it runs its own program.
+        let seen = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            runs_here(&target(7, "codex"))
+        });
+        let others = [target(8, "codex"), target(7, "claude"), target(7, "soul")]
+            .map(|other| runs_here(&other));
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert!(seen);
+        assert_eq!(others, [false; 3]);
+        assert!(!runs_here(&target(7, "codex")));
     }
 
     #[test]

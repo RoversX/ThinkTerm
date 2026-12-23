@@ -2,7 +2,8 @@
 //! a phone to show beside what was said and done: made here, beside the
 //! files, so that only they cross the connection.
 
-use crate::{Attachment, Ev, Item};
+use super::private;
+use crate::{paths, Attachment, Ev, Item};
 use base64::Engine;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -35,7 +36,12 @@ pub(crate) fn of_file(path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
-    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file() && meta.len() <= LARGEST)?;
+    // No working share is authorized for an automatic preview.
+    let inspected = super::files::thumbnail_source(path)?;
+    let meta = &inspected.meta;
+    if !meta.is_file() || meta.len() > LARGEST {
+        return None;
+    }
     let as_is = (meta.modified().ok(), meta.len());
     let made = MADE.get_or_init(Default::default);
     if let Some((then, known)) = made.lock().ok()?.get(path) {
@@ -43,7 +49,10 @@ pub(crate) fn of_file(path: &str) -> Option<String> {
             return known.clone();
         }
     }
-    let small = std::fs::read(path).ok().and_then(|bytes| of_bytes(&bytes));
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    inspected.reader().ok()?.take(LARGEST + 1).read_to_end(&mut bytes).ok()?;
+    let small = (bytes.len() as u64 <= LARGEST).then(|| of_bytes(&bytes)).flatten();
     made.lock().ok()?.insert(path.to_string(), (as_is, small.clone()));
     small
 }
@@ -78,7 +87,7 @@ const PICTURE_DATA_LARGEST: usize = 30 << 20;
 /// made as it is sent ([`fill_line`]).
 pub(crate) fn picture_file(path: &str) -> Attachment {
     Attachment {
-        name: path.rsplit('/').next().unwrap_or(path).to_string(),
+        name: paths::file_name(path).to_string(),
         image: true,
         path: Some(path.to_string()),
         thumb: None,
@@ -165,7 +174,9 @@ fn picture_part(part: &Value, dir: &std::path::Path) -> Option<Attachment> {
     };
     if let Some(url) = url {
         if let Some(path) = url.strip_prefix("file://") {
-            return Some(picture_file(&super::opencode::percent_decoded(path)));
+            return Some(picture_file(&paths::of_file_url(
+                &super::opencode::percent_decoded(path),
+            )));
         }
         let (head, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
         let mime = if head.starts_with("image/") { head.to_string() } else { mime };
@@ -195,8 +206,8 @@ fn kept_picture(dir: &std::path::Path, mime: &str, data: &str) -> Option<String>
             .open(&file)
             .and_then(|f| f.set_modified(std::time::SystemTime::now()));
     } else {
-        create_private_dir(dir).ok()?;
-        write_private(&file, &bytes).ok()?;
+        private::create_dir(dir).ok()?;
+        private::write(&file, &bytes).ok()?;
         let_go_of_old(dir);
     }
     Some(file.to_string_lossy().into_owned())
@@ -230,24 +241,6 @@ fn let_go_of_old(dir: &std::path::Path) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-#[cfg(unix)]
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
-}
-
-#[cfg(unix)]
-fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    // Written aside and moved in whole: a reader never finds half of it.
-    let part = file.with_extension(format!("part-{}", std::process::id()));
-    let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?;
-    out.write_all(bytes)?;
-    drop(out);
-    std::fs::rename(&part, file)
 }
 
 /// Small pictures for the pictures in what was said and done, where a line
@@ -297,6 +290,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_file_url_on_a_share_stays_on_that_share() {
+        let image = serde_json::json!({"type":"image", "url":"file://office/shared/a%20b.png"});
+        let picture = picture_part(&image, std::path::Path::new(".")).unwrap();
+        assert_eq!(picture.path.as_deref(), Some(r"\\office\shared\a b.png"));
+        assert_eq!(picture.name, "a b.png");
+    }
+
+    #[test]
     fn a_picture_gets_a_small_one_and_anything_else_none() {
         let dir = tempfile::tempdir().unwrap();
         let picture = dir.path().join("shot.png");
@@ -311,9 +312,10 @@ mod tests {
         assert!(of_file(text.to_str().unwrap()).is_none());
         assert!(of_file("/no/such/file.png").is_none());
 
+        // As JSON has it: a path of Windows' has backslashes.
+        let path = serde_json::to_string(&picture).unwrap();
         let line = format!(
-            r#"{{"ev":"item","item":{{"kind":"user","id":"u","text":"look","attachments":[{{"name":"shot.png","image":true,"path":"{}"}}]}}}}"#,
-            picture.display()
+            r#"{{"ev":"item","item":{{"kind":"user","id":"u","text":"look","attachments":[{{"name":"shot.png","image":true,"path":{path}}}]}}}}"#
         );
         let filled: Ev = serde_json::from_str(&fill_line(&line)).unwrap();
         let Ev::Item {
@@ -330,8 +332,7 @@ mod tests {
         let one = of_file(picture.to_str().unwrap()).unwrap().len();
         let user = |id: &str| {
             format!(
-                r#"{{"kind":"user","id":"{id}","text":"","attachments":[{{"name":"a.png","image":true,"path":"{}"}}]}}"#,
-                picture.display()
+                r#"{{"kind":"user","id":"{id}","text":"","attachments":[{{"name":"a.png","image":true,"path":{path}}}]}}"#
             )
         };
         let history = format!(r#"{{"ev":"history","items":[{},{}],"more":false,"reset":true}}"#, user("old"), user("new"));

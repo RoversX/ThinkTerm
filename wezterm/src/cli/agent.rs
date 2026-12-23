@@ -73,9 +73,8 @@ impl AgentCommand {
 }
 
 impl AgentChatCommand {
-    #[cfg(unix)]
     async fn run(&self, client: Client) -> anyhow::Result<()> {
-        use thinkterm_agent_chat::host::{Out, Target};
+        use thinkterm_agent_chat::host::{runs_here, Out, Target};
         use thinkterm_agent_chat::Need;
 
         let out = Out::stdout();
@@ -89,6 +88,19 @@ impl AgentChatCommand {
             out.error(Some(Need::Unsupported), format!("no agent found in pane {}", self.pane))?;
             return Ok(());
         };
+        let mut target = Target {
+            pane: self.pane as u64,
+            agent,
+            cwd: None,
+            // The mux the pane belongs to, which its programs know it by.
+            mux_socket: client
+                .unix_socket_path()
+                .map(|path| path.to_string_lossy().into_owned()),
+        };
+        // On Windows a pane's program is the newest one in it, which may be
+        // an `ssh` the agent runs, and a folder may be on a server's share:
+        // an agent that runs here is not taken for one elsewhere by either.
+        let here = cfg!(windows) && runs_here(&target);
         // An agent the pane reaches over ssh runs on another machine: what
         // the bridge can reach is this one's.
         let programs = client.get_foreground_programs().await?;
@@ -97,7 +109,7 @@ impl AgentChatCommand {
             .iter()
             .find(|entry| entry.pane_id == self.pane)
             .map(|entry| entry.program.executable.as_str())
-            .filter(|program| REMOTE_SHELLS.contains(program))
+            .filter(|program| !here && leads_elsewhere(program))
         {
             out.error(Some(Need::NotHere), format!("pane {} runs {remote}", self.pane))?;
             return Ok(());
@@ -118,19 +130,23 @@ impl AgentChatCommand {
                 }
             }
         }
-        if let Some(host) = working_dir.as_ref().and_then(|url| url.host_str()).filter(|host| !this_machine(host)) {
-            out.error(Some(Need::NotHere), format!("pane {} is on {host}", self.pane))?;
-            return Ok(());
+        match working_dir
+            .as_ref()
+            .and_then(|url| url.host_str())
+            .filter(|host| !this_machine(host))
+        {
+            Some(host) if !here => {
+                out.error(
+                    Some(Need::NotHere),
+                    format!("pane {} is on {host}", self.pane),
+                )?;
+                return Ok(());
+            }
+            // Any program in the pane can say the folder is on a share: its
+            // server is not asked on that word.
+            Some(_) => {}
+            None => target.cwd = working_dir.as_ref().and_then(local_path),
         }
-        let cwd = working_dir.as_ref().and_then(local_path);
-        // The mux the pane belongs to, which its programs know it by.
-        let mux_socket = client.unix_socket_path().map(|path| path.to_string_lossy().into_owned());
-        let target = Target {
-            pane: self.pane as u64,
-            agent,
-            cwd,
-            mux_socket,
-        };
         // The agent is talked with directly; the mux is kept for its pane,
         // which the bridge may type into (to have the agent take in its
         // extension).
@@ -147,21 +163,39 @@ impl AgentChatCommand {
         })
         .await
     }
-
-    #[cfg(not(unix))]
-    async fn run(&self, _client: Client) -> anyhow::Result<()> {
-        anyhow::bail!("agent chat is not available on this system")
-    }
 }
 
-/// Programs whose pane is a window onto another machine.
-#[cfg(unix)]
-const REMOTE_SHELLS: [&str; 6] = ["ssh", "mosh", "mosh-client", "et", "autossh", "tsh"];
+/// Programs whose pane is a window onto another machine, or, with `wsl`,
+/// onto a Linux on this one that no program of Windows' sees into.
+const REMOTE_SHELLS: [&str; 8] = [
+    "ssh",
+    "mosh",
+    "mosh-client",
+    "et",
+    "autossh",
+    "tsh",
+    "wsl",
+    "wslhost",
+];
+
+/// Whether `program`, the file one runs from, is of those.
+fn leads_elsewhere(program: &str) -> bool {
+    let name = match program
+        .len()
+        .checked_sub(4)
+        .and_then(|at| program.split_at_checked(at))
+    {
+        Some((name, end)) if end.eq_ignore_ascii_case(".exe") => name,
+        _ => program,
+    };
+    REMOTE_SHELLS
+        .iter()
+        .any(|shell| shell.eq_ignore_ascii_case(name))
+}
 
 /// The agent's pane, through the mux that owns it: whether its agent
 /// rests, its screen, and typing into it. Asked from the bridge's own
 /// thread, which waits for each answer.
-#[cfg(unix)]
 struct MuxPane {
     client: Client,
     pane: mux::pane::PaneId,
@@ -169,7 +203,6 @@ struct MuxPane {
     agent: String,
 }
 
-#[cfg(unix)]
 impl thinkterm_agent_chat::host::PaneControl for MuxPane {
     fn agent(&self) -> thinkterm_agent_chat::host::AgentHere {
         use thinkterm_agent_chat::host::AgentHere;
@@ -271,7 +304,6 @@ impl thinkterm_agent_chat::host::PaneControl for MuxPane {
 /// Whether a host OSC 7 names is this machine: empty, localhost, this
 /// machine's name (with or without its domain), or one of its addresses
 /// (an IPv6 one in a URL's brackets).
-#[cfg(unix)]
 fn this_machine(host: &str) -> bool {
     let short = |name: &str| name.split('.').next().unwrap_or(name).to_ascii_lowercase();
     let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
@@ -279,7 +311,14 @@ fn this_machine(host: &str) -> bool {
         return true;
     }
     if let Ok(address) = bare.parse::<std::net::IpAddr>() {
-        return address.is_loopback() || own_addresses().contains(&address);
+        return address.is_loopback()
+            || thinkterm_agent_chat::host::own_addresses().contains(&address);
+    }
+    // The name PowerShell has, which Windows cuts to 15 characters.
+    if cfg!(windows)
+        && std::env::var("COMPUTERNAME").is_ok_and(|name| name.eq_ignore_ascii_case(bare))
+    {
+        return true;
     }
     hostname::get()
         .ok()
@@ -287,43 +326,7 @@ fn this_machine(host: &str) -> bool {
         .is_none_or(|name| short(&name) == short(bare))
 }
 
-/// The addresses of this machine's own network interfaces.
-#[cfg(unix)]
-fn own_addresses() -> Vec<std::net::IpAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let mut found = Vec::new();
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs fills `list` with a list it allocates, read here
-    // while it lives and given back to freeifaddrs once.
-    unsafe {
-        if libc::getifaddrs(&mut list) != 0 {
-            return found;
-        }
-        let mut at = list;
-        while !at.is_null() {
-            let entry = &*at;
-            if !entry.ifa_addr.is_null() {
-                match i32::from((*entry.ifa_addr).sa_family) {
-                    libc::AF_INET => {
-                        let v4 = &*(entry.ifa_addr as *const libc::sockaddr_in);
-                        found.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))));
-                    }
-                    libc::AF_INET6 => {
-                        let v6 = &*(entry.ifa_addr as *const libc::sockaddr_in6);
-                        found.push(IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.s6_addr)));
-                    }
-                    _ => {}
-                }
-            }
-            at = entry.ifa_next;
-        }
-        libc::freeifaddrs(list);
-    }
-    found
-}
-
 /// The path of a `file://` URL, whatever host OSC 7 put in it.
-#[cfg(unix)]
 fn local_path(url: &url::Url) -> Option<std::path::PathBuf> {
     if url.scheme() != "file" {
         return None;
@@ -580,7 +583,32 @@ impl AgentListCommand {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[test]
+    fn a_window_onto_another_machine_is_known_by_its_program() {
+        for program in [
+            "ssh",
+            "ssh.exe",
+            "SSH.EXE",
+            "mosh-client",
+            "wsl.exe",
+            "wslhost.exe",
+        ] {
+            assert!(leads_elsewhere(program), "{}", program);
+        }
+        for program in [
+            "",
+            "claude",
+            "claude.exe",
+            "ssh-agent.exe",
+            "sshd",
+            ".exe",
+            "é.exe",
+            "xssh",
+        ] {
+            assert!(!leads_elsewhere(program), "{}", program);
+        }
+    }
+
     #[test]
     fn this_machine_by_name_or_address() {
         assert!(this_machine(""));

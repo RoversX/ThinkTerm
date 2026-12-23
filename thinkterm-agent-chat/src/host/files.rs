@@ -3,6 +3,10 @@
 //! crosses the connection -- the start of its text and how it is
 //! coloured, or a picture of it no larger than a phone shows.
 
+#[cfg(windows)]
+use crate::paths;
+#[cfg(windows)]
+mod windows;
 use crate::{FileShown, FILE_TEXT_SHOWN};
 use base64::Engine;
 use std::io::Read;
@@ -25,15 +29,118 @@ const SPANS_KEPT: usize = 60_000;
 /// `path` as the conversation named it, where it is on this machine: one
 /// from home (`~/`), or from where the agent was started.
 pub(crate) fn resolve(path: &str, cwd: Option<&Path>) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    let from_home = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix(r"~\").filter(|_| cfg!(windows)));
+    if let Some(rest) = from_home {
+        return super::home().join(rest);
     }
     let given = Path::new(path);
     match cwd {
         Some(cwd) if given.is_relative() => cwd.join(given),
         _ => given.to_path_buf(),
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn same_dir(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
+/// Do not canonicalize paths from other loaded conversations. That can
+/// contact a share before we even know which conversation owns the pane.
+#[cfg(windows)]
+pub(super) fn same_dir(a: &Path, b: &Path) -> bool {
+    fn spelling(path: &str) -> PathBuf {
+        let path = path.replace('/', "\\").to_lowercase();
+        match path.strip_prefix(r"\\?\unc\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(&path)),
+        }
+    }
+    let (Some(left), Some(right)) = (a.to_str(), b.to_str()) else { return false };
+    a.is_absolute() && b.is_absolute() && spelling(left) == spelling(right)
+}
+
+/// Where `path` is on this machine, for it to be looked at. Windows signs in
+/// to a server whose share is opened: only to the one the agent works on
+/// already, not to any that a text names.
+fn reach(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let at = resolve(path, cwd);
+    #[cfg(windows)]
+    {
+        // A missing agent directory cannot be replaced by the SSH
+        // bridge's own current directory.
+        if !at.is_absolute() {
+            return None;
+        }
+        let share = |path: &Path| paths::share_of(&path.to_string_lossy());
+        if share(&at).is_some_and(|share_named| cwd.and_then(share) != Some(share_named)) {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// On Windows the metadata and bytes must come from the same handle,
+/// opened without following reparse points. On Unix check the file type
+/// before opening so a pipe without a writer cannot block the bridge.
+pub(super) struct Inspected {
+    at: PathBuf,
+    pub(super) meta: std::fs::Metadata,
+    #[cfg(windows)]
+    file: std::fs::File,
+}
+
+impl Inspected {
+    pub(super) fn reader(&self) -> std::io::Result<std::fs::File> {
+        #[cfg(windows)]
+        return self.file.try_clone();
+        #[cfg(not(windows))]
+        std::fs::File::open(&self.at)
+    }
+}
+
+fn inspect(path: &str, cwd: Option<&Path>, read: bool) -> std::io::Result<Inspected> {
+    let at = reach(path, cwd).ok_or(std::io::ErrorKind::PermissionDenied)?;
+    inspect_at(at, read)
+}
+
+/// A thumbnail has no authorized working share. Use the literal path,
+/// without expanding home-relative names from the conversation.
+pub(super) fn thumbnail_source(path: &str) -> Option<Inspected> {
+    #[cfg(windows)]
+    if !Path::new(path).is_absolute() || paths::share_of(path).is_some() {
+        return None;
+    }
+    inspect_at(PathBuf::from(path), true).ok()
+}
+
+fn inspect_at(at: PathBuf, read: bool) -> std::io::Result<Inspected> {
+    #[cfg(windows)]
+    {
+        let file = windows::open(&at, read)?;
+        let meta = file.metadata()?;
+        Ok(Inspected { at, meta, file })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = read;
+        let meta = std::fs::metadata(&at)?;
+        Ok(Inspected { at, meta })
+    }
+}
+
+/// What the question whether the whole of the file at `path` may be written
+/// says besides: that nothing is left of what is in it, if something is.
+pub(crate) fn said_of_write(path: &str, cwd: Option<&Path>) -> &'static str {
+    match inspect(path, cwd, false) {
+        Err(err) if cfg!(windows) && err.kind() != std::io::ErrorKind::NotFound => {
+            "\noverwrites the file, if there is one"
+        }
+        Ok(file) if file.meta.is_file() && file.meta.len() > 0 => "\noverwrites the file",
+        _ => "",
     }
 }
 
@@ -43,14 +150,14 @@ pub(crate) fn open(path: &str, cwd: Option<&Path>) -> FileShown {
         path: path.to_string(),
         ..FileShown::default()
     };
-    let at = resolve(path, cwd);
-    let meta = match std::fs::metadata(&at) {
-        Ok(meta) => meta,
+    let inspected = match inspect(path, cwd, true) {
+        Ok(file) => file,
         Err(err) => {
             shown.error = Some(if err.kind() == std::io::ErrorKind::NotFound { "missing" } else { "unreadable" }.into());
             return shown;
         }
     };
+    let meta = &inspected.meta;
     if meta.is_dir() {
         shown.error = Some("folder".into());
         return shown;
@@ -62,7 +169,7 @@ pub(crate) fn open(path: &str, cwd: Option<&Path>) -> FileShown {
         return shown;
     }
     shown.size = meta.len();
-    let Ok(mut file) = std::fs::File::open(&at) else {
+    let Ok(mut file) = inspected.reader() else {
         shown.error = Some("unreadable".into());
         return shown;
     };
@@ -107,7 +214,7 @@ pub(crate) fn open(path: &str, cwd: Option<&Path>) -> FileShown {
     }
     shown.cut = meta.len() > bytes.len() as u64;
     let text = whole_text(bytes, shown.cut);
-    let language = thinkterm_syntax::detect_path(&at, &text);
+    let language = thinkterm_syntax::detect_path(&inspected.at, &text);
     shown.language = language.map(|l| l.as_str().to_string());
     // Markdown is laid out, not coloured.
     if let Some(language) = language.filter(|l| *l != thinkterm_syntax::LanguageId::Markdown) {
@@ -279,15 +386,132 @@ mod tests {
         // Text that begins as a weak picture mark does is text.
         std::fs::write(dir.join("plan.txt"), "P1: ship the fix\nBM later\n").unwrap();
         assert_eq!(open("plan.txt", Some(&dir)).text.as_deref(), Some("P1: ship the fix\nBM later\n"));
-        // A pipe is not waited on: opening one with no writer never ends.
-        let pipe = dir.join("pipe");
-        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-        assert_eq!(open(pipe.to_str().unwrap(), None).error.as_deref(), Some("unreadable"));
-        // A name is taken as it is, its spaces too.
-        std::fs::write(dir.join("report "), "with a space").unwrap();
-        std::fs::write(dir.join("report"), "without").unwrap();
-        assert_eq!(open("report ", Some(&dir)).text.as_deref(), Some("with a space"));
+        #[cfg(unix)]
+        {
+            // A pipe is not waited on: opening one with no writer never ends.
+            let pipe = dir.join("pipe");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(
+                open(pipe.to_str().unwrap(), None).error.as_deref(),
+                Some("unreadable")
+            );
+            // A name is taken as it is, its spaces too.
+            std::fs::write(dir.join("report "), "with a space").unwrap();
+            std::fs::write(dir.join("report"), "without").unwrap();
+            assert_eq!(
+                open("report ", Some(&dir)).text.as_deref(),
+                Some("with a space")
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_over_what_is_in_a_file_says_so() {
+        let dir = scratch("over");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("empty"), "").unwrap();
+        let whole = dir.join("a.txt").display().to_string();
+        for path in ["a.txt", whole.as_str()] {
+            assert_eq!(said_of_write(path, Some(&dir)), "\noverwrites the file");
+        }
+        for path in ["b.txt", "empty", ".", "none/a.txt"] {
+            assert_eq!(said_of_write(path, Some(&dir)), "");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_from_home_is_taken_from_there() {
+        let home = super::super::home();
+        assert_eq!(
+            resolve("~/a/b.txt", Some(Path::new("/w"))),
+            home.join("a/b.txt")
+        );
+        // Only Windows parts a path at a backslash too.
+        let named = resolve(r"~\a.txt", None);
+        assert_eq!(
+            named,
+            if cfg!(windows) {
+                home.join("a.txt")
+            } else {
+                PathBuf::from(r"~\a.txt")
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn comparing_project_folders_never_needs_to_open_them() {
+        let same = |a: &str, b: &str| same_dir(Path::new(a), Path::new(b));
+        assert!(same(r"\\?\C:\Work", "c:/work/"));
+        assert!(same(r"\\?\UNC\host\share\Repo", r"\\host\share\repo"));
+        assert!(!same(r"\\host\share\repo", r"\\host\other\repo"));
+        assert!(!same(r"C:\work", r"D:\work"));
+        assert!(!same("relative", "relative"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_cards_warnings_and_thumbnails_reject_links_including_parents() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let picture = real.join("photo.png");
+        image::RgbImage::new(2, 2).save(&picture).unwrap();
+        let thumb = super::super::thumb::of_file;
+        assert!(thumb(picture.to_str().unwrap()).is_some());
+        let parent = dir.path().join("linked");
+        if let Err(err) = symlink_dir(&real, &parent) {
+            // Creating symlinks can require Developer Mode.
+            if err.raw_os_error() == Some(1314) { return; }
+            panic!("{err}");
+        }
+        let leaf = dir.path().join("leaf.png");
+        symlink_file(&picture, &leaf).unwrap();
+        for link in [parent.join("photo.png"), leaf] {
+            let path = link.to_str().unwrap();
+            assert!(open(path, None).error.is_some());
+            assert!(thumb(path).is_none());
+            assert_eq!(said_of_write(path, None), "\noverwrites the file, if there is one");
+        }
+    }
+
+    /// No server a text names is signed in to: refused before it is asked,
+    /// as one that is not there would be waited on.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_is_opened_only_where_the_agent_works_on_it() {
+        let cwd = Path::new(r"\\server\share\project");
+        assert_eq!(reach("file.txt", Some(cwd)), Some(cwd.join("file.txt")));
+        assert_eq!(reach("file.txt", None), None);
+        assert_eq!(reach(r"\\server\other\file.txt", Some(cwd)), None);
+        let file = r"\\server\share\project\file.txt";
+        assert_eq!(reach(file, Some(cwd)), Some(PathBuf::from(file)));
+        let began = std::time::Instant::now();
+        for (path, cwd) in [
+            (r"\\192.0.2.1\share\a.txt", None),
+            ("//192.0.2.1/share/a.txt", Some(r"C:\w")),
+            (r"\\192.0.2.1\share\a.txt", Some(r"\\192.0.2.1\other")),
+            (r"\\.\pipe\a", Some(r"C:\w")),
+        ] {
+            assert_eq!(
+                open(path, cwd.map(Path::new)).error.as_deref(),
+                Some("unreadable"),
+                "{path}"
+            );
+            assert!(super::super::thumb::of_file(path).is_none());
+            assert_eq!(
+                said_of_write(path, cwd.map(Path::new)),
+                "\noverwrites the file, if there is one"
+            );
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

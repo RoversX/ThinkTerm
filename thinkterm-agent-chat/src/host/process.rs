@@ -1,8 +1,14 @@
 //! Identify the processes and local services belonging to a mux pane.
 use std::path::PathBuf;
+#[cfg(feature = "host")]
+use std::time::{Duration, SystemTime};
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod macos;
+// Windows', whose way of asking a Linux test can try as well.
+#[cfg(any(windows, all(test, feature = "host", target_os = "linux")))]
+#[path = "windows.rs"]
+mod windows;
 
 /// The pane the client asked about, as the mux that owns it sees it.
 #[derive(Clone, Debug, Default)]
@@ -16,10 +22,13 @@ pub struct Target {
     pub mux_socket: Option<String>,
 }
 
-/// A process of the pane's, as `/proc` tells it (Linux), or the kernel
-/// (macOS).
+/// A process of the pane's, as `/proc` tells it (Linux), the kernel
+/// (macOS), or Windows.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 pub(crate) struct PaneProc {
     pub pid: u32,
     pub argv: Vec<String>,
@@ -43,7 +52,13 @@ impl PaneProc {
     }
 
     /// Its parent's pid.
-    #[cfg(all(feature = "host", not(target_os = "macos")))]
+    #[cfg(all(feature = "host", windows))]
+    pub fn parent(&self) -> Option<u32> {
+        windows::parent(self.pid)
+    }
+
+    /// Its parent's pid.
+    #[cfg(all(feature = "host", not(any(target_os = "macos", windows))))]
     pub fn parent(&self) -> Option<u32> {
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
         // After the name, which is in parentheses and may hold anything.
@@ -54,7 +69,7 @@ impl PaneProc {
 
 /// The user's processes named one of `programs` that run in the target's
 /// pane (they say so in `WEZTERM_PANE`, and in `WEZTERM_UNIX_SOCKET`
-/// which mux the pane is of), where that can be read (Linux).
+/// which mux the pane is of), where that can be read.
 #[cfg(target_os = "linux")]
 pub(crate) fn pane_procs(target: &Target, programs: &[&str]) -> Vec<PaneProc> {
     use std::os::unix::fs::MetadataExt;
@@ -108,13 +123,20 @@ pub(crate) fn pane_procs(target: &Target, programs: &[&str]) -> Vec<PaneProc> {
     procs_from(macos::named(programs), target)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// The user's processes named one of `programs` that run in the target's
+/// pane, as on Linux.
+#[cfg(windows)]
+pub(crate) fn pane_procs(target: &Target, programs: &[&str]) -> Vec<PaneProc> {
+    windows::named(programs, target)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn pane_procs(_target: &Target, _programs: &[&str]) -> Vec<PaneProc> {
     Vec::new()
 }
 
 /// Whether a process runs in the target's pane, as its environment says.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn of_pane(proc: &PaneProc, target: &Target) -> bool {
     if proc.var("WEZTERM_PANE") != Some(target.pane.to_string()) {
         return false;
@@ -165,20 +187,29 @@ fn parse_procargs(args: &[u8]) -> Option<(Vec<String>, Vec<u8>)> {
 /// gives it (Linux) or the kernel (macOS): none for another user's
 /// process, or one gone.
 #[cfg(all(feature = "host", target_os = "linux"))]
-pub(crate) fn environ_of(pid: u32) -> Option<Vec<u8>> {
+fn environ_of(pid: u32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/environ")).ok()
 }
 
 /// Process `pid`'s environment, as on Linux.
 #[cfg(all(feature = "host", target_os = "macos"))]
-pub(crate) fn environ_of(pid: u32) -> Option<Vec<u8>> {
+fn environ_of(pid: u32) -> Option<Vec<u8>> {
     let (_, environ) = parse_procargs(&macos::procargs(pid)?)?;
     Some(environ)
 }
 
+/// Process `pid`'s environment, as on Linux.
+#[cfg(all(feature = "host", windows))]
+fn environ_of(pid: u32) -> Option<Vec<u8>> {
+    windows::environ(pid)
+}
+
 /// Process `pid`'s environment: none where it cannot be read.
-#[cfg(all(feature = "host", not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn environ_of(_pid: u32) -> Option<Vec<u8>> {
+#[cfg(all(
+    feature = "host",
+    not(any(target_os = "linux", target_os = "macos", windows))
+))]
+fn environ_of(_pid: u32) -> Option<Vec<u8>> {
     None
 }
 
@@ -187,20 +218,32 @@ pub(crate) fn environ_of(_pid: u32) -> Option<Vec<u8>> {
 /// clock as it is now, and one stepped forward since (a Raspberry Pi's at
 /// boot) would put the start after notes the process left before.
 #[cfg(all(feature = "host", target_os = "macos"))]
-pub(crate) fn started_at(pid: u32) -> Option<std::time::SystemTime> {
+fn started_at(pid: u32) -> Option<SystemTime> {
     macos::started(pid)
 }
 
+/// When process `pid` started, as Windows tells it.
+#[cfg(all(feature = "host", windows))]
+fn started_at(pid: u32) -> Option<SystemTime> {
+    windows::started(pid)
+}
+
 /// When process `pid` started: not read here.
-#[cfg(all(feature = "host", not(target_os = "macos")))]
-pub(crate) fn started_at(_pid: u32) -> Option<std::time::SystemTime> {
+#[cfg(all(feature = "host", not(any(target_os = "macos", windows))))]
+fn started_at(_pid: u32) -> Option<SystemTime> {
     None
+}
+
+/// Whether process `pid` is the user's own, where that can be read.
+#[cfg(all(feature = "host", windows))]
+pub(crate) fn is_mine(pid: u32) -> Option<bool> {
+    windows::is_mine(pid)
 }
 
 /// Whether process `pid` is the user's own (by its real user), where that
 /// can be read: `/proc` says so of any process (Linux), the kernel too
 /// (macOS).
-#[cfg(feature = "host")]
+#[cfg(all(feature = "host", not(windows)))]
 pub(crate) fn is_mine(pid: u32) -> Option<bool> {
     #[cfg(target_os = "linux")]
     let owner = std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -219,10 +262,101 @@ pub(crate) fn is_mine(pid: u32) -> Option<bool> {
     owner.map(|owner| owner == me)
 }
 
+/// Whether process `pid` runs. One that ended may still wait for its
+/// parent to reap it: it does not.
+#[cfg(all(feature = "host", not(windows)))]
+pub(crate) fn alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 is not sent, only checked; EPERM is a process there.
+    let sent = unsafe { libc::kill(raw, 0) };
+    (sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        && !has_ended(pid)
+}
+
+/// Whether process `pid` runs.
+#[cfg(all(feature = "host", windows))]
+pub(crate) fn alive(pid: u32) -> bool {
+    windows::runs(pid)
+}
+
+/// A process watched until it ends. Windows soon gives the number of one
+/// that ended to another, but not while a program holds the first open, as
+/// this does. Elsewhere all the other numbers are given first.
+#[cfg(feature = "host")]
+pub(crate) struct Watched {
+    pid: u32,
+    #[cfg(windows)]
+    held: Option<std::os::windows::io::OwnedHandle>,
+}
+
+#[cfg(feature = "host")]
+impl Watched {
+    pub fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            #[cfg(windows)]
+            held: windows::open(pid).ok(),
+        }
+    }
+
+    /// Whether it runs still.
+    pub fn runs(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(process) = &self.held {
+            return windows::runs_still(process);
+        }
+        alive(self.pid)
+    }
+}
+
+/// Whether process `pid`, which left a note at `noted`, runs, and in pane
+/// `pane`: a note left by an agent long gone whose pid another process took
+/// is not followed. See `pane_says`.
+#[cfg(feature = "host")]
+pub(crate) fn runs_in(pid: u32, pane: u64, noted: SystemTime) -> bool {
+    alive(pid)
+        && pane_says(
+            environ_of(pid).as_deref(),
+            || is_mine(pid),
+            || started_at(pid),
+            pane,
+            noted,
+        )
+}
+
+/// How far a process's start may seem to come after its own note.
+#[cfg(feature = "host")]
+const START_SLACK: Duration = Duration::from_secs(2);
+
+/// Whether what a process tells has it in the pane: its environment names
+/// that. A process of the user's own can keep that back (macOS gives none of
+/// a restricted one's, Linux none of one not dumpable); only then is more
+/// asked: it must be the user's (`mine`), and must have been running when
+/// the note was left, where its start is told (macOS, Windows). With nothing
+/// to tell by, Windows requires a confirmed owner.
+#[cfg(feature = "host")]
+fn pane_says(
+    environ: Option<&[u8]>,
+    mine: impl FnOnce() -> Option<bool>,
+    started: impl FnOnce() -> Option<SystemTime>,
+    pane: u64,
+    noted: SystemTime,
+) -> bool {
+    if let Some(environ) = environ.filter(|environ| !environ.is_empty()) {
+        let want = format!("WEZTERM_PANE={pane}");
+        return environ.split(|&b| b == 0).any(|var| var == want.as_bytes());
+    }
+    let owner = mine();
+    let ours = if cfg!(windows) { owner == Some(true) } else { owner != Some(false) };
+    ours && started().is_none_or(|started| started <= noted + START_SLACK)
+}
+
 /// Whether process `pid`, which is there, has ended and waits for its
 /// parent to reap it (a zombie), where that can be read.
-#[cfg(feature = "host")]
-pub(crate) fn has_ended(pid: u32) -> bool {
+#[cfg(all(feature = "host", not(windows)))]
+fn has_ended(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     return std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -241,10 +375,29 @@ pub(crate) fn has_ended(pid: u32) -> bool {
     }
 }
 
-/// A variable as the agent in the pane has it, where that can be read
-/// (Linux, macOS): the bridge runs with ssh's environment, not the pane's,
-/// and an agent's own folder (`CODEX_HOME`) may be set only in the pane's
-/// shell. `None` when no process of the pane's names it.
+/// The folder process `pid` works in, where that can be read (Linux,
+/// Windows).
+#[cfg(feature = "host")]
+pub(crate) fn folder_of(pid: u32) -> Option<PathBuf> {
+    #[cfg(windows)]
+    return windows::folder(pid);
+    #[cfg(not(windows))]
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// The program process `pid` runs, where that can be read (Linux, Windows).
+#[cfg(feature = "host")]
+pub(crate) fn program_of(pid: u32) -> Option<PathBuf> {
+    #[cfg(windows)]
+    return windows::program(pid);
+    #[cfg(not(windows))]
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+/// A variable as the agent in the pane has it, where that can be read: the
+/// bridge runs with ssh's environment, not the pane's, and an agent's own
+/// folder (`CODEX_HOME`) may be set only in the pane's shell. `None` when no
+/// process of the pane's names it.
 #[cfg(feature = "host")]
 pub(crate) fn pane_env(target: &Target, programs: &[&str], name: &str) -> Option<String> {
     // Another program of the pane (a server run in it with node) may not
@@ -252,8 +405,7 @@ pub(crate) fn pane_env(target: &Target, programs: &[&str], name: &str) -> Option
     pane_procs(target, programs).iter().find_map(|proc| proc.var(name))
 }
 
-/// The ports a process listens on for TCP, where that can be read
-/// (Linux, macOS).
+/// The ports a process listens on for TCP, where that can be read.
 pub(crate) fn listening_ports(pid: u32) -> Vec<u16> {
     let mut ports = Vec::new();
     for socket in tcp_sockets(pid).into_iter().filter(|s| s.listening) {
@@ -265,7 +417,7 @@ pub(crate) fn listening_ports(pid: u32) -> Vec<u16> {
 }
 
 /// The ports a process is connected to over TCP (the other end's), where
-/// that can be read (Linux, macOS).
+/// that can be read.
 #[cfg(feature = "host")]
 pub(crate) fn connected_ports(pid: u32) -> Vec<u16> {
     let mut ports = Vec::new();
@@ -279,7 +431,10 @@ pub(crate) fn connected_ports(pid: u32) -> Vec<u16> {
 
 /// A TCP socket of a process's.
 #[derive(Debug, PartialEq)]
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 struct TcpSocket {
     listening: bool,
     connected: bool,
@@ -348,7 +503,13 @@ fn tcp_sockets(pid: u32) -> Vec<TcpSocket> {
     Vec::new()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// A process's TCP sockets, as Windows tells them.
+#[cfg(windows)]
+fn tcp_sockets(pid: u32) -> Vec<TcpSocket> {
+    windows::tcp_sockets(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn tcp_sockets(_pid: u32) -> Vec<TcpSocket> {
     Vec::new()
 }
@@ -387,16 +548,159 @@ fn parse_lsof(text: &str) -> Vec<TcpSocket> {
         .collect()
 }
 
+/// A program that runs until it is stopped, as an agent does, whatever
+/// system the tests run on.
+#[cfg(all(test, feature = "host"))]
+pub(crate) fn resting() -> std::process::Command {
+    let (program, args): (_, &[&str]) = if cfg!(windows) {
+        ("ping", &["-n", "60", "127.0.0.1"])
+    } else {
+        ("sleep", &["60"])
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(args).stdout(std::process::Stdio::null());
+    command
+}
+
+/// Starts `command`, and waits until its program runs. For a moment after
+/// `spawn` has returned, a process can still be a copy of this one: it has
+/// open what is open here, and tells this one's environment, or none.
+#[cfg(all(test, feature = "host"))]
+pub(crate) fn started(command: &mut std::process::Command) -> std::process::Child {
+    let child = command.spawn().unwrap();
+    if cfg!(target_os = "linux") {
+        let args = |pid: u32| std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let ours = args(std::process::id());
+        assert!((0..5000).any(|n| {
+            std::thread::sleep(Duration::from_millis(n.min(2)));
+            let its = args(child.id());
+            !its.is_empty() && its != ours
+        }));
+    }
+    child
+}
+
+/// One that ends at once.
+#[cfg(all(test, feature = "host"))]
+pub(crate) fn passing() -> std::process::Command {
+    let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" });
+    if cfg!(windows) {
+        command.args(["/c", "exit"]);
+    }
+    command
+}
+
 /// The same file, however its path is written.
 pub(crate) fn same_path(a: &str, b: &str) -> bool {
     let canonical = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-    a == b || canonical(a) == canonical(b)
+    a == b || canonical(a) == canonical(b) || (cfg!(windows) && same_on_windows(a, b))
 }
 
+/// Whether two paths are written the same but for what Windows makes
+/// nothing of: either slash, either case. It opens no socket's file, so a
+/// mux's path is told by how it is written.
+fn same_on_windows(a: &str, b: &str) -> bool {
+    let plain = |path: &str| {
+        path.strip_prefix(r"\\?\")
+            .unwrap_or(path)
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    plain(a) == plain(b)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_process_is_in_its_pane_as_its_environment_or_start_says() {
+        let noted = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let at = |seconds: i64| {
+            let apart = Duration::from_secs(seconds.unsigned_abs());
+            Some(if seconds < 0 {
+                noted - apart
+            } else {
+                noted + apart
+            })
+        };
+        let says =
+            |environ, mine, started, pane| pane_says(environ, || mine, || started, pane, noted);
+        let environ = Some(b"HOME=/h\0WEZTERM_PANE=7\0".as_slice());
+        assert!(says(environ, Some(true), None, 7));
+        assert!(
+            !says(environ, Some(true), at(0), 8),
+            "another pane's, though running then"
+        );
+        // Told by its environment, no more is asked of it.
+        assert!(pane_says(
+            environ,
+            || unreachable!(),
+            || unreachable!(),
+            7,
+            noted
+        ));
+        // Kept back: the user's, running when the note was left.
+        for hidden in [None, Some(b"".as_slice())] {
+            assert!(says(hidden, Some(true), at(-60), 8));
+            assert!(says(hidden, Some(true), at(1), 8), "told to a second");
+            assert!(!says(hidden, Some(true), at(60), 8), "a pid taken since");
+            assert!(!says(hidden, Some(false), at(-60), 8), "another user's");
+            assert!(!says(hidden, Some(false), None, 8), "another user's");
+            assert!(
+                says(hidden, Some(true), None, 8),
+                "a start not told (Linux)"
+            );
+            assert_eq!(says(hidden, None, None, 8), !cfg!(windows));
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_process_is_told_as_the_users_and_its_start_where_it_can_be() {
+        let me = std::process::id();
+        let told = cfg!(any(target_os = "linux", target_os = "macos", windows));
+        assert_eq!(is_mine(me), told.then_some(true));
+        let started = started_at(me);
+        if cfg!(any(target_os = "macos", windows)) {
+            let started = started.expect("this process's start");
+            assert!(started <= SystemTime::now() + START_SLACK);
+            assert!(started + Duration::from_secs(24 * 3600) > SystemTime::now());
+        } else {
+            assert!(started.is_none());
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_process_that_ended_unreaped_is_not_alive() {
+        let mut child = passing().spawn().unwrap();
+        let pid = child.id();
+        // Not waited for: it stays, ended, until reaped.
+        let ended = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            !alive(pid)
+        });
+        child.wait().unwrap();
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(ended, "a zombie counted as running");
+        }
+        assert!(!alive(pid));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_process_watched_is_seen_to_end() {
+        let mut child = resting().spawn().unwrap();
+        let watched = Watched::new(child.id());
+        assert!(watched.runs());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!watched.runs());
+        assert!(!Watched::new(u32::MAX - 7).runs(), "one that never was");
+    }
+
     /// What macOS's `KERN_PROCARGS2` gives of a process.
     fn procargs(argv: &[&str], env: &[&str]) -> Vec<u8> {
         let mut args = (argv.len() as i32).to_ne_bytes().to_vec();
@@ -439,6 +743,22 @@ mod tests {
         ];
         let pids: Vec<u32> = procs_from(found, &target).iter().map(|proc| proc.pid).collect();
         assert_eq!(pids, [10]);
+    }
+
+    #[test]
+    fn windows_reads_two_ways_of_writing_a_path_as_one() {
+        let sock = r"C:\Users\me\.local\share\thinkterm\sock";
+        for other in [
+            r"c:\users\ME\.local\share\thinkterm\sock",
+            "C:/Users/me/.local/share/thinkterm/sock",
+            r"\\?\C:\Users\me\.local\share\thinkterm\sock",
+        ] {
+            assert!(same_on_windows(sock, other), "{other}");
+        }
+        assert!(!same_on_windows(
+            sock,
+            r"C:\Users\alice\.local\share\thinkterm\sock"
+        ));
     }
 
     #[test]

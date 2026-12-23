@@ -3,13 +3,14 @@
 //
 // It only relays. While no chat is open it looks, once a second, for a
 // ThinkTerm bridge listening for this process (a Unix socket in ThinkTerm's
-// chat folder); when one is there it tells the bridge what happens in the
+// chat folder, or, on Windows, a file there that names a port of this
+// computer's); when one is there it tells the bridge what happens in the
 // session and does what the bridge asks: send what was said, stop the turn,
 // change the model, answer a permission prompt or a question. The bridge
 // turns all of it into the chat.
 import type { Register } from 'claude-code'
 
-const MOD_VERSION = 5
+const MOD_VERSION = 9
 
 /** ThinkTerm's chat folder, under the home folder. */
 const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
@@ -17,6 +18,10 @@ const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
 const LOOK_EVERY = 1000
 /** How long a bridge that could not be reached is left alone. */
 const RETRY_AFTER = 5000
+/** What has one with a key show that it is the bridge, and how long it may
+ * take to, each way there is to it. */
+const WHO = '/proof'
+const GREET_WAIT = 5000
 /** The most text one string carries across. */
 const TEXT_KEPT = 16 << 10
 /** The most of a command's output carried across: its end. */
@@ -30,10 +35,22 @@ const ANSWER_WAIT = 3
  * seconds, before it looks whether Claude still waits on one: a bridge that
  * links, or an answer in the terminal, ends the wait at once. */
 const LINK_WAIT = 60
+/** The same on Windows, where a wait costs a larger program. */
+const LINK_WAIT_WINDOWS = 300
 /** A hold lets go with this much of its hook's own time left, in ms. */
 const HOLD_SPARE = 2000
+/** How long Claude's words are collected before they are told, in ms: they
+ * come a few letters at a time, and each telling is a request. */
+const WORDS_EVERY = 100
+/** How long what goes to Claude after something else waits for it at most. */
+const ORDER_WAIT = 5000
 /** The most rows of history one ask reads. */
 const ROWS_MOST = 4096
+/** Put before words that begin with a slash, as a path does (and so a picture
+ * sent with nothing said): Claude Code holds a mod's prompt that begins with
+ * one for a command, and refuses it. After a space of no width and a blank
+ * they are words, and run nothing. The chat is told them without it. */
+const AS_WORDS = '\u200b '
 /** The rows the bridge is told of as they are kept. */
 const DOORS = ['prompt', 'command', 'response', 'tool-result', 'notice', 'compaction']
 /** This mod's name, as Claude Code knows it. */
@@ -47,14 +64,45 @@ const TITLE_LOOK_MOST = 4 << 20
  * one read starts is whole in the next. */
 const TITLE_OVERLAP = 4 << 10
 
-type Link = {
-  path: string
+/** A bridge's port, and the key its file gave: each side shows the other
+ * that it has it with all it says, as others on this computer reach the port
+ * too, and may listen there once the bridge is gone. */
+type Door = {
+  port: number
+  /** The Unix socket beside the port, where that is the way to it. */
+  socket?: string
+  key: Uint8Array
+}
+
+/** Where a bridge is: a socket at `path`, or what the file there says. */
+type Way = { path: string; door?: Door }
+
+type Link = Way & {
   queue: unknown[]
+  /** What is in the queue is to go now. */
+  due: boolean
   sending: boolean
+  /** It holds words of Claude's, which go in a moment. */
+  collecting: boolean
   alive: boolean
-  acked: number
   /** The bridge took something: it is there, not a socket left behind. */
   heard: boolean
+  /** Whether it puts together a post that comes in parts: one of an older
+   * ThinkTerm does not. Not known until it answered one. */
+  parts?: boolean
+}
+
+type Me = {
+  pid: string
+  pane: string
+  windows: boolean
+  mux?: string
+  dir: string
+  note: string
+  /** The command that only waits. */
+  wait?: string[]
+  /** On Windows, what keeps this mod from a bridge's port. */
+  proxy?: string
 }
 
 type Ask = {
@@ -63,18 +111,32 @@ type Ask = {
   tool: string
   input: unknown
   mode?: string
+  /** Not all of what is asked for is in `input`: it is too long. */
+  cut: boolean
   /** The prompt offers to remember the yes (rules, or a mode, for the session). */
   remember: boolean
+  /** What that lets pass from then on, as Claude tells it: the phone shows it. */
+  remembers?: unknown
   held: boolean
 }
 
 /** This process, as the bridge finds it: set once the session starts. */
-let me: { pid: string; pane: string; mux?: string; dir: string; note: string } | undefined
+let me: Me | undefined
 /** This copy of the module: a reload is another, which the bridge tells apart. */
 const copy = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
 const links = new Map<string, Link>()
-/** Bridges that could not be reached, and when to try them again. */
-const failed = new Map<string, number>()
+/** Bridges on a port, being asked to show that they are. */
+const greeted = new Set<string>()
+/** Bridges that could not be reached, which are left alone for a while. */
+const failed = new Set<string>()
+/** How far each bridge's asks are done, by its path. It counts them on where
+ * this mod links to it anew, and tells again those it did not hear are done. */
+const done = new Map<string, { bridge: string; seq: number }>()
+/** What was said on the phone goes to Claude in that order: settled once the
+ * last of it is on its way. */
+let lastSaid: Promise<unknown> = Promise.resolve()
+/** How many files were left for bridges on a port. */
+let left = 0
 let watching = false
 let looking = false
 /** The main loop's running turn. */
@@ -90,6 +152,8 @@ let sessionId = ''
 let title: string | null | undefined = undefined
 let mode: string | undefined
 let effort: string | undefined
+/** The one asked for on the phone, until Claude has taken it. */
+let effortNext: string | undefined
 /** The tool calls being decided, newest last: what a permission prompt is about. */
 const checks: { id: string; tool: string; input: unknown; agent?: string; claimed: boolean }[] = []
 /** The permission prompts and questions waiting, by key. */
@@ -98,8 +162,6 @@ const asks = new Map<string, Ask>()
 const settled = new Set<string>()
 /** The holds waiting for a bridge, by key: each ends its own wait. */
 const wakers = new Map<string, () => void>()
-/** Files the phone sent, which Claude reads without asking. */
-const sent = new Set<string>()
 /** The commands the session takes, by name, as last listed. */
 let commandNames = new Set<string>()
 
@@ -114,9 +176,14 @@ const PICTURE_TOLD_LARGEST = 8 << 20
  *  bridge takes, its rows besides. */
 const HISTORY_PICTURES = 6
 const HISTORY_PICTURES_MOST = 12 << 20
-/** About the most one request to a bridge carries: what is past it waits
- *  for the next (the bridge takes at most 48 MiB). */
+/** About the most one post to a bridge carries: what is past it waits for
+ *  the next (the bridge takes at most 48 MiB). */
 const REQUEST_MOST = 16 << 20
+/** The most characters of it in one request: Claude Code refuses one of
+ *  over 4 MiB, and each may take three bytes. */
+const PIECE_MOST = 1 << 20
+/** The most bytes of it, for a bridge that does not put parts together. */
+const WHOLE_MOST = 4 << 20
 
 /**
  * The pictures calls gave back in a result row (a picture read, a
@@ -157,72 +224,174 @@ function imagesIn(value: unknown, depth: number, found: unknown[], most: number)
   for (const inner of Object.values(part)) imagesIn(inner, depth + 1, found, most)
 }
 
-/** A value cut to what crosses: long strings shortened, pictures left out. */
-function slim(value: unknown, depth: number, kept: number = TEXT_KEPT): unknown {
-  if (typeof value === 'string') return value.length > kept ? value.slice(0, kept) : value
+/** The first `most` of `text`, and not half of a character at the cut. */
+function firstOf(text: string, most: number): string {
+  if (text.length <= most) return text
+  return text.slice(0, (text.charCodeAt(most - 1) & 0xfc00) === 0xd800 ? most - 1 : most)
+}
+
+/** The last `most` of `text`, and not half of a character at the cut. */
+function lastOf(text: string, most: number): string {
+  const at = text.length - most
+  if (at <= 0) return text
+  return text.slice((text.charCodeAt(at) & 0xfc00) === 0xdc00 ? at + 1 : at)
+}
+
+/** A value cut to what crosses: long strings shortened, pictures left out.
+ * `cut` is called where something of it is not told. */
+function slim(value: unknown, depth: number, kept: number = TEXT_KEPT, cut: () => void = () => undefined): unknown {
+  if (typeof value === 'string') {
+    if (value.length > kept) cut()
+    return firstOf(value, kept)
+  }
   if (value === null || typeof value !== 'object') return value
-  if (depth > 8) return undefined
-  if (Array.isArray(value)) return value.slice(0, 400).map((x) => slim(x, depth + 1, kept))
+  if (depth > 8) return void cut()
+  if (Array.isArray(value)) {
+    if (value.length > 400) cut()
+    return value.slice(0, 400).map((x) => slim(x, depth + 1, kept, cut))
+  }
   const out: Record<string, unknown> = {}
   for (const [key, x] of Object.entries(value as Record<string, unknown>)) {
-    if (key === 'base64' || key === 'originalFile' || key === 'originalFileContents') continue
-    if (key === 'data' && typeof x === 'string' && x.length > 512) continue
-    if ((key === 'stdout' || key === 'stderr') && typeof x === 'string') {
-      const most = Math.min(OUTPUT_KEPT, kept)
-      out[key] = x.length > most ? x.slice(x.length - most) : x
+    const picture = key === 'data' && typeof x === 'string' && x.length > 512
+    if (picture || key === 'base64' || key === 'originalFile' || key === 'originalFileContents') {
+      cut()
       continue
     }
-    out[key] = slim(x, depth + 1, kept)
+    if ((key === 'stdout' || key === 'stderr') && typeof x === 'string') {
+      const most = Math.min(OUTPUT_KEPT, kept)
+      if (x.length > most) cut()
+      out[key] = lastOf(x, most)
+      continue
+    }
+    out[key] = slim(x, depth + 1, kept, cut)
   }
   return out
 }
 
 function shortText(text: unknown): string | undefined {
   if (typeof text !== 'string') return undefined
-  return text.length > OUTPUT_KEPT ? text.slice(text.length - OUTPUT_KEPT) : text
+  return lastOf(text, OUTPUT_KEPT)
 }
 
 /** Tells every bridge. */
-function push($: any, ev: unknown) {
-  for (const link of links.values()) {
-    if (!link.alive) continue
-    link.queue.push(ev)
-    void flush($, link)
-  }
+function push($: any, ev: any) {
+  for (const link of links.values()) tell($, link, ev)
 }
 
-/** Tells one bridge. */
-function tell($: any, link: Link, ev: unknown) {
-  if (!link.alive) return
+/** Tells one bridge: at once, but for words as Claude writes them. What was
+ * asked over a link that ended since is told over the one in its place: that
+ * one's first asks, too, may still come over the one that ended. */
+function tell($: any, asked: Link, ev: any) {
+  const link = asked.alive ? asked : links.get(asked.path)
+  if (!link) return
   link.queue.push(ev)
-  void flush($, link)
+  if (ev.t !== 'chunk') return void flush($, link)
+  if (link.collecting) return
+  link.collecting = true
+  $.clock.after(WORDS_EVERY, () => {
+    link.collecting = false
+    void flush($, link)
+  })
+}
+
+function hexOf(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+/** HMAC-SHA256 of `what` under a key of 32 bytes, in hex. */
+async function signed(key: Uint8Array, what: string): Promise<string> {
+  const digest = async (pad: number, rest: Uint8Array) => {
+    const whole = new Uint8Array(64 + rest.length).fill(pad, 0, 64)
+    key.forEach((byte, at) => (whole[at] = byte ^ pad))
+    whole.set(rest, 64)
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', whole))
+  }
+  return hexOf(await digest(0x5c, await digest(0x36, new TextEncoder().encode(what))))
+}
+
+/** Asks a bridge, posting `body` where there is one. With a key each side
+ * shows that it has it: this one over what it asks, and only an answer that
+ * the bridge's shows is one. */
+async function request($: any, way: Way, path: string, body?: string, timeoutMs?: number): Promise<any> {
+  const init: any = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body }
+  if (timeoutMs) init.timeoutMs = timeoutMs
+  const door = way.door
+  if (!door) return await $.http.fetch(`http://bridge${path}`, { ...init, socketPath: way.path })
+  const word = hexOf(crypto.getRandomValues(new Uint8Array(16)))
+  init.headers = { ...init.headers, 'x-thinkterm-word': word }
+  // Anyone may ask who it is.
+  if (path !== WHO) {
+    const asks = `${body === undefined ? 'GET' : 'POST'} ${path}`
+    init.headers['x-thinkterm-shown'] = await signed(door.key, `mod\n${word}\n${asks}`)
+  }
+  const answer = door.socket
+    ? await $.http.fetch(`http://bridge${path}`, { ...init, socketPath: door.socket })
+    : await $.http.fetch(`http://127.0.0.1:${door.port}${path}`, { ...init, redirect: 'manual' })
+  const proof = await signed(door.key, `bridge\n${word}\n${answer.status}\n${answer.text}`)
+  if (answer.headers?.['x-thinkterm-proof'] !== proof) throw new Error('not the bridge')
+  return answer
+}
+
+/** The way to the bridge that left the file at `path`, once what answers
+ * there has shown that it is that bridge. */
+async function greet($: any, path: string): Promise<Door> {
+  const said = JSON.parse(await $.fs.read(path))
+  const port = Number(said?.port)
+  const hex = String(said?.key)
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !/^[0-9a-f]{64}$/.test(hex)) throw new Error('no port')
+  const key = Uint8Array.from({ length: 32 }, (_, at) => parseInt(hex.slice(at * 2, at * 2 + 2), 16))
+  // Its port, or else its socket. Where Claude Code would hand a request to
+  // the port to a proxy, the socket alone: nothing said here goes through
+  // another program.
+  const ways = typeof said.socket === 'string' ? [undefined, said.socket] : [undefined]
+  if (await proxied($)) ways.shift()
+  let why: unknown = new Error('a proxy is before its port')
+  for (const socket of ways) {
+    const door: Door = { port, socket, key }
+    try {
+      await request($, { path, door }, WHO, undefined, GREET_WAIT)
+      return door
+    } catch (err) {
+      why = err
+    }
+  }
+  throw why
+}
+
+/** The variable that names the proxy to which Claude Code hands what is asked
+ * of this computer's own ports, if one does: `NO_PROXY` can spare them. */
+async function proxied($: any): Promise<string | undefined> {
+  // With both set, which one counts is Claude Code's to say.
+  const told = [await $.env.get('NO_PROXY'), await $.env.get('no_proxy')].filter(Boolean)
+  const spares = (hosts: string) => hosts.split(/[\s,]+/).some((host) => host === '127.0.0.1' || host === '*')
+  if (told.length && told.every(spares)) return undefined
+  if ((await $.env.get('HTTPS_PROXY')) || (await $.env.get('https_proxy'))) return 'HTTPS_PROXY'
+  if ((await $.env.get('HTTP_PROXY')) || (await $.env.get('http_proxy'))) return 'HTTP_PROXY'
+  if ((await $.env.get('ALL_PROXY')) || (await $.env.get('all_proxy'))) return 'ALL_PROXY'
+  return undefined
 }
 
 /** Sends what waits for a bridge, in order, one request at a time. */
 async function flush($: any, link: Link) {
+  link.due = true
   if (link.sending) return
   link.sending = true
   try {
-    while (link.alive && link.queue.length) {
-      // As many as fit one request: one larger than that goes alone.
+    while (link.alive && link.due && link.queue.length) {
+      // As many as fit one post: one larger than that goes alone.
       const events: string[] = []
+      const most = link.parts ? REQUEST_MOST : PIECE_MOST
       let size = 0
       while (link.queue.length && events.length < 500) {
         const event = JSON.stringify(link.queue[0])
-        if (events.length && size + event.length > REQUEST_MOST) break
+        if (events.length && size + event.length > most) break
         link.queue.shift()
         events.push(event)
         size += event.length
       }
-      const answer = await $.http.fetch('http://bridge/ev', {
-        method: 'POST',
-        socketPath: link.path,
-        headers: { 'content-type': 'application/json' },
-        body: `{"copy":${JSON.stringify(copy)},"events":[${events.join(',')}]}`,
-      })
-      // Too much for one request (one event alone, at most): left out,
-      // the link kept; anything else wrong ends the link.
-      if (!answer.ok && answer.status !== 413) throw new Error(`the bridge answered ${answer.status}`)
+      // What comes from here on says for itself whether it is.
+      link.due = link.queue.length > 0
+      await post($, link, posted(events))
       // Holds that had no bridge to ask now have this one, told of them.
       if (!link.heard) {
         link.heard = true
@@ -230,25 +399,86 @@ async function flush($: any, link: Link) {
       }
     }
   } catch (err) {
-    drop(link)
+    drop($, link)
   } finally {
     link.sending = false
   }
 }
 
-function drop(link: Link) {
+/** Some events as a bridge takes them. */
+function posted(events: string[]): string {
+  return `{"copy":${JSON.stringify(copy)},"events":[${events.join(',')}]}`
+}
+
+/** Posts `body` to a bridge, in as many requests as it takes. What is too
+ * much for it (one event alone, at most) is left out, and the link kept. */
+async function post($: any, link: Link, body: string) {
+  // Its answer to one with nothing in it says whether it takes parts.
+  if (link.parts === undefined && body.length > PIECE_MOST) await postOne($, link, '', posted([]))
+  if (!link.parts) {
+    if (new TextEncoder().encode(body).length <= WHOLE_MOST) await postOne($, link, '', body)
+    return
+  }
+  for (let at = 0, part = 0; at < body.length; part++) {
+    let end = Math.min(at + PIECE_MOST, body.length)
+    // Not between the two halves of one character.
+    if (end < body.length && (body.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--
+    const more = end < body.length
+    const query = part || more ? `&part=${part}${more ? '&more=1' : ''}` : ''
+    if (!(await postOne($, link, query, body.slice(at, end)))) return
+    at = end
+  }
+}
+
+/** One request of a post: whether the bridge took it. Over a port `body` is
+ * in a file beside the port's, for this person alone to read, and the
+ * request, which another program may get, says which. */
+async function postOne($: any, link: Link, query: string, body: string): Promise<boolean> {
+  const asks = `/ev?copy=${copy}${query}`
+  if (!link.door || link.door.socket) return took(link, await request($, link, asks, body))
+  const name = `${copy}-${++left}`
+  const file = `${link.path.slice(0, -'.port'.length)}.${name}.ev`
+  let taken = false
+  try {
+    await $.fs.write(file, body)
+    taken = took(link, await request($, link, `${asks}&file=${name}`, ''))
+  } finally {
+    // The bridge takes it away as it reads it: here it did not.
+    if (!taken) await $.fs.remove(file).catch(() => undefined)
+  }
+  return taken
+}
+
+/** Whether a bridge took what was posted: false for what is too much for it.
+ * Any other answer than those two ends the link. */
+function took(link: Link, answer: any): boolean {
+  if (answer.status === 413) return false
+  if (!answer.ok) throw new Error(`the bridge answered ${answer.status}`)
+  link.parts = JSON.parse(answer.text)?.parts === true
+  return true
+}
+
+function drop($: any, link: Link) {
   if (!link.alive) return
   link.alive = false
   link.queue.length = 0
   links.delete(link.path)
-  failed.set(link.path, Date.now() + RETRY_AFTER)
+  leave($, link.path)
+}
+
+/** Leaves a bridge alone for a while. */
+function leave($: any, path: string) {
+  failed.add(path)
+  $.clock.after(RETRY_AFTER, () => failed.delete(path))
 }
 
 /** Where this process is, and the note that says so to a bridge. */
 async function setup($: any) {
   if (me) return
   const pane = await $.env.get('WEZTERM_PANE')
-  const home = await $.env.get('HOME')
+  // On Windows a shell may set HOME too, to something else.
+  const windows = (await $.env.get('OS')) === 'Windows_NT'
+  const home = (windows && (await $.env.get('USERPROFILE'))) || (await $.env.get('HOME'))
   // Not in a ThinkTerm pane: there is no chat to have.
   if (!pane || !home) return
   const mux = await $.env.get('WEZTERM_UNIX_SOCKET')
@@ -256,9 +486,19 @@ async function setup($: any) {
   const pid = told.CLAUDE_PID
   if (!pid) return
   const dir = `${home}${CHAT_DIR}`
-  me = { pid, pane, mux: mux || undefined, dir, note: `${dir}/claude-${pid}.json` }
+  const wait = windows ? waitOnWindows(await $.env.get('SystemRoot')) : ['sleep', String(LINK_WAIT)]
+  const proxy = windows ? await proxied($) : undefined
+  me = { pid, pane, windows, mux: mux || undefined, dir, note: `${dir}/claude-${pid}.json`, wait, proxy }
   sessionId = await $.session.id()
   await writeNote($)
+}
+
+/** What only waits, on Windows, whose own folder is `root`. Named whole: a
+ * program of the name in the project's folder would be found first. */
+function waitOnWindows(root: unknown): string[] | undefined {
+  if (typeof root !== 'string' || !/^[A-Za-z]:\\/.test(root)) return undefined
+  const program = `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+  return [program, '-NoProfile', '-NonInteractive', '-Command', `Start-Sleep -Seconds ${LINK_WAIT_WINDOWS}`]
 }
 
 async function writeNote($: any) {
@@ -274,6 +514,7 @@ async function writeNote($: any) {
       version: MOD_VERSION,
       claude: version.version,
       session: sessionId,
+      proxy: me.proxy,
     }),
   )
 }
@@ -286,12 +527,11 @@ async function look($: any) {
     if (!(await $.fs.exists(me.note))) await writeNote($)
     const prefix = `claude-${me.pid}-`
     const entries = await $.fs.list(me.dir)
-    const now = Date.now()
     for (const entry of entries) {
       const name = String(entry.name)
-      if (!name.startsWith(prefix) || !name.endsWith('.sock')) continue
+      if (!name.startsWith(prefix) || !name.endsWith(me.windows ? '.port' : '.sock')) continue
       const path = `${me.dir}/${name}`
-      if (links.has(path) || (failed.get(path) ?? 0) > now) continue
+      if (links.has(path) || greeted.has(path) || failed.has(path)) continue
       void link($, path)
     }
   } catch (err) {
@@ -302,9 +542,20 @@ async function look($: any) {
 }
 
 async function link($: any, path: string) {
-  const link: Link = { path, queue: [], sending: false, alive: true, acked: 0, heard: false }
+  let door: Door | undefined
+  if (path.endsWith('.port')) {
+    greeted.add(path)
+    try {
+      door = await greet($, path)
+    } catch (err) {
+      leave($, path)
+      return
+    } finally {
+      greeted.delete(path)
+    }
+  }
+  const link: Link = { path, door, queue: [], due: false, sending: false, collecting: false, alive: true, heard: false }
   links.set(path, link)
-  failed.delete(path)
   try {
     const version = await $.session.version()
     sessionId = await $.session.id()
@@ -330,27 +581,43 @@ async function link($: any, path: string) {
     void opsFrom($, link)
     void refresh($)
   } catch (err) {
-    drop(link)
+    drop($, link)
   }
 }
 
 /** Takes the bridge's asks, as they come, until it goes. */
 async function opsFrom($: any, link: Link) {
+  let upTo = { bridge: '', seq: 0 }
   while (link.alive) {
     let got: any
     try {
-      const answer = await $.http.fetch(`http://bridge/ops?copy=${copy}&ack=${link.acked}`, { socketPath: link.path })
+      const answer = await request($, link, `/ops?copy=${copy}&ack=${upTo.seq}`)
       if (!answer.ok) throw new Error(`the bridge answered ${answer.status}`)
       got = JSON.parse(answer.text)
     } catch (err) {
-      drop(link)
+      drop($, link)
       return
     }
     // A newer copy of this module took over (a reload): this one asks no more.
     if (got?.gone) return
+    // It ends, and has nothing more: another may listen where it did soon.
+    if (got?.closed) {
+      drop($, link)
+      done.delete(link.path)
+      return
+    }
+    if (typeof got?.bridge === 'string' && got.bridge !== upTo.bridge) {
+      const known = done.get(link.path)
+      upTo = known && known.bridge === got.bridge ? known : { bridge: got.bridge, seq: 0 }
+      done.set(link.path, upTo)
+    }
+    // The link ended meanwhile (a post failed). What this bridge asks is
+    // done all the same, and known to be when a new link is asked it again;
+    // one of an older ThinkTerm has no name to know it by.
+    if (!link.alive && !upTo.bridge) return
     for (const op of Array.isArray(got?.ops) ? got.ops : []) {
-      if (typeof op?.seq === 'number' && op.seq <= link.acked) continue
-      if (typeof op?.seq === 'number') link.acked = op.seq
+      if (typeof op?.seq === 'number' && op.seq <= upTo.seq) continue
+      if (typeof op?.seq === 'number') upTo.seq = op.seq
       void obey($, link, op)
     }
   }
@@ -362,20 +629,45 @@ async function obey($: any, link: Link, op: any) {
       case 'history':
         return await history($, link, Number(op.last) || 200)
       case 'send':
-        return await say($, link, op)
+        return await inOrder($, () => say($, link, op))
       case 'interrupt':
-        if (turnId === undefined) return tell($, link, { t: 'refused', message: 'nothing is running' })
+        if (turnId === undefined) return refuse($, link, 'nothing is running')
         return await $.turn.abort({ turnId })
       case 'model':
-        return await setModel($, link, op)
+        return await inOrder($, () => setModel($, link, op))
       case 'refresh':
         return await refresh($)
       default:
-        return tell($, link, { t: 'refused', message: `unknown ask: ${String(op.op)}` })
+        return refuse($, link, `unknown ask: ${String(op.op)}`)
     }
   } catch (err) {
-    tell($, link, { t: 'refused', message: String((err as any)?.message ?? err) })
+    refuse($, link, err)
   }
+}
+
+function refuse($: any, link: Link, why: unknown) {
+  tell($, link, { t: 'refused', message: String((why as any)?.message ?? why) })
+}
+
+/** Has `goes` go on by itself: the phone hears where it fails. */
+function byItself($: any, link: Link, goes: () => Promise<void>) {
+  goes().catch((err) => refuse($, link, err))
+}
+
+/** Does `goes` once what was said before it is on its way to Claude, or has
+ * taken too long: words said after a change of model are for that model. */
+function inOrder($: any, goes: () => Promise<void>): Promise<void> {
+  const gone = lastSaid.then(goes)
+  // Time spent waiting for the previous operation belongs to that operation.
+  lastSaid = lastSaid.then(() => new Promise<void>((next) => {
+    const late = $.clock.after(ORDER_WAIT, next)
+    const onTime = () => {
+      late.cancel()
+      next()
+    }
+    gone.then(onTime, onTime)
+  }))
+  return gone
 }
 
 async function history($: any, link: Link, last: number) {
@@ -411,7 +703,7 @@ async function history($: any, link: Link, last: number) {
       ? rows.map((row: any) => ({
           role: row.role,
           uuid: row.uuid,
-          text: slim(row.text, 0, HISTORY_KEPT),
+          ...historyText(row.text),
           tools: (row.toolUses ?? []).map((use: any) => ({
             id: use.tool_use_id,
             tool: use.tool,
@@ -427,46 +719,83 @@ async function history($: any, link: Link, last: number) {
   })
 }
 
-/** What was said on the phone, as typed: a command runs; else it is a prompt. */
-async function say($: any, link: Link, op: any) {
+/** A prompt as Claude Code kept it, its text or its blocks, as it was said:
+ * without what `say` put before it. */
+function asSaid(content: unknown): unknown {
+  if (typeof content === 'string') return content.startsWith(AS_WORDS) ? content.slice(AS_WORDS.length) : content
+  if (!Array.isArray(content)) return content
+  return content.map((block: any) => (block?.type === 'text' ? { ...block, text: asSaid(block.text) } : block))
+}
+
+// Only a shortened prompt can be matched by prefix. A cut elsewhere
+// (a picture, tool output or another block) says nothing about this text.
+function cutUnits(content: unknown, limit: number): number | undefined {
+  const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
+    ? content[0].text : content
+  return typeof text === 'string' && text.length > limit ? text.length : undefined
+}
+
+function historyText(value: unknown) {
+  const text = asSaid(value)
+  return { text: slim(text, 0, HISTORY_KEPT), cutUnits: cutUnits(text, HISTORY_KEPT) }
+}
+
+/** What was said on the phone, as typed: a command runs; else it is a prompt.
+ * Done once Claude has it to do, which may be a while before it does it. */
+async function say($: any, link: Link, op: any): Promise<void> {
   const text = String(op.text ?? '')
   const pictures: string[] = Array.isArray(op.pictures) ? op.pictures.map(String) : []
   const files: string[] = Array.isArray(op.files) ? op.files.map(String) : []
-  for (const path of pictures) sent.add(path)
-  const typed = /^\/([A-Za-z][\w:.-]*)(?:\s+([\s\S]*))?$/.exec(text.trim())
+  const typed = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
   if (typed && !pictures.length && !files.length) {
     if (!commandNames.size) await listCommands($)
     const name = typed[1] ?? ''
     if (commandNames.has(name)) {
-      const ran = await $.command.run({ command: name, args: typed[2] ?? '' })
-      if (name === 'model' || name === 'effort') void models($)
-      return ran
+      return byItself($, link, async () => {
+        await $.command.run({ command: name, args: typed[2] ?? '' })
+        if (name === 'model' || name === 'effort') await models($)
+      })
     }
   }
   // Files go by their paths after the words, a line each, as a person
   // pasting them would write them; Claude reads a picture to see it.
   const words = [text, ...pictures, ...files].filter((part) => part.length).join('\n')
   if (!words.trim()) return
-  const taken = await $.prompt.submit({ text: words, asUser: true })
-  // A hook of the session's turned it away: the phone shows it was not sent.
-  if (taken && typeof taken === 'object' && 'drop' in taken) {
-    tell($, link, { t: 'refused', message: `Claude Code did not take it: ${String(taken.drop)}`, dropped: true })
-  }
-  return taken
+  const prompt = words.trimStart().startsWith('/') ? AS_WORDS + words : words
+  byItself($, link, async () => {
+    let why: unknown
+    try {
+      why = (await $.prompt.submit({ text: prompt, asUser: true }))?.drop
+    } catch (err) {
+      why = (err as any)?.message ?? String(err)
+    }
+    // A hook of the session's turned it away, or Claude Code did: the phone
+    // shows it was not sent.
+    if (why !== undefined) {
+      const message = `Claude Code did not take it: ${String(why)}`
+      tell($, link, { t: 'refused', message, dropped: true, words: slim(words, 0), cutUnits: cutUnits(words, TEXT_KEPT) })
+    }
+  })
 }
 
-async function setModel($: any, link: Link, op: any) {
+async function setModel($: any, link: Link, op: any): Promise<void> {
   const model = typeof op.model === 'string' ? op.model : ''
   const level = typeof op.effort === 'string' ? op.effort : ''
   if (model) {
-    const done = await $.config.set({ key: 'model', value: model })
-    if (done && done.deny) tell($, link, { t: 'refused', message: String(done.deny) })
+    const set = await $.config.set({ key: 'model', value: model })
+    if (set && set.deny) refuse($, link, set.deny)
   }
-  if (level && level !== effort) {
-    await $.command.run({ command: 'effort', args: level })
-    effort = level
-  }
-  await models($)
+  const other = level !== '' && level !== (effortNext ?? effort)
+  if (other) effortNext = level
+  byItself($, link, async () => {
+    try {
+      if (other) await $.command.run({ command: 'effort', args: level })
+      if (other) effort = level
+    } finally {
+      if (other && effortNext === level) effortNext = undefined
+    }
+    await models($)
+  })
 }
 
 async function listCommands($: any) {
@@ -481,7 +810,7 @@ async function refresh($: any) {
     t: 'commands',
     commands: list.map((c: any) => ({
       name: String(c.name),
-      description: String(c.description ?? '').slice(0, 300),
+      description: firstOf(String(c.description ?? ''), 300),
       source: c.source,
     })),
   })
@@ -537,7 +866,7 @@ async function usage($: any) {
   const breakdown = used.context?.breakdown
   const parts = Array.isArray(breakdown?.categories)
     ? breakdown.categories.slice(0, 40).map((c: any) => ({
-        name: String(c.name ?? '').slice(0, 100),
+        name: firstOf(String(c.name ?? ''), 100),
         tokens: c.tokens,
         kind: c.kind,
       }))
@@ -652,16 +981,17 @@ let asked = 0
 
 /**
  * Waits, with no bridge to ask, until one links, `key` is answered or
- * `signal` aborts: whether to hold on. The wait is a child's `sleep`, a `$`
- * call, as a hook's own time is ten seconds and a `$.clock` wait spends it.
- * False with no `sleep` to run (Windows): the terminal alone answers.
+ * `signal` aborts: whether to hold on. The wait is a child's (`sleep`), a
+ * `$` call, as a hook's own time is ten seconds and a `$.clock` wait spends
+ * it. False with none to run: the terminal alone answers.
  */
 async function untilLinked($: any, key: string, signal: AbortSignal | undefined): Promise<boolean> {
+  if (!me?.wait) return false
   try {
-    const child = $.process.spawn({ argv: ['sleep', String(LINK_WAIT)] })
+    const child = $.process.spawn({ argv: me.wait })
     wakers.set(key, () => void child.return?.(undefined))
     for await (const _ of child) {
-      // `sleep` says nothing.
+      // It says nothing.
     }
   } catch (err) {
     return false
@@ -685,7 +1015,10 @@ async function hold($: any, e: any, next: any) {
   const tool = String(e.tool_name ?? '')
   const key = callOf(e) ?? `ask-${Date.now().toString(36)}-${++asked}`
   const remember = Array.isArray(e.permission_suggestions) && e.permission_suggestions.length > 0
-  const ask: Ask = { t: 'ask', key, tool, input: slim(e.tool_input, 0), mode: e.permission_mode, remember, held: true }
+  const remembers = remember ? slim(e.permission_suggestions, 0) : undefined
+  let cut = false
+  const input = slim(e.tool_input, 0, TEXT_KEPT, () => (cut = true))
+  const ask: Ask = { t: 'ask', key, tool, input, cut, mode: e.permission_mode, remember, remembers, held: true }
   noteMode($, e.permission_mode)
   asks.set(key, ask)
   // Not in a ThinkTerm pane: no bridge will come.
@@ -707,28 +1040,35 @@ async function hold($: any, e: any, next: any) {
     let got: any
     try {
       const wait = live.length > 1 ? 1 : ANSWER_WAIT
-      const answer = await $.http.fetch(
-        `http://bridge/answer?key=${encodeURIComponent(key)}&wait=${wait}&copy=${copy}`,
-        { socketPath: link.path },
-      )
+      // As it is sent: this sign, too, is escaped in an address.
+      const named = encodeURIComponent(key).replaceAll("'", '%27')
+      const answer = await request($, link, `/answer?key=${named}&wait=${wait}&copy=${copy}`)
       if (!answer.ok) throw new Error(`the bridge answered ${answer.status}`)
       got = JSON.parse(answer.text)
     } catch (err) {
-      drop(link)
+      drop($, link)
+      continue
+    }
+    // The chat there ends, and the ask waits on for the next.
+    if (got?.closed) {
+      drop($, link)
       continue
     }
     if (got?.gone) break
-    const said = got?.answer
-    if (!said) continue
+    const reply = got?.answer
+    if (!reply) continue
     settle($, key)
-    if (said.behavior === 'deny') {
-      return { decision: { behavior: 'deny', message: String(said.message ?? 'Declined on the phone.') } }
+    if (signal?.aborted) return undefined
+    if (reply.behavior === 'deny') {
+      return { decision: { behavior: 'deny', message: String(reply.message ?? 'Declined on the phone.') } }
     }
+    // Only relay an explicit approval. Leave an unrecognized answer to Claude.
+    if (reply.behavior !== 'allow') return undefined
     const decision: any = { behavior: 'allow' }
-    if (said.answers && typeof said.answers === 'object') decision.updatedInput = { ...e.tool_input, answers: said.answers }
+    if (reply.answers && typeof reply.answers === 'object') decision.updatedInput = { ...e.tool_input, answers: reply.answers }
     // "For this session" on the phone: what the prompt offers to remember,
     // for this session only, never written to a settings file.
-    if (said.session && Array.isArray(e.permission_suggestions)) {
+    if (reply.session === true && Array.isArray(e.permission_suggestions)) {
       decision.updatedPermissions = e.permission_suggestions.map((update: any) => ({ ...update, destination: 'session' }))
     }
     return { decision }
@@ -822,12 +1162,8 @@ export const register: Register = (on) => {
   })
 
   on('tool.check', async ($, e, next) => {
-    const input: any = e.input
-    // A picture sent from the phone is read without asking: the person
-    // sent it to be seen.
-    if (e.tool === 'Read' && typeof input?.file_path === 'string' && sent.has(input.file_path) && e.tool_use_id) {
-      return { decision: 'allow', reason: 'sent from the ThinkTerm app' }
-    }
+    // Observe calls for the phone's prompt. Claude Code decides whether
+    // they may run, including Read calls for pictures sent by the phone.
     if (e.tool_use_id) {
       checks.push({ id: e.tool_use_id, tool: e.tool, input: e.input, agent: e.agentId, claimed: false })
       if (checks.length > 64) checks.splice(0, checks.length - 64)
@@ -872,13 +1208,19 @@ export const register: Register = (on) => {
   })
 
   on('classic.PermissionRequest', async ($, e, next) => {
+    // The person's own hooks (their settings', beneath the mod) answer first,
+    // as they would without it: the phone is asked only what they leave to a
+    // person, and never lets pass what they refuse.
+    const theirs: any = await next(e)
+    if (theirs?.decision !== undefined || theirs?.block !== undefined || theirs?.preventContinuation) return theirs
+    if (next.signal?.aborted) return theirs
     let held: any
     try {
       held = await hold($, e, next)
     } catch (err) {
       held = undefined
     }
-    return held ?? next(e)
+    return held ?? theirs
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
@@ -917,6 +1259,7 @@ export const register: Register = (on) => {
     }
     if (links.size && e.agentId === undefined && DOORS.includes(e.door)) {
       const origin: any = e.origin
+      const content = asSaid(message.content)
       push($, {
         t: 'row',
         door: e.door,
@@ -928,7 +1271,8 @@ export const register: Register = (on) => {
         origin: origin?.kind,
         // This mod's own prompt (what the phone said), told apart.
         ours: origin?.kind === 'plugin' && origin?.name === NAME,
-        content: slim(message.content, 0),
+        content: slim(content, 0),
+        cutUnits: e.door === 'prompt' ? cutUnits(content, TEXT_KEPT) : undefined,
         pictures: e.door === 'tool-result' ? picturesOf(message.content) : undefined,
       })
     }

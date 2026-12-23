@@ -3,11 +3,15 @@
 //! Blocking, with the reading and writing halves on threads of their own.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(any(feature = "host", test))]
 use std::path::Path;
 use std::time::Duration;
+#[cfg(windows)]
+use uds_windows::UnixStream;
 
 /// The largest message taken in. The daemon says it sends up to 16 MiB
 /// unfragmented; a thread's history can be long.
@@ -47,6 +51,7 @@ pub fn connect(path: &Path) -> io::Result<(Reader, Writer)> {
 }
 
 /// The same framing on the authenticated, loopback Soul gateway.
+#[cfg(unix)]
 pub(super) fn tcp(stream: TcpStream) -> io::Result<(Reader<TcpStream>, Writer<TcpStream>)> {
     stream.set_read_timeout(Some(HANDSHAKE))?;
     stream.set_write_timeout(Some(HANDSHAKE))?;
@@ -250,7 +255,10 @@ fn base64(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
+    #[cfg(windows)]
+    use uds_windows::UnixListener;
 
     #[test]
     fn base64_matches_the_standard_alphabet() {

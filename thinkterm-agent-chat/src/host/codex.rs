@@ -9,11 +9,12 @@
 //! The daemon listens on a Unix socket under `CODEX_HOME` and speaks
 //! JSON-RPC (without the `jsonrpc` member) in WebSocket text messages.
 
+use super::files::{said_of_write, same_dir};
 use super::rollout::Rollout;
-use super::{head, now, read_ops, tail, ws, Input, Out, Target};
+use super::{head, home, now, read_ops, tail, ws, Input, Out, Target, Watched};
 use crate::{
-    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, Ev, FileEdit, Item,
-    Look, LookKind, ModelChoice, Need, NoteKind, Op, Question, QuestionOption, Status,
+    paths, AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, Ev, FileEdit,
+    Item, Look, LookKind, ModelChoice, Need, NoteKind, Op, Question, QuestionOption, Status,
 };
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -65,20 +66,19 @@ const TERMINAL_COMMANDS: [&str; 22] = [
     "permissions", "personality", "plan", "collab", "agent", "logout", "quit", "exit", "feedback", "undo", "statusline",
 ];
 
+/// What Codex runs as.
+pub(super) const PROGRAMS: &[&str] = &["codex"];
+
 /// Codex's folder: as the Codex in the pane has it, where that can be
 /// read, else as this process's environment says.
 pub fn codex_home(target: &Target) -> PathBuf {
-    let set = super::pane_env(target, &["codex"], "CODEX_HOME")
+    let set = super::pane_env(target, PROGRAMS, "CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from));
     match set.filter(|dir| !dir.as_os_str().is_empty()) {
         Some(dir) => dir,
         None => home().join(".codex"),
     }
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// Where the managed daemon listens.
@@ -186,7 +186,7 @@ impl Daemon {
     }
 }
 
-fn connect(target: &Target, input: impl BufRead + Send + 'static, out: &Out) -> Result<Daemon> {
+fn connect(target: &Target, input: impl BufRead + Send + 'static, out: &Out, place: super::Place) -> Result<Daemon> {
     let path = socket_path(target);
     let (mut reader, writer) =
         ws::connect(&path).with_context(|| format!("connecting to the Codex daemon at {}", path.display()))?;
@@ -219,7 +219,7 @@ fn connect(target: &Target, input: impl BufRead + Send + 'static, out: &Out) -> 
             }
         });
     }
-    read_ops(input, tx, out.clone(), super::Place::new(target.cwd.clone()));
+    read_ops(input, tx, out.clone(), place);
     let mut daemon = Daemon {
         writer,
         rx,
@@ -253,13 +253,12 @@ struct Found {
 
 /// Whether a pane's processes can be seen here ([`super::pane_procs`]):
 /// elsewhere none is ever seen, and that says nothing of the pane.
-const SEES_PANE_PROCESSES: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+const SEES_PANE_PROCESSES: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
-/// The ports the pane's Codex listens on, where that can be read (Linux,
-/// macOS): its terminal UI serves the threads it is with on one of them
-/// ([`UI_SERVER`]). None when no Codex is seen in the pane.
-fn ui_ports(target: &Target) -> Option<Vec<(u16, u32)>> {
-    let procs = super::pane_procs(target, &["codex"]);
+/// The ports the pane's Codex listens on, where that can be read: its
+/// terminal UI serves the threads it is with on one of them ([`UI_SERVER`]).
+/// None when no Codex is seen in the pane.
+fn ui_ports(procs: &[super::PaneProc]) -> Option<Vec<(u16, u32)>> {
     if procs.is_empty() {
         return None;
     }
@@ -270,6 +269,13 @@ fn ui_ports(target: &Target) -> Option<Vec<(u16, u32)>> {
         }
     }
     Some(ports)
+}
+
+/// Without a UI port, only an unambiguous process in this pane can
+/// supply the missing project directory. Resolve it before listing threads.
+fn pane_folder(procs: &[super::PaneProc]) -> Option<PathBuf> {
+    let [proc] = procs else { return None };
+    super::folder_of(proc.pid).filter(|path| path.is_absolute())
 }
 
 /// Whose a thread is, as the port its UI's server listens on tells.
@@ -398,7 +404,9 @@ fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Fou
             Owner::Unknown => {
                 let started_here = match (cwd, thread["cwd"].as_str()) {
                     (Some(cwd), Some(theirs)) => same_dir(cwd, Path::new(theirs)),
-                    (None, _) => true,
+                    // A Windows pane can report a share we cannot trust.
+                    // Without a verified directory, require a UI port match.
+                    (None, _) => !cfg!(windows),
                     (Some(_), None) => false,
                 };
                 if started_here {
@@ -431,11 +439,6 @@ fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Fou
         guessed,
         path: thread["path"].as_str().map(PathBuf::from),
     })
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical(a) == canonical(b)
 }
 
 fn state_of(status: &Value) -> AgentState {
@@ -755,27 +758,36 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
     // client that quit left loaded in the daemon, which no terminal shows:
     // a chat opening again after its Codex quit would take it, and send
     // what it held into it.
-    let mut seen = Some(ui_ports(target));
+    let mut matched = target.clone();
+    let recover_folder = cfg!(windows) && target.cwd.is_none();
+    let mut seen = {
+        let procs = super::pane_procs(target, PROGRAMS);
+        if recover_folder {
+            matched.cwd = pane_folder(&procs);
+        }
+        Some(ui_ports(&procs))
+    };
     if SEES_PANE_PROCESSES && seen == Some(None) {
         out.error(Some(Need::CodexThread), "Codex is not running in this pane")?;
         return Ok(());
     }
-    let mut daemon = match connect(target, input, &out) {
+    let place = super::Place::new(matched.cwd.clone());
+    let mut daemon = match connect(target, input, &out, place.clone()) {
         Ok(daemon) => daemon,
         Err(err) => {
             out.error(Some(Need::CodexDaemon), format!("{err:#}"))?;
             return Ok(());
         }
     };
-    let ports = || seen.take().unwrap_or_else(|| ui_ports(target));
-    let found = match current_thread(&mut daemon, target.cwd.as_deref(), ports) {
+    let ports = || seen.take().unwrap_or_else(|| ui_ports(&super::pane_procs(target, PROGRAMS)));
+    let found = match current_thread(&mut daemon, matched.cwd.as_deref(), ports) {
         Ok(Some(found)) => found,
         Ok(None) => {
             out.error(
                 Some(Need::CodexThread),
                 format!(
                     "no Codex conversation loaded in {}",
-                    target.cwd.as_deref().map_or("any folder".into(), |cwd| cwd.display().to_string())
+                    matched.cwd.as_deref().map_or("this pane".into(), |cwd| cwd.display().to_string())
                 ),
             )?;
             daemon.close();
@@ -787,7 +799,12 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
             return Ok(());
         }
     };
-    let result = follow(&mut daemon, found, target, &out);
+    if recover_folder && found.ui_pid.is_some() {
+        // A confirmed UI can disambiguate multiple processes.
+        place.use_process_folder(found.ui_pid);
+        matched.cwd = place.get();
+    }
+    let result = follow(&mut daemon, found, &matched, &out);
     daemon.close();
     result
 }
@@ -800,8 +817,8 @@ fn conversation_closed(out: &Out) -> Result<()> {
     Ok(())
 }
 
-fn ui_left(pid: Option<u32>, out: &Out) -> Result<bool> {
-    if pid.is_some_and(|pid| !super::alive(pid)) {
+fn ui_left(ui: Option<&Watched>, out: &Out) -> Result<bool> {
+    if ui.is_some_and(|ui| !ui.runs()) {
         conversation_closed(out)?;
         return Ok(true);
     }
@@ -809,7 +826,9 @@ fn ui_left(pid: Option<u32>, out: &Out) -> Result<bool> {
 }
 
 fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Result<()> {
-    if ui_left(found.ui_pid, out)? {
+    let ui = found.ui_pid.map(Watched::new);
+    let ui = ui.as_ref();
+    if ui_left(ui, out)? {
         return Ok(());
     }
     // A pane can run successive Codex clients against the same daemon.
@@ -865,7 +884,7 @@ fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Resu
             times: Vec::new(),
         }
     };
-    if ui_left(found.ui_pid, out)? {
+    if ui_left(ui, out)? {
         return Ok(());
     }
     chat.older = turns.older;
@@ -902,13 +921,13 @@ fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Resu
 
     let mut check_at = Instant::now();
     loop {
-        let check = found.ui_pid.map(|_| check_at.saturating_duration_since(Instant::now()));
+        let check = ui.map(|_| check_at.saturating_duration_since(Instant::now()));
         let wait = chat.writing_due().into_iter().chain(check).min();
         let Some(input) = daemon.next(wait) else { break };
         // Also check before forwarding a command, even if the terminal
         // exited and restarted between two mux status updates.
         if Instant::now() >= check_at || matches!(input, Some(Input::Op(_))) {
-            if ui_left(found.ui_pid, out)? {
+            if ui_left(ui, out)? {
                 break;
             }
             check_at = Instant::now() + UI_CHECK;
@@ -1276,7 +1295,7 @@ fn handle_message(daemon: &mut Daemon, chat: &mut Chat, out: &Out, message: Valu
                                 .as_array()
                                 .into_iter()
                                 .flatten()
-                                .filter_map(|change| change["path"].as_str().map(str::to_string))
+                                .filter_map(|change| changed_path(change, chat.cwd.as_deref()))
                                 .collect();
                             chat.edits.insert(id.to_string(), files);
                         }
@@ -1388,6 +1407,7 @@ fn ask_of(
     let ask = |kind, body: String, cwd: Option<&str>, choices| Ask {
         id: ask_id(request),
         kind,
+        network_access: false,
         body,
         reason: params["reason"].as_str().map(str::to_string),
         cwd: cwd.map(str::to_string),
@@ -1395,24 +1415,65 @@ fn ask_of(
         questions: Vec::new(),
     };
     let approval = || vec![Choice::Accept, Choice::AcceptForSession, Choice::Decline];
+    // What a yes lets it do besides, over the sandbox, and where, if that is
+    // not on this computer: said after `body`.
+    let besides = |mut body: String, more: &str| {
+        if !more.is_empty() {
+            body.push_str(&format!("\n\nadditional permissions:\n{more}"));
+        }
+        match params["environmentId"].as_str() {
+            None | Some("local") => body,
+            Some(other) => format!("{body}\n\nenvironment: {other}"),
+        }
+    };
     Some(match method {
-        "item/commandExecution/requestApproval" => (
-            ask(
-                AskKind::Command,
-                cut(
-                    &display_command(params["command"].as_str().unwrap_or_default()),
-                    ASK_KEPT,
+        "item/commandExecution/requestApproval" => {
+            let network = &params["networkApprovalContext"];
+            let host = network["host"].as_str().filter(|host| !host.is_empty());
+            let more = permissions_asked(&params["additionalPermissions"]);
+            let (kind, body) = match host {
+                // No command comes with it. Phones through 0.7.1 drop an
+                // unknown kind, so keep the full destination in a tool card.
+                Some(host) => {
+                    let by = network["protocol"].as_str().unwrap_or("network");
+                    (AskKind::Tool, format!("network {host} ({by})"))
+                }
+                None => (
+                    AskKind::Command,
+                    display_command(params["command"].as_str().unwrap_or_default()),
                 ),
+            };
+            // For the session where Codex says that it may be: it does not say
+            // so of a plain command, and takes that for one all the same.
+            let plain =
+                host.is_none() && more.is_empty() && params["kind"].as_str() != Some("writeStdin");
+            let offered = params["availableDecisions"]
+                .as_array()
+                .is_none_or(|all| all.iter().any(|one| one == "acceptForSession"));
+            let mut choices = approval();
+            choices.retain(|choice| plain || offered || *choice != Choice::AcceptForSession);
+            let mut approval = ask(
+                kind,
+                besides(cut(&body, ASK_KEPT), &more),
                 params["cwd"].as_str(),
-                approval(),
-            ),
-            Answering::Decision,
-        ),
+                choices,
+            );
+            approval.network_access = host.is_some();
+            (approval, Answering::Decision)
+        }
         "item/fileChange/requestApproval" => {
             let item = params["itemId"].as_str().unwrap_or_default();
-            let files = edits.get(item).cloned().unwrap_or_default();
+            // The change itself is in the chat over it. One that has not been
+            // seen has more to it than is said here.
+            let files = edits
+                .get(item)
+                .filter(|files| !files.is_empty())
+                .map_or_else(|| "…".to_string(), |files| files.join("\n"));
+            let more = params["grantRoot"]
+                .as_str()
+                .map_or_else(String::new, |root| format!("write {root}"));
             (
-                ask(AskKind::Edit, files.join("\n"), None, approval()),
+                ask(AskKind::Edit, besides(files, &more), None, approval()),
                 Answering::Decision,
             )
         }
@@ -1420,7 +1481,7 @@ fn ask_of(
         "item/permissions/requestApproval" => (
             ask(
                 AskKind::Access,
-                permissions_asked(&params["permissions"]),
+                besides(permissions_asked(&params["permissions"]), ""),
                 params["cwd"].as_str(),
                 approval(),
             ),
@@ -1549,6 +1610,38 @@ fn permissions_asked(asked: &Value) -> String {
     cut(&lines.join("\n"), ASK_KEPT)
 }
 
+/// A file a change is made to, as the question whether it may be made names
+/// it: with where it goes, if it is moved. One that Codex adds, or moves,
+/// goes over what is there.
+fn changed_path(change: &Value, cwd: Option<&Path>) -> Option<String> {
+    let path = change["path"].as_str()?;
+    let kind = &change["kind"];
+    Some(match (kind["type"].as_str(), kind["move_path"].as_str()) {
+        (_, Some(to)) => format!("{path} → {to}{}", said_of_write(to, cwd)),
+        (Some("add"), None) => format!("{path}{}", said_of_write(path, cwd)),
+        _ => path.to_string(),
+    })
+}
+
+/// What a change does to its file, as a diff. Of a new file, or a deleted
+/// one, Codex tells what is in it, with no signs.
+fn diff_of(change: &Value) -> String {
+    let told = change["diff"].as_str().unwrap_or_default();
+    let sign = match change["kind"]["type"].as_str() {
+        Some("add") => '+',
+        Some("delete") => '-',
+        _ => return told.to_string(),
+    };
+    let mut diff = String::with_capacity(told.len() + 2);
+    diff.push_str("@@");
+    for line in told.lines() {
+        diff.push('\n');
+        diff.push(sign);
+        diff.push_str(line);
+    }
+    diff
+}
+
 /// One of the places Codex names rather than gives a path for, as its own
 /// terminal names it, with the folder in it where one is given.
 fn special_path(value: &Value) -> String {
@@ -1647,7 +1740,7 @@ fn to_item(item: &Value) -> Option<Item> {
                     Some("localImage") => {
                         let path = part["path"].as_str().unwrap_or_default();
                         attachments.push(Attachment {
-                            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+                            name: paths::file_name(path).to_string(),
                             image: true,
                             path: (!path.is_empty()).then(|| path.to_string()),
                             thumb: super::thumb::of_file(path),
@@ -1737,15 +1830,19 @@ fn to_item(item: &Value) -> Option<Item> {
                 .flatten()
                 .enumerate()
                 .map(|(n, change)| {
-                    let diff = change["diff"].as_str().unwrap_or_default();
-                    let (added, removed) = crate::diff::count(diff);
+                    let diff = diff_of(change);
+                    let (added, removed) = crate::diff::count(&diff);
                     FileEdit {
                         path: change["path"].as_str().unwrap_or_default().to_string(),
                         added,
                         removed,
                         // A change of many files shows the diffs of the
                         // first few; the rest are counted.
-                        diff: if n < DIFFS_KEPT { head(diff, DIFF_KEPT) } else { String::new() },
+                        diff: if n < DIFFS_KEPT {
+                            cut(&diff, DIFF_KEPT)
+                        } else {
+                            String::new()
+                        },
                     }
                 })
                 .collect();
@@ -2414,6 +2511,31 @@ mod tests {
         let edit = json!({"type":"fileChange","id":"e","status":"completed","changes":[
             {"path":"a.rs","kind":{"type":"update"},"diff":"--- a\n+++ b\n@@ -1 +1,2 @@\n-x\n+y\n+z\n"}]});
         assert!(matches!(to_item(&edit), Some(Item::Edit { files, .. }) if files[0].added == 2 && files[0].removed == 1));
+        // A new file and a deleted one are told by what is in them; one too
+        // long to be told whole says so.
+        let long = "x".repeat(DIFF_KEPT);
+        let edit = json!({"type":"fileChange","id":"e","status":"inProgress","changes":[
+            {"path":"new.md","kind":{"type":"add"},"diff":"- one\n\n@@ two\n"},
+            {"path":"old.md","kind":{"type":"delete"},"diff":"+ one\n"},
+            {"path":"empty","kind":{"type":"add"},"diff":""},
+            {"path":"long","kind":{"type":"add"},"diff":long}]});
+        let Some(Item::Edit { files, .. }) = to_item(&edit) else {
+            panic!("not an edit");
+        };
+        let told: Vec<_> = files
+            .iter()
+            .map(|file| (file.diff.as_str(), file.added, file.removed))
+            .collect();
+        let cut = format!("@@\n+{}\n…", &long[4..]);
+        assert_eq!(
+            told,
+            [
+                ("@@\n+- one\n+\n+@@ two", 3, 0),
+                ("@@\n-+ one", 0, 1),
+                ("@@", 0, 0),
+                (cut.as_str(), 1, 0)
+            ]
+        );
         let other = json!({"type":"somethingNew","id":"n"});
         assert_eq!(to_item(&other), None);
     }
@@ -2463,6 +2585,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn a_portless_pane_uses_its_process_folder_before_selecting_a_thread() {
+        let mut proc = super::super::PaneProc::default();
+        proc.pid = std::process::id();
+        let other = tempfile::tempdir().unwrap();
+        let here = std::env::current_dir().unwrap();
+        let threads = vec![thread_in(&here, "mine", 1, "idle"), thread_in(other.path(), "other", 2, "active")];
+        let cwd = pane_folder(std::slice::from_ref(&proc)).unwrap();
+        assert_eq!(pick(threads.clone(), &[], Some(&cwd)).unwrap().id, "mine");
+        assert!(pane_folder(&[proc.clone(), proc]).is_none());
+        assert!(pane_folder(&[]).is_none());
+        if cfg!(windows) {
+            assert!(pick(threads.clone(), &[], None).is_none());
+        }
+        assert_eq!(pick(threads, &[Owner::Pane(42)], None).unwrap().id, "mine");
+    }
+
+    #[test]
     fn of_two_codex_in_one_folder_the_panes_own_is_picked() {
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path();
@@ -2485,7 +2625,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path();
         let two = vec![thread_in(here, "a", 1, "idle"), thread_in(here, "b", 2, "idle")];
-        // Nothing told (the pane's ports unread, as on Windows): as before.
+        // Nothing told (the pane's ports unread): as before.
         let found = pick(two.clone(), &[], Some(here)).unwrap();
         assert_eq!((found.id.as_str(), found.guessed), ("b", true));
         let found = pick(vec![thread_in(here, "a", 1, "idle")], &[], Some(here)).unwrap();
@@ -2501,7 +2641,10 @@ mod tests {
     /// with what `answer` gives for its method and params, or not at all.
     fn fake_daemon(answer: impl Fn(&str, &Value) -> Option<Value> + Send + 'static) -> (tempfile::TempDir, Daemon) {
         use std::io::{Read, Write};
+        #[cfg(unix)]
         use std::os::unix::net::UnixListener;
+        #[cfg(windows)]
+        use uds_windows::UnixListener;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -2680,14 +2823,14 @@ mod tests {
 
     #[test]
     fn a_dead_terminal_cannot_serve_a_chat_via_the_still_running_daemon() {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = crate::process::passing().spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
         let sink = Sink::default();
         let out = Out::new(Box::new(sink.clone()));
         assert!(!ui_left(None, &out).unwrap());
-        assert!(!ui_left(Some(std::process::id()), &out).unwrap());
-        assert!(ui_left(Some(pid), &out).unwrap());
+        assert!(!ui_left(Some(&Watched::new(std::process::id())), &out).unwrap());
+        assert!(ui_left(Some(&Watched::new(pid)), &out).unwrap());
         assert_closed_for_current_and_legacy_phones(&sink);
     }
 
@@ -2857,5 +3000,154 @@ mod tests {
             answer_of(&ask, &answering, Choice::AcceptForSession, vec![], vec![]).unwrap();
         assert_eq!(decided, json!({ "decision": "acceptForSession" }));
         assert!(ask_of("item/unknown", &json!(11), &json!({}), &edits).is_none());
+    }
+
+    #[test]
+    fn a_network_approval_is_readable_by_phones_before_access() {
+        let mut params = json!({
+            "kind": "command",
+            "networkApprovalContext": { "host": "example.com", "protocol": "https" },
+            "availableDecisions": ["accept", "cancel"],
+        });
+        let request = |params: &Value| {
+            ask_of(
+                "item/commandExecution/requestApproval",
+                &json!(7),
+                params,
+                &HashMap::new(),
+            )
+            .unwrap()
+        };
+        let (ask, answering) = request(&params);
+        let line = json!(Ev::Ask { ask: ask.clone() });
+        // 0.7.1 ignores new fields, but drops the whole event for a new kind.
+        assert_eq!(line["ask"]["kind"], "tool");
+        assert_eq!(line["ask"]["network_access"], true);
+        assert_eq!(line["ask"]["body"], "network example.com (https)");
+        assert_eq!(line["ask"]["choices"], json!(["accept", "decline"]));
+        let reply = |choice| answer_of(&ask, &answering, choice, vec![], vec![]);
+        assert_eq!(reply(Choice::Accept).unwrap(), json!({"decision": "accept"}));
+        assert_eq!(reply(Choice::Decline).unwrap(), json!({"decision": "decline"}));
+        assert!(reply(Choice::AcceptForSession).is_err());
+
+        params["availableDecisions"] = json!(["accept", "acceptForSession", "cancel"]);
+        let (ask, answering) = request(&params);
+        assert_eq!(
+            answer_of(&ask, &answering, Choice::AcceptForSession, vec![], vec![]).unwrap(),
+            json!({"decision": "acceptForSession"})
+        );
+    }
+
+    /// Who says yes has read all that it lets Codex do. As Codex 0.180 asks.
+    #[test]
+    fn an_approval_says_what_it_lets_codex_do_besides() {
+        let edits = HashMap::from([("i".to_string(), vec!["/w/a.rs".to_string()])]);
+        let asked =
+            |method: &str, params: Value| ask_of(method, &json!(1), &params, &edits).unwrap();
+        let command = |params: Value| asked("item/commandExecution/requestApproval", params).0;
+        let once = [Choice::Accept, Choice::Decline];
+        let for_session = [Choice::Accept, Choice::AcceptForSession, Choice::Decline];
+
+        // A plain command, of a Codex that says what it may be answered and
+        // of an older one.
+        let plain = json!({ "kind": "command", "command": "/bin/bash -lc 'ls /srv'", "cwd": "/w",
+            "availableDecisions": ["accept", { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["ls"] } }, "cancel"] });
+        for params in [plain, json!({ "command": "ls /srv", "cwd": "/w" })] {
+            let ask = command(params);
+            assert_eq!((ask.kind, ask.body.as_str()), (AskKind::Command, "ls /srv"));
+            assert_eq!(ask.choices, for_session);
+        }
+
+        // More than its sandbox lets it, with the command that needs it.
+        let mut more = json!({ "kind": "command", "command": "/bin/bash -lc 'touch /srv/x'", "cwd": "/w",
+            "reason": "to fetch crates", "availableDecisions": ["accept", "cancel"],
+            "additionalPermissions": { "network": { "enabled": true }, "fileSystem": { "read": null, "write": ["/srv"],
+                "entries": [{ "path": { "type": "path", "path": "/srv" }, "access": "write" }] } } });
+        let ask = command(more.clone());
+        assert_eq!(ask.kind, AskKind::Command);
+        assert!(json!(&ask).get("network_access").is_none());
+        assert_eq!(
+            ask.body,
+            "touch /srv/x\n\nadditional permissions:\nnetwork\nwrite /srv"
+        );
+        assert_eq!(ask.reason.as_deref(), Some("to fetch crates"));
+        assert_eq!(ask.choices, once);
+        // That is said of a command too long to be shown whole as well.
+        more["command"] = json!("x".repeat(ASK_KEPT + 1));
+        let body = command(more).body;
+        assert!(body.ends_with("x\n…\n\nadditional permissions:\nnetwork\nwrite /srv"));
+
+        // A host of the network: no command comes with it.
+        let ask = command(
+            json!({ "kind": "command", "reason": "Network access to example.com requires approval",
+            "networkApprovalContext": { "host": "example.com", "protocol": "https" },
+            "availableDecisions": ["accept", "acceptForSession", "cancel"] }),
+        );
+        assert_eq!(
+            (ask.kind, ask.body.as_str()),
+            (AskKind::Tool, "network example.com (https)")
+        );
+        assert_eq!(ask.choices, for_session);
+
+        // Where, if that is not here.
+        let elsewhere = |id: &str| {
+            command(json!({ "command": "ls /srv", "cwd": "/w", "environmentId": id })).body
+        };
+        assert_eq!(elsewhere("local"), "ls /srv");
+        assert_eq!(elsewhere("devbox"), "ls /srv\n\nenvironment: devbox");
+        let access =
+            json!({ "environmentId": "devbox", "permissions": { "network": { "enabled": true } } });
+        assert_eq!(
+            asked("item/permissions/requestApproval", access).0.body,
+            "network\n\nenvironment: devbox"
+        );
+
+        // What it types into a program that runs, each time.
+        let ask = command(
+            json!({ "kind": "writeStdin", "command": "write_stdin --session-id 7 'y\n'", "cwd": "/w",
+            "availableDecisions": ["accept", "cancel"] }),
+        );
+        assert_eq!(ask.body, "write_stdin --session-id 7 'y\n'");
+        assert_eq!(ask.choices, once);
+
+        // A file it moves: where to is a file written as well. One that is
+        // there is written over, by this and by a file it adds.
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("a.txt").display().to_string();
+        std::fs::write(&there, "one\n").unwrap();
+        for (change, said) in [
+            (
+                json!({ "path": there, "kind": { "type": "add" }, "diff": "new\n" }),
+                format!("{there}\noverwrites the file"),
+            ),
+            (
+                json!({ "path": "/w/a.rs", "kind": { "type": "update", "move_path": there }, "diff": "" }),
+                format!("/w/a.rs → {there}\noverwrites the file"),
+            ),
+            (
+                json!({ "path": there, "kind": { "type": "update", "move_path": null }, "diff": "" }),
+                there.clone(),
+            ),
+            (
+                json!({ "path": there, "kind": { "type": "delete" }, "diff": "one\n" }),
+                there.clone(),
+            ),
+        ] {
+            assert_eq!(changed_path(&change, None), Some(said));
+        }
+        let missing = dir.path().join("b.rs").display().to_string();
+        let moved = json!({ "path": "/w/a.rs", "kind": { "type": "update", "move_path": missing }, "diff": "" });
+        assert_eq!(changed_path(&moved, None), Some(format!("/w/a.rs → {missing}")));
+        let kept = json!({ "path": "/w/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "" });
+        assert_eq!(changed_path(&kept, None).as_deref(), Some("/w/a.rs"));
+
+        // Files: the change is in the chat, by its item.
+        let change = |params: Value| asked("item/fileChange/requestApproval", params).0.body;
+        assert_eq!(change(json!({ "itemId": "i" })), "/w/a.rs");
+        assert_eq!(change(json!({ "itemId": "another" })), "…");
+        assert_eq!(
+            change(json!({ "itemId": "i", "grantRoot": "/srv" })),
+            "/w/a.rs\n\nadditional permissions:\nwrite /srv"
+        );
     }
 }

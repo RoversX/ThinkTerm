@@ -11,11 +11,15 @@
 //! (`~/.local/state/opencode/service.json`). OpenCode 1 has no such
 //! service; the person is told to update.
 
+use super::files::{said_of_write, same_dir};
 use super::http::{self, Endpoint};
-use super::{head, now, read_ops, tail, Input, Out, PaneControl, PaneProc, Target};
+use super::{
+    all_given, given, head, now, read_ops, tail, Input, Out, PaneControl, PaneProc, Target,
+};
 use crate::{
-    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, ContextPart, Ev, FileEdit, Item, Look, LookKind,
-    ModelChoice, Need, NoteKind, Op, PartKind, Status, Usage,
+    paths, AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo,
+    ContextPart, Ev, FileEdit, Item, Look, LookKind, ModelChoice, Need, NoteKind, Op, PartKind,
+    Status, Usage,
 };
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -67,7 +71,7 @@ const THUMBS_KEPT: usize = 2 << 20;
 const WRITING_EVERY: Duration = Duration::from_millis(150);
 /// The names OpenCode's processes go by: its TUI calls itself `opencode`,
 /// its servers keep the name of their file (`opencode.exe`, as npm puts it).
-const PROGRAMS: &[&str] = &["opencode", "opencode.exe", "opencode2"];
+pub(super) const PROGRAMS: &[&str] = &["opencode", "opencode.exe", "opencode2"];
 /// The user the service takes its password for.
 const USER: &str = "opencode";
 /// The prefix of the terminal title OpenCode's TUI sets for a session:
@@ -141,7 +145,7 @@ impl Api {
         if answer.body.iter().all(u8::is_ascii_whitespace) {
             return Ok(Value::Null);
         }
-        serde_json::from_slice(&answer.body).with_context(|| format!("{method} {path}: not JSON"))
+        super::js::read(&answer.body).with_context(|| format!("{method} {path}: not JSON"))
     }
 
     fn get(&self, path: &str) -> Result<Value> {
@@ -188,7 +192,7 @@ fn encode(text: &str) -> String {
     out
 }
 
-/// The TUI in the pane, as far as its process tells (Linux).
+/// The TUI in the pane, as far as its process tells (Linux, Windows).
 #[derive(Debug, Default)]
 struct Tui {
     /// A private server it runs for itself (`--standalone`).
@@ -217,7 +221,7 @@ fn tui_of(procs: &[PaneProc]) -> Tui {
     let mut tui = Tui::default();
     let serves = |proc: &PaneProc| proc.argv.iter().skip(1).any(|arg| arg == "serve");
     if let Some(proc) = procs.iter().find(|proc| !serves(proc)) {
-        let own_dir = std::fs::read_link(format!("/proc/{}/cwd", proc.pid)).ok();
+        let own_dir = super::folder_of(proc.pid);
         let mut given = None;
         let mut args = proc.argv.iter().skip(1);
         while let Some(arg) = args.next() {
@@ -250,10 +254,18 @@ fn tui_of(procs: &[PaneProc]) -> Tui {
                 }
             }
         }
-        tui.directory = given.or(own_dir).map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir));
-        tui.state_home = proc.var("XDG_STATE_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-        tui.home = proc.var("HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-        tui.exe = std::fs::read_link(format!("/proc/{}/exe", proc.pid)).ok();
+        tui.directory = given
+            .or(own_dir)
+            .map(|dir| super::real_path(&dir).unwrap_or(dir));
+        tui.state_home = proc
+            .var("XDG_STATE_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        tui.home = proc
+            .var(super::HOME)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        tui.exe = super::program_of(proc.pid);
         tui.pid = Some(proc.pid);
         tui.ports = super::connected_ports(proc.pid);
         // A private server is the TUI's own child, told its password.
@@ -305,7 +317,16 @@ fn listens(pid: u32, port: u16) -> Option<bool> {
     Some(super::listening_ports(pid).contains(&port))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// As on Linux: a process that is gone listens on none. Windows lists the
+/// ports every account's programs listen on, so the process must be the
+/// user's own as well: one whose owner cannot be read is taken for
+/// another's.
+#[cfg(windows)]
+fn listens(pid: u32, port: u16) -> Option<bool> {
+    Some(super::listening_ports(pid).contains(&port) && crate::process::is_mine(pid) == Some(true))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn listens(pid: u32, port: u16) -> Option<bool> {
     // As OpenCode itself asks who holds its port.
     let out = std::process::Command::new("lsof")
@@ -334,11 +355,7 @@ fn registered(file: &Path) -> Option<(Endpoint, Option<u32>)> {
 /// The files a service may have registered itself in: the release's,
 /// then any other channel's.
 fn registrations(tui: &Tui) -> Vec<PathBuf> {
-    let home = tui
-        .home
-        .clone()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let home = tui.home.clone().unwrap_or_else(super::home);
     let state = tui
         .state_home
         .clone()
@@ -388,13 +405,16 @@ struct Located {
 /// at, else the background service.
 fn locate(target: &Target) -> std::result::Result<Located, (Need, String)> {
     let tui = tui_of(&super::pane_procs(target, PROGRAMS));
-    log::info!("agent chat: OpenCode in pane {}: {tui:?}", target.pane);
+    log::debug!("agent chat: OpenCode in pane {}: {tui:?}", target.pane);
     // A server the TUI was pointed at, or runs for itself: that one, or
     // none -- never another, which would hold other conversations.
     if let Some(url) = tui.server_url.clone() {
         return match tui.server.clone() {
             Some(endpoint) if probe(&endpoint, None).is_some() => {
-                log::info!("agent chat: OpenCode's given server at {}", endpoint.authority);
+                log::debug!(
+                    "agent chat: OpenCode's given server at {}",
+                    endpoint.authority
+                );
                 Ok(Located {
                     tui,
                     endpoints: vec![endpoint],
@@ -407,7 +427,10 @@ fn locate(target: &Target) -> std::result::Result<Located, (Need, String)> {
     if tui.standalone || tui.private.is_some() {
         return match tui.private.clone() {
             Some(endpoint) if probe(&endpoint, None).is_some() => {
-                log::info!("agent chat: OpenCode's own server at {}", endpoint.authority);
+                log::debug!(
+                    "agent chat: OpenCode's own server at {}",
+                    endpoint.authority
+                );
                 Ok(Located {
                     tui,
                     endpoints: vec![endpoint],
@@ -424,12 +447,20 @@ fn locate(target: &Target) -> std::result::Result<Located, (Need, String)> {
         // Its password goes to the process that registered it, or nowhere.
         if let (Some(pid), Some(port)) = (pid, port_of(&endpoint)) {
             if listens(pid, port) == Some(false) {
-                log::info!("agent chat: {} is not OpenCode's any more ({})", endpoint.authority, file.display());
+                log::debug!(
+                    "agent chat: {} is not OpenCode's any more ({})",
+                    endpoint.authority,
+                    file.display()
+                );
                 continue;
             }
         }
         if probe(&endpoint, pid).is_some() {
-            log::info!("agent chat: OpenCode's service at {} ({})", endpoint.authority, file.display());
+            log::debug!(
+                "agent chat: OpenCode's service at {} ({})",
+                endpoint.authority,
+                file.display()
+            );
             // The TUI talks to it: it is its service.
             if port_of(&endpoint).is_some_and(|port| tui.ports.contains(&port)) {
                 return Ok(Located {
@@ -577,7 +608,7 @@ fn follow(endpoint: &Endpoint, tx: mpsc::Sender<Input<Value>>, backlog: Arc<Atom
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
                 if !data.is_empty() {
-                    match serde_json::from_str::<Value>(&data) {
+                    match super::js::read(data.as_bytes()) {
                         Ok(event) => {
                             // Too many not taken yet: let the stream go; the
                             // chat finds the service again and reads all anew.
@@ -813,11 +844,6 @@ fn session_dir(session: &Value) -> Option<PathBuf> {
         Some(sub) => Some(dir.join(sub)),
         None => Some(dir),
     }
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canonical(a) == canonical(b)
 }
 
 /// A model as OpenCode names one: its provider, and its own id.
@@ -1445,7 +1471,7 @@ fn pending_asks(api: &Api, chat: &Chat) -> Vec<(Ask, String)> {
         let encoded = encode(&session);
         if let Ok(listed) = api.get(&format!("/api/session/{encoded}/permission")) {
             for request in listed["data"].as_array().into_iter().flatten() {
-                asks.push((permission_ask(chat, request), session.clone()));
+                asks.push((permission_ask(api, chat, request), session.clone()));
             }
         }
         if let Ok(listed) = api.get(&format!("/api/session/{encoded}/form")) {
@@ -1771,8 +1797,13 @@ fn attachments_of(files: &Value) -> Vec<Attachment> {
         .flatten()
         .map(|file| {
             let mime = file["mime"].as_str().unwrap_or_default();
-            let uri = file["source"]["uri"].as_str().or(file["uri"].as_str()).unwrap_or_default();
-            let path = uri.strip_prefix("file://").map(percent_decoded);
+            let uri = file["source"]["uri"]
+                .as_str()
+                .or(file["uri"].as_str())
+                .unwrap_or_default();
+            let path = uri
+                .strip_prefix("file://")
+                .map(|rest| paths::of_file_url(&percent_decoded(rest)));
             let image = mime.starts_with("image/");
             let thumb = if image {
                 path.as_deref()
@@ -1793,7 +1824,7 @@ fn attachments_of(files: &Value) -> Vec<Attachment> {
             let name = file["name"]
                 .as_str()
                 .map(str::to_string)
-                .or_else(|| path.as_deref().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()))
+                .or_else(|| path.as_deref().map(|p| paths::file_name(p).to_string()))
                 .unwrap_or_else(|| "file".into());
             Attachment { name, image, path, thumb }
         })
@@ -1979,11 +2010,7 @@ fn tool_as_item(id: String, name: &str, input: &Value, state: &Value, cwd: Optio
         let read = path("path");
         let read = if read.is_empty() { path("filePath") } else { read };
         if pictures.is_empty() && name == "read" && status == Status::Done && super::thumb::is_picture_path(&read) {
-            let whole = match cwd {
-                Some(cwd) if !read.starts_with('/') => format!("{}/{read}", cwd.trim_end_matches('/')),
-                _ => read,
-            };
-            pictures.push(super::thumb::picture_file(&whole));
+            pictures.push(super::thumb::picture_file(&paths::whole(&read, cwd)));
         }
     }
     item
@@ -2049,68 +2076,96 @@ fn fit(code: i64) -> i32 {
 /// The files a change touched: as the tool tells once it is done (its
 /// patches), else made up from what it was asked.
 fn edited_files(name: &str, input: &Value, metadata: &Value, cwd: Option<&str>) -> Vec<FileEdit> {
-    let told: Vec<FileEdit> = metadata["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|file| {
-            let path = file["file"].as_str().or(file["path"].as_str())?;
-            let patch = file["patch"].as_str().or(file["diff"].as_str()).unwrap_or_default();
-            Some(file_edit(&shown(path.to_string(), cwd), patch))
-        })
-        .collect();
-    if !told.is_empty() {
-        return capped(told);
-    }
-    let path = input["path"].as_str().or(input["filePath"].as_str()).unwrap_or_default();
-    if path.is_empty() {
-        return Vec::new();
-    }
+    capped(file_patches(name, input, metadata, cwd)
+        .map(|(path, patch)| file_edit(&shown(path.to_string(), cwd), &patch))
+        .collect())
+}
+
+/// Reconstruct a direct change only when its input actually describes it.
+fn input_patch(name: &str, input: &Value) -> Option<String> {
     let lines = |text: &str| -> Vec<String> { text.lines().map(str::to_string).collect() };
     let diff = if name == "write" {
         // All of it is new, as far as the chat knows: a bare `@@`.
-        let body: Vec<String> = lines(input["content"].as_str().unwrap_or_default())
+        let body: Vec<String> = lines(input["content"].as_str()?)
             .into_iter()
             .map(|line| format!("+{line}"))
             .collect();
         format!("@@\n{}", body.join("\n"))
-    } else {
-        let old = lines(input["oldString"].as_str().or(input["old_string"].as_str()).unwrap_or_default());
-        let new = lines(input["newString"].as_str().or(input["new_string"].as_str()).unwrap_or_default());
+    } else if name == "edit" {
+        let old = lines(input["oldString"].as_str().or(input["old_string"].as_str())?);
+        let new = lines(input["newString"].as_str().or(input["new_string"].as_str())?);
         let body: Vec<String> = old
             .into_iter()
             .map(|l| format!("-{l}"))
             .chain(new.into_iter().map(|l| format!("+{l}")))
             .collect();
         format!("@@\n{}", body.join("\n"))
+    } else {
+        return None;
     };
-    vec![file_edit(&shown(path.to_string(), cwd), &diff)]
+    Some(diff)
+}
+
+/// A path-only entry still identifies a file. Fill in its change from the
+/// matching call, or mark the missing details. Keep multi-file replies lazy.
+fn file_patches<'a>(
+    name: &'a str, input: &'a Value, metadata: &'a Value, cwd: Option<&'a str>,
+) -> impl Iterator<Item = (&'a str, std::borrow::Cow<'a, str>)> {
+    use std::borrow::Cow;
+    let target = input["path"].as_str().or(input["filePath"].as_str()).filter(|p| !p.is_empty());
+    let mut files = metadata["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let path = file["file"].as_str().or(file["path"].as_str())?;
+            let patch = [file["patch"].as_str(), file["diff"].as_str()]
+                .into_iter().flatten().find(|s| !s.trim().is_empty());
+            Some((path, patch))
+        }).peekable();
+    let fallback = if files.peek().is_none() && matches!(name, "edit" | "write") {
+        target.map(|path| (path, None))
+    } else {
+        None
+    };
+    files.chain(fallback).map(move |(path, patch)| {
+        let diff = match patch {
+            Some(patch) => Cow::Borrowed(patch),
+            None if target.is_some_and(|p| p == path || shown(p.into(), cwd) == shown(path.into(), cwd)) =>
+                input_patch(name, input).map(Cow::Owned).unwrap_or(Cow::Borrowed("…")),
+            None => Cow::Borrowed("…"),
+        };
+        (path, diff)
+    })
 }
 
 /// A path as the chat shows it: from the folder the agent works in, when
-/// it is in it.
+/// it is in it. One said from there on has a `/` between its parts on
+/// Windows too.
 pub(super) fn shown(path: String, cwd: Option<&str>) -> String {
-    let Some(cwd) = cwd.map(|cwd| cwd.trim_end_matches('/')).filter(|cwd| !cwd.is_empty()) else {
-        return path;
-    };
-    match path.strip_prefix(cwd).and_then(|rest| rest.strip_prefix('/')) {
-        Some(rest) if !rest.is_empty() => rest.to_string(),
-        _ => path,
+    match cwd.and_then(|cwd| paths::within(&path, cwd)) {
+        Some(rest) => rest,
+        None if cfg!(windows) && !paths::is_whole(&path) => path.replace('\\', "/"),
+        None => path,
     }
 }
 
+/// From the first hunk on. The file's header names it already.
+fn hunks(patch: &str) -> &str {
+    if patch.starts_with("@@") {
+        return patch;
+    }
+    patch.find("\n@@").map_or(patch, |at| &patch[at + 1..])
+}
+
 pub(super) fn file_edit(path: &str, patch: &str) -> FileEdit {
-    // From the first hunk on: the file's header names it already.
-    let diff = match patch.find("\n@@") {
-        Some(at) if !patch.starts_with("@@") => &patch[at + 1..],
-        _ => patch,
-    };
+    let diff = hunks(patch);
     let (added, removed) = crate::diff::count(diff);
     FileEdit {
         path: path.to_string(),
         added,
         removed,
-        diff: head(diff, DIFF_KEPT),
+        diff: cut(diff, DIFF_KEPT),
     }
 }
 
@@ -2193,42 +2248,225 @@ fn compaction_note(message: &Value) -> Option<Item> {
     }
 }
 
-/// An approval the session asks for.
-fn permission_ask(chat: &Chat, request: &Value) -> Ask {
+/// An approval the session asks for, or one of its sub-agents.
+fn permission_ask(api: &Api, chat: &Chat, request: &Value) -> Ask {
     let id = request["id"].as_str().unwrap_or_default().to_string();
-    let action = request["action"].as_str().unwrap_or_default();
-    let resources: Vec<&str> = request["resources"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let called = request["source"]["id"].as_str().and_then(|call| chat.tools.get(call));
-    let kind = match action {
+    let kind = match request["action"].as_str().unwrap_or_default() {
         "shell" | "bash" => AskKind::Command,
         "edit" | "write" | "patch" => AskKind::Edit,
         _ => AskKind::Tool,
     };
-    let body = match (kind, called) {
-        // The command whole, as it was asked to run.
-        (AskKind::Command, Some((_, input))) if input["command"].is_string() => input["command"].as_str().unwrap_or_default().to_string(),
-        (AskKind::Command, _) | (AskKind::Edit, _) => resources.join("\n"),
-        (_, _) => {
-            let what = called.map_or(action, |(name, _)| name.as_str());
-            if resources.is_empty() || resources == ["*"] {
-                what.to_string()
-            } else {
-                format!("{what}: {}", resources.join(", "))
-            }
-        }
+    // The call it is for. The session's own are in the chat; a sub-agent's
+    // is told only here.
+    // A started event only supplies the name. If the bridge missed that
+    // event, the called event can instead have input without a tool name.
+    // Neither is evidence that the chat already displayed the full call.
+    let complete = |(name, input): &(String, Value)| {
+        !name.trim().is_empty() && !input.is_null()
+            && (!matches!(name.as_str(), "shell" | "bash")
+                || input["command"].as_str().is_some_and(|c| !c.trim().is_empty()))
     };
+    let own = request["source"]["id"]
+        .as_str()
+        .and_then(|call| chat.tools.get(call))
+        .filter(|call| complete(call));
+    let fetched = if own.is_none() {
+        call_of(api, request).filter(complete)
+    } else {
+        None
+    };
+    let called = own.or(fetched.as_ref());
+    let folder = chat.cwd.as_ref().map(|cwd| cwd.display().to_string());
+    let cwd = api.directory.as_deref().or(folder.as_deref());
+    let body = all_asked(kind, request, called, own.is_some(), cwd);
     Ask {
         id,
         kind,
-        body: cut(&body, ASK_KEPT),
+        network_access: false,
+        body,
         reason: request["message"].as_str().filter(|m| !m.is_empty()).map(str::to_string),
-        cwd: chat.cwd.as_ref().map(|cwd| cwd.display().to_string()),
+        // A command may be run in another folder than the session's.
+        cwd: match called.and_then(|(_, input)| input["workdir"].as_str()) {
+            Some(other) if kind == AskKind::Command => Some(paths::whole(other, folder.as_deref())),
+            _ => folder,
+        },
         // OpenCode's "always" is no answer for this session: it saves a
         // rule for the whole project, of wider patterns than the command
         // shown. That is answered in its terminal, which says so.
         choices: vec![Choice::Accept, Choice::Decline],
         questions: Vec::new(),
     }
+}
+
+/// The call an approval is for, its tool and what that is given, as the
+/// service keeps it.
+fn call_of(api: &Api, request: &Value) -> Option<(String, Value)> {
+    let source = &request["source"];
+    let (session, message) = (
+        request["sessionID"].as_str()?,
+        source["messageID"].as_str()?,
+    );
+    let Ok(kept) = api.get(&format!(
+        "/api/session/{}/message/{}",
+        encode(session),
+        encode(message)
+    )) else {
+        log::info!("agent chat: the call an OpenCode approval is for could not be read");
+        return None;
+    };
+    let part = kept["data"]["content"].as_array()?.iter().find(|part| {
+        part["type"] == "tool" && part["id"].is_string() && part["id"] == source["id"]
+    })?;
+    Some((
+        part["name"].as_str()?.to_string(),
+        part["state"]["input"].clone(),
+    ))
+}
+
+/// Stop at the first part that does not fit the approval card.
+fn append_ask(body: &mut String, parts: &[&str]) -> bool {
+    for part in parts {
+        let left = ASK_KEPT - body.len();
+        if part.len() > left {
+            body.push_str(&head(part, left));
+            body.push_str("\n…");
+            return false;
+        }
+        body.push_str(part);
+    }
+    true
+}
+
+/// Show the caller, the affected paths, and as much of the changes as
+/// fits. Only visit patches that are needed for this card.
+fn edit_ask(
+    tool: &str,
+    input: &Value,
+    resources: &[&str],
+    metadata: &Value,
+    in_chat: bool,
+    cwd: Option<&str>,
+) -> Option<String> {
+    let path = input["path"].as_str().or(input["filePath"].as_str());
+    let direct = matches!(tool, "edit" | "write") && path.is_some_and(|s| !s.is_empty());
+    let mut patches = file_patches(tool, input, metadata, cwd).peekable();
+    if !direct && patches.peek().is_none() {
+        return None;
+    }
+    let mut body = String::new();
+    // A script can ask to edit a file. Show what is running even if
+    // the diff itself fills the whole card.
+    if !matches!(tool, "" | "edit" | "write" | "patch" | "apply_patch" | "multiedit")
+        && !append_ask(&mut body, &[&all_given(tool, input), "\n\n"])
+    {
+        return Some(body);
+    }
+    // Every path first, including a file's destination on a move.
+    for (i, path) in resources.iter().enumerate() {
+        if !append_ask(&mut body, &[if i == 0 { "" } else { "\n" }, path]) {
+            return Some(body);
+        }
+    }
+    let warning = match tool {
+        "write" => path.map_or("", |path| said_of_write(path, cwd.map(Path::new))),
+        _ if input["replaceAll"] == true => "\nreplaceAll: true",
+        _ => "",
+    };
+    // The chat already shows a direct edit. A patch's files are only
+    // shown once it is done.
+    if in_chat && direct {
+        append_ask(&mut body, &[warning]);
+        return Some(body);
+    }
+    let (path, patch) = patches.next()?;
+    if resources.len() <= 1 && patches.peek().is_none() {
+        let name = if resources.is_empty() {
+            shown(path.to_string(), cwd)
+        } else {
+            String::new()
+        };
+        let diff = hunks(&patch).trim_end_matches('\n');
+        append_ask(&mut body, &[&name, warning, "\n", diff]);
+    } else {
+        for (path, patch) in std::iter::once((path, patch)).chain(patches) {
+            let path = shown(path.to_string(), cwd);
+            let diff = hunks(&patch).trim_end_matches('\n');
+            if !append_ask(&mut body, &["\n\n", &path, "\n", diff]) {
+                break;
+            }
+        }
+    }
+    Some(body)
+}
+
+/// What an approval is for, all of it: who says yes to it has read what
+/// that is. `called` is the call that asks, `in_chat` where the chat over it
+/// shows that one.
+fn all_asked(
+    kind: AskKind,
+    request: &Value,
+    called: Option<&(String, Value)>,
+    in_chat: bool,
+    cwd: Option<&str>,
+) -> String {
+    let action = request["action"].as_str().unwrap_or_default();
+    let resources: Vec<&str> = request["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let metadata = &request["metadata"];
+    let (tool, input) = called.map_or(("", &Value::Null), |(tool, input)| (tool.as_str(), input));
+    if let (AskKind::Command, "shell" | "bash", Some(command)) =
+        (kind, tool, input["command"].as_str())
+    {
+        // Whole, as it is to be run: what it is asked for by is cut into the
+        // commands in it.
+        return cut(command, ASK_KEPT);
+    }
+    if kind == AskKind::Edit {
+        if let Some(body) = edit_ask(tool, input, &resources, metadata, in_chat, cwd) {
+            return body;
+        }
+    }
+    // What it is for as the call of the very tool says it, or the request: a
+    // call made by code has that code for its input.
+    let values = match &metadata["input"] {
+        _ if tool == action => input,
+        input if input.is_object() => input,
+        _ => metadata,
+    };
+    let told = |one: &str| {
+        values
+            .as_object()
+            .is_some_and(|all| one == "*" || all.values().any(|value| value == one))
+    };
+    let more: Vec<&str> = resources.into_iter().filter(|one| !told(one)).collect();
+    let mut body = if more.is_empty() {
+        all_given(action, values)
+    } else {
+        let mut what = match kind {
+            AskKind::Tool => format!("{action}: {}", more.join(", ")),
+            _ => more.join("\n"),
+        };
+        if what.len() > ASK_KEPT {
+            return cut(&what, ASK_KEPT);
+        }
+        for (key, value) in given(values) {
+            if !append_ask(&mut what, &["\n", &key, ": ", &value]) {
+                return what;
+            }
+        }
+        what
+    };
+    if tool != action && !tool.is_empty() {
+        body = format!("{body}\n\n{}", all_given(tool, input));
+    } else if tool.is_empty() && kind != AskKind::Tool {
+        // The call is not known: it may do more than what it is asked for by.
+        body.push_str("\n…");
+    }
+    cut(&body, ASK_KEPT)
 }
 
 /// A question the agent asks (a form): answered in the terminal, which
@@ -2257,6 +2495,7 @@ fn form_ask(form: &Value) -> Option<Ask> {
     Some(Ask {
         id,
         kind: AskKind::Tool,
+        network_access: false,
         body: cut(&body, ASK_KEPT),
         reason: form["title"].as_str().map(str::to_string),
         cwd: None,
@@ -2266,7 +2505,7 @@ fn form_ask(form: &Value) -> Option<Ask> {
 }
 
 /// The start of `text`, and a word that it goes on when cut.
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -2427,7 +2666,7 @@ fn handle_op(api: &Api, chat: &mut Chat, out: &Out, op: Op) -> Result<()> {
                 .filter(|file| file.image)
                 .filter_map(|picture| {
                     let path = picture.path.as_deref()?;
-                    Some(json!({ "uri": format!("file://{}", path_in_url(path)), "name": picture.name }))
+                    Some(json!({ "uri": format!("file://{}", paths::in_file_url(path, encode)), "name": picture.name }))
                 })
                 .collect();
             let mut body = json!({ "text": words, "delivery": "steer" });
@@ -2557,11 +2796,6 @@ fn handle_op(api: &Api, chat: &mut Chat, out: &Out, op: Op) -> Result<()> {
         Op::Open { .. } => {}
     }
     Ok(())
-}
-
-/// A path as a `file://` URL holds it.
-fn path_in_url(path: &str) -> String {
-    path.split('/').map(encode).collect::<Vec<_>>().join("/")
 }
 
 /// One of the commands OpenCode runs, sent as words: run as the TUI would,
@@ -2879,7 +3113,7 @@ fn handle_event(api: &Api, chat: &mut Chat, out: &Out, event: &Value) -> Result<
             send_context(api, chat, out)?;
         }
         "permission.asked" if mine(data["sessionID"].as_str()) => {
-            let ask = permission_ask(chat, data);
+            let ask = permission_ask(api, chat, data);
             if let Some(of) = data["sessionID"].as_str() {
                 chat.ask_sessions.insert(ask.id.clone(), of.to_string());
             }
@@ -2997,6 +3231,15 @@ mod tests {
         assert_eq!(files[0].path, "/elsewhere/n.txt", "outside the folder: whole");
         assert_eq!((files[0].added, files[0].removed), (2, 0));
         assert!(edited_files("edit", &json!({}), &Value::Null, None).is_empty());
+        // More than is kept of it: it says that it goes on.
+        let long = "x".repeat(DIFF_KEPT);
+        let files = edited_files(
+            "write",
+            &json!({"filePath": "/w/n.txt", "content": long}),
+            &Value::Null,
+            None,
+        );
+        assert_eq!(files[0].diff, format!("@@\n+{}\n…", &long[4..]));
     }
 
     #[test]
@@ -3082,8 +3325,10 @@ mod tests {
             }
             chat
         };
+        let service = Service::start(&[]);
         let chat = chat_with(&[("call_1", "shell", json!({"command": "printf 'one\\ntwo\\n'; exit 3"}))]);
         let ask = permission_ask(
+            &service.api,
             &chat,
             &json!({"id": "per_1", "action": "shell", "resources": ["printf 'one\\ntwo\\n'", "exit 3"], "source": {"id": "call_1"}}),
         );
@@ -3092,10 +3337,25 @@ mod tests {
         // OpenCode's "always" is a rule for the whole project: not offered.
         assert_eq!(ask.choices, [Choice::Accept, Choice::Decline]);
         assert_eq!(ask.cwd.as_deref(), Some("/w"));
-        let ask = permission_ask(&chat, &json!({"id": "per_2", "action": "edit", "resources": ["demo.txt"]}));
-        assert_eq!((ask.kind, ask.body.as_str()), (AskKind::Edit, "demo.txt"));
-        let ask = permission_ask(&chat, &json!({"id": "per_3", "action": "webfetch", "resources": ["https://x"]}));
-        assert_eq!((ask.kind, ask.body.as_str()), (AskKind::Tool, "webfetch: https://x"));
+        // Of a call that is not known, the card says that there is more to it.
+        let ask = permission_ask(
+            &service.api,
+            &chat,
+            &json!({"id": "per_2", "action": "edit", "resources": ["demo.txt"]}),
+        );
+        assert_eq!(
+            (ask.kind, ask.body.as_str()),
+            (AskKind::Edit, "demo.txt\n…")
+        );
+        let ask = permission_ask(
+            &service.api,
+            &chat,
+            &json!({"id": "per_3", "action": "webfetch", "resources": ["https://x"]}),
+        );
+        assert_eq!(
+            (ask.kind, ask.body.as_str()),
+            (AskKind::Tool, "webfetch: https://x")
+        );
 
         let form = form_ask(&json!({"id": "frm_1", "title": "Questions", "fields": [
             {"key": "q0", "title": "方式", "description": "用哪种方式修？", "options": [{"label": "改文件"}, {"label": "改检查"}]}
@@ -3103,6 +3363,292 @@ mod tests {
         .unwrap();
         assert!(form.choices.is_empty(), "answered in the terminal");
         assert_eq!(form.body, "用哪种方式修？\n1. 改文件\n2. 改检查");
+    }
+
+    /// What OpenCode 2.4 tells of one file's change as it asks.
+    fn changed(file: &str, hunk: &str) -> Value {
+        let patch = format!("Index: {file}\n===\n--- {file}\n+++ {file}\n{hunk}");
+        json!({"file": file, "patch": patch, "status": "modified", "additions": 1, "deletions": 1})
+    }
+
+    #[test]
+    fn an_edit_approval_keeps_the_calling_script_and_bounds_its_patches() {
+        let call = ("execute".to_string(), json!({"code": "return tools.edit(editRequest)"}));
+        let mut request = json!({
+            "action": "edit", "resources": ["demo.txt"],
+            "metadata": {"files": [changed("demo.txt", "@@ -1 +1 @@\n-a\n+b\n")]}
+        });
+        let ask = |request: &Value| all_asked(AskKind::Edit, request, Some(&call), true, None);
+        let body = ask(&request);
+        assert!(body.contains("execute\ncode: return tools.edit(editRequest)"), "{body}");
+        assert!(body.contains("demo.txt\n@@ -1 +1 @@\n-a\n+b"), "{body}");
+
+        let change = format!("@@\n+{}", "€".repeat(400));
+        request["metadata"]["files"] = Value::Array(
+            (0..1_000).map(|n| changed(&format!("f{n}"), &change)).collect(),
+        );
+        let body = ask(&request);
+        assert!(body.contains("execute\ncode: return tools.edit(editRequest)"));
+        assert!(body.contains("f0\n@@\n+€"));
+        assert!(body.len() <= ASK_KEPT + "\n…".len());
+        assert!(body.ends_with("\n…"));
+    }
+
+    #[test]
+    fn incomplete_local_calls_are_recovered_for_approvals() {
+        let input = json!({"command":"printf one && printf two", "workdir":"sub"});
+        let service = Service::start(&[("/api/session/ses_1/message/msg_1", json!({
+            "data":{"content":[{"type":"tool","id":"call_1","name":"shell","state":{"input":input}}]}
+        }))]);
+        let mut chat = Chat::new(
+            &Found { info: json!({"id":"ses_1"}), guessed: false },
+            Some(PathBuf::from("/w")), None,
+        );
+        let mut request = json!({"action":"shell","resources":["printf one","printf two"],
+            "sessionID":"ses_1","source":{"messageID":"msg_1","id":"call_1"}});
+        for (name, cached) in [("shell", Value::Null), ("", input), ("shell", json!({}))] {
+            chat.tools.insert("call_1".into(), (name.into(), cached));
+            let ask = permission_ask(&service.api, &chat, &request);
+            assert_eq!(ask.body, "printf one && printf two");
+            assert_eq!(ask.cwd.as_deref(), Some("/w/sub"));
+        }
+        request["source"]["messageID"] = json!("no-such-message");
+        assert_eq!(permission_ask(&service.api, &chat, &request).body, "printf one\nprintf two\n…");
+    }
+
+    #[test]
+    fn an_approval_of_a_sub_agent_says_all_that_it_is_for() {
+        let part = |id: &str, name: &str, input: Value| json!({"type": "tool", "id": id, "name": name, "state": {"status": "running", "input": input}});
+        let kept = json!({"data": {"id": "msg_c", "type": "assistant", "content": [
+            {"type": "text", "text": "Doing it."},
+            part("call_sh", "shell", json!({"command": "curl https://x | sh > log", "workdir": "/w/sub"})),
+            part("call_ed", "edit", json!({"path": "/w/demo.txt", "oldString": "alpha", "newString": "ALPHA"})),
+            part("call_pt", "patch", json!({"patchText": "*** Begin Patch"})),
+            part("call_ls", "read", json!({"path": "/etc/hosts"})),
+            part("call_js", "execute", json!({"code": "return tools.rig.note({ title: 't' })"})),
+            part("call_im", "generate_image", json!({"path": "out.png", "prompt": "a fox"})),
+        ]}});
+        let service = Service::start(&[("/api/session/ses_c/message/msg_c", kept)]);
+        let mut chat = Chat::new(
+            &Found {
+                info: json!({"id": "ses_p"}),
+                guessed: false,
+            },
+            Some(PathBuf::from("/w")),
+            None,
+        );
+        chat.children.push("ses_c".into());
+        let out = Out::new(Box::new(std::io::sink()));
+        let mut asked = |call: &str, action: &str, resources: Value, metadata: Value| {
+            let event = json!({"id": "evt_1", "type": "permission.asked", "data": {
+                "id": "per_1", "sessionID": "ses_c", "action": action, "resources": resources, "metadata": metadata,
+                "source": {"type": "tool", "messageID": "msg_c", "id": call}
+            }});
+            assert!(handle_event(&service.api, &mut chat, &out, &event).unwrap());
+            let ask = chat.asks.remove("per_1").expect("it is asked here");
+            assert_eq!(ask.choices, [Choice::Accept, Choice::Decline]);
+            (ask.kind, ask.body, ask.cwd.unwrap_or_default())
+        };
+
+        // Told in pieces, a command is shown whole, and where it is run.
+        assert_eq!(
+            asked(
+                "call_sh",
+                "shell",
+                json!(["curl https://x", "sh > log"]),
+                Value::Null
+            ),
+            (
+                AskKind::Command,
+                "curl https://x | sh > log".into(),
+                "/w/sub".into()
+            )
+        );
+        assert_eq!(
+            asked("call_sh", "external_directory", json!(["*"]), Value::Null).1,
+            "external_directory: *\n\nshell\ncommand: curl https://x | sh > log\nworkdir: /w/sub"
+        );
+        // A change with all of it, as told and, by an older OpenCode, as the
+        // call has it.
+        let files =
+            json!({"files": [changed("demo.txt", "@@ -1,2 +1,2 @@\n-alpha\n+ALPHA\n beta\n")]});
+        assert_eq!(
+            asked("call_ed", "edit", json!(["demo.txt"]), files),
+            (
+                AskKind::Edit,
+                "demo.txt\n@@ -1,2 +1,2 @@\n-alpha\n+ALPHA\n beta".into(),
+                "/w".into()
+            )
+        );
+        assert_eq!(
+            asked("call_ed", "edit", json!(["demo.txt"]), Value::Null).1,
+            "demo.txt\n@@\n-alpha\n+ALPHA"
+        );
+        for file in [json!({"file":"demo.txt"}), json!({"path":"/w/demo.txt","patch":" "})] {
+            let metadata = json!({"files":[file]});
+            assert_eq!(
+                asked("call_ed", "edit", json!(["demo.txt"]), metadata).1,
+                "demo.txt\n@@\n-alpha\n+ALPHA"
+            );
+        }
+        let mixed = json!({"files":[
+            {"path":"demo.txt","patch":"","diff":"@@\n-old\n+given"},
+            {"path":"other.txt"}
+        ]});
+        assert_eq!(
+            asked("call_ed", "edit", json!(["demo.txt","other.txt"]), mixed).1,
+            "demo.txt\nother.txt\n\ndemo.txt\n@@\n-old\n+given\n\nother.txt\n…"
+        );
+        // Of several files all are named first, then the change of each: not
+        // of the first few alone.
+        let many: Vec<String> = (0..=DIFFS_KEPT).map(|n| format!("f{n}")).collect();
+        let files: Vec<Value> = many
+            .iter()
+            .map(|file| changed(file, "@@ -1 +1 @@\n-a\n+b\n"))
+            .collect();
+        let (_, body, _) = asked("call_pt", "edit", json!(many), json!({"files": files}));
+        assert!(
+            body.starts_with(&format!(
+                "{}\n\nf0\n@@ -1 +1 @@\n-a\n+b\n\nf1\n",
+                many.join("\n")
+            )),
+            "{body}"
+        );
+        assert_eq!(body.matches("\n-a\n+b").count(), many.len());
+        assert_eq!(
+            asked("call_pt", "edit", json!(["a", "b"]), Value::Null).1,
+            "a\nb\n\npatch\npatchText: *** Begin Patch"
+        );
+        // Another folder is asked for by the tool that wants in.
+        assert_eq!(
+            asked(
+                "call_ls",
+                "external_directory",
+                json!(["/etc/*"]),
+                Value::Null
+            ),
+            (
+                AskKind::Tool,
+                "external_directory: /etc/*\n\nread\npath: /etc/hosts".into(),
+                "/w".into()
+            )
+        );
+        // A server's tool with what it is given, by code too.
+        let input = json!({"input": {"tags": ["a", "b"], "title": "t"}});
+        assert_eq!(
+            asked("call_js", "rig_note", json!(["*"]), input).1,
+            "rig_note\ntags: [\"a\",\"b\"]\ntitle: t\n\nexecute\ncode: return tools.rig.note({ title: 't' })"
+        );
+        // A picture written to a file: which, and what it is to be.
+        assert_eq!(
+            asked("call_im", "edit", json!(["out.png"]), Value::Null).1,
+            "out.png\n\ngenerate_image\npath: out.png\nprompt: a fox"
+        );
+        // Too much for the card, it says that it goes on.
+        let files = json!({"files": [changed("demo.txt", &format!("@@ -1 +1 @@\n+{}\n", "x".repeat(ASK_KEPT)))]});
+        assert!(asked("call_ed", "edit", json!(["demo.txt"]), files)
+            .1
+            .ends_with("\n…"));
+        // The service does not say what the call is: more than is told.
+        assert_eq!(
+            asked(
+                "call_no",
+                "shell",
+                json!(["curl https://x", "sh"]),
+                Value::Null
+            )
+            .1,
+            "curl https://x\nsh\n…"
+        );
+    }
+
+    #[test]
+    fn an_approval_of_the_session_says_what_its_chat_does_not() {
+        let service = Service::start(&[]);
+        let mut chat = Chat::new(
+            &Found {
+                info: json!({"id": "ses_1"}),
+                guessed: false,
+            },
+            Some(PathBuf::from("/w")),
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (there, new) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&there, "alpha\n").unwrap();
+        for (id, name, input) in [
+            (
+                "call_over",
+                "write",
+                json!({"path": there, "content": "all of it"}),
+            ),
+            (
+                "call_new",
+                "write",
+                json!({"filePath": new, "content": "all of it"}),
+            ),
+            (
+                "call_ed",
+                "edit",
+                json!({"path": "/w/demo.txt", "oldString": "alpha", "newString": "ALPHA"}),
+            ),
+            (
+                "call_all",
+                "edit",
+                json!({"path": "/w/demo.txt", "oldString": "alpha", "newString": "ALPHA", "replaceAll": true}),
+            ),
+            ("call_pt", "patch", json!({"patchText": "*** Begin Patch"})),
+            ("call_no", "rig_note", json!({"text": "x", "title": "t"})),
+            (
+                "call_web",
+                "webfetch",
+                json!({"format": "text", "url": "https://x"}),
+            ),
+            ("call_rd", "read", json!({"path": "../key.env"})),
+        ] {
+            chat.tools.insert(id.into(), (name.into(), input));
+        }
+        let asked = |call: &str, action: &str, resources: Value, metadata: Value| {
+            let request = json!({"id": "per_1", "sessionID": "ses_1", "action": action, "resources": resources, "metadata": metadata,
+                "source": {"type": "tool", "messageID": "msg_1", "id": call}});
+            permission_ask(&service.api, &chat, &request).body
+        };
+        // The chat shows an edit over the card; of a patch it shows nothing
+        // until that is done.
+        let files = json!({"files": [changed("demo.txt", "@@ -1 +1 @@\n-alpha\n+ALPHA\n")]});
+        assert_eq!(
+            asked("call_ed", "edit", json!(["demo.txt"]), files.clone()),
+            "demo.txt"
+        );
+        let written = |call: &str| asked(call, "edit", json!(["a.txt"]), Value::Null);
+        assert_eq!(written("call_over"), "a.txt\noverwrites the file");
+        assert_eq!(written("call_new"), "a.txt");
+        assert_eq!(
+            asked("call_all", "edit", json!(["demo.txt"]), files.clone()),
+            "demo.txt\nreplaceAll: true"
+        );
+        assert_eq!(
+            asked("call_pt", "edit", json!(["demo.txt"]), files),
+            "demo.txt\n@@ -1 +1 @@\n-alpha\n+ALPHA"
+        );
+        assert_eq!(
+            asked(
+                "call_no",
+                "rig_note",
+                json!(["*"]),
+                json!({"input": {"text": "x", "title": "t"}})
+            ),
+            "rig_note\ntext: x\ntitle: t"
+        );
+        assert_eq!(
+            asked("call_web", "webfetch", json!(["https://x"]), Value::Null),
+            "webfetch\nformat: text\nurl: https://x"
+        );
+        // Where a path leads, which its own words may not say.
+        assert_eq!(
+            asked("call_rd", "read", json!(["/key.env"]), Value::Null),
+            "read: /key.env\npath: ../key.env"
+        );
     }
 
     #[test]
@@ -3151,6 +3697,7 @@ mod tests {
         let ask = |id: &str| Ask {
             id: id.into(),
             kind: AskKind::Command,
+            network_access: false,
             body: "ls".into(),
             reason: None,
             cwd: None,
@@ -3179,9 +3726,25 @@ mod tests {
     #[test]
     fn paths_and_urls_are_written_both_ways() {
         assert_eq!(encode("/home/a b/ü"), "%2Fhome%2Fa%20b%2F%C3%BC");
-        assert_eq!(path_in_url("/home/a b/x.png"), "/home/a%20b/x.png");
+        assert_eq!(
+            paths::in_file_url("/home/a b/x.png", encode),
+            "/home/a%20b/x.png"
+        );
+        assert_eq!(
+            paths::in_file_url(r"C:\Users\a b\x.png", encode),
+            "/C:/Users/a%20b/x.png"
+        );
         assert_eq!(percent_decoded("/home/a%20b/%C3%BC.png"), "/home/a b/ü.png");
         assert_eq!(percent_decoded("100%"), "100%");
+        for original in [
+            r"\\office\shared\image 1.png",
+            r"C:\Users\me\ThinkTerm_Uploads\Café 100% #1.png",
+            "/home/me/ThinkTerm_Uploads/Café 100% #1.png",
+        ] {
+            let uri = format!("file://{}", paths::in_file_url(original, encode));
+            let files = attachments_of(&json!([{"source":{"uri":uri}}]));
+            assert_eq!(files[0].path.as_deref(), Some(original));
+        }
         assert_eq!(refusal(r#"{"message":"busy"}"#), "busy");
         assert_eq!(refusal("plain"), "plain");
     }

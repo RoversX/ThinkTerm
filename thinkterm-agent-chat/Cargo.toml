@@ -18,7 +18,21 @@ publish = false
 default = []
 view = ["dep:pulldown-cmark", "dep:thinkterm-i18n"]
 soul-status = ["dep:libc"]
-host = ["soul-status", "dep:image", "dep:base64", "dep:thinkterm-syntax"]
+host = [
+    "soul-status",
+    "dep:base64",
+    "dep:filedescriptor",
+    "dep:getrandom",
+    "dep:hex",
+    "dep:hmac",
+    "dep:image",
+    "dep:ntapi",
+    "dep:sha2",
+    "dep:sysinfo",
+    "dep:thinkterm-syntax",
+    "dep:uds_windows",
+    "dep:winapi",
+]
 
 [dependencies]
 anyhow.workspace = true
@@ -34,8 +48,47 @@ thinkterm-syntax = { path = "../thinkterm-syntax", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
 
+# On Windows a pane's processes are asked of the system, Claude Code's mod is
+# talked to over a port rather than a Unix socket (`host/door.rs`), and
+# Codex's socket is reached through a crate.
+[target.'cfg(windows)'.dependencies]
+filedescriptor = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+hex = { workspace = true, features = ["alloc"], optional = true }
+hmac = { version = "0.12", optional = true }
+ntapi = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+sysinfo = { workspace = true, optional = true }
+uds_windows = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies.winapi]
+workspace = true
+optional = true
+features = [
+    "fileapi",
+    "iphlpapi",
+    "iprtrmib",
+    "processthreadsapi",
+    "synchapi",
+    "tcpmib",
+    "winbase",
+    "winerror",
+    "winnt",
+    "ws2def",
+]
+
 [dev-dependencies]
 tempfile.workspace = true
+
+# What only Windows uses, tried by the tests of the others too.
+[target.'cfg(unix)'.dev-dependencies]
+getrandom.workspace = true
+hex = { workspace = true, features = ["alloc"] }
+hmac = "0.12"
+sha2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+sysinfo.workspace = true
 
 [[example]]
 name = "bridge"

@@ -4,6 +4,7 @@
 //! in -- worded in the language the app shows.
 
 use crate::markdown::{blocks, Block};
+use crate::paths;
 use crate::{
     diff, AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo,
     Done, Dreamer, Ev, FileEdit, FileShown, Item, LoadWait, Look, LookKind, ModelChoice, Need,
@@ -576,7 +577,7 @@ pub struct AskView {
     pub question: String,
     pub body: String,
     pub reason: Option<String>,
-    /// "In ~/project".
+    /// The full working directory for the approval.
     pub place: Option<String>,
     pub choices: Vec<ChoiceView>,
     /// With no choices: the label of the button that shows the terminal,
@@ -2158,7 +2159,7 @@ impl Chat {
                     .map(|(n, sent): (usize, &Attachment)| {
                         let key = format!("{id}#{n}");
                         AttachmentView {
-                            name: sent.name.clone(),
+                            name: attachment_label(&sent.name, sent.path.as_deref()).to_string(),
                             image: sent.image,
                             picture: self.pictures.contains_key(&key).then_some(key),
                             path: sent.path.clone(),
@@ -2314,7 +2315,7 @@ impl Chat {
                 };
                 let shown = if !body.is_empty() {
                     self.shown(id, || FoldBody::Output {
-                        text: body.to_string(),
+                        text: body.replace("\r\n", "\n"),
                     })
                 } else {
                     Shown {
@@ -2825,8 +2826,20 @@ fn mode_word(mode: &str) -> String {
     }
 }
 
-/// The folder a phone's files go to on the agent's machine.
-const UPLOADS: &str = "/ThinkTerm_Uploads/";
+/// A bridge can recreate a user's attachment from just its path. Keep
+/// the upload ID in that path, but show the original name on the card.
+fn attachment_label<'a>(name: &'a str, path: Option<&str>) -> &'a str {
+    let Some((id, original)) = name.strip_prefix("tt-").and_then(|s| s.split_once('-')) else {
+        return name;
+    };
+    if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !original.is_empty()
+        && path.is_some_and(|path| paths::is_uploaded(path) && paths::file_name(path) == name)
+    {
+        original
+    } else {
+        name
+    }
+}
 
 /// What was said, and the files it ends with: the paths of files sent
 /// from a phone, a line each, as the agent was told them.
@@ -2835,10 +2848,10 @@ fn uploads_named(text: &str) -> (String, Vec<AttachmentView>) {
     let mut files = Vec::new();
     while let Some(last) = lines.last() {
         let path = last.trim().trim_matches(|c| c == '\'' || c == '"');
-        if !path.starts_with('/') || !path.contains(UPLOADS) {
+        if !paths::is_uploaded(path) {
             break;
         }
-        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let name = attachment_label(paths::file_name(path), Some(path)).to_string();
         let lower = name.to_ascii_lowercase();
         let image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic"].iter().any(|ext| lower.ends_with(ext));
         files.push(AttachmentView {
@@ -2992,7 +3005,9 @@ fn state_word(status: Status, resting: bool) -> &'static str {
 fn ask_view(ask: &Ask) -> AskView {
     let place = ask.cwd.as_ref().map(|dir| {
         let mut args = FluentArgs::new();
-        args.set("dir", short_dir(dir));
+        // The phone cannot infer the host's home from a Users or home
+        // directory. An approval must keep the drive and the account.
+        args.set("dir", dir.as_str());
         tr_args("chat-ask-in", &args)
     });
     let asking = ask.kind == AskKind::Question;
@@ -3002,6 +3017,7 @@ fn ask_view(ask: &Ask) -> AskView {
         question: match ask.kind {
             AskKind::Command => tr("chat-ask-command"),
             AskKind::Edit => tr("chat-ask-edit"),
+            AskKind::Tool if ask.network_access => tr("chat-ask-access"),
             AskKind::Tool => tr("chat-ask-tool"),
             AskKind::Access => tr("chat-ask-access"),
             // One question is the card's own; several are listed under it.
@@ -3205,7 +3221,7 @@ fn short_command(command: &str) -> String {
 }
 
 fn file_name(path: &str) -> String {
-    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path).to_string()
+    paths::file_name(path).to_string()
 }
 
 /// A file the bridge showed, laid out: code in lines of coloured runs,
@@ -3308,34 +3324,24 @@ fn size_words(bytes: u64) -> String {
     }
 }
 
-/// A folder as a person reads it: the home folder as `~`.
-fn short_dir(dir: &str) -> String {
-    for prefix in ["/home/", "/Users/"] {
-        if let Some(rest) = dir.strip_prefix(prefix) {
-            return match rest.find('/') {
-                Some(at) => format!("~{}", &rest[at..]),
-                None => "~".into(),
-            };
-        }
-    }
-    dir.to_string()
-}
-
 fn last_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// The changes of the files, `DIFF_LINES` of them at most. One that is not
+/// shown whole, for that or as the bridge told less of it, ends with `…`:
+/// who lets it be made reads it here.
 fn diff_files(files: &[FileEdit]) -> Vec<DiffFile> {
     let mut left = DIFF_LINES;
     files
         .iter()
         .map(|file| {
-            let mut lines = Vec::new();
+            let mut lines: Vec<DiffLine> = Vec::new();
+            // The lines it adds and removes that are still to be shown.
+            let mut unshown = u64::from(file.added) + u64::from(file.removed);
+            let mut whole = true;
             for (kind, line) in diff::lines(&file.diff) {
-                if left == 0 {
-                    break;
-                }
                 let (t, s) = match kind {
                     diff::Line::Header => continue,
                     // A bare `@@` (a diff made up from what was asked) says
@@ -3346,8 +3352,25 @@ fn diff_files(files: &[FileEdit]) -> Vec<DiffFile> {
                     diff::Line::Removed => ("del", &line[1..]),
                     diff::Line::Context => ("ctx", line.strip_prefix(' ').unwrap_or(line)),
                 };
+                if left == 0 {
+                    whole = false;
+                    break;
+                }
+                if matches!(kind, diff::Line::Added | diff::Line::Removed) {
+                    unshown = unshown.saturating_sub(1);
+                }
                 lines.push(DiffLine { t, s: s.to_string() });
                 left -= 1;
+            }
+            // Once: a bridge that told less of it has said so.
+            let said = lines
+                .last()
+                .is_some_and(|last| (last.t, last.s.as_str()) == ("ctx", "…"));
+            if (!whole || unshown > 0) && !said {
+                lines.push(DiffLine {
+                    t: "ctx",
+                    s: "…".into(),
+                });
             }
             DiffFile {
                 path: file.path.clone(),
@@ -3729,6 +3752,28 @@ mod tests {
     }
 
     #[test]
+    fn network_tool_cards_use_the_access_prompt_only_when_marked() {
+        let mut line = serde_json::json!({"ev": "ask", "ask": {
+            "id": "7", "kind": "tool", "body": "network example.com (https)",
+            "reason": "fetch crates", "choices": ["accept", "decline"]
+        }});
+        let show = |line: &serde_json::Value| {
+            let mut chat = Chat::new(1, "codex");
+            assert!(chat.line(&line.to_string()));
+            chat.view().ask.unwrap()
+        };
+        assert_eq!(show(&line).question, tr("chat-ask-tool"));
+        line["ask"]["network_access"] = true.into();
+        let card = show(&line);
+        assert_eq!(card.question, tr("chat-ask-access"));
+        assert_eq!(card.body, "network example.com (https)");
+        assert_eq!(card.reason.as_deref(), Some("fetch crates"));
+        let choices: Vec<_> = card.choices.iter().map(|c| c.id).collect();
+        assert_eq!(choices, ["accept", "decline"]);
+        assert!(card.terminal.is_none());
+    }
+
+    #[test]
     fn asks_show_until_resolved_and_problems_hide_them() {
         let mut chat = Chat::new(1, "codex");
         chat.apply(Ev::State {
@@ -3739,6 +3784,7 @@ mod tests {
             ask: Ask {
                 id: "7".into(),
                 kind: AskKind::Command,
+                network_access: false,
                 body: "rm -rf build".into(),
                 reason: None,
                 cwd: Some("/home/me/project".into()),
@@ -3749,7 +3795,7 @@ mod tests {
         let ask = chat.view().ask.unwrap();
         assert_eq!(ask.id, "7");
         assert_eq!(ask.choices.iter().filter(|c| c.lead).count(), 1);
-        assert!(ask.place.unwrap().contains("~/project"));
+        assert!(ask.place.unwrap().contains("/home/me/project"));
         assert!(ask.terminal.is_none(), "answered here");
         chat.apply(Ev::Resolved { id: "7".into() });
         assert!(chat.view().ask.is_none());
@@ -3759,6 +3805,7 @@ mod tests {
             ask: Ask {
                 id: "t1".into(),
                 kind: AskKind::Tool,
+                network_access: false,
                 body: "web_search {\"query\":\"x\"}".into(),
                 reason: None,
                 cwd: None,
@@ -3777,6 +3824,7 @@ mod tests {
             ask: Ask {
                 id: "8".into(),
                 kind: AskKind::Access,
+                network_access: false,
                 body: "network\nwrite /w/out".into(),
                 reason: Some("to fetch crates".into()),
                 cwd: None,
@@ -3806,6 +3854,7 @@ mod tests {
             ask: Ask {
                 id: "t1".into(),
                 kind: AskKind::Command,
+                network_access: false,
                 body: "make".into(),
                 reason: None,
                 cwd: None,
@@ -4704,6 +4753,18 @@ mod tests {
     }
 
     #[test]
+    fn upload_ids_are_hidden_only_on_attachment_cards() {
+        let name = "tt-0123456789abcdef0123456789abcdef-family-trip.jpg";
+        let path = format!("/home/me/ThinkTerm_Uploads/{name}");
+        let (_, files) = uploads_named(&path);
+        assert_eq!(files[0].name, "family-trip.jpg");
+        assert_eq!(files[0].path.as_deref(), Some(path.as_str()));
+        assert_eq!(file_name(&path), name);
+        assert_eq!(attachment_label(name, Some(&format!("/work/{name}"))), name);
+        assert_eq!(attachment_label("custom.jpg", Some(&path)), "custom.jpg");
+    }
+
+    #[test]
     fn files_sent_are_shown_beside_what_was_said() {
         let mut chat = Chat::new(1, "codex");
         chat.apply(Ev::Hello {
@@ -4752,6 +4813,13 @@ mod tests {
         assert!(chat.new_pictures().is_empty());
         // A path said in passing is not taken for a file sent.
         assert_eq!(uploads_named("see /etc/hosts").0, "see /etc/hosts");
+        // Windows' are known too, wherever the phone is.
+        let (text, files) = uploads_named("this\nC:\\Users\\me\\ThinkTerm_Uploads\\Photo 1.jpg");
+        assert_eq!((text.as_str(), files.len()), ("this", 1));
+        assert_eq!(
+            (files[0].name.as_str(), files[0].image),
+            ("Photo 1.jpg", true)
+        );
     }
 
     #[test]
@@ -5124,11 +5192,78 @@ mod tests {
         assert_eq!(kinds, [("add", "++i;"), ("add", "--j;")]);
     }
 
+    /// Who lets a change be made reads it in the chat: one that is not all
+    /// there says so.
     #[test]
-    fn commands_and_folders_are_shortened() {
+    fn a_change_that_is_not_shown_whole_says_so() {
+        let edit = |added: usize, diff: String| FileEdit {
+            path: "a.rs".into(),
+            added: added as u32,
+            removed: 0,
+            diff,
+        };
+        let of = |lines: usize| format!("@@\n{}", "+x\n".repeat(lines));
+        // How many lines each shows, and whether it says that it goes on.
+        let shown = |files: &[FileEdit]| -> Vec<(usize, bool)> {
+            diff_files(files)
+                .iter()
+                .map(|file| {
+                    let more = file.lines.iter().filter(|line| line.s == "…").count();
+                    assert!(more == 0 || (more == 1 && file.lines.last().unwrap().t == "ctx"));
+                    (file.lines.len() - more, more == 1)
+                })
+                .collect()
+        };
+        assert_eq!(
+            shown(&[edit(DIFF_LINES, of(DIFF_LINES))]),
+            [(DIFF_LINES, false)]
+        );
+        assert_eq!(
+            shown(&[edit(DIFF_LINES + 1, of(DIFF_LINES + 1))]),
+            [(DIFF_LINES, true)]
+        );
+        // The files after that are there by their names.
+        assert_eq!(
+            shown(&[
+                edit(DIFF_LINES - 1, of(DIFF_LINES - 1)),
+                edit(2, of(2)),
+                edit(1, of(1)),
+                edit(0, String::new())
+            ]),
+            [(DIFF_LINES - 1, false), (1, true), (0, true), (0, false)]
+        );
+        // The bridge told less of it than there is, and said so or did not.
+        assert_eq!(shown(&[edit(3, of(2))]), [(2, true)]);
+        assert_eq!(shown(&[edit(3, of(2) + "…")]), [(2, true)]);
+        assert_eq!(shown(&[edit(1, "@@\n+x\n…".into())]), [(1, true)]);
+        assert_eq!(shown(&[edit(3, String::new())]), [(0, true)]);
+        // A line of the file's own that reads so does not say it.
+        let files = [edit(3, "@@\n+x\n+…".into())];
+        let told = &diff_files(&files)[0].lines;
+        let told: Vec<_> = told.iter().map(|l| (l.t, l.s.as_str())).collect();
+        assert_eq!(told, [("add", "x"), ("add", "…"), ("ctx", "…")]);
+    }
+
+    #[test]
+    fn approval_directories_keep_the_drive_and_account() {
+        for dir in [r"C:\Users\Alice\src", r"D:\Users\Bob\src", "/Users/me/src"] {
+            let ask = Ask {
+                id: "1".into(),
+                kind: AskKind::Command,
+                network_access: false,
+                body: "pwd".into(),
+                reason: None,
+                cwd: Some(dir.into()),
+                choices: vec![Choice::Decline],
+                questions: vec![],
+            };
+            assert!(ask_view(&ask).place.unwrap().contains(dir));
+        }
+    }
+
+    #[test]
+    fn commands_and_file_names_are_shortened() {
         assert_eq!(short_command("cargo test\n--nocapture"), "cargo test…");
-        assert_eq!(short_dir("/home/me/github/x"), "~/github/x");
-        assert_eq!(short_dir("/srv/app"), "/srv/app");
         assert_eq!(file_name("src/view.rs"), "view.rs");
     }
 

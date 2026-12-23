@@ -1,6 +1,6 @@
 {
   "name": "thinkterm-chat",
-  "version": "1.1.0",
+  "version": "1.2.3",
   "description": "Lets the ThinkTerm app follow and drive this session from a phone. Put here by ThinkTerm.",
   "author": { "name": "ThinkTerm" },
   "license": "MIT",

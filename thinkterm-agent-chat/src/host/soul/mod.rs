@@ -640,6 +640,7 @@ impl Pick {
         Ask {
             id,
             kind: AskKind::Question,
+            network_access: false,
             body: String::new(),
             reason: None,
             cwd: None,
@@ -1981,6 +1982,7 @@ fn ask_of(v: &Value) -> Option<Ask> {
         return Some(Ask {
             id: id.into(),
             kind: AskKind::Question,
+            network_access: false,
             body: String::new(),
             reason: None,
             cwd: None,
@@ -2012,6 +2014,7 @@ fn ask_of(v: &Value) -> Option<Ask> {
     Some(Ask {
         id: id.into(),
         kind: AskKind::Command,
+        network_access: false,
         body,
         reason: v["tool_name"].as_str().map(String::from),
         cwd: None,

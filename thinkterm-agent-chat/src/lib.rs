@@ -13,21 +13,24 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(all(feature = "soul-status", unix))]
+#[cfg(any(all(feature = "soul-status", unix), all(feature = "host", windows)))]
 #[path = "host/process.rs"]
 mod process;
-#[cfg(all(feature = "soul-status", unix))]
+#[cfg(any(all(feature = "soul-status", unix), all(feature = "host", windows)))]
 #[path = "host/ws.rs"]
 mod ws;
+// Soul runs on Linux and macOS alone.
 #[cfg(all(feature = "soul-status", unix))]
 #[path = "host/soul/gateway.rs"]
 pub mod soul_gateway;
 
 pub mod diff;
-#[cfg(all(feature = "host", unix))]
+#[cfg(all(feature = "host", any(unix, windows)))]
 pub mod host;
 #[cfg(feature = "view")]
 pub mod markdown;
+#[cfg(any(feature = "view", all(feature = "host", any(unix, windows))))]
+mod paths;
 #[cfg(feature = "view")]
 pub mod view;
 
@@ -315,7 +318,7 @@ pub const TASKS_KEPT: usize = 50;
 pub const CHAT_LINE_BYTES: usize = 8 << 20;
 
 /// Keep every live run, then fill the remaining places with recent history.
-#[cfg(any(feature = "view", all(feature = "host", unix)))]
+#[cfg(any(feature = "view", all(feature = "host", any(unix, windows))))]
 pub(crate) fn retain_recent_tasks(runs: &mut Vec<TaskRun>) {
     runs.sort_by_key(|run| run.started_at_ms);
     let mut over = runs.len().saturating_sub(TASKS_KEPT);
@@ -928,9 +931,14 @@ pub enum AgentState {
 pub struct Ask {
     pub id: String,
     pub kind: AskKind,
+    /// A Codex request to connect to a host. Keep the wire kind `tool`
+    /// so phones predating `access` can still show and answer the request.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network_access: bool,
     /// The command it would run, or the files it would change.
     pub body: String,
-    /// Why, in the agent's words.
+    /// Why, in the agent's words, and what a yes for the session lets pass
+    /// from then on, where that is more than what is asked.
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]

@@ -8,9 +8,12 @@
 // leaves a note saying where, under ~/.local/state/thinkterm/agent-chat.
 // ThinkTerm's bridge (`thinkterm cli agent chat`) connects there; the two
 // exchange one JSON object per line: the conversation and what happens
-// in it from here, what to say and when to stop from there.
+// in it from here, what to say and when to stop from there. On Windows,
+// where Node has no such sockets, it listens on a port of this computer's,
+// and says nothing there before it is shown the key in the note.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -19,12 +22,16 @@ import * as path from "node:path";
 
 /// Raised with every change: ThinkTerm puts a newer one in place of an
 /// older one when a chat opens.
-const EXTENSION_VERSION = 13;
+const EXTENSION_VERSION = 15;
 /// 2: what is said may carry files and pictures; the model can be changed.
 /// 3: the commands the session takes are listed (`commands`), and how full
 /// its context is said (`context`).
 const PROTOCOL = 3;
 const MAX_LINE = 8 << 20;
+/// Connections to the port that have not shown the note's key: the most
+/// held at once, and for how long, in milliseconds.
+const STRANGERS = 32;
+const SHOWN_WITHIN = 5000;
 const OUTPUT_KEPT = 6 << 10;
 const DIFF_KEPT = 24 << 10;
 /// The most history sent in one line, in bytes: well under the line the
@@ -90,12 +97,15 @@ export default function (pi: ExtensionAPI) {
   if (!pane || !/^\d+$/.test(pane)) return;
   // OMP (Oh My Pi), Pi's fork, runs this extension too, from a folder of
   // its own; the chat names the agent it is.
-  const agent = process.argv.some((arg) => arg.includes("@oh-my-pi") || /(^|\/)omp$/.test(arg)) ? "omp" : "pi";
+  const agent = process.argv.some((arg) => arg.includes("@oh-my-pi") || /(^|[\\/])omp(\.exe)?$/i.test(arg)) ? "omp" : "pi";
+  const windows = process.platform === "win32";
 
   const dir = path.join(os.homedir(), ".local", "state", "thinkterm", "agent-chat");
   const socketPath = path.join(dir, `pi-${process.pid}.sock`);
   const notePath = path.join(dir, `pi-${process.pid}.json`);
   const clients = new Set<net.Socket>();
+  // Those on the port that have not shown the note's key.
+  const strangers = new Set<net.Socket>();
   // The oldest item each client was sent: where older history goes on from.
   const oldest = new Map<net.Socket, string>();
   let server: net.Server | undefined;
@@ -187,29 +197,81 @@ export default function (pi: ExtensionAPI) {
     // Taken off again when the session ends: Pi loads its extensions anew
     // for each session (/new, /resume, /fork), in the same process.
     process.on("exit", tidy);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    forgetOldPictures();
-    try {
-      fs.chmodSync(dir, 0o700);
-    } catch {}
-    tidy();
-    const listening = net.createServer(welcome);
-    listening.on("error", () => {});
-    listening.listen(socketPath, () => {
+    if (!windows) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       try {
-        fs.chmodSync(socketPath, 0o600);
+        fs.chmodSync(dir, 0o700);
+      } catch {}
+    }
+    tidy();
+    const key = windows ? crypto.randomBytes(32).toString("hex") : undefined;
+    const listening = net.createServer((client) => {
+      client.setEncoding("utf8");
+      if (key) admit(client, key);
+      else welcome(client);
+    });
+    listening.on("error", () => {});
+    const leaveNote = () => {
+      // Stopped before it listened.
+      if (server !== listening) return;
+      try {
+        if (!key) fs.chmodSync(socketPath, 0o600);
       } catch {}
       const note = {
         agent,
         pid: process.pid,
         pane: Number(pane),
         mux_socket: process.env.WEZTERM_UNIX_SOCKET ?? null,
-        socket: socketPath,
+        ...(key ? { port: (listening.address() as net.AddressInfo).port, key } : { socket: socketPath }),
         version: EXTENSION_VERSION,
       };
-      fs.writeFileSync(notePath, JSON.stringify(note), { mode: 0o600 });
-    });
+      try {
+        if (key) {
+          // On Windows Node's mode bits cannot protect a file. The CLI
+          // creates both the directory and the note with private ACLs.
+          // The key travels only over stdin, never in a command line.
+          const bin = process.env.WEZTERM_EXECUTABLE_DIR;
+          if (!bin || !path.isAbsolute(bin)) throw new Error("no ThinkTerm directory");
+          const result = spawnSync(path.join(bin, "thinkterm.exe"), ["host", "pi-note"], {
+            input: JSON.stringify(note),
+            stdio: ["pipe", "ignore", "ignore"],
+            windowsHide: true,
+            timeout: 5000,
+          });
+          if (result.error || result.status !== 0) throw new Error("private note unavailable");
+          forgetOldNotes();
+        } else {
+          fs.writeFileSync(notePath, JSON.stringify(note), { mode: 0o600 });
+        }
+        forgetOldPictures();
+      } catch {
+        stop();
+        ctx?.ui?.notify?.("ThinkTerm chat stopped because its private connection file could not be created.", "warning");
+      }
+    };
+    if (key) listening.listen(0, "127.0.0.1", leaveNote);
+    else listening.listen(socketPath, leaveNote);
     server = listening;
+  }
+
+  // Windows ends an agent whose pane is closed before it can take its note
+  // away: the next one does.
+  function forgetOldNotes() {
+    const runs = (pid: number) => {
+      try {
+        // Asks only whether it is there.
+        process.kill(pid, 0);
+        return true;
+      } catch (err: any) {
+        return err?.code !== "ESRCH";
+      }
+    };
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        const pid = /^pi-(\d+)\.json$/.exec(name)?.[1];
+        if (pid && !runs(Number(pid))) fs.unlinkSync(path.join(dir, name));
+      }
+    } catch {}
   }
 
   function stop() {
@@ -224,7 +286,8 @@ export default function (pi: ExtensionAPI) {
     contextTimer = undefined;
     // What this session asked goes with it.
     withdraw();
-    for (const client of clients) client.destroy();
+    for (const client of [...strangers, ...clients]) client.destroy();
+    strangers.clear();
     clients.clear();
     oldest.clear();
     server?.close();
@@ -387,7 +450,7 @@ export default function (pi: ExtensionAPI) {
       const description = String(command?.description ?? "").replace(/\s+/g, " ").trim();
       // What these take is not said: each is given room to be followed.
       const kind = command?.source === "skill" ? "skill" : command?.source === "prompt" ? "prompt" : "command";
-      commands.push({ name, description: description.slice(0, DESCRIPTION_KEPT), args: "", kind });
+      commands.push({ name, description: firstOf(description, DESCRIPTION_KEPT), args: "", kind });
     }
     send({ ev: "commands", commands }, to);
   }
@@ -561,11 +624,47 @@ export default function (pi: ExtensionAPI) {
       .catch((err: unknown) => refuse(String(err)));
   }
 
-  function welcome(client: net.Socket) {
+  // Anyone on this computer can connect to a port: a client there is told
+  // nothing, and nothing it says is heeded, before its first line is `key`.
+  function admit(client: net.Socket, key: string) {
+    // One too many: the one that has waited the longest without a word goes,
+    // as a client that has the key says it at once.
+    const [longest] = strangers;
+    if (longest && strangers.size >= STRANGERS) {
+      strangers.delete(longest);
+      longest.destroy();
+    }
+    strangers.add(client);
+    const late = setTimeout(() => client.destroy(), SHOWN_WITHIN);
+    late.unref();
+    const known = () => {
+      clearTimeout(late);
+      strangers.delete(client);
+    };
+    client.on("close", known);
+    client.on("error", known);
+    const wanted = Buffer.from(key + "\n");
+    let said = "";
+    const hear = (chunk: string) => {
+      said += chunk;
+      if (said.length < wanted.length) return;
+      client.off("data", hear);
+      const first = Buffer.from(said.slice(0, wanted.length));
+      if (first.length !== wanted.length || !crypto.timingSafeEqual(first, wanted)) {
+        client.destroy();
+        return;
+      }
+      known();
+      welcome(client, said.slice(wanted.length));
+    };
+    client.on("data", hear);
+  }
+
+  // Takes a client in, which has said `said` so far.
+  function welcome(client: net.Socket, said = "") {
     clients.add(client);
-    client.setEncoding("utf8");
     let buffered = "";
-    client.on("data", (chunk: string) => {
+    const hear = (chunk: string) => {
       buffered += chunk;
       if (buffered.length > MAX_LINE) {
         client.destroy();
@@ -584,7 +683,8 @@ export default function (pi: ExtensionAPI) {
           send({ ev: "refused", message: String(err) }, client);
         }
       }
-    });
+    };
+    client.on("data", hear);
     const gone = () => {
       clients.delete(client);
       oldest.delete(client);
@@ -596,7 +696,9 @@ export default function (pi: ExtensionAPI) {
     } catch (err) {
       send({ ev: "error", message: String(err) }, client);
       client.destroy();
+      return;
     }
+    if (said) hear(said);
   }
 
   function handle(line: string, client: net.Socket) {
@@ -812,7 +914,7 @@ export default function (pi: ExtensionAPI) {
     switch (message?.role) {
       case "user": {
         const attachments = picturesIn(message.content, id);
-        const item: any = { kind: "user", id, text: wordsOf(message.content).slice(0, TEXT_KEPT) };
+        const item: any = { kind: "user", id, text: firstOf(wordsOf(message.content), TEXT_KEPT) };
         if (attachments.length) item.attachments = attachments;
         return [item];
       }
@@ -820,9 +922,9 @@ export default function (pi: ExtensionAPI) {
         const items: object[] = [];
         (message.content ?? []).forEach((block: any, i: number) => {
           if (block?.type === "text" && block.text?.trim())
-            items.push({ kind: "text", id: `${id}-${i}`, text: block.text.slice(0, TEXT_KEPT) });
+            items.push({ kind: "text", id: `${id}-${i}`, text: firstOf(block.text, TEXT_KEPT) });
           else if (block?.type === "thinking" && block.thinking?.trim())
-            items.push({ kind: "thinking", id: `${id}-${i}`, text: block.thinking.slice(0, TEXT_KEPT) });
+            items.push({ kind: "thinking", id: `${id}-${i}`, text: firstOf(block.thinking, TEXT_KEPT) });
           else if (block?.type === "toolCall" && results) items.push(toolItem(block.id, block.name, block.arguments, results.get(block.id)));
         });
         if (message.stopReason === "aborted") items.push({ kind: "note", id: `${id}-end`, note: "interrupted", text: "" });
@@ -835,7 +937,7 @@ export default function (pi: ExtensionAPI) {
           {
             kind: "command",
             id,
-            command: String(message.command ?? "").slice(0, TEXT_KEPT),
+            command: firstOf(String(message.command ?? ""), TEXT_KEPT),
             status: message.cancelled ? "failed" : message.exitCode ? "failed" : "done",
             output: tail(message.output ?? "", OUTPUT_KEPT),
             exit: fit(message.exitCode),
@@ -874,7 +976,7 @@ export default function (pi: ExtensionAPI) {
         return {
           kind: "command",
           id,
-          command: String(args.command ?? "").slice(0, TEXT_KEPT),
+          command: firstOf(String(args.command ?? ""), TEXT_KEPT),
           status,
           output,
           exit: exitOf(result, output),
@@ -977,7 +1079,9 @@ export default function (pi: ExtensionAPI) {
         neu = Math.max(neu - 1, 0);
       }
     }
-    return { path: shown(file), added, removed, diff: diff.slice(0, DIFF_KEPT) };
+    // Line counts alone cannot reveal a cut inside the last changed line.
+    const kept = diff.length > DIFF_KEPT ? firstOf(diff, DIFF_KEPT - 2) + "\n…" : diff;
+    return { path: shown(file), added, removed, diff: kept };
   }
 
   // A change of many files keeps the diffs of the first, up to a size; the
@@ -995,8 +1099,11 @@ export default function (pi: ExtensionAPI) {
   // A path as the person reads it: from the folder the agent works in.
   function shown(file: any): string {
     const text = String(file ?? "");
-    const cwd = String(ctx?.cwd ?? process.cwd()).replace(/\/+$/, "");
-    return cwd && text.startsWith(cwd + "/") ? text.slice(cwd.length + 1) : text;
+    const cwd = String(ctx?.cwd ?? process.cwd()).replace(windows ? /[\\/]+$/ : /\/+$/, "");
+    // Windows takes either slash, and either case, for the same.
+    const slashed = (path: string) => (windows ? path.replace(/\\/g, "/") : path);
+    const plain = (path: string) => (windows ? slashed(path).toLowerCase() : path);
+    return cwd && plain(text).startsWith(plain(cwd) + "/") ? slashed(text.slice(cwd.length + 1)) : text;
   }
 
   function lines(text: string): string[] {
@@ -1022,7 +1129,7 @@ export default function (pi: ExtensionAPI) {
 
   function brief(args: any): string {
     try {
-      return JSON.stringify(args).slice(0, 200);
+      return firstOf(JSON.stringify(args), 200);
     } catch {
       return "";
     }
@@ -1118,9 +1225,16 @@ export default function (pi: ExtensionAPI) {
       .join("\n");
   }
 
+  // The first `max` of a text, and not half of a character at the cut.
+  function firstOf(text: string, max: number): string {
+    if (text.length <= max) return text;
+    return text.slice(0, (text.charCodeAt(max - 1) & 0xfc00) === 0xd800 ? max - 1 : max);
+  }
+
   function tail(text: string, max: number): string {
     if (text.length <= max) return text;
-    const cut = text.slice(text.length - max);
+    const from = text.length - max;
+    const cut = text.slice((text.charCodeAt(from) & 0xfc00) === 0xdc00 ? from + 1 : from);
     const at = cut.indexOf("\n");
     return at >= 0 && at + 1 < cut.length ? cut.slice(at + 1) : cut;
   }
@@ -1135,10 +1249,10 @@ export default function (pi: ExtensionAPI) {
     const body =
       kind === "command"
         ? command.length > ASK_KEPT
-          ? command.slice(0, ASK_KEPT) + "\n…"
+          ? firstOf(command, ASK_KEPT) + "\n…"
           : command
         : kind === "edit"
-          ? (args.path ? shown(args.path) : String(args.input ?? "").slice(0, 2000))
+          ? (args.path ? shown(args.path) : firstOf(String(args.input ?? ""), 2000))
           : `${name} ${brief(args)}`;
     return {
       id: String(event?.toolCallId ?? ""),

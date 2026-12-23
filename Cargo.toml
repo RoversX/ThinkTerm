@@ -399,6 +399,9 @@ tar = "0.4"
 tempfile = "3.27"
 terminfo = "0.9"
 sys-locale = "0.3"
+# What Windows says of itself (`thinkterm host stats`) and of a pane's
+# processes (the phone's chat); the other builds have none of it.
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk", "network", "system", "user"] }
 termios = "0.3"
 termwiz = { version="0.24.0", path = "termwiz" }
 termwiz-funcs = { path = "lua-api-crates/termwiz-funcs" }

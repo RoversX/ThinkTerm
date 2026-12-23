@@ -2,48 +2,74 @@
 //! this crate), inside the Claude Code that runs in the pane, leaves a note
 //! in the chat folder (one per Claude process) and looks there once a
 //! second for a bridge listening for it. A mod cannot listen; it can only
-//! ask, over HTTP, so the bridge listens on a Unix socket of its own and
-//! the mod talks to it: it posts what happens in the session, long-polls
-//! for what to do, and, while a permission prompt or a question waits,
-//! for the answer. The mod tells the session's own shapes; they are turned
-//! into this crate's here.
+//! ask, over HTTP, so the bridge listens on a Unix socket of its own (on
+//! Windows a port: `door.rs`) and the mod talks to it: it posts what
+//! happens in the session, long-polls for what to do, and, while a
+//! permission prompt or a question waits, for the answer. The mod tells
+//! the session's own shapes; they are turned into this crate's here.
 //!
 //! The mod goes into Claude Code's skills folder, from where Claude Code
 //! loads it as a plugin: a session started from then on has it, and one
 //! running already takes it in on `/reload-plugins`.
 
-use super::opencode::{brief, capped, file_edit, look, questions_of, shown};
-use super::{alive, environ_of, head, is_mine, read_ops, started_at, same_path, split_history, tail, AgentHere, Input, Out, PaneControl, Target};
+#[cfg(any(windows, test))]
+use super::door::{
+    self, Connection, Door, Key, Stranger, Strangers, Until, SHOWN_WITHIN, TOLD_WITHIN,
+};
+use super::files::said_of_write;
+use super::http::read_line_within;
+use super::opencode::{brief, capped, cut, file_edit, look, questions_of, shown};
+use super::{
+    alive, all_given, head, home, read_ops, runs_in, same_path, split_history, tail, AgentHere,
+    Input, Out, PaneControl, Target, Watched,
+};
 use crate::{
-    AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo, ContextPart, Done, Ev, Item, LookKind,
-    ModelChoice, Need, NoteKind, Op, PartKind, Question, QuestionOption, Status, UsageLimit, PROTOCOL,
+    paths, AgentState, Ask, AskKind, Attachment, Choice, CommandInfo, CommandKind, ContextInfo,
+    ContextPart, Done, Ev, Item, LookKind, ModelChoice, Need, NoteKind, Op, PartKind, Question,
+    QuestionOption, Status, UsageLimit, PROTOCOL,
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+#[cfg(any(windows, test))]
+use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use uds_windows::UnixStream;
 
-/// The mod's files, as they are put into Claude Code: its manifest, its
-/// hooks list and its hooks module.
 /// How long a page of history asked for is waited on before it may be
 /// asked for again.
 const HISTORY_WAIT: Duration = Duration::from_secs(20);
 
-const MOD_FILES: [(&str, &str); 3] = [
-    (
-        ".claude-plugin/plugin.json",
-        include_str!("../../claude/thinkterm-chat/.claude-plugin/plugin.json"),
-    ),
-    ("hooks/hooks.json", include_str!("../../claude/thinkterm-chat/hooks/hooks.json")),
-    ("hooks/register.ts", MODULE),
-];
+/// Only a Windows bridge listens on a port. A Unix socket needs no
+/// network permission. Select by the host that installs the mod.
+fn manifest(windows: bool) -> &'static str {
+    const BASE: &str = include_str!("../../claude/thinkterm-chat/.claude-plugin/plugin.json");
+    if !windows {
+        return BASE;
+    }
+    static WINDOWS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    WINDOWS.get_or_init(|| {
+        let mut plugin: Value = serde_json::from_str(BASE).expect("bundled Claude manifest");
+        plugin["network"]["hosts"] = json!(["127.0.0.1"]);
+        serde_json::to_string_pretty(&plugin).expect("JSON value") + "\n"
+    })
+}
+
+fn mod_files() -> [(&'static str, &'static str); 3] {
+    [
+        (".claude-plugin/plugin.json", manifest(cfg!(windows))),
+        ("hooks/hooks.json", include_str!("../../claude/thinkterm-chat/hooks/hooks.json")),
+        ("hooks/register.ts", MODULE),
+    ]
+}
 const MODULE: &str = include_str!("../../claude/thinkterm-chat/hooks/register.ts");
 /// The mod's folder in Claude Code's skills folder.
 const MOD_NAME: &str = "thinkterm-chat";
@@ -51,7 +77,7 @@ const MOD_NAME: &str = "thinkterm-chat";
 /// does not is someone else's, and left alone.
 const MARK: &str = "// ThinkTerm chat mod";
 /// What Claude Code runs as: its own program, or Node or Bun.
-const PROGRAMS: &[&str] = &["claude", "claude.exe", "node", "bun"];
+pub(super) const PROGRAMS: &[&str] = &["claude", "claude.exe", "node", "bun"];
 
 /// How long a mod is waited for to link, once its bridge listens: it looks
 /// once a second.
@@ -61,12 +87,23 @@ const HELLO_WAIT: Duration = Duration::from_secs(8);
 const QUIET: Duration = Duration::from_secs(60);
 /// How long an op the mod asks for is held, waiting for one.
 const OPS_WAIT: Duration = Duration::from_secs(20);
+/// How long a bridge that ends gives the mod to take what waits for it.
+const LAST_WAIT: Duration = Duration::from_secs(1);
+// An outstanding permission poll on another bridge can take three
+// seconds if it began before this phone connected.
+const LAST_ANSWER_WAIT: Duration = Duration::from_secs(4);
+/// How long nothing is taken where a connection could not be, as with too
+/// many files open.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
 /// How long Claude Code started again in the pane is waited for.
 const SWITCH_WAIT: Duration = Duration::from_secs(5);
 /// How long a load typed into the pane is waited on before another is typed.
 const LOADING: Duration = Duration::from_secs(10);
 /// How often words still being written are sent as far as they go.
 const WRITING_EVERY: Duration = Duration::from_millis(150);
+/// How the end of a file is named that the mod leaves beside a port's
+/// (`door::left`).
+pub(super) const LEFT: &str = ".ev";
 /// The most a request from the mod may carry.
 const MAX_BODY: usize = 48 << 20;
 /// The most of its head a request may have.
@@ -79,6 +116,9 @@ const OUTPUT_KEPT: usize = 6 << 10;
 const TEXT_KEPT: usize = 256 << 10;
 const DETAIL_KEPT: usize = 300;
 const ASK_KEPT: usize = 16 << 10;
+/// What is told of what a yes for the session lets pass, at most: it is read
+/// right over the answers, where no more has room.
+const REMEMBERED_KEPT: usize = 300;
 
 /// How hard Claude can think, in `/effort`'s words.
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -135,12 +175,8 @@ const TERMINAL_COMMANDS: [&str; 46] = [
     "tui",
 ];
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
-}
-
 /// Claude Code's own folder: `CLAUDE_CONFIG_DIR` as the Claude in the pane
-/// has it, where that can be seen (Linux), else as the bridge has it.
+/// has it, where that can be seen, else as the bridge has it.
 fn claude_dir(target: &Target) -> PathBuf {
     let set = super::pane_env(target, PROGRAMS, "CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
@@ -179,7 +215,7 @@ pub fn install(target: &Target) -> Result<PathBuf> {
 pub(super) fn install_into(claude: &Path) -> Result<bool> {
     let dir = claude.join("skills").join(MOD_NAME);
     let current = || {
-        MOD_FILES
+        mod_files()
             .iter()
             .all(|(name, text)| std::fs::read_to_string(dir.join(name)).is_ok_and(|now| now == *text))
     };
@@ -209,7 +245,7 @@ pub(super) fn state_in(claude: &Path) -> &'static str {
     match module_in(&dir) {
         None => "missing",
         Some(text) if !text.starts_with(MARK) => "someone else's",
-        Some(_) if MOD_FILES.iter().all(|(name, text)| std::fs::read_to_string(dir.join(name)).is_ok_and(|now| now == *text)) => "current",
+        Some(_) if mod_files().iter().all(|(name, text)| std::fs::read_to_string(dir.join(name)).is_ok_and(|now| now == *text)) => "current",
         Some(_) => "outdated",
     }
 }
@@ -222,7 +258,7 @@ pub(super) fn remove_from(claude: &Path) -> Result<bool> {
         Some(text) if text.starts_with(MARK) => {
             // Our files, and the folders they leave empty: anything put
             // beside them stays, and its folders with it.
-            for (name, _) in MOD_FILES {
+            for (name, _) in mod_files() {
                 let file = dir.join(name);
                 match std::fs::remove_file(&file) {
                     Ok(()) => {}
@@ -261,7 +297,7 @@ fn install_in(claude: &Path) -> Result<PathBuf> {
         }
         None => {}
     }
-    for (name, text) in MOD_FILES {
+    for (name, text) in mod_files() {
         let file = dir.join(name);
         if std::fs::read_to_string(&file).is_ok_and(|now| now == text) {
             continue;
@@ -270,7 +306,7 @@ fn install_in(claude: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         let staged = parent.join(format!(".{}.{}", name.rsplit('/').next().unwrap_or(name), std::process::id()));
         std::fs::write(&staged, text).with_context(|| format!("writing {}", staged.display()))?;
-        std::fs::rename(&staged, &file).with_context(|| format!("putting {} in place", file.display()))?;
+        super::put_in_place(&staged, &file)?;
     }
     Ok(dir)
 }
@@ -309,6 +345,9 @@ struct Note {
     /// Claude Code's version.
     #[serde(default)]
     claude: String,
+    /// The variable that names a proxy, which keeps the mod from a port.
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 /// The note of the Claude running in the pane, if one is alive there: the
@@ -331,7 +370,7 @@ fn find(dir: &Path, target: &Target) -> Option<Note> {
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        if note.pane != target.pane || !alive(note.pid) || !in_pane(note.pid, note.pane, modified) {
+        if note.pane != target.pane || !runs_in(note.pid, note.pane, modified) {
             continue;
         }
         // Pane ids are a mux's own: with both sockets known, they must be one.
@@ -345,36 +384,6 @@ fn find(dir: &Path, target: &Target) -> Option<Note> {
         }
     }
     found.map(|(_, note)| note)
-}
-
-/// Whether process `pid`, which left a note at `noted`, runs in pane
-/// `pane`: a note left by a Claude long gone whose pid another process took
-/// is not followed. See `pane_says`.
-fn in_pane(pid: u32, pane: u64, noted: std::time::SystemTime) -> bool {
-    pane_says(environ_of(pid).as_deref(), is_mine(pid), started_at(pid), pane, noted)
-}
-
-/// How far a process's start may seem to come after its own note.
-const START_SLACK: Duration = Duration::from_secs(2);
-
-/// `in_pane` from what the process tells: its environment names its pane.
-/// A process of the user's own can keep that back (macOS gives none of a
-/// restricted one's, Linux none of one not dumpable); then it must be the
-/// user's (`mine`), and must have been running when the note was left,
-/// where its start is told (macOS). With nothing to tell by, the note is
-/// taken at its word.
-fn pane_says(
-    environ: Option<&[u8]>,
-    mine: Option<bool>,
-    started: Option<std::time::SystemTime>,
-    pane: u64,
-    noted: std::time::SystemTime,
-) -> bool {
-    if let Some(environ) = environ.filter(|environ| !environ.is_empty()) {
-        let want = format!("WEZTERM_PANE={pane}");
-        return environ.split(|&b| b == 0).any(|var| var == want.as_bytes());
-    }
-    mine != Some(false) && started.is_none_or(|started| started <= noted + START_SLACK)
 }
 
 pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out, pane: Option<Box<dyn PaneControl>>) -> Result<()> {
@@ -661,6 +670,7 @@ struct Slot {
 /// What the bridge and the mod's requests share.
 #[derive(Default)]
 struct Shared {
+    name: Name,
     ops: Vec<Slot>,
     seq: u64,
     /// The copies of the module that asked, in the order they first did: the
@@ -672,7 +682,65 @@ struct Shared {
     gone: HashSet<String>,
     /// When the mod was last heard from.
     seen: Option<Instant>,
+    /// The starts of posts whose rest is still to come, each by the copy
+    /// that posts it.
+    pieces: HashMap<String, Pieces>,
+    /// How many of the mod's requests are being answered.
+    asking: usize,
+    /// The bridge ends: the mod is told, once it has what waits for it.
+    closing: bool,
+    /// It has: nothing more is listened for.
     closed: bool,
+}
+
+impl Shared {
+    /// Either /ops or /answer returning closed makes the plugin drop
+    /// the entire link, including polls for other permission prompts.
+    fn drained(&self) -> bool {
+        self.ops.is_empty() && self.answers.is_empty()
+    }
+}
+
+/// How many copies of the module are waited for at a time with the rest of a
+/// post: there are two for a moment, as one is loaded.
+const COPIES_POSTING: usize = 4;
+
+/// What came so far of a post that takes several requests.
+struct Pieces {
+    next: usize,
+    body: Vec<u8>,
+}
+
+/// A request of the mod's that is being answered, until this is dropped.
+struct Asking<'a>(&'a Link);
+
+impl<'a> Asking<'a> {
+    fn new(link: &'a Link) -> Self {
+        lock(link).asking += 1;
+        Self(link)
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        lock(self.0).asking -= 1;
+        self.0 .1.notify_all();
+    }
+}
+
+/// What tells this from all else the mod links to, before it and after, a
+/// bridge whose process had the same number too: the ops are counted from 1
+/// for each, and the mod knows by it which it did already.
+struct Name(String);
+
+impl Default for Name {
+    fn default() -> Self {
+        static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let since = since.unwrap_or_default().as_nanos();
+        let nth = NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(format!("{:x}-{since:x}-{nth:x}", std::process::id()))
+    }
 }
 
 type Link = Arc<(Mutex<Shared>, Condvar)>;
@@ -690,18 +758,19 @@ fn enqueue(link: &Link, op: Value) {
     link.1.notify_all();
 }
 
-/// The ops for `copy`, once there are any or `wait` is over; none (`None`)
-/// for a copy a newer one replaced, which asks no more. What it
-/// acknowledged (`ack`) is done with; what went to an older copy, which a
-/// reload ended before it said it took it, goes again.
-fn take_ops(link: &Link, copy: &str, ack: u64, wait: Duration) -> Option<Vec<Value>> {
+/// The ops for `copy`, once there are any or `wait` is over; `gone` for a
+/// copy a newer one replaced, which asks no more, and `closed` for the last
+/// time, once it took them all and the bridge ends. What it acknowledged
+/// (`ack`) is done with; what went to an older copy, which a reload ended
+/// before it said it took it, goes again.
+fn take_ops(link: &Link, copy: &str, ack: u64, wait: Duration) -> Value {
     let mut shared = lock(link);
     shared.seen = Some(Instant::now());
     if !shared.copies.iter().any(|known| known == copy) {
         shared.copies.push(copy.to_string());
     }
     if shared.copies.last().map(String::as_str) != Some(copy) {
-        return None;
+        return json!({ "gone": true });
     }
     shared.ops.retain(|slot| !(slot.seq <= ack && slot.to.as_deref() == Some(copy)));
     // What went out and was not acknowledged never came (an answer lost,
@@ -713,11 +782,11 @@ fn take_ops(link: &Link, copy: &str, ack: u64, wait: Duration) -> Option<Vec<Val
     link.1.notify_all();
     let until = Instant::now() + wait;
     loop {
-        if shared.copies.last().map(String::as_str) != Some(copy) {
-            return None;
+        if shared.closed || (shared.closing && shared.drained()) {
+            return json!({ "closed": true });
         }
-        if shared.closed {
-            return Some(Vec::new());
+        if shared.copies.last().map(String::as_str) != Some(copy) {
+            return json!({ "gone": true });
         }
         let fresh: Vec<Value> = shared
             .ops
@@ -730,29 +799,33 @@ fn take_ops(link: &Link, copy: &str, ack: u64, wait: Duration) -> Option<Vec<Val
                 op
             })
             .collect();
-        if !fresh.is_empty() {
-            return Some(fresh);
-        }
         let now = Instant::now();
-        if now >= until {
-            return Some(Vec::new());
+        if !fresh.is_empty() || now >= until {
+            return json!({ "bridge": shared.name.0, "ops": fresh });
         }
         shared = link.1.wait_timeout(shared, until - now).unwrap_or_else(|p| p.into_inner()).0;
     }
 }
 
-/// The phone's answer to `key`, once it gives one, the ask is gone, or
-/// `wait` is over.
+/// The phone's answer to `key`, once it gives one, the ask is gone, the
+/// bridge ends (the ask waits on, for another), or `wait` is over.
 fn take_answer(link: &Link, key: &str, wait: Duration) -> Value {
     let mut shared = lock(link);
     shared.seen = Some(Instant::now());
     let until = Instant::now() + wait;
     loop {
+        if shared.closed {
+            return json!({ "closed": true });
+        }
         if let Some(answer) = shared.answers.remove(key) {
+            link.1.notify_all();
             return json!({ "answer": answer });
         }
-        if shared.gone.contains(key) || shared.closed {
+        if shared.gone.contains(key) {
             return json!({ "gone": true });
+        }
+        if shared.closing && shared.drained() {
+            return json!({ "closed": true });
         }
         let now = Instant::now();
         if now >= until {
@@ -762,65 +835,83 @@ fn take_answer(link: &Link, key: &str, wait: Duration) -> Value {
     }
 }
 
-/// A request from the mod: one to a connection.
+/// A request from the mod, one to a connection: its head.
 #[derive(Debug, Default)]
 struct Request {
     method: String,
     path: String,
     query: HashMap<String, String>,
-    body: Vec<u8>,
+    /// How long the body after it is.
+    length: usize,
+    /// Over a port (`door.rs`): what is asked, as it came, what shows that
+    /// it is the mod's, and the word its answer is to be proven with.
+    #[cfg(any(windows, test))]
+    asked: String,
+    #[cfg(any(windows, test))]
+    shown: String,
+    #[cfg(any(windows, test))]
+    word: String,
 }
 
 fn read_request(reader: &mut impl BufRead) -> std::io::Result<Request> {
     let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string());
-    let mut head = 0usize;
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    head += line.len();
-    let mut words = line.split_whitespace();
+    let mut left = MAX_HEAD;
+    let mut line = || -> std::io::Result<String> {
+        let mut line = Vec::new();
+        let read = read_line_within(reader, &mut line, left)?;
+        left -= read;
+        match read {
+            0 => Err(bad("cut short")),
+            _ => Ok(String::from_utf8_lossy(&line).trim_end().to_string()),
+        }
+    };
+    let first = line()?;
+    let mut words = first.split_whitespace();
     let method = words.next().ok_or_else(|| bad("no method"))?.to_string();
-    let target = words.next().ok_or_else(|| bad("no path"))?.to_string();
-    let mut length = 0usize;
+    let target = words.next().ok_or_else(|| bad("no path"))?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut request = Request {
+        #[cfg(any(windows, test))]
+        asked: format!("{method} {target}"),
+        method,
+        path: path.to_string(),
+        query: query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(k, v)| (k.to_string(), unescape(v)))
+            .collect(),
+        ..Request::default()
+    };
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            return Err(bad("cut short"));
-        }
-        head += line.len();
-        if head > MAX_HEAD {
-            return Err(bad("head too long"));
-        }
-        let header = line.trim_end();
+        let header = line()?;
         if header.is_empty() {
-            break;
+            return Ok(request);
         }
-        if let Some((name, value)) = header.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().map_err(|_| bad("bad length"))?;
-            }
+        let Some((name, value)) = header.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => request.length = value.parse().map_err(|_| bad("bad length"))?,
+            #[cfg(any(windows, test))]
+            "x-thinkterm-shown" => request.shown = value.to_string(),
+            #[cfg(any(windows, test))]
+            "x-thinkterm-word" => request.word = value.to_string(),
+            _ => {}
         }
     }
+}
+
+/// The body of a request, `length` bytes; none, read past, when that is
+/// more than one may carry.
+fn read_body(reader: &mut impl BufRead, length: usize) -> std::io::Result<Option<Vec<u8>>> {
     if length > MAX_BODY {
         std::io::copy(&mut reader.take(length as u64), &mut std::io::sink())?;
-        return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, "body too long"));
+        return Ok(None);
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let (path, query) = match target.split_once('?') {
-        Some((path, query)) => (path.to_string(), query),
-        None => (target.clone(), ""),
-    };
-    let query = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .map(|(k, v)| (k.to_string(), unescape(v)))
-        .collect();
-    Ok(Request {
-        method,
-        path,
-        query,
-        body,
-    })
+    Ok(Some(body))
 }
 
 /// A query value with its `%XX` escapes undone.
@@ -847,107 +938,377 @@ fn unescape(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn respond(stream: &mut UnixStream, status: u16, body: &Value) -> std::io::Result<()> {
+/// Answers a request; over a port, with what `proof` makes of the status and
+/// the body, which shows whose answer it is.
+fn respond(
+    stream: &mut impl Write,
+    status: u16,
+    body: &Value,
+    proof: Option<&dyn Fn(u16, &str) -> String>,
+) -> std::io::Result<()> {
     let body = body.to_string();
     let reason = match status {
         200 => "OK",
+        403 => "Forbidden",
         413 => "Payload Too Large",
         _ => "Not Found",
     };
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+    let proof = proof
+        .map(|proof| format!("x-thinkterm-proof: {}\r\n", proof(status, &body)))
+        .unwrap_or_default();
+    // In one piece: a port holds a second small one back for a while.
+    let answer = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{proof}connection: close\r\n\r\n{body}",
         body.len()
-    )?;
+    );
+    stream.write_all(answer.as_bytes())?;
     stream.flush()
 }
 
-/// Answers one request of the mod's.
-fn answer(mut stream: UnixStream, link: &Link, tx: &mpsc::Sender<Input<Piece>>) -> std::io::Result<()> {
-    let request = match read_request(&mut BufReader::new(stream.try_clone()?)) {
-        Ok(request) => request,
-        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
-            return respond(&mut stream, 413, &json!({ "too_large": true }));
-        }
-        Err(err) => return Err(err),
+/// A post's body, whole: Claude Code lets a mod's request be only so long,
+/// so a longer one comes in several, `part` counting them from 0 and `more`
+/// on all but the last. None while there is more to come; an error for one
+/// too long, or that does not go on from the last. The mod sends a post so
+/// only where it was answered that its `parts` are put together here.
+fn put_together(
+    link: &Link,
+    copy: &str,
+    request: &Request,
+    body: Vec<u8>,
+) -> std::result::Result<Option<Vec<u8>>, ()> {
+    let Some(part) = request
+        .query
+        .get("part")
+        .and_then(|part| part.parse::<usize>().ok())
+    else {
+        return Ok(Some(body));
+    };
+    let mut shared = lock(link);
+    let mut whole = match shared.pieces.remove(copy) {
+        _ if part == 0 => Vec::new(),
+        Some(pieces) if pieces.next == part => pieces.body,
+        _ => return Err(()),
+    };
+    if whole.len() + body.len() > MAX_BODY {
+        return Err(());
+    }
+    whole.extend(body);
+    if !request.query.contains_key("more") {
+        return Ok(Some(whole));
+    }
+    // Of copies that reloads ended nothing more is waited for.
+    if shared.pieces.len() >= COPIES_POSTING {
+        shared.pieces.clear();
+    }
+    let pieces = Pieces {
+        next: part + 1,
+        body: whole,
+    };
+    shared.pieces.insert(copy.to_string(), pieces);
+    Ok(None)
+}
+
+/// Answers one request of the mod's, whose body is next to read: the
+/// status, and what it is told.
+fn answer(
+    request: &Request,
+    body: Option<Vec<u8>>,
+    link: &Link,
+    tx: &mpsc::Sender<Input<Piece>>,
+) -> (u16, Value) {
+    let too_large = || (413, json!({ "too_large": true }));
+    let Some(body) = body else {
+        return too_large();
     };
     let copy = request.query.get("copy").cloned().unwrap_or_default();
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/ev") => {
-            let posted: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            lock(link).seen = Some(Instant::now());
+            let taken = (200, json!({ "parts": true }));
+            let body = match put_together(link, &copy, request, body) {
+                Ok(Some(body)) => body,
+                Ok(None) => return taken,
+                Err(()) => return too_large(),
+            };
+            let posted = super::js::read(&body).unwrap_or_else(|err| {
+                log::warn!("agent chat: what Claude's mod told is not JSON: {err}");
+                Value::Null
+            });
             let copy = posted["copy"].as_str().unwrap_or_default().to_string();
             let events = posted["events"].as_array().cloned().unwrap_or_default();
-            lock(link).seen = Some(Instant::now());
             let _ = tx.send(Input::Agent(Piece::Events(copy, events)));
-            respond(&mut stream, 200, &json!({}))
+            taken
         }
         ("GET", "/ops") => {
             let ack = request.query.get("ack").and_then(|n| n.parse().ok()).unwrap_or(0);
-            match take_ops(link, &copy, ack, OPS_WAIT) {
-                Some(ops) => respond(&mut stream, 200, &json!({ "ops": ops })),
-                None => respond(&mut stream, 200, &json!({ "gone": true })),
-            }
+            (200, take_ops(link, &copy, ack, OPS_WAIT))
         }
         ("GET", "/answer") => {
             let key = request.query.get("key").cloned().unwrap_or_default();
             let wait = request.query.get("wait").and_then(|n| n.parse().ok()).unwrap_or(20u64).min(30);
-            let answer = take_answer(link, &key, Duration::from_secs(wait));
-            respond(&mut stream, 200, &answer)
+            (200, take_answer(link, &key, Duration::from_secs(wait)))
         }
-        _ => respond(&mut stream, 404, &json!({ "unknown": request.path })),
+        _ => (404, json!({ "unknown": request.path })),
     }
 }
 
-/// The bridge's socket, gone with it.
+/// Answers what comes over the bridge's socket, which only this person
+/// can open.
+#[cfg(unix)]
+fn serve_socket(
+    mut stream: UnixStream,
+    link: &Link,
+    tx: &mpsc::Sender<Input<Piece>>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let request = read_request(&mut reader)?;
+    let _asking = Asking::new(link);
+    let body = read_body(&mut reader, request.length)?;
+    let (status, told) = answer(&request, body, link, tx);
+    respond(&mut stream, status, &told, None)
+}
+
+/// Answers what comes over the bridge's port, which anyone on this computer
+/// can connect to, or the socket beside it: what does not show the key is
+/// told that this is the bridge, and no more. `file` says where the port is,
+/// and what is told over it is in files beside that (`door::left`).
+#[cfg(any(windows, test))]
+fn serve_door(
+    mut stream: impl Connection,
+    key: &Key,
+    file: &Path,
+    stranger: Stranger,
+    link: &Link,
+    tx: &mpsc::Sender<Input<Piece>>,
+) -> std::io::Result<()> {
+    stream.write_within(TOLD_WITHIN)?;
+    let mut reader = BufReader::new(Until::new(stream.again()?, SHOWN_WITHIN));
+    let request = read_request(&mut reader)?;
+    let proof = |status, body: &str| key.proof(&request.word, status, body);
+    if !key.admits(&request.shown, &request.word, &request.asked) {
+        let status = if request.path == "/proof" { 200 } else { 403 };
+        return respond(&mut stream, status, &json!({}), Some(&proof));
+    }
+    drop(stranger);
+    let _asking = Asking::new(link);
+    reader.get_mut().wait(TOLD_WITHIN);
+    let body = match request.query.get("file") {
+        Some(name) => door::left(file, name, MAX_BODY)?,
+        None => read_body(&mut reader, request.length)?,
+    };
+    let (status, told) = answer(&request, body, link, tx);
+    respond(&mut stream, status, &told, Some(&proof))
+}
+
+/// What the bridge listens on, gone with it.
 struct Listening {
-    path: PathBuf,
+    /// The socket, or the file that says the port, and the socket beside it.
+    files: Vec<PathBuf>,
     link: Link,
+    /// Connects, for the listening thread to see that this is gone.
+    wake: Box<dyn Fn() + Send>,
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        lock(&self.link).closed = true;
-        self.link.1.notify_all();
+        // The mod takes what waits for it, and is told that this ends:
+        // it asks nothing more here then, where another may listen soon.
+        let wait = if lock(&self.link).answers.is_empty() {
+            LAST_WAIT
+        } else {
+            LAST_ANSWER_WAIT
+        };
+        say_goodbye(&self.link, wait);
         // The listening thread waits for a connection: one wakes it, to
         // find it is closed and end, letting its socket go.
-        let _ = UnixStream::connect(&self.path);
-        let _ = std::fs::remove_file(&self.path);
+        (self.wake)();
+        for file in self.files.iter().chain(&left_beside(&self.files)) {
+            // Windows may hold a socket's for as long as it is listened on,
+            // which it is for a moment more.
+            for _ in 0..20 {
+                match std::fs::remove_file(file) {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => break,
+                }
+            }
+        }
     }
 }
 
-/// Listens for the mod of the Claude whose note this is: a socket of its
-/// own in the chat folder, which the mod finds by its name.
-fn listen(dir: &Path, note: &Note, tx: &mpsc::Sender<Input<Piece>>) -> Result<Listening> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    forget_stale(dir);
-    let path = dir.join(format!("claude-{}-{}.sock", note.pid, std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    let link: Link = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
-    let (served, tx) = (link.clone(), tx.clone());
+/// Has the mod take what waits for it and hear that the bridge ends, for no
+/// longer than `wait`; then nothing more is listened for.
+fn say_goodbye(link: &Link, wait: Duration) {
+    let mut shared = lock(link);
+    shared.closing = true;
+    link.1.notify_all();
+    // One that asks for work comes for it again within that time.
+    let here = shared.seen.is_some_and(|at| at.elapsed() < OPS_WAIT + wait);
+    let until = Instant::now() + wait;
+    loop {
+        // A permission reply can precede the plugin's first /ops poll.
+        let waits = !shared.answers.is_empty() || (here && !shared.ops.is_empty());
+        let now = Instant::now();
+        if now >= until || (shared.asking == 0 && !waits) {
+            shared.closed = true;
+            link.1.notify_all();
+            return;
+        }
+        shared = link
+            .1
+            .wait_timeout(shared, until - now)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
+}
+
+/// What the mod left beside a port's file for a request that did not come.
+fn left_beside(files: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(file) = files
+        .first()
+        .filter(|file| file.extension().is_some_and(|end| end == "port"))
+    else {
+        return Vec::new();
+    };
+    let named = file.with_extension("");
+    let start = format!(
+        "{}.",
+        named.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let beside = file.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+    beside
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&start) && name.ends_with(LEFT)
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Takes connections on a thread of their own until the chat is closed,
+/// each served by what `serving` makes for it: none leaves it unanswered.
+fn take_connections<S, F>(
+    connections: impl Iterator<Item = std::io::Result<S>> + Send + 'static,
+    link: &Link,
+    serving: impl Fn(S) -> Option<F> + Send + 'static,
+) where
+    F: FnOnce() -> std::io::Result<()> + Send + 'static,
+{
+    let link = link.clone();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            if lock(&served).closed {
+        for stream in connections {
+            if lock(&link).closed {
                 return;
             }
-            let Ok(stream) = stream else {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(err) => {
+                    log::debug!("claude chat: a connection not taken: {err}");
+                    std::thread::sleep(ACCEPT_AGAIN);
+                    continue;
+                }
+            };
+            let Some(serve) = serving(stream) else {
                 continue;
             };
-            let (link, tx) = (served.clone(), tx.clone());
             std::thread::spawn(move || {
-                if let Err(err) = answer(stream, &link, &tx) {
+                if let Err(err) = serve() {
                     log::debug!("claude chat: a request of the mod's: {err}");
                 }
             });
         }
     });
-    Ok(Listening { path, link })
 }
 
-/// Sockets left by bridges that are gone (killed), taken away so no mod
-/// keeps trying them; and the notes of Claude processes that are gone.
+/// Listens for the mod of the Claude whose note this is: a socket of its
+/// own in the chat folder (on Windows a port, and a file that says it),
+/// which the mod finds by its name.
+fn listen(dir: &Path, note: &Note, tx: &mpsc::Sender<Input<Piece>>) -> Result<Listening> {
+    super::private::own_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    forget_stale(dir);
+    let path = dir.join(format!("claude-{}-{}", note.pid, std::process::id()));
+    #[cfg(unix)]
+    return listen_on_socket(path.with_extension("sock"), tx);
+    #[cfg(windows)]
+    listen_on_port(path.with_extension("port"), tx)
+}
+
+#[cfg(unix)]
+fn listen_on_socket(path: PathBuf, tx: &mpsc::Sender<Input<Piece>>) -> Result<Listening> {
+    let _ = std::fs::remove_file(&path);
+    let listener =
+        UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
+    let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    let link = Link::default();
+    let (served, tx) = (link.clone(), tx.clone());
+    // Owned by the thread, so that the socket goes with it.
+    let connections = std::iter::from_fn(move || Some(listener.accept().map(|(stream, _)| stream)));
+    take_connections(connections, &link, move |stream| {
+        let (link, tx) = (served.clone(), tx.clone());
+        Some(move || serve_socket(stream, &link, &tx))
+    });
+    let at = path.clone();
+    let wake = Box::new(move || drop(UnixStream::connect(&at)));
+    Ok(Listening {
+        files: vec![path],
+        link,
+        wake,
+    })
+}
+
+#[cfg(any(windows, test))]
+fn listen_on_port(path: PathBuf, tx: &mpsc::Sender<Input<Piece>>) -> Result<Listening> {
+    let Door {
+        port,
+        at,
+        socket,
+        key,
+    } = Door::open(&path)?;
+    let link = Link::default();
+    let door = (Arc::new(key), path.clone());
+    let ports = std::iter::from_fn(move || Some(port.accept().map(|(stream, _)| stream)));
+    take_door(ports, &link, tx, &door);
+    let mut files = vec![path];
+    if let Some((socket, path)) = socket {
+        let sockets = std::iter::from_fn(move || Some(socket.accept().map(|(stream, _)| stream)));
+        take_door(sockets, &link, tx, &door);
+        files.push(path);
+    }
+    let beside = files.get(1).cloned();
+    let wake = Box::new(move || {
+        drop(TcpStream::connect_timeout(&at, Duration::from_secs(1)));
+        drop(beside.as_ref().map(UnixStream::connect));
+    });
+    Ok(Listening { files, link, wake })
+}
+
+/// Takes connections that are to show the key of the port that `door` names
+/// the file of. Strangers are counted for each way in alone: those at the
+/// port, which any program reaches, leave the socket open to the mod.
+#[cfg(any(windows, test))]
+fn take_door<S: Connection + Send + 'static>(
+    connections: impl Iterator<Item = std::io::Result<S>> + Send + 'static,
+    link: &Link,
+    tx: &mpsc::Sender<Input<Piece>>,
+    door: &(Arc<Key>, PathBuf),
+) {
+    let (served, tx, (key, file)) = (link.clone(), tx.clone(), door.clone());
+    let strangers = Strangers::default();
+    take_connections(connections, link, move |stream| {
+        let stranger = strangers.one_more()?;
+        let (link, tx, key, file) = (served.clone(), tx.clone(), key.clone(), file.clone());
+        Some(move || serve_door(stream, &key, &file, stranger, &link, &tx))
+    });
+}
+
+/// Sockets (or a port's files, and what a mod left beside them) of bridges
+/// that are gone (killed), taken away so no mod keeps trying them; and the
+/// notes of Claude processes that are gone.
 fn forget_stale(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -961,9 +1322,15 @@ fn forget_stale(dir: &Path) {
             }
             continue;
         }
-        let Some(rest) = name.strip_prefix("claude-").and_then(|n| n.strip_suffix(".sock")) else {
+        let Some((rest, end)) = name
+            .strip_prefix("claude-")
+            .and_then(|name| name.split_once('.'))
+        else {
             continue;
         };
+        if !(["sock", "port", "unix"].contains(&end) || end.ends_with(LEFT)) {
+            continue;
+        }
         let Some(bridge) = rest.rsplit('-').next().and_then(|pid| pid.parse::<u32>().ok()) else {
             continue;
         };
@@ -984,6 +1351,7 @@ fn relay(
     out: &Out,
     pane: Option<&dyn PaneControl>,
 ) -> Result<Ended> {
+    let claude = Watched::new(note.pid);
     let listening = match listen(dir, note, tx) {
         Ok(listening) => listening,
         Err(err) => {
@@ -1027,7 +1395,7 @@ fn relay(
             Err(RecvTimeoutError::Timeout) => {}
         }
         chat.write_on()?;
-        if !alive(note.pid) {
+        if !claude.runs() {
             return Ok(Ended::Agent("Claude Code quit".into()));
         }
         let seen = lock(&listening.link).seen;
@@ -1040,11 +1408,20 @@ fn relay(
             }
             None if !told_silent && started.elapsed() > HELLO_WAIT => {
                 told_silent = true;
+                let why = note
+                    .proxy
+                    .as_ref()
+                    .map(|by| format!(": a proxy is set in {by}; have NO_PROXY name 127.0.0.1"));
                 out.send(&Ev::Error {
                     need: Some(Need::PiRestart),
                     message: format!(
-                        "the ThinkTerm plugin in Claude Code {} does not answer",
-                        if note.claude.is_empty() { "?" } else { &note.claude }
+                        "the ThinkTerm plugin in Claude Code {} does not answer{}",
+                        if note.claude.is_empty() {
+                            "?"
+                        } else {
+                            &note.claude
+                        },
+                        why.unwrap_or_default()
                     ),
                     can_load: pane.is_some(),
                 })?;
@@ -1122,9 +1499,40 @@ struct Chat {
     /// The Claude Code model row's choices, and the model in use.
     models: Option<(Vec<String>, String, String)>,
     effort: Option<String>,
-    /// Things said here not taken by Claude yet, shown under these ids.
-    waiting_words: VecDeque<(String, String)>,
+    /// Things said here not taken by Claude yet, in that order.
+    waiting_words: VecDeque<Words>,
+    last_said: HistoryPosition,
     sent: u64,
+}
+
+/// Before the first reply to a history request the conversation might
+/// contain older copies of the very same prompt.
+#[derive(Clone)]
+enum HistoryPosition {
+    Unknown,
+    Empty,
+    After(String),
+}
+
+/// Something said here that Claude has not taken yet.
+struct Words {
+    /// What it shows by.
+    id: String,
+    said: String,
+    /// The newest row of what was said when this was: its own comes after.
+    after: HistoryPosition,
+}
+
+/// Whether `text`, a row's, is what was `said` here.
+fn same_words(said: &str, text: &str, cut_units: Option<u64>) -> bool {
+    // A complete message (including one from an older plugin) must match
+    // in full. The live and history limits differ, and a length alone
+    // cannot tell us whether either limit was reached.
+    match cut_units {
+        None => said.trim() == text.trim(),
+        Some(units) => !text.is_empty() && said.len() > text.len()
+            && said.starts_with(text) && said.encode_utf16().count() as u64 == units,
+    }
 }
 
 impl Chat {
@@ -1158,6 +1566,7 @@ impl Chat {
             models: None,
             effort: None,
             waiting_words: VecDeque::new(),
+            last_said: HistoryPosition::Unknown,
             sent: 0,
         }
     }
@@ -1231,11 +1640,19 @@ impl Chat {
                     .filter(|part| !part.is_empty())
                     .collect();
                 let words = words.join("\n");
-                let typed_command = text.trim_start().starts_with('/') && pictures.is_empty() && files.is_empty();
+                // A command shows once Claude runs it. A path, which has
+                // more slashes than its first, is words.
+                let first = text
+                    .split_whitespace()
+                    .next()
+                    .and_then(|word| word.strip_prefix('/'));
+                let may_be_command = first.is_some_and(|name| !name.contains('/'))
+                    && pictures.is_empty()
+                    && files.is_empty();
                 // Shown at once: Claude takes it when it rests, which may be
                 // a while into its turn. The row it is kept as, once taken,
                 // goes by the same id.
-                if !typed_command && !words.trim().is_empty() {
+                if !may_be_command && !words.trim().is_empty() {
                     self.sent += 1;
                     let id = format!("sent-{}-{}", super::now(), self.sent);
                     if let Some(Said::Item(Item::User { text, attachments, .. })) = said(&id, &words, 0, self.cwd()) {
@@ -1244,7 +1661,11 @@ impl Chat {
                             text,
                             attachments,
                         })?;
-                        self.waiting_words.push_back((id, words.clone()));
+                        self.waiting_words.push_back(Words {
+                            id,
+                            said: words.clone(),
+                            after: self.last_said.clone(),
+                        });
                     }
                 }
                 enqueue(&self.link, json!({ "op": "send", "text": text, "pictures": pictures, "files": files }));
@@ -1339,6 +1760,7 @@ impl Chat {
                 // The mod's first word, again after each reload of it.
                 let again = self.hello;
                 self.hello = true;
+                self.last_said = HistoryPosition::Unknown;
                 self.copy = copy.to_string();
                 self.version = ev["mod"].as_u64().unwrap_or(0) as u32;
                 if let Some(cwd) = ev["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
@@ -1375,6 +1797,7 @@ impl Chat {
                 self.held.clear();
                 self.asks.clear();
                 self.waiting_words.clear();
+                self.last_said = HistoryPosition::Unknown;
                 self.tools.clear();
                 self.ended.clear();
                 self.results.clear();
@@ -1452,7 +1875,12 @@ impl Chat {
                 // Something said here that Claude did not take: not shown
                 // again as waiting.
                 if ev["dropped"].as_bool() == Some(true) {
-                    self.waiting_words.pop_front();
+                    let at = match ev["words"].as_str() {
+                        Some(words) => self.waiting(words, ev["cutUnits"].as_u64()),
+                        // A mod that does not say which: they go in order.
+                        None => Some(0),
+                    };
+                    at.and_then(|at| self.waiting_words.remove(at));
                 }
                 self.out.refused(s("message"))?
             }
@@ -1471,6 +1899,9 @@ impl Chat {
         let asked = ev["asked"].as_u64().unwrap_or(self.asked as u64) as usize;
         self.asked = asked;
         self.more = rows.len() >= asked && asked < ROWS_MOST;
+        if ev["rows"].is_array() && asked > 0 {
+            self.found_kept(&rows);
+        }
         let items = history_items(&rows, self.cwd());
         if self.paging {
             self.paging = false;
@@ -1496,13 +1927,85 @@ impl Chat {
             self.out.send(&Ev::Ask { ask: waiting.ask.clone() })?;
         }
         // And what was said here that Claude has not taken yet.
-        let waiting: Vec<(String, String)> = self.waiting_words.iter().cloned().collect();
-        for (id, words) in waiting {
-            if let Some(Said::Item(item)) = said(&id, &words, 0, self.cwd()) {
-                self.send_item(item)?;
-            }
+        let waiting: Vec<Item> = self
+            .waiting_words
+            .iter()
+            .filter_map(|words| match said(&words.id, &words.said, 0, self.cwd()) {
+                Some(Said::Item(item)) => Some(item),
+                _ => None,
+            })
+            .collect();
+        for item in waiting {
+            self.send_item(item)?;
         }
         Ok(())
+    }
+
+    /// Which of the things that wait `text`, a row's, is.
+    fn waiting(&self, text: &str, cut_units: Option<u64>) -> Option<usize> {
+        let mut matches = self.waiting_words
+            .iter()
+            .enumerate()
+            .filter(|(_, words)| same_words(&words.said, text, cut_units));
+        let (at, _) = matches.next()?;
+        if cut_units.is_some() && matches.next().is_some() {
+            return None;
+        }
+        Some(at)
+    }
+
+    /// Lets go of what waits no more, going by the session's `rows`: they
+    /// hold what was taken while no link told of it.
+    fn found_kept(&mut self, rows: &[Value]) {
+        let said: Vec<_> = rows
+            .iter()
+            .filter(|row| row["role"] == "user")
+            .filter_map(|row| {
+                let uuid = row["uuid"].as_str()?;
+                let text = row["text"].as_str()?;
+                let cut = row["cutUnits"].as_u64();
+                let matched = cut.and_then(|_| self.waiting(text, cut))
+                    .map(|at| self.waiting_words[at].id.clone());
+                Some((uuid, text, cut, matched))
+            })
+            .filter(|(uuid, text, ..)| !uuid.is_empty() && !text.trim().is_empty())
+            .collect();
+        let mut from = 0;
+        self.waiting_words.retain_mut(|words| {
+            let start = match &words.after {
+                HistoryPosition::Unknown => return true,
+                HistoryPosition::Empty => from,
+                HistoryPosition::After(anchor) => {
+                    let Some(at) = said.iter().position(|(uuid, ..)| *uuid == anchor) else {
+                        // This page doesn't reach back to the submission.
+                        return true;
+                    };
+                    from.max(at + 1)
+                }
+            };
+            let kept = said[start..].iter().position(|(_, text, cut, matched)| {
+                match cut {
+                    None => same_words(&words.said, text, None),
+                    Some(_) => matched.as_ref() == Some(&words.id),
+                }
+            });
+            if let Some(at) = kept {
+                from = start + at + 1;
+                false
+            } else {
+                // Keep the lower bound across snapshots. A reconnect can
+                // replay the same UUID before the next prompt is taken.
+                if from > 0 && from == start {
+                    words.after = HistoryPosition::After(said[from - 1].0.to_string());
+                }
+                true
+            }
+        });
+        if let Some((uuid, ..)) = said.last() {
+            self.last_said = HistoryPosition::After(uuid.to_string());
+        } else if rows.is_empty() && !self.paging {
+            self.last_said = HistoryPosition::Empty;
+        }
     }
 
     /// A row the session kept, as it was kept.
@@ -1521,13 +2024,28 @@ impl Chat {
             "prompt" | "command" => {
                 let text = texts(&content);
                 let pictures = content.iter().filter(|b| b["type"] == "image").count();
-                // Said here and shown already: kept under the id it showed by.
-                // The mod's prompts are taken in the order they were sent.
+                // Said here and shown already: kept under the id it showed
+                // by. The mod says so of another phone's words too, which
+                // are none that wait here. What was said before it was taken
+                // before it.
                 let ours = ev["door"] == "prompt" && ev["ours"].as_bool() == Some(true);
-                let id = match ours.then(|| self.waiting_words.pop_front()).flatten() {
-                    Some((id, _)) => id,
+                let taken = ours
+                    .then(|| self.waiting(&text, ev["cutUnits"].as_u64()))
+                    .flatten()
+                    .filter(|&at| {
+                        !matches!(&self.waiting_words[at].after, HistoryPosition::After(id) if id == &uuid)
+                    });
+                let id = match taken.and_then(|at| self.waiting_words.drain(..=at).last()) {
+                    Some(words) => {
+                        // History can also repeat a prompt seen live.
+                        for waiting in &mut self.waiting_words {
+                            waiting.after = HistoryPosition::After(uuid.clone());
+                        }
+                        words.id
+                    }
                     None => uuid.clone(),
                 };
+                self.last_said = HistoryPosition::After(uuid);
                 if let Some(item) = said(&id, &text, pictures, self.cwd()) {
                     self.said_item(item)?;
                 }
@@ -1784,34 +2302,69 @@ impl Chat {
         let tool = ev["tool"].as_str().unwrap_or_default();
         let input = &ev["input"];
         let (kind, body, questions) = match tool {
-            "AskUserQuestion" => (AskKind::Question, String::new(), questions(&input["questions"])),
-            "Bash" => (
+            "AskUserQuestion" => (
+                AskKind::Question,
+                String::new(),
+                questions(&input["questions"]),
+            ),
+            "Bash" | "PowerShell" => (
                 AskKind::Command,
-                head(input["command"].as_str().unwrap_or_default(), ASK_KEPT),
+                input["command"].as_str().unwrap_or_default().to_string(),
                 Vec::new(),
             ),
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
-                let path = input["file_path"].as_str().or(input["notebook_path"].as_str()).unwrap_or_default();
-                (AskKind::Edit, shown(path.to_string(), self.cwd()), Vec::new())
+            "Edit" | "MultiEdit" | "Write" => {
+                let path = input["file_path"].as_str().unwrap_or_default();
+                let mut body = shown(path.to_string(), self.cwd());
+                // Made wherever the text is: a change does not show that.
+                let all = |edit: &Value| edit["replace_all"] == true;
+                if all(input) || input["edits"].as_array().is_some_and(|e| e.iter().any(all)) {
+                    body.push_str("\nreplace_all: true");
+                }
+                if tool == "Write" {
+                    body.push_str(said_of_write(path, self.cwd().map(Path::new)));
+                }
+                // The change is in the chat over it, but for a call of a
+                // subagent's, which is told only here.
+                if !self.tools.contains_key(&key) {
+                    for file in edited_files(tool, input, None, self.cwd()) {
+                        body.push('\n');
+                        body.push_str(&file.diff);
+                    }
+                }
+                (AskKind::Edit, body, Vec::new())
             }
-            _ => {
-                let said = brief(input);
-                let body = if said.is_empty() { tool_name(tool) } else { format!("{}: {said}", tool_name(tool)) };
-                (AskKind::Tool, head(&body, ASK_KEPT), Vec::new())
-            }
+            _ => (
+                AskKind::Tool,
+                all_given(&tool_name(tool), input),
+                Vec::new(),
+            ),
         };
-        let choices = match (held, kind) {
+        // Cut, here or as the mod told it, it says so.
+        let mut body = cut(&body, ASK_KEPT);
+        if ev["cut"].as_bool() == Some(true) && !body.ends_with('…') {
+            body.push_str(if body.is_empty() { "…" } else { "\n…" });
+        }
+        // A yes for the session is offered where it is told what it lets
+        // pass, which is more than what is asked (`git push *`, or any edit).
+        let remembered = match (held, kind) {
+            (false, _) | (_, AskKind::Question) => None,
+            _ => remembered(&ev["remembers"]),
+        };
+        let choices = match (held, &remembered) {
             (false, _) => Vec::new(),
-            (true, AskKind::Question) => vec![Choice::Accept, Choice::Decline],
-            (true, _) if ev["remember"].as_bool() == Some(true) => vec![Choice::Accept, Choice::AcceptForSession, Choice::Decline],
-            (true, _) => vec![Choice::Accept, Choice::Decline],
+            (true, Some(_)) => vec![Choice::Accept, Choice::AcceptForSession, Choice::Decline],
+            (true, None) => vec![Choice::Accept, Choice::Decline],
         };
+        // In Claude's own word for it, as the command does not say it.
+        let unboxed = (input[UNBOXED] == true).then(|| UNBOXED.to_string());
+        let reason: Vec<String> = unboxed.into_iter().chain(remembered).collect();
         let asked: Vec<String> = questions.iter().map(|q| q.question.clone()).collect();
         let ask = Ask {
             id: key.clone(),
             kind,
+            network_access: false,
             body,
-            reason: None,
+            reason: (!reason.is_empty()).then(|| reason.join("\n")),
             // Where a command would run; a question is asked of no folder.
             cwd: (kind != AskKind::Question).then(|| self.cwd.clone()).flatten(),
             choices,
@@ -2015,6 +2568,41 @@ fn pretty_model(model: &str) -> String {
     }
 }
 
+/// What has a command run outside of Claude's sandbox, among what its shells
+/// are given.
+const UNBOXED: &str = "dangerouslyDisableSandbox";
+
+/// What a yes for the session lets pass from then on, as Claude's prompt
+/// offers it, in the words of its settings and its terminal. None where it
+/// offers nothing, or more than is read over the answers.
+fn remembered(updates: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    for update in updates.as_array()? {
+        let each = |key: &str| update[key].as_array().into_iter().flatten();
+        match update["type"].as_str().unwrap_or_default() {
+            "addRules" if update["behavior"] == "allow" => {
+                lines.extend(each("rules").map(|rule| {
+                    let tool = rule["toolName"].as_str().unwrap_or_default();
+                    match rule["ruleContent"].as_str() {
+                        Some(which) => format!("{tool}({which})"),
+                        None => tool.to_string(),
+                    }
+                }))
+            }
+            "addDirectories" => lines.extend(
+                each("directories").map(|dir| format!("access to {}", dir.as_str().unwrap_or("…"))),
+            ),
+            "setMode" if update["mode"] == "acceptEdits" => lines.push(
+                "accept edits (auto-approve file edits and common file commands)".to_string(),
+            ),
+            // One not known here is told as it is.
+            _ => lines.push(update.to_string()),
+        }
+    }
+    let said = format!("for this session:\n{}", lines.join("\n"));
+    (!lines.is_empty() && said.len() <= REMEMBERED_KEPT).then_some(said)
+}
+
 /// A tool's name as the chat shows it: an MCP tool's as its server's.
 pub(super) fn tool_name(tool: &str) -> String {
     match tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
@@ -2171,10 +2759,10 @@ fn uploads(text: &str) -> (String, Vec<Attachment>) {
     let mut files = Vec::new();
     while let Some(last) = lines.last() {
         let path = last.trim();
-        if !path.starts_with('/') || !path.contains("/ThinkTerm_Uploads/") {
+        if !paths::is_uploaded(path) {
             break;
         }
-        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let name = paths::file_name(path).to_string();
         let lower = name.to_ascii_lowercase();
         let image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic"].iter().any(|ext| lower.ends_with(ext));
         files.push(Attachment {
@@ -2222,7 +2810,7 @@ fn tool_item(id: &str, tool: &str, input: &Value, end: Option<&End>, cwd: Option
     let field = |key: &str| input[key].as_str().unwrap_or_default().to_string();
     let file = || shown(field("file_path"), cwd);
     match tool {
-        "Bash" => {
+        "Bash" | "PowerShell" => {
             let output = match end {
                 Some(end) => {
                     let out = end.result["stdout"].as_str().unwrap_or_default();
@@ -2257,7 +2845,7 @@ fn tool_item(id: &str, tool: &str, input: &Value, end: Option<&End>, cwd: Option
             let mut item = look(id, format!("read {}", file()), LookKind::Read, file(), status);
             if let Item::Command { pictures, looks, .. } = &mut item {
                 // Shown from where the agent works; opened from where it is.
-                if path.starts_with('/') {
+                if paths::is_whole(&path) {
                     if let Some(look) = looks.first_mut() {
                         look.path = Some(path.clone());
                     }
@@ -2546,11 +3134,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_windows_installation_requests_loopback() {
+        let unix: Value = serde_json::from_str(manifest(false)).unwrap();
+        let mut windows: Value = serde_json::from_str(manifest(true)).unwrap();
+        assert_eq!(unix["network"]["hosts"], json!([]));
+        assert_eq!(windows["network"]["hosts"], json!(["127.0.0.1"]));
+        windows["network"]["hosts"] = json!([]);
+        assert_eq!(windows, unix);
+        let home = tempfile::tempdir().unwrap();
+        let dir = install_in(home.path()).unwrap();
+        let file = dir.join(".claude-plugin/plugin.json");
+        std::fs::write(&file, manifest(!cfg!(windows))).unwrap();
+        assert!(refresh_in(home.path()).unwrap());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), manifest(cfg!(windows)));
+    }
+
+    #[test]
     fn install_puts_the_mod_in_and_leaves_others_alone() {
         let claude = tempfile::tempdir().unwrap();
         let dir = install_in(claude.path()).unwrap();
         assert_eq!(dir, claude.path().join("skills").join(MOD_NAME));
-        for (name, text) in MOD_FILES {
+        for (name, text) in mod_files() {
             assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text, "{name}");
         }
         // An older one of ours is brought up to date; a newer one is kept.
@@ -2593,7 +3197,7 @@ mod tests {
         // Taken out, and not again; something put beside it stays.
         std::fs::write(dir.join("hooks/mine.ts"), "// mine").unwrap();
         assert!(remove_from(claude.path()).unwrap());
-        assert!(MOD_FILES.iter().all(|(name, _)| !dir.join(name).exists()));
+        assert!(mod_files().iter().all(|(name, _)| !dir.join(name).exists()));
         assert_eq!(std::fs::read_to_string(dir.join("hooks/mine.ts")).unwrap(), "// mine");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!remove_from(claude.path()).unwrap());
@@ -2611,7 +3215,8 @@ mod tests {
     fn a_note_is_found_for_its_pane_while_its_claude_lives() {
         let dir = tempfile::tempdir().unwrap();
         // A process of pane 7's, as a Claude in it would be.
-        let mut claude = std::process::Command::new("sleep").arg("30").env("WEZTERM_PANE", "7").spawn().unwrap();
+        let mut claude =
+            crate::process::started(crate::process::resting().env("WEZTERM_PANE", "7"));
         let me = claude.id();
         let note = |pid: u32, pane: u64, mux: &str| format!(r#"{{"agent":"claude","pid":{pid},"pane":{pane},"mux_socket":"{mux}","version":1}}"#);
         std::fs::write(dir.path().join(format!("claude-{me}.json")), note(me, 7, "/run/a")).unwrap();
@@ -2623,10 +3228,10 @@ mod tests {
         assert!(find(dir.path(), &target(8, None)).is_none(), "its Claude is gone");
         assert!(find(dir.path(), &target(9, None)).is_none(), "Pi's note");
         // A note whose pid a process of another pane took: this test's, whose
-        // environment is read on every system (macOS may keep `sleep`'s back).
+        // environment is read on every system (macOS may keep the child's back).
         let other = std::process::id();
         std::fs::write(dir.path().join(format!("claude-{other}.json")), note(other, 987_654_321, "/run/a")).unwrap();
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(find(dir.path(), &target(987_654_321, None)).is_none(), "not that pane's process");
         }
         let _ = claude.kill();
@@ -2634,66 +3239,36 @@ mod tests {
     }
 
     #[test]
-    fn a_process_is_in_its_pane_as_its_environment_or_start_says() {
-        let noted = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let environ = b"HOME=/h\0WEZTERM_PANE=7\0".as_slice();
-        assert!(pane_says(Some(environ), Some(true), None, 7, noted));
-        assert!(!pane_says(Some(environ), Some(true), Some(noted), 8, noted), "another pane's, though running then");
-        // Kept back: the user's, running when the note was left.
-        for hidden in [None, Some(b"".as_slice())] {
-            assert!(pane_says(hidden, Some(true), Some(noted - Duration::from_secs(60)), 8, noted));
-            assert!(pane_says(hidden, Some(true), Some(noted + Duration::from_secs(1)), 8, noted), "told to a second");
-            assert!(!pane_says(hidden, Some(true), Some(noted + Duration::from_secs(60)), 8, noted), "a pid taken since");
-            assert!(!pane_says(hidden, Some(false), Some(noted - Duration::from_secs(60)), 8, noted), "another user's");
-            assert!(!pane_says(hidden, Some(false), None, 8, noted), "another user's");
-            assert!(pane_says(hidden, Some(true), None, 8, noted), "a start not told (Linux)");
-            assert!(pane_says(hidden, None, None, 8, noted), "nothing to tell by");
-        }
-    }
-
-    #[test]
-    fn a_process_is_told_as_the_users_and_its_start_where_it_can_be() {
-        let me = std::process::id();
-        let told = cfg!(any(target_os = "linux", target_os = "macos"));
-        assert_eq!(is_mine(me), told.then_some(true));
-        let started = started_at(me);
-        if cfg!(target_os = "macos") {
-            let started = started.expect("this process's start");
-            assert!(started <= std::time::SystemTime::now() + START_SLACK);
-            assert!(started + Duration::from_secs(24 * 3600) > std::time::SystemTime::now());
-        } else {
-            assert!(started.is_none());
-        }
-    }
-
-    #[test]
-    fn a_process_that_ended_unreaped_is_not_alive() {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id();
-        // Not waited for: it stays, ended, until reaped.
-        let ended = (0..500).any(|_| {
-            std::thread::sleep(Duration::from_millis(10));
-            !alive(pid)
-        });
-        child.wait().unwrap();
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert!(ended, "a zombie counted as running");
-        }
-        assert!(!alive(pid));
-    }
-
-    #[test]
     fn what_gone_processes_left_is_taken_away() {
         let dir = tempfile::tempdir().unwrap();
         let me = std::process::id();
         let gone = u32::MAX - 7;
-        for name in [format!("claude-{me}.json"), format!("claude-{gone}.json"), format!("claude-{me}-{gone}.sock"), format!("claude-{me}-{me}.sock"), "pi-1.json".into()] {
+        for name in [
+            format!("claude-{me}.json"),
+            format!("claude-{gone}.json"),
+            format!("claude-{me}-{gone}.sock"),
+            format!("claude-{me}-{me}.sock"),
+            format!("claude-{me}-{gone}.port"),
+            format!("claude-{me}-{gone}.unix"),
+            format!("claude-{me}-{me}.port"),
+            format!("claude-{me}-{me}.unix"),
+            format!("claude-{me}-{gone}.abc-1.ev"),
+            format!("claude-{me}-{me}.abc-1.ev"),
+            "pi-1.json".into(),
+        ] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
         forget_stale(dir.path());
         let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
-        let mut want = vec![format!("claude-{me}-{me}.sock"), format!("claude-{me}.json"), "pi-1.json".to_string()];
+        let mut want = vec![
+            format!("claude-{me}-{me}.port"),
+            format!("claude-{me}-{me}.sock"),
+            format!("claude-{me}-{me}.unix"),
+            format!("claude-{me}-{me}.abc-1.ev"),
+            format!("claude-{me}.json"),
+            "pi-1.json".to_string(),
+        ];
         want.sort();
         assert_eq!(left, want);
     }
@@ -2701,43 +3276,498 @@ mod tests {
     #[test]
     fn requests_are_read_whole() {
         let raw = b"POST /ev?copy=a%20b&ack=3 HTTP/1.1\r\nHost: bridge\r\nContent-Length: 4\r\n\r\n{\"x\"";
-        let request = read_request(&mut std::io::Cursor::new(raw.to_vec())).unwrap();
+        let mut raw = std::io::Cursor::new(raw.to_vec());
+        let request = read_request(&mut raw).unwrap();
         assert_eq!(request.method, "POST");
         assert_eq!(request.path, "/ev");
         assert_eq!(request.query["copy"], "a b");
         assert_eq!(request.query["ack"], "3");
-        assert_eq!(request.body, b"{\"x\"");
+        assert_eq!(
+            read_body(&mut raw, request.length).unwrap().unwrap(),
+            b"{\"x\""
+        );
         let cut = b"GET /ops HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort";
-        assert!(read_request(&mut std::io::Cursor::new(cut.to_vec())).is_err());
+        let mut cut = std::io::Cursor::new(cut.to_vec());
+        let request = read_request(&mut cut).unwrap();
+        assert!(read_body(&mut cut, request.length).is_err());
         assert_eq!(unescape("%E6%B1%89%zz+"), "汉%zz ");
+        // One that says no more, says no path, or never ends.
+        let long = [b"GET /ops HTTP/1.1\r\nX: ".to_vec(), vec![b'x'; MAX_HEAD]].concat();
+        for bad in [
+            b"".to_vec(),
+            b"GET /ops HTTP/1.1\r\nHost: b\r\n".to_vec(),
+            b"GET\r\n\r\n".to_vec(),
+            long,
+        ] {
+            assert!(read_request(&mut std::io::Cursor::new(bad)).is_err());
+        }
+        // More than one may carry is read past, not kept.
+        let mut long = BufReader::new(std::io::repeat(b'x').take(MAX_BODY as u64 + 1));
+        assert!(read_body(&mut long, MAX_BODY + 1).unwrap().is_none());
+        assert_eq!(long.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_post_too_long_for_one_request_is_put_together() {
+        let link = Link::default();
+        let (tx, rx) = mpsc::channel();
+        let whole = json!({ "copy": "a", "events": [{ "t": "row", "text": "é€".repeat(20) }, { "t": "done" }] }).to_string();
+        let post = |query: &str, body: &[u8]| {
+            let head = format!("POST /ev{query} HTTP/1.1\r\n\r\n");
+            let request = read_request(&mut head.as_bytes()).unwrap();
+            answer(&request, Some(body.to_vec()), &link, &tx).0
+        };
+        let told = || match rx.try_recv() {
+            Ok(Input::Agent(Piece::Events(copy, events))) => {
+                json!({ "copy": copy, "events": events }).to_string()
+            }
+            _ => String::new(),
+        };
+        // Cut anywhere, it is one post again, and said once it is whole.
+        for size in [7, 40, 1000] {
+            let pieces: Vec<&[u8]> = whole.as_bytes().chunks(size).collect();
+            for (part, piece) in pieces.iter().enumerate() {
+                assert_eq!(told(), "");
+                let more = if part + 1 < pieces.len() {
+                    "&more=1"
+                } else {
+                    ""
+                };
+                assert_eq!(post(&format!("?copy=a&part={part}{more}"), piece), 200);
+            }
+            assert_eq!(told(), whole);
+        }
+        // Not a piece: whole as it is.
+        assert_eq!((post("", whole.as_bytes()), told()), (200, whole.clone()));
+        // One that does not go on from the last, or is another copy's, is
+        // left out with what came before it; the next post is taken.
+        let (start, rest) = whole.as_bytes().split_at(30);
+        assert_eq!(
+            answer(
+                &read_request(&mut "POST /ev HTTP/1.1\r\n\r\n".as_bytes()).unwrap(),
+                Some(b"{}".to_vec()),
+                &link,
+                &tx
+            )
+            .1,
+            json!({ "parts": true })
+        );
+        told();
+        for (first, second) in [
+            ("?copy=a&part=0&more=1", "?copy=a&part=2"),
+            ("?copy=a&part=0&more=1", "?copy=b&part=1"),
+            ("?copy=a&part=0", "?copy=a&part=1"),
+        ] {
+            post(first, start);
+            told();
+            assert_eq!(
+                (post(second, rest), told()),
+                (413, String::new()),
+                "{first} {second}"
+            );
+            post("?copy=a&part=0&more=1", start);
+            assert_eq!((post("?copy=a&part=1", rest), told()), (200, whole.clone()));
+        }
+        // More than one post may carry is not kept.
+        let much = vec![b'x'; MAX_BODY / 2 + 1];
+        assert_eq!(post("?copy=a&part=0&more=1", &much), 200);
+        assert_eq!(post("?copy=a&part=1&more=1", &much), 413);
+        assert!(lock(&link).pieces.is_empty());
+        // A copy a reload ended may still post as the new one does.
+        assert_eq!(post("?copy=b&part=0&more=1", start), 200);
+        assert_eq!(post("?copy=a&part=0&more=1", start), 200);
+        assert_eq!((post("?copy=b&part=1", rest), told()), (200, whole.clone()));
+        assert_eq!((post("?copy=a&part=1", rest), told()), (200, whole.clone()));
+        // The half posts of many are not kept.
+        for copy in 0..COPIES_POSTING * 3 {
+            post(&format!("?copy=c{copy}&part=0&more=1"), start);
+            assert!(lock(&link).pieces.len() <= COPIES_POSTING);
+        }
+    }
+
+    /// What a request is answered, whichever way it goes: all of it.
+    fn asked(mut stream: impl Connection, request: &str) -> String {
+        stream.read_within(Duration::from_secs(20)).unwrap();
+        let _ = stream.write_all(request.as_bytes());
+        let mut said = Vec::new();
+        let _ = stream.read_to_end(&mut said);
+        String::from_utf8(said).unwrap()
+    }
+
+    fn asked_of_port(port: u16, request: &str) -> String {
+        asked(TcpStream::connect(("127.0.0.1", port)).unwrap(), request)
+    }
+
+    #[test]
+    fn over_a_port_only_what_shows_the_key_is_served() {
+        only_what_shows_the_key_is_served(|port, _, request| asked_of_port(port, request));
+    }
+
+    #[test]
+    fn over_the_socket_beside_it_too() {
+        only_what_shows_the_key_is_served(|_, socket, request| {
+            asked(UnixStream::connect(socket).unwrap(), request)
+        });
+    }
+
+    fn only_what_shows_the_key_is_served(asked: fn(u16, &Path, &str) -> String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("claude-1-2.port");
+        let (tx, rx) = mpsc::channel();
+        let listening = listen_on_port(file.clone(), &tx).unwrap();
+        let (port, socket, key) = Key::read(&file);
+        let events = r#"{"copy":"a","events":[{"t":"hello"}]}"#;
+        let ask = |method: &str, path: &str, shown: &str, body: &str| {
+            let length = body.len();
+            asked(
+                port,
+                &socket,
+                &format!("{method} {path} HTTP/1.1\r\nhost: a\r\nX-ThinkTerm-Shown: {shown}\r\nX-ThinkTerm-Word: w1\r\ncontent-length: {length}\r\n\r\n{body}"),
+            )
+        };
+        let shown = |method: &str, path: &str| key.shown("w1", &format!("{method} {path}"));
+        // Whether an answer shows that it is the bridge's, whole.
+        let proven = |said: &str| {
+            let (head, body) = said.split_once("\r\n\r\n").unwrap_or_default();
+            let status = head
+                .split(' ')
+                .nth(1)
+                .unwrap_or_default()
+                .parse()
+                .unwrap_or_default();
+            head.contains(&format!(
+                "\r\nx-thinkterm-proof: {}\r\n",
+                key.proof("w1", status, body)
+            ))
+        };
+        enqueue(&listening.link, json!({ "op": "send", "text": "one" }));
+        let beside = dir.path().join("claude-1-2.a-1.ev");
+        std::fs::write(&beside, events).unwrap();
+
+        // One that shows nothing, or something else, or what another request
+        // showed, learns that this is the bridge and no more, and what it
+        // says goes nowhere.
+        let proof = ask("GET", "/proof", "", "");
+        assert!(
+            proof.starts_with("HTTP/1.1 200 OK\r\n")
+                && proven(&proof)
+                && proof.ends_with("\r\n\r\n{}"),
+            "{proof}"
+        );
+        for shown in [
+            "",
+            "00",
+            &key.proof("mod", 200, "{}"),
+            &"0".repeat(64),
+            &shown("GET", "/proof"),
+        ] {
+            for (method, path, body) in [
+                ("GET", "/ops?copy=x&ack=9", ""),
+                ("GET", "/answer?key=k", ""),
+                ("POST", "/ev", events),
+                ("POST", "/ev?file=a-1", ""),
+                ("GET", "/none", ""),
+            ] {
+                let refused = ask(method, path, shown, body);
+                assert!(
+                    refused.is_empty()
+                        || (refused.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                            && refused.ends_with("\r\n\r\n{}")),
+                    "{refused}"
+                );
+            }
+        }
+        assert!(rx.try_recv().is_err() && beside.exists());
+        assert!(lock(&listening.link).seen.is_none() && lock(&listening.link).copies.is_empty());
+
+        // The mod is served, each answer proven, whether what it says comes
+        // with the request or is in a file.
+        let served =
+            |method: &str, path: &str, body: &str| ask(method, path, &shown(method, path), body);
+        for (path, body) in [("/ev", events), ("/ev?copy=a&file=a-1", "")] {
+            let taken = served("POST", path, body);
+            assert!(
+                proven(&taken) && taken.starts_with("HTTP/1.1 200 "),
+                "{taken}"
+            );
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Input::Agent(Piece::Events(copy, events)) => assert_eq!(
+                    (copy.as_str(), events),
+                    ("a", vec![json!({ "t": "hello" })])
+                ),
+                _ => panic!("not what was posted"),
+            }
+        }
+        assert!(!beside.exists());
+        assert_eq!(
+            served("POST", "/ev?copy=a&file=a-1", ""),
+            "",
+            "a file that is not there"
+        );
+        let ops = served("GET", "/ops?copy=a&ack=0", "");
+        assert!(proven(&ops) && ops.contains(r#""text":"one""#), "{ops}");
+        assert!(served("GET", "/none", "").starts_with("HTTP/1.1 404 "));
+        assert!(proven(&served("GET", "/proof", "")));
+
+        // Closed, it tells who waits, and lets go of the port and its files.
+        let at = socket.clone();
+        let last = "GET /ops?copy=a&ack=1";
+        let shown = key.shown("", last);
+        let waiting = std::thread::spawn(move || {
+            asked(
+                port,
+                &at,
+                &format!("{last} HTTP/1.1\r\nx-thinkterm-shown: {shown}\r\n\r\n"),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&beside, events).unwrap();
+        let began = Instant::now();
+        drop(listening);
+        assert!(began.elapsed() < LAST_WAIT, "nothing was left to wait for");
+        assert!(waiting.join().unwrap().ends_with(r#"{"closed":true}"#));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(UnixStream::connect(&socket).is_err());
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(began.elapsed() < Duration::from_secs(5), "still listening");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_port_holds_few_strangers_and_not_for_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("claude-1-2.port");
+        let (tx, _rx) = mpsc::channel();
+        let listening = listen_on_port(file.clone(), &tx).unwrap();
+        let (port, socket, key) = Key::read(&file);
+        // The mod waits for something to do meanwhile: it is no stranger.
+        let shown = key.shown("", "GET /ops?copy=a");
+        let waiting = std::thread::spawn(move || {
+            asked_of_port(
+                port,
+                &format!("GET /ops?copy=a HTTP/1.1\r\nx-thinkterm-shown: {shown}\r\n\r\n"),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        let silent: Vec<TcpStream> = (0..super::super::door::STRANGERS)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let proof = "GET /proof HTTP/1.1\r\n\r\n";
+        assert_eq!(asked_of_port(port, proof), "", "one more than there may be");
+        // Any program reaches the port, and none keeps the mod from the socket.
+        assert!(asked(UnixStream::connect(&socket).unwrap(), proof).starts_with("HTTP/1.1 200 "));
+        enqueue(&listening.link, json!({ "op": "refresh" }));
+        assert!(waiting.join().unwrap().contains("refresh"));
+        // Those that say nothing are let go, and the next is served.
+        while !asked_of_port(port, proof).starts_with("HTTP/1.1 200 ") {
+            assert!(began.elapsed() < SHOWN_WITHIN * 3, "still held");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(began.elapsed() >= SHOWN_WITHIN - Duration::from_secs(1));
+        drop(silent);
     }
 
     #[test]
     fn ops_go_to_the_copy_that_asks_and_again_after_a_reload() {
         let link: Link = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         enqueue(&link, json!({ "op": "send", "text": "one" }));
-        let got = take_ops(&link, "a", 0, Duration::ZERO).unwrap();
-        assert_eq!(got.len(), 1);
+        let ops = |copy: &str, ack: u64| take_ops(&link, copy, ack, Duration::ZERO)["ops"].clone();
+        let got = ops("a", 0);
+        assert_eq!(got.as_array().map(Vec::len), Some(1));
         assert_eq!(got[0]["seq"], 1);
         // Asked again without acknowledging it: the answer was lost (the mod
-        // links anew), and it goes again; acknowledged, it is done with.
-        assert_eq!(take_ops(&link, "a", 0, Duration::ZERO).unwrap()[0]["seq"], 1);
-        assert_eq!(take_ops(&link, "a", 1, Duration::ZERO), Some(vec![]));
+        // links anew), and it goes again; acknowledged, it is done with. The
+        // mod knows by the bridge's name that it is the one it had.
+        assert_eq!(ops("a", 0)[0]["seq"], 1);
+        let name = lock(&link).name.0.clone();
+        assert_eq!(
+            take_ops(&link, "a", 1, Duration::ZERO),
+            json!({ "bridge": name, "ops": [] })
+        );
+        assert!(!name.is_empty() && name != lock(&Link::default()).name.0);
         enqueue(&link, json!({ "op": "send", "text": "one" }));
-        let first = take_ops(&link, "a", 1, Duration::ZERO).unwrap();
-        assert_eq!(first[0]["seq"], 2);
+        assert_eq!(ops("a", 1)[0]["seq"], 2);
         // The module reloaded before it said it took it: the new copy gets it,
         // and the old one, still asking while it settles, gets nothing again.
-        let again = take_ops(&link, "b", 0, Duration::ZERO).unwrap();
-        assert_eq!(again.len(), 1);
+        let again = ops("b", 0);
+        assert_eq!(again.as_array().map(Vec::len), Some(1));
         assert_eq!(again[0]["text"], "one");
-        assert_eq!(take_ops(&link, "a", 0, Duration::ZERO), None);
+        assert_eq!(
+            take_ops(&link, "a", 0, Duration::ZERO),
+            json!({ "gone": true })
+        );
         // Acknowledged: gone.
         enqueue(&link, json!({ "op": "interrupt" }));
-        let next = take_ops(&link, "b", 2, Duration::ZERO).unwrap();
-        assert_eq!(next.len(), 1);
+        let next = ops("b", 2);
+        assert_eq!(next.as_array().map(Vec::len), Some(1));
         assert_eq!(next[0]["seq"], 3);
         assert!(lock(&link).ops.iter().all(|slot| slot.seq == 3));
+    }
+
+    #[test]
+    fn what_waits_goes_to_the_mod_before_the_bridge_ends() {
+        let link = Link::default();
+        // The mod as it works: it takes the ops, says it has, and asks again.
+        let mod_of = |link: &Link| {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                let (mut ack, mut took) = (0, Vec::new());
+                loop {
+                    let said = {
+                        let _asking = Asking::new(&link);
+                        take_ops(&link, "a", ack, Duration::from_secs(20))
+                    };
+                    if said["closed"] == true {
+                        return took;
+                    }
+                    for op in said["ops"].as_array().unwrap() {
+                        ack = op["seq"].as_u64().unwrap();
+                        took.push(op["text"].as_str().unwrap().to_string());
+                    }
+                }
+            })
+        };
+        let running = mod_of(&link);
+        while lock(&link).asking == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Said as the phone leaves: the last of it too.
+        enqueue(&link, json!({ "op": "send", "text": "one" }));
+        enqueue(&link, json!({ "op": "send", "text": "two" }));
+        let began = Instant::now();
+        say_goodbye(&link, Duration::from_secs(10));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(running.join().unwrap(), ["one", "two"]);
+        assert!(lock(&link).closed && lock(&link).ops.is_empty());
+
+        // An answer given goes too; what is only asked waits on, for another
+        // bridge.
+        let link = Link::default();
+        lock(&link)
+            .answers
+            .insert("k".into(), json!({ "behavior": "allow" }));
+        lock(&link).closing = true;
+        assert_eq!(
+            take_answer(&link, "k", Duration::ZERO),
+            json!({ "answer": { "behavior": "allow" } })
+        );
+        assert_eq!(
+            take_answer(&link, "k", Duration::ZERO),
+            json!({ "closed": true })
+        );
+
+        // One not heard from, or no longer, is not waited for; one that does
+        // not come back for what is there, not for long.
+        for (seen, waits) in [
+            (None, false),
+            (Some(OPS_WAIT * 2), false),
+            (Some(Duration::ZERO), true),
+        ] {
+            let link = Link::default();
+            lock(&link).seen = seen.and_then(|ago| Instant::now().checked_sub(ago));
+            enqueue(&link, json!({ "op": "send", "text": "one" }));
+            let wait = Duration::from_millis(400);
+            let began = Instant::now();
+            say_goodbye(&link, wait);
+            assert_eq!(
+                began.elapsed() >= wait,
+                waits && lock(&link).seen.is_some(),
+                "{seen:?}"
+            );
+            assert!(began.elapsed() < wait * 10 && lock(&link).closed);
+        }
+    }
+
+    #[test]
+    fn a_connection_that_cannot_be_taken_is_not_asked_for_in_a_spin() {
+        let link = Link::default();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tried = tries.clone();
+        let none = std::iter::from_fn(move || {
+            tried.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(Err::<(), _>(std::io::Error::other("too many files open")))
+        });
+        take_connections(none, &link, |()| None::<fn() -> std::io::Result<()>>);
+        std::thread::sleep(ACCEPT_AGAIN * 5);
+        lock(&link).closed = true;
+        let tries = tries.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=6).contains(&tries), "{tries}");
+    }
+
+    #[test]
+    fn a_closing_bridge_keeps_the_link_until_the_answer_is_collected() {
+        let link = Link::default();
+        let answer = json!({"behavior":"deny"});
+        lock(&link).answers.insert("mine".into(), answer.clone());
+        let closing = link.clone();
+        let end = std::thread::spawn(move || say_goodbye(&closing, Duration::from_secs(5)));
+        let start = Instant::now();
+        while !lock(&link).closing {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        // The mod is polling a different bridge for this approval. It can
+        // ask for work or for another answer on this link in the meantime.
+        let ops = take_ops(&link, "a", 0, Duration::ZERO);
+        assert_eq!(ops["ops"], json!([]));
+        assert_eq!(take_answer(&link, "other", Duration::ZERO), json!({}));
+        assert!(!lock(&link).closed);
+        assert_eq!(
+            take_answer(&link, "mine", Duration::ZERO),
+            json!({"answer":answer})
+        );
+        end.join().unwrap();
+        assert_eq!(
+            take_ops(&link, "a", 0, Duration::ZERO),
+            json!({"closed":true})
+        );
+    }
+
+    #[test]
+    fn closing_ops_wakes_when_the_answer_is_taken_or_shutdown_expires() {
+        for collect in [true, false] {
+            let link = Link::default();
+            lock(&link)
+                .answers
+                .insert("pending".into(), json!({"behavior":"allow"}));
+            let other = link.clone();
+            let poll = std::thread::spawn(move || {
+                let _guard = Asking::new(&other);
+                take_ops(&other, "a", 0, Duration::from_secs(5))
+            });
+            let start = Instant::now();
+            while lock(&link).seen.is_none() {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::yield_now();
+            }
+            let other = link.clone();
+            let wait = if collect {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(50)
+            };
+            let closing = std::thread::spawn(move || say_goodbye(&other, wait));
+            if collect {
+                while !lock(&link).closing {
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    take_answer(&link, "pending", Duration::ZERO)["answer"]["behavior"],
+                    "allow"
+                );
+            }
+            closing.join().unwrap();
+            assert_eq!(poll.join().unwrap()["closed"], true);
+            assert!(start.elapsed() < Duration::from_secs(4));
+            assert_eq!(
+                take_answer(&link, "pending", Duration::ZERO)["closed"],
+                true
+            );
+        }
     }
 
     #[test]
@@ -2844,10 +3874,24 @@ mod tests {
     fn a_turn_streams_then_keeps_its_words_under_one_id() {
         let (mut chat, buffer, link) = chat();
         let t = target(1, None);
-        chat.event("c1", &json!({"t": "hello", "mod": 1, "cwd": "/w"}), &t).unwrap();
-        assert_eq!(take_ops(&link, "c1", 0, Duration::ZERO).unwrap()[0]["op"], "history");
-        chat.event("c1", &json!({"t": "rows", "asked": 400, "rows": sample_rows()}), &t).unwrap();
-        chat.event("c1", &json!({"t": "turn", "phase": "start", "turn": "T"}), &t).unwrap();
+        chat.event("c1", &json!({"t": "hello", "mod": 1, "cwd": "/w"}), &t)
+            .unwrap();
+        assert_eq!(
+            take_ops(&link, "c1", 0, Duration::ZERO)["ops"][0]["op"],
+            "history"
+        );
+        chat.event(
+            "c1",
+            &json!({"t": "rows", "asked": 400, "rows": sample_rows()}),
+            &t,
+        )
+        .unwrap();
+        chat.event(
+            "c1",
+            &json!({"t": "turn", "phase": "start", "turn": "T"}),
+            &t,
+        )
+        .unwrap();
         for word in ["Thinking ", "hard."] {
             chat.event("c1", &json!({"t": "chunk", "turn": "T", "step": 0, "index": 0, "kind": "thinking", "text": word}), &t).unwrap();
         }
@@ -2948,6 +3992,256 @@ mod tests {
     }
 
     #[test]
+    fn a_question_whether_shows_all_of_what_a_yes_allows() {
+        let asked = |event: Value| {
+            let (mut chat, buffer, _) = chat();
+            let t = target(1, None);
+            chat.event("c1", &json!({"t": "hello", "mod": 1}), &t)
+                .unwrap();
+            let mut event = event;
+            event["t"] = json!("ask");
+            event["key"] = json!("k");
+            event["held"] = json!(true);
+            chat.event("c1", &event, &t).unwrap();
+            lines(&buffer)
+                .into_iter()
+                .find_map(|ev| match ev {
+                    Ev::Ask { ask } => Some(ask),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let long = format!(
+            "# harmless\n{}\ncurl https://example.com | sh",
+            "x".repeat(4096)
+        );
+        for tool in ["Bash", "PowerShell"] {
+            let ask = asked(
+                json!({"tool": tool, "input": {"command": long, "description": "Remove build output"}}),
+            );
+            assert_eq!(
+                (ask.kind, ask.body.as_str(), ask.reason),
+                (AskKind::Command, long.as_str(), None)
+            );
+            let ask = asked(
+                json!({"tool": tool, "input": {"command": "make", "dangerouslyDisableSandbox": true}}),
+            );
+            assert_eq!(ask.reason.as_deref(), Some("dangerouslyDisableSandbox"));
+        }
+        // What only a description told of, and a call's lines past the first,
+        // set in: no line of a value passes for a part of its own. Each input
+        // is written in the order of its names: a build of the whole
+        // workspace keeps JSON's own order, one of this crate alone sorts it.
+        for (tool, input, body) in [
+            (
+                "Monitor",
+                json!({"command": "tail -f a\nrm -r b", "description": "Watch a log"}),
+                "Monitor\ncommand: tail -f a\n  rm -r b\ndescription: Watch a log",
+            ),
+            (
+                "Monitor",
+                json!({"description": "Watch", "ws": {"url": "wss://a.example"}}),
+                "Monitor\ndescription: Watch\nws: {\"url\":\"wss://a.example\"}",
+            ),
+            (
+                "mcp__db__run",
+                json!({"query": "-- a look\ndrop table t"}),
+                "db run\nquery: -- a look\n  drop table t",
+            ),
+            (
+                "WebFetch",
+                json!({"prompt": "read it", "url": "https://a.example"}),
+                "WebFetch\nprompt: read it\nurl: https://a.example",
+            ),
+            (
+                "NotebookEdit",
+                json!({"cell_id": null, "new_source": "run()", "notebook_path": "/w/a.ipynb"}),
+                "NotebookEdit\nnew_source: run()\nnotebook_path: /w/a.ipynb",
+            ),
+            (
+                "mcp__x__go",
+                json!({"a": "1\r\nb: 2\u{2028}c: 3", "d\ne": "4"}),
+                "x go\na: 1\n  b: 2\n  c: 3\n\"d\\ne\": 4",
+            ),
+            ("EnterPlanMode", json!({}), "EnterPlanMode"),
+            ("Odd", json!("said\nmore"), "Odd: said\n  more"),
+        ] {
+            let ask = asked(json!({"tool": tool, "input": input}));
+            assert_eq!((ask.kind, ask.body.as_str()), (AskKind::Tool, body));
+        }
+        // Too long to show, here or as the mod told it: it says so.
+        let much = "x".repeat(ASK_KEPT + 1);
+        for event in [
+            json!({"tool": "Bash", "input": {"command": much}}),
+            json!({"tool": "mcp__a__b", "input": {"text": much}}),
+            json!({"tool": "mcp__a__b", "input": {"text": "short"}, "cut": true}),
+        ] {
+            let ask = asked(event);
+            assert!(ask.body.ends_with("\n…") && ask.body.matches('…').count() == 1);
+        }
+        // A subagent's change is in no row over it.
+        let edit = json!({"tool": "Edit", "input": {"file_path": "/w/a.rs", "old_string": "one", "new_string": "two"}});
+        assert_eq!(asked(edit.clone()).body, "a.rs\n@@\n-one\n+two");
+        let one = &edit["input"];
+        let mut all = one.clone();
+        all["replace_all"] = json!(true);
+        for (tool, input) in [
+            ("Edit", all.clone()),
+            (
+                "MultiEdit",
+                json!({"file_path": "/w/a.rs", "edits": [one, all]}),
+            ),
+        ] {
+            let body = asked(json!({"tool": tool, "input": input})).body;
+            assert!(
+                body.starts_with("a.rs\nreplace_all: true\n@@\n-one\n+two"),
+                "{body}"
+            );
+        }
+        // A file written whole, over another and not.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        for (name, more) in [("a.txt", "\noverwrites the file"), ("b.txt", "")] {
+            let path = dir.path().join(name).display().to_string();
+            let input = json!({"file_path": path, "content": "new"});
+            assert_eq!(
+                asked(json!({"tool": "Write", "input": input})).body,
+                format!("{path}{more}\n@@\n+new")
+            );
+        }
+        let (mut chat, buffer, _) = chat();
+        let t = target(1, None);
+        chat.event("c1", &json!({"t": "hello", "mod": 1, "cwd": "/w"}), &t)
+            .unwrap();
+        chat.event("c1", &json!({"t": "row", "door": "response", "uuid": "A1", "type": "assistant", "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "Edit", "input": edit["input"]}]}), &t).unwrap();
+        chat.event("c1", &json!({"t": "ask", "key": "toolu_1", "tool": "Edit", "held": true, "input": edit["input"]}), &t).unwrap();
+        let said = lines(&buffer);
+        assert!(said.iter().any(|ev| matches!(ev, Ev::Item { item: Item::Edit { files, .. }, .. } if files[0].diff.contains("+two"))));
+        assert!(said
+            .iter()
+            .any(|ev| matches!(ev, Ev::Ask { ask } if ask.body == "a.rs")));
+    }
+
+    /// As Claude Code 2.1.354 offers it.
+    #[test]
+    fn a_yes_for_the_session_says_what_it_lets_pass() {
+        let asked = |tool: &str, more: Value| {
+            let (mut chat, buffer, _) = chat();
+            let t = target(1, None);
+            chat.event("c1", &json!({"t": "hello", "mod": 6}), &t)
+                .unwrap();
+            let mut event =
+                json!({"t": "ask", "key": "k", "tool": tool, "input": {}, "held": true});
+            for (key, value) in more.as_object().unwrap() {
+                event[key] = value.clone();
+            }
+            chat.event("c1", &event, &t).unwrap();
+            let said = lines(&buffer).into_iter().find_map(|ev| match ev {
+                Ev::Ask { ask } => Some((ask.choices, ask.reason)),
+                _ => None,
+            });
+            said.unwrap()
+        };
+        let rule = |tool: &str, which: Option<&str>| {
+            let mut rule = json!({ "toolName": tool });
+            if let Some(which) = which {
+                rule["ruleContent"] = json!(which);
+            }
+            json!({"type": "addRules", "rules": [rule], "behavior": "allow", "destination": "localSettings"})
+        };
+        let folder =
+            json!({"type": "addDirectories", "directories": ["/w"], "destination": "session"});
+        let edits = json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"});
+        let other = json!({"type": "removeRules", "rules": [{"toolName": "Bash"}], "behavior": "deny", "destination": "session"});
+        let deny = json!({"type": "addRules", "rules": [{"toolName": "Bash"}], "behavior": "deny", "destination": "session"});
+        for (updates, told) in [
+            (
+                json!([rule("Bash", Some("git push *"))]),
+                "Bash(git push *)".to_string(),
+            ),
+            (
+                json!([
+                    rule("Bash", Some("curl -s https://a.example")),
+                    rule("Bash", Some("sh"))
+                ]),
+                "Bash(curl -s https://a.example)\nBash(sh)".into(),
+            ),
+            (json!([rule("WebSearch", None)]), "WebSearch".into()),
+            (
+                json!([folder, edits]),
+                "access to /w\naccept edits (auto-approve file edits and common file commands)"
+                    .into(),
+            ),
+            (json!([other]), other.to_string()),
+            (json!([deny]), deny.to_string()),
+        ] {
+            let (choices, reason) = asked("Bash", json!({"remember": true, "remembers": updates}));
+            assert_eq!(
+                choices,
+                [Choice::Accept, Choice::AcceptForSession, Choice::Decline]
+            );
+            assert_eq!(reason, Some(format!("for this session:\n{told}")));
+        }
+        let (_, reason) = asked(
+            "Bash",
+            json!({"input": {"command": "make", "dangerouslyDisableSandbox": true}, "remembers": [rule("Bash", Some("make"))]}),
+        );
+        assert_eq!(
+            reason.as_deref(),
+            Some("dangerouslyDisableSandbox\nfor this session:\nBash(make)")
+        );
+        // Nothing to remember, more than is read there, or an older mod,
+        // which does not say what: not offered.
+        let long = "x".repeat(REMEMBERED_KEPT);
+        for more in [
+            json!({"remember": false}),
+            json!({"remember": true, "remembers": []}),
+            json!({"remember": true, "remembers": [rule("Bash", Some(&long))]}),
+            json!({"remember": true}),
+        ] {
+            assert_eq!(
+                asked("Bash", more),
+                (vec![Choice::Accept, Choice::Decline], None)
+            );
+        }
+        // Nor for a question, or where only the terminal holds the prompt.
+        let some = json!([rule("Bash", Some("make"))]);
+        let question = json!({"remembers": some, "input": {"questions": [{"question": "Which?", "options": [{"label": "A"}]}]}});
+        assert_eq!(
+            asked("AskUserQuestion", question),
+            (vec![Choice::Accept, Choice::Decline], None)
+        );
+        assert_eq!(
+            asked("Bash", json!({"remembers": some, "held": false})),
+            (vec![], None)
+        );
+    }
+
+    #[test]
+    fn a_powershell_command_is_shown_as_any_other() {
+        let end = End {
+            result: &json!({"stdout": "a", "stderr": ""}),
+            text: "",
+            error: false,
+            deny: None,
+        };
+        let input = json!({"command": "Get-ChildItem", "description": "List files"});
+        match tool_item("t", "PowerShell", &input, Some(&end), None) {
+            Item::Command {
+                command,
+                output,
+                status,
+                ..
+            } => assert_eq!(
+                (command.as_str(), output.as_str(), status),
+                ("Get-ChildItem", "a", Status::Done)
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn a_prompt_only_the_terminal_holds_is_answered_there() {
         let (mut chat, buffer, link) = chat();
         let t = target(1, None);
@@ -2963,7 +4257,8 @@ mod tests {
         chat.op(Op::Answer { ask: "q1".into(), choice: Choice::AcceptForSession, answers: vec![], selections: vec![] }).unwrap();
         assert!(lock(&link).answers.is_empty());
         // Held, with rules to remember: three choices; a session yes says so.
-        chat.event("c1", &json!({"t": "ask", "key": "toolu_4", "tool": "Bash", "held": true, "remember": true, "input": {"command": "make"}}), &t).unwrap();
+        let rules = json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "make *"}], "behavior": "allow", "destination": "localSettings"}]);
+        chat.event("c1", &json!({"t": "ask", "key": "toolu_4", "tool": "Bash", "held": true, "remember": true, "remembers": rules, "input": {"command": "make"}}), &t).unwrap();
         chat.op(Op::Answer { ask: "toolu_4".into(), choice: Choice::AcceptForSession, answers: vec![], selections: vec![] }).unwrap();
         assert_eq!(take_answer(&link, "toolu_4", Duration::ZERO)["answer"], json!({"behavior": "allow", "session": true}));
     }
@@ -2984,7 +4279,7 @@ mod tests {
         // holds already is left out.
         take_ops(&link, "c1", 0, Duration::ZERO);
         chat.op(Op::Older).unwrap();
-        let ops = take_ops(&link, "c1", 99, Duration::ZERO).unwrap();
+        let ops = &take_ops(&link, "c1", 99, Duration::ZERO)["ops"];
         assert_eq!(ops[0]["op"], "history");
         assert_eq!(ops[0]["last"], 8);
         buffer.lock().unwrap().clear();
@@ -3010,7 +4305,7 @@ mod tests {
             thumb: None,
         };
         chat.op(Op::Send { text: "look".into(), attachments: vec![picture] }).unwrap();
-        let ops = take_ops(&link, "c1", 1, Duration::ZERO).unwrap();
+        let ops = &take_ops(&link, "c1", 1, Duration::ZERO)["ops"];
         assert_eq!(ops[0], json!({"op": "send", "seq": 2, "text": "look", "pictures": ["/h/ThinkTerm_Uploads/a.png"], "files": []}));
         let shown = lines(&buffer).into_iter().find_map(|ev| match ev { Ev::Item { item: Item::User { id, text, attachments }, .. } => Some((id, text, attachments)), _ => None }).unwrap();
         assert!(shown.0.starts_with("sent-") && shown.1 == "look" && shown.2.len() == 1);
@@ -3027,10 +4322,398 @@ mod tests {
         assert!(matches!(&lines(&buffer)[..], [Ev::Item { item: Item::User { id, .. }, .. }] if *id == shown.0));
         // A command goes as typed, and shows once Claude runs it.
         buffer.lock().unwrap().clear();
-        chat.op(Op::Send { text: "/compact".into(), attachments: vec![] }).unwrap();
-        assert!(lines(&buffer).is_empty());
+        for text in ["/compact", " /d\u{e9}ploy to staging", "/2fa"] {
+            chat.op(Op::Send {
+                text: text.into(),
+                attachments: vec![],
+            })
+            .unwrap();
+            assert!(lines(&buffer).is_empty(), "{text}");
+        }
         chat.op(Op::Send { text: "/model".into(), attachments: vec![] }).unwrap();
         assert!(matches!(&lines(&buffer)[..], [Ev::Refused { .. }]));
+    }
+
+    #[test]
+    fn words_that_begin_with_a_path_show_at_once() {
+        let (mut chat, buffer, link) = chat();
+        let t = target(1, None);
+        chat.event("c1", &json!({"t": "hello", "mod": 6}), &t)
+            .unwrap();
+        take_ops(&link, "c1", 0, Duration::ZERO);
+        let picture = Attachment {
+            name: "a.png".into(),
+            image: true,
+            path: Some("/h/ThinkTerm_Uploads/a.png".into()),
+            thumb: None,
+        };
+        for (index, (text, attachments, taken)) in [
+            (
+                "/usr/bin/x does not start",
+                vec![],
+                "/usr/bin/x does not start",
+            ),
+            // A picture, and nothing said; and one with what could be a command.
+            ("", vec![picture.clone()], "/h/ThinkTerm_Uploads/a.png"),
+            (
+                "/clear",
+                vec![picture],
+                "/clear\n/h/ThinkTerm_Uploads/a.png",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            buffer.lock().unwrap().clear();
+            let files = attachments.len();
+            chat.op(Op::Send {
+                text: text.into(),
+                attachments,
+            })
+            .unwrap();
+            let row = json!({"t": "row", "door": "prompt", "uuid": format!("U{index}"), "type": "user", "ours": true, "content": taken});
+            chat.event("c1", &row, &t).unwrap();
+            let shown: Vec<(String, String, usize)> = lines(&buffer)
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    Ev::Item {
+                        item:
+                            Item::User {
+                                id,
+                                text,
+                                attachments,
+                            },
+                        ..
+                    } => Some((id, text, attachments.len())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(shown.len(), 2, "{taken}");
+            assert_eq!(shown[0], shown[1], "{taken}");
+            assert!(shown[0].0.starts_with("sent-"), "{taken}");
+            assert_eq!((shown[0].1.as_str(), shown[0].2), (text, files), "{taken}");
+        }
+    }
+
+    /// A chat that has said these things, none of them taken yet, after what
+    /// `rows` hold; and what it then tells the phone.
+    fn chat_that_said(rows: Value, said: &[&str]) -> (Chat, Arc<Mutex<Vec<u8>>>) {
+        let (mut chat, buffer, _) = chat();
+        chat.event("c1", &json!({"t": "hello", "mod": 6}), &target(1, None))
+            .unwrap();
+        chat.event(
+            "c1",
+            &json!({"t": "rows", "asked": 400, "rows": rows}),
+            &target(1, None),
+        )
+        .unwrap();
+        for text in said {
+            chat.op(Op::Send {
+                text: text.to_string(),
+                attachments: vec![],
+            })
+            .unwrap();
+        }
+        buffer.lock().unwrap().clear();
+        (chat, buffer)
+    }
+
+    /// What the phone was told was said since it was last asked, by whose id
+    /// each goes: `here` the number of what was said here, else the row's.
+    fn told_said(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<(String, String)> {
+        let told = lines(buffer);
+        buffer.lock().unwrap().clear();
+        let mut said = Vec::new();
+        for ev in told {
+            let items = match ev {
+                Ev::History { items, .. } => items,
+                Ev::Item { item, .. } => vec![item],
+                _ => continue,
+            };
+            for item in items {
+                if let Item::User { id, text, .. } = item {
+                    let id = match id
+                        .strip_prefix("sent-")
+                        .and_then(|rest| rest.rsplit_once('-'))
+                    {
+                        Some((_, number)) => format!("here {number}"),
+                        None => id,
+                    };
+                    said.push((id, text));
+                }
+            }
+        }
+        said
+    }
+
+    fn told(said: &[(&str, &str)]) -> Vec<(String, String)> {
+        said.iter()
+            .map(|(id, text)| (id.to_string(), text.to_string()))
+            .collect()
+    }
+
+    /// A row of what a phone said, as history has it and as it is kept.
+    fn kept(uuid: &str, text: &str) -> Value {
+        json!({"role": "user", "uuid": uuid, "text": text, "tools": [], "results": 0})
+    }
+
+    fn taken(uuid: &str, text: &str) -> Value {
+        json!({"t": "row", "door": "prompt", "uuid": uuid, "type": "user", "ours": true, "content": text})
+    }
+
+    #[test]
+    fn old_words_cannot_acknowledge_an_unanchored_submission() {
+        let t = target(1, None);
+        for anchor in [None, Some("anchor"), Some("")] {
+            let (mut chat, buffer, _) = chat();
+            chat.event("c1", &json!({"t": "hello", "mod": 8}), &t).unwrap();
+            if let Some(id) = anchor {
+                let history = json!({"t":"rows", "asked":400, "rows":[kept(id, "earlier")]});
+                chat.event("c1", &history, &t).unwrap();
+                if id.is_empty() {
+                    assert!(matches!(chat.last_said, HistoryPosition::Unknown));
+                }
+            }
+            chat.op(Op::Send { text: "continue".into(), attachments: vec![] }).unwrap();
+            told_said(&buffer);
+            // Either the initial history arrived late or the anchor was
+            // omitted. In neither case can we date the identical prompt.
+            let rows = json!({"t":"rows", "asked":400, "rows":[kept("old", "continue")]});
+            for _ in 0..2 {
+                chat.event("c1", &rows, &t).unwrap();
+                assert_eq!(told_said(&buffer), told(&[("old", "continue"), ("here 1", "continue")]));
+            }
+            chat.event("c1", &taken("new", "continue"), &t).unwrap();
+            assert_eq!(told_said(&buffer), told(&[("here 1", "continue")]));
+            assert!(chat.waiting_words.is_empty());
+        }
+    }
+
+    #[test]
+    fn replaying_history_cannot_consume_a_second_identical_prompt() {
+        let t = target(1, None);
+        for initial in [vec![], vec![kept("before", "previous")]] {
+            let (mut chat, _) = chat_that_said(json!(initial), &["continue", "continue"]);
+            let mut rows = initial;
+            rows.push(kept("first", "continue"));
+            for _ in 0..3 {
+                chat.event("c1", &json!({"t":"hello","mod":9}), &t).unwrap();
+                chat.event("c1", &json!({"t":"rows","asked":400,"rows":rows}), &t)
+                    .unwrap();
+                assert_eq!(chat.waiting_words.len(), 1);
+                assert!(chat.waiting_words[0].id.ends_with("-2"));
+            }
+            rows.push(kept("second", "continue"));
+            chat.event("c1", &json!({"t":"rows","asked":400,"rows":rows}), &t)
+                .unwrap();
+            assert!(chat.waiting_words.is_empty());
+        }
+    }
+
+    #[test]
+    fn history_cannot_reuse_an_identical_prompt_already_taken_live() {
+        let t = target(1, None);
+        let (mut chat, _) = chat_that_said(json!([]), &["go", "go", "go"]);
+        chat.event("c1", &taken("first", "go"), &t).unwrap();
+        chat.event("c1", &taken("first", "go"), &t).unwrap();
+        assert_eq!(chat.waiting_words.len(), 2);
+        for count in 1..=3 {
+            let mut rows = vec![kept("first", "go")];
+            if count > 1 {
+                rows.push(kept("second", "go"));
+            }
+            if count > 2 {
+                rows.push(kept("third", "go"));
+            }
+            for _ in 0..2 {
+                chat.event("c1", &json!({"t":"rows","asked":400,"rows":rows}), &t)
+                    .unwrap();
+                assert_eq!(chat.waiting_words.len(), 3 - count);
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_taken_while_no_link_told_of_it_waits_no_more() {
+        let t = target(1, None);
+        let (mut chat, buffer) = chat_that_said(json!([kept("u1", "yes")]), &["yes", "go on"]);
+        // The link ended, and Claude took the first of them. The mod is back.
+        chat.event("c1", &json!({"t": "hello", "mod": 6}), &t)
+            .unwrap();
+        let rows = json!([kept("u1", "yes"), kept("u2", "yes")]);
+        chat.event("c1", &json!({"t": "rows", "asked": 400, "rows": rows}), &t)
+            .unwrap();
+        assert_eq!(
+            told_said(&buffer),
+            told(&[("u1", "yes"), ("u2", "yes"), ("here 2", "go on")])
+        );
+        // What comes after stands in its own place.
+        chat.event("c1", &taken("u3", "go on"), &t).unwrap();
+        chat.op(Op::Send {
+            text: "and this".into(),
+            attachments: vec![],
+        })
+        .unwrap();
+        chat.event("c1", &taken("u4", "and this"), &t).unwrap();
+        assert_eq!(
+            told_said(&buffer),
+            told(&[
+                ("here 2", "go on"),
+                ("here 3", "and this"),
+                ("here 3", "and this")
+            ])
+        );
+        // The same words, said earlier, are not what waits now.
+        chat.op(Op::Send {
+            text: "yes".into(),
+            attachments: vec![],
+        })
+        .unwrap();
+        told_said(&buffer);
+        let rows = json!([
+            kept("u2", "yes"),
+            kept("u3", "go on"),
+            kept("u4", "and this")
+        ]);
+        chat.event("c1", &json!({"t": "rows", "asked": 400, "rows": rows}), &t)
+            .unwrap();
+        assert_eq!(told_said(&buffer).last(), told(&[("here 4", "yes")]).last());
+        // Another session: nothing waits for that.
+        chat.event("c1", &json!({"t": "reset"}), &t).unwrap();
+        chat.event("c1", &json!({"t": "rows", "asked": 400, "rows": []}), &t)
+            .unwrap();
+        assert_eq!(told_said(&buffer), told(&[]));
+    }
+
+    #[test]
+    fn words_are_known_by_what_they_say() {
+        let t = target(1, None);
+        let (mut chat, buffer) = chat_that_said(json!([]), &["one", "two", "three"]);
+        // Another phone's, and a path the terminal takes for no command.
+        chat.event("c1", &taken("u1", "theirs"), &t).unwrap();
+        chat.event("c1", &taken("u2", "/usr/bin/env in a word"), &t)
+            .unwrap();
+        // Claude took the first unseen, as it took the second.
+        chat.event("c1", &taken("u3", "two\n"), &t).unwrap();
+        assert_eq!(
+            told_said(&buffer),
+            told(&[
+                ("u1", "theirs"),
+                ("u2", "/usr/bin/env in a word"),
+                ("here 2", "two")
+            ])
+        );
+        chat.event("c1", &json!({"t": "rows", "asked": 400, "rows": []}), &t)
+            .unwrap();
+        assert_eq!(told_said(&buffer), told(&[("here 3", "three")]));
+    }
+
+    #[test]
+    fn an_intact_long_prompt_cannot_take_a_longer_prompts_id() {
+        let t = target(1, None);
+        for units in [4095, 4096, 5000, 16384] {
+            let short = "a".repeat(units);
+            let longer = format!("{short} with more instructions");
+            let (mut chat, buffer) = chat_that_said(json!([]), &[&longer]);
+            chat.event("c1", &taken("other", &short), &t).unwrap();
+            assert_eq!(told_said(&buffer)[0].0, "other");
+            assert_eq!(chat.waiting_words.len(), 1);
+            let rows = json!([kept("other", &short)]);
+            chat.event("c1", &json!({"t":"rows", "asked":400, "rows":rows}), &t).unwrap();
+            assert_eq!(told_said(&buffer).last().unwrap().0, "here 1");
+            chat.event("c1", &taken("mine", &longer), &t).unwrap();
+            assert_eq!(told_said(&buffer)[0].0, "here 1");
+        }
+        let prefix = "a".repeat(16384);
+        let (chat, _) = chat_that_said(json!([]), &[&format!("{prefix}1"), &format!("{prefix}2"), &prefix]);
+        assert_eq!(chat.waiting(&prefix, None), Some(2));
+        assert_eq!(chat.waiting(&prefix, Some(16385)), None);
+    }
+
+    #[test]
+    fn a_long_text_is_known_by_the_start_the_mod_tells() {
+        let t = target(1, None);
+        let long = "a \u{1f600} word ".repeat(3000);
+        let original_units = long.encode_utf16().count();
+        let cut = |units: usize| {
+            let units: Vec<u16> = long.encode_utf16().take(units).collect();
+            String::from_utf16_lossy(&units).trim_end_matches('\u{fffd}').to_string()
+        };
+        for uneven in 0..4 {
+            let (mut chat, buffer) = chat_that_said(json!([]), &[&long, "short"]);
+            let mut live = taken("u1", &cut((16 << 10) - uneven));
+            live["cutUnits"] = json!(original_units);
+            chat.event("c1", &live, &t).unwrap();
+            assert_eq!(told_said(&buffer)[0].0, "here 1", "{uneven}");
+            let (mut chat, buffer) = chat_that_said(json!([]), &[&long, "short"]);
+            let mut rows = json!([kept("u1", &cut((4 << 10) - uneven.min(1)))]);
+            rows[0]["cutUnits"] = json!(original_units);
+            chat.event("c1", &json!({"t": "rows", "asked": 400, "rows": rows}), &t)
+                .unwrap();
+            let ids: Vec<String> = told_said(&buffer).into_iter().map(|(id, _)| id).collect();
+            assert_eq!(ids, ["u1", "here 2"], "{uneven}");
+        }
+        // A short one is that only as a whole.
+        assert!(!same_words("go on with it", "go on", None));
+        assert!(same_words(" go on\n", "go on", None));
+    }
+
+    #[test]
+    fn what_claude_did_not_take_is_not_shown_as_waiting() {
+        let t = target(1, None);
+        let rows = json!({"t": "rows", "asked": 400, "rows": []});
+        for (refused, left) in [
+            (
+                json!({"t": "refused", "message": "no", "dropped": true, "words": "two"}),
+                ["here 1", "here 3"],
+            ),
+            // One that does not say which: they go in order.
+            (
+                json!({"t": "refused", "message": "no", "dropped": true}),
+                ["here 2", "here 3"],
+            ),
+        ] {
+            let (mut chat, buffer) = chat_that_said(json!([]), &["one", "two", "three"]);
+            chat.event("c1", &refused, &t).unwrap();
+            chat.event("c1", &rows, &t).unwrap();
+            let ids: Vec<String> = told_said(&buffer).into_iter().map(|(id, _)| id).collect();
+            assert_eq!(ids, left);
+        }
+        // Another phone's, or one that is no longer known: none here goes.
+        let (mut chat, buffer) = chat_that_said(json!([]), &["one"]);
+        chat.event(
+            "c1",
+            &json!({"t": "refused", "message": "no", "dropped": true, "words": "theirs"}),
+            &t,
+        )
+        .unwrap();
+        chat.event("c1", &rows, &t).unwrap();
+        assert_eq!(told_said(&buffer), told(&[("here 1", "one")]));
+    }
+
+    #[test]
+    fn a_post_with_half_a_character_in_it_is_heard() {
+        let link = Link::default();
+        let (tx, rx) = mpsc::channel();
+        let request = |path: &str| Request {
+            method: "POST".into(),
+            path: path.into(),
+            query: HashMap::from([("copy".to_string(), "c1".to_string())]),
+            ..Default::default()
+        };
+        let body =
+            br#"{"copy": "c1", "events": [{"t": "row", "content": "cut \ud83d"}, {"t": "step"}]}"#;
+        assert_eq!(
+            answer(&request("/ev"), Some(body.to_vec()), &link, &tx).0,
+            200
+        );
+        match rx.try_recv() {
+            Ok(Input::Agent(Piece::Events(copy, events))) => {
+                assert_eq!((copy.as_str(), events.len()), ("c1", 2));
+                assert_eq!(events[0]["content"], "cut \u{fffd}");
+            }
+            _ => panic!("it was not heard"),
+        }
     }
 
     #[test]
