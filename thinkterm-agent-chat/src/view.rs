@@ -1932,10 +1932,23 @@ impl Chat {
         views
     }
 
+    /// Use the same visible text in the outgoing row, a retry and the
+    /// prompt. An attachment alone would start with a Unix path, which
+    /// Claude Code treats as a slash command.
+    pub fn prepare_send(&mut self, text: String, attachments: &[Attachment]) -> Option<String> {
+        if attachments.is_empty() {
+            return self.may_send(&text).then_some(text);
+        }
+        if self.agent == "claude" && text.trim().is_empty() {
+            return Some(tr("chat-claude-attachments"));
+        }
+        Some(text)
+    }
+
     /// Whether `text` may go to the agent. A command it does not take
     /// (`/goal`, which only its terminal knows) would reach the model as
     /// words: it is refused here, said why, given back to the field, and
-    /// false. Sent again as it is, it goes, as words. Its reload command
+    /// false. Except for Claude, sending it again sends it as words. Its reload command
     /// is kept in mind, to tell when the agent has taken it.
     pub fn may_send(&mut self, text: &str) -> bool {
         let again = self.refused.take().is_some_and(|refused| refused == text);
@@ -1943,13 +1956,19 @@ impl Chat {
             return true;
         };
         // The agent has not said what it takes (an older bridge).
-        if !again && !self.commands.is_empty() && !self.takes(name) {
+        if !self.commands.is_empty() && !self.takes(name) {
             let mut args = FluentArgs::new();
             args.set("command", name.to_string());
-            args.set("agent", display_name(&self.agent));
-            self.notify_keeping(tr_args("chat-command-terminal", &args), Some(text.to_string()));
-            self.refused = Some(text.to_string());
-            return false;
+            if self.agent == "claude" {
+                self.notify_keeping(tr_args("chat-claude-command", &args), Some(text.to_string()));
+                return false;
+            }
+            if !again {
+                args.set("agent", display_name(&self.agent));
+                self.notify_keeping(tr_args("chat-command-terminal", &args), Some(text.to_string()));
+                self.refused = Some(text.to_string());
+                return false;
+            }
         }
         if name == crate::reload_command(&self.agent) {
             self.reload_sent();
@@ -4930,6 +4949,57 @@ mod tests {
         );
         let groups: Vec<_> = chat.view().commands.iter().map(|c| c.group.clone()).collect();
         assert!(groups[0] != groups[1] && groups[1] == groups[3] && groups[3] != groups[4], "{groups:?}");
+    }
+
+    #[test]
+    fn claude_keeps_unavailable_commands_for_editing_and_does_not_rewrite_paths() {
+        let mut chat = Chat::new(1, "claude");
+        chat.apply(Ev::Commands {
+            commands: vec![CommandInfo {
+                name: "/clear".into(),
+                description: String::new(),
+                args: None,
+                kind: Some(CommandKind::Command),
+            }],
+        });
+        for _ in 0..2 {
+            assert_eq!(chat.prepare_send("/comit it".into(), &[]), None);
+            let notice = chat.view().notice.unwrap();
+            assert_eq!(notice.kept.as_deref(), Some("/comit it"));
+            assert!(notice.text.contains("/comit"));
+        }
+        for text in ["/clear", "/model opus", "/usr/bin/x is missing", "  text /clear", "\u{200b} /mine"] {
+            assert_eq!(chat.prepare_send(text.into(), &[]).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_claude_attachment_has_the_same_visible_caption_when_held_and_sent() {
+        let files = [Attachment {
+            name: "a.png".into(),
+            image: true,
+            path: Some("/h/ThinkTerm_Uploads/a.png".into()),
+            thumb: None,
+        }];
+        let mut chat = Chat::new(1, "claude");
+        let caption = chat.prepare_send("  ".into(), &files).unwrap();
+        assert_eq!(caption, tr("chat-claude-attachments"));
+        let id = chat.sending(&caption, &files).unwrap();
+        assert!(chat.view().rows.iter().any(|row| {
+            matches!(row, Row::User { text, attachments, .. } if text == &caption && attachments.len() == 1)
+        }));
+        chat.apply(Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false });
+        chat.apply(Ev::History { items: vec![], more: false, reset: true });
+        let held = chat.take_held();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, id);
+        assert_eq!(held[0].1, caption);
+        for text in ["look", "/clear"] {
+            assert_eq!(chat.prepare_send(text.into(), &files).as_deref(), Some(text));
+        }
+        for agent in ["codex", "pi", "opencode", "soul"] {
+            assert_eq!(Chat::new(1, agent).prepare_send(String::new(), &files).as_deref(), Some(""));
+        }
     }
 
     #[test]

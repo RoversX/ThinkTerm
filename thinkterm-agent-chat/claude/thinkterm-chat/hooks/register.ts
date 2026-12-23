@@ -10,7 +10,7 @@
 // turns all of it into the chat.
 import type { Register } from 'claude-code'
 
-const MOD_VERSION = 9
+const MOD_VERSION = 10
 
 /** ThinkTerm's chat folder, under the home folder. */
 const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
@@ -46,11 +46,6 @@ const WORDS_EVERY = 100
 const ORDER_WAIT = 5000
 /** The most rows of history one ask reads. */
 const ROWS_MOST = 4096
-/** Put before words that begin with a slash, as a path does (and so a picture
- * sent with nothing said): Claude Code holds a mod's prompt that begins with
- * one for a command, and refuses it. After a space of no width and a blank
- * they are words, and run nothing. The chat is told them without it. */
-const AS_WORDS = '\u200b '
 /** The rows the bridge is told of as they are kept. */
 const DOORS = ['prompt', 'command', 'response', 'tool-result', 'notice', 'compaction']
 /** This mod's name, as Claude Code knows it. */
@@ -703,7 +698,8 @@ async function history($: any, link: Link, last: number) {
       ? rows.map((row: any) => ({
           role: row.role,
           uuid: row.uuid,
-          ...historyText(row.text),
+          text: slim(row.text, 0, HISTORY_KEPT),
+          cutUnits: cutUnits(row.text, HISTORY_KEPT),
           tools: (row.toolUses ?? []).map((use: any) => ({
             id: use.tool_use_id,
             tool: use.tool,
@@ -719,25 +715,12 @@ async function history($: any, link: Link, last: number) {
   })
 }
 
-/** A prompt as Claude Code kept it, its text or its blocks, as it was said:
- * without what `say` put before it. */
-function asSaid(content: unknown): unknown {
-  if (typeof content === 'string') return content.startsWith(AS_WORDS) ? content.slice(AS_WORDS.length) : content
-  if (!Array.isArray(content)) return content
-  return content.map((block: any) => (block?.type === 'text' ? { ...block, text: asSaid(block.text) } : block))
-}
-
 // Only a shortened prompt can be matched by prefix. A cut elsewhere
 // (a picture, tool output or another block) says nothing about this text.
 function cutUnits(content: unknown, limit: number): number | undefined {
   const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
     ? content[0].text : content
   return typeof text === 'string' && text.length > limit ? text.length : undefined
-}
-
-function historyText(value: unknown) {
-  const text = asSaid(value)
-  return { text: slim(text, 0, HISTORY_KEPT), cutUnits: cutUnits(text, HISTORY_KEPT) }
 }
 
 /** What was said on the phone, as typed: a command runs; else it is a prompt.
@@ -761,18 +744,20 @@ async function say($: any, link: Link, op: any): Promise<void> {
   // pasting them would write them; Claude reads a picture to see it.
   const words = [text, ...pictures, ...files].filter((part) => part.length).join('\n')
   if (!words.trim()) return
-  const prompt = words.trimStart().startsWith('/') ? AS_WORDS + words : words
   byItself($, link, async () => {
     let why: unknown
     try {
-      why = (await $.prompt.submit({ text: prompt, asUser: true }))?.drop
+      // A path may start with a slash. Submit it literally, and respect a
+      // refusal without retrying it as a command or editing the message.
+      why = (await $.prompt.submit({ text: words, asUser: true }))?.drop
     } catch (err) {
       why = (err as any)?.message ?? String(err)
     }
     // A hook of the session's turned it away, or Claude Code did: the phone
     // shows it was not sent.
     if (why !== undefined) {
-      const message = `Claude Code did not take it: ${String(why)}`
+      const hint = words.trimStart().startsWith('/') ? ' For plain text, put a few words before the slash.' : ''
+      const message = `Claude Code did not take it: ${String(why)}${hint}`
       tell($, link, { t: 'refused', message, dropped: true, words: slim(words, 0), cutUnits: cutUnits(words, TEXT_KEPT) })
     }
   })
@@ -1259,7 +1244,7 @@ export const register: Register = (on) => {
     }
     if (links.size && e.agentId === undefined && DOORS.includes(e.door)) {
       const origin: any = e.origin
-      const content = asSaid(message.content)
+      const content = message.content
       push($, {
         t: 'row',
         door: e.door,

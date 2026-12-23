@@ -1719,11 +1719,11 @@ impl State {
             return;
         }
         let chat = self.chat.as_mut().expect("matching chat");
-        if attachments.is_empty() && !chat.model.may_send(&text) {
+        let Some(text) = chat.model.prepare_send(text, &attachments) else {
             self.publish_submission(&request, false);
             self.publish_chat();
             return;
-        }
+        };
         if chat.agent == "codex" {
             // Codex's bridge has no Submission event. The core owns a row
             // once sent or held for this conversation, even during a redial.
@@ -1818,12 +1818,7 @@ impl State {
                 return;
             }
             ChatCmd::Send { text, attachments } => {
-                // A command only the agent's terminal takes is said so here,
-                // rather than reach the model as words. Words sent with a
-                // picture or a file are for the model, whatever they begin
-                // with.
-                let refused = attachments.is_empty() && self.chat.as_mut().is_some_and(|chat| !chat.model.may_send(&text));
-                if !refused {
+                if let Some(text) = self.chat.as_mut().and_then(|chat| chat.model.prepare_send(text, &attachments)) {
                     self.chat_say(text, attachments);
                 }
             }
@@ -4855,6 +4850,42 @@ mod tests {
         state.forget_kept_channels();
         assert_eq!(state.wait(left), CHAT_KEPT_FOR);
         assert_eq!(state.wait(left + CHAT_KEPT_FOR), Duration::ZERO);
+    }
+
+    #[test]
+    fn claude_sends_the_caption_shown_for_a_bare_attachment_and_keeps_paths_literal() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::{Attachment, Ev};
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "claude".into(), subscription: Some(1) });
+        state.chat.as_mut().unwrap().model.apply(Ev::Hello {
+            protocol: 3, agent: "claude".into(), title: None, guessed: false,
+        });
+        let path = "/h/ThinkTerm_Uploads/a.png";
+        state.chat_cmd(ChatCmd::Send {
+            text: String::new(),
+            attachments: vec![Attachment {
+                name: "a.png".into(), image: true, path: Some(path.into()), thumb: None,
+            }],
+        });
+        state.chat_cmd(ChatCmd::Send { text: "/usr/bin/x is missing".into(), attachments: vec![] });
+        let mut sent = Vec::new();
+        while let Ok(message) = wire.try_recv() {
+            if let Out::ChatLine { line, .. } = message {
+                sent.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            }
+        }
+        assert_eq!(sent.len(), 2);
+        let caption = sent[0]["text"].as_str().unwrap();
+        assert!(!caption.trim().is_empty());
+        assert_eq!(sent[0]["attachments"][0]["path"], path);
+        assert_eq!(sent[1]["text"], "/usr/bin/x is missing");
+        let view = state.chat.as_ref().unwrap().model.view();
+        assert!(view.rows.iter().any(|row| {
+            matches!(row, thinkterm_agent_chat::view::Row::User { text, attachments, .. }
+                if text == caption && attachments.len() == 1)
+        }));
     }
 
     #[test]

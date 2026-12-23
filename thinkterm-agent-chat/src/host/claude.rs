@@ -1633,6 +1633,13 @@ impl Chat {
                 let (pictures, files): (Vec<_>, Vec<_>) = attachments.into_iter().filter(|a| a.path.is_some()).partition(|a| a.image);
                 let paths = |list: Vec<Attachment>| list.into_iter().filter_map(|a| a.path).collect::<Vec<_>>();
                 let (pictures, files) = (paths(pictures), paths(files));
+                // Older phones send a bare path. Give it a visible caption
+                // before displaying or queuing it, just as newer phones do.
+                let text = if text.trim().is_empty() && (!pictures.is_empty() || !files.is_empty()) {
+                    "Attachments".to_string()
+                } else {
+                    text
+                };
                 // As the mod puts it to Claude: the paths after the words.
                 let words: Vec<&str> = std::iter::once(text.as_str())
                     .chain(pictures.iter().map(String::as_str))
@@ -4353,8 +4360,10 @@ mod tests {
                 vec![],
                 "/usr/bin/x does not start",
             ),
-            // A picture, and nothing said; and one with what could be a command.
-            ("", vec![picture.clone()], "/h/ThinkTerm_Uploads/a.png"),
+            // A bare picture from an older phone, the caption from a
+            // current phone, and text that might otherwise be a command.
+            ("", vec![picture.clone()], "Attachments\n/h/ThinkTerm_Uploads/a.png"),
+            ("Photos", vec![picture.clone()], "Photos\n/h/ThinkTerm_Uploads/a.png"),
             (
                 "/clear",
                 vec![picture],
@@ -4371,6 +4380,9 @@ mod tests {
                 attachments,
             })
             .unwrap();
+            let expected = taken.lines().next().unwrap();
+            let batch = take_ops(&link, "c1", index as u64 + 1, Duration::ZERO);
+            assert_eq!(batch["ops"][0]["text"], expected);
             let row = json!({"t": "row", "door": "prompt", "uuid": format!("U{index}"), "type": "user", "ours": true, "content": taken});
             chat.event("c1", &row, &t).unwrap();
             let shown: Vec<(String, String, usize)> = lines(&buffer)
@@ -4391,7 +4403,8 @@ mod tests {
             assert_eq!(shown.len(), 2, "{taken}");
             assert_eq!(shown[0], shown[1], "{taken}");
             assert!(shown[0].0.starts_with("sent-"), "{taken}");
-            assert_eq!((shown[0].1.as_str(), shown[0].2), (text, files), "{taken}");
+            assert_eq!((shown[0].1.as_str(), shown[0].2), (expected, files), "{taken}");
+            assert!(chat.waiting_words.is_empty());
         }
     }
 

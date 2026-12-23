@@ -118,8 +118,7 @@ function world(on: any, env: Record<string, string>, files: Record<string, strin
     return { value: e.value }
   })
   on('prompt.submit', (_: any, e: any) => {
-    // Claude Code takes none of these from a mod.
-    if (e.text.trim().startsWith('/')) throw new Error('a text beginning with / would run a command as the user')
+    // The plugin runtime itself rejects leading slashes before this hook.
     const drop = drops?.(e.text)
     if (drop) return { drop }
     prompts.push(e.text)
@@ -680,31 +679,50 @@ const A_PICTURE = '/home/me/ThinkTerm_Uploads/a.png'
 for (const { name, said } of [
   { name: 'a path first', said: { text: '/usr/bin/x does not start' } },
   { name: 'a path after a line break', said: { text: '\n /usr/bin/x\ndoes not start' } },
-  { name: 'a picture, and nothing said', said: { text: '', pictures: [A_PICTURE] } },
-  { name: 'a file, and nothing said', said: { text: ' ', files: ['/home/me/ThinkTerm_Uploads/a b.txt'] } },
   { name: 'no command of this session', said: { text: '/comit it' } },
   { name: 'a command, and a picture', said: { text: '/clear', pictures: [A_PICTURE] } },
+  { name: 'a path and a file', said: { text: '/usr/bin/x', files: ['/home/me/ThinkTerm_Uploads/a b.txt'] } },
   { name: 'a slash and a blank', said: { text: '/ is full' } },
 ]) {
-  test(`words that begin with a slash go to Claude, and are told as they were said: ${name}`, async ($, on) => {
-    const { events, prompts, did, rows, ask, settle } = world(on, LINUX, A_SOCKET, { commands: ['clear'] })
+  test(`a refused slash prompt is never rewritten, retried or executed: ${name}`, async ($, on) => {
+    const { events, prompts, did, ask, settle } = world(on, LINUX, A_SOCKET, { commands: ['clear'] })
     ask({ op: 'send', ...said })
     await $.session.start(SESSION)
     await settle()
     const words = [said.text, ...(said.pictures ?? []), ...(said.files ?? [])].filter((part) => part).join('\n')
-    expect(prompts).toEqual([`\u200b ${words}`])
-    expect(did).toEqual(prompts)
-    expect(events.filter((event) => event.t === 'refused')).toEqual([])
-    // As it is kept, and as history has it.
-    const text = prompts[0]
-    await $.session.append({ door: 'prompt', message: { type: 'user', role: 'user', content: [{ type: 'text', text }] } } as any)
-    rows.push({ role: 'user', uuid: '1', text })
-    ask({ op: 'history', last: 400 })
-    await settle()
-    expect(events.find((event) => event.t === 'row').content).toEqual([{ type: 'text', text: words }])
-    expect(events.find((event) => event.t === 'rows').rows[0].text).toBe(words)
+    expect(prompts).toEqual([])
+    expect(did).toEqual([])
+    const refused = events.filter((event) => event.t === 'refused')
+    expect(refused).toEqual([{ t: 'refused', message: expect.any(String), dropped: true, words }])
+    expect(refused[0].message).toMatch(/before the slash/)
   })
 }
+
+test('accepted paths and user-supplied characters survive submission, live rows and history', async ($, on) => {
+  const { events, prompts, rows, ask, settle } = world(on, LINUX, A_SOCKET)
+  const texts = ['look at /usr/bin/x', '\u200b /keep this prefix', '  hello /clear  ']
+  for (const text of texts) ask({ op: 'send', text })
+  await $.session.start(SESSION)
+  await settle()
+  expect(prompts).toEqual(texts)
+  for (const text of texts) {
+    await $.session.append({ door: 'prompt', message: { type: 'user', content: [{ type: 'text', text }] } } as any)
+    rows.push({ role: 'user', uuid: String(rows.length), text })
+  }
+  ask({ op: 'history', last: 400 })
+  await settle()
+  expect(events.filter((e) => e.t === 'row').map((e) => e.content[0].text)).toEqual(texts)
+  expect(events.find((e) => e.t === 'rows').rows.map((row: any) => row.text)).toEqual(texts)
+})
+
+test('the phone or bridge supplies a visible caption for attachments sent on their own', async ($, on) => {
+  const { prompts, ask, settle } = world(on, LINUX, A_SOCKET)
+  const file = '/home/me/ThinkTerm_Uploads/a b.txt'
+  ask({ op: 'send', text: 'Photos', pictures: [A_PICTURE] }, { op: 'send', text: 'Attachments', files: [file] })
+  await $.session.start(SESSION)
+  await settle()
+  expect(prompts).toEqual([`Photos\n${A_PICTURE}`, `Attachments\n${file}`])
+})
 
 test('only shortened prompts carry their original UTF-16 length', async ($, on) => {
   const { events, rows, ask, settle } = world(on, LINUX, A_SOCKET)
