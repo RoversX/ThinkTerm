@@ -68,6 +68,7 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -1309,7 +1310,10 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
             // where it is all there is down here.
             Appearing(target.pane, chat?.problem?.takeUnless { fieldMoving }) { ProblemCard(it, model, backdrop, dark) }
             Appearing(target.pane, chat?.outdated?.takeUnless { fieldMoving }) { OutdatedCard(it, model, backdrop, dark) }
-            Appearing(target.pane, chat?.ask?.takeUnless { fieldMoving }) { AskCard(it, model, backdrop, dark, onTerminal = { model.closeChat() }) }
+            // The field keeps its room first; an ask scrolls in what is left.
+            Appearing(target.pane, chat?.ask?.takeUnless { fieldMoving }, Modifier.weight(1f, fill = false)) {
+                AskCard(it, model, backdrop, dark, onTerminal = { model.closeChat() })
+            }
             // Out, the field reaches up to the bar's row, over its fading
             // foot, from over the keyboard or the screen's foot: the page
             // less this column's own margins.
@@ -1494,11 +1498,12 @@ private fun FoldView(row: ChatRow.Fold, model: TerminalModel, dark: Boolean, sec
 /// what it last said -- the chat's own (`chat`), and not to be tapped once
 /// it is going.
 @Composable
-private fun <T : Any> Appearing(chat: Int, value: T?, content: @Composable (T) -> Unit) {
+private fun <T : Any> Appearing(chat: Int, value: T?, modifier: Modifier = Modifier, content: @Composable (T) -> Unit) {
     var last by remember(chat) { mutableStateOf(value) }
     if (value != null) last = value
     AnimatedVisibility(
         visible = value != null,
+        modifier = modifier,
         enter = fadeIn(tween(200)) + slideInVertically(tween(220)) { it / 4 } + expandVertically(tween(220), expandFrom = Alignment.Bottom),
         exit = fadeOut(tween(150)) + shrinkVertically(tween(200), shrinkTowards = Alignment.Bottom),
     ) {
@@ -2493,6 +2498,10 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
             .fillMaxWidth()
             .glass(backdrop, dark, shape)
             .border(1.dp, Waiting.copy(alpha = 0.4f), shape)
+            // A keyboard or split window can leave less room than the
+            // buttons alone need. Keep the details and actions in order
+            // in one viewport, starting at the top for each request.
+            .verticalScroll(remember(ask.id) { ScrollState(0) })
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -2501,74 +2510,78 @@ private fun AskCard(ask: ChatAsk, model: TerminalModel, backdrop: Backdrop, dark
             DesktopIcon(if (asking) "message-circle-question-mark" else "triangle-alert", size = 14.dp, tint = Waiting)
             Text(ask.label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Waiting)
         }
-        Text(symbolsFilled(ask.question), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = ink)
         // One question that takes one pick is answered by tapping it; else
         // the picks are sent with the lead button.
         val instant = ask.questions.size == 1 && !ask.questions[0].multi
         var picks by remember(ask.id) { mutableStateOf(List(ask.questions.size) { emptySet<String>() }) }
-        if (asking) {
-            Column(
-                Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ask.questions.forEachIndexed { at, q ->
-                    if (ask.questions.size > 1) {
-                        if (q.header.isNotEmpty()) Text(q.header, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = secondary)
-                        Text(symbolsFilled(q.question), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
-                    }
-                    for (option in q.options) {
-                        val picked = option.label in picks[at]
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (picked) LeadBlue.copy(alpha = 0.22f) else ink.copy(alpha = 0.07f))
-                                // Answered only in the terminal: read here, not picked.
-                                .clickable(enabled = ask.choices.isNotEmpty(), role = Role.Button) {
-                                    if (instant) {
-                                        model.chatAnswerQuestions(ask.id, listOf(listOf(option.label)))
-                                    } else {
-                                        val now = picks[at]
-                                        val next = when {
-                                            !q.multi -> setOf(option.label)
-                                            picked -> now - option.label
-                                            else -> now + option.label
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(symbolsFilled(ask.question), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = ink)
+            if (asking) {
+                Column(
+                    Modifier.heightIn(max = 380.dp).verticalScroll(remember(ask.id) { ScrollState(0) }),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ask.questions.forEachIndexed { at, q ->
+                        if (ask.questions.size > 1) {
+                            if (q.header.isNotEmpty()) Text(q.header, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                            Text(symbolsFilled(q.question), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
+                        }
+                        for (option in q.options) {
+                            val picked = option.label in picks[at]
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (picked) LeadBlue.copy(alpha = 0.22f) else ink.copy(alpha = 0.07f))
+                                    // Answered only in the terminal: read here, not picked.
+                                    .clickable(enabled = ask.choices.isNotEmpty(), role = Role.Button) {
+                                        if (instant) {
+                                            model.chatAnswerQuestions(ask.id, listOf(listOf(option.label)))
+                                        } else {
+                                            val now = picks[at]
+                                            val next = when {
+                                                !q.multi -> setOf(option.label)
+                                                picked -> now - option.label
+                                                else -> now + option.label
+                                            }
+                                            picks = picks.toMutableList().also { it[at] = next }
                                         }
-                                        picks = picks.toMutableList().also { it[at] = next }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(symbolsFilled(option.label), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                                    if (option.description.isNotEmpty()) {
+                                        Text(symbolsFilled(option.description), fontSize = 13.sp, lineHeight = 18.sp, color = secondary)
                                     }
                                 }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(symbolsFilled(option.label), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = ink)
-                                if (option.description.isNotEmpty()) {
-                                    Text(symbolsFilled(option.description), fontSize = 13.sp, lineHeight = 18.sp, color = secondary)
-                                }
+                                if (picked) DesktopIcon("check", size = 16.dp, tint = LeadBlue)
                             }
-                            if (picked) DesktopIcon("check", size = 16.dp, tint = LeadBlue)
                         }
                     }
                 }
             }
-        }
-        if (ask.body.isNotEmpty()) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 140.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (dark) Color(0x5C000000) else Color(0x0F000000))
-                    // A long command scrolls rather than being cut.
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                SelectionContainer { Text(symbolsFilled(ask.body), fontFamily = monoFamily(), fontSize = 13.sp, lineHeight = 19.sp, color = ink) }
+            if (ask.body.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 140.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (dark) Color(0x5C000000) else Color(0x0F000000))
+                        // A long command scrolls rather than being cut.
+                        .verticalScroll(remember(ask.id) { ScrollState(0) })
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    SelectionContainer { Text(symbolsFilled(ask.body), fontFamily = monoFamily(), fontSize = 13.sp, lineHeight = 19.sp, color = ink) }
+                }
             }
+            ask.reason?.let { Text(symbolsFilled(it), fontSize = 13.sp, lineHeight = 18.sp, color = secondary) }
+            ask.place?.let { Text(it, fontSize = 12.sp, color = secondary) }
         }
-        ask.reason?.let { Text(symbolsFilled(it), fontSize = 13.sp, lineHeight = 18.sp, color = secondary) }
-        ask.place?.let { Text(it, fontSize = 12.sp, color = secondary) }
         Spacer(Modifier.height(2.dp))
         // Answered only in the agent's terminal, which is under the chat.
         ask.terminal?.let { label ->

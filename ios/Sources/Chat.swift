@@ -1511,27 +1511,18 @@ struct ChatPage: View {
             Label(ask.label, systemImage: questions.isEmpty ? "exclamationmark.triangle" : "questionmark.bubble")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(waiting)
-            Text(filling: ask.question, style: .headline)
-                .font(.headline)
-            if !ask.body.isEmpty {
+            // All it asks and all a yes lets pass, never cut short: where
+            // the keyboard leaves too little room it scrolls, and the
+            // buttons under it keep theirs. A new ask starts at its top.
+            ViewThatFits(in: .vertical) {
+                askWords(ask)
                 ScrollView {
-                    Text(filling: ask.body, size: 13)
-                        .font(.system(size: 13, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    askWords(ask)
                 }
-                .frame(maxHeight: 140)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.black.opacity(scheme == .dark ? 0.36 : 0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicatorsFlash(onAppear: true)
             }
-            if let reason = ask.reason {
-                Text(filling: reason, style: .footnote).font(.footnote).foregroundStyle(.secondary)
-            }
-            if let place = ask.place {
-                Text(place).font(.caption).foregroundStyle(.secondary)
-            }
+            .id(ask.id)
             if !questions.isEmpty {
                 QuestionPicks(ask: ask, questions: questions, model: model)
                     .id(ask.id)
@@ -1585,6 +1576,35 @@ struct ChatPage: View {
             RoundedRectangle(cornerRadius: 28, style: .continuous)
                 .strokeBorder(waiting.opacity(0.4), lineWidth: 1)
         }
+    }
+
+    /// What an ask says: the question, what it would run, why it is asked
+    /// (for a yes for the session, all that yes lets pass), and where.
+    private func askWords(_ ask: ChatAsk) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(filling: ask.question, style: .headline)
+                .font(.headline)
+            if !ask.body.isEmpty {
+                ScrollView {
+                    Text(filling: ask.body, size: 13)
+                        .font(.system(size: 13, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 140)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.black.opacity(scheme == .dark ? 0.36 : 0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            if let reason = ask.reason {
+                Text(filling: reason, style: .footnote).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let place = ask.place {
+                Text(place).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// The agent runs an older extension than the one in its folder: a
