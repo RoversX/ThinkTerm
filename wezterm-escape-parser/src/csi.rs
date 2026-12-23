@@ -2974,6 +2974,7 @@ pub enum SgrCode {
 impl<'a> Iterator for CSIParser<'a> {
     type Item = CSI;
 
+    #[inline]
     fn next(&mut self) -> Option<CSI> {
         let params = match self.params.take() {
             None => return None,

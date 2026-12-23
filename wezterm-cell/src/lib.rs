@@ -406,6 +406,7 @@ impl CellAttributes {
         self
     }
 
+    #[inline]
     fn fat_foreground(&self) -> ColorAttribute {
         self.fat
             .as_ref()
@@ -438,6 +439,7 @@ impl CellAttributes {
         self
     }
 
+    #[inline]
     fn fat_background(&self) -> ColorAttribute {
         self.fat
             .as_ref()
@@ -460,6 +462,7 @@ impl CellAttributes {
 
     /// Drop extended attributes that are all at their defaults, as every
     /// change does; only ones received that way can be kept otherwise.
+    #[inline]
     fn deallocate_fat_attributes_if_none(&mut self) {
         if self.fat.as_ref().is_some_and(|fat| fat.is_empty()) {
             self.fat = None;
@@ -799,6 +802,7 @@ impl TeenyString {
         }
     }
 
+    #[inline]
     pub fn from_str(
         s: &str,
         width: Option<usize>,
@@ -1033,6 +1037,7 @@ impl Cell {
         }
     }
 
+    #[inline]
     pub fn new_grapheme_with_width(text: &str, width: usize, attrs: CellAttributes) -> Self {
         let storage = TeenyString::from_str(text, Some(width), None);
         Self {

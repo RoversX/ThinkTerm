@@ -65,6 +65,7 @@ pub enum ParsedAction<'a> {
 
 impl ParsedAction<'_> {
     /// Convert to the owned representation, preserving single-character actions.
+    #[inline]
     pub fn into_owned(self) -> Action {
         match self {
             Self::Action(action) => action,
@@ -81,6 +82,7 @@ impl ParsedAction<'_> {
     /// Coalesce text directly into the queue's owned string, without allocating
     /// a temporary string for every borrowed run. This also keeps Unicode
     /// grapheme sequences together when an ASCII base precedes a combining mark.
+    #[inline]
     pub fn append_to(self, dest: &mut Vec<Action>) {
         match self {
             Self::Action(action) => action.append_to(dest),

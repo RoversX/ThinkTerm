@@ -1050,6 +1050,7 @@ impl Line {
     /// Write ASCII over `range` of the cells without expanding compact storage;
     /// see `ClusteredLine::overwrite_ascii`. What each write of a cell would
     /// do to the rest of the line is done here if that went ahead.
+    #[inline]
     fn overwrite_ascii(
         &mut self,
         range: Range<usize>,
@@ -1078,6 +1079,7 @@ impl Line {
     /// Write a run of printable ASCII with the same semantics as individual
     /// `set_cell_grapheme` calls. Appending keeps compact storage; overwriting
     /// preserves image placements.
+    #[inline]
     pub fn set_printable_ascii_cells(
         &mut self,
         idx: usize,
@@ -1394,6 +1396,7 @@ impl Line {
         }
     }
 
+    #[inline]
     pub fn fill_range(&mut self, mut cols: Range<usize>, cell: &Cell, seqno: SequenceNo) {
         if self.len() == 0 && *cell == Cell::blank() {
             // We would be filling it with blanks only to prune
@@ -1467,6 +1470,7 @@ impl Line {
     /// Equivalent to calling `set_cell` at each column, including preservation
     /// of Kitty image placements. Unlike `fill_range`, this does not prune
     /// trailing blanks or erase image placements.
+    #[inline]
     pub fn set_cell_range(&mut self, cols: Range<usize>, cell: &Cell, seqno: SequenceNo) {
         self.set_cell_range_impl(cols, cell, false, seqno);
     }

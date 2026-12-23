@@ -497,6 +497,7 @@ impl ClusteredLine {
     /// range is on a line `cells_are_bytes` is true of. The clusters are the
     /// only part of it to go through, and a row that has many of them is
     /// going to be cheaper as cells.
+    #[inline]
     pub(crate) fn overwrite_ascii(
         &mut self,
         range: core::ops::Range<usize>,

@@ -72,6 +72,7 @@ impl VecStorage {
 
     /// Repeated writes can reuse a cell's extended-attribute allocation. Keep
     /// the existing merge path whenever the destination has image attachments.
+    #[inline]
     pub(crate) fn set_cell_from(&mut self, idx: usize, cell: &Cell) {
         #[cfg(feature = "use_image")]
         if self.cells[idx].attrs().has_images() {

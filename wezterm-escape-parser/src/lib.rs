@@ -69,6 +69,7 @@ impl Action {
     /// If this `Action` is `Print` or `PrintString` and the last element is `Print` or
     /// `PrintString` then the elements are combined into `PrintString`
     /// to reduce heap utilization.
+    #[inline]
     pub fn append_to(self, dest: &mut Vec<Self>) {
         if let Action::Print(c) = &self {
             match dest.last_mut() {
