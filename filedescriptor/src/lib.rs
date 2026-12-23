@@ -106,7 +106,7 @@ mod windows;
 #[cfg(windows)]
 pub use crate::windows::*;
 #[cfg(windows)]
-pub use private_file::create_private_file;
+pub use private_file::{create_private_dir, create_private_file, make_dir_private};
 
 use thiserror::Error;
 #[derive(Error, Debug)]

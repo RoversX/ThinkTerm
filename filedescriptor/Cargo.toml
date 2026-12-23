@@ -17,6 +17,8 @@ libc.workspace = true
 [target."cfg(windows)".dependencies]
 winapi = { workspace=true, features = [
     "winuser",
+    "accctrl",
+    "aclapi",
     "handleapi",
     "fileapi",
     "namedpipeapi",
@@ -24,6 +26,7 @@ winapi = { workspace=true, features = [
     "sddl",
     "securitybaseapi",
     "winbase",
+    "winerror",
     "winsock2",
     "processenv"
 ]}
