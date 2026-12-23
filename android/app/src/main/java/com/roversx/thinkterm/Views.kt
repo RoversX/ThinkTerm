@@ -114,7 +114,15 @@ data class ThreadView(
     val current: Boolean,
     val window: Int?,
     val tabs: List<ThreadTab>,
-)
+    /// A program in it stopped on an error: it has a mark of its own.
+    val failed: Boolean = false,
+) {
+    /// The status word its mark is drawn for (`threadMark`).
+    val markStatus: String get() = if (failed) "Failed" else status
+
+    /// The tab its card in the overview shows.
+    val shownTab: ThreadTab? get() = tabs.firstOrNull { it.current } ?: tabs.firstOrNull()
+}
 
 data class ThreadTab(
     val tab: Int,
@@ -147,10 +155,29 @@ data class TreeProject(val id: String, val name: String, val path: String, val t
 /// `codec::ThinkTermProjectRepo`. `remote` is `github.com/owner/repo`.
 data class ProjectRepo(val remote: String?, val branch: String?, val worktree: String?)
 
-/// A thumbnail row: `App::PreviewRow`.
-data class PreviewRow(val runs: List<PreviewRun>)
+/// A tab as it is split, for a picture of the whole of it, in the tab's
+/// cells: `App::TabPreview`. Colours are ARGB.
+class TabPreview(
+    val cols: Int,
+    val rows: Int,
+    val foreground: Int,
+    val background: Int,
+    val panes: List<PanePreview>,
+)
 
-data class PreviewRun(val text: String, val fg: String)
+/// A pane of it where it lies, with its whole screen, row by row.
+class PanePreview(
+    val left: Int,
+    val top: Int,
+    val cols: Int,
+    val rows: Int,
+    val background: Int,
+    val lines: List<List<ScreenRun>>,
+)
+
+/// Text from column `col` across `width` columns: one wide character, or
+/// narrow ones a cell each. `ground` 0: the screen's own shows.
+class ScreenRun(val text: String, val ink: Int, val ground: Int, val col: Int, val width: Int)
 
 data class Toast(val text: String, val sticky: Boolean, val at: Double)
 
@@ -355,6 +382,7 @@ object Views {
                             panes = tab.optJSONArray("panes").map { p -> PaneRef(p.optInt("pane"), p.optString("title")) },
                         )
                     },
+                    failed = t.optBoolean("failed"),
                 )
             },
         )
@@ -465,12 +493,44 @@ object Views {
         return (0 until a.length()).mapNotNull { a.optString(it).takeIf { s -> s.isNotEmpty() } }
     }
 
-    fun previewRows(json: String): List<PreviewRow> {
-        val arr = array(json) ?: return emptyList()
-        return arr.map { row ->
-            PreviewRow(row.optJSONArray("runs").map { run -> PreviewRun(run.optString("text"), run.optString("fg")) })
-        }
+    fun tabPreview(json: String): TabPreview? {
+        val root = obj(json) ?: return null
+        val white = 0xFFFFFFFF.toInt()
+        val black = 0xFF000000.toInt()
+        return TabPreview(
+            cols = root.optInt("cols"),
+            rows = root.optInt("rows"),
+            foreground = argb(root.optString("foreground"), white),
+            background = argb(root.optString("background"), black),
+            panes = root.optJSONArray("panes").mapNotNull { pane ->
+                val screen = pane.optJSONObject("screen") ?: return@mapNotNull null
+                val ink = argb(screen.optString("foreground"), white)
+                val lines = screen.optJSONArray("lines")
+                PanePreview(
+                    left = pane.optInt("left"),
+                    top = pane.optInt("top"),
+                    cols = screen.optInt("cols"),
+                    rows = screen.optInt("rows"),
+                    background = argb(screen.optString("background"), black),
+                    lines = (0 until (lines?.length() ?: 0)).map { row ->
+                        lines?.optJSONArray(row).map { run ->
+                            ScreenRun(
+                                text = run.optString("text"),
+                                ink = argb(run.optString("fg"), ink),
+                                ground = argb(run.optString("bg"), 0),
+                                col = run.optInt("col"),
+                                width = run.optInt("width"),
+                            )
+                        }
+                    },
+                )
+            },
+        )
     }
+
+    /// "#rrggbb" as an ARGB colour, whole; `none` for anything else.
+    private fun argb(hex: String, none: Int): Int =
+        if (hex.length != 7 || hex[0] != '#') none else hex.substring(1).toIntOrNull(16)?.or(0xFF000000.toInt()) ?: none
 
     fun status(json: String): StatusView? {
         val root = obj(json) ?: return null

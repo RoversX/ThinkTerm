@@ -291,6 +291,7 @@ pub struct ThreadTab {
     pub title: String,
     /// The pane a tap shows.
     pub target: PaneId,
+    /// The one its thread shows, on show now or once it is opened.
     pub current: bool,
     pub panes: Vec<PaneRef>,
 }
@@ -1500,6 +1501,14 @@ impl<P: Platform, L: Link> App<P, L> {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             let window = thread.tabs.first().map(|tab| tab.window_id);
+            let opened = crate::tree::tab_opened(thread, &inner.recent_tabs);
+            let front = |tab: TabId| {
+                let listed = &inner.layout.as_ref()?.tabs;
+                let listed = listed
+                    .iter()
+                    .find(|t| t.window_and_tab_ids().is_some_and(|(_, id)| id == tab))?;
+                Some(crate::chrome::active_pane(listed)?.pane_id)
+            };
             let tabs = thread
                 .tabs
                 .iter()
@@ -1513,14 +1522,18 @@ impl<P: Platform, L: Link> App<P, L> {
                             .map(|p| PaneRef { pane: *p, title: String::new() })
                             .collect(),
                     };
-                    let target = shown.map(|s| s.target).or_else(|| tab.pane_ids.first().copied()).unwrap_or(0);
+                    let target = shown
+                        .map(|s| s.target)
+                        .or_else(|| front(tab.tab_id))
+                        .or_else(|| tab.pane_ids.first().copied())
+                        .unwrap_or(0);
                     ThreadTab {
                         tab: tab.tab_id,
                         title: shown
                             .map(|s| s.label.clone())
                             .unwrap_or_else(|| crate::navbar::display_title(&tab.title).0.to_string()),
                         target,
-                        current: t.selected && tab.tab_id == inner.tab_id,
+                        current: Some(tab.tab_id) == opened,
                         panes,
                     }
                 })
@@ -2281,9 +2294,12 @@ impl<P: Platform, L: Link> App<P, L> {
                 if removed.pane_id == inner.focused_pane {
                     Self::set_status(&inner, &tr("web-toast-pane-closed"));
                 }
-                // Something else to show, if the server has anything.
+                // Something else to show, if the server has anything. With
+                // nothing left there, no other push says that the pane's
+                // thread ended.
                 drop(inner);
                 self.refresh_layout();
+                self.refresh_session_soon();
             }
             // The desktop moved. Followed only while following; a page
             // that chose a pane is not dragged off it.
@@ -5076,14 +5092,8 @@ impl<P: Platform, L: Link> App<P, L> {
             let inner = self.inner.borrow();
             // A thread the model has not seen yet (just created) is
             // opened like a cold one: the server knows it.
-            let tab = inner.tree.thread(&id).and_then(|thread| {
-                inner
-                    .recent_tabs
-                    .iter()
-                    .find(|recent| thread.tabs.iter().any(|t| t.tab_id == **recent))
-                    .copied()
-                    .or_else(|| thread.tabs.iter().find(|t| t.is_active).or(thread.tabs.first()).map(|t| t.tab_id))
-            });
+            let thread = inner.tree.thread(&id);
+            let tab = thread.and_then(|thread| crate::tree::tab_opened(thread, &inner.recent_tabs));
             let size = inner
                 .link
                 .lease()

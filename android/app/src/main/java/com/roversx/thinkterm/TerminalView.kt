@@ -34,7 +34,7 @@ import kotlin.math.floor
 import kotlin.math.hypot
 
 /// The terminal itself: a TextureView the core draws on (a plain view, so
-/// the overview can scale and clip it like any other), with a
+/// the overview can draw it scaled and clipped like any other), with a
 /// transparent, focusable view over it for touches and the IME. Points
 /// handed to the core are in dp, the unit implied by `attachSurface`'s
 /// scale; the surface's own size stays in pixels.
@@ -58,8 +58,8 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
     private val lender = ++lenders
 
     init {
-        // Not opaque: the overview fades the terminal, and an opaque texture
-        // ignores its layer's alpha when it repaints itself.
+        // Not opaque: the overview fades the terminal into its card, and an
+        // opaque texture ignores its layer's alpha when it repaints itself.
         texture.isOpaque = false
         addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(input, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -101,12 +101,6 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
                 if (frameScaled) fitFrame()
             }
         }
-    }
-
-    /// The picture hidden or shown; touches keep arriving either way,
-    /// which the overview relies on while the terminal sits in its card.
-    fun showPicture(shown: Boolean) {
-        texture.visibility = if (shown) View.VISIBLE else View.INVISIBLE
     }
 
     /// The model's calls to the terminal's view come here: on making, and
@@ -267,15 +261,6 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
     /// does not disturb the word it is making (`lineDisturbed`).
     private var imeSending = false
 
-    /// While the overview is up the shrunken terminal is a card: any
-    /// touch on it is a tap on the card, not input, and a selection's
-    /// handles are not drawn on it.
-    var touchOverride: (() -> Unit)? = null
-        set(value) {
-            field = value
-            invalidate()
-        }
-
     private val density: Float get() = resources.displayMetrics.density
 
     private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -323,6 +308,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
     fun takeCalls() {
         model.onScreenChanged = { if (anchor != null) followScreen() }
         model.onDropComposition = { dropComposition() }
+        model.onSightChanged = { sightChanged() }
         model.onImeOptionsChanged = {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.restartInput(this)
@@ -354,6 +340,15 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.restartInput(this)
         }
+    }
+
+    /// Out of sight, or in sight again: a word being made is let go of, and
+    /// the keyboard starts over, so that nothing typed on one side of the
+    /// change comes out on the other.
+    private fun sightChanged() {
+        dropComposition()
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.restartInput(this)
     }
 
     /// Something other than the keyboard typed, or another pane has the
@@ -388,10 +383,6 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        touchOverride?.let {
-            if (event.actionMasked == MotionEvent.ACTION_UP) it()
-            return true
-        }
         if (isMouse(event)) return mouseTouch(event)
         pinch.onTouchEvent(event)
         when (event.actionMasked) {
@@ -924,7 +915,6 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
     /// fields draw theirs: a drop whose square corner points at the end.
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (touchOverride != null) return
         val s = screen ?: return
         val (first, last) = ends() ?: return
         val r = HANDLE_RADIUS * density
@@ -948,6 +938,12 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         val ctrl = event.isCtrlPressed
         val alt = event.isAltPressed
         val shift = event.isShiftPressed
+        // Ctrl-modified letters can have no Unicode character.
+        val clipboardShortcut = ctrl && shift && !alt && (keyCode == KeyEvent.KEYCODE_C || keyCode == KeyEvent.KEYCODE_V)
+        // Out of sight the terminal types nothing, and uses its keys up all
+        // the same: left to the system, Tab would go on to the buttons of
+        // the page out of sight.
+        if (model.outOfSight) return clipboardShortcut || types(keyCode, event) || super.onKeyDown(keyCode, event)
         // A keyboard's own Paste and Copy keys.
         when (keyCode) {
             KeyEvent.KEYCODE_PASTE -> {
@@ -960,7 +956,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
             }
         }
         // A terminal's own copy and paste, Ctrl+C being the shell's.
-        if (ctrl && shift && !alt) {
+        if (clipboardShortcut) {
             when (keyCode) {
                 KeyEvent.KEYCODE_C -> {
                     if (!model.core.selectedText().isNullOrEmpty()) {
@@ -985,6 +981,12 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         }
         return super.onKeyDown(keyCode, event)
     }
+
+    /// Whether a key is one of the terminal's, not the system's (Back, the
+    /// volume).
+    private fun types(keyCode: Int, event: KeyEvent): Boolean =
+        keyCode == KeyEvent.KEYCODE_PASTE || keyCode == KeyEvent.KEYCODE_COPY ||
+            domName(keyCode) != null || event.unicodeChar != 0
 
     /// A Paste key, the on-screen keyboard's too (`sendKeyEvent`): the text
     /// is not part of the word that keyboard was making in place, which it
@@ -1056,8 +1058,11 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         }
     }
 
+    /// The keyboard's words. Out of sight the terminal takes none of them
+    /// (`TerminalModel.outOfSight`): the keyboard may still be up over a chat.
     private inner class Connection(view: View) : BaseInputConnection(view, false) {
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            if (model.outOfSight) return true
             val s = text?.toString() ?: return true
             val inPlace = sent
             if (inPlace != null) {
@@ -1099,6 +1104,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
 
         /// The keyboard's own Paste and Copy, as on its editing panel.
         override fun performContextMenuAction(id: Int): Boolean {
+            if (model.outOfSight) return true
             when (id) {
                 android.R.id.paste, android.R.id.pasteAsPlainText -> {
                     // As the key bar's Paste: a word the keyboard was making
@@ -1116,6 +1122,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         }
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            if (model.outOfSight) return true
             val s = text?.toString() ?: ""
             val inPlace = sent
             if (inPlace != null || (composing == null && s.isNotEmpty() && composesInPlace())) {
@@ -1153,7 +1160,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             // While composing the IME edits its own buffer, not the pane.
-            if (composing != null || sent != null) return true
+            if (model.outOfSight || composing != null || sent != null) return true
             fromIme { repeat(beforeLength) { model.key("Backspace") } }
             return true
         }
@@ -1166,6 +1173,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
         }
 
         override fun performEditorAction(actionCode: Int): Boolean {
+            if (model.outOfSight) return true
             fromIme { model.key("Enter") }
             return true
         }

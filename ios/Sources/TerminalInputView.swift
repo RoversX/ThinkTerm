@@ -611,6 +611,10 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     }
 
     // MARK: what the keyboard typed
+    //
+    // Out of sight (`TerminalModel.outOfSight`) the view may still have the
+    // keys, a hardware keyboard's as the one's on the screen under a chat:
+    // they go nowhere.
 
     /// Something other than the keyboard typed (the key bar, a paste, a
     /// hardware key), or the line is another's now (a tap, a pane gone):
@@ -625,7 +629,7 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     /// Sends the keyboard's text and keeps it. A line break is the Enter
     /// key, and enters everything before it.
     private func type(_ text: String) {
-        guard let model, !text.isEmpty else { return }
+        guard let model, !model.outOfSight, !text.isEmpty else { return }
         // A sticky Ctrl or Alt makes a chord of it: a key, not text. Return
         // is the Enter key with it (Alt+Enter, not Alt and a line feed).
         if model.ctrlSticky || model.altSticky {
@@ -672,7 +676,7 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     /// followed the stretch, typed again. False when the stretch is not
     /// the keyboard's to change, or cuts a character in two.
     private func retype(_ a: Int, _ b: Int, with text: String) -> Bool {
-        guard let model, marked == nil, a >= settled, a <= b, !model.ctrlSticky, !model.altSticky,
+        guard let model, !model.outOfSight, marked == nil, a >= settled, a <= b, !model.ctrlSticky, !model.altSticky,
               let from = typedIndex(a), let to = typedIndex(b) else { return false }
         let rest = String(typed[to...])
         sending = true
@@ -727,7 +731,7 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     }
 
     func deleteBackward() {
-        if marked != nil { return }
+        if marked != nil || model?.outOfSight == true { return }
         caret = nil
         if let selection = typedSelection, retype(selection.a, selection.b, with: "") { return }
         typedSelection = nil
@@ -859,6 +863,9 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     }
 
     func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        // The terminal may keep first responder under a chat. A later
+        // unmarkText must never commit a word started behind it.
+        guard model?.outOfSight == false else { endComposing(); return }
         let text = markedText ?? ""
         if text.isEmpty {
             endComposing()
@@ -1153,7 +1160,8 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     }
 
     override func paste(_ sender: Any?) {
-        model?.pasteFromClipboard()
+        guard let model, !model.outOfSight else { return }
+        model.pasteFromClipboard()
     }
 
     override func selectAll(_ sender: Any?) {
@@ -1260,7 +1268,7 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
 
     @objc private func hardwareKey(_ cmd: UIKeyCommand) {
         letGoOfHeld()
-        guard let input = cmd.input else { return }
+        guard let input = cmd.input, model?.outOfSight == false else { return }
         let flags = cmd.modifierFlags
         let ctrl = flags.contains(.control), alt = flags.contains(.alternate), shift = flags.contains(.shift)
         // Ctrl+Shift+C and V copy and paste, as Command's do: the
@@ -1297,7 +1305,8 @@ final class TerminalInputView: UIScrollView, UITextInput, UIGestureRecognizerDel
     private var heldTurn = 0
 
     private func send(_ key: PressedKey) {
-        model?.key(key.name, ctrl: key.ctrl, alt: key.alt, shift: key.shift)
+        guard let model, !model.outOfSight else { return }
+        model.key(key.name, ctrl: key.ctrl, alt: key.alt, shift: key.shift)
     }
 
     private func hold(_ press: UIPress, _ key: PressedKey) {

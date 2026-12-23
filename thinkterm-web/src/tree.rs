@@ -195,6 +195,21 @@ pub struct TreeModel {
     repos: HashMap<String, codec::ThinkTermProjectRepo>,
 }
 
+/// The tab that opening `thread` shows: the one it was left at here
+/// (`recent`, the latest first), else its window's active one.
+pub fn tab_opened(thread: &ThinkTermSessionThread, recent: &[TabId]) -> Option<TabId> {
+    let tabs = &thread.tabs;
+    let left_at = recent
+        .iter()
+        .find(|id| tabs.iter().any(|tab| tab.tab_id == **id));
+    left_at.copied().or_else(|| {
+        tabs.iter()
+            .find(|tab| tab.is_active)
+            .or(tabs.first())
+            .map(|tab| tab.tab_id)
+    })
+}
+
 impl TreeModel {
     pub(crate) fn take_observed_runs(&mut self, server: String) -> ObservedRuns {
         ObservedRuns { server, panes: std::mem::take(&mut self.observed_runs) }
@@ -1372,6 +1387,26 @@ mod tests {
         t.work_status = ThinkTermSessionWorkStatus::Idle;
         t.is_unread = true;
         assert_eq!(m.status_of(&t), Status::Idle);
+    }
+
+    #[test]
+    fn a_thread_opens_on_the_tab_it_was_left_at_or_else_on_its_active_one() {
+        let mut three = thread(
+            "t",
+            Some("ws"),
+            vec![(1, vec![10]), (2, vec![20]), (3, vec![30])],
+        );
+        for tab in &mut three.tabs {
+            tab.is_active = tab.tab_id == 2;
+        }
+        assert_eq!(tab_opened(&three, &[]), Some(2));
+        // Another thread's tabs say nothing of this one's.
+        assert_eq!(tab_opened(&three, &[9, 8]), Some(2));
+        assert_eq!(tab_opened(&three, &[9, 3, 1]), Some(3));
+        three.tabs[1].is_active = false;
+        assert_eq!(tab_opened(&three, &[]), Some(1));
+        three.tabs.clear();
+        assert_eq!(tab_opened(&three, &[1]), None);
     }
 
     #[test]

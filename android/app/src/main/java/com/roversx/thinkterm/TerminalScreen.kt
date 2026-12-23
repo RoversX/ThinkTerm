@@ -49,7 +49,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -90,32 +89,28 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -264,43 +259,45 @@ fun TerminalScreen(
     LaunchedEffect(model.chatWith?.pane) {
         if (model.chatWith != null) showRight = false
     }
+    // The overview over the terminal's page, and the terminal's way into
+    // its card and back out of it.
+    val air = rememberGraphicsLayer()
+    val overview = remember(model, air, density) {
+        Overview(model, scope, air) { Size(model.cellWidth.toFloat(), model.cellHeight.toFloat()) * density.density }
+    }
+    DisposableEffect(overview) { onDispose { overview.leave() } }
     // Settled over the screen, the sidebar holds the terminal under it to
     // a frame a second, as the chat does: blurred away, it shows nothing a
     // frame at the display's rate would add. Pushed by a finger, springing
-    // back, or going, the terminal draws at once again.
-    LaunchedEffect(model, cover, wide) {
-        snapshotFlow {
-            (cover && showTree && !tracking && !leftSlide.isRunning && leftSlide.value >= 1f) ||
-                (!wide && showRight && !rightTracking && !rightSlide.isRunning && rightSlide.value >= 1f)
-        }
-            .collect { model.holdUnderCover(it) }
+    // back, or going, the terminal draws at once again. The same under the
+    // overview, which hides it.
+    fun sidebarOver() =
+        (cover && showTree && !tracking && !leftSlide.isRunning && leftSlide.value >= 1f) ||
+            (!wide && showRight && !rightTracking && !rightSlide.isRunning && rightSlide.value >= 1f)
+    LaunchedEffect(model, cover, wide, overview) {
+        snapshotFlow { sidebarOver() || overview.rests }.collect { model.holdUnderCover(it) }
     }
-    DisposableEffect(model) { onDispose { model.holdUnderCover(false) } }
+    // Nothing typed reaches the terminal under what lies over it, from the
+    // tap that brings that to the one that takes it away: the keyboard on
+    // the screen is put away then, one of the device's own is not.
+    LaunchedEffect(model, wide, overview) {
+        snapshotFlow {
+            val page = showSettings || showHosts || editingHost != null || serverHost != null
+            page || overview.shown || (!wide && (showTree || showRight)) || connectionCovers(model)
+        }.collect { model.coverTerminal(it) }
+    }
+    DisposableEffect(model) {
+        onDispose {
+            model.holdUnderCover(false)
+            model.coverTerminal(false)
+        }
+    }
     val coverProgress = remember { { leftSlide.value } }
     val rightProgress = remember { { rightSlide.value } }
     val pinned = wide && settings.sidebarPinned && (!rightColumn || roomForBoth)
     // The terminal's scheme follows the phone's side when none is picked.
     val systemDark = isSystemInDarkTheme()
     LaunchedEffect(model, systemDark) { model.appearanceMayHaveChanged() }
-
-    // The overview: the terminal shrinks into its thread's card and the
-    // cards fade in around it, as the desktop's Live Overview zooms out.
-    var overviewShown by remember { mutableStateOf(false) }
-    var terminalBounds by remember { mutableStateOf(Rect.Zero) }
-    // Where the screen's padded box starts, in root pixels: the frames
-    // the cards report are root pixels too.
-    var boxOrigin by remember { mutableStateOf(Offset.Zero) }
-    var cardBounds by remember { mutableStateOf<CardFrames?>(null) }
-    val zoom = remember { Animatable(0f) }
-    // Once in the card the terminal fades into the card's own preview,
-    // so the live card looks like every other one.
-    val fade = remember { Animatable(0f) }
-    // Once the terminal has faded, the live card shows its preview rows.
-    var livePreview by remember { mutableStateOf(false) }
-    val overviewOpen = overviewShown && zoom.value > 0f
-    var zoomTarget by remember { mutableStateOf<CardFrames?>(null) }
-    /// The thread whose card the terminal is moving into or out of.
-    var heroThread by remember { mutableStateOf<ThreadView?>(null) }
 
     val keyboardUp = WindowInsets.ime.getBottom(density) > 0
     // The keyboard as it is, and where its slide began and ends (the
@@ -311,7 +308,6 @@ fun TerminalScreen(
     @OptIn(ExperimentalLayoutApi::class)
     val keyboardTo = WindowInsets.imeAnimationTarget
     val keyboardHold = remember { KeyboardHold() }
-    val currentThread = model.threads?.current
 
     // The connection does not wait for the surface: the core attaches to
     // a pane when both have arrived, in whichever order they come.
@@ -348,27 +344,6 @@ fun TerminalScreen(
     }
 
 
-    /// Back to the terminal. A tapped card hands over its thread and its
-    /// frames: the terminal grows out of that card, not the one it came
-    /// from.
-    fun closeOverview(picked: ThreadView? = null, frames: CardFrames? = null) {
-        if (!overviewShown) return
-        if (picked != null && frames != null) {
-            heroThread = picked
-            zoomTarget = frames
-        }
-        scope.launch {
-            livePreview = false
-            hostView?.showPicture(true)
-            fade.animateTo(0f, tween(150))
-            zoom.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 400f))
-            overviewShown = false
-            zoomTarget = null
-            cardBounds = null
-            hostView?.input?.touchOverride = null
-        }
-    }
-
     // A banner's agent shown: whatever covers the terminal goes -- the
     // sidebars and the map, as a tap on one of their rows puts them away,
     // and the overview.
@@ -381,22 +356,30 @@ fun TerminalScreen(
         showPanes = false
         showHosts = false
         serverHost = null
-        closeOverview()
+        overview.close()
     }
 
+    // A thread picked in the sidebar, or made there, while the overview is
+    // up, or a chat opened: that one is wanted now, not its card.
+    var threadShows by remember { mutableIntStateOf(model.threadShows.count) }
+    LaunchedEffect(model.threadShows) {
+        if (model.threadShows.count == threadShows) return@LaunchedEffect
+        threadShows = model.threadShows.count
+        overview.follow(model.threadShows.thread)
+    }
+    LaunchedEffect(model.chatWith) { model.chatWith?.let { overview.follow(it.thread) } }
+
+    /// The overview, once the sidebar and the keyboard are out of the
+    /// terminal's way: it goes into its card from where it shows.
     fun openOverview() {
-        if (overviewShown) return
-        model.refreshViews()
+        if (overview.shown) return
         model.onHideKeyboard?.invoke()
-        cardBounds = null
-        zoomTarget = null
-        heroThread = currentThread
-        overviewShown = true
-        hostView?.input?.touchOverride = { closeOverview() }
-        // Without a card of its own (no threads, or none current) the
-        // terminal only fades.
-        if (currentThread == null) {
-            scope.launch { zoom.animateTo(1f, tween(250)) }
+        model.panelOpen = false
+        showPanes = false
+        overview.open {
+            withTimeoutOrNull(1_000) {
+                snapshotFlow { leftSlide.value < 0.05f && keyboardNow.getBottom(density) == 0 }.first { it }
+            }
         }
     }
 
@@ -417,25 +400,6 @@ fun TerminalScreen(
         } else if (serverHost == null && resting) {
             model.enterScreen()
             resting = false
-        }
-    }
-
-    // The card's thumbnail is laid out: the terminal goes there. Only the
-    // first report counts; later ones must not restart the animation.
-    fun cardLaidOut(frame: CardFrames?) {
-        cardBounds = frame
-        if (frame == null || !overviewShown || zoomTarget != null || terminalBounds.width <= 0f) return
-        zoomTarget = frame
-        scope.launch {
-            zoom.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 300f))
-            if (overviewShown) {
-                fade.animateTo(1f, tween(180))
-                // A faded layer is not enough: the texture repaints itself on
-                // every new frame (the cursor's blink) and can show through
-                // for one; hidden outright, it cannot.
-                hostView?.showPicture(false)
-                livePreview = overviewShown
-            }
         }
     }
 
@@ -476,7 +440,7 @@ fun TerminalScreen(
             showTree -> showTree = false
             showRight -> showRight = false
             showPanes -> showPanes = false
-            overviewShown -> closeOverview()
+            overview.shown -> overview.close()
             // The find bar goes before the page it is on, but only once
             // nothing covers it: a page over it takes the back first.
             model.finding && model.chatWith == null -> model.endFind()
@@ -504,7 +468,7 @@ fun TerminalScreen(
     SystemBars(
         dark = when {
             pageOpen -> isSystemInDarkTheme()
-            overviewShown -> true
+            overview.covers -> true
             else -> Chrome.of(model.background).dark
         },
     )
@@ -519,7 +483,7 @@ fun TerminalScreen(
         }.background(listBackdrop(chrome.dark))) {
             val drawerWidth = minOf(320.dp, maxWidth * 0.84f)
             val drawerPx = with(density) { drawerWidth.toPx() }
-            val canPullEdge = !showTree && !showRight && !showPanes && !overviewShown &&
+            val canPullEdge = !showTree && !showRight && !showPanes && !overview.shown &&
                 !pageOpen && !leaving && !model.finding && model.selectionMenuAt == null &&
                 model.install == null && (model.chatWith != null || !connectionCovers(model))
             val canPull = cover && canPullEdge
@@ -531,6 +495,17 @@ fun TerminalScreen(
             fun openCover() {
                 model.onHideKeyboard?.invoke()
                 showTree = true
+            }
+            /// A bar's sidebar button: a column on a wide screen, shown or
+            /// hidden, or in the right one's place where there is no room for
+            /// both; the drawer on a narrow one.
+            fun toggleSidebar() {
+                if (rightColumn && !roomForBoth) {
+                    showRight = false
+                    settings.sidebarPinned = true
+                } else if (wide) {
+                    settings.sidebarPinned = !settings.sidebarPinned
+                } else openCover()
             }
             fun openRight() {
                 if (!wide) model.onHideKeyboard?.invoke()
@@ -701,12 +676,12 @@ fun TerminalScreen(
                         onSettings = { showSettings = true },
                         onHosts = if (cover) ({ showHosts = true }) else null,
                         // Under no chat: the overview is the terminal's.
-                        onOverview = { showTree = false; model.closeChat(); if (overviewShown) closeOverview() else openOverview() },
+                        onOverview = { showTree = false; model.closeChat(); if (overview.shown) overview.close() else openOverview() },
                         onServerStatus = { openServerStatus(it) },
                         // The whole page goes, the sidebar with it: one move.
                         onLeave = ::leaveSidebar,
                         onHost = onHost,
-                        overviewOn = overviewShown,
+                        overviewOn = overview.shown,
                         drawerOpen = showTree,
                         coveredPage = coveredPage,
                         coverProgress = coverProgress,
@@ -742,6 +717,14 @@ fun TerminalScreen(
                 }
             }
             val moved = !cover && leftSlide.value > 0f
+            // The terminal's page is clear of the system's bars and the
+            // camera's cutout: at its start, the pinned sidebar is, and the
+            // terminal starts right beside it.
+            val clear = if (pinned) {
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End + WindowInsetsSides.Bottom)
+            } else {
+                WindowInsets.safeDrawing
+            }
             // The screen, the whole height of the display: it slides off a
             // sidebar with its corners rounded and a shadow under it.
             Box(
@@ -777,11 +760,11 @@ fun TerminalScreen(
                                 done = {},
                                 onEditHost = { editingHost = model.host },
                                 onSettings = { showSettings = true },
-                                onOverview = { model.closeChat(); if (overviewShown) closeOverview() else openOverview() },
+                                onOverview = { model.closeChat(); if (overview.shown) overview.close() else openOverview() },
                                 onServerStatus = { openServerStatus(it) },
                                 onLeave = { onBack() },
                                 onHost = onHost,
-                                overviewOn = overviewShown,
+                                overviewOn = overview.shown,
                                 drawerOpen = model.chatWith != null,
                             )
                         }
@@ -791,109 +774,33 @@ fun TerminalScreen(
                         Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .background(lerp(model.background, Color(0xFF0F0F0F), zoom.value))
-                            // Clear of the system's bars and the camera's cutout:
-                            // at its start, the pinned sidebar is, and the
-                            // terminal starts right beside it.
-                            .windowInsetsPadding(
-                                if (pinned) {
-                                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End + WindowInsetsSides.Bottom)
-                                } else {
-                                    WindowInsets.safeDrawing
-                                }
-                            )
-                            .onGloballyPositioned { boxOrigin = it.positionInRoot() }
+                            .graphicsLayer { alpha = overview.page() }
+                            .background(model.background)
+                            .windowInsetsPadding(clear)
                     ) {
                         Box(
                             Modifier
                                 .matchParentSize()
                                 .layerBackdrop(pageGlass)
-                                .background(lerp(model.background, Color(0xFF0F0F0F), zoom.value))
+                                .background(model.background)
                         )
-                        if (overviewShown) {
-                            // Under the bar, which stays: the threads and the way back.
-                            Box(Modifier.fillMaxSize().padding(top = 48.dp).graphicsLayer { alpha = zoom.value }) {
-                                OverviewScreen(
-                                    model = model,
-                                    liveThread = currentThread?.id,
-                                    livePreview = livePreview,
-                                    onCardBounds = { cardLaidOut(it) },
-                                    onDismiss = { picked, frames -> closeOverview(picked, frames) },
-                                )
-                            }
-                        }
-
-                        // Above the cards, so the shrunken terminal shows in its card. The
-                        // strips and bars leave while the overview is up, so the cards get
-                        // the taps; the terminal's own touches close it.
                         Column(Modifier.fillMaxSize().zIndex(1f).imePadding()) {
-                            // The bar stays through the overview, as the iOS navigation
-                            // bar does: there it carries the overview's name and the
-                            // way back.
                             TopBar(
                                 model = model,
                                 glass = pageGlass,
-                                overview = overviewShown,
                                 wide = wide,
-                                // The keyboard goes first, or the panel sits on it.
-                                // A column on a wide screen, shown or hidden; the
-                                // drawer on a narrow one.
-                                onTree = {
-                                    if (rightColumn && !roomForBoth) {
-                                        showRight = false
-                                        settings.sidebarPinned = true
-                                    } else if (wide) {
-                                        settings.sidebarPinned = !settings.sidebarPinned
-                                    } else openCover()
-                                },
+                                onTree = ::toggleSidebar,
                                 onRight = { if (showRight) showRight = false else openRight() },
-                                onCloseOverview = { closeOverview() },
                             )
 
-                            // The terminal, scaled to the card's width and moved into it as
-                            // the zoom goes from 0 to 1; the card keeps the bottom of it,
-                            // the newest rows, as the other cards' previews do.
+                            // What the keyboard's slide lets overhang is cut off.
                             Box(
                                 Modifier
                                     .fillMaxWidth()
                                     .weight(1f)
-                                    .onGloballyPositioned { if (!overviewShown) terminalBounds = it.boundsInRoot() }
-                                    .graphicsLayer {
-                                        val t = zoom.value
-                                        val target = zoomTarget
-                                        transformOrigin = TransformOrigin(0f, 0f)
-                                        if (target != null && terminalBounds.width > 0) {
-                                            val thumb = target.thumb
-                                            val s = thumb.width / terminalBounds.width
-                                            val scale = 1f + (s - 1f) * t
-                                            val top = (terminalBounds.height - thumb.height / s) * t
-                                            scaleX = scale
-                                            scaleY = scale
-                                            translationX = (thumb.left - terminalBounds.left) * t
-                                            translationY = (thumb.top - terminalBounds.top) * t - top * scale
-                                            // The card's own corners, once the terminal is in it.
-                                            val r = 13.dp.toPx() / scale * t
-                                            shape = RoundedCornerShape(bottomStart = r, bottomEnd = r)
-                                            alpha = 1f - fade.value
-                                        } else {
-                                            scaleX = 1f
-                                            scaleY = 1f
-                                            translationX = 0f
-                                            translationY = 0f
-                                            if (target == null && overviewShown) alpha = 1f - t
-                                        }
-                                        clip = true
-                                    }
-                                    .drawWithContent {
-                                        val target = zoomTarget
-                                        if (target != null && terminalBounds.width > 0) {
-                                            val s = target.thumb.width / terminalBounds.width
-                                            val top = (size.height - target.thumb.height / s) * zoom.value
-                                            clipRect(top = top) { this@drawWithContent.drawContent() }
-                                        } else {
-                                            drawContent()
-                                        }
-                                    }
+                                    .onGloballyPositioned { overview.terminalPlaced(it) }
+                                    .clipToBounds()
+                                    .drawWithContent { overview.terminal(this) }
                                     .background(model.background)
                             ) {
                                 AndroidView(
@@ -907,141 +814,70 @@ fun TerminalScreen(
                                         .then(if (canPullEdge && !fromChat && !sidebarVisible) swipe(true, PointerEventPass.Initial, right = true) else Modifier)
                                         .layerBackdrop(glass),
                                 )
-                                if (!overviewOpen) {
-                                    CompositionLocalProvider(LocalGlass provides glass) {
-                                        TerminalOverlays(model, showLog.value)
-                                        // Over the terminal's top: in the layout it
-                                        // would resize the terminal as it comes and goes.
-                                        StatusCapsule(model, Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 16.dp, end = 16.dp))
-                                    }
+                                CompositionLocalProvider(LocalGlass provides glass) {
+                                    TerminalOverlays(model, showLog.value)
+                                    // Over the terminal's top: in the layout it
+                                    // would resize the terminal as it comes and goes.
+                                    StatusCapsule(model, Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 16.dp, end = 16.dp))
                                 }
                             }
 
-                            if (!overviewOpen) {
-                                // Under the terminal whether the keyboard is up or not,
-                                // so the terminal is sized once as it comes and goes:
-                                // the tab's panes, then the keys.
-                                // Out of sight while the connection page covers the
-                                // terminal, but still in the layout: the terminal keeps
-                                // its size, and the pane is not resized twice a dial.
-                                val covered = connectionCovers(model)
-                                // The first moments of a dial back from the
-                                // background: dimmed, and not taking a touch,
-                                // the connection not being live yet.
-                                val held = model.cardHeld &&
-                                    ConnectionPhase.of(model.connection).let { it != null && it !is ConnectionPhase.Failed }
-                                val keysAlpha by androidx.compose.animation.core.animateFloatAsState(
-                                    if (covered) 0f else if (held) 0.4f else 1f, tween(200), label = "keys",
-                                )
-                                Box {
-                                    Column(
-                                        // With the keyboard up it sits on the keyboard; down,
-                                        // clear of the screen's edge, as on iOS.
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .graphicsLayer { alpha = keysAlpha }
-                                            .keysPadding(keyboardNow),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        UploadStrip(model, pageGlass)
-                                        // A wide screen shows the split's panes side by
-                                        // side, each stack in its bar: the switcher only
-                                        // where no bars are drawn (turned off, or one
-                                        // frame alone, perhaps with panes stacked in it).
-                                        if (!wide || !(settings.paneBars && model.navs.size > 1)) {
-                                            PaneSwitcher(model, pageGlass) { model.onHideKeyboard?.invoke(); showPanes = true }
-                                        }
-                                        KeyBar(
-                                            model = model,
-                                            keyboardUp = keyboardUp,
-                                            glass = pageGlass,
-                                            onOpenSettings = { showSettings = true },
-                                            hardKeyboard = hardKeyboard,
-                                        )
-                                    }
-                                    if (covered || held) {
-                                        Box(
-                                            Modifier.matchParentSize().pointerInput(Unit) {
-                                                awaitPointerEventScope {
-                                                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
-                                                }
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // The card's own header rides along with the terminal: laid out at
-                        // the card's size, blown up to the terminal's width, and shrunk with
-                        // the same zoom, so the whole card closes in, not just its bottom.
-                        val hero = zoomTarget
-                        val heroThread = heroThread
-                        if (hero != null && heroThread != null && terminalBounds.width > 0) {
-                            val sEnd = hero.thumb.width / terminalBounds.width
-                            val headerPx = hero.thumb.top - hero.card.top
-                            val cardW = with(density) { hero.card.width.toDp() }
-                            val headerH = with(density) { headerPx.toDp() }
-                            Box(
-                                Modifier
-                                    .zIndex(2f)
-                                    .requiredSize(cardW, headerH)
-                                    .graphicsLayer {
-                                        val t = zoom.value
-                                        val scale = (1f + (sEnd - 1f) * t) / sEnd
-                                        transformOrigin = TransformOrigin(0f, 0f)
-                                        scaleX = scale
-                                        scaleY = scale
-                                        // Its bottom sits on the slice of terminal the card keeps.
-                                        val thumbTop = terminalBounds.top + (hero.thumb.top - terminalBounds.top) * t
-                                        translationX = terminalBounds.left + (hero.thumb.left - terminalBounds.left) * t - boxOrigin.x
-                                        translationY = thumbTop - headerPx * scale - boxOrigin.y
-                                        alpha = t * (1f - fade.value)
-                                        val r = 13.dp.toPx() * t
-                                        shape = RoundedCornerShape(topStart = r, topEnd = r)
-                                        clip = true
-                                    }
-                                    .background(Color(0xFF1A1C21))
-                            ) {
-                                ThreadCardHeader(heroThread, MaterialTheme.colorScheme.primary, Modifier.fillMaxWidth())
-                            }
-                            // The moving card's border, around header and terminal slice
-                            // together; the card's own border waits until it has landed.
-                            val accent = MaterialTheme.colorScheme.primary
-                            Spacer(
-                                Modifier
-                                    .fillMaxSize()
-                                    .zIndex(2.5f)
-                                    .drawWithContent {
-                                        val t = zoom.value
-                                        val a = t * (1f - fade.value)
-                                        if (a <= 0f) return@drawWithContent
-                                        val scale = 1f + (sEnd - 1f) * t
-                                        val top = (terminalBounds.height - hero.thumb.height / sEnd) * t
-                                        val left = terminalBounds.left + (hero.thumb.left - terminalBounds.left) * t - boxOrigin.x
-                                        val thumbTop = terminalBounds.top + (hero.thumb.top - terminalBounds.top) * t - boxOrigin.y
-                                        // The header is laid out at the card's size and blown
-                                        // up by 1/sEnd before the zoom scales it.
-                                        val headerH = headerPx * scale / sEnd
-                                        val frameTop = thumbTop - headerH
-                                        val w = terminalBounds.width * scale
-                                        val h = headerH + (terminalBounds.height - top) * scale
-                                        val r = 13.dp.toPx() * t
-                                        val stroke = 2.dp.toPx()
-                                        drawRoundRect(
-                                            color = accent.copy(alpha = accent.alpha * a),
-                                            topLeft = Offset(left + stroke / 2, frameTop + stroke / 2),
-                                            size = androidx.compose.ui.geometry.Size(w - stroke, h - stroke),
-                                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
-                                            style = androidx.compose.ui.graphics.drawscope.Stroke(stroke),
-                                        )
-                                    }
+                            // Under the terminal whether the keyboard is up or not,
+                            // so the terminal is sized once as it comes and goes:
+                            // the tab's panes, then the keys.
+                            // Out of sight while the connection page covers the
+                            // terminal, but still in the layout: the terminal keeps
+                            // its size, and the pane is not resized twice a dial.
+                            val covered = connectionCovers(model)
+                            // The first moments of a dial back from the
+                            // background: dimmed, and not taking a touch,
+                            // the connection not being live yet.
+                            val held = model.cardHeld &&
+                                ConnectionPhase.of(model.connection).let { it != null && it !is ConnectionPhase.Failed }
+                            val keysAlpha by androidx.compose.animation.core.animateFloatAsState(
+                                if (covered) 0f else if (held) 0.4f else 1f, tween(200), label = "keys",
                             )
+                            Box {
+                                Column(
+                                    // With the keyboard up it sits on the keyboard; down,
+                                    // clear of the screen's edge, as on iOS.
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .graphicsLayer { alpha = keysAlpha }
+                                        .keysPadding(keyboardNow),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    UploadStrip(model, pageGlass)
+                                    // A wide screen shows the split's panes side by
+                                    // side, each stack in its bar: the switcher only
+                                    // where no bars are drawn (turned off, or one
+                                    // frame alone, perhaps with panes stacked in it).
+                                    if (!wide || !(settings.paneBars && model.navs.size > 1)) {
+                                        PaneSwitcher(model, pageGlass) { model.onHideKeyboard?.invoke(); showPanes = true }
+                                    }
+                                    KeyBar(
+                                        model = model,
+                                        keyboardUp = keyboardUp,
+                                        glass = pageGlass,
+                                        onOpenSettings = { showSettings = true },
+                                        hardKeyboard = hardKeyboard,
+                                    )
+                                }
+                                if (covered || held) {
+                                    Box(
+                                        Modifier.matchParentSize().pointerInput(Unit) {
+                                            awaitPointerEventScope {
+                                                while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
                         }
 
                         // Over the whole page too, under the pane map.
                         Box(Modifier.fillMaxSize().zIndex(2.6f)) {
-                            ConnectionPage(model, overviewOpen, onEditHost = { editingHost = model.host }, onBack = { model.disconnect(); onBack() })
+                            ConnectionPage(model, overview.shown, onEditHost = { editingHost = model.host }, onBack = { model.disconnect(); onBack() })
                         }
                         if (showPanes) {
                             // Over the whole page, the bars at its foot included.
@@ -1050,6 +886,21 @@ fun TerminalScreen(
                             }
                         }
                     }
+                }
+                // The overview over the terminal's page, beside the sidebar's
+                // column on a wide screen as the chat is.
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(start = if (pinned) SIDEBAR_COLUMN + 1.dp else 0.dp)
+                        .onGloballyPositioned { overview.stagePlaced(it) }
+                ) {
+                    OverviewLayer(
+                        overview, model, clear,
+                        asksNames = !pinned && !sidebarVisible,
+                        inSight = { !pageOpen && !sidebarOver() },
+                        onSidebar = ::toggleSidebar,
+                    )
                 }
                 if (model.chatWith != null) {
                     // The chat with an agent, over the whole screen and its
@@ -1064,7 +915,7 @@ fun TerminalScreen(
                             sidebarSwipe = if (canPull) swipe(opening = true) else Modifier,
                             onSidebar = {
                                 model.onHideKeyboard?.invoke()
-                                if (wide) settings.sidebarPinned = !settings.sidebarPinned else showTree = true
+                                toggleSidebar()
                             },
                             onTerminal = { model.closeChat() },
                         )
@@ -1305,35 +1156,14 @@ private fun commitCover(distance: Float, velocity: Float): Boolean =
 private fun TopBar(
     model: TerminalModel,
     glass: com.kyant.backdrop.Backdrop,
-    overview: Boolean,
     wide: Boolean,
     onTree: () -> Unit,
     onRight: () -> Unit,
-    onCloseOverview: () -> Unit,
 ) {
-    if (overview) {
-        Row(
-            Modifier.fillMaxWidth().height(54.dp).padding(horizontal = BAR_EDGE),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            BarCircle("panel-left", glass, onTree)
-            Text(
-                tr("overview"),
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 17.sp,
-                maxLines = 1,
-                modifier = Modifier.weight(1f).padding(start = 4.dp),
-            )
-            BarCircle("x", glass, onCloseOverview)
-        }
-        return
-    }
     // The tabs have the whole row, scrolling under the round buttons at its
     // ends, as iOS's do: the shadows of their glass are whole, not cut off
     // square where a strip between the buttons would end.
-    Box(Modifier.fillMaxWidth().height(54.dp)) {
+    Box(Modifier.fillMaxWidth().height(TERMINAL_BAR)) {
         val inset = BAR_EDGE + BAR_CIRCLE + 8.dp
         TabStrip(
             model, glass, inset = inset,
@@ -1344,30 +1174,34 @@ private fun TopBar(
             Modifier.fillMaxSize().padding(horizontal = BAR_EDGE),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BarCircle("panel-left", glass, onTree)
+            BarCircle("panel-left", glass, onClick = onTree)
             Spacer(Modifier.weight(1f))
             if (wide) {
                 SplitCircle(model, glass)
                 Spacer(Modifier.width(8.dp))
             }
-            BarCircle("panel-right", glass, onRight)
+            BarCircle("panel-right", glass, onClick = onRight)
         }
     }
 }
 
-/// The bar's round buttons, and their room from the screen's edge.
+/// The bar's height, its round buttons, and their room from the screen's
+/// edge.
+internal val TERMINAL_BAR = 54.dp
 private val BAR_CIRCLE = 42.dp
-private val BAR_EDGE = 10.dp
+internal val BAR_EDGE = 10.dp
 /// How far tabs fade before a round button they scroll under.
 private val TAB_FADE = 24.dp
 
-/// A round glass button of the bar's.
+/// A round glass button of the bar's; `label` is what a screen reader calls
+/// it.
 @Composable
-private fun BarCircle(icon: String, glass: com.kyant.backdrop.Backdrop, onClick: () -> Unit) {
+internal fun BarCircle(icon: String, glass: com.kyant.backdrop.Backdrop, label: String? = null, onClick: () -> Unit) {
     Box(
         Modifier
             .size(BAR_CIRCLE)
             .glass(glass, LocalChrome.current.dark, CircleShape)
+            .then(if (label != null) Modifier.semantics { contentDescription = label } else Modifier)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -2076,6 +1910,11 @@ sealed class ConnectionPhase {
     }
 }
 
+/// No touch on it goes on to what lies under it. None is consumed here: a
+/// button in it would lose its tap to that as soon as the finger moved at
+/// all, and a list its slow scroll.
+internal fun Modifier.stopsTouches(): Modifier = pointerInput(Unit) {}
+
 enum class CardAction { Retry, ForgetKeyAndRetry, Edit, Back, Install, Update }
 
 /// The connection page, over the whole screen, the bars included: the star
@@ -2189,11 +2028,7 @@ private fun BoxScope.ConnectionCard(
         Modifier
             .fillMaxSize()
             // Every touch is the page's: none reaches the terminal under it.
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
-                }
-            }
+            .stopsTouches()
             // The sky runs under the system's bars and the keyboard; the
             // words and the buttons stay clear of them.
             .safeDrawingPadding()
@@ -2436,11 +2271,7 @@ private fun BoxScope.InstallCard(model: TerminalModel, install: HostInstall, hos
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
-                }
-            }
+            .stopsTouches()
             .safeDrawingPadding()
             .padding(horizontal = 28.dp),
         contentAlignment = Alignment.TopCenter,

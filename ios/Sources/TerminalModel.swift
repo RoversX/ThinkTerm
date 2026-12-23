@@ -21,6 +21,7 @@ import CoreGraphics
 @Observable final class TerminalInputOverlay {
     var composing: String?
     var cellHeight: Double = 20
+    @ObservationIgnored var cellWidth: Double = 8
     private(set) var scroll: (Double, Int) = (0, 0)
     private(set) var scrollShown = false
     @ObservationIgnored private var hideScroll: Timer?
@@ -1461,15 +1462,29 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         screenSerials[pane, default: 0] += 1
     }
 
-    /// Draw a pane's screen `pixels` large off the main thread: `done` has
-    /// it, unless the screens were let go meanwhile. Not kept: a flight to
-    /// the terminal's size wants it once.
-    func paint(pane: Int, pixels: CGSize, done: @escaping (CGImage) -> Void) {
+    /// How a card's picture, `thumb` points large, is drawn for a screen of
+    /// `scale` pixels to the point: as the terminal is, which is `stage`
+    /// points large, made that much smaller. `grown`, the same picture as
+    /// large as the terminal.
+    func screenShape(thumb: CGSize, stage: CGSize, scale: CGFloat, grown: Bool = false) -> ScreenShape {
+        let size = grown ? stage : thumb
+        let cell = scale * size.width / max(stage.width, 1)
+        return ScreenShape(
+            size: CGSize(width: size.width * scale, height: size.height * scale),
+            cell: CGSize(width: inputOverlay.cellWidth * cell, height: inputOverlay.cellHeight * cell),
+            clear: 4 * scale * size.width / max(thumb.width, 1)
+        )
+    }
+
+    /// Draw a pane's screen as `shape` has it off the main thread: `done`
+    /// has it, unless the screens were let go meanwhile. Not kept: a flight
+    /// to the terminal's size wants it once.
+    func paint(pane: Int, shape: ScreenShape, done: @escaping (CGImage) -> Void) {
         guard let screen = screens[pane] else { return }
         let face = terminalFace
         let turn = paintTurn
         painter.async { [weak self] in
-            let picture = ScreenPainter.paint(screen, pixels: pixels, face: face)
+            let picture = ScreenPainter.paint(screen, shape: shape, face: face)
             DispatchQueue.main.async {
                 guard let self, self.screensWanted, turn == self.paintTurn, let picture else { return }
                 done(picture)
@@ -1478,8 +1493,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     /// Draw a pane's screen for its card; `pictures` has it once it is.
-    func paintScreen(pane: Int, pixels: CGSize) {
-        paint(pane: pane, pixels: pixels) { [weak self] picture in self?.pictures[pane] = picture }
+    func paintScreen(pane: Int, shape: ScreenShape) {
+        paint(pane: pane, shape: shape) { [weak self] picture in self?.pictures[pane] = picture }
     }
 
     /// The face the terminal draws in, by its PostScript name, which is
@@ -1522,7 +1537,16 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         terminalEntry = nil
         inputView?.lineDisturbed()
         core.sideClick(kind: kind, id: id, flag: flag)
+        if kind == "new-thread" { threadShows = ThreadShow(count: threadShows.count + 1, thread: nil) }
     }
+
+    /// The thread the sidebar was last asked to show; none for a new one,
+    /// which has its name from the host. The overview closes into it.
+    struct ThreadShow: Equatable {
+        var count = 0
+        var thread: String?
+    }
+    @Published private(set) var threadShows = ThreadShow()
 
     func sideKey(_ key: String, value: String) {
         core.sideKey(key: key, value: value)
@@ -1599,6 +1623,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func openThread(_ id: String, space: String?) {
         if let space, tree?.spaces.first(where: { $0.current })?.id != space { core.setSpace(id: space) }
         sideClick("thread", id: id)
+        threadShows = ThreadShow(count: threadShows.count + 1, thread: id)
     }
 
     func setSpace(_ id: String) { core.setSpace(id: id) }
@@ -1792,7 +1817,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         // Its rows go unread under the chat (`applyScreenWanted`). It
         // keeps the keyboard: giving it up would resize the terminal (and
         // redraw the agent in it), and taking it back would raise it over
-        // whatever page the chat closes to.
+        // whatever page the chat closes to. What is typed on it before the
+        // chat's own field has it reaches nothing (`outOfSight`).
+        inputView?.dropComposition()
         applyScreenWanted()
     }
 
@@ -1801,6 +1828,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         terminalEntry = nil
         guard chatWith != nil else { return }
         parkChatFiles(chatFeed.chat)
+        inputView?.dropComposition()
         chatWith = nil
         chatFeed.snapshot = nil
         core.chatClose()
@@ -1845,6 +1873,19 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         applyHold()
         // What it came to meanwhile, drawn as the sidebar goes.
         if !hold { requestOneFrame() }
+    }
+
+    /// A sidebar, the overview or the connection page lies over the terminal
+    /// (`coverTerminal`).
+    private var covered = false
+    /// Nobody sees the terminal: something lies over it, or a chat does. Its
+    /// view may have the keys all the same, and drops what is typed.
+    var outOfSight: Bool { covered || chatWith != nil }
+
+    func coverTerminal(_ covers: Bool) {
+        guard covers != covered else { return }
+        covered = covers
+        inputView?.dropComposition()
     }
 
     // MARK: files sent in the chat
@@ -2330,8 +2371,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if let r = layout.range(of: "\"cell\":["),
            let end = layout[r.upperBound...].firstIndex(of: "]") {
             let parts = layout[r.upperBound..<end].split(separator: ",")
-            if parts.count == 2, let h = Double(parts[1]), h > 0, h != inputOverlay.cellHeight {
-                inputOverlay.cellHeight = h
+            if parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]), w > 0, h > 0 {
+                inputOverlay.cellWidth = w
+                if h != inputOverlay.cellHeight { inputOverlay.cellHeight = h }
             }
         }
         if let r = layout.range(of: "\"scroll\":["),
@@ -3009,6 +3051,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         q.asyncAfter(deadline: .now() + 7.0) {
             guard let v = self.inputView else { self.check("input view", false, "missing"); return }
             let base = sent
+            self.coverTerminal(true)
+            v.setMarkedText("hidden", selectedRange: NSRange(location: 6, length: 0))
+            self.check("hidden terminal ignores composition", v.marked == nil, "marked=\(v.marked ?? "nil")")
+            self.coverTerminal(false)
+            v.unmarkText()
             v.setMarkedText("n", selectedRange: NSRange(location: 1, length: 0))
             v.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
             v.setMarkedText("nih", selectedRange: NSRange(location: 3, length: 0))

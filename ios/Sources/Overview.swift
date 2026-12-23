@@ -17,6 +17,8 @@ struct OverviewScreen: View {
     var liveThread: String?
     /// The live card's picture shows: the terminal has faded into it.
     var liveShown: Bool
+    /// Nothing lies over the cards.
+    var inSight: Bool
     /// Where a card's picture is, in the screen's space, as it moves.
     var onThumb: (String, CGRect) -> Void
     var onPick: (ThreadView) -> Void
@@ -132,9 +134,9 @@ struct OverviewScreen: View {
         .simultaneousGesture(MagnifyGesture().onEnded { value in
             if value.magnification > 1.25 { onClose() }
         })
-        .task(id: phase) {
-            // One ticker while the overview is up and the app in front.
-            guard phase == .active else { return }
+        .task(id: phase == .active && inSight) {
+            // One ticker while the cards show and the app is in front.
+            guard phase == .active, inSight else { return }
             while !Task.isCancelled {
                 for thread in threads where sight.shown?.contains(thread.id) ?? true {
                     if let pane = Self.pane(of: thread) { model.requestScreen(pane: pane) }
@@ -178,7 +180,10 @@ struct OverviewScreen: View {
         return Button { onPick(thread) } label: {
             VStack(alignment: .leading, spacing: 0) {
                 CardHeading(thread: thread)
-                ScreenThumb(model: model, pane: pane, picture: pane.flatMap { model.pictures[$0] }, serial: pane.flatMap { model.screenSerials[$0] } ?? 0)
+                ScreenThumb(
+                    model: model, pane: pane, picture: pane.flatMap { model.pictures[$0] },
+                    serial: pane.flatMap { model.screenSerials[$0] } ?? 0, stage: stage
+                )
                     .opacity(live && !liveShown ? 0 : 1)
                     // The terminal's own background under its picture, so a
                     // fade between the two never shows the card through.
@@ -249,6 +254,8 @@ struct ScreenThumb: View {
     let pane: Int?
     let picture: CGImage?
     let serial: Int
+    /// The terminal's size, whose shape the box has.
+    let stage: CGSize
     @Environment(\.displayScale) private var scale
 
     private struct Turn: Equatable {
@@ -269,20 +276,32 @@ struct ScreenThumb: View {
             }
             .task(id: turn) {
                 guard let pane = turn.pane, turn.serial > 0, turn.size.width > 0 else { return }
-                model.paintScreen(pane: pane, pixels: CGSize(width: turn.size.width * scale, height: turn.size.height * scale))
+                model.paintScreen(pane: pane, shape: model.screenShape(thumb: turn.size, stage: stage, scale: scale))
             }
         }
         .allowsHitTesting(false)
     }
 }
 
+/// How large a screen's picture is drawn, a cell of the terminal's in it,
+/// and how far in from its edges its rounded corners let a letter show, in
+/// pixels.
+struct ScreenShape {
+    var size: CGSize
+    var cell: CGSize
+    var clear: CGFloat
+}
+
 /// Draws a tab as a picture, split as it is: every pane's runs at their
 /// own columns where the pane lies, in the terminal's face and colours,
 /// the cells as large as the picture lets the tab's columns and rows fit,
-/// from the top left. Runs off the main thread (`TerminalModel.paintScreen`).
+/// from the top left. With the terminal's own margins and cells: the
+/// picture of a tab as large as the terminal is the terminal made smaller,
+/// and the one is swapped for the other without a jump. Runs off the main
+/// thread (`TerminalModel.paintScreen`).
 enum ScreenPainter {
-    static func paint(_ tab: TabPreview, pixels: CGSize, face: String) -> CGImage? {
-        let width = Int(pixels.width.rounded()), height = Int(pixels.height.rounded())
+    static func paint(_ tab: TabPreview, shape: ScreenShape, face: String) -> CGImage? {
+        let width = Int(shape.size.width.rounded()), height = Int(shape.size.height.rounded())
         guard width > 0, height > 0, tab.cols > 0, tab.rows > 0,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(
@@ -294,29 +313,51 @@ enum ScreenPainter {
 
         let unit = TerminalFaces.font(face, size: 100)
         let advance = max(Self.advance(of: unit) / 100, 0.3)
-        let line = max((CTFontGetAscent(unit) + CTFontGetDescent(unit) + CTFontGetLeading(unit)) / 100, 1)
-        // A cell's width: the tab's columns across, or its rows down,
-        // whichever runs out first.
-        let cell = min(CGFloat(width) / CGFloat(tab.cols), CGFloat(height) / CGFloat(tab.rows) / line * advance)
+        // How many times as high as wide a cell is: the terminal's.
+        let own = shape.cell
+        let tall = own.width > 0 && own.height > 0 ? own.height / own.width
+            : max((CTFontGetAscent(unit) + CTFontGetDescent(unit) + CTFontGetLeading(unit)) / 100, 1) / advance
+        let (cols, rows) = (CGFloat(tab.cols), CGFloat(tab.rows))
+        // A cell's width: the tab's columns across, a cell clear on either
+        // side, or its rows down, whichever runs out first. No larger than
+        // the terminal would have it.
+        var cell = min(CGFloat(width) / (cols + 2), CGFloat(height) / (rows * tall), own.width > 0 ? own.width : .infinity)
+        var side = cell
+        // The terminal's rows end with the screen: what no row fits into is
+        // above them.
+        var above = max(CGFloat(height) - rows * cell * tall, 0)
+        if cell < own.width * 0.99 || above >= cell * tall {
+            // Of another size than the terminal, it starts at the top,
+            // clear of the picture's corners.
+            side = max(cell, shape.clear)
+            cell = min((CGFloat(width) - 2 * side) / cols, (CGFloat(height) - 2 * side) / (rows * tall), cell)
+            above = max(cell * tall / 2, shape.clear)
+        }
+        guard cell > 0 else { return nil }
         let font = TerminalFaces.font(face, size: cell / advance)
-        let rowHeight = cell / advance * line
+        let rowHeight = cell * tall
         let ascent = CTFontGetAscent(font)
         // The rows go down from the top; CoreGraphics counts up.
-        let top = { (row: Int) in CGFloat(height) - CGFloat(row) * rowHeight }
+        let top = { (row: Int) in CGFloat(height) - above - CGFloat(row) * rowHeight }
 
         for pane in tab.panes {
             let screen = pane.screen
-            let x0 = CGFloat(pane.left) * cell
+            let x0 = side + CGFloat(pane.left) * cell
             let area = CGRect(x: x0, y: top(pane.top + screen.rows), width: CGFloat(screen.cols) * cell, height: CGFloat(screen.rows) * rowHeight)
+            if screen.background != tab.background, let back = color(screen.background) {
+                // Out to the picture's edge, or halfway to the next pane.
+                let left = pane.left == 0 ? 0 : area.minX - cell / 2
+                let right = pane.left + screen.cols >= tab.cols ? CGFloat(width) : area.maxX + cell / 2
+                let foot = pane.top + screen.rows >= tab.rows ? 0 : area.minY - rowHeight / 2
+                let head = pane.top == 0 ? CGFloat(height) : area.maxY + rowHeight / 2
+                context.setFillColor(back)
+                context.fill(CGRect(x: left, y: foot, width: right - left, height: head - foot))
+            }
             // Nothing of a pane past its own place: a line longer than it,
             // or one wider since its place was listed, stops at its edge.
             context.saveGState()
             defer { context.restoreGState() }
             context.clip(to: area)
-            if screen.background != tab.background, let back = color(screen.background) {
-                context.setFillColor(back)
-                context.fill(area)
-            }
             let foreground = color(screen.foreground) ?? CGColor(gray: 1, alpha: 1)
             for (row, runs) in screen.lines.enumerated() {
                 let y = top(pane.top + row)
@@ -331,25 +372,27 @@ enum ScreenPainter {
                 }
             }
         }
-        dividers(of: tab, cell: cell, rowHeight: rowHeight, top: top, in: context)
+        dividers(of: tab, side: side, cell: cell, rowHeight: rowHeight, top: top, in: context)
         return context.makeImage()
     }
 
     /// The splits: a hairline down or across the middle of the cells
     /// between one pane and the next, as the terminal draws them.
-    private static func dividers(of tab: TabPreview, cell: CGFloat, rowHeight: CGFloat, top: (Int) -> CGFloat, in context: CGContext) {
+    private static func dividers(
+        of tab: TabPreview, side: CGFloat, cell: CGFloat, rowHeight: CGFloat, top: (Int) -> CGFloat, in context: CGContext
+    ) {
         guard tab.panes.count > 1 else { return }
         context.setFillColor((color(tab.foreground) ?? CGColor(gray: 1, alpha: 1)).copy(alpha: 0.3) ?? CGColor(gray: 0.5, alpha: 1))
         let thickness = max(1, cell / 8)
         for pane in tab.panes {
             let (cols, rows) = (pane.screen.cols, pane.screen.rows)
             if pane.left + cols < tab.cols {
-                let x = (CGFloat(pane.left + cols) + 0.5) * cell - thickness / 2
+                let x = side + (CGFloat(pane.left + cols) + 0.5) * cell - thickness / 2
                 context.fill(CGRect(x: x, y: top(pane.top + rows), width: thickness, height: CGFloat(rows) * rowHeight))
             }
             if pane.top + rows < tab.rows {
                 let y = top(pane.top + rows) - rowHeight / 2 - thickness / 2
-                context.fill(CGRect(x: CGFloat(pane.left) * cell, y: y, width: CGFloat(cols) * cell, height: thickness))
+                context.fill(CGRect(x: side + CGFloat(pane.left) * cell, y: y, width: CGFloat(cols) * cell, height: thickness))
             }
         }
     }

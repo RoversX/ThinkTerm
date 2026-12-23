@@ -145,8 +145,8 @@ class TerminalModel(
         }
     var status by mutableStateOf<StatusView?>(null)
         private set
-    /// The last rows of panes the overview asked about, by pane.
-    val previews = mutableStateMapOf<Int, List<PreviewRow>>()
+    /// The screens of the overview's cards, and their pictures.
+    val screens = ScreenPictures(context, face = { settings.fontFamily }) { pane -> core.requestScreenPreview(pane.toUInt()) }
     var title by mutableStateOf("")
         private set
     var connection by mutableStateOf("")
@@ -278,6 +278,8 @@ class TerminalModel(
     /// another screen meanwhile is given on the way back (`enterScreen`).
     private var appliedFontSize = 0.0
     var onScreenChanged: (() -> Unit)? = null
+    /// The terminal went out of sight, or is in sight again (`outOfSight`).
+    var onSightChanged: (() -> Unit)? = null
     var onHideKeyboard: (() -> Unit)? = null
     /// The terminal takes the keys and the keyboard comes up.
     var onShowKeyboard: (() -> Unit)? = null
@@ -384,6 +386,19 @@ class TerminalModel(
         if (hold == coverHolds) return
         coverHolds = hold
         applyHold()
+    }
+
+    /// A page, a sidebar, the overview or the connection page lies over the
+    /// terminal (`coverTerminal`).
+    private var covered = false
+    /// Nobody sees the terminal: something lies over it, or a chat does. Its
+    /// view may have the keys all the same, and drops what is typed.
+    val outOfSight: Boolean get() = covered || chatWith != null
+
+    fun coverTerminal(covers: Boolean) {
+        if (covers == covered) return
+        covered = covers
+        onSightChanged?.invoke()
     }
 
     private val changePending = AtomicBoolean(false)
@@ -840,6 +855,7 @@ class TerminalModel(
         // Their copies, which nothing reads once the core is down.
         for (upload in uploads) if (upload.ended == null) upload.file.parentFile?.deleteRecursively()
         copier.shutdown()
+        screens.letGo()
         chatHolds = false
         coverHolds = false
         drawingHeld.set(false)
@@ -1183,9 +1199,6 @@ class TerminalModel(
         chromeClick("pane", pane = list[next].target)
     }
 
-    /// The last rows of a pane, for a thumbnail; `previews` fills in.
-    fun requestPreview(pane: Int, rows: Int = 8) = core.requestPreview(pane.toUInt(), rows.toUInt())
-
     // MARK: the App's chrome
 
     fun chromeClick(action: String, pane: Int? = null, tab: Int? = null) {
@@ -1198,7 +1211,15 @@ class TerminalModel(
         terminalEntry = null
         onLineDisturbed?.invoke()
         core.sideClick(kind, id, flag)
+        if (kind == "new-thread") threadShows = ThreadShow(threadShows.count + 1, null)
     }
+
+    /// The thread the sidebar was last asked to show; none for a new one,
+    /// which has its name from the host. The overview closes into it.
+    class ThreadShow(val count: Int, val thread: String?)
+
+    var threadShows by mutableStateOf(ThreadShow(0, null))
+        private set
 
     fun sideKey(key: String, value: String) = core.sideKey(key, value)
 
@@ -1207,6 +1228,7 @@ class TerminalModel(
     fun openThread(id: String, spaceId: String?) {
         if (spaceId != null && tree?.spaces?.firstOrNull { it.current }?.id != spaceId) core.setSpace(spaceId)
         sideClick("thread", id)
+        threadShows = ThreadShow(threadShows.count + 1, id)
     }
 
     fun setSpace(id: String) = core.setSpace(id)
@@ -1331,6 +1353,7 @@ class TerminalModel(
         chatRevision = 0
         snapshotRequested = false
         chatWith = ChatTarget(pane, agent, place.ifEmpty { agent }, thread)
+        onSightChanged?.invoke()
         chatDraft = chatDrafts.getOrPut(draftKey(null)) { ChatDraft() }
         core.chatSubscribe(pane.toUInt(), agent, chatSubscription.toULong())
     }
@@ -1358,6 +1381,7 @@ class TerminalModel(
         if (chatWith == null) return
         parkChatFiles(chat)
         chatWith = null
+        onSightChanged?.invoke()
         chat = null
         core.chatClose()
         updateStatsPolling()
@@ -2199,10 +2223,8 @@ class TerminalModel(
             main.post { if (settings.bell) buzz() }
         }
 
-        override fun onPreview(pane: UInt, rows: String) {
-            val decoded = Views.previewRows(rows)
-            main.post { previews[pane.toInt()] = decoded }
-        }
+        // Only whole screens are asked for here, read off this thread.
+        override fun onPreview(pane: UInt, rows: String) = screens.answered(pane.toInt(), rows)
     }
 
     private fun buzz() {

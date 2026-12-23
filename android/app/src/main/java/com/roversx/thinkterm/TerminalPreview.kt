@@ -1,6 +1,7 @@
 package com.roversx.thinkterm
 
 import android.content.Context
+import android.graphics.Typeface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -66,6 +67,25 @@ object TerminalFonts {
     /// prompt's marks.
     fun symbols(context: Context): FontFamily = synchronized(families) {
         families.getOrPut("symbols") { FontFamily(Font("SymbolsNerdFontMono-Regular.ttf", context.applicationContext.assets)) }
+    }
+
+    private val typefaces = HashMap<String, Typeface>()
+
+    /// The same face for a canvas, with what it lacks taken from where the
+    /// core takes it: the icons' face, the app's symbols, then the phone's
+    /// own faces -- so a screen's picture draws a character as the terminal
+    /// does.
+    fun typeface(context: Context, face: String): Typeface = synchronized(typefaces) {
+        typefaces.getOrPut(face) {
+            val assets = context.applicationContext.assets
+            fun faces(file: String) =
+                android.graphics.fonts.FontFamily.Builder(android.graphics.fonts.Font.Builder(assets, file).build()).build()
+            Typeface.CustomFallbackBuilder(faces(if (face == "Fira Code") "FiraCode-Regular.ttf" else "JetBrainsMono-Regular.ttf"))
+                .addCustomFallback(faces("SymbolsNerdFontMono-Regular.ttf"))
+                .addCustomFallback(faces(SYMBOLS_FACE))
+                .setSystemFallback("monospace")
+                .build()
+        }
     }
 }
 

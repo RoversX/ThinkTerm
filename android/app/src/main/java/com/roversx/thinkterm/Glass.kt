@@ -227,9 +227,16 @@ val LocalMenuGlass = staticCompositionLocalOf<MenuGlass?> { null }
 /// screen it is. A menu is a window of its own, and the backdrop's own
 /// reckoning, within one window, would put what shows through it in the
 /// wrong place (the page's top corner); this one goes by the screen.
-class MenuGlass(val layer: LayerBackdrop) : Backdrop {
+class MenuGlass private constructor(val layer: LayerBackdrop, private val of: MenuGlass?, private val shade: Color) : Backdrop {
+    constructor(layer: LayerBackdrop) : this(layer, null, Color.Transparent)
+
     /// Where the recorded content lies (`menuGlassSource`).
     internal var coordinates: LayoutCoordinates? = null
+        get() = if (of != null) of.coordinates else field
+
+    /// This glass with `shade` over what shows through it: for a menu whose
+    /// words are light over content that may be, too (the overview's cards).
+    fun shaded(shade: Color) = MenuGlass(layer, this, shade)
 
     override val isCoordinatesDependent: Boolean get() = true
 
@@ -254,6 +261,8 @@ class MenuGlass(val layer: LayerBackdrop) : Backdrop {
         scale(1f / scaleX, 1f / scaleY, pivot = Offset.Zero) {
             translate(-offset.x, -offset.y) { drawLayer(layer.graphicsLayer) }
         }
+        // Well past the glass's edges, as its lens reads beyond them.
+        if (shade.alpha > 0f) drawRect(shade, Offset(-size.width, -size.height), size * 3f)
     }
 }
 

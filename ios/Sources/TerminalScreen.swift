@@ -387,6 +387,7 @@ struct TerminalScreen: View {
         // the scene becomes active again. The overview is always dark.
         .preferredColorScheme(cardsAlpha > 0 ? .dark : model.appearanceOverride)
         .onChange(of: scheme) { _, _ in model.appearanceMayHaveChanged() }
+        .onChange(of: terminalCovered) { _, covers in model.coverTerminal(covers) }
         .onChange(of: drawerOpen) { _, open in
             model.edgePullsDrawer = !wide && !open
             if !open {
@@ -748,6 +749,7 @@ struct TerminalScreen: View {
             if overviewVisible {
                 OverviewScreen(
                     model: model, stage: terminalFrame.size, liveThread: liveThread, liveShown: liveShown,
+                    inSight: cardsInSight,
                     onThumb: { noteThumb($0, $1) }, onPick: { pick($0) }, onClose: { closeOverview() }
                 )
                 .opacity(cardsAlpha)
@@ -787,33 +789,32 @@ struct TerminalScreen: View {
                         return frame.minY...max(frame.minY, frame.maxY)
                     } action: { terminalSpan = $0 }
                     .zIndex(2)
-                if !overviewOpen {
-                    // Under the terminal whether the keyboard is up or
-                    // not, so the terminal is sized once as it comes and
-                    // goes: the tab's panes, then the keys. With the
-                    // keyboard down they sit on the home indicator's
-                    // inset; with it up, on the keyboard.
-                    VStack(spacing: 8) {
-                        // A wide screen shows the split's panes side by
-                        // side, each stack in its bar: the switcher only
-                        // where no bars are drawn (turned off, or one frame
-                        // alone, perhaps with panes stacked in it).
-                        if !wide || !(settings.paneBars && model.navs.count > 1) {
-                            PaneSwitcher(model: model) { showPanes = true }
-                        }
-                        KeyBar(model: model, keyboardUp: keyboardUp)
+                // Under the terminal whether the keyboard is up or
+                // not, so the terminal is sized once as it comes and
+                // goes: the tab's panes, then the keys. With the
+                // keyboard down they sit on the home indicator's
+                // inset; with it up, on the keyboard.
+                VStack(spacing: 8) {
+                    // A wide screen shows the split's panes side by
+                    // side, each stack in its bar: the switcher only
+                    // where no bars are drawn (turned off, or one frame
+                    // alone, perhaps with panes stacked in it).
+                    if !wide || !(settings.paneBars && model.navs.count > 1) {
+                        PaneSwitcher(model: model) { showPanes = true }
                     }
-                    .padding(.top, 6)
-                    .padding(.bottom, keyboardUp ? 6 : max(Self.bottomInset, 8))
-                    // Out of sight while the connection page covers the
-                    // terminal, but still in the layout: the terminal keeps
-                    // its size, and the pane is not resized twice a dial.
-                    .opacity(connectionCovers ? 0 : (connectionHeld ? 0.4 : 1))
-                    .allowsHitTesting(!connectionCovers && !connectionHeld)
-                    .animation(.easeOut(duration: 0.2), value: connectionCovers)
-                    .animation(.easeOut(duration: 0.2), value: connectionHeld)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    KeyBar(model: model, keyboardUp: keyboardUp)
                 }
+                .padding(.top, 6)
+                .padding(.bottom, keyboardUp ? 6 : max(Self.bottomInset, 8))
+                // Out of sight while the connection page or the overview
+                // covers the terminal, but still in the layout: the
+                // terminal keeps its size, and the pane is not resized
+                // twice a dial, or a look at the overview.
+                .opacity(overviewOpen || connectionCovers ? 0 : (connectionHeld ? 0.4 : 1))
+                .accessibilityHidden(overviewOpen)
+                .allowsHitTesting(!connectionCovers && !connectionHeld)
+                .animation(.easeOut(duration: 0.2), value: connectionCovers)
+                .animation(.easeOut(duration: 0.2), value: connectionHeld)
             }
             .animation(.easeOut(duration: 0.2), value: keyboardUp)
             .animation(.easeOut(duration: 0.2), value: model.panelOpen)
@@ -848,16 +849,20 @@ struct TerminalScreen: View {
             flight.fadeCover(to: 0, duration: 0.3)
         }
         .onChange(of: livePicture) { _, _ in fadeIntoCard() }
+        .onChange(of: model.threadShows) { _, show in follow(show.thread) }
+        .onChange(of: model.chatWith) { _, chat in
+            // The terminal under a chat is its agent's.
+            if let chat { follow(chat.thread) }
+        }
         .onChange(of: currentThreadId) { _, now in
-            if overviewOpen, !moves.closing, let now, now != liveThread,
-               let thread = model.threads?.threads.first(where: { $0.id == now }) {
-                // Another thread picked elsewhere (the sidebar): it is the
-                // one the overview closes into.
-                pick(thread)
-            } else if moves.picked != nil {
+            if moves.picked != nil {
                 // The picked thread is the terminal's now; its first frame
                 // follows.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { revealPicked(force: false) }
+            } else if overviewOpen, liveShown, !moves.closing {
+                // The thread on show ended, or another Space came on show:
+                // the overview stays up, and this is the terminal's card.
+                liveThread = now
             }
         }
         .sheet(item: $model.pendingHostKey) { challenge in
@@ -1001,6 +1006,7 @@ struct TerminalScreen: View {
         .onAppear {
             moves.onScreen = true
             model.setSidebarOpen(drawerOpen || (!wide && showRight))
+            model.coverTerminal(terminalCovered)
             model.enterScreen(page)
             // The lists show this host's Space from now on.
             let shown = (model.host?.id ?? Sessions.probeId).uuidString
@@ -1120,6 +1126,12 @@ struct TerminalScreen: View {
             return !model.cardHeld || phase.isFailure
         }
         return model.reconnecting && !model.autoReconnect
+    }
+
+    /// Something lies over the terminal: nothing typed reaches it then, a
+    /// hardware keyboard's keys no more than the screen's.
+    private var terminalCovered: Bool {
+        overviewVisible || connectionCovers || drawerOpen || (!wide && showRight)
     }
 
     /// The first moments of a dial back from the background (`cardHeld`):
@@ -1292,6 +1304,12 @@ struct TerminalScreen: View {
 
     // MARK: the overview
 
+    /// Nothing lies over the overview's cards: on a phone, the sidebar over
+    /// the whole screen, or a sheet.
+    private var cardsInSight: Bool {
+        wide || (!showSettings && editingHost == nil && !(covers && coverMotion.phase == .open))
+    }
+
     private var currentThreadId: String? { model.threads?.threads.first(where: { $0.current })?.id }
 
     /// Where the live card's picture is, its pane, and whether its
@@ -1441,13 +1459,13 @@ struct TerminalScreen: View {
     /// A card's picture as a view to fly out of it, at once; drawn again
     /// at the terminal's size off the main thread and put in when it is,
     /// on the way.
-    private func flyingPicture(of pane: Int) -> UIView? {
+    private func flyingPicture(of pane: Int, from thumb: CGRect) -> UIView? {
         guard let card = model.pictures[pane], terminalFrame.width > 0 else { return nil }
         let scale = displayScale
         let view = UIImageView(image: UIImage(cgImage: card, scale: scale, orientation: .up))
         view.contentMode = .scaleToFill
         view.backgroundColor = UIColor(model.screens[pane].flatMap { Color(hex: $0.background) } ?? model.background)
-        model.paint(pane: pane, pixels: CGSize(width: terminalFrame.width * scale, height: terminalFrame.height * scale)) {
+        model.paint(pane: pane, shape: model.screenShape(thumb: thumb.size, stage: terminalFrame.size, scale: scale, grown: true)) {
             [weak view] full in view?.image = UIImage(cgImage: full, scale: scale, orientation: .up)
         }
         return view
@@ -1466,7 +1484,7 @@ struct TerminalScreen: View {
             // Still on its way in: it turns back.
             flight.fadeCover(to: 1, duration: 0.2)
             flight.move(to: terminalFrame, radius: 0, duration: 0.35) { flyBack(turn) }
-        } else if let thumb = liveThumb, let pane = livePane, let picture = flyingPicture(of: pane) {
+        } else if let thumb = liveThumb, let pane = livePane, let picture = flyingPicture(of: pane, from: thumb) {
             flight.cover(backdrop, alpha: 0)
             flight.begin(with: picture, frame: terminalFrame, at: thumb, radius: OverviewScreen.thumbRadius)
             flight.fadeCover(to: 1, duration: 0.3)
@@ -1502,18 +1520,37 @@ struct TerminalScreen: View {
             return
         }
         if currentThreadId != thread.id { model.sideClick("thread", id: thread.id) }
+        enter(thread) { $0 == thread.id }
+    }
+
+    /// The sidebar was asked for a thread, `id`, for a new one, or for the
+    /// chat of one: it is the one the overview closes into. The thread on
+    /// show merely ending, it stays up.
+    private func follow(_ id: String?) {
+        guard overviewOpen, !moves.closing else { return }
+        let was = currentThreadId
+        if let id, id == was { return closeOverview() }
+        enter(id.flatMap { id in model.threads?.threads.first(where: { $0.id == id }) }) { now in
+            if let id { return now == id }
+            return now != was
+        }
+    }
+
+    /// Into `thread`, or into one with no card here; the terminal has come
+    /// to it when it shows one that is `there`.
+    private func enter(_ thread: ThreadView?, there: @escaping (String?) -> Bool) {
         moves.turn += 1
         moves.closing = true
         moves.grown = false
-        moves.picked = thread.id
+        moves.picked = there
         let turn = moves.turn
-        guard let thumb = moves.thumbs[thread.id], let pane = OverviewScreen.pane(of: thread),
-              let picture = flyingPicture(of: pane) else {
+        guard let thread, let thumb = moves.thumbs[thread.id], let pane = OverviewScreen.pane(of: thread),
+              let picture = flyingPicture(of: pane, from: thumb) else {
             // Its picture not drawn yet: none flies, not even the thread
             // on show's, and the terminal fades back once it shows this one.
             flight.end()
             moves.grown = true
-            if currentThreadId == thread.id {
+            if there(currentThreadId) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { revealPicked(force: false) }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
@@ -1537,8 +1574,8 @@ struct TerminalScreen: View {
     }
 
     private func revealPicked(force: Bool) {
-        guard let picked = moves.picked else { return }
-        guard force || (moves.grown && currentThreadId == picked) else { return }
+        guard let there = moves.picked else { return }
+        guard force || (moves.grown && there(currentThreadId)) else { return }
         moves.picked = nil
         flyBack(moves.turn)
     }
@@ -2482,7 +2519,8 @@ final class OverviewMoves {
     /// On the way back (`closeOverview`, `pick`): taps wait.
     var closing = false
     var grown = false
-    var picked: String?
+    /// Another thread is to be the terminal's (`enter`): whether this is it.
+    var picked: ((String?) -> Bool)?
     /// An open waits for the drawer or the keyboard to go first.
     var waiting = false
     /// The screen is up: what was set to run on it runs only then.
