@@ -14,8 +14,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -834,8 +832,10 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
     val scope = rememberCoroutineScope()
     // The context's sheet, risen from the bottom.
     var showContext by remember(target.pane) { mutableStateOf(false) }
-    // The background tasks' sheet: kept here, not in the line that opens
-    // it, which the list lets go of as new rows push it on.
+    // The sub-tasks' sheet and the background tasks': kept here, not in the
+    // lines that open them, which the list lets go of as new rows push
+    // them on.
+    var showSubtasks by remember(target.pane) { mutableStateOf(false) }
     var showTasks by remember(target.pane) { mutableStateOf(false) }
 
     // A reply on its way shows as it is written, a whole line at a time,
@@ -1107,10 +1107,9 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
                 }
             }
             // Only while there are sub-tasks: an empty item would still
-            // take a gap of the list's spacing, and going, it takes the
-            // sheet's open flag with it.
+            // take a gap of the list's spacing.
             if (chat != null && subtasks.isNotEmpty()) {
-                item(key = "tt:subtasks") { SubtasksLine(model, chat.pane, subtasks, dark, secondary) }
+                item(key = "tt:subtasks") { SubtasksLine(subtasks, secondary) { showSubtasks = true } }
             }
             if (chat != null && hasTasks) {
                 item(key = "tt:tasks") {
@@ -1269,10 +1268,10 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
 
         val context = chat?.context
         if (showContext && context != null) {
-            ContextSheet(context, dark, onDismiss = { showContext = false }) {
-                showContext = false
-                model.chatCommand("/compact")
-            }
+            ContextSheet(context, dark, onDismiss = { showContext = false }) { model.chatCommand("/compact") }
+        }
+        if (showSubtasks) {
+            SubtasksSheet(model, target.pane, subtasks, dark, secondary) { showSubtasks = false }
         }
         if (showTasks && chat != null) {
             TasksSheet(model, dark, secondary) { showTasks = false }
@@ -2395,32 +2394,30 @@ private fun Busy(text: String, words: List<String>, since: Long?, secondary: Col
 /// Agents panel folds them into, `summary`, which raises every one of
 /// them (`SubtasksSheet`). Shown only while there are any.
 @Composable
-private fun SubtasksLine(model: TerminalModel, pane: Int, summary: String, dark: Boolean, secondary: Color) {
-    var open by remember(pane) { mutableStateOf(false) }
+private fun SubtasksLine(summary: String, secondary: Color, open: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 32.dp)
-            .clickable(role = Role.Button) { open = true },
+            .clickable(role = Role.Button, onClick = open),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(summary, fontSize = 13.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         DesktopIcon("chevron-right", size = 12.dp, tint = secondary)
     }
-    if (open) {
-        SubtasksSheet(model, pane, summary, dark, secondary) { open = false }
-    }
 }
 
-/// Every sub-task of the agent, risen from the bottom as the models are:
-/// each with its mark, as they go.
-@OptIn(ExperimentalMaterial3Api::class)
+/// Every sub-task of the agent, risen from the bottom as glass over the
+/// chat, as the models are (`GlassSheet`): each with its mark, as they go.
+/// When they run out (`summary` empty) it goes with them, as it last was,
+/// rather than come back by itself with the next ones.
 @Composable
-private fun SubtasksSheet(model: TerminalModel, pane: Int, title: String, dark: Boolean, secondary: Color, onDismiss: () -> Unit) {
+private fun SubtasksSheet(model: TerminalModel, pane: Int, summary: String, dark: Boolean, secondary: Color, onDismiss: () -> Unit) {
     val ink = LocalChrome.current.ink
-    val state = rememberModalBottomSheetState()
-    val card = if (dark) Color(0xFF2C2C2E) else Color.White
+    val sheet = rememberGlassSheetState()
+    val card = sheetCard(dark)
+    val foot = sheetFoot()
     // Read again as the agents change.
     val agents = model.agents
     val subtasks = remember(agents, pane) {
@@ -2429,34 +2426,15 @@ private fun SubtasksSheet(model: TerminalModel, pane: Int, title: String, dark: 
         else (0 until listed.length()).mapNotNull { listed.optJSONObject(it) }
             .map { AgentSubtask(it.optString("state"), it.optString("label")) }
     }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = state,
-        containerColor = if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-    ) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
-            Box(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp)) {
-                Text(
-                    title,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.Center).semantics { heading() },
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            Column(
-                Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(card),
-            ) {
-                subtasks.forEachIndexed { index, sub ->
+    var shown by remember { mutableStateOf(summary to subtasks) }
+    if (summary.isNotEmpty()) shown = summary to subtasks
+    LaunchedEffect(summary.isEmpty()) { if (summary.isEmpty()) sheet.close() }
+    GlassSheet(sheet, dark, onGone = onDismiss, scrolls = false) {
+        val (title, rows) = shown
+        SheetBar(title, dark)
+        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(bottom = foot)) {
+            Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(card)) {
+                rows.forEachIndexed { index, sub ->
                     if (index > 0) HorizontalDivider(Modifier.padding(start = 16.dp), color = secondary.copy(alpha = 0.14f))
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 10.dp),
@@ -2975,27 +2953,20 @@ private fun codeColour(kind: String?, dark: Boolean): Color? = when (kind) {
     else -> null
 }
 
-/// How full the context is, risen from the bottom: a ring of its parts with
-/// how full in its middle, when it compacts by itself, what the session has
-/// used, and a way to compact now. Each part with how much opens on a tap
-/// (of the ring, or the row that says so).
-@OptIn(ExperimentalMaterial3Api::class)
+/// How full the context is, risen from the bottom as glass over the chat,
+/// as the models are (`GlassSheet`): a ring of its parts with how full in
+/// its middle, when it compacts by itself, what the session has used, and a
+/// way to compact now. Each part with how much opens on a tap (of the ring,
+/// or the row that says so).
 @Composable
 private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> Unit, onCompact: () -> Unit) {
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    val state = rememberModalBottomSheetState()
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = state,
-        containerColor = if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-    ) {
+    val sheet = rememberGlassSheetState()
+    val card = sheetCard(dark)
+    GlassSheet(sheet, dark, onGone = onDismiss) {
         Column(
-            Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             // The parts as one ring, each its share, how full in its middle.
@@ -3042,7 +3013,7 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(ink.copy(alpha = if (dark) 0.06f else 0.04f))
+                        .background(card)
                         .animateContentSize(tween(220)),
                 ) {
                     Row(
@@ -3083,7 +3054,7 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
                                     Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(14.dp))
-                                        .background(ink.copy(alpha = if (dark) 0.06f else 0.04f))
+                                        .background(card)
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                                 ) {
                                     Text(label, fontSize = 12.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -3104,7 +3075,7 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(ink.copy(alpha = if (dark) 0.06f else 0.04f))
+                                .background(card)
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                         ) {
                             Text(limit.label, fontSize = 12.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -3119,9 +3090,15 @@ private fun ContextSheet(context: ChatContext, dark: Boolean, onDismiss: () -> U
                     Modifier
                         .fillMaxWidth()
                         .height(50.dp)
-                        .clip(RoundedCornerShape(25.dp))
-                        .background(ink.copy(alpha = if (dark) 0.1f else 0.07f))
-                        .clickable(role = Role.Button, onClick = onCompact),
+                        .sheetButton(dark)
+                        // At the tap, for the chat it is about: once the card
+                        // has slid away another may be on show, or none. Once.
+                        .clickable(role = Role.Button) {
+                            if (!sheet.closing) {
+                                onCompact()
+                                sheet.close()
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(label, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = ink)
@@ -4537,19 +4514,20 @@ private fun ModelChip(menu: ChatModelMenu, model: TerminalModel, dark: Boolean, 
 /// and one for each setting's choices.
 private enum class ModelPage { ROOT, MODELS, EFFORTS }
 
-/// The model and how hard it thinks, risen from the bottom: two rows, the
-/// model in use and how hard it thinks, each a tap away from its own page
-/// -- the models with what each is for, the efforts one under another --
-/// whose pick comes back here. What the model chip and `/model` raise.
-@OptIn(ExperimentalMaterial3Api::class)
+/// The model and how hard it thinks, risen from the bottom as glass over
+/// the chat (`GlassSheet`): two rows, the model in use and how hard it
+/// thinks, each a tap away from its own page -- the models with what each
+/// is for, the efforts one under another -- whose pick comes back here.
+/// What the model chip and `/model` raise.
 @Composable
 private fun ModelSheet(menu: ChatModelMenu, model: TerminalModel, dark: Boolean, onPicked: () -> Unit = {}, onDismiss: () -> Unit) {
     val binding = remember { model.chat?.binding }
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val view = LocalView.current
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val card = if (dark) Color(0xFF2C2C2E) else Color.White
+    val sheet = rememberGlassSheetState()
+    val card = sheetCard(dark)
+    val foot = sheetFoot()
     val using = menu.models.firstOrNull { it.current }
     // What was picked here, before the host says it is in use.
     var picked by remember { mutableStateOf(using?.id) }
@@ -4566,67 +4544,27 @@ private fun ModelSheet(menu: ChatModelMenu, model: TerminalModel, dark: Boolean,
         onDismiss()
     }
     val tick = { view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
-    ModalBottomSheet(
-        onDismissRequest = done,
-        sheetState = state,
-        containerColor = if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-    ) {
+    GlassSheet(sheet, dark, onGone = done, scrolls = false) {
         // Back from a page of choices is the first page, not away.
         BackHandler(enabled = page != ModelPage.ROOT) { page = ModelPage.ROOT }
-        Column(Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
-            // The page's name in the middle; on a page of choices, the way
-            // back to the first. The sheet itself goes as sheets do (down,
-            // a tap beside it, back).
-            Box(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp)) {
-                if (page != ModelPage.ROOT) {
-                    val label = tr("back")
-                    Box(
-                        Modifier
-                            .align(Alignment.CenterStart)
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(card)
-                            .clickable(role = Role.Button) { page = ModelPage.ROOT }
-                            .semantics { contentDescription = label },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        DesktopIcon("chevron-left", size = 18.dp, tint = ink)
-                    }
-                }
-                Text(
-                    when (page) {
-                        ModelPage.ROOT -> tr("chat.model.pick")
-                        ModelPage.MODELS -> menu.modelsHeading
-                        ModelPage.EFFORTS -> menu.effortsHeading
-                    },
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = ink,
-                    maxLines = 1,
-                    modifier = Modifier.align(Alignment.Center).semantics { heading() },
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            AnimatedContent(
-                targetState = page,
-                transitionSpec = {
-                    // A page of choices comes in from the right, and goes back.
-                    val into = targetState != ModelPage.ROOT
-                    (slideInHorizontally(tween(260)) { if (into) it else -it } + fadeIn(tween(200))) togetherWith
-                        (slideOutHorizontally(tween(260)) { if (into) -it else it } + fadeOut(tween(160)))
-                },
-                label = "model page",
-            ) { shown ->
-                // A long list of models scrolls under the bar.
-                Column(
-                    Modifier
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(card),
-                ) {
+        SheetBar(
+            when (page) {
+                ModelPage.ROOT -> tr("chat.model.pick")
+                ModelPage.MODELS -> menu.modelsHeading
+                ModelPage.EFFORTS -> menu.effortsHeading
+            },
+            dark,
+            onBack = if (page == ModelPage.ROOT) null else ({ page = ModelPage.ROOT }),
+        )
+        AnimatedContent(
+            targetState = page,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            transitionSpec = { sheetTurn(into = targetState != ModelPage.ROOT) },
+            label = "model page",
+        ) { shown ->
+            // A long list of models scrolls under the bar.
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = foot)) {
+                Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(card)) {
                     when (shown) {
                         ModelPage.ROOT -> {
                             SheetRow(menu.modelsHeading, chosen?.label.orEmpty(), ink, secondary) { page = ModelPage.MODELS }

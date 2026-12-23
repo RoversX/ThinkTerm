@@ -821,7 +821,7 @@ private fun HomeViewSheet(
     val ink = MaterialTheme.colorScheme.onSurface
     val serverStatus = AppSettings.get(LocalContext.current).serverStatus
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    val card = (if (dark) Color(0xFF2C2C2E) else Color.White).copy(alpha = 0.78f)
+    val card = sheetCard(dark)
     val sheet = rememberGlassSheetState()
     // Gone first, then what was picked: the list changes under no sheet.
     val then = { act: () -> Unit -> sheet.close(act) }

@@ -1,6 +1,7 @@
 package com.roversx.thinkterm
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,9 +11,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,11 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,9 +38,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -255,37 +249,39 @@ fun TasksLine(label: String, running: Int, secondary: Color, open: () -> Unit) {
     }
 }
 
-/// Every background task of the agent, risen from the bottom: the runs
-/// going on, then those that ended, each with its phases and the agents in
-/// each; an agent tapped opens on its own page. What is on show -- the
-/// list, or that page -- is read from the core as it opens and as the
-/// tasks change, or each second while something works, which takes the
-/// changes in too: once a second, not twice. What is not on show is not
-/// read.
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+/// Every background task of the agent, risen from the bottom as glass over
+/// the chat, as the models are (`GlassSheet`): the runs going on, then those
+/// that ended, each with its phases and the agents in each; an agent tapped
+/// opens on its own page. What is on show -- the list, or that page -- is
+/// read from the core as it opens and as the tasks change, or each second
+/// while something works, which takes the changes in too: once a second,
+/// not twice. What is not on show is not read.
 @Composable
 fun TasksSheet(model: TerminalModel, dark: Boolean, secondary: Color, onDismiss: () -> Unit) {
     val ink = LocalChrome.current.ink
-    val state = rememberModalBottomSheetState()
-    val card = if (dark) Color(0xFF2C2C2E) else Color.White
+    val sheet = rememberGlassSheetState()
+    val card = sheetCard(dark)
+    val foot = sheetFoot()
     // Read here rather than by the chat page: while the tasks work it
     // changes every second, and only the sheet is drawn again for it.
     val revision = model.chatTasks?.revision ?: 0
     var page by remember { mutableStateOf(model.tasksPage()) }
-    // The agent whose own page is on show, and that page.
+    // The agent whose own page is on show, and that page: kept as it goes
+    // back to the list, which it slides away from.
     var picked by remember { mutableStateOf<Pair<String, Int>?>(null) }
     var agentPage by remember { mutableStateOf<TaskAgentDetail?>(null) }
     val pick = picked
+    val back = {
+        picked = null
+        page = model.tasksPage()
+    }
     val read = {
         if (pick == null) {
             page = model.tasksPage()
         } else {
-            agentPage = model.taskAgentPage(pick.first, pick.second)
             // Gone with a reset: the list again.
-            if (agentPage == null) {
-                picked = null
-                page = model.tasksPage()
-            }
+            val detail = model.taskAgentPage(pick.first, pick.second)
+            if (detail != null) agentPage = detail else back()
         }
     }
     val live = if (pick == null) page?.live == true else agentPage?.live == true
@@ -302,58 +298,35 @@ fun TasksSheet(model: TerminalModel, dark: Boolean, secondary: Color, onDismiss:
             picked = run to index
         }
     }
-    val back = {
-        picked = null
-        agentPage = null
-        page = model.tasksPage()
-    }
     // Groups and phases the person opened or shut, by id, over how the
     // core says each starts.
     val turned = remember { mutableStateMapOf<String, Boolean>() }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = state,
-        containerColor = if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-    ) {
-        val shown = page
-        val agent = agentPage?.agent?.takeIf { pick != null }
+    // Where the list is scrolled to, for it to come back there.
+    val listScroll = rememberScrollState()
+    GlassSheet(sheet, dark, onGone = onDismiss, scrolls = false) {
         // Back leaves the agent's page.
-        BackHandler(enabled = agent != null) { back() }
-        Column(Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
-            Box(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp)) {
-                if (agent != null) {
-                    Box(
-                        Modifier
-                            .align(Alignment.CenterStart)
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .clickable(role = Role.Button) { back() }
-                            .semantics { contentDescription = tr("back") },
-                        contentAlignment = Alignment.Center,
-                    ) { DesktopIcon("chevron-left", size = 18.dp, tint = ink) }
-                }
-                Text(
-                    agent?.label ?: shown?.title.orEmpty(),
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 44.dp).semantics { heading() },
-                )
-            }
-            Spacer(Modifier.height(8.dp))
+        BackHandler(enabled = pick != null) { back() }
+        SheetBar(
+            (if (pick != null) agentPage?.agent?.label else page?.title).orEmpty(),
+            dark,
+            onBack = if (pick != null) back else null,
+        )
+        AnimatedContent(
+            targetState = pick,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            transitionSpec = { sheetTurn(into = targetState != null) },
+            label = "tasks page",
+        ) { on ->
             Column(
                 Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp)
-                    .fillMaxWidth(),
+                    .fillMaxSize()
+                    .verticalScroll(if (on == null) listScroll else rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = foot),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (shown == null) return@Column
-                if (agent != null && pick != null) {
-                    TaskAgentPage(shown, agent, card, ink, secondary)
+                val shown = page ?: return@Column
+                if (on != null) {
+                    agentPage?.let { TaskAgentPage(shown, it.agent, card, ink, secondary) }
                     return@Column
                 }
                 if (shown.groups.isEmpty()) {
