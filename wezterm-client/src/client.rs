@@ -1,5 +1,6 @@
 use crate::connection_io::{with_progress, write_pdu, Counted, IO_STALL_LIMIT};
 use crate::domain::{ClientDomain, ClientDomainConfig};
+use crate::host_shell::{self, Found, HostShell};
 use crate::pane::ClientPane;
 use anyhow::{anyhow, bail, Context};
 use async_ossl::AsyncSslStream;
@@ -215,6 +216,8 @@ pub struct Client {
     /// window, and stops.
     fatal_connection_error: Arc<Mutex<Option<String>>>,
     connect_transport: Arc<Mutex<Option<ConnectTransport>>>,
+    /// How the proxy of an ssh host's connection ended (`Reconnectable`).
+    proxy_end: Arc<Mutex<Option<ProxyEnd>>>,
     plugin_way: Arc<Mutex<Option<crate::plugin_link::PluginWay>>>,
     stored_passwords: Arc<Mutex<StoredPasswords>>,
     quic_setting: Arc<Mutex<config::SshQuic>>,
@@ -391,31 +394,29 @@ pub struct RemoteInstallDeclined {
     pub host: String,
 }
 
-/// Asks a host whether the default proxy command has a binary to run: the
-/// same three places `Reconnectable::remote_mux_command` tries, in a shell
-/// that prints which way it went.
-const REMOTE_MUX_PROBE: &str = "if [ -x \"$HOME/.local/bin/thinkterm\" ] \
-     || command -v thinkterm >/dev/null 2>&1 \
-     || command -v wezterm >/dev/null 2>&1; \
-     then echo present; else echo missing; fi";
-
-/// Whether the probe's output says there is nothing to run. Anything but a
-/// plain "missing" -- a login banner, an error, no answer -- is not taken
-/// for one: the proxy then runs and fails the way it always has.
-fn probe_says_missing(output: &str) -> bool {
-    output.trim() == "missing"
+/// The host answered neither the script that looks for ThinkTerm nor
+/// `thinkterm` itself (`host_shell::Found::NoAnswer`): a Windows computer
+/// without it. Nothing can be installed there from here.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error(
+    "ThinkTerm was not found on {host}. If it is a Windows computer, install ThinkTerm there \
+     and open it, then connect again"
+)]
+pub struct RemoteMuxNotFound {
+    pub host: String,
 }
 
-/// How long a host gets to answer the probe. One that does not is taken to
-/// have a binary: the proxy then runs, and its handshake has its own limit.
-const REMOTE_MUX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// `fd` read until the other end closes it, or `None` once `limit` has
-/// passed first, or the output grows past anything the probe prints.
-fn read_until_closed_within(fd: &mut FileDescriptor, limit: Duration) -> Option<String> {
-    read_bytes_until_closed_by(fd, std::time::Instant::now() + limit, 16 * 1024)
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output).into_owned())
+/// The host has ThinkTerm, but no mux server is running there and none is
+/// started over ssh (`HostShell::starts_servers`). It is not open, or keeps
+/// its terminals in its window; which of the two, the host cannot always say.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error(
+    "No ThinkTerm session server is running on {host}. Open ThinkTerm there, then connect \
+     again. If it is open already, turn on Settings > General > Session server there and \
+     start it again first"
+)]
+pub struct RemoteMuxNotRunning {
+    pub host: String,
 }
 
 /// Read until EOF. Distinguish a stalled session from an oversized reply.
@@ -1571,6 +1572,14 @@ pub fn spawn_server(unix_dom: &UnixDomain, extra: &[&str]) -> anyhow::Result<Str
     Ok(running)
 }
 
+/// Whether this runs in an ssh session on Windows. A mux server started
+/// from one has its sign-in: no desktop to show a window on, and with a key
+/// no way to the person's network drives. The ThinkTerm they open next would
+/// take that server for its own, so none is started from there.
+fn in_a_windows_ssh_session() -> bool {
+    cfg!(windows) && std::env::var_os("SSH_CONNECTION").is_some()
+}
+
 pub fn unix_connect_with_retry(
     target: &UnixTarget,
     just_spawned: bool,
@@ -1716,6 +1725,11 @@ struct Reconnectable {
     quic_setting: Arc<Mutex<config::SshQuic>>,
     /// The QUIC an ssh host's connection rides when it does.
     quic: crate::quic_way::QuicClient,
+    /// What runs an ssh host's commands: found on the first connect, and
+    /// kept for the reconnects.
+    host_shell: HostShell,
+    /// How the last proxy started over ssh ended, once it has.
+    proxy_end: Arc<Mutex<Option<ProxyEnd>>>,
 }
 
 /// Held by the first attach until the mux has registered and listed its
@@ -1725,6 +1739,7 @@ pub(crate) struct SshFallback {
     session: Arc<wezterm_ssh::Session>,
     reverse_source: Option<String>,
     target: crate::quic_way::Target,
+    host_shell: HostShell,
 }
 
 impl SshFallback {
@@ -1748,6 +1763,7 @@ impl SshFallback {
     ) -> anyhow::Result<Client> {
         let mut connection =
             Reconnectable::new(ClientDomainConfig::Ssh(ssh.clone()), None, passwords);
+        connection.host_shell = self.host_shell;
         // Bypass QUIC for this attempt even if another connection to the
         // same host has succeeded in the meantime. Keep the configured
         // preference for subsequent reconnects.
@@ -1779,6 +1795,43 @@ enum ProxyStart {
 }
 
 const PROXY_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How much of what the proxy said on stderr is looked at once it ended.
+const PROXY_SAID: usize = 4 * 1024;
+
+/// How the proxy on the host ended, for a handshake that found only a
+/// closed stream.
+#[derive(Clone, Debug)]
+struct ProxyEnd {
+    host: String,
+    /// Says, once the proxy is gone, whether it was for want of a server
+    /// there.
+    not_running: Receiver<bool>,
+    // The transport reader and the registration task can observe EOF in
+    // either order. Neither should take the only copy of the diagnostic.
+    result: Arc<smol::lock::OnceCell<bool>>,
+}
+
+impl ProxyEnd {
+    /// The error to give in place of the closed stream's, if this is why it
+    /// closed. The proxy's last words may come just behind its end.
+    async fn why(&self) -> Option<RemoteMuxNotRunning> {
+        let not_running = self
+            .result
+            .get_or_init(|| async {
+                async { self.not_running.recv().await.unwrap_or(false) }
+                    .or(async {
+                        smol::Timer::after(Duration::from_secs(1)).await;
+                        false
+                    })
+                    .await
+            })
+            .await;
+        not_running.then(|| RemoteMuxNotRunning {
+            host: self.host.clone(),
+        })
+    }
+}
 
 async fn open_proxy_until(
     session: &wezterm_ssh::Session,
@@ -2101,6 +2154,8 @@ impl Reconnectable {
             plugin_way: Arc::new(Mutex::new(None)),
             quic_setting: Arc::new(Mutex::new(quic_setting)),
             quic: Default::default(),
+            host_shell: HostShell::default(),
+            proxy_end: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2174,6 +2229,8 @@ impl Reconnectable {
         ui: &mut ConnectionUI,
         no_auto_start: bool,
     ) -> anyhow::Result<()> {
+        // A new attempt may use QUIC and have no SSH proxy at all.
+        self.proxy_end.lock().unwrap().take();
         match self.config.clone() {
             ClientDomainConfig::Unix(unix_dom) => {
                 self.unix_connect(unix_dom, initial, ui, no_auto_start)
@@ -2192,74 +2249,33 @@ impl Reconnectable {
     /// we are being asked to produce a path for the remote system and
     /// we don't really know anything about it.
     /// `path` comes from the SshDoman::remote_wezterm_path option; if set
-    /// then the user has told us where to look.
-    /// Otherwise, use `wezterm` for compatibility with existing remote hosts.
-    /// This string is passed directly to SSH exec, so avoid shell-specific
-    /// fallback logic here; users can set remote_wezterm_path or
-    /// override_proxy_command when their remote binary has another name.
-    ///
-    /// `~/.local/bin` is tried first: it is where install.sh (and the remote
-    /// update that runs it) puts the binary, and a non-interactive ssh shell
-    /// does not source the startup files that would add it to PATH. A copy
-    /// the person installed there for their own user is also the more
-    /// deliberate choice over a system-wide one.
-    fn remote_mux_command(path: &Option<String>, args: &str) -> String {
+    /// then the user has told us where to look, and it is used as it is.
+    /// Otherwise the host is asked for its own, the way `shell` takes it.
+    fn remote_mux_command(shell: HostShell, path: &Option<String>, args: &str) -> String {
         match path {
             Some(path) => format!("{path} {args}"),
-            None => format!(
-                "if [ -x \"$HOME/.local/bin/thinkterm\" ]; \
-                 then exec \"$HOME/.local/bin/thinkterm\" {args}; \
-                 elif command -v thinkterm >/dev/null 2>&1; \
-                 then exec thinkterm {args}; else exec wezterm {args}; fi"
-            ),
+            None => shell.command(args),
         }
     }
 
     /// The command that asks the host's mux server to let `client_key` (a
     /// public key, in hex) in over QUIC (`crate::quic_way`).
-    fn quic_creds_command(path: &Option<String>, auto_start: bool, client_key: &str) -> String {
+    fn quic_creds_command(
+        shell: HostShell,
+        path: &Option<String>,
+        auto_start: bool,
+        client_key: &str,
+    ) -> String {
         // Hex, so nothing in it means anything to a shell.
         debug_assert!(client_key.bytes().all(|b| b.is_ascii_hexdigit()));
         Self::remote_mux_command(
+            shell,
             path,
             &format!(
                 "cli --prefer-mux{} quic-creds --client-key {client_key}",
                 if auto_start { "" } else { " --no-auto-start" }
             ),
         )
-    }
-
-    /// Whether `sess`'s host has no binary for the default proxy command.
-    /// A probe that cannot be run answers no.
-    fn remote_mux_missing(sess: &wezterm_ssh::Session) -> bool {
-        // Its input from /dev/null: closing our end of stdin early closes
-        // the whole channel, losing the answer.
-        let probe = format!("{{ {REMOTE_MUX_PROBE}; }} </dev/null");
-        let exec = match smol::block_on(sess.exec(&probe, None)) {
-            Ok(exec) => exec,
-            Err(err) => {
-                log::warn!(
-                    "could not ask the host for its mux binary: {}",
-                    thinkterm_quic::diagnostics::failure_kind(&err)
-                );
-                return false;
-            }
-        };
-        let stdin = exec.stdin;
-        let mut stdout = exec.stdout;
-        let mut stderr = exec.stderr;
-        let mut child = exec.child;
-        let drain = thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
-        let Some(output) = read_until_closed_within(&mut stdout, REMOTE_MUX_PROBE_TIMEOUT) else {
-            // Closing our end of the channel ends it, and with it the
-            // drain; waiting on either here could last forever.
-            log::warn!("the host did not say in time whether it has a mux binary");
-            return false;
-        };
-        let _ = drain.join();
-        let _ = child.wait();
-        drop(stdin);
-        probe_says_missing(&output)
     }
 
     fn ssh_connect(
@@ -2345,20 +2361,25 @@ impl Reconnectable {
         let mut sess = Arc::new(session);
         // A host with no mux binary would answer the proxy only with
         // "command not found" and a closed stream. Asked first, that case is
-        // told apart, and the attach can offer to install ThinkTerm. Only the
-        // default command is probed: a configured path or proxy command is
-        // the person's own, and a reconnect has already been through this.
+        // told apart, and the attach can offer to install ThinkTerm; so is a
+        // shell that reads our command another way. Only the default command
+        // is probed: a configured path or proxy command is the person's own,
+        // and a reconnect has already been through this.
         if initial
             && ssh_dom.override_proxy_command.is_none()
             && ssh_dom.remote_wezterm_path.is_none()
-            && Self::remote_mux_missing(&sess)
         {
-            return Err(RemoteMuxMissing {
-                host: ssh_dom.remote_address.clone(),
+            let host = || ssh_dom.remote_address.clone();
+            match host_shell::look(&sess) {
+                Found::Here(shell) => self.host_shell = shell,
+                Found::Missing => return Err(RemoteMuxMissing { host: host() }.into()),
+                Found::NoAnswer => return Err(RemoteMuxNotFound { host: host() }.into()),
+                Found::Unsaid => {}
             }
-            .into());
         }
-        let start = if initial || !no_auto_start {
+        let shell = self.host_shell;
+        let auto_start = (initial || !no_auto_start) && shell.starts_servers();
+        let start = if auto_start {
             ProxyStart::Auto
         } else {
             ProxyStart::Existing
@@ -2372,16 +2393,15 @@ impl Reconnectable {
         {
             ui.output_str("Trying QUIC\n");
             let path = &ssh_dom.remote_wezterm_path;
-            let auto_start = initial || !no_auto_start;
             // Should QUIC take long, the proxy is started beside it, on the
             // same session.
-            let proxy = Self::proxy_command(ssh_dom, &start);
+            let proxy = Self::proxy_command(shell, ssh_dom, &start);
             // A host signed in to with a password alone keeps its session
             // for ThinkTerm Connect (below), which a reconnect without SSH
             // would not have: it signs in each time, as it always has.
             match self.quic.over_ssh(
                 &sess,
-                |client_key| Self::quic_creds_command(path, auto_start, client_key),
+                |client_key| Self::quic_creds_command(shell, path, auto_start, client_key),
                 target,
                 || raced_proxy(Arc::clone(&sess), proxy.clone(), PROXY_OPEN_TIMEOUT),
             ) {
@@ -2393,6 +2413,7 @@ impl Reconnectable {
                         session: Arc::clone(&session),
                         reverse_source: reverse_source.clone(),
                         target: target.clone(),
+                        host_shell: shell,
                     });
                     if self.quic.signed_in(&session) {
                         if let Some(source) = reverse_source {
@@ -2411,6 +2432,7 @@ impl Reconnectable {
                                 session,
                                 live,
                                 command: Self::remote_mux_command(
+                                    shell,
                                     path,
                                     "cli --prefer-mux --no-auto-start connect-reverse-proxy",
                                 ),
@@ -2457,17 +2479,20 @@ impl Reconnectable {
 
     /// The command that runs the proxy to the host's mux server, as
     /// `start` says it may be started.
-    fn proxy_command(ssh_dom: &SshDomain, start: &ProxyStart) -> String {
+    fn proxy_command(shell: HostShell, ssh_dom: &SshDomain, start: &ProxyStart) -> String {
         if let Some(cmd) = ssh_dom.override_proxy_command.clone() {
-            cmd
-        } else if !matches!(start, ProxyStart::Existing) {
-            Self::remote_mux_command(&ssh_dom.remote_wezterm_path, "cli --prefer-mux proxy")
-        } else {
-            Self::remote_mux_command(
-                &ssh_dom.remote_wezterm_path,
-                "cli --prefer-mux --no-auto-start proxy",
-            )
+            return cmd;
         }
+        let existing = matches!(start, ProxyStart::Existing) || !shell.starts_servers();
+        Self::remote_mux_command(
+            shell,
+            &ssh_dom.remote_wezterm_path,
+            if existing {
+                "cli --prefer-mux --no-auto-start proxy"
+            } else {
+                "cli --prefer-mux proxy"
+            },
+        )
     }
 
     fn ssh_proxy(
@@ -2478,7 +2503,7 @@ impl Reconnectable {
         start: ProxyStart,
         ui: &ConnectionUI,
     ) -> anyhow::Result<()> {
-        let cmd = Self::proxy_command(ssh_dom, &start);
+        let cmd = Self::proxy_command(self.host_shell, ssh_dom, &start);
         ui.output_str(&format!("Running: {}\n", cmd));
         log::debug!("starting the SSH proxy");
 
@@ -2501,11 +2526,14 @@ impl Reconnectable {
     ) -> anyhow::Result<()> {
         let password_only = self.quic.signed_in(&sess);
         let mut stderr = exec.stderr;
+        let (ended, end) = bounded(1);
+        let asked_for_one_running = !self.host_shell.starts_servers();
         std::thread::spawn(move || {
             // The fallback may run a user-supplied command. Its diagnostics
             // can include the command itself, paths and login information:
             // only at Debug.
             let mut buf = [0u8; 1024];
+            let mut said = Vec::new();
             while let Ok(len) = stderr.read(&mut buf) {
                 if len == 0 {
                     break;
@@ -2514,7 +2542,18 @@ impl Reconnectable {
                     "SSH proxy stderr: {:?}",
                     String::from_utf8_lossy(&buf[..len])
                 );
+                said.extend_from_slice(&buf[..len]);
+                said.drain(..said.len().saturating_sub(PROXY_SAID));
             }
+            let _ = ended.try_send(thinkterm_proto::host::says_not_running(
+                &String::from_utf8_lossy(&said),
+                asked_for_one_running,
+            ));
+        });
+        *self.proxy_end.lock().unwrap() = Some(ProxyEnd {
+            host: ssh_dom.remote_address.clone(),
+            not_running: end,
+            result: Arc::default(),
         });
 
         // This is a bit gross, but it helps to surface errors in running
@@ -2535,6 +2574,7 @@ impl Reconnectable {
             command: match ssh_dom.override_proxy_command.clone() {
                 Some(command) => command,
                 None => Self::remote_mux_command(
+                    self.host_shell,
                     &ssh_dom.remote_wezterm_path,
                     "cli --prefer-mux --no-auto-start proxy",
                 ),
@@ -2547,6 +2587,7 @@ impl Reconnectable {
                 session: sess,
                 live: Arc::new(AtomicBool::new(true)),
                 command: Self::remote_mux_command(
+                    self.host_shell,
                     &ssh_dom.remote_wezterm_path,
                     "cli --prefer-mux --no-auto-start connect-reverse-proxy",
                 ),
@@ -2572,9 +2613,10 @@ impl Reconnectable {
         // wait, so ask it once: failing here goes on to spawn the server, and
         // a domain that may not do that has nothing to wait for either. The
         // ladder is for reconnects, which someone else may be reviving.
-        let will_spawn_on_failure = !no_auto_start
+        let would_spawn_on_failure = !no_auto_start
             && !unix_dom.no_serve_automatically
             && (initial || unix_dom.local_session_host);
+        let will_spawn_on_failure = would_spawn_on_failure && !in_a_windows_ssh_session();
         let max_attempts = match &target {
             UnixTarget::Socket(_) if initial || no_auto_start || will_spawn_on_failure => Some(1),
             _ => {
@@ -2589,6 +2631,14 @@ impl Reconnectable {
         let stream = match unix_connect_with_retry(&target, false, max_attempts) {
             Ok(stream) => stream,
             Err(e) => {
+                if would_spawn_on_failure && !will_spawn_on_failure {
+                    log::debug!("connecting to {target:?}: {e:#}");
+                    bail!(
+                        "{}. Open ThinkTerm there; if it is open, turn on Settings > General > \
+                         Session server and start it again",
+                        thinkterm_proto::host::NOT_RUNNING
+                    );
+                }
                 if !will_spawn_on_failure {
                     bail!("failed to connect to {:?}: {}", target, e);
                 }
@@ -2715,11 +2765,20 @@ impl Reconnectable {
                 let sess =
                     ssh_connect_with_ui_and_password(ssh_config, ui, StoredPasswords::default())?;
 
+                if tls_client.remote_wezterm_path.is_none() {
+                    if let Found::Here(shell) = host_shell::look(&sess) {
+                        self.host_shell = shell;
+                    }
+                }
+                let shell = self.host_shell;
                 let creds = ui.run_and_log_error(|| {
                     // The `tlscreds` command will start the server if needed and then
                     // obtain client credentials that we can use for tls.
-                    let cmd =
-                        Self::remote_mux_command(&tls_client.remote_wezterm_path, "cli tlscreds");
+                    let cmd = Self::remote_mux_command(
+                        shell,
+                        &tls_client.remote_wezterm_path,
+                        "cli tlscreds",
+                    );
 
                     ui.output_str(&format!("Running: {}\n", cmd));
                     let mut exec = smol::block_on(sess.exec(&cmd, None))
@@ -2941,6 +3000,7 @@ fn split_host_port(address: &str) -> Option<(&str, u16)> {
 impl Client {
     fn new(local_domain_id: Option<DomainId>, mut reconnectable: Reconnectable) -> Self {
         let connect_transport = Arc::clone(&reconnectable.connect_transport);
+        let proxy_end = Arc::clone(&reconnectable.proxy_end);
         let plugin_way = Arc::clone(&reconnectable.plugin_way);
         let stored_passwords = Arc::clone(&reconnectable.stored_passwords);
         let quic_setting = Arc::clone(&reconnectable.quic_setting);
@@ -3013,6 +3073,15 @@ impl Client {
                 reader_connection_generation.store(generation, Ordering::Release);
                 let (abort_tx, abort_rx) = bounded(1);
                 *reader_abort.lock().unwrap() = Some((generation, abort_tx.clone()));
+                // Capture this generation before the reattach task can take
+                // the proxy result. A Windows proxy cannot restart the server.
+                let restoring_proxy = if pending_reattach_ui.is_some()
+                    && !reconnectable.host_shell.starts_servers()
+                {
+                    reconnectable.proxy_end.lock().unwrap().clone()
+                } else {
+                    None
+                };
                 if let (Some(reattach_ui), Some(local_domain_id)) =
                     (pending_reattach_ui.take(), local_domain_id)
                 {
@@ -3194,6 +3263,9 @@ impl Client {
                         GIVE_UP_AFTER,
                     );
                     let outage_started = outage_started.get_or_insert_with(std::time::Instant::now);
+                    let mut stopped = restoring_proxy
+                        .filter(|_| !was_ready)
+                        .and_then(|end| block_on(end.why()));
 
                     // A successful reattach closes the UI behind our back;
                     // detect that so we build a fresh one when needed.
@@ -3230,12 +3302,21 @@ impl Client {
                         // Set when we should stop retrying and park, rather
                         // than keep going or tear the domain down.
                         let mut suspend: Option<String> = None;
+                        let mut guidance = None;
 
                         // Judged before the attempt, on how long the domain
                         // has been unusable: the network staying down and a
                         // transport that reconnects only for the restore to
                         // fail both count.
-                        if outage_started.elapsed() >= GIVE_UP_AFTER {
+                        if let Some(reason) = stopped.take() {
+                            // Show the remedy even when reattach was headless.
+                            // Park with the panes intact for a manual retry.
+                            let notice = ConnectionUI::new_with_no_close_delay();
+                            notice.title("ThinkTerm: connection failed");
+                            notice.output_str(&format!("{reason}\n"));
+                            guidance = Some(notice);
+                            suspend = Some("the remote session server is stopped".to_string());
+                        } else if outage_started.elapsed() >= GIVE_UP_AFTER {
                             if reconnectable.is_local_session_host() {
                                 // The local session host keeps trying at the
                                 // capped interval: its Space is a local one
@@ -3342,13 +3423,19 @@ impl Client {
                             reader_connection_phase
                                 .store(ClientConnectionPhase::Suspended as u8, Ordering::Release);
                             crate::domain::wake_thinkterm_frontend();
-                            match block_on(smol::future::or(
+                            let resume = block_on(smol::future::or(
                                 async {
                                     let _ = shutdown_rx.recv().await;
                                     Err(())
                                 },
                                 async { resume_reconnect_rx.recv().await.map_err(|_| ()) },
-                            )) {
+                            ));
+                            // Keep the diagnostic visible until dismissed,
+                            // reconnected manually, or the domain is closed.
+                            if let Some(notice) = guidance {
+                                notice.close();
+                            }
+                            match resume {
                                 Ok(()) => {
                                     // The Reconnect that woke it is answered.
                                     reader_retry_now.store(false, Ordering::Release);
@@ -3447,6 +3534,7 @@ impl Client {
             connection_generation,
             fatal_connection_error,
             connect_transport,
+            proxy_end,
             plugin_way,
             stored_passwords,
             quic_setting,
@@ -3612,6 +3700,14 @@ impl Client {
                     ui.output_str(&msg);
                     log::error!("{msg}");
                     return Err(anyhow::Error::new(stalled));
+                }
+                let ended = self.proxy_end.lock().unwrap().take();
+                if let Some(not_running) = match ended {
+                    Some(ended) => ended.why().await,
+                    None => None,
+                } {
+                    ui.output_str(&format!("{not_running}\n"));
+                    return Err(not_running.into());
                 }
                 let msg = describe_handshake_failure(&err);
                 ui.output_str(&msg);
@@ -4068,7 +4164,7 @@ fn outage_clock_after_session(
 mod tests {
     use super::{
         is_auth_cancelled, is_stored_password_refused, outage_clock_after_session, split_host_port,
-        Reconnectable, StoredPasswords,
+        HostShell, ProxyStart, Reconnectable, StoredPasswords,
     };
     use crate::domain::ClientDomainConfig;
     use std::time::{Duration, Instant};
@@ -4406,85 +4502,12 @@ mod tests {
     fn remote_mux_command_uses_configured_path() {
         assert_eq!(
             Reconnectable::remote_mux_command(
+                HostShell::Plain,
                 &Some("/opt/bin/wezterm".to_string()),
                 "cli tlscreds"
             ),
             "/opt/bin/wezterm cli tlscreds"
         );
-    }
-
-    #[test]
-    fn only_a_plain_missing_counts_as_no_mux_binary() {
-        assert!(super::probe_says_missing("missing\n"));
-        assert!(!super::probe_says_missing("present\n"));
-        assert!(!super::probe_says_missing(""));
-        assert!(!super::probe_says_missing("Welcome to devbox\nmissing\n"));
-    }
-
-    /// The probe, run in a shell, says "missing" exactly when the default
-    /// proxy command finds nothing to run.
-    #[cfg(unix)]
-    #[test]
-    fn the_probe_finds_a_binary_exactly_where_the_proxy_command_would() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
-
-        fn place(dir: &Path, name: &str) {
-            std::fs::create_dir_all(dir).unwrap();
-            let file = dir.join(name);
-            std::fs::write(&file, "#!/bin/sh\necho ran\n").unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        fn run(home: &Path, bin: &Path, script: &str) -> String {
-            let out = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(script)
-                .env_clear()
-                .env("HOME", home)
-                .env("PATH", bin)
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        }
-
-        for (case, missing) in [
-            ("~/.local/bin/thinkterm", false),
-            ("thinkterm on PATH", false),
-            ("wezterm on PATH", false),
-            ("nothing", true),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let home = dir.path().join("home");
-            let bin = dir.path().join("bin");
-            std::fs::create_dir_all(&home).unwrap();
-            std::fs::create_dir_all(&bin).unwrap();
-            match case {
-                "~/.local/bin/thinkterm" => place(&home.join(".local/bin"), "thinkterm"),
-                "thinkterm on PATH" => place(&bin, "thinkterm"),
-                "wezterm on PATH" => place(&bin, "wezterm"),
-                _ => {}
-            }
-            let probe = run(&home, &bin, super::REMOTE_MUX_PROBE);
-            let proxy = run(&home, &bin, &Reconnectable::remote_mux_command(&None, "proxy"));
-            assert_eq!(super::probe_says_missing(&probe), missing, "{case}: {probe:?}");
-            assert_eq!(proxy.trim() == "ran", !missing, "{case}: {proxy:?}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_probe_that_never_answers_is_given_up_on() {
-        let (mut ours, _theirs) = filedescriptor::socketpair().unwrap();
-        let started = Instant::now();
-        let read = super::read_until_closed_within(&mut ours, Duration::from_millis(100));
-        assert_eq!(read, None);
-        assert!(started.elapsed() < Duration::from_secs(5));
-
-        let (mut ours, mut theirs) = filedescriptor::socketpair().unwrap();
-        std::io::Write::write_all(&mut theirs, b"missing\n").unwrap();
-        drop(theirs);
-        let read = super::read_until_closed_within(&mut ours, Duration::from_secs(5));
-        assert_eq!(read.as_deref(), Some("missing\n"));
     }
 
     #[test]
@@ -4510,7 +4533,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         assert_eq!(
-            Reconnectable::quic_creds_command(&Some("/opt/bin/thinkterm".to_string()), true, "ab"),
+            Reconnectable::quic_creds_command(
+                HostShell::Script,
+                &Some("/opt/bin/thinkterm".to_string()),
+                true,
+                "ab"
+            ),
             "/opt/bin/thinkterm cli --prefer-mux quic-creds --client-key ab"
         );
         let dir = tempfile::tempdir().unwrap();
@@ -4520,20 +4548,27 @@ mod tests {
         let said = bin.join("thinkterm");
         std::fs::write(&said, "#!/bin/sh\necho \"$@\"\n").unwrap();
         std::fs::set_permissions(&said, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for (auto_start, args) in [
-            (true, "cli --prefer-mux quic-creds --client-key 0a1b"),
-            (
-                false,
-                "cli --prefer-mux --no-auto-start quic-creds --client-key 0a1b",
-            ),
+        // A PATH with an `sh` and no ThinkTerm.
+        std::os::unix::fs::symlink("/bin/sh", dir.path().join("sh")).unwrap();
+        let started = "cli --prefer-mux quic-creds --client-key 0a1b";
+        let existing = "cli --prefer-mux --no-auto-start quic-creds --client-key 0a1b";
+        assert_eq!(
+            Reconnectable::quic_creds_command(HostShell::Plain, &None, false, "0a1b"),
+            format!("thinkterm {existing}")
+        );
+        for (shell, auto_start, args) in [
+            (HostShell::Script, true, started),
+            (HostShell::Script, false, existing),
+            (HostShell::ThroughSh, true, started),
+            (HostShell::ThroughSh, false, existing),
         ] {
-            let command = Reconnectable::quic_creds_command(&None, auto_start, "0a1b");
+            let command = Reconnectable::quic_creds_command(shell, &None, auto_start, "0a1b");
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&command)
                 .env_clear()
                 .env("HOME", &home)
-                .env("PATH", "/nonexistent")
+                .env("PATH", dir.path())
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{}: {:?}", command, out);
@@ -4548,9 +4583,63 @@ mod tests {
 
     #[test]
     fn remote_mux_command_defaults_to_thinkterm_with_wezterm_fallback() {
-        let cmd = Reconnectable::remote_mux_command(&None, "cli --prefer-mux proxy");
+        let cmd =
+            Reconnectable::remote_mux_command(HostShell::Script, &None, "cli --prefer-mux proxy");
         assert!(cmd.contains("thinkterm cli --prefer-mux proxy"), "{}", cmd);
         assert!(cmd.contains("wezterm cli --prefer-mux proxy"), "{}", cmd);
+    }
+
+    /// A server is started over ssh where the host's shell is a Unix one,
+    /// and only asked for where it is Windows', however the proxy starts.
+    #[test]
+    fn no_server_is_started_for_a_windows_host() {
+        let host = config::SshDomain::default();
+        let proxy = |shell, start| Reconnectable::proxy_command(shell, &host, &start);
+        for start in [ProxyStart::Auto, ProxyStart::Existing, ProxyStart::Fallback] {
+            assert_eq!(
+                proxy(HostShell::Plain, start),
+                "thinkterm cli --prefer-mux --no-auto-start proxy"
+            );
+        }
+        for shell in [HostShell::Script, HostShell::ThroughSh] {
+            assert!(proxy(shell, ProxyStart::Auto).contains("thinkterm cli --prefer-mux proxy"));
+            assert!(proxy(shell, ProxyStart::Fallback).contains("thinkterm cli --prefer-mux proxy"));
+            assert!(proxy(shell, ProxyStart::Existing).contains(" --no-auto-start proxy"));
+        }
+        let mut by_hand = host.clone();
+        by_hand.override_proxy_command = Some("nc box 22".into());
+        assert_eq!(
+            Reconnectable::proxy_command(HostShell::Plain, &by_hand, &ProxyStart::Auto),
+            "nc box 22"
+        );
+    }
+
+    /// A proxy that ended for want of a server gives that as the error, and
+    /// one that ended otherwise, or said nothing, leaves it as it was.
+    #[test]
+    fn a_host_that_runs_no_server_is_the_error() {
+        let ended = |said: Option<bool>| {
+            let (tx, not_running) = smol::channel::bounded(1);
+            if let Some(said) = said {
+                tx.try_send(said).unwrap();
+            }
+            drop(tx);
+            let end = super::ProxyEnd {
+                host: "server-a:22".into(),
+                not_running,
+                result: Default::default(),
+            };
+            let reader = end.clone();
+            let (on_registration, on_reconnect) =
+                smol::block_on(smol::future::zip(end.why(), reader.why()));
+            assert_eq!(on_registration, on_reconnect);
+            on_reconnect
+        };
+        let said = ended(Some(true)).unwrap().to_string();
+        assert!(said.starts_with("No ThinkTerm session server is running on server-a:22. Open"));
+        assert!(!said.contains("  "), "{}", said);
+        assert_eq!(ended(Some(false)), None);
+        assert_eq!(ended(None), None);
     }
 
     /// A refusal stays recognisable under the context a caller adds,

@@ -24,6 +24,7 @@
 //!   question come: stop the server, ending every session, or leave it.
 
 use crate::client::IncompatibleVersionError;
+use crate::host_shell::is_windows;
 use anyhow::Context;
 use config::SshDomain;
 use mux::connui::ConnectionUI;
@@ -31,6 +32,7 @@ use portable_pty::Child as _;
 use std::convert::TryFrom;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use thinkterm_proto::host::through_sh;
 use wezterm_ssh::Session;
 
 static KEEP_SESSIONS: AtomicBool = AtomicBool::new(true);
@@ -125,6 +127,13 @@ pub(crate) fn offer_remote_update_with_passwords(
     let session =
         mux::ssh::ssh_connect_with_ui_and_password(ssh_config, &mut ui_for_auth, passwords)
             .with_context(|| format!("opening an ssh session to {host} for the update"))?;
+    if is_windows(&session) {
+        ui.output_str(&format!(
+            "{host} answers as a Windows computer does. ThinkTerm is updated there with its own \
+             installer, not from here: update it to {local}, then connect again.\n"
+        ));
+        return Ok(RemoteUpdateOutcome::Declined);
+    }
     let manifest = run_capture(&session, VARIANT_READ).unwrap_or_default();
     let host_probe = run_capture(&session, HOST_PROBE).unwrap_or_default();
     let gui_probe = run_capture(&session, GUI_PROBE).unwrap_or_default();
@@ -374,6 +383,13 @@ pub(crate) fn offer_remote_install_with_passwords(
     let session =
         mux::ssh::ssh_connect_with_ui_and_password(ssh_config, &mut ui_for_auth, passwords)
             .with_context(|| format!("opening an ssh session to {host} for the install"))?;
+    if is_windows(&session) {
+        ui.output_str(&format!(
+            "{host} answers as a Windows computer does. Install ThinkTerm there with its own \
+             installer, open it, then connect again.\n"
+        ));
+        return Ok(RemoteInstallOutcome::Unavailable);
+    }
     if let Some(reason) = host_cannot_take_a_release(&session, variant) {
         ui.output_str(&format!(
             "{reason}, so the release build of {local} cannot be installed on {host}.\n{}\n",
@@ -407,6 +423,8 @@ const STOP_HINT: &str = "pkill -f thinkterm-mux-server";
 const STOP_COMMAND: &str = "pkill -u \"$(id -u)\" -f '[t]hinkterm-mux-server' \
                             || pkill -u \"$(id -u)\" -f '[w]ezterm-mux-server'";
 
+/// Asked once the host is known for no Windows computer, whose cmd would take a
+/// redirection in these for a file to write there.
 const HOST_PROBE: &str =
     "uname -s; uname -m; getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>&1 | head -n1";
 
@@ -511,8 +529,13 @@ fn run_capture(session: &Session, command: &str) -> anyhow::Result<String> {
 /// it closes the whole channel, which loses the output and, under libssh,
 /// hangs while the host still has output to send. So the command reads its
 /// input from /dev/null instead.
-fn without_input(command: &str) -> String {
+fn input_cut(command: &str) -> String {
     format!("{{ {command}; }} </dev/null")
+}
+
+/// `input_cut`, run by `sh`, whatever the login shell is.
+fn without_input(command: &str) -> String {
+    through_sh(&input_cut(command))
 }
 
 fn is_yes(answer: &str) -> bool {
@@ -534,8 +557,8 @@ fn run_remote_installer(
     });
     let (command, payload) =
         thinkterm_update::remote::install_payload(variant, release, &installer.text)?;
-    let exec =
-        smol::block_on(session.exec(&command, None)).context("starting the remote installer")?;
+    let exec = smol::block_on(session.exec(&through_sh(&command), None))
+        .context("starting the remote installer")?;
     let mut stdin = exec.stdin;
     let mut child = exec.child;
     let stdout = exec.stdout;
@@ -628,7 +651,9 @@ fn run_and_relay_status(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_yes, release_refusal, remote_variant, without_input, PackageGui};
+    #[cfg(unix)]
+    use super::{input_cut, without_input};
+    use super::{is_yes, release_refusal, remote_variant, PackageGui};
 
     #[test]
     fn only_an_explicit_yes_counts() {
@@ -731,7 +756,7 @@ mod tests {
         std::fs::set_permissions(&gui, mode).unwrap();
         let answer = |path: &std::path::Path| {
             let out = Command::new("/bin/sh")
-                .args(["-c", &without_input(super::GUI_PROBE)])
+                .args(["-c", &input_cut(super::GUI_PROBE)])
                 .env("PATH", path)
                 .output()
                 .unwrap();
@@ -768,7 +793,7 @@ mod tests {
                 .stdin(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let script = format!("{}\n", without_input(&command));
+            let script = format!("{}\n", input_cut(&command));
             child
                 .stdin
                 .take()

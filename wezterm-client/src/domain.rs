@@ -504,6 +504,13 @@ pub fn is_fatal_attach_error(err: &anyhow::Error) -> bool {
             || cause
                 .downcast_ref::<crate::client::RemoteInstallDeclined>()
                 .is_some()
+            || cause
+                .downcast_ref::<crate::client::RemoteMuxNotFound>()
+                .is_some()
+            // Started by the person at that computer, not by a retry.
+            || cause
+                .downcast_ref::<crate::client::RemoteMuxNotRunning>()
+                .is_some()
     })
 }
 
@@ -5865,6 +5872,13 @@ mod tests {
             anyhow::Error::new(crate::client::RemoteInstallDeclined {
                 host: "server-a:22".to_string(),
             }),
+            anyhow::Error::new(crate::client::RemoteMuxNotFound {
+                host: "server-a:22".to_string(),
+            }),
+            anyhow::Error::new(crate::client::RemoteMuxNotRunning {
+                host: "server-a:22".to_string(),
+            })
+            .context("Checking server version"),
         ];
         for err in fatal_errors {
             assert!(is_fatal_attach_error(&err), "{}", format!("{err:#}"));

@@ -1110,8 +1110,9 @@ async fn kept_session_failed(
 /// Runs `command` over `sess` and reads the answer it prints.
 ///
 /// Nothing here waits on the host past [`CREDS_TIMEOUT`]. Only the
-/// response and exit status matter. Drain stderr without keeping text
-/// that could include commands or paths on the host.
+/// response, the exit status and whether there was a server to ask matter.
+/// Drain stderr without keeping text that could include commands or paths
+/// on the host.
 fn fetch_creds(
     sess: &wezterm_ssh::Session,
     command: &str,
@@ -1133,8 +1134,12 @@ fn fetch_creds(
     let mut child = exec.child;
     let mut stdout = exec.stdout;
     let mut stderr = exec.stderr.take(CREDS_MAX as u64);
+    let (said, no_server) = smol::channel::bounded(1);
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        let text = String::from_utf8_lossy(&text);
+        let _ = said.try_send(thinkterm_proto::host::says_not_running(&text, true));
     });
     let output = match read_bytes_until_closed_by(&mut stdout, deadline, CREDS_MAX) {
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => return Err(timed_out().into()),
@@ -1155,7 +1160,20 @@ fn fetch_creds(
                     Err(timed_out())
                 },
             ))?;
-            if status.is_some_and(|status| status.exit_code() == CLI_SERVER_UNREACHABLE) {
+            // PowerShell, which runs a Windows host's commands, hands on no
+            // status but 0 and 1: there only the words tell. They are there
+            // before the status is.
+            let soon = deadline.min(Instant::now() + Duration::from_secs(1));
+            let no_server = status
+                .is_some_and(|status| status.exit_code() == CLI_SERVER_UNREACHABLE)
+                || smol::block_on(smol::future::or(
+                    async { no_server.recv().await.unwrap_or(false) },
+                    async {
+                        smol::Timer::at(soon).await;
+                        false
+                    },
+                ));
+            if no_server {
                 return Err(NoMuxServer.into());
             }
             anyhow::bail!("QUIC credentials unavailable")
