@@ -419,7 +419,11 @@ fn session_context(pane_id: mux::pane::PaneId, panes: &[ContextPane]) -> Option<
          When the user names a machine or thread as ThinkTerm's sidebar shows it, first run \
          `thinkterm cli --no-auto-start list --json` and find its panes by their `machine` \
          (null on this machine) and `thread`; a server's pane is named `--pane MACHINE/ID`. \
-         If `thinkterm` is not on PATH, it is in $WEZTERM_EXECUTABLE_DIR.\n",
+         If `thinkterm` is not on PATH, it is in $WEZTERM_EXECUTABLE_DIR.\n\
+         When you create a file for the user on this pane's machine, put its absolute, \
+         percent-encoded URL on its own line, e.g. `file:///tmp/my%20report.html`. \
+         ThinkTerm Connect lets desktop users click to download remote files up to 512 MiB. \
+         Plain SSH does not support this.\n",
     );
     Some(text)
 }
@@ -623,6 +627,8 @@ mod tests {
         assert!(text.starts_with("You are running inside ThinkTerm, in pane 20 (zsh).\n"));
         assert!(text.contains("No other pane shares this tab.\n"));
         assert!(!text.contains("Other tabs"));
+        assert!(text.contains("file:///tmp/my%20report.html"));
+        assert!(text.contains("ThinkTerm Connect"));
     }
 
     #[test]

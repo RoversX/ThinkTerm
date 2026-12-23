@@ -1,6 +1,6 @@
 ---
 name: thinkterm
-description: Use when running inside ThinkTerm (THINKTERM=1 is set) and you need to look at other terminals, check on or coordinate other coding agents, send them text, or open new panes; or when asked to make a ThinkTerm plugin -- a panel, page or command of ThinkTerm's own.
+description: Use inside ThinkTerm (THINKTERM=1) to give the user a download link for a generated file, inspect other terminals, coordinate coding agents, send them text, or open panes. Also use when asked to make a ThinkTerm plugin (a panel, page or command).
 ---
 
 You are running inside ThinkTerm. Its command line, `thinkterm cli`, lets you see every
@@ -10,6 +10,17 @@ coordinate the coding agents running in them.
 Run `thinkterm cli --help` for all commands and `thinkterm cli <command> --help` for
 details. If `thinkterm` is not on PATH, it is in the folder named by the
 WEZTERM_EXECUTABLE_DIR environment variable (thinkterm.exe on Windows).
+
+When you create a file for the user on this pane's machine, put its absolute
+`file:///` URL on a line by itself in your reply. Percent-encode special
+characters in the path, including spaces (`%20`), `#` (`%23`) and `%` (`%25`).
+For example, use `file:///tmp/my%20report.html` for `/tmp/my report.html`.
+Use forward slashes on Windows, as in `file:///C:/work/report.html`.
+
+In the desktop app, clicking a remote file link over ThinkTerm Connect prompts
+the user to download the file. This works for regular files up to 512 MiB.
+For a directory, a larger file or a plain SSH session, offer another way to
+transfer it, such as `scp`.
 
 When the user names a machine, thread or project as ThinkTerm's sidebar shows it,
 start with `thinkterm cli --no-auto-start list --json` and find the pane by its
