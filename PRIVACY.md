@@ -18,6 +18,33 @@ In the future, if ThinkTerm expands to offload scrollback information to
 your local disk, it will do so in such a way that other users on the
 same system will not be able to inspect it.
 
+## Agent chat on a phone
+
+When you pick an attachment, the app starts uploading a copy over SSH to
+`ThinkTerm_Uploads` in your account on the connected computer. This happens
+before you press Send. Programs running as your host account can already
+read it. Each upload gets a random prefix on the host so two messages can
+keep separate copies of the same file. On Linux and macOS, the upload uses
+`mktemp` to create the attachment with owner-only permissions. On Windows,
+the folder's access rules apply.
+
+Removing an unsent attachment from the composer clears the app's temporary
+copy and asks the same host account to remove its copy. ThinkTerm checks the
+SSH host key, location and file contents. A disconnect, an older host or a
+failed check may leave the file on the computer. If all the bytes were sent
+but the host never confirmed the path, the app warns you that a copy may
+remain. Closing the chat can keep the draft. Sent files and files whose
+delivery is uncertain stay on the host.
+
+When you send a message, your agent can use the attachments and may send
+their contents to its model provider. The ThinkTerm plugin for Claude Code
+leaves image reads to Claude Code's permission system. If you approve a
+request on your phone, the plugin relays your decision to Claude Code.
+
+On Windows the plugin requests access to `127.0.0.1` to reach the chat bridge
+on that computer. On macOS and Linux it uses a Unix socket and requests no
+network hosts.
+
 ## macOS and Data permissions
 
 On macOS, when a GUI application that has a "bundle" launches child processes
