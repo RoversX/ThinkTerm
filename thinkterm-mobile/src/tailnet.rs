@@ -834,8 +834,14 @@ mod held {
                 assert!(socket2::SockRef::from(&far).nonblocking().unwrap());
                 let (mut writer, reader) = if node_closes { (near, far) } else { (far, near) };
                 drop(reader);
+                // A program that another test is starting has a copy of the
+                // closed end for a moment.
+                let refused = (0..2000).find_map(|n| {
+                    std::thread::sleep(Duration::from_millis(n.min(2)));
+                    writer.write_all(b"x").err()
+                });
                 assert!(matches!(
-                    writer.write_all(b"x").unwrap_err().kind(),
+                    refused.expect("it goes on being written to").kind(),
                     ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
                 ));
             }
