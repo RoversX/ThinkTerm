@@ -19,6 +19,7 @@ use wezterm_gui_subcommands::*;
 mod asciicast;
 mod cli;
 mod config_check;
+mod host;
 mod plugin;
 mod skill;
 #[cfg(feature = "tailnet")]
@@ -300,6 +301,11 @@ enum SubCommand {
     /// remote host over ssh; it is not meant to be run by hand.
     #[command(name = "list-files", hide = true)]
     ListFiles(ListFilesCommand),
+
+    /// What ThinkTerm on another device asks of this computer over ssh; it
+    /// is not meant to be run by hand.
+    #[command(name = "host", hide = true)]
+    Host(host::HostCommand),
 
     /// Generate shell completion information
     #[command(name = "shell-completion")]
@@ -1020,8 +1026,13 @@ impl Drop for CliInstallProgress {
 #[derive(Debug, Parser, Clone)]
 struct ListFilesCommand {
     /// The project folder.
-    #[arg(value_parser, value_hint = ValueHint::DirPath)]
-    root: std::path::PathBuf,
+    #[arg(value_parser, value_hint = ValueHint::DirPath, required_unless_present = "root_word")]
+    root: Option<std::path::PathBuf>,
+
+    /// The project folder as `thinkterm_proto::host::word` writes it, for a
+    /// host whose shell quotes in a way of its own.
+    #[arg(long, value_name = "WORD", value_parser = host::unword, conflicts_with = "root")]
+    root_word: Option<String>,
 
     /// Leave out what the project's .gitignore excludes.
     #[arg(long)]
@@ -1041,17 +1052,22 @@ impl ListFilesCommand {
         let limit = self.limit.min(thinkterm_file_index::ENTRY_LIMIT);
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(self.time_limit.min(120));
+        let folder = |path: &str| thinkterm_proto::host::folder_here(path, &config::HOME_DIR);
+        let root = match (&self.root, &self.root_word) {
+            (Some(root), _) => root.to_str().map_or_else(|| root.clone(), folder),
+            (None, word) => folder(word.as_deref().unwrap_or_default()),
+        };
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
         thinkterm_file_index::write_listing(
-            &self.root,
+            &root,
             self.respect_gitignore,
             limit,
             deadline,
             &mut out,
         )
         .map_err(stdout_error)
-        .with_context(|| format!("listing {}", self.root.display()))
+        .with_context(|| format!("listing {}", root.display()))
     }
 }
 
@@ -1276,6 +1292,7 @@ fn run() -> anyhow::Result<()> {
         #[cfg(feature = "tailnet")]
         SubCommand::Wireguard(cmd) => cmd.run(),
         SubCommand::ListFiles(cmd) => cmd.run(),
+        SubCommand::Host(cmd) => cmd.run(),
         SubCommand::Tui(cmd) => {
             // Its SSH domains connect from this process.
             #[cfg(feature = "tailnet")]

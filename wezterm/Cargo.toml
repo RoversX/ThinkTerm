@@ -77,6 +77,14 @@ termios.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+# `thinkterm host stats` and `processes`: what a phone's status page shows of
+# a host with no `sh` to say it with. Only the Windows build has them; the
+# Linux tests run the same code (dev-dependencies below).
+sysinfo.workspace = true
+ntapi.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+sysinfo.workspace = true
 
 [target."cfg(windows)".dependencies.winapi]
 features = [
@@ -87,8 +95,16 @@ features = [
     "consoleapi",
     "handleapi",
     "fileapi",
+    "ipifcons",
+    "netioapi",
+    "ntdef",
+    "ntstatus",
+    "psapi",
     "synchapi",
+    "sysinfoapi",
     "winnt",
+    "ws2def",
+    "ws2ipdef",
 ]
 workspace = true
 
