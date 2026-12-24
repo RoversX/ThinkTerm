@@ -45,10 +45,10 @@ pub const FIELD_INSET: f32 = 10.0;
 pub const FIELD_INSET_LINES: f32 = 5.0;
 /// How wide a field's icon is, and the room between it and the text.
 pub const FIELD_ICON: f32 = 14.0;
-/// How many frames after a press may still be the plugin's answer to it
-/// ([`Frame::page`]): a view is sent one frame at a time, so when the user
-/// presses, one frame drawn before may be on its way and one more waiting
-/// behind it; the plugin's answer is the next.
+/// How many frames after the plugin was handed a press
+/// ([`Player::heard`]) may still be its answer to it ([`Frame::page`]): one
+/// drawn before may be waiting to be sent then, and the plugin be drawing
+/// one more; its answer is the next.
 const PRESS_ANSWERED_WITHIN: u8 = 3;
 pub const FIELD_ICON_GAP: f32 = 6.0;
 /// A field of lines' corners; one on one line is rounded at its ends.
@@ -309,7 +309,7 @@ pub struct Player {
     /// The last `release` the frames said.
     release: Option<u32>,
     /// The last page the frames asked for, by its seq; how many of the
-    /// frames to come may still answer a press sent the plugin
+    /// frames to come may still answer a press the plugin was handed
     /// ([`PRESS_ANSWERED_WITHIN`] after one, none without), which a page
     /// may be asked for in answer to; and the page asked for so, until the
     /// client takes it.
@@ -1025,8 +1025,6 @@ impl Player {
             count,
             mods,
         };
-        // What the plugin draws in answer may ask for a page.
-        self.pressed = PRESS_ANSWERED_WITHIN;
         // Shown as pressed until the plugin has it.
         self.press = Some(click.id.clone());
         self.unheard = self.unheard.saturating_add(1);
@@ -1040,7 +1038,12 @@ impl Player {
     /// long as the way there and back takes from another machine. True
     /// when the tint went, and the panel is to be painted again.
     pub fn heard(&mut self) -> bool {
-        self.unheard = self.unheard.saturating_sub(1);
+        if self.unheard == 0 {
+            return false;
+        }
+        self.unheard -= 1;
+        // What the plugin draws in answer may ask for a page.
+        self.pressed = PRESS_ANSWERED_WITHIN;
         if self.unheard > 0 || self.press.take().is_none() {
             return false;
         }
@@ -3068,10 +3071,14 @@ mod tests {
             }
             frame
         };
-        let press = |player: &mut Player| {
+        let press_unheard = |player: &mut Player| {
             player
                 .click(5.0, 5.0, Button::Left, 1, Mods::default())
-                .expect("a press on the hit")
+                .expect("a press on the hit");
+        };
+        let press = |player: &mut Player| {
+            press_unheard(player);
+            player.heard();
         };
         player.frame(hit(None));
         // Drawn by itself: no press asked for it.
@@ -3089,10 +3096,14 @@ mod tests {
         press(&mut player);
         player.frame(hit(Some(2)));
         assert_eq!(player.take_page_asked(), None);
-        // A plugin that draws by itself has a frame on its way as the user
+        // A plugin that draws by itself has frames on their way as the user
         // presses, and may have drawn another before it hears of the press:
         // the one after those still answers it.
-        press(&mut player);
+        press_unheard(&mut player);
+        for _ in 0..12 {
+            player.frame(hit(None));
+        }
+        player.heard();
         player.frame(hit(None));
         player.frame(hit(None));
         player.frame(hit(Some(3)));
@@ -3109,12 +3120,26 @@ mod tests {
         player.frame(hit(Some(4)));
         assert_eq!(player.take_page_asked(), None);
         press(&mut player);
-        player.frame(hit(Some(4)));
+        for _ in 0..PRESS_ANSWERED_WITHIN {
+            player.frame(hit(Some(4)));
+        }
+        assert_eq!(player.take_page_asked(), None);
+        // Drawn before the plugin was handed the press: no answer to it.
+        press_unheard(&mut player);
+        player.frame(hit(Some(5)));
+        assert_eq!(player.take_page_asked(), None);
+        player.heard();
+        for _ in 0..PRESS_ANSWERED_WITHIN {
+            player.frame(hit(None));
+        }
+        // Nor does anything answer a press nobody made.
+        player.heard();
+        player.frame(hit(Some(6)));
         assert_eq!(player.take_page_asked(), None);
         // One press opens one page.
         press(&mut player);
-        player.frame(hit(Some(5)));
-        player.frame(hit(Some(6)));
+        player.frame(hit(Some(7)));
+        player.frame(hit(Some(8)));
         assert_eq!(
             player.take_page_asked(),
             Some(serde_json::json!({"board": "release"}))

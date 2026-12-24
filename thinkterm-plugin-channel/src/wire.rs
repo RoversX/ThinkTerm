@@ -93,10 +93,11 @@ pub enum PanelRequest {
     Input { input: Raw },
     /// Rows of one of its lists: a `RowsWanted`.
     Rows { wanted: Raw },
-    /// The client has taken in the last frame, and can take the next. A
-    /// panel is sent one frame at a time: the newest is held back until
-    /// the client has the one before, and any older one is dropped, so a
-    /// plugin drawing faster than a client keeps up never queues frames.
+    /// The client has taken in a frame, and can take another. A panel is
+    /// sent one at a time, or a few to a client that says this once for
+    /// each (`feature::AHEAD`): meanwhile the newest is held back, and any
+    /// older one is dropped, so a plugin drawing faster than a client keeps
+    /// up never queues frames.
     Shown,
     /// It went off show.
     Close,

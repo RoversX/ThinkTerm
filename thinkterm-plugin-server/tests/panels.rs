@@ -1,7 +1,7 @@
 //! Plugins' panels as clients see them: opened, drawn, clicked and scrolled
-//! through the host, sent one frame at a time, asking things of another
-//! machine through the client, and closed when the plugin or the client
-//! goes.
+//! through the host, sent one frame at a time or a few, asking things of
+//! another machine through the client, and closed when the plugin or the
+//! client goes.
 
 #![cfg(unix)]
 
@@ -323,6 +323,42 @@ fn a_client_is_sent_the_newest_frame_once_it_took_in_the_last() {
     assert_eq!(drawn(heard(&notices, 1)), "5", "only the newest");
     session.panel(1, PanelRequest::Shown);
     quiet(&notices, 1);
+    drop(session);
+    stop(&host);
+}
+
+#[test]
+fn a_client_that_tells_of_every_frame_is_sent_the_next_before_it_took_in_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(dir.path());
+    install_panel(&host);
+    let (session, notices) = session(&host);
+    let mut ahead: Value = env().read().unwrap();
+    ahead["features"] = json!(["ahead"]);
+    for (view, env, on_way) in [(1, env(), 1), (2, Raw::new(&ahead), 2)] {
+        let open = PanelRequest::Open {
+            plugin: "panel".into(),
+            env,
+            extends: None,
+            page: None,
+        };
+        session.panel(view, open);
+        assert_eq!(drawn(heard(&notices, view)), "open");
+        session.panel(view, PanelRequest::Shown);
+        // None of what is drawn from here on is taken in.
+        for _ in 0..on_way {
+            click(&session, view);
+            drawn(heard(&notices, view));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        click(&session, view);
+        quiet(&notices, view);
+        for _ in 0..on_way {
+            session.panel(view, PanelRequest::Shown);
+        }
+        assert_eq!(drawn(heard(&notices, view)), "5", "only the newest");
+        quiet(&notices, view);
+    }
     drop(session);
     stop(&host);
 }

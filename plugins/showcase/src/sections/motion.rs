@@ -1,9 +1,10 @@
 //! Motion: a wave, an orbit, an equaliser and three loaders, drawn anew in
 //! every frame. There is no animation in the client: while this plays, the
-//! motion thread has the plugin draw so many frames a second, and each is
-//! sent one at a time -- one drawn while the client has not taken in the
-//! last replaces the one waiting. What it says it drew in the last second
-//! is what the plugin managed; the client may have shown fewer.
+//! motion thread has the plugin draw so many frames a second, and they are
+//! sent one at a time, or a few over a long way -- one drawn while the
+//! client has not taken those in replaces the one waiting. What it says it
+//! drew in the last second is what the plugin managed; the client may have
+//! shown fewer.
 
 use crate::chrome;
 use crate::ui::{self, Kind, Look, Rgn, GAP, PAD};

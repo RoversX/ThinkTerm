@@ -17,6 +17,7 @@
 mod builtins;
 mod host;
 mod manifest;
+mod pace;
 mod process;
 mod python;
 mod registry;

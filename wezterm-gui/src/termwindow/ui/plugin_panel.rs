@@ -162,10 +162,10 @@ struct Shown {
     /// Off show for now, as a page behind another tab is: it keeps what it
     /// shows and what was typed in it, and nothing is drawn or asked for.
     hidden: bool,
-    /// A frame came while it was hidden, and the host was not told it was
-    /// taken in: the host holds the next back until it is, so a hidden view
-    /// hears of one frame and no more.
-    ack_owed: bool,
+    /// How many frames came while it was hidden, which the host was not
+    /// told were taken in: the host holds the next back until it is, so a
+    /// hidden view hears of the few that were on their way and no more.
+    acks_owed: usize,
 }
 
 /// A machine a plugin needs ThinkTerm connected to, and the source Files
@@ -218,7 +218,15 @@ impl Shown {
             editors: std::collections::HashMap::new(),
             edits: 0,
             hidden: false,
-            ack_owed: false,
+            acks_owed: 0,
+        }
+    }
+
+    /// Tells the host that the frames that came while nobody could see it
+    /// were taken in: it is being painted again.
+    fn take_in_owed(&mut self) {
+        for _ in 0..std::mem::take(&mut self.acks_owed) {
+            plugins::tell_panel(self.view, PanelRequest::Shown);
         }
     }
 
@@ -1413,6 +1421,8 @@ impl TermWindow {
                     shown.status = Status::Opening;
                     shown.env_told = Instant::now();
                     shown.env_due = false;
+                    // Of the host before, which knows of them no more.
+                    shown.acks_owed = 0;
                     panel.opening = panel.opening.wrapping_add(1);
                     panel.reopen();
                 }
@@ -2405,6 +2415,7 @@ fn panel_env(fonts: &PanelFonts, chrome: &UiPalette, width: f32, height: f32, sc
             feature::WRAP.to_string(),
             feature::GLASS.to_string(),
             feature::PICTURE.to_string(),
+            feature::AHEAD.to_string(),
         ],
         pointer: Default::default(),
     }
@@ -2452,7 +2463,7 @@ fn heard(shown: &mut Shown, plugin: &str, news: PanelNews) {
             shown.player.frame(frame);
             shown.status = Status::Open;
             if shown.hidden {
-                shown.ack_owed = true;
+                shown.acks_owed += 1;
             } else {
                 plugins::tell_panel(shown.view, PanelRequest::Shown);
             }

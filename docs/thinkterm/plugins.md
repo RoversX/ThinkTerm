@@ -414,8 +414,9 @@ view](#the-extended-view)); and `features`, what the client does besides
 drawing and sending clicks: `fields` when it shows fields, `keys` when it
 gives a panel the keyboard on the user's key (see [Fields and the
 keyboard](#fields-and-the-keyboard)), `wrap` when it breaks a text into
-lines, `glass` when it draws a `rect` asked for as glass. It comes with
-`open` and again when any of it
+lines, `glass` when it draws a `rect` asked for as glass, `ahead` when it
+can be sent a few frames at a time, which is for the plugin server and not
+for the plugin. It comes with `open` and again when any of it
 changes -- no more than ten times a second while a window is resized, the
 last always -- and the `rows` asked for after it are drawn for it. A click's
 `x` and `y` are within the hit. A `version` or a `layout` of 0, and a
@@ -433,14 +434,16 @@ top. The answer repeats what was asked -- `list`, `key`, `version`,
 `layout`, `from` -- and one that is not what the list waits for any more is
 dropped. Rows asked for and left out are drawn empty.
 
-A client is sent one frame at a time: while it has not taken in the last,
-only the newest the plugin drew is kept, so a plugin drawing faster than a
-client keeps up never queues frames. Rows are sent only as they were asked
-for. A frame or rows too long to go on to a client -- within a few bytes of
-the longest message -- are dropped, and the plugin server's log says so. A
-panel is closed when it goes off show, when its client goes, and when the
-plugin stops -- the client opens it again after a restart or a reload, and
-says why when the plugin cannot be started.
+A client is sent one frame at a time, or a few where the way to it is long,
+so that an animation is not slowed to one frame for each time there and
+back: while it has not taken those in, only the newest the plugin drew is
+kept, so a plugin drawing faster than a client keeps up never queues
+frames. Rows are sent only as they were asked for. A frame or rows too long
+to go on to a client -- within a few bytes of the longest message -- are
+dropped, and the plugin server's log says so. A panel is closed when it goes
+off show, when its client goes, and when the plugin stops -- the client
+opens it again after a restart or a reload, and says why when the plugin
+cannot be started.
 
 ### The extended view
 
@@ -549,17 +552,19 @@ While a page is the pane in focus, what is typed goes to it: to the field
 with the keyboard, and to the plugin for the keys its frame takes
 (`keys`). ThinkTerm's own shortcuts still work there, and no key reaches a
 terminal. A page behind another tab, or under another of its stack, is not
-drawn and is sent nothing; its plugin's next frame waits until the page is
-looked at again.
+drawn, and is sent nothing but the few frames that were on their way; its
+plugin's next one waits until the page is looked at again.
 
 A page is a plugin's on the machine its pane is on: in a thread on a
 server, the server's plugin of that id draws it, for every window, browser
 and phone that shows the thread. The desktop reaches that plugin over a
 connection of its own to the server, beside the one the thread's terminals
-are on, so that a page drawing a lot never sits in the same queue as what
-is typed: a second one made the way the first was -- another channel of the
-SSH session, another connection to the server's socket or over TLS, another
-run of a proxy command of yours. A browser does the same: the first plugin
+are on, so that a page drawing a lot is not in the same queue as what is
+typed: a second one made the way the first was -- another connection to the
+server's socket or over TLS, another run of a proxy command of yours, or
+another channel of the SSH session. Channels of one session do share its
+line: over SSH, what is typed can wait behind the few frames on their way.
+A browser does the same: the first plugin
 it shows opens a second socket to the server, for plugins alone, which is
 closed again a while after the last of them goes off show. The plugins the
 desktop lists to open a page of, in

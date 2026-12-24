@@ -106,6 +106,9 @@ pub mod feature {
     /// `thinkterm plugin shot` ([`Picture`](super::Picture)). For the host,
     /// not the plugin.
     pub const PICTURE: &str = "picture";
+    /// It says of every frame, once for each, that it took it in, so that a
+    /// few may be on their way to it at once. For the host, not the plugin.
+    pub const AHEAD: &str = "ahead";
 }
 
 impl Env {

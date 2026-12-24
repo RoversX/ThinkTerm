@@ -13,9 +13,10 @@
 //!
 //! A panel a client shows is a view here, numbered for the plugin, routed
 //! to the client that opened it and closed when either side goes. Its
-//! frames go one at a time: while the client has not taken in the last,
-//! only the newest is kept back. A panel's extended view is a view of its
-//! own, linked to the panel's, and closed before it whenever it closes.
+//! frames go one at a time, or a few over a long way ([`Pace`]): while the
+//! client has not taken those in, only the newest is kept back. A panel's
+//! extended view is a view of its own, linked to the panel's, and closed
+//! before it whenever it closes.
 //! What a plugin asks of the other machine a panel's terminal runs on goes
 //! to that panel's client, and the answer back; a panel that closes first
 //! leaves its plugin told that none is coming.
@@ -26,6 +27,7 @@
 //! Clients that are ThinkTerm running on this machine say so (`keep`):
 //! while one is connected, the plugins that run always do.
 
+use crate::pace::Pace;
 use crate::process::{Listener, Waiter, STACK};
 use crate::registry::{Fallout, Lookup, Message, Refusal, Registry};
 use serde_json::Value;
@@ -86,9 +88,9 @@ struct Route {
     generation: u64,
     /// For an extended view, the number of the panel it extends.
     extends: Option<u64>,
-    /// A frame is with the client, and it has not said it took it in.
-    in_flight: bool,
-    /// The newest frame drawn meanwhile.
+    /// The frames sent that the client has not said it took in.
+    pace: Pace,
+    /// The newest frame drawn while there was no room for it there.
     held: Option<Raw>,
     /// Pages of rows asked for and not answered: rows beyond these are
     /// not the client's to be sent.
@@ -102,6 +104,29 @@ struct Route {
     page: bool,
     /// The client draws it into a picture when asked (`feature::PICTURE`).
     pictures: bool,
+}
+
+impl Route {
+    /// Sends the newest frame drawn, if there is room for it. Asked for
+    /// every frame drawn and every one taken in: at the latest it goes when
+    /// the client has taken in all before it.
+    fn send_held(&mut self, out: &mut Out) {
+        let Some(frame) = self.held.take() else {
+            return;
+        };
+        if self.pace.has_room(frame.get().len(), Instant::now()) {
+            self.send(frame, out);
+        } else {
+            self.held = Some(frame);
+        }
+    }
+
+    fn send(&mut self, frame: Raw, out: &mut Out) {
+        let bytes = frame.get().len();
+        if out.panel(self.client, self.view, PanelEvent::Frame { frame }) {
+            self.pace.sent(bytes, Instant::now());
+        }
+    }
 }
 
 struct State {
@@ -696,6 +721,7 @@ impl Host {
                 Ok(env) => {
                     route.remote = env.remote.is_some();
                     route.pictures = env.has(feature::PICTURE);
+                    route.pace.set_ahead(env.has(feature::AHEAD));
                     Some(Told::Message(ToPlugin::Env { view: number, env }))
                 }
                 Err(err) => {
@@ -733,10 +759,8 @@ impl Host {
                 }
             },
             PanelRequest::Shown => {
-                route.in_flight = match route.held.take() {
-                    Some(frame) => out.panel(client, view, PanelEvent::Frame { frame }),
-                    None => false,
-                };
+                route.pace.taken_in(Instant::now());
+                route.send_held(&mut out);
                 None
             }
             PanelRequest::Close => {
@@ -803,6 +827,7 @@ impl Host {
         };
         let remote = env.remote.is_some();
         let pictures = env.has(feature::PICTURE);
+        let pace = Pace::new(env.has(feature::AHEAD), Instant::now());
         // A page stands by itself: it is nothing's extended view.
         if page.is_some() && extends.is_some() {
             out.fallout(fallout);
@@ -866,7 +891,7 @@ impl Host {
                     plugin,
                     generation,
                     extends,
-                    in_flight: false,
+                    pace,
                     held: None,
                     asked: 0,
                     remote,
@@ -1143,12 +1168,8 @@ impl Listener for Host {
             FromPlugin::Event { .. } => {}
             FromPlugin::Frame { view, frame } => {
                 if let Some(route) = routed(&mut state.views, view, plugin, generation) {
-                    if route.in_flight {
-                        route.held = Some(frame);
-                    } else {
-                        let (client, view) = (route.client, route.view);
-                        route.in_flight = out.panel(client, view, PanelEvent::Frame { frame });
-                    }
+                    route.held = Some(frame);
+                    route.send_held(&mut out);
                 }
             }
             FromPlugin::Rows { view, rows } => {

@@ -11,7 +11,7 @@
 //! hidden: it keeps what it shows and what was typed in it, so that it is
 //! there at once when it is looked at again, and costs nothing meanwhile.
 //! Its recording is freed, nothing is asked of its plugin, and the host is
-//! not told its last frame was taken in, so the host holds back whatever
+//! not told its last frames were taken in, so the host holds back whatever
 //! its plugin draws next. A page is let go with its pane, and when more
 //! than [`HIDDEN_PAGES`] are hidden, those looked at longest ago.
 //!
@@ -476,16 +476,11 @@ impl TermWindow {
                 let listed = plugins::actions_heard();
                 let listed_anew = std::mem::replace(&mut held.listed, listed) != listed;
                 let shown = &mut held.shown;
-                // Back on show: the host hears its last frame was taken in,
+                // Back on show: the host hears its last frames were taken in,
                 // and sends what its plugin drew since.
                 let back = std::mem::take(&mut shown.hidden);
                 if back {
-                    if std::mem::take(&mut shown.ack_owed) {
-                        plugins::tell_panel(
-                            shown.view,
-                            thinkterm_plugin_channel::wire::PanelRequest::Shown,
-                        );
-                    }
+                    shown.take_in_owed();
                     super::send_wanted(shown);
                 }
                 // One the host stopped serving is asked for again when it
