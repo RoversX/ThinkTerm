@@ -1,4 +1,4 @@
-use crate::client::{Client, ClientConnectionPhase};
+use crate::client::{Client, ClientConnectionPhase, WaitingPushes};
 use crate::pane::{remote_server_identity_matches, ClientPane};
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
@@ -1211,6 +1211,8 @@ pub struct ClientInner {
     remote_to_local_window: Mutex<HashMap<WindowId, WindowId>>,
     remote_to_local_tab: Mutex<HashMap<TabId, TabId>>,
     remote_to_local_pane: Mutex<HashMap<PaneId, PaneId>>,
+    /// Pushes for remote panes that a resync has yet to mirror here.
+    pub(crate) waiting_pushes: WaitingPushes,
     /// The latest agent status the server pushed or served for each
     /// *remote* pane id, retained whether or not a local mirror exists
     /// yet. A mirror that materializes later seeds itself from here
@@ -2128,6 +2130,7 @@ impl ClientInner {
             remote_to_local_window: Mutex::new(HashMap::new()),
             remote_to_local_tab: Mutex::new(HashMap::new()),
             remote_to_local_pane: Mutex::new(HashMap::new()),
+            waiting_pushes: WaitingPushes::default(),
             remote_agent_statuses: Mutex::new(RemoteMirror::default()),
             remote_foreground_programs: Mutex::new(RemoteMirror::default()),
             pending_kills: Mutex::new(HashSet::new()),

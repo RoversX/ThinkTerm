@@ -24,7 +24,7 @@ use portable_pty::Child;
 use smol::channel::{bounded, unbounded, Receiver, Sender};
 use smol::prelude::*;
 use smol::{block_on, Async};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::marker::Unpin;
 use std::net::TcpStream;
@@ -508,6 +508,54 @@ macro_rules! rpc {
     };
 }
 
+/// Pushes for panes that have no mirror here yet, in the order they came:
+/// by connection generation, remote pane id and number.
+///
+/// Each waits for a resync to make the mirror, which is there some round
+/// trips before the resync is over. A push that comes by then finds it at
+/// once. It applies the ones still waiting first: after it, they would put
+/// the pane back to an older size, cursor and terminal modes, for as long as
+/// the pane has nothing new to say.
+#[derive(Default)]
+pub(crate) struct WaitingPushes {
+    joined: AtomicU64,
+    line: Mutex<BTreeMap<(u64, PaneId, u64), Pdu>>,
+}
+
+impl WaitingPushes {
+    fn join(&self, connection_generation: u64, pane_id: PaneId, pdu: Pdu) -> WaitingPush<'_> {
+        let number = self.joined.fetch_add(1, Ordering::Relaxed);
+        let place = (connection_generation, pane_id, number);
+        self.line.lock().unwrap().insert(place, pdu);
+        WaitingPush {
+            pushes: self,
+            place,
+        }
+    }
+
+    /// Take out the push that has waited longest for this pane.
+    fn next(&self, connection_generation: u64, pane_id: PaneId) -> Option<Pdu> {
+        let mut line = self.line.lock().unwrap();
+        let first = (connection_generation, pane_id, 0);
+        let last = (connection_generation, pane_id, u64::MAX);
+        let place = *line.range(first..=last).next()?.0;
+        line.remove(&place)
+    }
+}
+
+/// The place of a push in `WaitingPushes`, held by the task that waits. A
+/// push nobody has applied by the time it is dropped is dropped with it.
+struct WaitingPush<'a> {
+    pushes: &'a WaitingPushes,
+    place: (u64, PaneId, u64),
+}
+
+impl Drop for WaitingPush<'_> {
+    fn drop(&mut self) {
+        self.pushes.line.lock().unwrap().remove(&self.place);
+    }
+}
+
 fn process_unilateral_inner(
     pane_id: PaneId,
     local_domain_id: DomainId,
@@ -545,6 +593,9 @@ async fn process_unilateral_inner_async(
     if client_domain.connection_generation() != Some(connection_generation) {
         return Ok(());
     }
+    let Some(inner) = client_domain.inner() else {
+        return Ok(());
+    };
 
     // Agent statuses routinely arrive before their pane's local mirror
     // exists (all through an attach). Record every one into the domain's
@@ -569,11 +620,14 @@ async fn process_unilateral_inner_async(
         _ => {}
     }
 
+    let pdu_name = decoded.pdu.pdu_name();
+    let mirror = || mux.get_pane(client_domain.remote_to_local_pane_id(pane_id)?);
+
     // If we get a push for a pane that we don't yet know about,
     // it means that some other client has manipulated the mux
     // topology; we need to re-sync.
-    let local_pane_id = match client_domain.remote_to_local_pane_id(pane_id) {
-        Some(p) => p,
+    let (pane, own, _waiting) = match mirror() {
+        Some(pane) => (pane, Some(decoded.pdu), None),
         None => {
             // Not for agent status or foreground programs though: the
             // server publishes those for every pane it owns, other
@@ -591,62 +645,45 @@ async fn process_unilateral_inner_async(
             ) {
                 return Ok(());
             }
-            log::debug!(
-                "got {}, pane not found locally, resync",
-                decoded.pdu.pdu_name()
-            );
+            log::debug!("got {pdu_name}, pane not found locally, resync");
+            let waiting = inner
+                .waiting_pushes
+                .join(connection_generation, pane_id, decoded.pdu);
             client_domain.resync_for_remote_pane(pane_id).await?;
             if client_domain.connection_generation() != Some(connection_generation) {
                 return Ok(());
             }
-            client_domain
-                .remote_to_local_pane_id(pane_id)
-                .ok_or_else(|| {
-                    anyhow!("remote pane id {} does not have a local pane id", pane_id)
-                })?
-        }
-    };
-
-    let pane = match mux.get_pane(local_pane_id) {
-        Some(p) => p,
-        // A program's end can be told after its mirror was dropped.
-        None if matches!(decoded.pdu, Pdu::PaneExited(_) | Pdu::PaneAdded(_)) => return Ok(()),
-        None => {
-            log::debug!(
-                "got {}, but local pane {local_pane_id} no longer exists; resync",
-                decoded.pdu.pdu_name()
-            );
-            client_domain.resync_for_remote_pane(pane_id).await?;
-            if client_domain.connection_generation() != Some(connection_generation) {
-                return Ok(());
-            }
-
-            let local_pane_id =
-                client_domain
-                    .remote_to_local_pane_id(pane_id)
-                    .ok_or_else(|| {
-                        anyhow!("remote pane id {} does not have a local pane id", pane_id)
-                    })?;
-
-            mux.get_pane(local_pane_id)
-                .ok_or_else(|| anyhow!("local pane {local_pane_id} not found"))?
+            let pane = mirror().ok_or_else(|| {
+                anyhow!("remote pane id {} does not have a local pane id", pane_id)
+            })?;
+            (pane, None, Some(waiting))
         }
     };
     let client_pane = pane.downcast_ref::<ClientPane>().ok_or_else(|| {
         log::error!(
             "received unilateral PDU for pane {} which is \
                      not an instance of ClientPane: {}",
-            local_pane_id,
-            decoded.pdu.pdu_name()
+            pane.pane_id(),
+            pdu_name
         );
         anyhow!(
             "received unilateral PDU for pane {} which is \
                      not an instance of ClientPane: {}",
-            local_pane_id,
-            decoded.pdu.pdu_name()
+            pane.pane_id(),
+            pdu_name
         )
     })?;
-    client_pane.process_unilateral(decoded.pdu).await
+
+    // The ones that waited go first. A push that had to wait is among them
+    // itself, unless a later one has applied it by now.
+    let mut result = Ok(());
+    while let Some(earlier) = inner.waiting_pushes.next(connection_generation, pane_id) {
+        result = result.and(client_pane.process_unilateral(earlier).await);
+    }
+    if let Some(pdu) = own {
+        result = result.and(client_pane.process_unilateral(pdu).await);
+    }
+    result
 }
 
 /// Where a client without a domain of its own -- the CLI -- sends what the
@@ -4242,6 +4279,39 @@ mod tests {
             .unwrap()
             .unwrap_err()
             .is::<ChannelSendError>());
+    }
+
+    #[test]
+    fn pushes_wait_for_their_pane_in_the_order_they_came() {
+        use super::{Pdu, WaitingPushes};
+
+        let push = |text: &str| {
+            Pdu::SetClipboard(codec::SetClipboard {
+                pane_id: 7,
+                clipboard: Some(text.into()),
+                selection: wezterm_term::ClipboardSelection::Clipboard,
+            })
+        };
+        let waiting = WaitingPushes::default();
+        let first = waiting.join(1, 7, push("first"));
+        let second = waiting.join(1, 7, push("second"));
+        let _third = waiting.join(1, 7, push("third"));
+        let _other_pane = waiting.join(1, 8, push("other pane"));
+        let _reconnected = waiting.join(2, 7, push("reconnected"));
+
+        // Its resync failed: it goes, and the others keep their places.
+        drop(second);
+        assert_eq!(waiting.next(1, 7), Some(push("first")));
+        assert_eq!(waiting.next(1, 7), Some(push("third")));
+        assert_eq!(waiting.next(1, 7), None);
+        assert_eq!(waiting.next(1, 8), Some(push("other pane")));
+        assert_eq!(waiting.next(2, 7), Some(push("reconnected")));
+
+        // Applied by another while it waited, it takes nothing along.
+        let _later = waiting.join(1, 7, push("later"));
+        drop(first);
+        assert_eq!(waiting.next(1, 7), Some(push("later")));
+        assert!(waiting.line.lock().unwrap().is_empty());
     }
 
     #[test]
