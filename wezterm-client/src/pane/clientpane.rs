@@ -714,7 +714,13 @@ impl ClientPane {
         changed
     }
 
+    /// Whether the server has the pane at `size`. A page is at any size:
+    /// what the server has it at is not heard of
+    /// (`resend_frontend_geometry_if_ignored`).
     pub fn server_geometry_matches(&self, size: TerminalSize) -> bool {
+        if self.page.lock().is_some() {
+            return true;
+        }
         self.session.server_geometry_matches(size)
     }
 
@@ -748,13 +754,25 @@ impl ClientPane {
     /// adopted frontend size.  GUI takeover uses this while its opaque mask is
     /// still present, so a full-screen application cannot expose its old grid
     /// or incremental redraw after the ownership RPC completes.
+    ///
+    /// A page is always ready. Its rows are never drawn, and the server
+    /// makes them blank for whoever asks, with no sequence number to know
+    /// them by: each look would find them stale and ask again, and the
+    /// terminals beside the page were held back with it for good.
     pub fn prime_frontend_geometry(&self, size: TerminalSize) -> bool {
+        if self.page.lock().is_some() {
+            return true;
+        }
         self.session.prime_frontend_geometry(size)
     }
 
     /// Which geometry fields still block a takeover from settling, or None
     /// once the server agrees.  Diagnostic only; see `mux::geometrytrace`.
+    /// Nothing of a page's does.
     pub fn frontend_geometry_mismatch(&self, size: TerminalSize) -> Option<String> {
+        if self.page.lock().is_some() {
+            return None;
+        }
         self.session.frontend_geometry_mismatch(size)
     }
 
@@ -1473,5 +1491,47 @@ impl std::io::Write for PaneWriter {
 
     fn flush(&mut self) -> Result<(), std::io::Error> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wezterm_uds::{UnixListener, UnixStream};
+
+    #[test]
+    fn a_takeover_waits_for_a_terminal_and_not_for_a_page() {
+        // A server that takes the connection and never says a word.
+        let _ = promise::spawn::SimpleExecutor::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = crate::client::Client::new_unix_stream(
+            &config::UnixDomain::default(),
+            UnixStream::connect(&path).unwrap(),
+        )
+        .unwrap();
+        let _server = listener.accept().unwrap();
+        let inner = Arc::new(ClientInner::new(0, client, None, false));
+
+        let opened = TerminalSize {
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        };
+        let pane = ClientPane::new(&inner, 1, 1, opened, "", false);
+        let wanted = TerminalSize { cols: 40, ..opened };
+        pane.adopt_frontend_geometry(wanted);
+        assert!(!pane.server_geometry_matches(wanted));
+        assert!(!pane.prime_frontend_geometry(wanted));
+        assert!(pane.frontend_geometry_mismatch(wanted).is_some());
+
+        pane.set_page(Some(thinkterm_proto::PageSpec {
+            plugin: "example".to_string(),
+            ..Default::default()
+        }));
+        assert!(pane.server_geometry_matches(wanted));
+        assert!(pane.prime_frontend_geometry(wanted));
+        assert_eq!(pane.frontend_geometry_mismatch(wanted), None);
     }
 }

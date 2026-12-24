@@ -3228,7 +3228,13 @@ enum EventState {
 pub(crate) enum FrontendGeometryPhase {
     Previewing { epoch: u64 },
     Committing { epoch: u64 },
-    TakeoverSyncing { epoch: u64, show_overlay: bool },
+    TakeoverSyncing {
+        epoch: u64,
+        show_overlay: bool,
+        /// How long input has been held back, for the epochs this one
+        /// follows too.
+        held: resize::InputHold,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3272,6 +3278,10 @@ impl FrontendGeometryPhase {
 pub(crate) struct FrontendGeometryConfirmation {
     pub(crate) epoch: u64,
     pub(crate) panes: Vec<(PaneId, TerminalSize)>,
+    /// Every pane the tab was sent with, those behind others in a stack
+    /// too. Once the tab is made of others, the server gives those left
+    /// other sizes than the ones waited for here.
+    pub(crate) layout: HashSet<PaneId>,
     pub(crate) ready_since: Option<Instant>,
     pub(crate) created_at: Instant,
     /// A repaint is scheduled for when the quiet period ends, so settling

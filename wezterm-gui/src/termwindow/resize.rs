@@ -211,6 +211,43 @@ fn client_viewport_publish_is_worthwhile(
 // slightly delayed clear/redraw cannot become the first visible GUI frame.
 const FRONTEND_GEOMETRY_SETTLE: Duration = Duration::from_millis(200);
 
+/// How long a takeover holds input back at most, as `InputHold` counts it.
+/// The screen it waits for is there within a few round trips or not at all
+/// -- another client gave a pane another size meanwhile, say -- and one a
+/// moment out of date is better than a terminal that cannot be used.
+const FRONTEND_GEOMETRY_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a takeover has held input back while its tab was on screen and
+/// its connection up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputHold {
+    counted: Duration,
+    looked: Instant,
+}
+
+impl InputHold {
+    fn begun(now: Instant) -> Self {
+        Self {
+            counted: Duration::ZERO,
+            looked: now,
+        }
+    }
+
+    /// Counts the time since it was last looked at, which a tab on screen is
+    /// several times a second, or once its server answered: a longer pause
+    /// is one spent waiting for that or in another tab, and counts as three
+    /// seconds. Time without a connection counts as none: no screen can
+    /// arrive then, and nothing typed goes anywhere.
+    fn look(&mut self, now: Instant, connected: bool) -> Duration {
+        if connected {
+            let since = now.saturating_duration_since(self.looked);
+            self.counted += since.min(Duration::from_secs(3));
+        }
+        self.looked = now;
+        self.counted
+    }
+}
+
 fn geometry_confirmation_settled(
     ready: bool,
     now: std::time::Instant,
@@ -513,7 +550,11 @@ impl super::TermWindow {
         self.next_frontend_geometry_epoch =
             self.next_frontend_geometry_epoch.wrapping_add(1).max(1);
         let phase = if takeover {
-            super::FrontendGeometryPhase::TakeoverSyncing { epoch, show_overlay }
+            super::FrontendGeometryPhase::TakeoverSyncing {
+                epoch,
+                show_overlay,
+                held: InputHold::begun(Instant::now()),
+            }
         } else {
             super::FrontendGeometryPhase::Committing { epoch }
         };
@@ -617,6 +658,7 @@ impl super::TermWindow {
                 super::FrontendGeometryConfirmation {
                     epoch,
                     panes: targets,
+                    layout: adopted.iter().map(|(pane_id, _)| *pane_id).collect(),
                     ready_since: None,
                     created_at: std::time::Instant::now(),
                     settle_timer_armed: false,
@@ -638,7 +680,6 @@ impl super::TermWindow {
         if phase.epoch() != epoch {
             return;
         }
-        let keep_follow_up_gated = phase.blocks_terminal_input();
         self.frontend_geometry_confirmations.remove(&tab_id);
         self.frontend_geometry_phases.remove(&tab_id);
         if let Some(recovery) = self.frontend_recovery_geometry.remove(&tab_id) {
@@ -673,7 +714,10 @@ impl super::TermWindow {
             // Carry the input gate and presentation policy into the follow-up
             // before another event can observe the new epoch.
             self.sync_active_tab_geometry_now();
-            if keep_follow_up_gated {
+            if let super::FrontendGeometryPhase::TakeoverSyncing {
+                show_overlay, held, ..
+            } = phase
+            {
                 if let Some(super::FrontendGeometryPhase::Committing { epoch }) =
                     self.frontend_geometry_phases.get(&tab_id).copied()
                 {
@@ -681,7 +725,8 @@ impl super::TermWindow {
                         tab_id,
                         super::FrontendGeometryPhase::TakeoverSyncing {
                             epoch,
-                            show_overlay: phase.obscures_terminal(),
+                            show_overlay,
+                            held,
                         },
                     );
                 }
@@ -693,7 +738,9 @@ impl super::TermWindow {
 
     /// Progress the active takeover independently of its presentation policy.
     /// Each call forces a remote render poll and primes missing visible rows;
-    /// PaneOutput and a scheduled frame drive subsequent checks.
+    /// PaneOutput and a scheduled frame drive subsequent checks. The tab is
+    /// sent anew once it is made of other panes than it was sent with, and,
+    /// without input held back any longer, once this has taken too long.
     pub(crate) fn advance_frontend_geometry_confirmation(&mut self) {
         let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
             return;
@@ -726,6 +773,27 @@ impl super::TermWindow {
             return;
         }
 
+        let now = Instant::now();
+        // Asked of the pane, not of the window's own gate, which also says
+        // `Connecting` for an open that waits for this takeover to end.
+        let connected = tab
+            .get_active_pane()
+            .and_then(|pane| Some(pane.downcast_ref::<ClientPane>()?.remote_frontend_gate()))
+            .is_none_or(|gate| {
+                !matches!(
+                    gate,
+                    RemoteFrontendGate::Connecting
+                        | RemoteFrontendGate::Reconnecting
+                        | RemoteFrontendGate::Offline
+                )
+            });
+        let out_of_patience = match self.frontend_geometry_phases.get_mut(&tab_id) {
+            Some(super::FrontendGeometryPhase::TakeoverSyncing { held, .. }) => {
+                held.look(now, connected) >= FRONTEND_GEOMETRY_PATIENCE
+            }
+            _ => false,
+        };
+
         let mux = Mux::get();
         let mut ready = !confirmation.panes.is_empty();
         let mut blockers = Vec::new();
@@ -737,7 +805,7 @@ impl super::TermWindow {
                         .map(|client| client.prime_frontend_geometry(*size))
                 })
                 .unwrap_or(false);
-            if !pane_ready && mux::geometrytrace::trace_enabled() {
+            if !pane_ready && (out_of_patience || mux::geometrytrace::trace_enabled()) {
                 // Distinguish "the server never agreed on this size" (a
                 // permanent stall) from "rows are still being fetched" (which
                 // resolves on its own).
@@ -757,7 +825,6 @@ impl super::TermWindow {
             ready &= pane_ready;
         }
 
-        let now = std::time::Instant::now();
         let settled = if let Some(pending) = self.frontend_geometry_confirmations.get_mut(&tab_id) {
             geometry_confirmation_settled(ready, now, pending.created_at, &mut pending.ready_since)
         } else {
@@ -772,12 +839,58 @@ impl super::TermWindow {
         if ready && !settled {
             self.arm_frontend_geometry_settle_timer(tab_id, confirmation.epoch);
         }
+        let give_up = out_of_patience && !ready;
         if settled {
+            self.complete_frontend_geometry_epoch(tab_id, confirmation.epoch);
+        } else if give_up || self.frontend_layout_changed(&tab, &confirmation.layout) {
+            if give_up {
+                log::warn!(
+                    "letting input through to tab {tab_id}, not seen at its new size within \
+                     {FRONTEND_GEOMETRY_PATIENCE:?}: {}",
+                    blockers.join("; ")
+                );
+                // What follows holds back no input.
+                self.frontend_geometry_phases.insert(
+                    tab_id,
+                    super::FrontendGeometryPhase::Committing {
+                        epoch: confirmation.epoch,
+                    },
+                );
+            } else {
+                mux::zoom_trace!(
+                    "gui.confirm.relayout tab={tab_id} epoch={}",
+                    confirmation.epoch
+                );
+            }
+            self.frontend_geometry_resync_after_epoch.insert(tab_id);
             self.complete_frontend_geometry_epoch(tab_id, confirmation.epoch);
         } else {
             // A visible takeover has no animated overlay to drive checks.
             self.update_next_frame_time(Some(now + Duration::from_millis(125)));
         }
+    }
+
+    /// Whether the panes of `tab` are others than `sent`, the ones it was
+    /// last sent to the server with: found as those were
+    /// (`prepare_client_frontend_geometry`). Not while they cannot be, with
+    /// an overlay or a page of the window's own in their place.
+    fn frontend_layout_changed(&self, tab: &Arc<mux::tab::Tab>, sent: &HashSet<PaneId>) -> bool {
+        if self.content_view_foreground() {
+            return false;
+        }
+        let mut panes = HashSet::new();
+        for positioned in self.get_panes_to_render() {
+            let Some(members) = self.positioned_panes_for_stack(tab, &positioned) else {
+                return false;
+            };
+            for member in members {
+                if member.pane.downcast_ref::<ClientPane>().is_none() {
+                    return false;
+                }
+                panes.insert(member.pane.pane_id());
+            }
+        }
+        !panes.is_empty() && panes != *sent
     }
 
     /// Settling needs a frame at least `FRONTEND_GEOMETRY_SETTLE` after the
@@ -1831,6 +1944,7 @@ impl super::TermWindow {
             super::FrontendGeometryPhase::TakeoverSyncing {
                 epoch,
                 show_overlay: true,
+                held: InputHold::begun(Instant::now()),
             },
         );
         self.frontend_recovery_geometry.insert(
@@ -3436,9 +3550,9 @@ mod frontend_geometry_tests {
         geometry_confirmation_settled, local_viewport_publish_is_worthwhile,
         remote_divider_can_pump, remote_divider_target_is_owed, take_ready_remote_open,
         visible_geometry_targets,
-        remote_open_intent_expired, FrontendGeometryAction, LocalTabShape,
-        RejectedClientViewport, RejectedLocalViewport, FRONTEND_GEOMETRY_SETTLE,
-        REJECTED_CLIENT_VIEWPORT_HOLD, REMOTE_OPEN_ARM_TIMEOUT,
+        remote_open_intent_expired, FrontendGeometryAction, InputHold, LocalTabShape,
+        RejectedClientViewport, RejectedLocalViewport, FRONTEND_GEOMETRY_PATIENCE,
+        FRONTEND_GEOMETRY_SETTLE, REJECTED_CLIENT_VIEWPORT_HOLD, REMOTE_OPEN_ARM_TIMEOUT,
     };
     use crate::termwindow::{FrontendGeometryPhase, RemoteDividerResizeStrategy, RemoteOpenIntent};
     use std::collections::HashSet;
@@ -3659,6 +3773,7 @@ mod frontend_geometry_tests {
         assert!(FrontendGeometryPhase::TakeoverSyncing {
             epoch: 3,
             show_overlay: true,
+            held: InputHold::begun(Instant::now()),
         }
         .obscures_terminal());
     }
@@ -3668,6 +3783,7 @@ mod frontend_geometry_tests {
         let phase = FrontendGeometryPhase::TakeoverSyncing {
             epoch: 7,
             show_overlay: false,
+            held: InputHold::begun(Instant::now()),
         };
         assert_eq!(phase.epoch(), 7);
         assert!(phase.is_in_flight());
@@ -3697,6 +3813,7 @@ mod frontend_geometry_tests {
         let phase = Some(FrontendGeometryPhase::TakeoverSyncing {
             epoch: 7,
             show_overlay: false,
+            held: InputHold::begun(Instant::now()),
         });
         for gate in [
             RemoteFrontendGate::Connecting,
@@ -3770,6 +3887,39 @@ mod frontend_geometry_tests {
             start,
             &mut ready_since
         ));
+    }
+
+    #[test]
+    fn a_takeover_runs_out_of_patience_by_the_time_its_tab_was_on_screen() {
+        let frame = Duration::from_millis(125);
+        let mut now = Instant::now();
+        let mut held = InputHold::begun(now);
+        for _ in 0..40 {
+            now += frame;
+            held.look(now, true);
+        }
+        // An hour in another tab is not held against it.
+        now += Duration::from_secs(3600);
+        assert_eq!(held.look(now, true), Duration::from_secs(8));
+
+        // Nor is a minute on screen without a connection.
+        for _ in 0..480 {
+            now += frame;
+            held.look(now, false);
+        }
+        assert_eq!(held.look(now, true), Duration::from_secs(8));
+
+        // A tab sent anew goes on counting where it was.
+        let mut sent_anew = held;
+        let mut frames = 0;
+        while sent_anew.look(now, true) < FRONTEND_GEOMETRY_PATIENCE {
+            now += frame;
+            frames += 1;
+        }
+        assert_eq!(
+            frame * frames,
+            FRONTEND_GEOMETRY_PATIENCE - Duration::from_secs(8)
+        );
     }
 
     #[test]
