@@ -391,8 +391,7 @@ struct Chat {
     first_event: Option<tokio::time::Instant>,
     reader: russh::ChannelReadHalf,
     writer: russh::ChannelWriteHalf<client::Msg>,
-    /// What came of a line not yet ended.
-    partial: Vec<u8>,
+    lines: ChatLines,
     /// The end of what the command said on stderr, and how it ended.
     err: String,
     exit: Option<u32>,
@@ -409,6 +408,37 @@ const CHAT_START: Duration = Duration::from_secs(120);
 /// "unrecognized subcommand" over the usage and help lines it prints after.
 const CHAT_ERR_KEPT: usize = 4 << 10;
 
+/// History can span hundreds of SSH packets. Scan just the new bytes
+/// and give the completed buffer to the core, even for a kept channel.
+#[derive(Default)]
+struct ChatLines {
+    partial: Vec<u8>,
+    skipping: bool,
+}
+
+impl ChatLines {
+    fn feed(&mut self, data: &[u8], mut emit: impl FnMut(String)) {
+        for piece in data.split_inclusive(|&byte| byte == b'\n') {
+            let end = piece.ends_with(b"\n");
+            let bytes = &piece[..piece.len() - usize::from(end)];
+            if self.skipping || bytes.len() > CHAT_LINE - self.partial.len() {
+                self.partial = Vec::new();
+                self.skipping = !end;
+                continue;
+            }
+            self.partial.extend_from_slice(bytes);
+            if end {
+                let mut line = String::from_utf8(std::mem::take(&mut self.partial))
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                line.truncate(line.trim_end().len());
+                if !line.is_empty() {
+                    emit(line);
+                }
+            }
+        }
+    }
+}
+
 impl Chat {
     async fn open(session: &client::Handle<HostKeyCheck>, command: String, generation: u64) -> Result<Self> {
         let channel = bounded("opening the chat's channel", session.channel_open_session()).await?;
@@ -419,7 +449,7 @@ impl Chat {
             first_event: Some(tokio::time::Instant::now() + CHAT_START),
             reader,
             writer,
-            partial: Vec::new(),
+            lines: ChatLines::default(),
             err: String::new(),
             exit: None,
             on: None,
@@ -460,23 +490,12 @@ impl Chat {
             Some(ChannelMsg::Data { data }) => {
                 #[cfg(any(target_os = "ios", test))]
                 crate::performance::bytes(|t| &t.chat_rx, data.len() as u64);
-                self.partial.extend_from_slice(&data);
-                while let Some(at) = self.partial.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = self.partial.drain(..=at).collect();
-                    let line = String::from_utf8_lossy(&line[..line.len() - 1]).trim_end().to_string();
-                    if !line.is_empty() {
-                        if self.first_event.is_some() && serde_json::from_str::<thinkterm_agent_chat::Ev>(&line).is_ok() {
-                            self.first_event = None;
-                        }
-                        deliver(Net::ChatLine {
-                            generation: self.generation,
-                            line,
-                        });
+                self.lines.feed(&data, |line| {
+                    if self.first_event.is_some() && serde_json::from_str::<thinkterm_agent_chat::Ev>(&line).is_ok() {
+                        self.first_event = None;
                     }
-                }
-                if self.partial.len() > CHAT_LINE {
-                    self.partial.clear();
-                }
+                    deliver(Net::ChatLine { generation: self.generation, line });
+                });
                 None
             }
             Some(ChannelMsg::ExtendedData { data, .. }) => {
@@ -3498,6 +3517,37 @@ async fn side_icons(side: &Side) -> (Result<WireCatalog>, bool) {
 #[cfg(test)]
 mod chat_tests {
     use super::*;
+
+    #[test]
+    fn chat_lines_split_anywhere_and_release_their_storage() {
+        let input = "hello\r\n\n \n界🙂  \nthird\npartial".as_bytes();
+        for at in 0..=input.len() {
+            let mut reader = ChatLines::default();
+            let mut lines = Vec::new();
+            reader.feed(&input[..at], |line| lines.push(line));
+            reader.feed(&input[at..], |line| lines.push(line));
+            assert_eq!(lines, ["hello", "界🙂", "third"]);
+            reader.feed(b" end\n", |line| lines.push(line));
+            assert_eq!(lines.last().unwrap(), "partial end");
+            assert_eq!(reader.partial.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn oversized_chat_lines_cannot_deliver_their_tail_as_a_new_event() {
+        let mut reader = ChatLines::default();
+        let mut sizes = Vec::new();
+        let chunk = vec![b'x'; CHAT_LINE / 32];
+        for end in [b"\n".as_slice(), b"x\n", b"x"] {
+            for _ in 0..32 {
+                reader.feed(&chunk, |_| panic!("incomplete line"));
+            }
+            reader.feed(end, |line| sizes.push(line.len()));
+            assert_eq!(reader.partial.capacity(), 0);
+        }
+        reader.feed(b"tail\nok\n", |line| sizes.push(line.len()));
+        assert_eq!(sizes, [CHAT_LINE, 2]);
+    }
 
     #[test]
     fn an_older_cli_is_told_by_what_clap_says() {

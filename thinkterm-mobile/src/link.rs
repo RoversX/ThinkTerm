@@ -239,6 +239,7 @@ impl SshLink {
         let dial = self.0.dial.get() + 1;
         self.0.dial.set(dial);
         self.0.open.set(false);
+        self.0.inbound.take();
         self.0.quic.take();
         self.0.serials.borrow_mut().drain();
         (dial, rx)
@@ -258,6 +259,7 @@ impl SshLink {
         // since; they are not that dial's.
         self.0.dial.set(self.0.dial.get() + 1);
         self.0.open.set(false);
+        self.0.inbound.take();
         self.0.quic.take();
         self.0.serials.borrow_mut().drain();
         // A reconnect task can still hold this link alive. Its dial must
@@ -296,7 +298,7 @@ impl SshLink {
         self.0.uploading.set(0);
         self.0.upload_at.set(None);
         self.0.partial_at.set(None);
-        self.0.inbound.borrow_mut().clear();
+        self.0.inbound.take();
         *self.0.stream.borrow_mut() = Default::default();
         self.0.serials.borrow_mut().drain();
         self.0.open.set(true);
@@ -314,6 +316,7 @@ impl SshLink {
         crate::performance::network::note(|s| s.ended(&reason, false));
         let was_open = self.0.open.get();
         self.0.open.set(false);
+        self.0.inbound.take();
         self.0.quic.take();
         *self.0.out.borrow_mut() = None;
         self.0.serials.borrow_mut().drain();
@@ -502,6 +505,11 @@ impl SshLink {
                         // Whole unrelated messages and pings don't count.
                         if counted != 0 && (continuing || !inbound.is_empty()) {
                             self.0.partial_at.set(Some(Instant::now()));
+                        }
+                        // A large picture or scrollback reply must not set
+                        // a parked session's buffer size for its lifetime.
+                        if inbound.capacity() > 1024 * 1024 && inbound.len() <= 64 * 1024 {
+                            inbound.shrink_to(64 * 1024);
                         }
                         return Ok(());
                     }
@@ -874,6 +882,25 @@ mod tests {
             assert_eq!(target.may_try(), !quic, "over QUIC: {quic}");
             assert!(!link.is_open());
         }
+    }
+
+    #[test]
+    fn a_large_reply_buffer_shrinks_without_losing_the_next_header() {
+        let (link, _wire) = test_link_open();
+        link.0.inbound.borrow_mut().reserve(4 * 1024 * 1024);
+        let mut bytes = vec![];
+        Pdu::Ping(codec::Ping {}).encode(&mut bytes, 0).unwrap();
+        let mut next = vec![];
+        Pdu::Pong(codec::Pong {}).encode(&mut next, 0).unwrap();
+        bytes.push(next[0]);
+        link.feed(&bytes).unwrap();
+        assert!(link.0.inbound.borrow().capacity() <= 64 * 1024);
+        assert_eq!(&*link.0.inbound.borrow(), &next[..1]);
+        link.feed(&next[1..]).unwrap();
+        assert!(link.0.inbound.borrow().is_empty());
+        link.feed(&next[..1]).unwrap();
+        link.shutdown();
+        assert_eq!(link.0.inbound.borrow().capacity(), 0);
     }
 
     /// What a wait on an answer looks at (`Link::heard`), looked at
