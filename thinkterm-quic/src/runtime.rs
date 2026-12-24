@@ -15,6 +15,12 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
+#[cfg(any(
+    target_os = "ios",
+    all(test, any(target_os = "macos", target_os = "linux"))
+))]
+mod ios;
+
 static EXECUTOR: LazyLock<Arc<Executor<'static>>> = LazyLock::new(|| {
     let executor = Arc::new(Executor::new());
     // Two: one busy encrypting a large transfer leaves the other to keep
@@ -69,6 +75,9 @@ impl quinn::Runtime for QuicRuntime {
         &self,
         socket: std::net::UdpSocket,
     ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        #[cfg(target_os = "ios")]
+        return Ok(Arc::new(ios::Socket::new(socket)?));
+        #[cfg(not(target_os = "ios"))]
         quinn::SmolRuntime.wrap_udp_socket(socket)
     }
 }

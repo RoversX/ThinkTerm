@@ -9,6 +9,16 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+// A failed socket can disappear before the next per-host sample. Count
+// these process-wide, including endpoints still in the handshake.
+#[cfg(target_os = "ios")]
+pub(crate) static STOPPED_UDP: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn stopped_udp_sockets() -> u64 {
+    STOPPED_UDP.load(Ordering::Relaxed)
+}
+
 /// One connection attempt, including any parallel SSH fallback. Neither
 /// end transmits its number or derives it from the host or its keys.
 #[derive(Clone, Copy)]
