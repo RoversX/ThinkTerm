@@ -6917,6 +6917,50 @@ mod tests {
         })
     }
 
+    /// The phone presses the gap it drew, even before a resize is acknowledged.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_divider_drag_starts_from_the_pending_grid() {
+        use thinkterm_proto::layout::PaneNode;
+        use thinkterm_proto::split::{SplitDirection, SplitDirectionAndSize};
+        let size = wezterm_term::TerminalSize { cols: 40, rows: 24, ..Default::default() };
+        let (mut state, link, _wire) = attached_on(
+            crate::link::test_link_open(),
+            15_000.0,
+            |asked| match asked {
+                Pdu::ListPanes(_) => {
+                    let Pdu::ListPanesResponse(mut list) = one_pane_listed(size) else { unreachable!() };
+                    let PaneNode::Leaf(left) = list.tabs.pop().unwrap() else { unreachable!() };
+                    let mut right = left.clone();
+                    right.pane_id = 2;
+                    right.left_col = size.cols + 1;
+                    right.is_active_pane = false;
+                    list.tabs.push(PaneNode::Split {
+                        left: Box::new(PaneNode::Leaf(left)),
+                        right: Box::new(PaneNode::Leaf(right)),
+                        node: SplitDirectionAndSize { direction: SplitDirection::Horizontal, first: size, second: size },
+                    });
+                    Some(Pdu::ListPanesResponse(list))
+                }
+                _ => threads_answer(asked),
+            },
+        );
+        link.lease_mut().apply_access(&handed_to(1, 2));
+        let app = state.app.clone().unwrap();
+        state.platform.set_viewport(2400, 1200, 2.0);
+        app.resize();
+        let grid: serde_json::Value = serde_json::from_str(&app.layout_view()).unwrap();
+        let col = grid["dividers"][0]["col"].as_u64().unwrap() as usize;
+        assert_ne!(col, size.cols);
+        let cell = grid["cell"][0].as_f64().unwrap();
+        let x = grid["pad"][0].as_f64().unwrap() + (col as f64 + 0.5) * cell;
+        let y = grid["pad"][1].as_f64().unwrap() + 5.5 * grid["cell"][1].as_f64().unwrap();
+        for (kind, at) in [("down", x), ("move", x + 2.0 * cell)] {
+            state.handle(Cmd::Pointer { kind: kind.into(), x: at, y });
+        }
+        assert_eq!(link.lease().native[0].frame.cols, col + 2);
+    }
+
     /// The push of that pane, with a word its program wrote in its first row.
     fn one_pane_drawn(size: wezterm_term::TerminalSize, seqno: usize) -> Pdu {
         let word = wezterm_term::Line::from_text("ready", &Default::default(), seqno, None);

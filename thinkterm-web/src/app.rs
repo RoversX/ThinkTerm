@@ -3096,8 +3096,8 @@ impl<P: Platform, L: Link> App<P, L> {
 
     /// The divider under a point on the canvas, and the point's position
     /// along the divider's axis in device px.
-    fn divider_under(inner: &Inner<P, L>, client_x: f64, client_y: f64) -> Option<(usize, f64)> {
-        let layout = inner.tab_layout.as_ref()?;
+    fn divider_under(inner: &Inner<P, L>, client_x: f64, client_y: f64) -> Option<(usize, crate::layout::Divider, f64)> {
+        let layout = Self::drawn_layout(inner)?;
         let [left, top, _, _] = inner.canvas_rect;
         let pad = Self::pad(inner);
         let px = (client_x - left) * inner.dpr - pad.0 as f64;
@@ -3108,10 +3108,17 @@ impl<P: Platform, L: Link> App<P, L> {
         );
         let (col, row) = cell_at(px.max(0.0), py.max(0.0), cw, ch);
         layout.dividers.iter().enumerate().find_map(|(i, d)| match *d {
-            crate::layout::Divider::Col { col: c, top, rows } if col == c && row >= top && row < top + rows => Some((i, px)),
-            crate::layout::Divider::Row { row: r, left, cols } if row == r && col >= left && col < left + cols => Some((i, py)),
+            crate::layout::Divider::Col { col: c, top, rows } if col == c && row >= top && row < top + rows => Some((i, *d, px)),
+            crate::layout::Divider::Row { row: r, left, cols } if row == r && col >= left && col < left + cols => Some((i, *d, py)),
             _ => None,
         })
+    }
+
+    fn begin_divider_drag(inner: &mut Inner<P, L>, idx: usize, at: f64) {
+        // A resize can still be awaiting its reply. Keep the grid that
+        // supplied the handle even if the reply arrives during the drag.
+        inner.drag_layout = Self::drawn_layout(inner).cloned();
+        inner.drag_divider = Some((idx, at, 0));
     }
 
     /// A finger is no pointer: a press within a finger's width of a divider
@@ -3124,19 +3131,18 @@ impl<P: Platform, L: Link> App<P, L> {
         let dpr = inner.dpr;
         let hit = NEAR.iter().find_map(|d| {
             Self::divider_under(&inner, client_x, client_y + d)
-                .filter(|(i, _)| matches!(inner.tab_layout.as_ref().and_then(|l| l.dividers.get(*i)), Some(crate::layout::Divider::Row { .. })))
-                .map(|(i, at)| (i, at - d * dpr))
+                .filter(|(_, gap, _)| matches!(gap, crate::layout::Divider::Row { .. }))
+                .map(|(i, _, at)| (i, at - d * dpr))
                 .or_else(|| {
                     Self::divider_under(&inner, client_x + d, client_y)
-                        .filter(|(i, _)| matches!(inner.tab_layout.as_ref().and_then(|l| l.dividers.get(*i)), Some(crate::layout::Divider::Col { .. })))
-                        .map(|(i, at)| (i, at - d * dpr))
+                        .filter(|(_, gap, _)| matches!(gap, crate::layout::Divider::Col { .. }))
+                        .map(|(i, _, at)| (i, at - d * dpr))
                 })
         });
         let Some((idx, at)) = hit else {
             return false;
         };
-        inner.drag_divider = Some((idx, at, 0));
-        inner.drag_layout = inner.tab_layout.clone();
+        Self::begin_divider_drag(&mut inner, idx, at);
         true
     }
 
@@ -3150,9 +3156,8 @@ impl<P: Platform, L: Link> App<P, L> {
                 let pressed = {
                     let mut inner = self.inner.borrow_mut();
                     let under = Self::divider_under(&inner, x, y);
-                    if let Some((idx, at)) = under {
-                        inner.drag_divider = Some((idx, at, 0));
-                        inner.drag_layout = inner.tab_layout.clone();
+                    if let Some((idx, _, at)) = under {
+                        Self::begin_divider_drag(&mut inner, idx, at);
                     }
                     under.is_some()
                 };
@@ -3166,7 +3171,7 @@ impl<P: Platform, L: Link> App<P, L> {
                 let step = {
                     let mut inner = self.inner.borrow_mut();
                     let Some((idx, start, sent)) = inner.drag_divider else {
-                        let over = Self::divider_under(&inner, x, y).and_then(|(i, _)| inner.tab_layout.as_ref()?.dividers.get(i).copied());
+                        let over = Self::divider_under(&inner, x, y).map(|(_, gap, _)| gap);
                         let cursor = match over {
                             Some(crate::layout::Divider::Col { .. }) => "col-resize",
                             Some(crate::layout::Divider::Row { .. }) => "row-resize",
@@ -3177,7 +3182,7 @@ impl<P: Platform, L: Link> App<P, L> {
                     };
                     let [left, top, _, _] = inner.canvas_rect;
                     let pad = Self::pad(&inner);
-                    let divider = inner.tab_layout.as_ref().and_then(|l| l.dividers.get(idx).copied());
+                    let divider = inner.drag_layout.as_ref().and_then(|l| l.dividers.get(idx).copied());
                     let (pos, cell) = match divider {
                         Some(crate::layout::Divider::Col { .. }) => (
                             (x - left) * inner.dpr - pad.0 as f64,
@@ -3467,7 +3472,7 @@ impl<P: Platform, L: Link> App<P, L> {
         use thinkterm_proto::keyassignment::PaneDirection;
         let (pane, direction, link, palette) = {
             let inner = self.inner.borrow();
-            let Some(layout) = inner.tab_layout.as_ref() else {
+            let Some(layout) = inner.drag_layout.as_ref() else {
                 return;
             };
             let Some(divider) = layout.dividers.get(idx).copied() else {
