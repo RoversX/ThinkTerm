@@ -408,6 +408,19 @@ async fn decode_raw_async_limited<R: Unpin + AsyncRead + std::fmt::Debug>(
 /// Decode a frame.
 /// See encode_raw() for the frame format.
 fn decode_raw<R: std::io::Read>(mut r: R) -> anyhow::Result<Decoded> {
+    let header = decode_header(&mut r)?;
+    decode_payload(r, header)
+}
+
+struct FrameHeader {
+    len: u64,
+    is_compressed: bool,
+    serial: u64,
+    ident: u64,
+    data_len: usize,
+}
+
+fn decode_header<R: std::io::Read>(mut r: R) -> anyhow::Result<FrameHeader> {
     let len = read_u64(r.by_ref()).context("reading PDU length")?;
     let (len, is_compressed) = if (len & COMPRESSED_MASK) != 0 {
         (len & !COMPRESSED_MASK, true)
@@ -435,6 +448,23 @@ fn decode_raw<R: std::io::Read>(mut r: R) -> anyhow::Result<Decoded> {
         };
 
     check_payload_length(data_len, len, serial, ident)?;
+    Ok(FrameHeader {
+        len,
+        is_compressed,
+        serial,
+        ident,
+        data_len,
+    })
+}
+
+fn decode_payload<R: std::io::Read>(mut r: R, header: FrameHeader) -> anyhow::Result<Decoded> {
+    let FrameHeader {
+        len,
+        is_compressed,
+        serial,
+        ident,
+        data_len,
+    } = header;
     if is_compressed {
         metrics::histogram!("pdu.decode.compressed.size").record(data_len as f64);
     } else {
@@ -1127,31 +1157,32 @@ impl Pdu {
     }
 
     pub fn stream_decode(buffer: &mut Vec<u8>) -> anyhow::Result<Option<DecodedPdu>> {
-        let mut cursor = Cursor::new(buffer.as_slice());
-        match Self::decode(&mut cursor) {
-            Ok(decoded) => {
-                let consumed = cursor.position() as usize;
-                // Remove the decoded PDU while preserving the remaining bytes.
-                // Moving them to the front overlaps the source range when
-                // more bytes remain than were consumed, so using
-                // `copy_nonoverlapping` here would violate its contract.
-                buffer.drain(..consumed);
-                Ok(Some(decoded))
-            }
-            Err(err) => {
-                if let Some(ioerr) = err.root_cause().downcast_ref::<std::io::Error>() {
-                    match ioerr.kind() {
-                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::WouldBlock => {
-                            return Ok(None);
-                        }
-                        _ => {}
-                    }
-                } else {
-                    log::error!("not an ioerror in stream_decode: {:?}", err);
-                }
-                Err(err)
-            }
+        if buffer.is_empty() {
+            return Ok(None);
         }
+        let mut cursor = Cursor::new(buffer.as_slice());
+        let header = match decode_header(&mut cursor) {
+            Ok(header) => header,
+            Err(err) => {
+                if err
+                    .root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+                {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
+        // A large frame can arrive in many small reads. Validate its header
+        // immediately, but allocate and copy its payload only once.
+        if buffer.len() - (cursor.position() as usize) < header.data_len {
+            return Ok(None);
+        }
+        let decoded = Self::from_decoded(decode_payload(&mut cursor, header)?)?;
+        let consumed = cursor.position() as usize;
+        buffer.drain(..consumed);
+        Ok(Some(decoded))
     }
 
     pub fn try_read_and_decode<R: std::io::Read>(
@@ -2924,6 +2955,27 @@ mod golden {
     };
 
     #[test]
+    fn stream_decode_waits_for_the_whole_validated_frame() {
+        for reason in ["a".to_string(), "a large message".repeat(8192)] {
+            let mut encoded = Vec::new();
+            Pdu::ErrorResponse(ErrorResponse { reason: reason.clone() })
+                .encode(&mut encoded, 12345)
+                .unwrap();
+            let mut buffered = Vec::new();
+            for byte in &encoded[..encoded.len() - 1] {
+                buffered.push(*byte);
+                assert!(Pdu::stream_decode(&mut buffered).unwrap().is_none());
+            }
+            buffered.push(*encoded.last().unwrap());
+            assert_eq!(buffered, encoded);
+            let decoded = Pdu::stream_decode(&mut buffered).unwrap().unwrap();
+            assert_eq!(decoded.serial, 12345);
+            assert!(matches!(decoded.pdu, Pdu::ErrorResponse(r) if r.reason == reason));
+            assert!(buffered.is_empty());
+        }
+    }
+
+    #[test]
     fn stream_decode_preserves_overlapping_buffered_pdus() {
         // Three small PDUs leave more bytes than the first decode consumes,
         // so moving the remainder to the front requires an overlapping copy.
@@ -3563,6 +3615,8 @@ mod test {
         leb128::write::unsigned(&mut bytes, 1).unwrap(); // serial
         leb128::write::unsigned(&mut bytes, 1).unwrap(); // ident
         let err = Pdu::decode(std::io::Cursor::new(bytes.clone())).expect_err("refused");
+        assert!(format!("{:#}", err).contains("exceeds"), "{:#}", err);
+        let err = Pdu::stream_decode(&mut bytes).expect_err("refused before the body arrives");
         assert!(format!("{:#}", err).contains("exceeds"), "{:#}", err);
         let err = futures_lite::future::block_on(Pdu::decode_async(
             &mut futures_lite::io::Cursor::new(bytes),
