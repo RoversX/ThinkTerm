@@ -443,6 +443,8 @@ impl Chat {
     async fn open(session: &client::Handle<HostKeyCheck>, command: String, generation: u64) -> Result<Self> {
         let channel = bounded("opening the chat's channel", session.channel_open_session()).await?;
         bounded("starting the chat", channel.exec(true, command)).await?;
+        #[cfg(any(target_os = "ios", test))]
+        network::note(|s| s.chat_progress(generation, "chat_exec_queued"));
         let (reader, writer) = channel.split();
         Ok(Self {
             generation,
@@ -493,6 +495,8 @@ impl Chat {
                 self.lines.feed(&data, |line| {
                     if self.first_event.is_some() && serde_json::from_str::<thinkterm_agent_chat::Ev>(&line).is_ok() {
                         self.first_event = None;
+                        #[cfg(any(target_os = "ios", test))]
+                        network::note(|s| s.chat_progress(self.generation, "chat_first_event"));
                     }
                     deliver(Net::ChatLine { generation: self.generation, line });
                 });

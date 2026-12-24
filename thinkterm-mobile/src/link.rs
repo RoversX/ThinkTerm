@@ -497,8 +497,14 @@ impl SshLink {
         loop {
             let decoded = {
                 let mut inbound = self.0.inbound.borrow_mut();
+                #[cfg(any(target_os = "ios", test))]
+                let before = inbound.len();
                 match Pdu::stream_decode(&mut inbound) {
-                    Ok(Some(decoded)) => decoded,
+                    Ok(Some(decoded)) => {
+                        #[cfg(any(target_os = "ios", test))]
+                        crate::performance::network::frame(decoded.serial, &decoded.pdu, before - inbound.len());
+                        decoded
+                    }
                     Ok(None) => {
                         // The next reply may be queued behind the frame
                         // just completed. Keep that last bit of progress.

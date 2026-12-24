@@ -14,6 +14,8 @@ const MAX_EVENTS: usize = 32;
 #[derive(Default)]
 pub(crate) struct Network {
     traffic: Traffic,
+    push_rx: AtomicU64,
+    lines_rx: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -43,6 +45,24 @@ pub(crate) fn traffic(counter: fn(&Traffic) -> &AtomicU64, amount: u64) {
         if let Some(b) = slot.get() {
             counter(&b.network.traffic).fetch_add(amount, Relaxed);
         }
+    });
+}
+
+/// Attribute a complete frame once, including its header and compressed
+/// payload. A frame split between intervals belongs to the later one.
+pub(crate) fn frame(serial: u64, pdu: &codec::Pdu, bytes: usize) {
+    if !RECORDING.load(Relaxed) {
+        return;
+    }
+    CURRENT.with(|slot| {
+        let Some(binding) = slot.get() else { return };
+        let counter = match pdu {
+            codec::Pdu::Ping(_) | codec::Pdu::Pong(_) => return,
+            _ if serial == 0 => &binding.network.push_rx,
+            codec::Pdu::GetLinesResponse(_) => &binding.network.lines_rx,
+            _ => return,
+        };
+        counter.fetch_add(bytes as u64, Relaxed);
     });
 }
 
@@ -105,6 +125,7 @@ pub(crate) struct State {
     waiting: Option<Instant>,
     chat: &'static str,
     opening: Option<Instant>,
+    opening_generation: Option<u64>,
     interval: Interval,
 }
 
@@ -249,13 +270,22 @@ impl State {
         }
     }
 
-    pub(crate) fn chat_open(&mut self) {
+    pub(crate) fn chat_open(&mut self, generation: Option<u64>) {
+        self.opening_generation = generation;
         if self.chat == "opening" {
             return;
         }
         self.chat = "opening";
         self.opening = RECORDING.load(Relaxed).then(Instant::now);
         self.event("chat_open", "", None);
+    }
+
+    /// Only the opening on show owns these timings. Other channels can
+    /// still be reading history while a different chat opens.
+    pub(crate) fn chat_progress(&mut self, generation: u64, kind: &'static str) {
+        if self.chat == "opening" && self.opening_generation == Some(generation) {
+            self.event(kind, "", self.opening);
+        }
     }
 
     pub(crate) fn chat_ready(&mut self) {
@@ -330,6 +360,8 @@ struct Snapshot {
     interval: Interval,
     mux_rx: u64,
     mux_tx: u64,
+    push_rx: u64,
+    lines_rx: u64,
     chat_rx: u64,
     chat_tx: u64,
     upload_tx: u64,
@@ -360,6 +392,8 @@ impl Network {
             interval: std::mem::take(&mut s.interval),
             mux_rx: t.mux_rx.swap(0, Relaxed),
             mux_tx: t.mux_tx.swap(0, Relaxed),
+            push_rx: self.push_rx.swap(0, Relaxed),
+            lines_rx: self.lines_rx.swap(0, Relaxed),
             chat_rx: t.chat_rx.swap(0, Relaxed),
             chat_tx: t.chat_tx.swap(0, Relaxed),
             upload_tx: t.upload_tx.swap(0, Relaxed),
@@ -405,6 +439,56 @@ mod tests {
 
     fn sample(network: &Network) -> serde_json::Value {
         serde_json::from_str(&network.take(false)).unwrap()
+    }
+
+    #[test]
+    fn chat_progress_belongs_to_the_current_opening_only() {
+        let _recording = recording_session();
+        let mut state = State::default();
+        state.chat_open(None);
+        let since = state.opening;
+        state.chat_open(Some(17));
+        assert_eq!(state.opening, since);
+        state.chat_progress(16, "chat_exec_queued");
+        state.chat_progress(17, "chat_exec_queued");
+        state.chat_progress(16, "chat_first_event");
+        state.chat_progress(17, "chat_first_event");
+        state.chat_ready();
+        state.chat_progress(17, "chat_first_event");
+        let events = &state.interval.events;
+        let kinds: Vec<_> = events.iter().map(|event| event.kind).collect();
+        assert_eq!(kinds, ["chat_open", "chat_exec_queued", "chat_first_event", "chat_ready"]);
+        assert!(events[1..].iter().all(|e| e.duration_ms.is_some()));
+    }
+
+    #[test]
+    fn frames_belong_to_their_host_once_complete_and_exclude_keepalives() {
+        use codec::{ErrorResponse, GetLinesResponse, Pdu, Ping, Pong};
+
+        let _recording = recording_session();
+        let network = Arc::new(Network::default());
+        bind_core(network.clone());
+        let (link, _out) = crate::link::test_link_open();
+        let mut bytes = Vec::new();
+        Pdu::Ping(Ping {}).encode(&mut bytes, 0).unwrap();
+        Pdu::Pong(Pong {}).encode(&mut bytes, 0).unwrap();
+        let header = bytes.len();
+        Pdu::ErrorResponse(ErrorResponse { reason: "example".repeat(90) }).encode(&mut bytes, 0).unwrap();
+        let push = bytes.len() - header;
+        link.feed(&bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(sample(&network)["push_rx"], 0);
+        let mut rest = vec![*bytes.last().unwrap()];
+        Pdu::GetLinesResponse(GetLinesResponse { pane_id: 1, lines: vec![].into() })
+            .encode(&mut rest, 1).unwrap();
+        link.feed(&rest).unwrap();
+        let reading = sample(&network);
+        assert_eq!(reading["push_rx"], push);
+        assert_eq!(reading["lines_rx"], rest.len() - 1);
+        assert_eq!(sample(&network)["lines_rx"], 0);
+        assert_eq!(sample(&Network::default())["push_rx"], 0);
+        link.feed(&bytes).unwrap();
+        network.take(true);
+        assert_eq!(sample(&network)["push_rx"], 0);
     }
 
     #[test]
@@ -458,7 +542,7 @@ mod tests {
         .unwrap();
         note(|s| {
             s.attached();
-            s.chat_open();
+            s.chat_open(None);
             s.chat_ready();
             s.chat_end(Some("private message from server-a timed out"));
             s.ended("network unreachable for server-a", false);
@@ -506,7 +590,7 @@ mod tests {
         assert_eq!(busy["events"].as_array().unwrap().len(), MAX_EVENTS);
         assert_eq!(busy["events"][MAX_EVENTS - 1]["detail"], "ready");
 
-        note(|s| s.chat_open());
+        note(|s| s.chat_open(None));
         bytes(|t| &t.mux_tx, 3);
         let before = Instant::now() - Duration::from_secs(1);
         network.take(true);

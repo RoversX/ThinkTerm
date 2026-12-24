@@ -1753,7 +1753,7 @@ impl State {
                     self.check.reported.1 = false;
                     network::note(|s| {
                         s.chat_end(None);
-                        s.chat_open();
+                        s.chat_open(None);
                     });
                 }
                 self.views_dirty.set(true);
@@ -1952,7 +1952,7 @@ impl State {
         #[cfg(any(target_os = "ios", test))]
         {
             self.check.reported.1 = false;
-            network::note(|s| s.chat_open());
+            network::note(|s| s.chat_open(Some(chat.generation)));
         }
         chat.model.reconnecting();
         let opened = self.link.as_ref().is_some_and(|link| link.chat_open(chat.pane, chat.generation));
