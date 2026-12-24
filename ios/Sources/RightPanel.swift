@@ -230,7 +230,7 @@ private struct AgentList: View {
     @StateObject private var watch = AgentListWatch()
     @State private var chatAsk: (() -> Void)?
 
-    private static let order = ["blocked", "error", "working", "done", "idle", "unknown"]
+    private static let order = ["blocked", "error", "done", "working", "idle", "unknown"]
 
     var body: some View {
         let models = onHost == nil ? [current] : listedHosts(store).compactMap { sessions.existing($0.id) }

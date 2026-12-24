@@ -1919,8 +1919,8 @@ fn group_order(
         AgentsGroupBy::State => {
             let rank = match agent.work_status() {
                 Status::NeedsAttention => 0,
-                Status::Running => 1,
-                Status::FinishedUnseen => 2,
+                Status::FinishedUnseen => 1,
+                Status::Running => 2,
                 // Undetected agents go with the idle ones in the Show
                 // filter, but under a heading of their own: "Idle 3" over
                 // three rows each saying Unknown would be wrong.
@@ -2784,26 +2784,39 @@ mod tests {
             .collect()
     }
 
-    /// Grouped by state, the agents that need the user lead, then those
-    /// working, done and idle, each under a heading that counts them.
+    /// Unseen results follow requests for attention and precede running work.
     #[test]
     fn the_view_groups_by_state_with_what_needs_the_user_first() {
-        use crate::agent_status::AgentState::{Blocked, Error, Idle, Working};
+        use crate::agent_status::AgentState::{Blocked, Error, Idle, Unknown, Working};
+        use crate::agent_status::{AgentEvidence, ProgramReport, ProgramReportState};
+        let mut done = agent_at(6, Idle, "c", 5);
+        done.evidence = AgentEvidence::Report;
+        done.report = Some(ProgramReport {
+            state: ProgramReportState::Done,
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            msg: None,
+            children: Vec::new(),
+        });
         let mut agents = vec![
             agent_at(1, Working, "a", 10),
             agent_at(2, Idle, "a", 20),
             agent_at(3, Blocked, "b", 30),
             agent_at(4, Error, "a", 40),
             agent_at(5, Working, "b", 50),
+            done,
+            agent_at(7, Unknown, "a", 60),
         ];
         assert_eq!(
             listed(&mut agents, "", ""),
-            ["#2", "4", "3", "#2", "1", "5", "#1", "2"]
+            ["#2", "4", "3", "#1", "6", "#2", "1", "5", "#1", "2", "#1", "7"]
         );
         // Most recent first changes the order inside a group, never across.
         assert_eq!(
             listed(&mut agents, "state", "recent"),
-            ["#2", "4", "3", "#2", "5", "1", "#1", "2"]
+            ["#2", "4", "3", "#1", "6", "#2", "5", "1", "#1", "2", "#1", "7"]
         );
     }
 

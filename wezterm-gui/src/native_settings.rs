@@ -1886,7 +1886,7 @@ impl NativeAgentsPanelView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentsGroupBy {
-    /// Needing attention, running, done, idle: the default.
+    /// Requests for attention first, then unseen results, running and idle agents.
     State,
     Thread,
     None,

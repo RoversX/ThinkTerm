@@ -141,7 +141,7 @@ private fun Face(icon: String, label: String, on: Boolean, modifier: Modifier, o
     }
 }
 
-private val ORDER = listOf("blocked", "error", "working", "done", "idle", "unknown")
+private val ORDER = listOf("blocked", "error", "done", "working", "idle", "unknown")
 
 /// Pane numbers are local to each server. A first-tap question can also
 /// outlive the session or agent it was asked for.
