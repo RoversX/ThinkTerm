@@ -185,8 +185,8 @@ final class AppSettings: ObservableObject {
     }
 
     /// The bar's keys by row, for one row or two.
-    func keyBar(two: Bool) -> [[String]] {
-        KeyBarLayout.decode(two ? keyBarTwo : keyBarOne, two: two)
+    func keyBar(two: Bool, columns: Int = 7) -> [[String]] {
+        KeyBarLayout.decode(two ? keyBarTwo : keyBarOne, two: two, columns: columns)
     }
 
     /// Keep `rows` as the bar's keys for one row or two; nil, back to the

@@ -54,6 +54,7 @@ struct TerminalScreen: View {
     /// The software keyboard is up for the terminal: the key bar shows
     /// with it.
     @State private var keyboardUp = false
+    @State private var keyColumns = 7
     /// The drawer's rows are made while it is open and while it slides
     /// shut, not while it lies hidden under the screen.
     @State private var drawerShown = false
@@ -180,6 +181,7 @@ struct TerminalScreen: View {
                         Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1).ignoresSafeArea()
                     }
                     TerminalPage { screen }
+                        .environment(\.terminalKeyColumns, wide ? keyColumns : 7)
                         .environment(\.statusAnimationsVisible, !fromChat)
                         .accessibilityHidden(fromChat)
                         .allowsHitTesting(!fromChat)
@@ -864,7 +866,8 @@ struct TerminalScreen: View {
                     if !wide || !(settings.paneBars && model.navs.count > 1) {
                         PaneSwitcher(model: model) { showPanes = true }
                     }
-                    KeyBar(model: model, keyboardUp: keyboardUp)
+                    KeyBar(model: model, keyboardUp: keyboardUp, wide: wide)
+                        .onGeometryChange(for: Int.self) { KeyBarLayout.columns(for: $0.size.width) } action: { keyColumns = $0 }
                 }
                 .padding(.top, 6)
                 .padding(.bottom, keyboardUp ? 6 : max(Self.bottomInset, 8))

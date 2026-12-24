@@ -32,12 +32,22 @@ object KeyBarLayout {
         listOf("^c", "home", "end", "backspace", "left", "down", "right"),
     )
 
-    fun defaults(two: Boolean): List<List<String>> = if (two) TWO else ONE
+    // Only the unsaved layout adapts. Keep the arrow T together at the right.
+    fun columns(width: Int): Int = ((width - 150) / 64).coerceIn(7, 15)
+
+    fun defaults(two: Boolean, columns: Int = 7): List<List<String>> {
+        if (!two) return ONE
+        val extra = listOf(
+            listOf("pgup", "backtab", "text:|", "text:~", "text:[", "text:]", "text:(", "text:)"),
+            listOf("pgdn", "delete", "text:_", "text:=", "text:{", "text:}", "text::", "text:;"),
+        )
+        return TWO.mapIndexed { i, row -> row.take(4) + extra[i].take((columns - 7).coerceAtLeast(0)) + row.drop(4) }
+    }
 
     /// What the preferences hold, in the bar's shape; empty or unreadable,
     /// the keys it comes with.
-    fun decode(stored: String, two: Boolean): List<List<String>> {
-        if (stored.isEmpty()) return defaults(two)
+    fun decode(stored: String, two: Boolean, columns: Int = 7): List<List<String>> {
+        if (stored.isEmpty()) return defaults(two, columns)
         val rows = try {
             val outer = JSONArray(stored)
             (0 until outer.length()).map { r ->
@@ -45,7 +55,7 @@ object KeyBarLayout {
                 (0 until row.length()).map { row.optString(it) }.filter { it.isNotEmpty() }
             }
         } catch (e: Exception) {
-            return defaults(two)
+            return defaults(two, columns)
         }
         return shaped(rows, two)
     }

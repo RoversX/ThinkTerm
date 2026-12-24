@@ -99,7 +99,7 @@ enum KeyCaps {
         [
             (tr("k.common"), ["esc", "tab", "backtab", "ctrl", "alt", "enter", "backspace", "delete", "insert", "paste", KeyBarLayout.line]),
             (tr("k.navigation"), ["left", "up", "down", "right", "home", "end", "pgup", "pgdn"]),
-            (tr("k.symbols"), symbolTexts.map { "text:\($0)" }),
+            (tr("k.symbols"), (symbolTexts + ["_"]).map { "text:\($0)" }),
             (tr("k.control"), chordLetters.map { "^\($0)" }),
             (tr("k.function"), (1...12).map { "f\($0)" }),
             (tr("p.snippets"), snippets.map { "snippet:\($0.id.uuidString)" }),

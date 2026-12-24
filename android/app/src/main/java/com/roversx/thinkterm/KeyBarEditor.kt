@@ -100,7 +100,7 @@ import kotlinx.coroutines.launch
 /// the bar or taking it off, a hold carrying it to its place. Each change
 /// is the bar's at once. As ios/Sources/KeyBarEditor.swift.
 @Composable
-internal fun KeyBarEditor(model: TerminalModel?, onBack: () -> Unit) {
+internal fun KeyBarEditor(model: TerminalModel?, columns: Int? = null, onBack: () -> Unit) {
     val context = LocalContext.current
     val view = LocalView.current
     val density = LocalDensity.current
@@ -110,7 +110,8 @@ internal fun KeyBarEditor(model: TerminalModel?, onBack: () -> Unit) {
     // Reading the tag subscribes the page: a language change relabels it.
     AppLanguage.tag
     val two = settings.keyBarRows == 2
-    val rows = KeyBarLayout.known(settings.keyBar(two)) { KeyCaps.cap(it, snippets) != null }
+    val count = columns ?: KeyBarLayout.columns(androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp)
+    val rows = KeyBarLayout.known(settings.keyBar(two, count)) { KeyCaps.cap(it, snippets) != null }
     val carry = remember { KeyCarry() }
     val scrolls = remember { listOf(ScrollState(0), ScrollState(0)) }
     var picked by remember { mutableStateOf<KeySpot?>(null) }

@@ -16,6 +16,9 @@ struct KeyBar: View {
     @ObservedObject var model: TerminalModel
     /// The terminal's keyboard is up.
     var keyboardUp = false
+    var wide = false
+    @Environment(\.terminalKeyColumns) private var columns
+    @State private var editingKeys = false
     @State private var pickingPhotos = false
     @State private var pickingFiles = false
     @State private var photos: [PhotosPickerItem] = []
@@ -39,7 +42,7 @@ struct KeyBar: View {
 
     var body: some View {
         let two = settings.keyBarRows == 2
-        let keys = settings.keyBar(two: two)
+        let keys = settings.keyBar(two: two, columns: columns ?? 7)
         VStack(spacing: 8) {
             KeyBarFrame(two: two) {
                 KeyRows(rows: KeySlot.rows(keys, snippets: snippets.items), two: two, ink: model.ink) { cap, width in
@@ -47,6 +50,18 @@ struct KeyBar: View {
                         BarKeyFace(cap: cap, width: width, ink: model.ink, held: isHeld(cap))
                     }
                     .buttonStyle(.plain)
+                }
+                if two && wide {
+                    Button {
+                        model.dismissKeyboard()
+                        editingKeys = true
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .frame(width: 38, height: KeyBar.twoRowsHeight)
+                            .foregroundStyle(model.ink).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(tr("k.keybar"))
                 }
                 BarEnd(two: two) { size in
                     more(size)
@@ -62,6 +77,17 @@ struct KeyBar: View {
             }
         }
         .background(model.background)
+        .sheet(isPresented: $editingKeys) {
+            NavigationStack {
+                KeyBarEditor()
+                    .environment(\.terminalBackground, model.background)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(tr("close")) { editingKeys = false }
+                        }
+                    }
+            }
+        }
         .onChange(of: keys, initial: true) { _, rows in
             if model.ctrlSticky && KeyBarLayout.find("ctrl", in: rows) == nil { model.ctrlSticky = false }
             if model.altSticky && KeyBarLayout.find("alt", in: rows) == nil { model.altSticky = false }
@@ -195,22 +221,19 @@ struct KeyBar: View {
     /// wide as it is high: round, as beside one.
     static let sideGap: CGFloat = 8
     static let sideHeight = (twoRowsHeight - sideGap) / 2
-    /// A key sharing a row: no narrower than a finger, no wider than it
-    /// needs.
+    /// Once the row hits this minimum it scrolls horizontally.
     static let narrowestKey: CGFloat = 30
-    static let widestKey: CGFloat = 72
     /// The thin line between two keys of a shared row, with the room
     /// around it.
     static let lineWidth: CGFloat = 9
 
     /// A key's width in a row whose keys share it: the room the lines and
-    /// the ends leave, split among the keys, never narrower than a finger
-    /// nor wider than a key wants to be.
+    /// the ends leave, split among the keys, including on a wide tablet.
     static func keyWidth(_ row: [KeySlot], in rowWidth: CGFloat) -> CGFloat {
         let lines = row.filter(\.isLine).count
         let keys = row.count - lines
         guard keys > 0 else { return narrowestKey }
-        return min(max((rowWidth - 8 - lineWidth * CGFloat(lines)) / CGFloat(keys), narrowestKey), widestKey)
+        return max((rowWidth - 8 - lineWidth * CGFloat(lines)) / CGFloat(keys), narrowestKey)
     }
 
     /// The keyboard, up or away: on its own beside the keys.

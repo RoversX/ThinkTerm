@@ -103,7 +103,7 @@ import kotlinx.coroutines.delay
 /// a terminal's menu shows it with one, and then the text size is the
 /// live pane's and the log is offered.
 @Composable
-fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, onDone: (() -> Unit)?) {
+fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, keyColumns: Int? = null, onDone: (() -> Unit)?) {
     val settings = AppSettings.get(LocalContext.current)
     // Reading the tag subscribes the screen: a language change relabels it.
     AppLanguage.tag
@@ -127,7 +127,7 @@ fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, onDon
             "lock.after" -> OptionScreen(tr("lock.after"), lockAfters(), AppLock.lockAfterSeconds.toString(), back) {
                 AppLock.setLockAfter(it.toInt())
             }
-            "k.keybar" -> KeyBarEditor(model, back)
+            "k.keybar" -> KeyBarEditor(model, keyColumns, onBack = back)
             "tailscale" -> TailnetSettingsScreen(onBack = back)
             "licenses" -> LicensesScreen(onBack = back)
             else -> SettingsSection(top, settings, model, showLog, onDone, back, push)

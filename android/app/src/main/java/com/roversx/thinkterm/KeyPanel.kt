@@ -136,7 +136,7 @@ object KeyCaps {
     fun barGroups(snippets: List<Snippet>): List<Pair<String, List<String>>> = listOf(
         tr("k.common") to listOf("esc", "tab", "backtab", "ctrl", "alt", "enter", "backspace", "delete", "insert", "paste", KeyBarLayout.LINE),
         tr("k.navigation") to listOf("left", "up", "down", "right", "home", "end", "pgup", "pgdn"),
-        tr("k.symbols") to SYMBOLS.map { "text:$it" },
+        tr("k.symbols") to (SYMBOLS + "_").map { "text:$it" },
         tr("k.control") to CHORDS.map { "^$it" },
         tr("k.function") to (1..12).map { "f$it" },
         tr("p.snippets") to snippets.map { "snippet:${it.id}" },

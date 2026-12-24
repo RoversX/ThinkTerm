@@ -77,6 +77,8 @@ fun KeyBar(
     keyboardUp: Boolean,
     glass: Backdrop?,
     onOpenSettings: () -> Unit,
+    onEditKeys: (() -> Unit)? = null,
+    columns: Int = 7,
     modifier: Modifier = Modifier,
     /// The device has a keyboard of its own: its keys are not drawn again,
     /// nor the button for the one on screen; the panel and the paperclip
@@ -93,8 +95,8 @@ fun KeyBar(
     val stored = if (two) settings.keyBarTwo else settings.keyBarOne
     // The paste key says it in the app's language.
     val language = AppLanguage.tag
-    val rows = remember(stored, two, snippets.items, language) {
-        keySlots(KeyBarLayout.decode(stored, two), snippets.items)
+    val rows = remember(stored, two, columns, snippets.items, language) {
+        keySlots(KeyBarLayout.decode(stored, two, columns), snippets.items)
     }
     LaunchedEffect(model, rows, hardKeyboard) {
         if (hardKeyboard || rows.none { row -> row.any { it.id == "ctrl" } }) model.ctrlSticky = false
@@ -115,6 +117,15 @@ fun KeyBar(
                 KeyRows(rows, two) { slot, width ->
                     BarKey(slot.cap, width, held = isHeld(slot.cap, model)) {
                         KeyCaps.send(slot.cap, model, history, tap)
+                    }
+                }
+                if (two && onEditKeys != null) {
+                    Box(
+                        Modifier.width(38.dp).height(TWO_ROWS_HEIGHT)
+                            .clickable(onClickLabel = tr("k.keybar"), onClick = onEditKeys),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        DesktopIcon("square-pen", size = 18.dp, tint = ink)
                     }
                 }
             },
@@ -304,13 +315,12 @@ internal fun KeySlotView(slot: KeySlot, width: Dp?, face: @Composable (KeySlot.K
 }
 
 /// A key's width in a row whose keys share it: the room the lines and the
-/// ends leave, split among the keys, never narrower than a finger nor wider
-/// than a key wants to be.
+/// ends leave, split among the keys, including on a wide tablet.
 internal fun keyWidth(row: List<KeySlot>, rowWidth: Dp): Dp {
     val lines = row.count { it is KeySlot.Line }
     val keys = row.size - lines
     if (keys == 0) return NARROWEST_KEY
-    return ((rowWidth - 8.dp - LINE_WIDTH * lines) / keys).coerceIn(NARROWEST_KEY, WIDEST_KEY)
+    return ((rowWidth - 8.dp - LINE_WIDTH * lines) / keys).coerceAtLeast(NARROWEST_KEY)
 }
 
 /// A piece's height: the keys' capsule and the buttons beside it.
@@ -334,9 +344,8 @@ internal val SIDE_GAP = 8.dp
 internal val SIDE_HEIGHT = (TWO_ROWS_HEIGHT - SIDE_GAP) / 2
 /// Between two keys of a row that scrolls, besides each key's own padding.
 internal val KEY_GAP = 2.dp
-/// A key sharing a row: no narrower than a finger, no wider than it needs.
+/// Once the row hits this minimum it scrolls horizontally.
 internal val NARROWEST_KEY = 30.dp
-internal val WIDEST_KEY = 72.dp
 /// The thin line between two keys, with the room around it.
 internal val LINE_WIDTH = 9.dp
 /// How far in from an end the keys fade while more lie past it.

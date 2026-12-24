@@ -31,15 +31,30 @@ enum KeyBarLayout {
         ["^c", "home", "end", "backspace", "left", "down", "right"],
     ]
 
-    static func defaults(two: Bool) -> [[String]] {
-        two ? Self.two : one
+    // Keep the arrow T together at the right. Only the unsaved layout
+    // adapts to the space left by the two columns.
+    static func columns(for width: CGFloat) -> Int {
+        min(15, max(7, Int((width - 150) / 64)))
+    }
+
+    static func defaults(two: Bool, columns: Int = 7) -> [[String]] {
+        guard two else { return one }
+        let extra = [
+            ["pgup", "backtab", "text:|", "text:~", "text:[", "text:]", "text:(", "text:)"],
+            ["pgdn", "delete", "text:_", "text:=", "text:{", "text:}", "text::", "text:;"],
+        ]
+        var rows = Self.two
+        for i in rows.indices {
+            rows[i].insert(contentsOf: extra[i].prefix(max(0, columns - 7)), at: 4)
+        }
+        return rows
     }
 
     /// What the preferences hold, in the bar's shape; empty or unreadable,
     /// the keys it comes with.
-    static func decode(_ stored: String, two: Bool) -> [[String]] {
+    static func decode(_ stored: String, two: Bool, columns: Int = 7) -> [[String]] {
         guard !stored.isEmpty, let data = stored.data(using: .utf8),
-              let outer = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return defaults(two: two) }
+              let outer = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return defaults(two: two, columns: columns) }
         let rows = outer.map { row in
             ((row as? [Any]) ?? []).compactMap { $0 as? String }.filter { !$0.isEmpty }
         }

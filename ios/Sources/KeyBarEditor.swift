@@ -10,6 +10,8 @@ extension EnvironmentValues {
     /// that draws what shows over it (the key bar's editor); nil from
     /// anywhere else.
     @Entry var terminalBackground: Color? = nil
+    /// Settings opened from a terminal edits the same rows the bar displays.
+    @Entry var terminalKeyColumns: Int? = nil
 }
 
 /// The key bar as the user wants it, in Settings: one row or two, and the
@@ -19,6 +21,8 @@ extension EnvironmentValues {
 /// the bar or taking it off, a hold carrying it to its place. Each change
 /// is the bar's at once. As android/.../KeyBarEditor.kt.
 struct KeyBarEditor: View {
+    @Environment(\.terminalKeyColumns) private var columns
+    @State private var measuredColumns = 7
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var store = SnippetStore.shared
     @ObservedObject private var lang = AppLanguage.shared
@@ -55,7 +59,7 @@ struct KeyBarEditor: View {
     /// The bar's keys as they stand, without what no longer stands for a
     /// key (a snippet since deleted).
     private var rows: [[String]] {
-        KeyBarLayout.known(settings.keyBar(two: two)) { KeyCaps.cap($0, snippets: store.items) != nil }
+        KeyBarLayout.known(settings.keyBar(two: two, columns: columns ?? measuredColumns)) { KeyCaps.cap($0, snippets: store.items) != nil }
     }
 
     /// The bar drawn as it is under a terminal: on the one open, else on
@@ -96,6 +100,7 @@ struct KeyBarEditor: View {
         // Round the hold as well as the keys: the hold's finger is found in
         // a space it is inside of.
         .coordinateSpace(.named(editorSpace))
+        .onGeometryChange(for: Int.self) { KeyBarLayout.columns(for: $0.size.width) } action: { measuredColumns = $0 }
         .background(Color.pageBackdrop.ignoresSafeArea())
         .navigationTitle(tr("k.keybar"))
         .navigationBarTitleDisplayMode(.inline)

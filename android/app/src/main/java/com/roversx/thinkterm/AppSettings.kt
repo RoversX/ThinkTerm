@@ -129,7 +129,8 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     var keyBarTwo by pref("keybar.two", "")
 
     /// The bar's keys by row, for one row or two.
-    fun keyBar(two: Boolean): List<List<String>> = KeyBarLayout.decode(if (two) keyBarTwo else keyBarOne, two)
+    fun keyBar(two: Boolean, columns: Int = 7): List<List<String>> =
+        KeyBarLayout.decode(if (two) keyBarTwo else keyBarOne, two, columns)
 
     /// Keep [rows] as the bar's keys for one row or two; null, back to the
     /// keys it comes with.

@@ -193,6 +193,11 @@ fun TerminalScreen(
     // The lists show this host's Space from now on.
     LaunchedEffect(host.id) { AppSettings.get(context).spaceHost = host.id }
     var showSettings by remember { mutableStateOf(false) }
+    var editingKeys by remember { mutableStateOf(false) }
+    fun openSettings(keys: Boolean = false) {
+        editingKeys = keys
+        showSettings = true
+    }
     var showHosts by remember { mutableStateOf(false) }
     // A computer's Server Status, from the sidebar's row: a page over the
     // whole display, as the settings are.
@@ -496,6 +501,7 @@ fun TerminalScreen(
             val available = maxWidth - MIN_TERMINAL - (if (pinned) 1.dp else 0.dp)
             val leftWidth = if (pinned) minOf(settings.sidebarWidth.dp, available - (if (rightColumn) 240.dp else 0.dp)) else 0.dp
             val agentsSize = if (rightColumn) minOf(settings.agentsWidth.dp, available - leftWidth) else 0.dp
+            val keyColumns = if (wide) KeyBarLayout.columns((maxWidth - leftWidth - agentsSize - (if (pinned) 1.dp else 0.dp)).value.toInt()) else 7
             val rightWidth = if (rightColumn) agentsSize else minOf(RIGHT_COLUMN, drawerWidth)
             val fromChat = model.chatWith != null
             // The chat covers the terminal's Find bar, pane map and overview.
@@ -713,7 +719,7 @@ fun TerminalScreen(
                         // Over the sidebar, which waits under them, as iOS's
                         // stack pushes a page over the drawer it came from.
                         onEditHost = { editingHost = model.host },
-                        onSettings = { showSettings = true },
+                        onSettings = { openSettings() },
                         onHosts = if (cover) ({ showHosts = true }) else null,
                         // Under no chat: the overview is the terminal's.
                         onOverview = { showTree = false; model.closeChat(); if (overview.shown) overview.close() else openOverview() },
@@ -803,7 +809,7 @@ fun TerminalScreen(
                                 store = store,
                                 done = {},
                                 onEditHost = { editingHost = model.host },
-                                onSettings = { showSettings = true },
+                                onSettings = { openSettings() },
                                 onOverview = { model.closeChat(); if (overview.shown) overview.close() else openOverview() },
                                 onServerStatus = { openServerStatus(it) },
                                 onLeave = { onBack() },
@@ -912,7 +918,12 @@ fun TerminalScreen(
                                         model = model,
                                         keyboardUp = keyboardUp,
                                         glass = pageGlass,
-                                        onOpenSettings = { showSettings = true },
+                                        onOpenSettings = { openSettings() },
+                                        columns = keyColumns,
+                                        onEditKeys = if (wide) ({
+                                            model.onHideKeyboard?.invoke()
+                                            openSettings(keys = true)
+                                        }) else null,
                                         hardKeyboard = hardKeyboard,
                                     )
                                 }
@@ -1016,7 +1027,8 @@ fun TerminalScreen(
             ) {
                 MaterialTheme(colorScheme = appScheme) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                        SettingsScreen(model = model, showLog = showLog, onDone = { showSettings = false })
+                        if (editingKeys) KeyBarEditor(model, keyColumns) { showSettings = false }
+                        else SettingsScreen(model = model, showLog = showLog, keyColumns = keyColumns, onDone = { showSettings = false })
                     }
                 }
             }
