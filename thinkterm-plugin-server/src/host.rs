@@ -121,6 +121,18 @@ impl Route {
         }
     }
 
+    /// Sends the newest frame drawn even with no room for it, for a picture
+    /// of the view: a client that shows it where nobody looks was sent none
+    /// since. Not one that does not tell of every frame: it may tell of two
+    /// at once, and would be waited for in vain after.
+    fn send_for_picture(&mut self, out: &mut Out) {
+        if self.pace.is_ahead() {
+            if let Some(frame) = self.held.take() {
+                self.send(frame, out);
+            }
+        }
+    }
+
     fn send(&mut self, frame: Raw, out: &mut Out) {
         let bytes = frame.get().len();
         if out.panel(self.client, self.view, PanelEvent::Frame { frame }) {
@@ -510,6 +522,9 @@ impl Host {
             .copied()
             .expect("one at least");
         let (client, view, is_page) = (route.client, route.view, route.page);
+        if let Some(route) = state.views.get_mut(&number) {
+            route.send_for_picture(out);
+        }
         state.next_picture += 1;
         let picture = state.next_picture;
         if !out.panel(client, view, PanelEvent::Picture { id: picture }) {

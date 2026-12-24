@@ -113,6 +113,11 @@ impl Pace {
         self.ahead = ahead;
     }
 
+    /// Whether the client says of every frame that it took it in.
+    pub fn is_ahead(&self) -> bool {
+        self.ahead
+    }
+
     /// Whether a frame of `bytes` may go now.
     pub fn has_room(&self, bytes: usize, now: Instant) -> bool {
         let Some(newest) = self.sent.back() else {
@@ -259,8 +264,10 @@ mod tests {
         /// of a page that says it is loading.
         small: usize,
         /// When nobody can see the view: the client tells of what comes
-        /// then once somebody can.
+        /// then once somebody can. How often a picture of it is asked for
+        /// meanwhile, for which the newest frame goes with no room for it.
         unseen: Range<u64>,
+        pictures: Option<u64>,
     }
 
     /// What came over it in one second.
@@ -298,7 +305,9 @@ mod tests {
                 pace.taken_in(now);
                 news = true;
             }
-            if held && news && pace.has_room(bytes, now) {
+            let picture =
+                line.unseen.contains(&ms) && line.pictures.is_some_and(|every| ms % every == 0);
+            if held && (picture || news && pace.has_room(bytes, now)) {
                 held = false;
                 pace.sent(bytes, now);
                 line_free = line_free.max(ms) + if went < line.small { 0 } else { line.frame };
@@ -331,6 +340,7 @@ mod tests {
         client: 0,
         small: 0,
         unseen: 0..0,
+        pictures: None,
     };
 
     #[test]
@@ -442,17 +452,21 @@ mod tests {
     #[test]
     fn a_view_seen_again_goes_on_as_before_at_once() {
         for from in (30_000..30_500).step_by(50) {
-            let line = Line {
-                unseen: from..from + 5_000,
-                ..LONG
-            };
-            let seconds = drawn(&line, 50, 4_000, true);
-            assert!(seconds[32..35].iter().all(|second| second.frames == 0));
-            assert!(
-                seconds[36..].iter().all(|second| second.frames >= 19),
-                "seen again at {} ms",
-                line.unseen.end
-            );
+            for pictures in [None, Some(200)] {
+                let line = Line {
+                    unseen: from..from + 5_000,
+                    pictures,
+                    ..LONG
+                };
+                let seconds = drawn(&line, 50, 4_000, true);
+                let hidden = if pictures.is_some() { 5 } else { 0 };
+                assert!(seconds[32..35].iter().all(|second| second.frames == hidden));
+                assert!(
+                    seconds[36..].iter().all(|second| second.frames >= 19),
+                    "seen again at {} ms, pictures {pictures:?}",
+                    line.unseen.end
+                );
+            }
         }
     }
 

@@ -181,6 +181,28 @@ fn quiet(notices: &mpsc::Receiver<Notice>, view: u64) {
     }
 }
 
+/// Opens panel 1 for a client with `features`, which does not say it took in
+/// the first frame, has five more drawn, and asks for a picture of it.
+fn ask_for_a_picture(session: &Session, notices: &mpsc::Receiver<Notice>, features: Value) {
+    let mut env: Value = env().read().unwrap();
+    env["features"] = features;
+    let open = PanelRequest::Open {
+        plugin: "panel".into(),
+        env: Raw::new(&env),
+        extends: None,
+        page: None,
+    };
+    session.panel(1, open);
+    assert_eq!(drawn(heard(notices, 1)), "open");
+    click(session, 1);
+    quiet(notices, 1);
+    let shot = api::Request::Picture {
+        id: "panel".into(),
+        page: None,
+    };
+    session.call(api::PLUGIN, serde_json::to_value(shot).unwrap(), |_| {});
+}
+
 fn closed_views(host: &Host) -> String {
     std::fs::read_to_string(host.data_dir.join("plugin-data/panel/closed")).unwrap_or_default()
 }
@@ -359,6 +381,41 @@ fn a_client_that_tells_of_every_frame_is_sent_the_next_before_it_took_in_the_las
         assert_eq!(drawn(heard(&notices, view)), "5", "only the newest");
         quiet(&notices, view);
     }
+    drop(session);
+    stop(&host);
+}
+
+#[test]
+fn a_picture_is_drawn_of_the_newest_frame_where_nobody_looks_at_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(dir.path());
+    install_panel(&host);
+    let (session, notices) = session(&host);
+    ask_for_a_picture(&session, &notices, json!(["ahead", "picture"]));
+    assert_eq!(drawn(heard(&notices, 1)), "5");
+    assert!(matches!(heard(&notices, 1), PanelEvent::Picture { .. }));
+
+    // Looked at again, it tells of the two, and is sent what is drawn next.
+    session.panel(1, PanelRequest::Shown);
+    session.panel(1, PanelRequest::Shown);
+    quiet(&notices, 1);
+    click(&session, 1);
+    assert_eq!(drawn(heard(&notices, 1)), "1");
+    drop(session);
+    stop(&host);
+}
+
+#[test]
+fn a_client_that_does_not_tell_of_every_frame_is_sent_none_more_for_a_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(dir.path());
+    install_panel(&host);
+    let (session, notices) = session(&host);
+    ask_for_a_picture(&session, &notices, json!(["picture"]));
+    assert!(matches!(heard(&notices, 1), PanelEvent::Picture { .. }));
+    // It may tell of two at once: after one, nothing more is waited for.
+    session.panel(1, PanelRequest::Shown);
+    assert_eq!(drawn(heard(&notices, 1)), "5");
     drop(session);
     stop(&host);
 }

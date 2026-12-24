@@ -539,8 +539,9 @@ Each of `title`, `icon` and `args` is left out to leave it as it is; `args`
 of `{}` opens the page with nothing. ThinkTerm keeps the change, so the page
 opens with it again on another device and after a restart, and every view
 of the page is told nothing of it: a plugin that shows a page in two places
-draws both. A change bigger than a page may be is not made. In the Rust SDK
-this is `frame.change_page(PageChange { seq, title, icon, args })`.
+draws both. A change bigger than a page may be is not made, and one in a
+frame that waits while nobody sees the page (see below) waits with it. In
+the Rust SDK this is `frame.change_page(PageChange { seq, title, icon, args })`.
 
 A page is drawn for the room it has, which `env` says and says again when
 it changes: how it fits a narrow pane, a wide one or a phone is the plugin's
@@ -553,7 +554,10 @@ with the keyboard, and to the plugin for the keys its frame takes
 (`keys`). ThinkTerm's own shortcuts still work there, and no key reaches a
 terminal. A page behind another tab, or under another of its stack, is not
 drawn, and is sent nothing but the few frames that were on their way; its
-plugin's next one waits until the page is looked at again.
+plugin's next one waits until the page is looked at again. The same goes for
+every view in a browser tab in the background, and in a window out of sight:
+one that is minimised or, on macOS, covered by others. On Linux a window
+always counts as seen.
 
 A page is a plugin's on the machine its pane is on: in a thread on a
 server, the server's plugin of that id draws it, for every window, browser

@@ -479,8 +479,8 @@ impl TermWindow {
                 // Back on show: the host hears its last frames were taken in,
                 // and sends what its plugin drew since.
                 let back = std::mem::take(&mut shown.hidden);
+                shown.take_in_owed();
                 if back {
-                    shown.take_in_owed();
                     super::send_wanted(shown);
                 }
                 // One the host stopped serving is asked for again when it

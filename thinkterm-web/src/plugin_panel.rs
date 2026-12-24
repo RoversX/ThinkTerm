@@ -109,6 +109,10 @@ pub struct PanelModel {
     /// The user closed its extended view with the close button: it is not
     /// opened again until its frames have stopped asking for one.
     dismissed: bool,
+    /// How many frames came while nobody could see the page, in a tab in the
+    /// background, which the host was not told were taken in: it holds the
+    /// next back until it is. `None` while the page can be seen.
+    unseen: Option<usize>,
 }
 
 impl PanelModel {
@@ -129,6 +133,7 @@ impl PanelModel {
             trouble: None,
             failures: 0,
             dismissed: false,
+            unseen: None,
         };
         let open = model.open_frame();
         (model, vec![open])
@@ -288,6 +293,20 @@ impl PanelModel {
         (sends, None)
     }
 
+    /// Whether the page can be seen from now on: once it can again, what
+    /// tells the host that the frames that came meanwhile were taken in:
+    /// nothing for a view that is not open, which the host knows nothing of,
+    /// and which it is not to be started for.
+    pub fn set_seen(&mut self, seen: bool) -> Sends {
+        if !seen {
+            self.unseen.get_or_insert(0);
+            return Vec::new();
+        }
+        let open = matches!(self.status, Status::Opening | Status::Open);
+        let owed = self.unseen.take().filter(|_| open).unwrap_or(0);
+        (0..owed).map(|_| self.frame(PanelRequest::Shown)).collect()
+    }
+
     /// What the host said about the panel, at `now`.
     pub fn heard(&mut self, event: PanelEvent, now: f64) -> Sends {
         let mut sends = Vec::new();
@@ -296,8 +315,12 @@ impl PanelModel {
         self.failures = 0;
         match event {
             PanelEvent::Frame { frame } => {
-                // Taken in either way, so the next one can come.
-                sends.push(self.frame(PanelRequest::Shown));
+                // Taken in either way, so the next one can come: once the
+                // page can be seen.
+                match self.unseen.as_mut() {
+                    Some(owed) => *owed += 1,
+                    None => sends.push(self.frame(PanelRequest::Shown)),
+                }
                 match frame.read::<Frame>() {
                     Ok(frame) => {
                         // Once its frames stop asking, the next that asks
@@ -392,6 +415,7 @@ impl PanelModel {
         self.status = Status::Opening;
         self.env_told = now;
         self.env_due = false;
+        self.unseen = self.unseen.map(|_| 0);
         self.player.restarted();
         // What was asked of the last opening is asked again on this one,
         // once the plugin has drawn on it: asked before, a plugin that
@@ -703,6 +727,39 @@ mod tests {
         assert_eq!(requests(&sends).len(), 1, "the open alone");
         let sends = panel.heard(PanelEvent::Frame { frame: Raw::new(&frame) }, 0.0);
         assert!(requests(&sends).iter().any(|asked| asked["rows"]["wanted"]["layout"] == 1), "{:?}", requests(&sends));
+    }
+
+    #[test]
+    fn frames_that_come_while_nobody_can_see_the_page_are_told_of_once_it_can_be_seen() {
+        let (mut panel, _) = PanelModel::open("stocks", 1, None, env(), 0.0);
+        let frame = || PanelEvent::Frame {
+            frame: Raw::new(&json!({"items": []})),
+        };
+        assert_eq!(requests(&panel.heard(frame(), 0.0)), [json!("shown")]);
+        assert!(panel.set_seen(true).is_empty(), "none is owed");
+
+        for _ in 0..2 {
+            assert!(panel.set_seen(false).is_empty());
+            assert!(panel.heard(frame(), 0.0).is_empty());
+        }
+        assert_eq!(
+            requests(&panel.set_seen(true)),
+            [json!("shown"), json!("shown")]
+        );
+        assert_eq!(requests(&panel.heard(frame(), 0.0)), [json!("shown")]);
+
+        // Opened again meanwhile: of the last opening's nobody is told.
+        panel.set_seen(false);
+        panel.heard(frame(), 0.0);
+        panel.reopen(2, None, 0.0);
+        panel.heard(frame(), 0.0);
+        assert_eq!(panel.set_seen(true).len(), 1);
+
+        // The way to the host gone meanwhile: nobody is told either.
+        panel.set_seen(false);
+        panel.heard(frame(), 0.0);
+        panel.lost(1000.0);
+        assert!(panel.set_seen(true).is_empty());
     }
 
     #[test]

@@ -1297,6 +1297,7 @@ impl<P: Platform, L: Link> App<P, L> {
 
     pub fn visibility_changed(self: &Rc<Self>, visible: bool) {
         self.animations_visible.set(visible);
+        self.plugin_views_seen();
         if visible {
             // Coming back to the page is looking at the pane on show.
             self.mark_focused_program_status_seen();
@@ -6421,6 +6422,8 @@ impl<P: Platform, L: Link> App<P, L> {
     /// What the host said about the page's panel `view`, or its extended
     /// view.
     fn plugin_panel_heard(self: &Rc<Self>, view: u64, event: thinkterm_plugin_channel::wire::PanelEvent) {
+        // One opened while the page is out of sight has not been told yet.
+        self.plugin_views_seen();
         let (sends, closing, extended_sends, page_sends, again, asked) = {
             let inner = &mut *self.inner.borrow_mut();
             let now = inner.platform.monotonic_ms();
@@ -7285,6 +7288,36 @@ impl<P: Platform, L: Link> App<P, L> {
                 FrameFor::Panel(view) => app.plugin_panel_unsent(view, &refused),
             }
         });
+    }
+
+    /// Tells the plugin views on show whether the page can be seen, or is in
+    /// a tab in the background: of what they are sent there, the host is to
+    /// hear no more than of the few frames that were on their way.
+    fn plugin_views_seen(self: &Rc<Self>) {
+        let seen = self.animations_visible.get();
+        let sends: Vec<_> = {
+            let inner = &mut *self.inner.borrow_mut();
+            let panel = inner
+                .plugin_panel
+                .as_mut()
+                .map(|panel| (ViewPlace::Panel, panel));
+            let extended = inner
+                .plugin_extended
+                .as_mut()
+                .map(|extended| (ViewPlace::Extended, extended));
+            let pages = inner.plugin_pages.iter_mut().filter_map(|(pane, page)| {
+                Some((ViewPlace::Page(*pane as u64), page.model.as_mut()?))
+            });
+            panel
+                .into_iter()
+                .chain(extended)
+                .chain(pages)
+                .map(|(place, view)| (place, view.set_seen(seen)))
+                .collect()
+        };
+        for (place, sends) in sends {
+            self.send_panel_frames(sends, place);
+        }
     }
 
     /// Sends frames for the page's plugin panel, or its extended view: one

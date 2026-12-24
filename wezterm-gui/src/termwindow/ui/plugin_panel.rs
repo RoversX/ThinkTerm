@@ -162,9 +162,10 @@ struct Shown {
     /// Off show for now, as a page behind another tab is: it keeps what it
     /// shows and what was typed in it, and nothing is drawn or asked for.
     hidden: bool,
-    /// How many frames came while it was hidden, which the host was not
-    /// told were taken in: the host holds the next back until it is, so a
-    /// hidden view hears of the few that were on their way and no more.
+    /// How many frames came while nobody could see it -- it was hidden, or
+    /// its window out of sight (`hidden_paint_can_wait`) -- which the host
+    /// was not told were taken in: the host holds the next back until it is,
+    /// so such a view hears of the few that were on their way and no more.
     acks_owed: usize,
 }
 
@@ -770,6 +771,7 @@ impl TermWindow {
         };
         let now = Instant::now();
         let shown = &mut panel.shown;
+        shown.take_in_owed();
         if let Status::Again(at) = shown.status {
             if now >= at {
                 // Given the keyboard meanwhile -- the user's key for it --
@@ -810,6 +812,7 @@ impl TermWindow {
         let mut lost = false;
         match panel.extended.as_mut() {
             Some((extended, on)) if *on == opening => {
+                extended.take_in_owed();
                 if let Some(due) = tell_env(extended, env, Instant::now()) {
                     self.update_next_frame_time(Some(due));
                 }
@@ -1410,6 +1413,7 @@ impl TermWindow {
             news => news,
         };
         let before = self.right_sidebar_width();
+        let unseen = self.hidden_paint_can_wait();
         let Some(panel) = self.right_sidebar_plugin.as_mut() else {
             return;
         };
@@ -1426,7 +1430,7 @@ impl TermWindow {
                     panel.opening = panel.opening.wrapping_add(1);
                     panel.reopen();
                 }
-                news => heard(shown, &panel.plugin, news),
+                news => heard(shown, &panel.plugin, news, unseen),
             }
             // Once its frames stop asking, the next that asks opens it.
             if panel.shown.player.shown() && !panel.shown.player.extend() {
@@ -1439,7 +1443,7 @@ impl TermWindow {
         {
             // One the host no longer serves stays as it is until the panel's
             // next opening, when it is opened anew.
-            heard(extended, &panel.plugin, news);
+            heard(extended, &panel.plugin, news, unseen);
         } else {
             // A view this window let go of meanwhile.
             return;
@@ -2453,16 +2457,16 @@ fn tell_env(shown: &mut Shown, env: Env, now: Instant) -> Option<Instant> {
     None
 }
 
-/// What the host said about `shown`, a view of plugin `plugin`. One the
-/// host closed but may serve again shows what it last had meanwhile: a
-/// panel is opened again in a while, an extended view on its panel's next
-/// opening.
-fn heard(shown: &mut Shown, plugin: &str, news: PanelNews) {
+/// What the host said about `shown`, a view of plugin `plugin`, in a window
+/// nobody can see for now if `unseen`. One the host closed but may serve
+/// again shows what it last had meanwhile: a panel is opened again in a
+/// while, an extended view on its panel's next opening.
+fn heard(shown: &mut Shown, plugin: &str, news: PanelNews, unseen: bool) {
     match news {
         PanelNews::Frame(frame) => {
             shown.player.frame(frame);
             shown.status = Status::Open;
-            if shown.hidden {
+            if shown.hidden || unseen {
                 shown.acks_owed += 1;
             } else {
                 plugins::tell_panel(shown.view, PanelRequest::Shown);
