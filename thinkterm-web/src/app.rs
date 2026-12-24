@@ -945,7 +945,6 @@ pub struct App<P: Platform, L: Link> {
     retry: RefCell<Option<(f64, crate::platform::Timeout)>>,
     animation_wake: RefCell<Option<(f64, crate::platform::Timeout)>>,
     animations_visible: Cell<bool>,
-    terminal_covered: Cell<bool>,
     /// The pane selected in the sidebar and whether its chat history has loaded.
     chat_pane: Cell<Option<(PaneId, bool)>>,
     /// When a timer set to come back to the plugin panel is due, while
@@ -1213,7 +1212,6 @@ impl<P: Platform, L: Link> App<P, L> {
             retry: RefCell::new(None),
             animation_wake: RefCell::new(None),
             animations_visible: Cell::new(true),
-            terminal_covered: Cell::new(false),
             chat_pane: Cell::new(None),
             panel_wake: Cell::new(None),
             retired: Cell::new(false),
@@ -3697,7 +3695,7 @@ impl<P: Platform, L: Link> App<P, L> {
             if inner.disconnected.is_some() { return; }
             let visible = match self.chat_pane.get() {
                 Some((chat, loaded)) => loaded && chat == pane_id,
-                None => !self.terminal_covered.get() && inner.focused_pane == pane_id && inner.panes.contains_key(&pane_id),
+                None => !inner.host.terminal_covered.get() && inner.focused_pane == pane_id && inner.panes.contains_key(&pane_id),
             };
             if !visible { return; }
             if inner.tree.see_observed_run(pane_id) {
@@ -9196,7 +9194,7 @@ impl<P: Platform, L: Link> App<P, L> {
 
     /// A native overlay covers the terminal but still reads its session state.
     pub fn set_terminal_covered(self: &Rc<Self>, covered: bool) {
-        if self.terminal_covered.replace(covered) == covered { return; }
+        if self.inner.borrow().host.terminal_covered.replace(covered) == covered { return; }
         if covered {
             self.schedule_animation(None);
             let inner = &mut *self.inner.borrow_mut();
@@ -9269,7 +9267,7 @@ impl<P: Platform, L: Link> App<P, L> {
             self.search_keep_up();
             inner = self.inner.borrow_mut();
         }
-        if self.terminal_covered.get() {
+        if inner.host.terminal_covered.get() {
             // The chrome around the terminal, a chat over it included, takes
             // the scheme's colour all the same: a scheme that arrives while
             // the terminal is covered would otherwise leave it the colour
@@ -9424,7 +9422,7 @@ impl<P: Platform, L: Link> App<P, L> {
             // is what keeps a dropped `GetLines` for it being retried.
             let visible =
                 visible_rows_px(&dims, Self::shown_in(inner, &place).1, cell.scroll_from_bottom, cell.scroll_px);
-            stalled |= cell.session.check_line_fetches_in(visible, self.terminal_covered.get());
+            stalled |= cell.session.check_line_fetches_in(visible, inner.host.terminal_covered.get());
         }
         stalled
     }

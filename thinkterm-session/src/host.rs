@@ -85,6 +85,11 @@ pub trait SessionHost: 'static {
     fn events(&self) -> &Self::Events;
     fn link(&self) -> &Self::Link;
     fn config(&self) -> &Self::Config;
+    /// Fetch missing rows and images on a render push. A hidden terminal
+    /// can wait for its next paint while still applying all server updates.
+    fn fetch_on_output(&self) -> bool {
+        true
+    }
     fn image_domain(&self) -> ImageDomainKey;
     fn image_generation(&self, _pane: HostPaneId, image: &codec::SerializedImageCell) -> u64 {
         image.data_generation

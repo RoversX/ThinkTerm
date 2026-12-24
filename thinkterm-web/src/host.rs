@@ -387,6 +387,7 @@ pub struct AppHost<P: Platform, L: Link> {
     pub events: Events,
     pub link: L,
     pub config: Config,
+    pub(crate) terminal_covered: Cell<bool>,
     pub(crate) image_versions: RefCell<ImageVersions>,
 }
 
@@ -401,6 +402,7 @@ impl<P: Platform, L: Link> AppHost<P, L> {
             events: Events::default(),
             link,
             config: Config::default(),
+            terminal_covered: Cell::new(false),
             image_versions: RefCell::new(ImageVersions::default()),
         }
     }
@@ -427,6 +429,10 @@ impl<P: Platform, L: Link> SessionHost for AppHost<P, L> {
     }
     fn config(&self) -> &Config {
         &self.config
+    }
+    fn fetch_on_output(&self) -> bool {
+        let platform = &self.clock.0;
+        !platform.is_mobile() || (platform.shown() && !self.terminal_covered.get())
     }
     fn image_generation(&self, pane: HostPaneId, image: &codec::SerializedImageCell) -> u64 {
         self.image_versions.borrow().generation(pane, image)

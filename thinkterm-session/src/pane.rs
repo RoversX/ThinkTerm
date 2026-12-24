@@ -870,6 +870,7 @@ impl<H: SessionHost> PaneSession<H> {
     /// A covered terminal services outstanding requests; only a paint can
     /// start a fetch for an absent or stale row.
     pub fn check_line_fetches_in(self: &Arc<Self>, range: Range<StableRowIndex>, covered: bool) -> bool {
+        let covered = covered || !self.host.fetch_on_output();
         let mut st = self.state();
         if !crate::decide::render_watchdog_should_run(st.dead) {
             return false;
@@ -909,8 +910,8 @@ impl<H: SessionHost> PaneSession<H> {
             // asking for pictures: the newer push names the current ones, and
             // rows whose pictures are missing keep showing the previous frame.
             let started = me.now();
-            let fetched_pictures = !has_newer;
-            me.apply_render_delta(delta, has_newer).await;
+            let fetched_pictures = !has_newer && me.host.fetch_on_output();
+            me.apply_render_delta(delta, fetched_pictures).await;
             log::debug!(
                 "render push for pane {} applied in {:?} (fetched pictures: {})",
                 me.host_pane_id,
@@ -920,15 +921,12 @@ impl<H: SessionHost> PaneSession<H> {
         }
     }
 
-    /// Apply one push. With `has_newer` set, newer pushes wait behind this
-    /// one and it is applied without fetching pictures; a row it then has
-    /// to leave out is marked dirty unless one of those pushes brings it,
-    /// since the server sent it as a bonus row and nothing else would ever
-    /// fetch it again.
+    /// A skipped picture row must stay dirty unless a later push brings
+    /// it. The server already sent it as a bonus row.
     async fn apply_render_delta(
         self: &Arc<Self>,
         mut delta: GetPaneRenderChangesResponse,
-        has_newer: bool,
+        fetch_images: bool,
     ) {
         let bonus_lines = std::mem::take(&mut delta.bonus_lines);
         let (bonus_lines, left_out) = hydrate_lines(
@@ -936,7 +934,7 @@ impl<H: SessionHost> PaneSession<H> {
             &self.images,
             delta.pane_id,
             bonus_lines,
-            !has_newer,
+            fetch_images,
         )
         .await;
         // A newer push can supersede image rows, and an image-domain change
@@ -1135,17 +1133,16 @@ impl<H: SessionHost> PaneSession<H> {
 
         let mut to_fetch = RangeSet::new();
         log::trace!("dirty as of seq {} -> {:?}", delta.seqno, dirty);
+        // Check again after awaiting image data. Chat may now cover the
+        // terminal, or a pane that was hidden may already be on screen.
+        let fetch_now = self.host.fetch_on_output();
         for r in dirty.iter() {
             for stable_row in r.clone() {
-                // If a line is in the (probable) viewport region,
-                // then we'll likely want to fetch it.
-                // If it is outside that region, remove it from our cache
-                // so that we'll fetch it on demand later.
-                let fetchable = stable_row >= delta.dimensions.physical_top;
+                let fetchable = fetch_now && stable_row >= delta.dimensions.physical_top;
                 let prior = st.lines.pop(&stable_row);
                 let prior_kind = prior.as_ref().map(|e| e.kind());
                 if !fetchable {
-                    // Above the server's viewport: keep what we have, as
+                    // Out of view: keep what we have, as
                     // Stale, and let the paint refetch it when it is next
                     // shown. The entry is already popped, so it goes back
                     // here -- `make_stale` after the pop found nothing and
@@ -1748,6 +1745,7 @@ mod tests {
     }
 
     struct TestHost {
+        hidden: Cell<bool>,
         canonical_images: Cell<bool>,
         image_domain: Cell<usize>,
         clock: TestClock,
@@ -1776,6 +1774,9 @@ mod tests {
         }
         fn config(&self) -> &TestConfig {
             &self.config
+        }
+        fn fetch_on_output(&self) -> bool {
+            !self.hidden.get()
         }
         fn image_request(&self, request: codec::GetImageCell, image_id: Option<u32>) -> Pdu {
             if let Some(image_id) = image_id.filter(|_| self.canonical_images.get()) {
@@ -1963,6 +1964,7 @@ mod tests {
         scrollback_lines: usize,
     ) -> (Arc<TestHost>, Arc<PaneSession<TestHost>>) {
         let host = Arc::new(TestHost {
+            hidden: Cell::new(false),
             canonical_images: Cell::new(false),
             image_domain: Cell::new(1),
             clock: TestClock(Cell::new(0)),
@@ -2023,6 +2025,45 @@ mod tests {
         host.spawner.run_all();
         assert_eq!(session.state().seqno, 2);
         assert!(session.state().lines.len() <= 256);
+    }
+
+    #[test]
+    fn hidden_output_updates_metadata_and_defers_only_missing_content() {
+        let (host, pane) = session(&[(1, "fresh"), (2, "not needed"), (3, "picture row")]);
+        let line = |text| Line::from_text(text, &CellAttributes::default(), 1, None);
+        let mut initial = delta(1, false, false);
+        initial.bonus_lines = vec![(1, line("old"))].into();
+        pane.queue_render_delta(initial);
+        host.spawner.run_all();
+        host.hidden.set(true);
+
+        let mut picture = line("picture");
+        picture.cells_mut()[0].attrs_mut().attach_image(Box::new(ImageCell::new(
+            TextureCoordinate::new_f32(0., 0.),
+            TextureCoordinate::new_f32(1., 1.),
+            Arc::new(ImageData::with_raw_data(vec![1, 2, 3])),
+        )));
+        let mut update = delta(2, false, false);
+        update.title = "new title".into();
+        update.dirty_lines = vec![1..3];
+        update.bonus_lines = vec![(2, line("pushed")), (3, picture)].into();
+        pane.queue_render_delta(update);
+        host.spawner.run_all();
+        assert_eq!(pane.title(), "new title");
+        assert_eq!(pane.current_seqno(), 2);
+        assert!(!pane.check_line_fetches_in(1..4, false));
+        assert!(host.link.asked.borrow().is_empty());
+
+        host.hidden.set(false);
+        let (_, preview) = pane.get_lines(1..4);
+        assert_eq!(preview[0].as_str(), "old");
+        assert_eq!(preview[1].as_str(), "pushed");
+        host.spawner.run_all();
+        assert_eq!(host.link.rows_asked.get(), 2);
+        let (_, current) = pane.get_lines(1..4);
+        assert_eq!(current[0].as_str(), "fresh");
+        assert_eq!(current[1].as_str(), "pushed");
+        assert_eq!(current[2].as_str(), "picture row");
     }
 
     #[test]
