@@ -3297,7 +3297,7 @@ mod tests {
         let mut cut = std::io::Cursor::new(cut.to_vec());
         let request = read_request(&mut cut).unwrap();
         assert!(read_body(&mut cut, request.length).is_err());
-        assert_eq!(unescape("%E6%B1%89%zz+"), "汉%zz ");
+        assert_eq!(unescape("%E2%82%AC%zz+"), "€%zz ");
         // One that says no more, says no path, or never ends.
         let long = [b"GET /ops HTTP/1.1\r\nX: ".to_vec(), vec![b'x'; MAX_HEAD]].concat();
         for bad in [

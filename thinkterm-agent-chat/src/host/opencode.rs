@@ -3358,11 +3358,14 @@ mod tests {
         );
 
         let form = form_ask(&json!({"id": "frm_1", "title": "Questions", "fields": [
-            {"key": "q0", "title": "方式", "description": "用哪种方式修？", "options": [{"label": "改文件"}, {"label": "改检查"}]}
+            {"key": "q0", "title": "Approach", "description": "How should I fix it?", "options": [{"label": "Edit the file"}, {"label": "Edit the check"}]}
         ]}))
         .unwrap();
         assert!(form.choices.is_empty(), "answered in the terminal");
-        assert_eq!(form.body, "用哪种方式修？\n1. 改文件\n2. 改检查");
+        assert_eq!(
+            form.body,
+            "How should I fix it?\n1. Edit the file\n2. Edit the check"
+        );
     }
 
     /// What OpenCode 2.4 tells of one file's change as it asks.
@@ -3672,9 +3675,10 @@ mod tests {
 
     #[test]
     fn the_context_is_split_by_what_fills_it() {
+        // The thinking is two CJK letters, U+601D U+8003: a token each.
         let held = json!([
             {"type": "user", "text": "abcdefgh"},
-            {"type": "assistant", "content": [{"type": "text", "text": "abcd"}, {"type": "reasoning", "text": "思考"}]}
+            {"type": "assistant", "content": [{"type": "text", "text": "abcd"}, {"type": "reasoning", "text": "\u{601d}\u{8003}"}]}
         ]);
         let parts = context_parts(&held, Some(100));
         let of = |kind: PartKind| parts.iter().find(|p| p.kind == kind).map(|p| p.tokens);
