@@ -25,6 +25,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -82,6 +83,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -92,6 +94,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
@@ -115,6 +122,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.ui.text.TextStyle
@@ -124,6 +132,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
@@ -183,8 +192,6 @@ fun TerminalScreen(
     var showTree by remember { mutableStateOf(panelOut) }
     // The lists show this host's Space from now on.
     LaunchedEffect(host.id) { AppSettings.get(context).spaceHost = host.id }
-    /// The right sidebar is a column when wide, a cover on a phone.
-    var showRight by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showHosts by remember { mutableStateOf(false) }
     // A computer's Server Status, from the sidebar's row: a page over the
@@ -203,6 +210,8 @@ fun TerminalScreen(
     // No room for a split's panes side by side: one at a time.
     val configuration = LocalConfiguration.current
     val wide = configuration.screenWidthDp >= 700
+    // The column follows the user between hosts. A drawer belongs to its screen.
+    var showRight by remember(wide) { mutableStateOf(wide && settings.agentsPinned) }
     // A keyboard of the device's own, open (desktop mode, a tablet's case).
     val hardKeyboard = configuration.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY &&
         configuration.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO
@@ -217,8 +226,7 @@ fun TerminalScreen(
     // the drawer.
     val cover = !wide && settings.sidebarCover && configuration.smallestScreenWidthDp < PHONE_WIDTH_DP
     val rightCover = !wide && configuration.smallestScreenWidthDp < PHONE_WIDTH_DP
-    val rightColumn = wide && showRight && model.chatWith == null
-    val roomForBoth = configuration.screenWidthDp.dp >= SIDEBAR_COLUMN + 1.dp + RIGHT_COLUMN + 360.dp
+    val rightColumn = wide && showRight
     // Each edge has its own spring so grabbing one never moves the other.
     val leftSlide = remember { Animatable(if (panelOut && cover) 1f else 0f) }
     val rightSlide = remember { Animatable(0f) }
@@ -247,6 +255,7 @@ fun TerminalScreen(
     LaunchedEffect(wide, showRight, rightTracking) {
         rightSlide.updateBounds(lowerBound = 0f)
         if (wide) {
+            settings.agentsPinned = showRight
             rightSlide.snapTo(0f)
         } else if (rightTracking) {
             rightSlide.trackCover { rightTarget }
@@ -257,7 +266,7 @@ fun TerminalScreen(
         }
     }
     LaunchedEffect(model.chatWith?.pane) {
-        if (model.chatWith != null) showRight = false
+        if (!wide && model.chatWith != null) showRight = false
     }
     // The overview over the terminal's page, and the terminal's way into
     // its card and back out of it.
@@ -294,7 +303,6 @@ fun TerminalScreen(
     }
     val coverProgress = remember { { leftSlide.value } }
     val rightProgress = remember { { rightSlide.value } }
-    val pinned = wide && settings.sidebarPinned && (!rightColumn || roomForBoth)
     // The terminal's scheme follows the phone's side when none is picked.
     val systemDark = isSystemInDarkTheme()
     LaunchedEffect(model, systemDark) { model.appearanceMayHaveChanged() }
@@ -352,7 +360,7 @@ fun TerminalScreen(
         if (model.agentShows == agentShows) return@LaunchedEffect
         agentShows = model.agentShows
         showTree = false
-        showRight = false
+        if (!wide) showRight = false
         showPanes = false
         showHosts = false
         serverHost = null
@@ -483,9 +491,17 @@ fun TerminalScreen(
         }.background(listBackdrop(chrome.dark))) {
             val drawerWidth = minOf(320.dp, maxWidth * 0.84f)
             val drawerPx = with(density) { drawerWidth.toPx() }
-            val canPullEdge = !showTree && !showRight && !showPanes && !overview.shown &&
-                !pageOpen && !leaving && !model.finding && model.selectionMenuAt == null &&
-                model.install == null && (model.chatWith != null || !connectionCovers(model))
+            val roomForBoth = maxWidth >= settings.sidebarWidth.dp + 1.dp + settings.agentsWidth.dp + MIN_TERMINAL
+            val pinned = wide && settings.sidebarPinned && (!rightColumn || roomForBoth)
+            val available = maxWidth - MIN_TERMINAL - (if (pinned) 1.dp else 0.dp)
+            val leftWidth = if (pinned) minOf(settings.sidebarWidth.dp, available - (if (rightColumn) 240.dp else 0.dp)) else 0.dp
+            val agentsSize = if (rightColumn) minOf(settings.agentsWidth.dp, available - leftWidth) else 0.dp
+            val rightWidth = if (rightColumn) agentsSize else minOf(RIGHT_COLUMN, drawerWidth)
+            val fromChat = model.chatWith != null
+            // The chat covers the terminal's Find bar, pane map and overview.
+            val canPullEdge = !showTree && !showRight && !pageOpen && !leaving &&
+                (fromChat || (!showPanes && !overview.shown && !model.finding &&
+                    model.selectionMenuAt == null && model.install == null && !connectionCovers(model)))
             val canPull = cover && canPullEdge
             val gestures = WindowInsets.systemGestures
             val layoutDirection = LocalLayoutDirection.current
@@ -507,15 +523,19 @@ fun TerminalScreen(
                     settings.sidebarPinned = !settings.sidebarPinned
                 } else openCover()
             }
+            val focusManager = LocalFocusManager.current
             fun openRight() {
-                if (!wide) model.onHideKeyboard?.invoke()
+                if (!wide) {
+                    if (model.chatWith != null) focusManager.clearFocus(force = true)
+                    model.onHideKeyboard?.invoke()
+                }
                 showRight = true
             }
+            val toggleRight = { if (showRight) showRight = false else openRight() }
             // Android owns the very edge. In a chat, Back already opens
             // this sidebar, so follow that gesture too. Keep the terminal's
             // system Back destination unchanged.
-            val fromChat = model.chatWith != null
-            val travel = if (fromChat) width / 2f else width
+            val chatTravel = width / 2f
             val pixelsPerDp = density.density
             val textMenus = (LocalActivity.current as? MainActivity)?.textMenus
             PredictiveBackHandler(enabled = canPull && fromChat) { events ->
@@ -533,7 +553,7 @@ fun TerminalScreen(
                     events.collect { event ->
                         val x = event.touchX
                         val first = start ?: x.also { start = it }
-                        coverTarget = (origin + abs(x - first) / travel).coerceIn(0f, 1f)
+                        coverTarget = (origin + abs(x - first) / chatTravel).coerceIn(0f, 1f)
                     }
                     openCover()
                 } finally {
@@ -544,8 +564,13 @@ fun TerminalScreen(
                 opening: Boolean,
                 pass: PointerEventPass = PointerEventPass.Main,
                 right: Boolean = false,
-            ) = Modifier.pointerInput(opening, pass, right, systemLeft, systemRight, width, fromChat, wide) {
-                val distancePerPage = if (!right) travel else if (rightCover) width else drawerPx
+                chat: Boolean = fromChat,
+            ) = Modifier.pointerInput(opening, pass, right, systemLeft, systemRight, width, chat, wide, rightCover, rightWidth) {
+                val distancePerPage = when {
+                    right && !rightCover -> with(density) { rightWidth.toPx() }
+                    chat -> chatTravel
+                    else -> width
+                }
                 val direction = if (right) -1f else 1f
                 fun track(value: Float?) {
                     if (right) {
@@ -553,17 +578,28 @@ fun TerminalScreen(
                     } else coverTarget = value
                 }
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = pass)
-                    // Leave Android's Back edges alone. Only chats extend
-                    // the opening region to the middle of the display.
+                    // A handle drag can hide the text menu in the child's
+                    // Main pass. Give the selection the entire touch.
+                    val openingChatPanel = chat && opening
+                    val downPass = if (openingChatPanel) PointerEventPass.Initial else pass
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = downPass)
+                    if (openingChatPanel && textMenus?.shown == true) return@awaitEachGesture
+                    if (downPass != pass) awaitPointerEvent(pass)
+                    // Leave both system Back edges alone. Measure the chat
+                    // regions against the full transcript width.
                     val end = if (right) size.width.toFloat() else width
                     if (down.position.x < systemLeft || down.position.x >= end - systemRight) return@awaitEachGesture
-                    val edge = if (fromChat) width / 2f else systemLeft + 24.dp.toPx()
-                    if (opening && if (right) down.position.x < end - systemRight - 24.dp.toPx() else down.position.x > edge) return@awaitEachGesture
-                    // A drag while text is selected is the selection's: the
-                    // terminal's, with or without its chip, or a chat's,
-                    // its bar up (`TextMenus`).
-                    if (opening && (if (fromChat) textMenus?.shown == true else model.holdsSelection())) return@awaitEachGesture
+                    if (opening) {
+                        val x = down.position.x
+                        if (right) {
+                            val edge = if (chat && rightCover) end * 0.75f else end - systemRight - 24.dp.toPx()
+                            if (x < edge || leftSlide.value > 0f) return@awaitEachGesture
+                        } else {
+                            val edge = if (chat) chatTravel else systemLeft + 24.dp.toPx()
+                            if (x >= edge || rightSlide.value > 0f) return@awaitEachGesture
+                        }
+                    }
+                    if (opening && !chat && model.holdsSelection()) return@awaitEachGesture
                     val slide = if (right) rightSlide else leftSlide
                     val origin = if (right && wide) (if (opening) 0f else 1f) else slide.value
                     val shown = if (right) showRight else showTree
@@ -575,18 +611,22 @@ fun TerminalScreen(
                     try {
                         while (true) {
                             val event = awaitPointerEvent(pass)
+                            if (openingChatPanel && textMenus?.shown == true) break
                             val change = event.changes.singleOrNull { it.id == down.id } ?: break
                             if (event.changes.size != 1 || change.isConsumed) break
                             val moved = change.position - down.position
                             velocity.addPosition(change.uptimeMillis, change.position)
                             if (!change.pressed) {
-                                // A quick flick may deliver only down and up. A hold
-                                // or a vertical scroll must never turn into one.
+                                // Android can coalesce a whole pull into down and up.
+                                // A full-distance pull of the agent panel still counts
+                                // after the flick window, but never after a long press.
                                 val elapsed = change.uptimeMillis - down.uptimeMillis
-                                val flick = fromChat && elapsed in 1L..149L &&
-                                    (if (opening) moved.x else -moved.x) >= 24.dp.toPx() &&
-                                    abs(moved.x) >= 1.75f * abs(moved.y)
-                                if (dragging || flick) {
+                                val toward = direction * (if (opening) moved.x else -moved.x)
+                                val releasedSwipe = chat && elapsed in 1L until viewConfiguration.longPressTimeoutMillis &&
+                                    abs(moved.x) >= 1.75f * abs(moved.y) &&
+                                    ((elapsed < 150 && toward >= 24.dp.toPx()) ||
+                                        (right && commitCover(toward / pixelsPerDp, 0f)))
+                                if (dragging || releasedSwipe) {
                                     val speed = direction * (if (dragging) velocity.calculateVelocity().x else moved.x * 1000f / elapsed)
                                     val dx = direction * moved.x / pixelsPerDp
                                     val dpSpeed = speed / pixelsPerDp
@@ -625,7 +665,7 @@ fun TerminalScreen(
                             val distance = (origin * distancePerPage + direction * moved.x).coerceAtLeast(0f)
                             val extra = distance - distancePerPage
                             val limit = 24.dp.toPx()
-                            track(if (fromChat && extra > 0f) {
+                            track(if (chat && extra > 0f) {
                                 1f + limit * extra / (limit + extra) / distancePerPage
                             } else minOf(distance / distancePerPage, 1f))
                         }
@@ -648,7 +688,7 @@ fun TerminalScreen(
             val sidebarVisible by remember {
                 derivedStateOf { showTree || leftSlide.value > 0f }
             }
-            val rightVisible by remember { derivedStateOf { showRight || rightSlide.value > 0f } }
+            val rightVisible by remember(wide) { derivedStateOf { showRight || rightSlide.value > 0f } }
             val coveredPage = if (cover && sidebarVisible) rememberLayerBackdrop() else null
             val rightPage = if (rightCover && rightVisible) rememberLayerBackdrop() else null
             val frost = rightPage ?: coveredPage
@@ -691,6 +731,9 @@ fun TerminalScreen(
                 }
             }
             if (rightColumn || (!wide && rightVisible)) {
+                // A row can switch to a terminal before the closing slide
+                // finishes. Keep the same travel if the user grabs it again.
+                val openedFromChat = remember(model) { fromChat }
                 if (!wide && !rightCover) {
                     // A tablet in a narrow window keeps a strip of terminal
                     // visible beside the panel, as the left drawer does.
@@ -702,16 +745,17 @@ fun TerminalScreen(
                     )
                 }
                 val panel = when {
-                    wide -> Modifier.width(RIGHT_COLUMN)
                     rightCover -> Modifier.fillMaxWidth()
-                    else -> Modifier.width(drawerWidth)
+                    else -> Modifier.width(rightWidth)
                 }
                 Box(
                     panel.fillMaxHeight().align(Alignment.TopEnd).zIndex(2.5f)
-                        .then(swipe(opening = false, pass = PointerEventPass.Initial, right = true))
+                        .then(swipe(opening = false, pass = PointerEventPass.Initial, right = true, chat = openedFromChat))
                         .graphicsLayer { alpha = if (wide) 1f else rightSlide.value.coerceIn(0f, 1f) }
                 ) {
-                    RightPanel(model, store, onHost, rightPage, if (wide) null else rightProgress) { showRight = false }
+                    RightPanel(model, store, onHost, rightPage, if (wide) null else rightProgress, openedFromChat) {
+                        showRight = false
+                    }
                     val shielding by remember { derivedStateOf { !showRight || rightTracking || rightSlide.value < 0.99f } }
                     if (!wide && shielding) Box(Modifier.matchParentSize().then(keepsTouches))
                 }
@@ -730,7 +774,7 @@ fun TerminalScreen(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .padding(end = if (rightColumn) RIGHT_COLUMN else 0.dp)
+                    .padding(end = agentsSize)
                     .then(if (frost != null) Modifier.layerBackdrop(frost) else Modifier)
                     .graphicsLayer {
                         // The sidebar over it does not move it.
@@ -753,7 +797,7 @@ fun TerminalScreen(
                 // it is the drawer the screen slides off.
                 Row(Modifier.fillMaxSize()) {
                     if (pinned) {
-                        Box(Modifier.width(SIDEBAR_COLUMN).fillMaxHeight()) {
+                        Box(Modifier.width(leftWidth).fillMaxHeight()) {
                             SidebarPanel(
                                 model = model,
                                 store = store,
@@ -774,6 +818,7 @@ fun TerminalScreen(
                         Modifier
                             .weight(1f)
                             .fillMaxHeight()
+                            .then(if (fromChat) Modifier.clearAndSetSemantics { } else Modifier)
                             .graphicsLayer { alpha = overview.page() }
                             .background(model.background)
                             .windowInsetsPadding(clear)
@@ -790,7 +835,7 @@ fun TerminalScreen(
                                 glass = pageGlass,
                                 wide = wide,
                                 onTree = ::toggleSidebar,
-                                onRight = { if (showRight) showRight = false else openRight() },
+                                onRight = toggleRight,
                             )
 
                             // What the keyboard's slide lets overhang is cut off.
@@ -805,6 +850,14 @@ fun TerminalScreen(
                             ) {
                                 AndroidView(
                                     factory = { TerminalHostView(it, model).also { v -> hostView = v } },
+                                    update = { view ->
+                                        // A hardware keyboard must not find the terminal through a chat.
+                                        if (view.input.isFocusable == fromChat) {
+                                            view.input.isFocusableInTouchMode = !fromChat
+                                            view.input.isFocusable = !fromChat
+                                            if (!fromChat) view.input.requestFocus()
+                                        }
+                                    },
                                     modifier = Modifier
                                         .holdThroughKeyboard(keyboardHold, keyboardNow, keyboardFrom, keyboardTo) { model.panelOpen }
                                         .fillMaxSize()
@@ -892,7 +945,7 @@ fun TerminalScreen(
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .padding(start = if (pinned) SIDEBAR_COLUMN + 1.dp else 0.dp)
+                        .padding(start = if (pinned) leftWidth + 1.dp else 0.dp)
                         .onGloballyPositioned { overview.stagePlaced(it) }
                 ) {
                     OverviewLayer(
@@ -909,15 +962,18 @@ fun TerminalScreen(
                     // Beside the sidebar's column on a wide screen, as the
                     // terminal is; the button shows and hides it, as the
                     // terminal's does.
-                    Box(Modifier.fillMaxSize().padding(start = if (pinned) SIDEBAR_COLUMN + 1.dp else 0.dp)) {
+                    Box(Modifier.fillMaxSize().padding(start = if (pinned) leftWidth + 1.dp else 0.dp)) {
                         ChatPage(
                             model,
-                            sidebarSwipe = if (canPull) swipe(opening = true) else Modifier,
+                            sidebarSwipe = (if (canPull) swipe(opening = true) else Modifier)
+                                .then(if (canPullEdge) swipe(opening = true, right = true) else Modifier),
                             onSidebar = {
-                                model.onHideKeyboard?.invoke()
+                                if (wide) model.onHideKeyboard?.invoke()
                                 toggleSidebar()
                             },
                             onTerminal = { model.closeChat() },
+                            onAgents = if (wide) toggleRight else null,
+                            agentsOpen = rightColumn,
                         )
                     }
                 }
@@ -947,6 +1003,8 @@ fun TerminalScreen(
                     )
                 }
             }
+            if (pinned) ColumnGrip(leftWidth, available - agentsSize, trailing = false) { settings.sidebarWidth = it }
+            if (rightColumn) ColumnGrip(agentsSize, available - leftWidth, trailing = true) { settings.agentsWidth = it }
             // Over the whole display, not the screen that slides off the
             // sidebar: the settings pushed in from the right, the host's
             // editor up from the bottom as a sheet.
@@ -1103,9 +1161,51 @@ private fun Modifier.keysPadding(keyboard: WindowInsets): Modifier = layout { me
     layout(keys.width, height) { keys.place(0, top) }
 }
 
+/// Only the guide moves during the drag. Resize the terminal once on release.
+@Composable
+private fun BoxScope.ColumnGrip(width: Dp, limit: Dp, trailing: Boolean, save: (Int) -> Unit) {
+    val sign = if (trailing) -1f else 1f
+    // offset is layout-relative, but pointer deltas are physical.
+    val dragSign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -sign else sign
+    val anchor = if (trailing) Alignment.CenterEnd else Alignment.CenterStart
+    val low = if (trailing) 240.dp else 220.dp
+    val high = minOf(480.dp, limit).coerceAtLeast(low)
+    val label = tr(if (trailing) "panel.agents" else "sidebar")
+    var drag by remember(width, limit) { mutableStateOf<Dp?>(null) }
+    val ink = MaterialTheme.colorScheme.onSurface
+    Box(
+        Modifier.align(anchor).zIndex(2.8f).offset(x = (width - 13.dp) * sign).width(26.dp).height(96.dp)
+            .semantics {
+                contentDescription = label
+                stateDescription = width.value.toInt().toString()
+                progressBarRangeInfo = ProgressBarRangeInfo(width.value, low.value..high.value)
+                setProgress { requested ->
+                    val next = requested.coerceIn(low.value, high.value).toInt()
+                    if (next != width.value.toInt()) save(next)
+                    next != width.value.toInt()
+                }
+            }
+            .pointerInput(width, high, dragSign) {
+                detectHorizontalDragGestures(
+                    onDragStart = { drag = width },
+                    onDragEnd = { drag?.let { save(it.value.toInt()) }; drag = null },
+                    onDragCancel = { drag = null },
+                ) { change, dx ->
+                    change.consume()
+                    drag = ((drag ?: width) + dx.toDp() * dragSign).coerceIn(low, high)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.offset(x = ((drag ?: width) - width) * sign)
+            .width(4.dp).height(if (drag == null) 36.dp else 88.dp)
+            .background(if (drag == null) ink.copy(alpha = 0.52f) else LeadBlue, CircleShape))
+    }
+}
+
 /// The sidebar's width as a column beside the terminal, as iOS's.
-private val SIDEBAR_COLUMN = 280.dp
-private val RIGHT_COLUMN = 320.dp
+private val MIN_TERMINAL = 360.dp
+private val RIGHT_COLUMN = 300.dp
 
 /// Narrower than this at its narrowest, the device is a phone: its sidebar
 /// may cover the screen (`AppSettings.sidebarCover`). A tablet keeps the
@@ -1537,7 +1637,7 @@ private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean) {
             ClipChoice("search", tr("term.find")) { model.findFromMenu() }
         }
     }
-    if (model.finding) FindBar(model)
+    if (model.finding && model.chatWith == null) FindBar(model)
     model.status?.card?.let { card ->
         TakeOverBanner(model, card, Modifier.align(Alignment.BottomCenter))
     }

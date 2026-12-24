@@ -98,6 +98,9 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
     var skyHaptics by pref("sky.haptics", true)
     /// On a wide screen, whether the sidebar stays beside the terminal.
     var sidebarPinned by pref("sidebar.pinned", true)
+    var agentsPinned by pref("sidebar.agents.pinned", false)
+    var sidebarWidth by pref("sidebar.width", 280)
+    var agentsWidth by pref("sidebar.agents.width", 300)
     /// A tap on an agent in the Agents list, or on a thread one runs in on
     /// Threads, opens its chat (Codex, Pi, OpenCode) rather than its
     /// terminal; off, its chat button still does.

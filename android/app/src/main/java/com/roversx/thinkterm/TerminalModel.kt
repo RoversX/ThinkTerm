@@ -833,6 +833,9 @@ class TerminalModel(
         connect()
     }
 
+    val canSendSnippet: Boolean
+        get() = chatWith == null && listReady() && !reconnecting
+
     /// "idle" is a core that has not dialled yet: a terminal page opened on
     /// it must dial, as iOS's does, not wait on a connection never asked for.
     val isConnected: Boolean

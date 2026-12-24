@@ -27,6 +27,9 @@ struct TerminalScreen: View {
     @State private var wide = false
     @State private var roomForBoth = false
     @AppStorage("sidebar.pinned") private var sidebarPinned = true
+    @AppStorage("sidebar.agents.pinned") private var agentsPinned = false
+    @AppStorage("sidebar.width") private var sidebarWidth = 280
+    @AppStorage("sidebar.agents.width") private var agentsWidth = 300
     @State private var showLog = false
     /// Going back to Threads with a chat over the terminal: the chat
     /// closes once the screen is gone (kept a while by the core, it comes
@@ -83,7 +86,13 @@ struct TerminalScreen: View {
     /// The split of the tab on show is up as a map (`PaneMap`).
     @State private var showPanes = false
     /// A column beside the terminal when wide, a pull from its edge otherwise.
-    @State private var showRight = false
+    @State private var rightDrawer = false
+    private var showRight: Bool {
+        get { wide ? agentsPinned : rightDrawer }
+        nonmutating set {
+            if wide { agentsPinned = newValue } else { rightDrawer = newValue }
+        }
+    }
     @State private var rightMotion = CoverMotion()
     /// Where the live card's picture is while the terminal is on its way
     /// into it; every card's is in `moves`.
@@ -133,9 +142,13 @@ struct TerminalScreen: View {
             // Decided in the pass that lays it out, so the terminal is sized
             // once; the state follows a pass later, for the buttons.
             let wide = geo.size.width >= Self.wideWidth
-            let both = geo.size.width >= Self.bothColumnsWidth
-            let rightColumn = wide && showRight
+            let both = geo.size.width >= CGFloat(sidebarWidth + 1 + agentsWidth) + Self.minimumTerminalWidth
+            let rightColumn = wide && agentsPinned
             let leftColumn = wide && sidebarPinned && (!rightColumn || both)
+            // Constrain the displayed widths, keeping the user's sizes for a wider window.
+            let available = geo.size.width - Self.minimumTerminalWidth - (leftColumn ? 1 : 0)
+            let leftWidth = leftColumn ? min(CGFloat(sidebarWidth), available - (rightColumn ? 240 : 0)) : 0
+            let agentsSize = rightColumn ? min(CGFloat(agentsWidth), available - leftWidth) : 0
             let drawerOpen = showTree && !wide
             let drawerWidth = min(Self.columnWidth + 40, geo.size.width * 0.84)
             let cover = !wide && covers
@@ -145,9 +158,9 @@ struct TerminalScreen: View {
             let pull = fromChat ? chatPull : drawerPull
             let pulling = cover ? coverVisible : pull > 0
             let pulled = !cover && (drawerOpen || pull > 0)
-            let rightVisible = showRight || (!wide && rightMotion.phase != .closed)
-            let rightWidth: CGFloat? = wide ? Self.rightColumnWidth
-                : UIDevice.current.userInterfaceIdiom == .pad ? drawerWidth : nil
+            let rightVisible = rightColumn || (!wide && (rightDrawer || rightMotion.phase != .closed))
+            let rightWidth: CGFloat? = wide ? agentsSize
+                : UIDevice.current.userInterfaceIdiom == .pad ? min(Self.rightColumnWidth, drawerWidth) : nil
             let rightEdge = geo.frame(in: .global).maxX
             let frost = rightVisible && rightWidth == nil ? rightMotion : motion
             let slid: CGFloat = cover ? 0 : (drawerOpen ? drawerWidth : min(pull, drawerWidth))
@@ -163,11 +176,13 @@ struct TerminalScreen: View {
                 }
                 HStack(spacing: 0) {
                     if leftColumn {
-                        sidebar(live: true, locateSelection: model.chatWith != nil).frame(width: Self.columnWidth)
+                        sidebar(live: true, locateSelection: model.chatWith != nil).frame(width: leftWidth)
                         Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1).ignoresSafeArea()
                     }
                     TerminalPage { screen }
                         .environment(\.statusAnimationsVisible, !fromChat)
+                        .accessibilityHidden(fromChat)
+                        .allowsHitTesting(!fromChat)
                         // The whole screen's height, the status bar's band
                         // and the home indicator's included: clipped to its
                         // own frame, the card stopped short of both and the
@@ -192,7 +207,7 @@ struct TerminalScreen: View {
                             radius: scheme == .dark ? 20 : 12
                         )
                 }
-                .padding(.trailing, rightColumn ? Self.rightColumnWidth : 0)
+                .padding(.trailing, agentsSize)
                 .offset(x: slid)
                 // Under the sidebar that covers it: blurred and dimmed as it
                 // comes, frosted through it once it is there. Under a chat,
@@ -207,7 +222,8 @@ struct TerminalScreen: View {
                     // it. Its own state for each chat: a notice count, a
                     // draft.
                     ChatPage(model: model, feed: model.chatFeed, onSidebar: { toggleSidebar() },
-                             fullScreenSidebar: cover, onSwipeIn: pullFromChat)
+                             onAgents: wide ? toggleRight : nil, agentsOpen: rightColumn,
+                             fullScreenSidebar: cover, fullScreenRight: rightWidth == nil, onSwipeIn: pullFromChat)
                         .id(model.chatWith?.pane)
                         .mask {
                             RoundedRectangle(cornerRadius: pulled ? 28 : 0, style: .continuous)
@@ -222,10 +238,11 @@ struct TerminalScreen: View {
                                     .onTapGesture { showTree = false }
                             }
                         }
-                        .padding(.leading, wide && sidebarPinned ? Self.columnWidth + 1 : 0)
+                        .padding(.leading, leftColumn ? leftWidth + 1 : 0)
+                        .padding(.trailing, agentsSize)
                         .offset(x: slid)
                         .modifier(CoverOut(motion: frost, ground: .chromeBackdrop, seeThrough: !solid, dark: scheme == .dark))
-                        .accessibilityHidden(cover && drawerOpen)
+                        .accessibilityHidden((cover && drawerOpen) || (!wide && showRight))
                         // Opened or closed from the sidebar over it, under
                         // it: there, nothing would see it slide.
                         .transition(rightVisible || (cover && (drawerShown || coverVisible)) ? .identity : .move(edge: .trailing))
@@ -251,7 +268,9 @@ struct TerminalScreen: View {
                         if !wide {
                             RightPanelShade(motion: rightMotion, dim: rightWidth != nil) { showRight = false }
                         }
-                        RightPanel(model: model, onHost: onHost, fullScreen: rightWidth == nil) { showRight = false }
+                        RightPanel(model: model, onHost: switchHost, fullScreen: rightWidth == nil, docked: wide, selection: .init(model)) {
+                            showRight = false
+                        }
                             .environment(\.coverMotion, wide ? nil : rightMotion)
                             .frame(width: rightWidth)
                             .allowsHitTesting(showRight && (wide || rightMotion.phase == .open))
@@ -259,8 +278,16 @@ struct TerminalScreen: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .accessibilityHidden(!showRight)
                     .accessibilityAction(.escape) { showRight = false }
-                    .transition(wide ? .offset(x: Self.rightColumnWidth) : .identity)
+                    .transition(wide ? .offset(x: agentsSize) : .identity)
                     .zIndex(21)
+                }
+                if leftColumn {
+                    ColumnGrip(width: leftWidth, limit: available - agentsSize, trailing: false, saved: $sidebarWidth)
+                        .position(x: leftWidth, y: geo.size.height / 2).zIndex(22)
+                }
+                if rightColumn {
+                    ColumnGrip(width: agentsSize, limit: available - leftWidth, trailing: true, saved: $agentsWidth)
+                        .position(x: geo.size.width - agentsSize, y: geo.size.height / 2).zIndex(22)
                 }
             }
             .gesture(CoverPan(motion: motion, acceptsEdge: { point in
@@ -303,7 +330,7 @@ struct TerminalScreen: View {
                     if wide {
                         // Commit a column change once, without resizing the
                         // terminal on every frame of the swipe.
-                        if showRight && drag.startLocation.x > rightEdge - Self.rightColumnWidth && move.width > 60 {
+                        if showRight && drag.startLocation.x > rightEdge - agentsSize + 14 && move.width > 60 {
                             showRight = false
                         } else if !showRight && move.width < -60 && pullsRight(drag.startLocation, right: rightEdge) {
                             openRight()
@@ -312,7 +339,7 @@ struct TerminalScreen: View {
                     }
                     if drawerOpen && !cover && move.width < -60 && drag.startLocation.x > drawerWidth { showTree = false }
                 },
-                including: (wide && !fromChat) || (drawerOpen && !cover) ? .all : .subviews
+                including: (wide && (!fromChat || showRight)) || (drawerOpen && !cover) ? .all : .subviews
             )
             .animation(cover ? nil : Self.slide, value: showTree)
             .animation(Self.slide, value: sidebarPinned)
@@ -320,9 +347,9 @@ struct TerminalScreen: View {
             .onChange(of: model.chatWith?.pane) { _, _ in
                 chatPull = 0
                 if coverMotion.phase == .dragging { coverMotion.settle(open: drawerOpen) }
-                if fromChat && rightVisible {
+                if !wide && rightVisible {
                     showRight = false
-                    if !wide { rightMotion.settle(open: false) }
+                    rightMotion.settle(open: false)
                 }
             }
             .onChange(of: geo.size.width, initial: true) { _, width in
@@ -336,7 +363,7 @@ struct TerminalScreen: View {
             .onChange(of: phase) { _, phase in
                 if phase == .background {
                     coverMotion.reset(open: cover && drawerOpen, chat: fromChat)
-                    rightMotion.reset(open: !wide && showRight, chat: false)
+                    rightMotion.reset(open: !wide && showRight, chat: fromChat && rightWidth == nil)
                 }
             }
             .onChange(of: drawerOpen) { _, open in
@@ -360,13 +387,14 @@ struct TerminalScreen: View {
                 // No room for a split's panes side by side: one at a time.
                 model.setOnePane(!wide)
                 coverMotion.reset(open: cover && drawerOpen, chat: fromChat)
-                rightMotion.reset(open: !wide && showRight, chat: false)
+                rightMotion.reset(open: !wide && showRight, chat: fromChat && rightWidth == nil)
                 model.holdUnderCover((cover && drawerOpen) || (!wide && showRight))
             }
             .onChange(of: wide) { _, wide in
                 self.wide = wide
+                rightDrawer = false
                 chatPull = 0
-                rightMotion.reset(open: !wide && showRight, chat: false)
+                rightMotion.reset(open: !wide && showRight, chat: fromChat && rightWidth == nil)
                 if showRight && !wide { dropKeyboard() }
                 if wide { showTree = false }
                 model.edgePullsDrawer = !wide && !showTree
@@ -379,7 +407,7 @@ struct TerminalScreen: View {
                 model.setSidebarOpen(open)
             }
             .onChange(of: showRight) { _, open in
-                if !wide { rightMotion.settle(open: open) }
+                if !wide { rightMotion.settle(open: open, chat: fromChat && rightWidth == nil) }
             }
         }
         // Only a sliding drawer exposes the sidebar's ground beside the page.
@@ -426,9 +454,9 @@ struct TerminalScreen: View {
     private static let slide = Animation.spring(response: 0.34, dampingFraction: 0.88)
     private static let coverSettles: TimeInterval = 0.6
     private static let columnWidth: CGFloat = 280
-    private static let rightColumnWidth: CGFloat = 320
+    private static let rightColumnWidth: CGFloat = 300
     /// Leave at least a phone's width for the terminal between two columns.
-    private static let bothColumnsWidth = columnWidth + 1 + rightColumnWidth + 360
+    private static let minimumTerminalWidth: CGFloat = 360
     private static let barHeight: CGFloat = 54
     /// How far in from an end of the tab strip its tabs fade.
     private static let stripFade: CGFloat = 28
@@ -469,7 +497,22 @@ struct TerminalScreen: View {
         return edgeDrag.pulls
     }
 
-    private func pullFromChat(_ swipe: ChatSidebarSwipe) {
+    private func pullFromChat(_ side: HorizontalEdge, _ swipe: ChatSidebarSwipe) {
+        if side == .trailing {
+            guard canOpenRight, !showRight else { return }
+            switch swipe {
+            case .moved(let distance):
+                if !wide { rightMotion.drag(distance, chat: UIDevice.current.userInterfaceIdiom == .phone) }
+            case .ended(let open, let velocity):
+                if wide {
+                    if open { openRight() }
+                } else {
+                    finishRight(open, velocity)
+                }
+            }
+            return
+        }
+        guard wide || (!showRight && rightMotion.phase == .closed) else { return }
         switch swipe {
         case .moved(let distance):
             guard !wide && !drawerOpen else { return }
@@ -502,7 +545,13 @@ struct TerminalScreen: View {
     /// The sidebar, opened (a drawer) or brought back (a column).
     private func showSidebar() {
         moves.waiting = false
-        if wide { sidebarPinned = true } else { dropKeyboard(); showTree = true }
+        if wide {
+            if !roomForBoth { showRight = false }
+            sidebarPinned = true
+        } else {
+            dropKeyboard()
+            showTree = true
+        }
     }
 
     /// A drawer covers the terminal and takes its keyboard down; a column
@@ -521,18 +570,19 @@ struct TerminalScreen: View {
     }
 
     private var canOpenRight: Bool {
-        model.chatWith == nil && !drawerOpen && coverMotion.phase == .closed && !overviewOpen
+        !drawerOpen && chatPull == 0 && coverMotion.phase == .closed && (model.chatWith != nil || !overviewOpen)
     }
 
     /// The right edge of the terminal lies inside the safe area in landscape.
     private func pullsRight(_ point: CGPoint, right: CGFloat) -> Bool {
-        canOpenRight && point.x > right - Self.edgeWidth && terminalSpan.contains(point.y)
+        model.chatWith == nil && canOpenRight && point.x > right - Self.edgeWidth && terminalSpan.contains(point.y)
             && model.inputView?.holdsSelection != true
     }
 
     private func finishRight(_ open: Bool, _ velocity: CGFloat) {
         let show = open && canOpenRight
-        rightMotion.settle(open: show, velocity: velocity)
+        rightMotion.settle(open: show, chat: model.chatWith != nil && UIDevice.current.userInterfaceIdiom == .phone,
+                           velocity: velocity)
         if show {
             if !showRight { openRight() }
         } else {
@@ -545,6 +595,10 @@ struct TerminalScreen: View {
         moves.waiting = false
         if !wide { dropKeyboard() }
         showRight = true
+    }
+
+    private func toggleRight() {
+        if showRight { showRight = false } else { openRight() }
     }
 
     /// Whoever has the keyboard gives it up: the terminal, or a chat's
@@ -579,6 +633,16 @@ struct TerminalScreen: View {
         if let openHosts { openHosts(model.host?.id) } else { showHosts = true }
     }
 
+    /// Either panel can replace this host's screen. End its chat on
+    /// departure, leaving the connection and the destination's chat alone.
+    private var switchHost: ((UUID, Bool) -> Void)? {
+        guard let onHost else { return nil }
+        return { id, keepPanel in
+            leavingToThreads = model.chatWith != nil
+            onHost(id, keepPanel)
+        }
+    }
+
     private func sidebar(live: Bool, locateSelection: Bool, cover: Bool = false) -> some View {
         SidebarPanel(
             model: model,
@@ -596,14 +660,7 @@ struct TerminalScreen: View {
                 serverStatus = ServerStatusRoute(id: id, name: name)
             },
             onLeave: { leave() },
-            // Another host's terminal in this one's place: this one's chat
-            // ends with its screen, as on the way back to Threads.
-            onHost: onHost.map { go -> (UUID, Bool) -> Void in
-                { id, keepPanel in
-                    leavingToThreads = model.chatWith != nil
-                    go(id, keepPanel)
-                }
-            },
+            onHost: switchHost,
             overviewOn: overviewOpen,
             drawerOpen: locateSelection,
             live: live,
@@ -617,7 +674,12 @@ struct TerminalScreen: View {
     /// terminal's own background.
     private var screen: some View {
         VStack(spacing: 0) {
-            topBar
+            // While a chat is on top only its toolbar should be reachable.
+            if model.chatWith == nil {
+                topBar
+            } else {
+                Color.clear.frame(height: Self.barHeight + max(0, topRoom.top))
+            }
             content
         }
         .barRoom(.top, height: Self.barHeight, $topRoom)
@@ -716,9 +778,7 @@ struct TerminalScreen: View {
             } else {
                 tabStrip.frame(maxWidth: .infinity, alignment: .leading)
                 if wide { splitButton }
-                Button {
-                    if showRight { showRight = false } else { openRight() }
-                } label: { barIcon("sidebar.right") }
+                Button(action: toggleRight) { barIcon("sidebar.right") }
                     .buttonStyle(.plain)
                     .glassCircle()
                     .accessibilityLabel(tr("panel.right"))
@@ -929,7 +989,7 @@ struct TerminalScreen: View {
             // the sidebars and the map, as a tap on one of their rows puts
             // them away, the sheets over it, and the overview.
             showTree = false
-            showRight = false
+            if !wide { showRight = false }
             showPanes = false
             showSettings = false
             showHosts = false
@@ -1952,6 +2012,38 @@ private struct TerminalPage<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View { content() }
+}
+
+/// Move only the guide during a drag. Resize the remote terminal once on release.
+private struct ColumnGrip: View {
+    let width: CGFloat
+    let limit: CGFloat
+    let trailing: Bool
+    @Binding var saved: Int
+    @GestureState private var drag: CGFloat?
+
+    private func bounded(_ value: CGFloat) -> CGFloat {
+        min(limit, 480, max(trailing ? 240 : 220, value))
+    }
+
+    var body: some View {
+        let sign: CGFloat = trailing ? -1 : 1
+        let offset = (bounded(width + sign * (drag ?? 0)) - width) * sign
+        Capsule()
+            .fill(drag == nil ? Color.secondary.opacity(0.52) : Color.accentColor)
+            .frame(width: 4, height: drag == nil ? 36 : 88)
+            .offset(x: offset)
+            .frame(width: 26, height: 96)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                .updating($drag) { value, state, _ in state = value.translation.width }
+                .onEnded { value in saved = Int(bounded(width + sign * value.translation.width).rounded(.down)) })
+            .accessibilityLabel(tr(trailing ? "panel.agents" : "sidebar"))
+            .accessibilityValue(String(Int(width)))
+            .accessibilityAdjustableAction { direction in
+                saved = Int(bounded(width + (direction == .increment ? 20 : -20)))
+            }
+    }
 }
 
 /// What a menu is about, for the sheet.

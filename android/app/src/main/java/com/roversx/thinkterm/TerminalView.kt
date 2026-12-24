@@ -109,9 +109,9 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
         // The App asks for focus after a press, a finished rename and
         // every answered request; on a phone that must not raise the
         // keyboard (a tap does that itself), only keep it where it is.
-        model.onFocusRequested = { if (input.keyboardShown()) input.requestFocus() }
+        model.onFocusRequested = { if (model.chatWith == null && input.keyboardShown()) input.requestFocus() }
         model.onHideKeyboard = { input.hideKeyboard() }
-        model.onShowKeyboard = { input.focusAndShowKeyboard() }
+        model.onShowKeyboard = { if (model.chatWith == null) input.focusAndShowKeyboard() }
         input.takeCalls()
     }
 
@@ -152,7 +152,7 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
             if (gen == 0uL) Log.w("thinkterm", "shell: the core could not take the surface")
             // Keys go to the terminal from the start; the keyboard waits
             // for a tap.
-            input.requestFocus()
+            if (model.chatWith == null) input.requestFocus()
         } else if (lastSize != Triple(width, height, density)) {
             lastSize = Triple(width, height, density)
             model.core.resize(model.generation, width.toUInt(), height.toUInt(), density)
@@ -935,6 +935,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
     // MARK: hardware keys (and `adb shell input text`)
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (model.chatWith != null) return false
         val ctrl = event.isCtrlPressed
         val alt = event.isAltPressed
         val shift = event.isShiftPressed
@@ -1050,6 +1051,7 @@ class TerminalInputView(context: Context, private val model: TerminalModel) : Vi
 
     /// What the keyboard sends, marked as its own while it goes.
     private inline fun fromIme(send: () -> Unit) {
+        if (model.chatWith != null) return
         imeSending = true
         try {
             send()

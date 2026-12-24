@@ -152,6 +152,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private var connectionBefore: UInt64 = 0
     private var lastThreadKey: String? { host.map { "thread.last." + $0.id.uuidString } }
 
+    var canSendSnippet: Bool { chatWith == nil && listReady && !reconnecting }
+
     var isConnected: Bool {
         !connection.isEmpty && !connection.hasPrefix("disconnected") && !connection.hasPrefix("failed") && !connection.hasPrefix("idle")
     }

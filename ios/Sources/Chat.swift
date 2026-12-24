@@ -487,20 +487,30 @@ final class ChatGestureState: NSObject, @unchecked Sendable {
     @MainActor private weak var selectedItem: UITextView?
     let selectionBegan = PassthroughSubject<Void, Never>()
 
-    @MainActor func stopTranscriptScroll() {
+    @MainActor private var transcriptScroll: UIScrollView? {
         var ancestor = transcriptContent?.superview
         while let view = ancestor {
-            if let scroll = view as? UIScrollView {
-                scroll.stopScrollingAndZooming()
-                return
-            }
+            if let scroll = view as? UIScrollView { return scroll }
             ancestor = view.superview
         }
+        return nil
+    }
+
+    @MainActor func stopTranscriptScroll() {
+        transcriptScroll?.stopScrollingAndZooming()
     }
 
     @MainActor var selecting: Bool {
-        guard let item = selectedItem else { return false }
-        return item.window != nil && item.isFirstResponder && item.selectedRange.length > 0
+        // SwiftUI Text has its own text input. A selection handle can be
+        // outside that input, so the touch's ancestors alone aren't enough.
+        guard let scroll = transcriptScroll, scroll.window != nil else { return false }
+        func hasSelection(_ view: UIView) -> Bool {
+            if view.isFirstResponder, let input = view as? UITextInput {
+                return input.selectedTextRange?.isEmpty == false
+            }
+            return view.subviews.contains(where: hasSelection)
+        }
+        return hasSelection(scroll)
     }
 
     @MainActor func selectionChanged(in item: UITextView) {
@@ -713,8 +723,8 @@ private struct ChatRowSlot<Content: View>: View {
 }
 
 /// The chat with the agent of a pane, over that pane's terminal: what it
-/// said and did, what it asks, and a field to say something. Going back --
-/// the button, or a swipe in from the left edge -- is going to its terminal.
+/// said and did, what it asks, and a field to say something. A swipe in
+/// from either side brings out the same sidebar as over the terminal.
 ///
 /// It watches the chat's own state (`feed`), not the whole model, which
 /// changes with every refresh of the terminal under it: the page is drawn
@@ -726,9 +736,12 @@ struct ChatPage: View {
     /// The sidebar, out over the chat as over the terminal (or, beside it,
     /// shown and hidden): the chat is the thread's view as its terminal is.
     var onSidebar: () -> Void = {}
-    /// The full-screen sidebar can be pulled from the left half of the transcript.
+    var onAgents: (() -> Void)?
+    var agentsOpen = false
+    /// Full-screen panels start in the left half or the right quarter of the transcript.
     var fullScreenSidebar = false
-    var onSwipeIn: (ChatSidebarSwipe) -> Void = { _ in }
+    var fullScreenRight = false
+    var onSwipeIn: (HorizontalEdge, ChatSidebarSwipe) -> Void = { _, _ in }
     @State private var notice: ChatNotice?
     @State private var noticeSeen: Int64 = 0
     /// An edge position follows the latest reply as its height changes.
@@ -1015,7 +1028,8 @@ struct ChatPage: View {
             scrollPhase(phase, geometry: context.geometry)
         }
         .contentShape(Rectangle())
-        .gesture(ChatSidebarPan(chatGestures: chatGestures, leftHalf: fullScreenSidebar, sidebar: onSwipeIn))
+        .gesture(ChatSidebarPan(chatGestures: chatGestures, leftHalf: fullScreenSidebar,
+                                rightQuarter: fullScreenRight, sidebar: onSwipeIn))
         .environment(\.chatGestures, chatGestures)
         .onReceive(chatGestures.selectionBegan) { readHere() }
         .scrollDismissesKeyboard(.interactively)
@@ -1237,6 +1251,20 @@ struct ChatPage: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(tr("chat.terminal"))
+            if let onAgents {
+                Button(action: onAgents) {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(agentsOpen ? Color.accentColor : Color.primary)
+                        .frame(width: 40, height: 40)
+                        .glassBackground(in: .circle, interactive: true, lifted: true)
+                        .frame(width: 46, height: 46)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tr("panel.agents"))
+                .accessibilityAddTraits(agentsOpen ? .isSelected : [])
+            }
         }
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
@@ -3002,8 +3030,8 @@ private struct ChatEdgePull {
         last = time
     }
 
-    static func scrolling(right: CGFloat, vertical: CGFloat) -> Bool {
-        abs(vertical) > 10 && abs(vertical) > right
+    static func scrolling(inward: CGFloat, vertical: CGFloat) -> Bool {
+        abs(vertical) > 10 && abs(vertical) > inward
     }
 
     mutating func releaseVelocity(at x: CGFloat, time: TimeInterval) -> CGFloat {
@@ -3019,6 +3047,9 @@ private struct ChatEdgePull {
 /// A held touch belongs to text selection for the rest of that touch.
 private final class ChatSidebarRecognizer: UIGestureRecognizer {
     var leftHalf = false
+    var rightQuarter = false
+    private(set) var side: HorizontalEdge = .leading
+    private var direction: CGFloat { side == .trailing ? -1 : 1 }
     private var edge = ChatEdgePull(at: 0)
     var pull: CGFloat { edge.distance }
     private(set) var opensSidebar = false
@@ -3033,8 +3064,14 @@ private final class ChatSidebarRecognizer: UIGestureRecognizer {
             return
         }
         guard let view else { state = .failed; return }
-        let limit = leftHalf ? view.bounds.midX : view.bounds.minX + 28
-        guard touch.location(in: view).x < limit else {
+        // Lock the side at touch-down. Crossing the middle or reversing
+        // a pull can only move the panel that started it.
+        let x = touch.location(in: view).x
+        if x < (leftHalf ? view.bounds.midX : view.bounds.minX + 28) {
+            side = .leading
+        } else if x >= view.bounds.maxX - (rightQuarter ? view.bounds.width / 4 : 28) {
+            side = .trailing
+        } else {
             state = .failed
             return
         }
@@ -3049,30 +3086,30 @@ private final class ChatSidebarRecognizer: UIGestureRecognizer {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let touch = touches.first else { return }
         let here = touch.location(in: view?.window)
-        let right = here.x - start.x
+        let inward = direction * (here.x - start.x)
         let vertical = abs(here.y - start.y)
         // An early sideways movement can turn into a transcript scroll.
         // The scroll view recognises it simultaneously, so let it continue.
-        if ChatEdgePull.scrolling(right: right, vertical: vertical) {
+        if ChatEdgePull.scrolling(inward: inward, vertical: vertical) {
             state = state == .possible ? .failed : .cancelled
             return
         }
-        edge.move(to: max(0, right), at: touch.timestamp)
+        edge.move(to: max(0, inward), at: touch.timestamp)
         if state == .possible {
             if !moving && touch.timestamp - beganAt >= 0.35 {
                 state = .failed
                 return
             }
-            if right < -8 {
+            if inward < -8 {
                 state = .failed
                 return
             }
             // Only a stationary press times out. Once moving, a slow drag
             // can take as long as it needs to open the sidebar.
-            if right >= 6 { moving = true }
+            if inward >= 6 { moving = true }
             // Start tracking early. The distance to open is decided on
             // release, so the page follows a thumb that stops or reverses.
-            if right >= 8 && right >= 1.75 * vertical {
+            if inward >= 8 && inward >= 1.75 * vertical {
                 state = .began
             }
         } else if state == .began || state == .changed {
@@ -3086,18 +3123,19 @@ private final class ChatSidebarRecognizer: UIGestureRecognizer {
             return
         }
         let end = touch.location(in: view?.window)
-        let right = end.x - start.x
+        let inward = direction * (end.x - start.x)
         let vertical = abs(end.y - start.y)
         if state == .possible {
             // A short flick can end before a qualifying move was delivered.
-            guard leftHalf, touch.timestamp - beganAt < 0.15, right >= 24, right >= 1.75 * vertical else {
+            guard (side == .trailing ? rightQuarter : leftHalf), touch.timestamp - beganAt < 0.15,
+                  inward >= 24, inward >= 1.75 * vertical else {
                 state = .failed
                 return
             }
         }
-        releaseVelocity = edge.releaseVelocity(at: right, time: touch.timestamp)
-        opensSidebar = !ChatEdgePull.scrolling(right: right, vertical: vertical)
-            && CoverMotion.commits(right, velocity: releaseVelocity)
+        releaseVelocity = edge.releaseVelocity(at: inward, time: touch.timestamp)
+        opensSidebar = !ChatEdgePull.scrolling(inward: inward, vertical: vertical)
+            && CoverMotion.commits(inward, velocity: releaseVelocity)
         state = state == .possible && !opensSidebar ? .failed : .ended
     }
 
@@ -3111,7 +3149,8 @@ private final class ChatSidebarRecognizer: UIGestureRecognizer {
 private struct ChatSidebarPan: UIGestureRecognizerRepresentable {
     let chatGestures: ChatGestureState
     let leftHalf: Bool
-    let sidebar: (ChatSidebarSwipe) -> Void
+    let rightQuarter: Bool
+    let sidebar: (HorizontalEdge, ChatSidebarSwipe) -> Void
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
         Coordinator(chatGestures: chatGestures)
@@ -3120,6 +3159,7 @@ private struct ChatSidebarPan: UIGestureRecognizerRepresentable {
     func makeUIGestureRecognizer(context: Context) -> ChatSidebarRecognizer {
         let pan = ChatSidebarRecognizer()
         pan.leftHalf = leftHalf
+        pan.rightQuarter = rightQuarter
         pan.delegate = context.coordinator
         pan.cancelsTouchesInView = false
         pan.delaysTouchesEnded = false
@@ -3128,13 +3168,15 @@ private struct ChatSidebarPan: UIGestureRecognizerRepresentable {
 
     func updateUIGestureRecognizer(_ pan: ChatSidebarRecognizer, context: Context) {
         pan.leftHalf = leftHalf
+        pan.rightQuarter = rightQuarter
     }
 
     func handleUIGestureRecognizerAction(_ pan: ChatSidebarRecognizer, context: Context) {
         switch pan.state {
-        case .began, .changed: sidebar(.moved(pan.pull))
-        case .ended: sidebar(.ended(open: pan.opensSidebar, velocity: pan.releaseVelocity))
-        case .cancelled: sidebar(.ended(open: false, velocity: 0))
+        case .began, .changed: sidebar(pan.side, .moved(pan.pull))
+        case .ended where !chatGestures.selecting:
+            sidebar(pan.side, .ended(open: pan.opensSidebar, velocity: pan.releaseVelocity))
+        case .ended, .cancelled: sidebar(pan.side, .ended(open: false, velocity: 0))
         default: break
         }
     }

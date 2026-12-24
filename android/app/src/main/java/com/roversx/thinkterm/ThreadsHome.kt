@@ -75,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -147,80 +148,69 @@ fun HomeRow(
     /// Unfolded (true), folded (false), or nothing to fold (null).
     chevron: Boolean? = null,
     trailing: (@Composable () -> Unit)? = null,
-    /// More under the subtitle, in the text's column: an agent's progress
-    /// and sub-tasks. The row then grows down from its first line, which
-    /// keeps the lead and the end in line with it.
+    /// An agent's summary, progress and sub-tasks under the machine name.
     below: (@Composable () -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     /// More for the row's own node, after its click: what a screen reader
     /// can do with it besides.
     rowModifier: Modifier = Modifier,
+    /// The agent column uses tighter text and gaps with the same tap height.
+    compact: Boolean = false,
+    titleColor: Color? = null,
     onClick: () -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.onSurface
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val rowGlass = LocalRowGlass.current
-    // With something below, each piece is centred on the first line's
-    // height rather than on the whole row's.
-    val line = if (below != null) Modifier.heightIn(min = 44.dp) else Modifier
-    val grows = below != null
+    val detailed = below != null
+    val pill = when {
+        !selected -> Modifier
+        rowGlass != null -> Modifier.glass(rowGlass, MaterialTheme.colorScheme.surface.luminance() < 0.5f, CircleShape)
+        else -> Modifier
+            .background(primary.copy(alpha = 0.13f), CircleShape)
+            .border(1.dp, primary.copy(alpha = 0.1f), CircleShape)
+    }
+    // Let the text set its own height inside the row's tap target.
     Row(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            // The row on show: the desktop's pill, in glass where the list
-            // has a layer behind it. Drawn, not clipped to: a thread's cards
-            // cast their shadows past the row's edges.
-            .then(
-                when {
-                    !selected -> Modifier
-                    rowGlass != null -> Modifier.glass(rowGlass, MaterialTheme.colorScheme.surface.luminance() < 0.5f, CircleShape)
-                    else -> Modifier
-                        .background(primary.copy(alpha = 0.13f), CircleShape)
-                        .border(1.dp, primary.copy(alpha = 0.1f), CircleShape)
-                }
-            )
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .then(rowModifier)
-            .padding(start = (12 + depth * 18).dp, end = 10.dp),
-        verticalAlignment = if (grows) Alignment.Top else Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxWidth().heightIn(min = 44.dp).then(pill)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick).then(rowModifier)
+            .padding(start = ((if (compact) 8 else 12) + depth * 18).dp, end = if (compact) 2.dp else 10.dp),
+        verticalAlignment = if (detailed) Alignment.Top else Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
     ) {
         when {
-            lead != null -> FirstLine(grows) { lead() }
-            icon != null -> Box(line.width(24.dp), contentAlignment = Alignment.Center) {
+            lead != null && detailed -> Box(Modifier.height(44.dp), contentAlignment = Alignment.Center) { lead() }
+            lead != null -> lead()
+            icon != null -> Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {
                 DesktopIcon(icon, tint = secondary)
             }
         }
-        Column(Modifier.weight(1f)) {
-            Column(line, verticalArrangement = Arrangement.Center) {
+        Column(
+            Modifier.weight(1f).padding(vertical = if (!detailed) 0.dp else if (compact) 4.dp else 5.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) (-1.5).dp else 1.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(if (compact) (-3).dp else 0.dp)) {
                 Text(
                     title,
-                    fontSize = 16.sp,
+                    fontSize = if (compact) 15.sp else 16.sp,
+                    lineHeight = if (compact) 18.sp else TextUnit.Unspecified,
                     fontWeight = if (bold || lead != null) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (dim) secondary else primary,
+                    color = titleColor ?: if (dim) secondary else primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (subtitle != null) {
-                    Text(subtitle, fontSize = 13.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(subtitle, fontSize = if (compact) 12.sp else 13.sp,
+                        lineHeight = if (compact) 15.sp else TextUnit.Unspecified,
+                        color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (below != null) below()
         }
-        if (trailing != null) FirstLine(grows) {
-            CompositionLocalProvider(LocalContentColor provides secondary) { trailing() }
-        }
-        if (mark != null) FirstLine(grows) { Box(Modifier.padding(end = 4.dp)) { mark() } }
-        if (chevron != null) FirstLine(grows) {
+        if (trailing != null) CompositionLocalProvider(LocalContentColor provides secondary) { trailing() }
+        if (mark != null) Box(Modifier.padding(end = 4.dp)) { mark() }
+        if (chevron != null) {
             DesktopIcon("chevron-right", size = 14.dp, tint = secondary, modifier = Modifier.rotate(if (chevron) 90f else 0f))
         }
     }
-}
-
-/// `content` centred on a row's first line when the row grows below it
-/// (`HomeRow`'s `below`); left as it is otherwise.
-@Composable
-private fun FirstLine(grows: Boolean, content: @Composable () -> Unit) {
-    if (grows) Box(Modifier.heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) { content() } else content()
 }

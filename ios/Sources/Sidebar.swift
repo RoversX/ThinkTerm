@@ -97,7 +97,10 @@ struct SidebarRow: View {
     /// A thread's mark, at the row's end.
     var mark: AnyView?
     var title: String
+    var titleColor: Color?
     var subtitle: String?
+    /// Tighter text and gaps in the agent column. Keep the row's tap height.
+    var compact: Bool
     var depth = 0
     var bold = false
     var dim = false
@@ -105,22 +108,22 @@ struct SidebarRow: View {
     /// Unfolded (true), folded (false), or nothing to fold (nil).
     var chevron: Bool?
     var trailing: AnyView?
-    /// More under the subtitle, in the text's column: an agent's progress
-    /// and sub-tasks. The row then grows down from its first line, which
-    /// keeps the lead and the end in line with it.
+    /// An agent's summary, progress and sub-tasks under the machine name.
     var below: AnyView?
     var action: () -> Void
 
     init(
         icon: String? = nil, lead: AnyView? = nil, mark: AnyView? = nil, title: String, subtitle: String? = nil,
-        depth: Int = 0, bold: Bool = false, dim: Bool = false, selected: Bool = false,
+        compact: Bool = false, titleColor: Color? = nil, depth: Int = 0, bold: Bool = false, dim: Bool = false, selected: Bool = false,
         chevron: Bool? = nil, trailing: AnyView? = nil, below: AnyView? = nil, action: @escaping () -> Void
     ) {
         self.icon = icon
         self.lead = lead
         self.mark = mark
         self.title = title
+        self.titleColor = titleColor
         self.subtitle = subtitle
+        self.compact = compact
         self.depth = depth
         self.bold = bold
         self.dim = dim
@@ -132,10 +135,9 @@ struct SidebarRow: View {
     }
 
     var body: some View {
-        // With something below, each piece is centred on the first line's
-        // height rather than on the whole row's.
-        let line: CGFloat? = below == nil ? nil : 44
-        HStack(alignment: below == nil ? .center : .top, spacing: 12) {
+        // The tap target belongs to the whole row. Let the text set its own height.
+        let detailed = below != nil
+        HStack(alignment: detailed ? .top : .center, spacing: compact ? 8 : 12) {
             Group {
                 if let lead {
                     lead
@@ -144,34 +146,33 @@ struct SidebarRow: View {
                 }
             }
             // A thread's cards keep the room the core says a row keeps.
-            .frame(width: lead == nil ? 24 : nil)
-            .frame(minHeight: line)
-            VStack(alignment: .leading, spacing: 1) {
-                VStack(alignment: .leading, spacing: 1) {
+            .frame(width: lead == nil ? 24 : nil, height: detailed ? 44 : nil)
+            VStack(alignment: .leading, spacing: compact ? -2 : 1) {
+                VStack(alignment: .leading, spacing: compact ? -3.5 : 1) {
                     Text(title)
-                        .font(.body.weight(bold || lead != nil ? .semibold : .regular))
-                        .foregroundColor(dim ? .secondary : .primary)
+                        .font((compact ? Font.subheadline : .body).weight(bold || lead != nil ? .semibold : .regular))
+                        .foregroundColor(titleColor ?? (dim ? Color.secondary : Color.primary))
                         .lineLimit(1)
                     if let subtitle {
-                        Text(subtitle).font(.footnote).foregroundColor(.secondary).lineLimit(1)
+                        Text(subtitle).font(compact ? .caption : .footnote).foregroundColor(.secondary).lineLimit(1)
                     }
                 }
-                .frame(minHeight: line)
                 if let below { below }
             }
-            Spacer(minLength: 0)
-            if let trailing { trailing.frame(minHeight: line) }
+            .padding(.vertical, detailed ? (compact ? 4 : 5) : 0)
+            .frame(maxWidth: compact || detailed ? .infinity : nil, alignment: .leading)
+            if !compact && !detailed { Spacer(minLength: 0) }
+            if let trailing { trailing }
             // A thread's mark ends its row, as on the desktop.
-            if let mark { mark.padding(.trailing, 4).frame(minHeight: line) }
+            if let mark { mark.padding(.trailing, 4) }
             if let chevron {
                 DesktopIcon(name: "chevron-right", size: 14)
                     .foregroundColor(.secondary)
                     .rotationEffect(.degrees(chevron ? 90 : 0))
-                    .frame(minHeight: line)
             }
         }
-        .padding(.leading, 12 + CGFloat(depth) * 18)
-        .padding(.trailing, 10)
+        .padding(.leading, (compact ? 8 : 12) + CGFloat(depth) * 18)
+        .padding(.trailing, compact ? 2 : 10)
         .frame(minHeight: 44)
         .selectedPill(selected)
         .contentShape(Rectangle())

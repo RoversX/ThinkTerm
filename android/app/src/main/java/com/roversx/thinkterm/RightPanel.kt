@@ -36,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -47,6 +48,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
@@ -54,8 +56,8 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
-/// One list of the connected hosts' agents. Snippets still go to the
-/// terminal that opened the panel.
+/// One list of the connected hosts' agents. Only a visible terminal
+/// offers snippets: its focused pane can differ from the chat's pane.
 @Composable
 fun RightPanel(
     model: TerminalModel,
@@ -63,6 +65,7 @@ fun RightPanel(
     onHost: (Host, Boolean) -> Unit,
     coveredPage: Backdrop?,
     progress: (() -> Float)?,
+    openedFromChat: Boolean,
     done: () -> Unit,
 ) {
     val dark = LocalChrome.current.dark
@@ -70,7 +73,8 @@ fun RightPanel(
     val cover = coveredPage != null
     val opacity = if (!cover) 1f else if (dark) COVER_GROUND else 0.75f
     val still = progress != null && rememberReducedMotion()
-    val incoming = if (progress == null) Modifier else sidebarIncoming(progress, still, fromRight = true)
+    val agentsOnly = (progress != null && openedFromChat) || model.chatWith != null
+    val incoming = if (progress == null) Modifier else sidebarIncoming(progress, still, cover && openedFromChat, fromRight = true)
     var agentsFace by rememberSaveable { mutableStateOf(true) }
     val listLayer = rememberLayerBackdrop()
     val groundLayer = rememberLayerBackdrop()
@@ -83,7 +87,7 @@ fun RightPanel(
     val padding = PaddingValues(
         start = inset,
         end = inset,
-        top = bars.calculateTopPadding() + 60.dp,
+        top = bars.calculateTopPadding() + (if (cover) 60.dp else 52.dp),
         bottom = 24.dp + foot.calculateBottomPadding(),
     )
 
@@ -91,8 +95,10 @@ fun RightPanel(
         Box(Modifier.matchParentSize().layerBackdrop(groundLayer).background(ground.copy(alpha = opacity)))
         val list = Modifier.fillMaxSize().then(incoming).layerBackdrop(listLayer)
             .background(if (cover) Color.Transparent else ground)
-        if (agentsFace) {
-            Agents(model, store, onHost, dark, list, padding, done)
+        if (agentsOnly || agentsFace) {
+            Agents(model, store, onHost, dark, list, padding, compact = !cover) {
+                if (progress != null) done()
+            }
         } else {
             LazyColumn(list, contentPadding = padding) { item { SnippetRows(model, done) } }
         }
@@ -102,13 +108,25 @@ fun RightPanel(
             Row(
                 Modifier.fillMaxWidth()
                     .then(if (progress == null) Modifier else sidebarBarMotion(progress, still))
-                    .padding(start = margin, end = margin, top = 6.dp + bars.calculateTopPadding(), bottom = 8.dp),
+                    .padding(start = margin, end = margin,
+                        top = bars.calculateTopPadding() + (if (cover) 6.dp else 4.dp), bottom = if (cover) 8.dp else 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(Modifier.weight(1f).glass(backdrop, dark, CircleShape).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Face("eye", tr("panel.agents"), agentsFace, Modifier.weight(1f)) { agentsFace = true }
-                    Face("code-xml", tr("p.snippets"), !agentsFace, Modifier.weight(1f)) { agentsFace = false }
+                if (agentsOnly) {
+                    Row(
+                        Modifier.weight(1f).padding(start = 6.dp).semantics(mergeDescendants = true) { heading() },
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DesktopIcon("eye", size = 17.dp, tint = MaterialTheme.colorScheme.onSurface)
+                        Text(tr("panel.agents"), fontSize = if (cover) 17.sp else 15.sp,
+                            color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    Row(Modifier.weight(1f).glass(backdrop, dark, CircleShape).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Face("eye", tr("panel.agents"), agentsFace, !cover, Modifier.weight(1f)) { agentsFace = true }
+                        Face("code-xml", tr("p.snippets"), !agentsFace, !cover, Modifier.weight(1f), model.canSendSnippet) { agentsFace = false }
+                    }
                 }
                 val close = tr("close")
                 Box(
@@ -125,18 +143,19 @@ fun RightPanel(
 }
 
 @Composable
-private fun Face(icon: String, label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun Face(icon: String, label: String, on: Boolean, compact: Boolean, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
     val primary = MaterialTheme.colorScheme.onSurface
     val ink = if (on) primary else MaterialTheme.colorScheme.onSurfaceVariant
     Row(
-        modifier.height(38.dp).clip(CircleShape)
+        modifier.height(if (compact) 36.dp else 38.dp).clip(CircleShape)
             .background(if (on) primary.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(role = Role.Button, onClick = onClick).semantics { selected = on },
+            .alpha(if (enabled) 1f else 0.45f)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick).semantics { selected = on },
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         DesktopIcon(icon, size = 16.dp, tint = ink)
-        Text(label, fontSize = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+        Text(label, fontSize = if (compact) 13.sp else 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
             color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -164,6 +183,7 @@ private fun Agents(
     dark: Boolean,
     modifier: Modifier,
     padding: PaddingValues,
+    compact: Boolean,
     done: () -> Unit,
 ) {
     val models = listedHosts(LocalContext.current, store).mapNotNull { Sessions.existing(it.id) }
@@ -175,10 +195,19 @@ private fun Agents(
         listing.rows.map { PanelAgent(model, listing.connection, it) }
     }.groupBy { it.row.state }
 
+    // Terminal focus can change underneath a chat. Pane numbers are host-local.
+    val chat = current.chatWith
+    val activePane = chat?.pane ?: current.panes?.panes?.firstOrNull { it.focused }?.pane
+
     var chatAsk by remember { mutableStateOf<(() -> Unit)?>(null) }
     fun open(item: PanelAgent, chat: Boolean) {
         val model = item.model
         val row = item.resolve() ?: return
+        val shown = model.chatWith
+        if (model === current && chat && row.chat && shown?.pane == row.pane && shown.agent == row.agentId) {
+            done()
+            return
+        }
         val space = row.thread?.let { id -> model.tree?.thread { it.id == id }?.first }
         if (space != null && !space.current) model.setSpace(space.id)
         if (chat && row.chat) {
@@ -206,13 +235,14 @@ private fun Agents(
             item(key = state) {
                 val ink = MaterialTheme.colorScheme.onSurface
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 18.dp, bottom = 4.dp)
+                    Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 12.dp)
+                        .padding(top = if (compact) 10.dp else 18.dp, bottom = if (compact) 2.dp else 4.dp)
                         .semantics { heading() },
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ThreadMark(agentMark(state), "Open", true, 8.dp, dark)
-                    Text(group.first().row.stateLabel, color = ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(group.first().row.stateLabel, color = ink, fontSize = if (compact) 13.sp else 15.sp, fontWeight = FontWeight.SemiBold)
                     Text(group.size.toString(), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                     Box(Modifier.weight(1f).height(1.dp).background(ink.copy(alpha = 0.12f)))
                 }
@@ -225,14 +255,18 @@ private fun Agents(
                 val said = listOfNotNull(row.kind, row.said).filter { it.isNotEmpty() }.joinToString(" · ")
                 val detail = said.ifEmpty { row.title.takeUnless { it == title }.orEmpty() }
                 val more = detail.isNotEmpty() || row.progress != null || row.subtasksSummary.isNotEmpty()
-                Box(Modifier.padding(vertical = 5.dp)) {
+                val active = model === current && row.pane == activePane && (chat == null || row.agentId == chat.agent)
+                val iconSize = if (compact) 26.dp else 34.dp
+                Box(Modifier.padding(vertical = if (compact) 0.5.dp else if (more) 1.dp else 5.dp)) {
                     HomeRow(
-                        lead = { ThreadCards(model.core, listOfNotNull(row.paneCard), 34.dp, dark, agent = row.agentId) },
-                        title = title, subtitle = subtitle,
+                        lead = { ThreadCards(model.core, listOfNotNull(row.paneCard), iconSize, dark, agent = row.agentId) },
+                        title = title, subtitle = subtitle, compact = compact,
+                        titleColor = if (active) LeadBlue else null,
+                        rowModifier = Modifier.semantics { selected = active },
                         trailing = if (row.chat) ({
-                            ChatButton(waiting = row.state == "blocked") { open(item, true) }
+                            ChatButton(waiting = row.state == "blocked", compact = compact) { open(item, true) }
                         }) else null,
-                        below = if (more) ({ AgentMore(item, detail, dark) }) else null,
+                        below = if (more) ({ AgentMore(item, detail, dark, compact) }) else null,
                     ) {
                         val tap = { open(item, model.settings.chatFirst) }
                         if (row.chat && !model.settings.chatFirstAsked) chatAsk = tap else tap()
@@ -251,7 +285,7 @@ private fun Agents(
 
 /// The round button that opens an agent's chat, lit while it waits on you.
 @Composable
-private fun ChatButton(waiting: Boolean, onClick: () -> Unit) {
+private fun ChatButton(waiting: Boolean, compact: Boolean, onClick: () -> Unit) {
     val tint = if (waiting) LeadBlue else MaterialTheme.colorScheme.onSurfaceVariant
     val label = tr("chat.open")
     Box(
@@ -259,12 +293,12 @@ private fun ChatButton(waiting: Boolean, onClick: () -> Unit) {
             .size(44.dp)
             .clip(CircleShape)
             .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
-            .padding(5.dp)
+            .padding(if (compact) 8.dp else 5.dp)
             .background(tint.copy(alpha = if (waiting) 0.16f else 0.1f), CircleShape)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        DesktopIcon("message-circle", size = 16.dp, tint = tint)
+        DesktopIcon("message-circle", size = if (compact) 14.dp else 16.dp, tint = tint)
     }
 }
 
@@ -272,18 +306,20 @@ private fun ChatButton(waiting: Boolean, onClick: () -> Unit) {
 /// shows it: how far it got, and its sub-tasks folded into one line that a
 /// tap opens into the list.
 @Composable
-private fun AgentMore(item: PanelAgent, detail: String, dark: Boolean) {
+private fun AgentMore(item: PanelAgent, detail: String, dark: Boolean, compact: Boolean) {
     val row = item.row
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    Column(Modifier.fillMaxWidth().padding(bottom = if (row.subtasksOpen) 0.dp else 4.dp)) {
+    Column(Modifier.fillMaxWidth()) {
         if (detail.isNotEmpty()) {
-            Text(detail, fontSize = 13.sp, color = secondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(detail, fontSize = if (compact) 12.sp else 13.sp,
+                lineHeight = if (compact) 15.sp else TextUnit.Unspecified,
+                color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         row.progress?.let { progress ->
             val percent = progress.coerceIn(0, 100)
             val done = percent / 100f
             Row(
-                Modifier.fillMaxWidth().padding(top = 4.dp),
+                Modifier.fillMaxWidth().padding(top = if (compact) 1.dp else 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -315,7 +351,7 @@ private fun AgentMore(item: PanelAgent, detail: String, dark: Boolean) {
             if (row.subtasksOpen) {
                 Column(
                     Modifier.padding(start = 18.dp, bottom = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp),
                 ) {
                     for (sub in row.subtasks) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -364,7 +400,9 @@ private fun SnippetRows(model: TerminalModel, done: () -> Unit) {
                     .fillMaxWidth()
                     .heightIn(min = 54.dp)
                     .clip(CircleShape)
-                    .clickable {
+                    .alpha(if (model.canSendSnippet) 1f else 0.45f)
+                    .clickable(enabled = model.canSendSnippet) {
+                        if (!model.canSendSnippet) return@clickable
                         model.text(snippet.text)
                         if (snippet.runs) model.key("Enter")
                         history.record(snippet.text)

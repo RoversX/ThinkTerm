@@ -48,7 +48,7 @@ struct AgentIcon: View {
     let revision: UInt64
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var scheme
-    private let size: CGFloat = 34
+    let size: CGFloat
 
     private var picture: TabIconImages.Cards? {
         for id in [paneCard, agent, "agent"].compactMap({ $0 }) where !id.isEmpty {

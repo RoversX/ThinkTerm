@@ -17,12 +17,14 @@ struct RightPanelShade: View {
     }
 }
 
-/// Agents from all connected hosts. Snippets still go to the terminal
-/// that opened the panel.
+/// Agents from all connected hosts. Only a visible terminal offers snippets:
+/// its focused pane can change independently of the chat.
 struct RightPanel: View {
     let model: TerminalModel
     let onHost: ((UUID, Bool) -> Void)?
     let fullScreen: Bool
+    let docked: Bool
+    let selection: Selection
     let done: () -> Void
     @ObservedObject private var lang = AppLanguage.shared
     @ObservedObject private var snippets = SnippetStore.shared
@@ -30,6 +32,22 @@ struct RightPanel: View {
     @Environment(\.colorScheme) private var scheme
     @State private var face: Face = .agents
     @State private var room = EdgeInsets()
+
+    /// Capture just the selection in TerminalScreen, which already observes
+    /// the current session. Terminal focus can change underneath a chat.
+    struct Selection {
+        let pane: Int?
+        let chatAgent: String?
+        let snippetsReady: Bool
+
+        init(_ model: TerminalModel) {
+            pane = model.chatWith?.pane ?? model.panes?.panes.first(where: { $0.focused })?.pane
+            chatAgent = model.chatWith?.agent
+            snippetsReady = model.canSendSnippet
+        }
+    }
+
+    private var agentsOnly: Bool { selection.chatAgent != nil }
 
     enum Face: String, CaseIterable, Identifiable {
         case agents, snippets
@@ -43,10 +61,14 @@ struct RightPanel: View {
         // it repaints. Keep the smaller lines legible over that frame.
         let tint = scheme == .light ? 0.75 : SpaceList.coverGround
         let ground = Color.chromeBackdrop.opacity(fullScreen && !solid ? tint : 1)
+        let visibleFace: Face = agentsOnly ? .agents : face
         ScrollView {
             Group {
-                switch face {
-                case .agents: AgentList(current: model, onHost: onHost, done: done)
+                switch visibleFace {
+                case .agents:
+                    AgentList(current: model, selection: selection, onHost: onHost, compact: !fullScreen) {
+                        if !docked { done() }
+                    }
                 case .snippets:
                     LazyVStack(alignment: .leading, spacing: 2) { snippetRows }
                 }
@@ -56,12 +78,12 @@ struct RightPanel: View {
             .frame(maxWidth: ThreadsHome.readableWidth)
             .frame(maxWidth: .infinity)
         }
-        .id(face)
+        .id(visibleFace)
         .foregroundColor(.primary)
         .floatingBar(edge: .top, fading: ground, scrim: solid) {
             header.modifier(CoverBars())
         }
-        .barRoom(.top, height: 60, $room)
+        .barRoom(.top, height: fullScreen ? 60 : 52, $room)
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .overlay(alignment: .leading) {
             if !fullScreen {
@@ -73,7 +95,15 @@ struct RightPanel: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            faces
+            if agentsOnly {
+                Label(Face.agents.label, systemImage: Face.agents.symbol)
+                    .font(fullScreen ? .headline : .subheadline.weight(.semibold))
+                    .padding(.leading, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+            } else {
+                faces
+            }
             Button(action: done) {
                 DesktopIcon(name: "chevron-right")
                     .frame(width: 44, height: 44)
@@ -85,8 +115,8 @@ struct RightPanel: View {
         }
         .padding(.leading, max(fullScreen ? 14 : 10, fullScreen ? room.leading : 0))
         .padding(.trailing, max(fullScreen ? 14 : 10, room.trailing))
-        .padding(.top, 6 + max(0, room.top))
-        .padding(.bottom, 8)
+        .padding(.top, (fullScreen ? 6 : 4) + max(0, room.top))
+        .padding(.bottom, fullScreen ? 8 : 4)
         .frame(maxWidth: ThreadsHome.readableWidth)
         .frame(maxWidth: .infinity)
     }
@@ -104,15 +134,16 @@ struct RightPanel: View {
                         .fixedSize()
                         Text(item.label).minimumScaleFactor(0.8)
                     }
-                        .font(.subheadline.weight(face == item ? .semibold : .regular))
+                        .font((fullScreen ? Font.subheadline : .footnote).weight(face == item ? .semibold : .regular))
                         .foregroundColor(face == item ? .primary : .secondary)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
+                        .frame(height: fullScreen ? 38 : 36)
                         .background(face == item ? Color.primary.opacity(0.14) : Color.clear, in: Capsule())
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(item == .snippets && !selection.snippetsReady)
                 .accessibilityAddTraits(face == item ? .isSelected : [])
             }
         }
@@ -144,6 +175,7 @@ struct RightPanel: View {
             .padding(.bottom, 6)
         ForEach(snippets.items) { snippet in
             Button {
+                guard model.canSendSnippet else { return }
                 model.text(snippet.text)
                 if snippet.runs { model.key("Enter") }
                 KeyHistory.shared.record(snippet.text)
@@ -168,6 +200,7 @@ struct RightPanel: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(!selection.snippetsReady)
         }
     }
 }
@@ -222,7 +255,9 @@ private final class AgentListWatch: ObservableObject {
 
 private struct AgentList: View {
     let current: TerminalModel
+    let selection: RightPanel.Selection
     let onHost: ((UUID, Bool) -> Void)?
+    let compact: Bool
     let done: () -> Void
 
     @EnvironmentObject private var store: HostStore
@@ -241,18 +276,18 @@ private struct AgentList: View {
             return listing.rows.map { PanelAgent(model: model, connection: connection, machine: machine, row: $0) }
         }
         let groups = Dictionary(grouping: rows) { $0.row.state }
-        LazyVStack(alignment: .leading, spacing: 2) {
+        LazyVStack(alignment: .leading, spacing: compact ? 1 : 2) {
             if rows.isEmpty {
                 ContentUnavailableView(tr("home.agents.none"), systemImage: "eye")
                     .padding(.top, 40)
             }
             ForEach(Self.order, id: \.self) { state in
                 if let group = groups[state], let first = group.first {
-                    HStack(spacing: 8) {
+                    HStack(spacing: compact ? 6 : 8) {
                         ThreadMark(status: RightPanel.status(state), dot: "Open", size: 8)
                             .accessibilityHidden(true)
                         Text(first.row.state_label)
-                            .font(.subheadline.weight(.semibold))
+                            .font(compact ? .footnote.weight(.semibold) : .subheadline.weight(.semibold))
                         Text(group.count, format: .number)
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -262,12 +297,10 @@ private struct AgentList: View {
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 18)
-                    .padding(.bottom, 4)
-                    ForEach(group) { item in
-                        agentRow(item).padding(.vertical, 5)
-                    }
+                    .padding(.horizontal, compact ? 8 : 12)
+                    .padding(.top, compact ? 10 : 18)
+                    .padding(.bottom, compact ? 2 : 4)
+                    ForEach(group) { item in agentRow(item) }
                 }
             }
         }
@@ -286,6 +319,11 @@ private struct AgentList: View {
     private func open(_ item: PanelAgent, chat: Bool) {
         let model = item.model
         guard let row = item.resolve(in: sessions), model === current || onHost != nil else { return }
+        if model === current, chat, row.chat == true, let shown = model.chatWith,
+           shown.pane == row.pane, shown.agent == row.agent_id {
+            done()
+            return
+        }
         if let thread = row.thread, let space = model.tree?.thread(where: { $0.id == thread })?.space, !space.current {
             model.setSpace(space.id)
         }
@@ -308,10 +346,16 @@ private struct AgentList: View {
         let detail = said.isEmpty ? (row.title == title ? "" : row.title) : said
         let more = !detail.isEmpty || row.progress != nil || !row.subtasks_summary.isEmpty
         let chats = row.chat == true
+        let iconSize: CGFloat = compact ? 26 : 34
+        let selected = model === current && row.pane == selection.pane
+            && (selection.chatAgent == nil || row.agent_id == selection.chatAgent)
         return SidebarRow(
-            lead: AnyView(AgentIcon(core: model.core, paneCard: row.pane_card, agent: row.agent_id, revision: model.iconsRevision)),
+            lead: AnyView(AgentIcon(core: model.core, paneCard: row.pane_card, agent: row.agent_id,
+                                    revision: model.iconsRevision, size: iconSize)),
             title: title,
             subtitle: subtitle,
+            compact: compact,
+            titleColor: selected ? .accentColor : nil,
             trailing: chats ? AnyView(chatButton(item)) : nil,
             below: more ? AnyView(agentMore(item, detail: detail)) : nil
         ) {
@@ -322,12 +366,14 @@ private struct AgentList: View {
                 tap()
             }
         }
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityActions {
             if chats { Button(tr("chat.open")) { open(item, chat: true) } }
             if !row.subtasks_summary.isEmpty {
                 Button(row.subtasks_summary) { toggleSubtasks(item) }
             }
         }
+        .padding(.vertical, compact ? 0 : (more ? 1 : 5))
     }
 
     private func toggleSubtasks(_ item: PanelAgent) {
@@ -343,9 +389,9 @@ private struct AgentList: View {
             open(item, chat: true)
         } label: {
             Image(systemName: "bubble.left")
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: compact ? 13 : 14, weight: .medium))
                 .foregroundStyle(waiting ? Color.accentColor : Color.secondary)
-                .frame(width: 34, height: 34)
+                .frame(width: compact ? 28 : 34, height: compact ? 28 : 34)
                 .background((waiting ? Color.accentColor : Color.secondary).opacity(waiting ? 0.16 : 0.1), in: Circle())
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
@@ -359,12 +405,13 @@ private struct AgentList: View {
     /// line that a tap opens into the list.
     private func agentMore(_ item: PanelAgent, detail: String) -> some View {
         let row = item.row
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: compact ? 1 : 4) {
             if !detail.isEmpty {
                 Text(detail)
-                    .font(.footnote)
+                    .font(compact ? .caption.leading(.tight) : .footnote)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .padding(.top, compact ? -3.5 : 0)
             }
             if let progress = row.progress {
                 let fraction = Double(min(max(progress, 0), 100)) / 100
@@ -400,7 +447,7 @@ private struct AgentList: View {
                 }
                 .buttonStyle(.plain)
                 if row.subtasks_open {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: compact ? 4 : 6) {
                         ForEach(Array(row.subtasks.enumerated()), id: \.offset) { _, sub in
                             HStack(spacing: 6) {
                                 ThreadMark(status: RightPanel.status(sub.state), dot: "Open", size: 7)
@@ -422,6 +469,5 @@ private struct AgentList: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, row.subtasks_open ? 0 : 4)
     }
 }

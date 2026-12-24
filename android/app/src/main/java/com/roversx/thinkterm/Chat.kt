@@ -175,6 +175,7 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -800,7 +801,10 @@ private fun chatSiblings(model: TerminalModel, target: TerminalModel.ChatTarget)
 /// at its right shows the terminal (`onTerminal`).
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit, onTerminal: () -> Unit) {
+fun ChatPage(
+    model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit, onTerminal: () -> Unit,
+    onAgents: (() -> Unit)? = null, agentsOpen: Boolean = false,
+) {
     val target = model.chatWith ?: return
     val chat = model.chat
     val chrome = LocalChrome.current
@@ -913,13 +917,14 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
     // if more came in on the way and it stopped short of it.
     var jumping by remember(list) { mutableStateOf(false) }
     LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress }.collect { scrolling ->
+        // The first layout, before the initial scroll, is not a user scroll.
+        snapshotFlow { list.isScrollInProgress }.drop(1).collect { scrolling ->
             if (!scrolling && !jumping) reading = !list.canScrollForward
         }
     }
-    // Also when what is under the list grows (a question, the keyboard):
-    // the end stays above it.
-    LaunchedEffect(list, rows.size, last, chat?.busy, chat?.loadingOlder, listBottom, subtasks.isNotEmpty(), hasTasks) {
+    // A docked column can reflow the last reply without changing its text.
+    var transcriptWidth by remember { mutableIntStateOf(0) }
+    LaunchedEffect(list, rows.size, last, chat?.busy, chat?.loadingOlder, listBottom, transcriptWidth, subtasks.isNotEmpty(), hasTasks) {
         if (rows.isEmpty()) return@LaunchedEffect
         // The list's items as composed below: what goes before the rows,
         // the rows, and the line after them.
@@ -1010,6 +1015,7 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
             state = list,
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { transcriptWidth = it.width }
                 // On the main pass, scrollable code and tables get the drag first.
                 .then(sidebarSwipe)
                 .graphicsLayer { alpha = if (opened || rows.isEmpty()) 1f else 0f }
@@ -1221,6 +1227,17 @@ fun ChatPage(model: TerminalModel, sidebarSwipe: Modifier, onSidebar: () -> Unit
                     contentAlignment = Alignment.Center,
                 ) {
                     DesktopIcon("square-terminal", size = 19.dp, tint = chrome.ink)
+                }
+                if (onAgents != null) {
+                    val agents = tr("panel.agents")
+                    Box(
+                        Modifier.size(40.dp).glass(backdrop, dark, CircleShape)
+                            .clickable(role = Role.Button, onClick = onAgents)
+                            .semantics { contentDescription = agents; selected = agentsOpen },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        DesktopIcon("panel-right", size = 19.dp, tint = if (agentsOpen) LeadBlue else chrome.ink)
+                    }
                 }
             }
         }
