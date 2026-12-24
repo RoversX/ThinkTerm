@@ -17,6 +17,9 @@ pub const DESKTOP_NAV_CSS: f64 = 47.0;
 /// (65 pt) at 11 pt -- a bar taller than the tab strip above it.
 pub const MOBILE_NAV_CSS: f64 = 28.0;
 
+/// A 34-point tab and the rules above and below it on a native split.
+pub const SPLIT_NAV_CSS: f64 = 36.0;
+
 /// The bar's height on this page. The desktop's, scaled by how far the
 /// page's cell is from the desktop's: with the font matched the ratio
 /// is one and the bar is the desktop's to the pixel.

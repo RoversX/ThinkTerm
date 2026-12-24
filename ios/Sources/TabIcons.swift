@@ -4,9 +4,8 @@ import UIKit
 /// The card heading a tab or a pane's capsule, as the desktop draws it: a
 /// lit circle carrying the mark of what the pane runs. The core draws it
 /// (`Core.cardsPicture`, from the look every client shares); this shows
-/// the picture. A busy pane's mark gives way to the spinner, which shows
-/// alone where there is no card (tab icons off, or a card from before the
-/// host's came).
+/// the picture. Use the terminal card while a host's card is unavailable.
+/// A busy pane's mark gives way to the spinner.
 struct TabIconCard: View {
     let core: Core
     var id: String?
@@ -18,13 +17,20 @@ struct TabIconCard: View {
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var scheme
 
+    private var picture: (String, TabIconImages.Cards)? {
+        func draw(_ name: String) -> TabIconImages.Cards? {
+            TabIconImages.shared.cards([name], points: size, scale: scale, dark: scheme == .dark, glyphs: !busy, core: core)
+        }
+        if let id, let cards = draw(id) { return (id, cards) }
+        return draw("terminal").map { ("terminal", $0) }
+    }
+
     var body: some View {
-        let images = TabIconImages.shared
-        if let id, let cards = images.cards([id], points: size, scale: scale, dark: scheme == .dark, glyphs: !busy, core: core) {
+        if let (id, cards) = picture {
             ZStack {
                 CardsImage(cards: cards)
                 if busy {
-                    Spinner(color: images.icon(id, points: size, scale: scale, core: core)?.glyph ?? .white)
+                    Spinner(color: TabIconImages.shared.icon(id, points: size, scale: scale, core: core)?.glyph ?? .white)
                         .padding(size * 0.22)
                 }
             }

@@ -73,6 +73,12 @@ final class AppSettings: ObservableObject {
     @Published var paneBars: Bool {
         didSet { defaults.set(paneBars, forKey: "ui.panebars") }
     }
+    @Published var windowTabWidth: Int {
+        didSet { defaults.set(windowTabWidth, forKey: "ui.tab.width") }
+    }
+    @Published var paneTabWidth: Int {
+        didSet { defaults.set(paneTabWidth, forKey: "ui.pane.tab.width") }
+    }
 
     /// On a phone held upright, the terminal's sidebar covers the whole
     /// screen, coming in over it as the screen blurs away, and goes with
@@ -285,6 +291,8 @@ final class AppSettings: ObservableObject {
         bell = d.object(forKey: "bell") as? Bool ?? false
         resizeMode = d.string(forKey: "resize.mode") ?? "auto"
         paneBars = d.object(forKey: "ui.panebars") as? Bool ?? true
+        windowTabWidth = d.object(forKey: "ui.tab.width") as? Int ?? 180
+        paneTabWidth = d.object(forKey: "ui.pane.tab.width") as? Int ?? 180
         sidebarCover = d.object(forKey: "ui.sidebar.cover") as? Bool ?? true
         chatFirst = d.object(forKey: "chat.first") as? Bool ?? false
         chatFirstAsked = d.object(forKey: "chat.first.asked") as? Bool ?? (d.object(forKey: "chat.first") != nil)

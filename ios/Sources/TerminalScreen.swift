@@ -49,8 +49,6 @@ struct TerminalScreen: View {
     @State private var serverStatus: ServerStatusRoute?
     @State private var menu: MenuSheet?
     @State private var editingHost: Host?
-    /// A bar being dragged moves the divider it hangs from.
-    @State private var barDrag: CGPoint?
     /// The software keyboard is up for the terminal: the key bar shows
     /// with it.
     @State private var keyboardUp = false
@@ -779,7 +777,19 @@ struct TerminalScreen: View {
                     .accessibilityLabel(tr("done"))
             } else {
                 tabStrip.frame(maxWidth: .infinity, alignment: .leading)
-                if wide { splitButton }
+                if wide {
+                    // A zoomed pane no longer has a pane bar of its own.
+                    if let panes = model.panes, panes.zoomed != nil || (panes.panes.count > 1 && model.navs.count < 2) {
+                        Button { model.chromeClick("zoom", pane: panes.zoomed) } label: {
+                            barIcon(panes.zoomed == nil ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
+                        }
+                        .buttonStyle(.plain)
+                        .glassCircle()
+                        .accessibilityLabel(tr("zoom"))
+                        .accessibilityAddTraits(panes.zoomed != nil ? .isSelected : [])
+                    }
+                    splitButton
+                }
                 Button(action: toggleRight) { barIcon("sidebar.right") }
                     .buttonStyle(.plain)
                     .glassCircle()
@@ -1277,6 +1287,23 @@ struct TerminalScreen: View {
         .allowsHitTesting(false)
     }
 
+    /// Like the desktop, use the whole slot and fade only titles that overflow.
+    private func tabTitle(_ title: String) -> some View {
+        let text = Text(title).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        return ViewThatFits(in: .horizontal) {
+            text
+            text.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .mask {
+                    HStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 14)
+                    }
+                }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    }
+
     /// The tabs as the desktop's capsules: the card of what each runs at
     /// the left, round within the capsule's round end, then its name.
     private func tabPills(height: CGFloat) -> some View {
@@ -1286,21 +1313,19 @@ struct TerminalScreen: View {
             } label: {
                 // A window tab wears the terminal's card, as on the
                 // desktop; what each pane runs is on its capsule.
-                let icon = model.tabs?.icon
-                AtMost(width: 180) {
-                    HStack(spacing: 8) {
-                        TabIconCard(core: model.core, id: icon, size: height - 12, revision: model.iconsRevision)
-                        Text(tab.label.isEmpty ? tr("tab.num", tab.tab) : tab.label)
-                            .font(.subheadline.weight(tab.current ? .semibold : .regular))
-                            .lineLimit(1)
-                        if tab.current {
-                            closeX { model.chromeClick("close-tab", tab: tab.tab) }
-                        }
+                let compact = settings.windowTabWidth <= 120
+                HStack(spacing: 0) {
+                    TabIconCard(core: model.core, id: model.tabs?.icon, size: height - 12, revision: model.iconsRevision)
+                    tabTitle(tab.label.isEmpty ? tr("tab.num", tab.tab) : tab.label)
+                        .font(.subheadline.weight(tab.current ? .semibold : .regular))
+                        .padding(.leading, compact ? 2 : 8)
+                    if tab.current {
+                        closeX { model.chromeClick("close-tab", tab: tab.tab) }
                     }
-                    .padding(.leading, icon == nil ? 14 : 6)
-                    .padding(.trailing, tab.current ? 6 : 14)
                 }
-                .frame(minWidth: 76, minHeight: height)
+                .padding(.leading, 6)
+                .padding(.trailing, tab.current ? (compact ? 2 : 6) : 14)
+                .frame(width: CGFloat(settings.windowTabWidth), height: height)
                 .foregroundColor(tab.current ? model.ink : model.ink.opacity(0.62))
                 .contentShape(Capsule())
             }
@@ -1689,8 +1714,8 @@ struct TerminalScreen: View {
         ZStack(alignment: .topLeading) {
             MetalView()
             TerminalInput()
-            if model.navs.count > 1 && settings.paneBars {
-                navBars
+            if wide {
+                paneChrome
             }
             if settings.scrollbar {
                 TerminalScrollbar(overlay: model.inputOverlay)
@@ -1728,174 +1753,148 @@ struct TerminalScreen: View {
         .background(model.background)
     }
 
-    /// The App leaves rows above each pane for its bar; these draw it,
-    /// where the App says (points, from the terminal's origin), and the
-    /// lines between the panes: the App's own, in the scheme's split
-    /// colour, can be next to invisible on a phone (one pixel, nearly the
-    /// ground).
-    private var navBars: some View {
-        // A GeometryReader takes the terminal's box and never grows with
-        // its children: a bar the App sizes to a wider tab (the server's,
-        // until this phone's claim lands) must not widen the surface, or
-        // the surface, the grid and the bars chase each other forever.
+    /// All coordinates are relative to the Metal surface. The server can
+    /// still be describing a larger grid while a resize is on its way.
+    private var paneChrome: some View {
         GeometryReader { geo in
-            let navs = model.navs
-            Canvas { ctx, size in
-                let line = GraphicsContext.Shading.color(model.ink.opacity(0.2))
-                for nav in navs {
+            if settings.paneBars && model.navs.count > 1 {
+                ForEach(model.navs) { nav in
                     let r = nav.rect
-                    // Each pane draws the divider at its left and the one
-                    // above it: a bar starts at the middle of the divider
-                    // before it.
-                    let left = CGFloat(r.left)
-                    let top = CGFloat(r.top)
-                    let below: CGFloat? = navs.map(\.rect)
-                        .filter { $0.top > r.top + 1 && $0.left < r.left + r.width - 1 && $0.left + $0.width > r.left + 1 }
-                        .map { CGFloat($0.top) }
-                        .min()
-                    let bottom = below ?? size.height
-                    if r.left > 0.5 {
-                        ctx.fill(Path(CGRect(x: left - 0.5, y: top, width: 1, height: max(bottom - top, 0))), with: line)
-                    }
-                    if r.top > 0.5 {
-                        ctx.fill(Path(CGRect(x: left, y: top - 1, width: CGFloat(r.width), height: 1)), with: line)
+                    let width = min(r.width, max(geo.size.width - r.left, 0))
+                    if r.height > 0 && width > 0 {
+                        navBar(nav, width: width)
+                            .frame(width: width, height: r.height, alignment: .leading)
+                            .dynamicTypeSize(...DynamicTypeSize.large)
+                            .background(model.background)
+                            .overlay(alignment: .bottom) {
+                                Rectangle().fill(model.ink.opacity(0.14)).frame(height: 1)
+                            }
+                            .clipped()
+                            .contentShape(Rectangle())
+                            .contextMenu { paneMenu(r.pane, width: width) }
+                            .offset(x: r.left, y: r.top)
                     }
                 }
             }
-            .allowsHitTesting(false)
-            ForEach(navs) { nav in
-                navBar(nav, maxWidth: max(geo.size.width - nav.rect.left, 0))
+            if model.panes?.zoomed == nil && !model.reconnecting {
+                ForEach(model.dividers) { gap in
+                    PaneSplitHandle(model: model, gap: gap)
+                        .position(gap.center)
+                }
             }
         }
+        .clipped()
     }
 
-    private func navBar(_ nav: NavView, maxWidth: CGFloat) -> some View {
-        navBarContent(nav)
-            .frame(width: min(nav.rect.width, maxWidth), height: nav.rect.height, alignment: .leading)
-            // The bar's height is the core's: its text grows only so far.
-            .dynamicTypeSize(...DynamicTypeSize.large)
-            .background(model.background)
-            // A line under it parts it from the rows.
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(model.ink.opacity(0.14)).frame(height: 1)
-            }
-            .contentShape(Rectangle())
-            .contextMenu {
-                AppMenuItems(model: model, kind: "pane", id: String(nav.rect.pane))
-            }
-            .gesture(barDragGesture(nav))
-            .offset(x: nav.rect.left, y: nav.rect.top)
+    private static let minimumWidthForPaneAdd: CGFloat = 176
+
+    @ViewBuilder
+    private func paneMenu(_ pane: Int, width: CGFloat) -> some View {
+        if width < Self.minimumWidthForPaneAdd {
+            Button(tr("pane.new.tab"), systemImage: "plus") { model.chromeClick("new-pane", pane: pane) }
+            Divider()
+        }
+        AppMenuItems(model: model, kind: "pane", id: String(pane))
     }
 
-    /// A pane's bar, laid out as the tab strip above: the panes stacked in
-    /// it, each a capsule of glass with the card of what it runs and its
-    /// name, the one on show lit and with its ×; a new pane in the stack
-    /// after them; at the far end the pane's menu (what a long press gives
-    /// too). The Android app draws the same.
-    private func navBarContent(_ nav: NavView) -> some View {
-        let buttons = model.ink.opacity(nav.focused ? 0.8 : 0.45)
-        return HStack(spacing: 4) {
-            ForEach(nav.members) { member in
-                let lit = member.current
-                let tint = lit && nav.focused ? model.ink : model.ink.opacity(0.55)
-                Button {
-                    model.chromeClick("pane", pane: member.pane)
-                } label: {
-                    HStack(spacing: 6) {
-                        if member.icon != nil {
-                            TabIconCard(
-                                core: model.core, id: member.icon, size: 18, busy: member.busy,
-                                revision: model.iconsRevision
-                            )
-                        } else if member.busy {
-                            ProgressView().controlSize(.mini).frame(width: 18, height: 18)
-                        } else {
-                            Image(systemName: "apple.terminal")
-                                .font(.system(size: 11, weight: .medium))
-                                .frame(width: 18, height: 18)
-                        }
-                        Text(member.title.isEmpty ? "shell" : member.title)
-                            .lineLimit(1)
-                            .font(.system(size: 12, weight: lit ? .semibold : .regular))
-                        if lit {
-                            // As the tab strip's tab on show carries its ×.
-                            Button {
-                                model.chromeClick("close-pane", pane: member.pane)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .opacity(0.8)
-                                    .frame(width: 20, height: 20)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
+    private struct PaneTabTarget: Equatable {
+        let pane: Int?
+        let room: CGFloat
+        let tabWidth: Int
+    }
+
+    private func paneTabs(_ nav: NavView, height: CGFloat) -> some View {
+        let current = nav.members.first(where: { $0.current })?.pane
+        return GeometryReader { geo in
+            let target = PaneTabTarget(pane: current, room: geo.size.width, tabWidth: settings.paneTabWidth)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(nav.members) { member in
+                            paneTab(member, focused: nav.focused, height: height)
+                                .id(member.pane)
                         }
                     }
-                    .foregroundStyle(tint)
-                    .padding(.leading, 3)
-                    .padding(.trailing, lit ? 2 : 10)
-                    .frame(height: 24)
-                    .contentShape(Capsule())
-                    .glassPill(lit: lit && nav.focused, ink: model.ink)
                 }
-                .buttonStyle(.plain)
+                .onChange(of: target, initial: true) { previous, next in
+                    guard let pane = next.pane, next.room > 0 else { return }
+                    // When a tab is wider than the strip, show its close button.
+                    let anchor: UnitPoint? = next.room < CGFloat(next.tabWidth) ? .trailing
+                        : (previous.pane == pane ? nil : .leading)
+                    reader.scrollTo(pane, anchor: anchor)
+                }
             }
-            barButton("plus", tint: buttons) { model.chromeClick("new-pane", pane: nav.rect.pane) }
-            Spacer(minLength: 0)
+        }
+        .frame(height: height)
+    }
+
+    /// The controls stay reachable even when the stack has many tabs.
+    private func navBar(_ nav: NavView, width: CGFloat) -> some View {
+        let buttons = model.ink.opacity(nav.focused ? 0.85 : 0.6)
+        let size = min(34, max(1, nav.rect.height - 2))
+        let pane = nav.rect.pane
+        return HStack(spacing: 4) {
+            paneTabs(nav, height: size)
+            if width >= Self.minimumWidthForPaneAdd {
+                barButton("plus", size: size, tint: buttons) { model.chromeClick("new-pane", pane: pane) }
+                    .accessibilityLabel(tr("pane.new.tab"))
+            }
+            barButton("arrow.up.left.and.arrow.down.right", size: size, tint: buttons) {
+                model.chromeClick("zoom", pane: pane)
+            }
+            .accessibilityLabel(tr("zoom"))
             Menu {
-                AppMenuItems(model: model, kind: "pane", id: String(nav.rect.pane))
+                paneMenu(pane, width: width)
             } label: {
-                barButtonLabel("ellipsis", tint: buttons)
+                barButtonLabel("ellipsis", size: size, tint: buttons)
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
         }
-        .padding(.leading, 4)
-        .padding(.trailing, 2)
+        .padding(.horizontal, 4)
         .glassGroup(spacing: 4)
     }
 
-    /// One of a pane bar's round buttons, in glass as the tabs are.
-    private func barButton(_ symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) { barButtonLabel(symbol, tint: tint) }
+    private func paneTab(_ member: CapsuleView, focused: Bool, height: CGFloat) -> some View {
+        let lit = member.current
+        let tint = lit && focused ? model.ink : model.ink.opacity(0.65)
+        return HStack(spacing: 0) {
+            Button {
+                model.chromeClick("pane", pane: member.pane)
+            } label: {
+                HStack(spacing: 6) {
+                    TabIconCard(core: model.core, id: member.icon ?? model.tabs?.icon, size: 22,
+                                busy: member.busy, revision: model.iconsRevision)
+                    tabTitle(member.title.isEmpty ? "shell" : member.title)
+                        .font(.system(size: 14, weight: lit ? .semibold : .regular))
+                }
+                .padding(.leading, 5)
+                .padding(.trailing, lit ? 2 : 12)
+                .frame(height: height)
+                .contentShape(Rectangle())
+            }
+            if lit {
+                closeX { model.chromeClick("close-pane", pane: member.pane) }
+            }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(tint)
+        .frame(width: CGFloat(settings.paneTabWidth), height: height)
+        .glassPill(lit: lit && focused, ink: model.ink)
+    }
+
+    private func barButton(_ symbol: String, size: CGFloat, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) { barButtonLabel(symbol, size: size, tint: tint) }
             .buttonStyle(.plain)
     }
 
-    private func barButtonLabel(_ symbol: String, tint: Color) -> some View {
+    private func barButtonLabel(_ symbol: String, size: CGFloat, tint: Color) -> some View {
         Image(systemName: symbol)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(tint)
-            .frame(width: 24, height: 24)
+            .frame(width: size, height: size)
             .contentShape(Circle())
             .glassCircle()
-    }
-
-    /// Dragging a bar drags the divider it sits under (or beside, for a
-    /// pane split to the right): the press lands on the divider's row or
-    /// column, just outside the bar, and the App does the rest.
-    private func barDragGesture(_ nav: NavView) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .local)
-            .onChanged { value in
-                let r = nav.rect
-                let origin: CGPoint
-                if r.top > 0 {
-                    origin = CGPoint(x: r.left + value.startLocation.x, y: r.top - 2)
-                } else if r.left > 0 {
-                    origin = CGPoint(x: r.left - 2, y: r.top + value.startLocation.y)
-                } else {
-                    return
-                }
-                if barDrag == nil {
-                    barDrag = origin
-                    model.pointer("down", at: origin)
-                }
-                model.pointer("move", at: CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height))
-            }
-            .onEnded { value in
-                guard let origin = barDrag else { return }
-                barDrag = nil
-                model.pointer("up", at: CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height))
-            }
     }
 
     /// Another device holds the terminal, or none does: a card of glass at
@@ -2015,6 +2014,56 @@ private struct TerminalPage<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View { content() }
+}
+
+/// Keep the initial gap fixed while the layout moves under the finger.
+/// The core accepts a divider press at the centre of its gap cell.
+private struct PaneSplitHandle: View {
+    let model: TerminalModel
+    let gap: PaneDivider
+    @GestureState private var tracking = false
+    @State private var origin: CGPoint?
+    @State private var point = CGPoint.zero
+
+    var body: some View {
+        let vertical = gap.id.vertical
+        let length = max(1, gap.length - 4)
+        let grip = min(length, 38)
+        ZStack {
+            Rectangle().fill(model.ink.opacity(0.24))
+                .frame(width: vertical ? 1 : length, height: vertical ? length : 1)
+            Capsule().fill(tracking ? Color.accentColor : model.ink.opacity(0.64))
+                .frame(width: vertical ? 4 : grip, height: vertical ? grip : 4)
+        }
+        .frame(width: vertical ? 18 : length, height: vertical ? length : 18)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .updating($tracking) { _, state, _ in state = true }
+            .onChanged { drag in move(drag.translation) }
+            .onEnded { drag in
+                move(drag.translation)
+                release()
+            })
+        .onChange(of: tracking) { _, held in if !held { release() } }
+        .onDisappear { release() }
+    }
+
+    private func move(_ translation: CGSize) {
+        let start = origin ?? gap.center
+        if origin == nil {
+            origin = start
+            model.pointer("down", at: start)
+        }
+        point = gap.id.vertical ? CGPoint(x: start.x + translation.width, y: start.y)
+                                : CGPoint(x: start.x, y: start.y + translation.height)
+        model.pointer("move", at: point)
+    }
+
+    private func release() {
+        guard origin != nil else { return }
+        origin = nil
+        model.pointer("up", at: point)
+    }
 }
 
 /// Move only the guide during a drag. Resize the remote terminal once on release.
@@ -2686,23 +2735,6 @@ struct ConnectionCard: View {
 /// glass to swell into as it is pressed.
 private struct SideClip: Shape {
     func path(in rect: CGRect) -> Path { Path(rect.insetBy(dx: 0, dy: -16)) }
-}
-
-/// Its content at most `width` across, however much is offered: in a
-/// scroll view, which offers none, a frame's limit alone sizes the frame
-/// but leaves a long name whole and spilling out of it.
-private struct AtMost: Layout {
-    var width: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let content = subviews.first else { return .zero }
-        let ideal = content.sizeThatFits(.unspecified).width
-        return content.sizeThatFits(ProposedViewSize(width: min(proposal.width ?? ideal, ideal, width), height: proposal.height))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
-    }
 }
 
 /// What the overview's moves keep to themselves, out of SwiftUI's state so

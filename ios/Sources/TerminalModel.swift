@@ -95,6 +95,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published private(set) var agentShows = 0
     @Published var tree: TreeView? { didSet { updateRowSelection() } }
     @Published var navs: [NavView] = []
+    @Published private(set) var dividers: [PaneDivider] = []
     /// The panes of the tab on show, for the switcher under the terminal.
     @Published var panes: PanesView?
     /// Every pane an agent runs in, for the right sidebar.
@@ -2370,6 +2371,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
         guard views.layout != last?.layout else { return }
         let layout = views.layout
+        let gaps = PaneDivider.read(layout)
+        if gaps != dividers { dividers = gaps }
         if let r = layout.range(of: "\"cell\":["),
            let end = layout[r.upperBound...].firstIndex(of: "]") {
             let parts = layout[r.upperBound..<end].split(separator: ",")

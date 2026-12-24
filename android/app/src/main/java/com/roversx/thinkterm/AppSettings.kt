@@ -69,6 +69,8 @@ class AppSettings private constructor(private val prefs: SharedPreferences) {
 
     /// The bars over split panes; off, the rows go to the terminal.
     var paneBars by pref("ui.panebars", true)
+    var windowTabWidth by pref("ui.tab.width", 180)
+    var paneTabWidth by pref("ui.pane.tab.width", 180)
     /// On a phone held upright, the terminal's sidebar covers the whole
     /// screen, coming in over it as the screen blurs away, and goes with a
     /// swipe to the left, or back; off, it is the drawer the screen slides

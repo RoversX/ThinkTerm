@@ -46,14 +46,15 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
 
 /// The card heading a pane's capsule, as the desktop draws it: a lit circle
-/// carrying the mark of what the pane runs, drawn by the core. A busy pane's
-/// mark gives way to a spinner, which shows alone where there is no card.
+/// carrying the mark of what the pane runs, drawn by the core. Use the
+/// terminal card while a host's card is unavailable, and a spinner when busy.
 @Composable
 fun PaneCard(model: TerminalModel, id: String?, size: Dp, busy: Boolean, dark: Boolean) {
     val density = LocalDensity.current
     val pixels = with(density) { size.roundToPx() }
-    val cards = if (id == null) null else remember(id, pixels, dark, busy, model.core.tabIconsRevision()) {
-        CorePictures.cards(model.core, listOf(id), pixels, density.density, dark, glyphs = !busy)
+    val cards = remember(id, pixels, dark, busy, model.core.tabIconsRevision()) {
+        fun draw(name: String) = CorePictures.cards(model.core, listOf(name), pixels, density.density, dark, glyphs = !busy)
+        id?.let(::draw) ?: draw("terminal")
     }
     Box(Modifier.size(size), contentAlignment = Alignment.Center) {
         if (cards != null) {

@@ -305,6 +305,9 @@ data class ScreenText(
     val selection: Pair<Pair<Int, Int>, Pair<Int, Int>>?,
 )
 
+/// A split's gap cell in terminal coordinates, independent of the pane bars.
+data class PaneDivider(val tab: Int, val vertical: Boolean, val x: Double, val y: Double, val length: Double)
+
 /// What the layout view carries that the shell reads.
 data class LayoutView(
     val cellW: Double,
@@ -315,6 +318,7 @@ data class LayoutView(
     val scrollAbove: Double,
     val scrollMax: Int,
     val focused: Int,
+    val dividers: List<PaneDivider>,
 )
 
 object Views {
@@ -636,9 +640,22 @@ object Views {
         val root = obj(json) ?: return null
         val cell = root.optJSONArray("cell")
         val scroll = root.optJSONArray("scroll")
+        val w = cell?.optDouble(0) ?: 0.0
+        val h = cell?.optDouble(1) ?: 0.0
+        val pad = root.optJSONArray("pad")
+        val tab = root.optInt("tab")
+        val dividers = if (pad == null || !root.isNull("zoomed") || !(w > 0 && h > 0)) emptyList()
+        else root.optJSONArray("dividers").mapNotNull { gap ->
+            val vertical = gap.has("col")
+            val length = if (vertical) gap.optInt("rows") * h else gap.optInt("cols") * w
+            val x = pad.optDouble(0) + if (vertical) (gap.optDouble("col") + 0.5) * w else gap.optDouble("left") * w + length / 2
+            val y = pad.optDouble(1) + if (vertical) gap.optDouble("top") * h + length / 2 else (gap.optDouble("row") + 0.5) * h
+            if (length > 0 && x.isFinite() && y.isFinite()) PaneDivider(tab, vertical, x, y, length) else null
+        }
         return LayoutView(
-            cellW = cell?.optDouble(0) ?: 0.0,
-            cellH = cell?.optDouble(1) ?: 0.0,
+            cellW = w,
+            cellH = h,
+            dividers = dividers,
             fontPt = root.optDouble("font_pt"),
             scrollAbove = scroll?.optDouble(0) ?: 0.0,
             scrollMax = scroll?.optInt(1) ?: 0,

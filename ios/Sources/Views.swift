@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // The App's views, as its JSON names them (thinkterm-web/src/views.rs and
@@ -58,6 +59,47 @@ struct NavView: Decodable, Hashable, Identifiable {
     var zoomed: Bool
     var closing: Bool
     var id: Int { rect.pane }
+}
+
+/// A split's gap cell in terminal coordinates, independent of the pane bars.
+struct PaneDivider: Identifiable, Equatable {
+    struct ID: Hashable {
+        let tab: Int
+        let index: Int
+        let vertical: Bool
+    }
+    let id: ID
+    let center: CGPoint
+    let length: CGFloat
+
+    private struct Grid: Decodable {
+        struct Gap: Decodable {
+            let col, top, rows, row, left, cols: CGFloat?
+        }
+        let tab: Int
+        let zoomed: Int?
+        let cell, pad: [CGFloat]
+        let dividers: [Gap]
+    }
+
+    static func read(_ layout: String) -> [Self] {
+        guard !layout.contains("\"dividers\":[]"), let grid = ViewJSON.decode(Grid.self, layout),
+              grid.zoomed == nil, grid.cell.count == 2, grid.pad.count == 2 else { return [] }
+        let w = grid.cell[0], h = grid.cell[1]
+        guard w > 0, h > 0 else { return [] }
+        return grid.dividers.enumerated().compactMap { index, gap in
+            let id = ID(tab: grid.tab, index: index, vertical: gap.col != nil)
+            if let col = gap.col, let top = gap.top, let rows = gap.rows, rows > 0 {
+                return Self(id: id, center: CGPoint(x: grid.pad[0] + (col + 0.5) * w,
+                                                   y: grid.pad[1] + (top + rows / 2) * h), length: rows * h)
+            }
+            if let row = gap.row, let left = gap.left, let cols = gap.cols, cols > 0 {
+                return Self(id: id, center: CGPoint(x: grid.pad[0] + (left + cols / 2) * w,
+                                                   y: grid.pad[1] + (row + 0.5) * h), length: cols * w)
+            }
+            return nil
+        }
+    }
 }
 
 /// The Agents panel: `App::agents_view`.

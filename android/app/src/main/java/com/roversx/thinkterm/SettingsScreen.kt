@@ -469,8 +469,12 @@ private fun SettingsSection(
                         SwitchRow(tr("i.repohost"), settings.repoHost) { settings.repoHost = it }
                     }
                 }
-                Group(tr("sec.other")) {
+                Group(tr("tabs")) {
+                    TabWidthRow(tr("i.tab.width"), settings.windowTabWidth) { settings.windowTabWidth = it }
                     SwitchRow(tr("i.panebars"), settings.paneBars) { settings.paneBars = it }
+                    TabWidthRow(tr("i.pane.tab.width"), settings.paneTabWidth, settings.paneBars) { settings.paneTabWidth = it }
+                }
+                Group(tr("sec.other")) {
                     SwitchRow(tr("sky.haptics"), settings.skyHaptics) { settings.skyHaptics = it }
                 }
             }
@@ -764,6 +768,13 @@ internal fun SwitchRow(title: String, checked: Boolean, enabled: Boolean = true,
 
 /// How much of a disabled switch shows, as iOS draws one.
 private const val DISABLED_ALPHA = 0.5f
+
+@Composable
+private fun TabWidthRow(title: String, width: Int, enabled: Boolean = true, change: (Int) -> Unit) {
+    StepperRow(title, "$width dp", enabled && width > 100, enabled && width < 600,
+        onMinus = { change((width - 20).coerceAtLeast(100)) },
+        onPlus = { change((width + 20).coerceAtMost(600)) })
+}
 
 /// A value with a − / + stepper; a side greys out at its limit.
 @Composable

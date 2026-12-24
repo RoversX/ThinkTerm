@@ -24,6 +24,8 @@ LANGS = ["en-US", "zh-CN", "ja-JP", "fr-FR", "de-DE"]
 
 # Keys the phone app has and the prototype never had. Same order as LANGS.
 EXTRA = {
+    "i.tab.width": ["Tab Width", "主标签宽度", "タブの幅", "Largeur des onglets", "Tabbreite"],
+    "i.pane.tab.width": ["Pane Tab Width", "窗格标签宽度", "ペインタブの幅", "Largeur des onglets de volet", "Bereichs-Tabbreite"],
     # A host's other addresses, raced with its hostname (the host form, its
     # row and page, and the key question when another address showed it)
     "f.others": ["Other addresses", "其他地址", "その他のアドレス", "Autres adresses", "Weitere Adressen"],
@@ -532,6 +534,7 @@ EXTRA = {
     "i.spaces.menu": ["Menu", "下拉菜单", "メニュー", "Menu", "Menü"],
     # the panes of a tab, one at a time
     "panes.title": ["Panes", "窗格", "ペイン", "Volets", "Bereiche"],
+    "pane.new.tab": ["New Tab in This Pane", "在此窗格中新建标签", "このペインに新規タブを追加", "Nouvel onglet dans ce volet", "Neuer Tab in diesem Bereich"],
     "pane.split.right": ["Split Right", "右边新开", "右に分割", "Diviser à droite", "Rechts teilen"],
     "pane.split.below": ["Split Below", "下面新开", "下に分割", "Diviser en bas", "Unten teilen"],
     "pane.close": ["Close Pane", "关闭窗格", "ペインを閉じる", "Fermer le volet", "Bereich schließen"],

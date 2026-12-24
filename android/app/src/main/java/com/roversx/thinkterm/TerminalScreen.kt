@@ -16,7 +16,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,11 +46,13 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationSource
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
@@ -80,7 +81,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -89,6 +89,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -101,11 +102,14 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TileMode
@@ -117,7 +121,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -874,7 +877,7 @@ fun TerminalScreen(
                                         .layerBackdrop(glass),
                                 )
                                 CompositionLocalProvider(LocalGlass provides glass) {
-                                    TerminalOverlays(model, showLog.value)
+                                    TerminalOverlays(model, showLog.value, wide)
                                     // Over the terminal's top: in the layout it
                                     // would resize the terminal as it comes and goes.
                                     StatusCapsule(model, Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 16.dp, end = 16.dp))
@@ -1277,9 +1280,12 @@ private fun TopBar(
     // square where a strip between the buttons would end.
     Box(Modifier.fillMaxWidth().height(TERMINAL_BAR)) {
         val inset = BAR_EDGE + BAR_CIRCLE + 8.dp
+        // Zoom removes the pane bars. Keep the way back in the tab strip.
+        val panes = model.panes
+        val showZoom = wide && panes != null && (panes.zoomed != null || (panes.panes.size > 1 && model.navs.size < 2))
         TabStrip(
             model, glass, inset = inset,
-            endInset = if (wide) inset + BAR_CIRCLE + 8.dp else inset,
+            endInset = inset + (BAR_CIRCLE + 8.dp) * (if (showZoom) 2 else if (wide) 1 else 0),
             modifier = Modifier.fillMaxSize(),
         )
         Row(
@@ -1288,6 +1294,15 @@ private fun TopBar(
         ) {
             BarCircle("panel-left", glass, onClick = onTree)
             Spacer(Modifier.weight(1f))
+            if (showZoom) {
+                val label = tr("zoom")
+                Box(Modifier.semantics(mergeDescendants = true) { contentDescription = label }) {
+                    BarCircle(if (panes.zoomed == null) "maximize-2" else "minimize-2", glass) {
+                        model.chromeClick("zoom", pane = panes.zoomed)
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+            }
             if (wide) {
                 SplitCircle(model, glass)
                 Spacer(Modifier.width(8.dp))
@@ -1349,8 +1364,10 @@ private fun SplitCircle(model: TerminalModel, glass: com.kyant.backdrop.Backdrop
 @Composable
 private fun TabStrip(model: TerminalModel, glass: com.kyant.backdrop.Backdrop, inset: Dp, endInset: Dp, modifier: Modifier) {
     val scroll = rememberScrollState()
-    val positions = remember { mutableStateMapOf<String, Int>() }
-    ScrollToCurrent(scroll, positions, model.tabs?.current?.tab?.let { "tab:$it" })
+    val tabs = model.tabs?.tabs.orEmpty()
+    val current = tabs.indexOfFirst { it.current }
+    val gap = 8.dp
+    ScrollToCurrent(scroll, tabs.getOrNull(current)?.tab, current, model.settings.windowTabWidth.dp, gap)
     val ground = model.background
     // The fades are as high as the bar; the tabs keep to its middle, on
     // the line of the round buttons either side.
@@ -1358,13 +1375,9 @@ private fun TabStrip(model: TerminalModel, glass: com.kyant.backdrop.Backdrop, i
         Row(
             Modifier.horizontalScroll(scroll).padding(start = inset, end = endInset),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(gap),
         ) {
-            for (tab in model.tabs?.tabs ?: emptyList()) {
-                Box(Modifier.onGloballyPositioned { positions["tab:" + tab.tab] = it.positionInParent().x.toInt() }) {
-                    TabPill(model, tab, glass)
-                }
-            }
+            for (tab in tabs) TabPill(model, tab, glass)
             NewTabCircle(model, glass)
         }
         // At an end with tabs scrolled past it: the bar's ground under its
@@ -1385,6 +1398,34 @@ private fun TabStrip(model: TerminalModel, glass: com.kyant.backdrop.Backdrop, i
     }
 }
 
+/// Like the desktop, use the whole slot and fade only titles that overflow.
+@Composable
+private fun TabTitle(title: String, current: Boolean, color: Color, modifier: Modifier) {
+    var overflow by remember { mutableStateOf(false) }
+    val fade = if (!overflow) Modifier else Modifier
+        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithCache {
+            val rtl = layoutDirection == LayoutDirection.Rtl
+            val width = 14.dp.toPx()
+            val mask = Brush.horizontalGradient(
+                listOf(Color.Black, Color.Transparent),
+                startX = if (rtl) width else size.width - width,
+                endX = if (rtl) 0f else size.width,
+            )
+            onDrawWithContent {
+                drawContent()
+                drawRect(mask, blendMode = BlendMode.DstIn)
+            }
+        }
+    Text(
+        title, color = color, fontSize = 14.sp,
+        fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+        maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
+        onTextLayout = { overflow = it.didOverflowWidth },
+        modifier = modifier.then(fade),
+    )
+}
+
 /// A tab as the desktop's capsule: the card of what it runs at the left,
 /// round within the capsule's round end, then its name; the one on show
 /// lit, with the × the desktop's tabs carry.
@@ -1395,27 +1436,23 @@ private fun TabPill(model: TerminalModel, tab: TabEntry, glass: com.kyant.backdr
     var menu by remember(tab.tab) { mutableStateOf(false) }
     // A window tab wears the terminal's card, as on the desktop; what each
     // pane runs is on its capsule.
-    val icon = model.tabs?.icon
+    val compact = model.settings.windowTabWidth <= 120
     Box {
         Row(
             Modifier
                 .height(42.dp)
-                .widthIn(min = 76.dp, max = 180.dp)
+                .width(model.settings.windowTabWidth.dp)
                 .glass(glass, chrome.dark, CircleShape, tint = if (tab.current) chrome.ink.copy(alpha = 0.18f) else null)
                 .combinedClickable(onClick = { model.chromeClick("pane", pane = tab.target) }, onLongClick = { menu = true })
-                .padding(start = if (icon == null) 14.dp else 6.dp, end = if (tab.current) 6.dp else 14.dp),
+                .padding(start = 6.dp, end = if (!tab.current) 14.dp else if (compact) 2.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (icon != null) PaneCard(model, icon, 30.dp, busy = false, dark = chrome.dark)
-            Text(
+            PaneCard(model, model.tabs?.icon, 30.dp, busy = false, dark = chrome.dark)
+            TabTitle(
                 tab.label.ifEmpty { tr("tab.num", tab.tab) },
+                current = tab.current,
                 color = if (tab.current) chrome.ink else chrome.ink.copy(alpha = 0.62f),
-                fontSize = 14.sp,
-                fontWeight = if (tab.current) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.weight(1f).padding(start = if (compact) 2.dp else 8.dp),
             )
             if (tab.current) CloseX { model.chromeClick("close-tab", tab = tab.tab) }
         }
@@ -1477,13 +1514,19 @@ fun ConnectionMenu(model: TerminalModel, expanded: Boolean, onDismiss: () -> Uni
     }
 }
 
-/// The strip follows the current pill: it scrolls so the pill sits a
-/// third of the way in, as the iOS strips do.
+/// Row and horizontalScroll both start at the right in RTL. Count the
+/// fixed-width slots from that same edge, rounding each width as Row does.
 @Composable
-private fun ScrollToCurrent(scroll: androidx.compose.foundation.ScrollState, positions: Map<String, Int>, key: String?) {
-    val x = key?.let { positions[it] }
-    LaunchedEffect(key, x) {
-        if (x != null) scroll.animateScrollTo((x - scroll.viewportSize / 3).coerceAtLeast(0))
+private fun ScrollToCurrent(scroll: androidx.compose.foundation.ScrollState, key: Int?, index: Int, width: Dp, gap: Dp) {
+    val viewport = scroll.viewportSize
+    val density = LocalDensity.current
+    val pill = with(density) { width.roundToPx() }
+    val stride = pill + with(density) { gap.roundToPx() }
+    LaunchedEffect(key, index, pill, stride, viewport) {
+        if (index < 0 || viewport <= 0) return@LaunchedEffect
+        // Leave a third of the strip before the tab if its close button still fits.
+        val before = minOf(viewport / 3, viewport - pill)
+        scroll.animateScrollTo((index * stride - before).coerceIn(0, scroll.maxValue))
     }
 }
 
@@ -1579,11 +1622,9 @@ private fun FindButton(icon: String, label: String, enabled: Boolean = true, onC
 /// the take-over card, the log, the selection's copy chip, and the card
 /// while there is no terminal to show.
 @Composable
-private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean) {
+private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean, wide: Boolean) {
     val settings = model.settings
-    if (model.navs.size > 1 && settings.paneBars) {
-        NavBars(model)
-    }
+    if (wide) PaneChrome(model)
     if (settings.scrollbar && model.scrollMax > 0 && model.scrollShown) {
         Scrollbar(model)
     }
@@ -1759,59 +1800,96 @@ private fun TakeOverBanner(model: TerminalModel, card: Card, modifier: Modifier)
     }
 }
 
-/// The App leaves rows above each pane for its bar; these draw it where
-/// the App says (dp, from the terminal's origin), and the lines between
-/// the panes: the App's own, in the scheme's split colour, can be next to
-/// invisible on a phone (one pixel, nearly the ground).
+/// Split coordinates are physical offsets from the terminal surface, even
+/// when the surrounding columns are laid out right-to-left.
 @Composable
-private fun BoxScope.NavBars(model: TerminalModel) {
-    val navs = model.navs
-    val line = LocalChrome.current.ink.copy(alpha = 0.2f)
-    Canvas(Modifier.matchParentSize()) {
-        val w = 1.dp.toPx()
-        for (nav in navs) {
-            val r = nav.rect
-            // Each pane draws the divider at its left and the one above it:
-            // a bar starts at the middle of the divider before it.
-            val left = r.left.dp.toPx()
-            val top = r.top.dp.toPx()
-            val right = (r.left + r.width).dp.toPx()
-            val below = navs
-                .map { it.rect }
-                .filter { it.top > r.top + 1 && it.left < r.left + r.width - 1 && it.left + it.width > r.left + 1 }
-                .minOfOrNull { it.top }
-            val bottom = below?.dp?.toPx() ?: size.height
-            if (r.left > 0.5) drawRect(line, topLeft = Offset(left - w / 2, top), size = Size(w, bottom - top))
-            if (r.top > 0.5) drawRect(line, topLeft = Offset(left, top - w), size = Size(right - left, w))
+private fun BoxScope.PaneChrome(model: TerminalModel) {
+    BoxWithConstraints(Modifier.matchParentSize().clipToBounds()) {
+        if (model.settings.paneBars && model.navs.size > 1) {
+            for (nav in model.navs) key(nav.rect.pane) {
+                val r = nav.rect
+                // The old layout can still be wider while a column is opening.
+                val width = minOf(r.width.dp, maxWidth - r.left.dp)
+                if (r.height > 0 && width > 0.dp) {
+                    PaneBar(model, nav, Modifier.align(AbsoluteAlignment.TopLeft)
+                        .absoluteOffset(x = r.left.dp, y = r.top.dp)
+                        .width(width).height(r.height.dp).clipToBounds(), width)
+                }
+            }
         }
-    }
-    for (nav in navs) {
-        val r = nav.rect
-        PaneBar(
-            model,
-            nav,
-            Modifier
-                .offset(x = r.left.dp, y = r.top.dp)
-                .width(r.width.dp)
-                .height(r.height.dp),
-        )
+        if (model.panes?.zoomed == null && !model.reconnecting) {
+            model.dividers.forEachIndexed { index, gap ->
+                key(gap.tab, index, gap.vertical) { PaneSplitHandle(model, gap) }
+            }
+        }
     }
 }
 
-/// A pane's bar, laid out as the tab strip above: the panes stacked in it,
-/// each a capsule of glass with the card of what it runs and its name, the
-/// one on show lit and with its ×; a new pane in the stack after them; at
-/// the far end the pane's menu (what a long press gives too). A line under
-/// it parts it from the rows.
-/// Dragging it drags the divider it sits under (or beside): the press
-/// lands just outside the bar, and the App does the rest.
+@Composable
+private fun BoxScope.PaneSplitHandle(model: TerminalModel, gap: PaneDivider) {
+    val latest by rememberUpdatedState(gap)
+    val vertical = gap.vertical
+    val length = (gap.length.dp - 4.dp).coerceAtLeast(1.dp)
+    val grip = minOf(length, 38.dp)
+    val w = if (vertical) 18.dp else length
+    val h = if (vertical) length else 18.dp
+    var held by remember { mutableStateOf(false) }
+    Box(
+        Modifier.align(AbsoluteAlignment.TopLeft)
+            .absoluteOffset(gap.x.dp - w / 2, gap.y.dp - h / 2)
+            .requiredSize(w, h)
+            .pointerInput(model) {
+                // Keep the original gap and accumulate deltas even as it moves.
+                var x = 0.0
+                var y = 0.0
+                fun release() {
+                    if (held) model.pointer("up", x, y)
+                    held = false
+                }
+                try {
+                    detectDragGestures(
+                        onDragStart = {
+                            x = latest.x
+                            y = latest.y
+                            held = true
+                            model.pointer("down", x, y)
+                        },
+                        onDrag = { change, delta ->
+                            change.consume()
+                            if (vertical) x += delta.x / density else y += delta.y / density
+                            model.pointer("move", x, y)
+                        },
+                        onDragEnd = { release() },
+                        onDragCancel = { release() },
+                    )
+                } finally {
+                    release()
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.size(if (vertical) 1.dp else length, if (vertical) length else 1.dp)
+            .background(ink.copy(alpha = 0.24f)))
+        Box(Modifier.size(if (vertical) 4.dp else grip, if (vertical) grip else 4.dp)
+            .background(if (held) LeadBlue else ink.copy(alpha = 0.64f), CircleShape))
+    }
+}
+
+/// The stack scrolls independently of the pane's actions.
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PaneBar(model: TerminalModel, nav: NavView, modifier: Modifier) {
-    val density = LocalDensity.current
+private fun PaneBar(model: TerminalModel, nav: NavView, modifier: Modifier, width: Dp) {
     val chrome = LocalChrome.current
     val r = nav.rect
+    val size = (r.height.dp - 2.dp).coerceIn(1.dp, 34.dp)
+    val scroll = rememberScrollState()
+    val current = nav.members.indexOfFirst { it.current }
+    val tabWidth = model.settings.paneTabWidth.dp
+    val gap = 4.dp
+    ScrollToCurrent(scroll, nav.members.getOrNull(current)?.pane, current, tabWidth, gap)
     var menu by remember(r.pane) { mutableStateOf(false) }
+    val showAdd = width >= 176.dp
+    val add = { menu = false; model.chromeClick("new-pane", pane = r.pane) }
     val line = chrome.ink.copy(alpha = 0.14f)
     val glass = LocalGlass.current
     Box(
@@ -1819,88 +1897,59 @@ private fun PaneBar(model: TerminalModel, nav: NavView, modifier: Modifier) {
             .background(model.background)
             .drawBehind {
                 val h = 1.dp.toPx()
-                drawRect(line, topLeft = Offset(0f, size.height - h), size = Size(size.width, h))
-            }
-            .pointerInput(nav.rect) {
-                var origin: Offset? = null
-                detectDragGestures(
-                    onDragStart = { start ->
-                        val s = Offset(start.x / density.density, start.y / density.density)
-                        origin = when {
-                            r.top > 0 -> Offset((r.left + s.x).toFloat(), (r.top - 2).toFloat())
-                            r.left > 0 -> Offset((r.left - 2).toFloat(), (r.top + s.y).toFloat())
-                            else -> null
-                        }
-                        origin?.let { model.pointer("down", it.x.toDouble(), it.y.toDouble()) }
-                    },
-                    onDrag = { change, _ ->
-                        val o = origin ?: return@detectDragGestures
-                        val p = change.position
-                        model.pointer("move", (o.x + p.x / density.density).toDouble(), (o.y + p.y / density.density).toDouble())
-                    },
-                    onDragEnd = {
-                        origin?.let { model.pointer("up", it.x.toDouble(), it.y.toDouble()) }
-                        origin = null
-                    },
-                    onDragCancel = { origin = null },
-                )
+                drawRect(line, topLeft = Offset(0f, this.size.height - h), size = Size(this.size.width, h))
             }
             .combinedClickable(onClick = {}, onLongClick = { menu = true })
             .padding(start = 4.dp, end = 2.dp),
     ) {
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             val buttons = if (nav.focused) chrome.ink.copy(alpha = 0.8f) else chrome.ink.copy(alpha = 0.45f)
-            // The tabs and their +, from the start; what they leave is
-            // empty, and the menu keeps to the end.
             Row(
-                Modifier.weight(1f),
+                Modifier.weight(1f).horizontalScroll(scroll),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(gap),
             ) {
                 for (member in nav.members) {
                     val lit = member.current
                     val tint = if (lit && nav.focused) chrome.ink else chrome.ink.copy(alpha = 0.55f)
                     Row(
                         Modifier
-                            .weight(1f, fill = false)
-                            .height(24.dp)
+                            .width(tabWidth).height(size)
                             .glass(glass, chrome.dark, CircleShape, tint = if (lit) chrome.ink.copy(alpha = if (nav.focused) 0.18f else 0.08f) else null)
                             .clickable { model.chromeClick("pane", pane = member.pane) }
                             .padding(start = 3.dp, end = if (lit) 2.dp else 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (member.icon != null) {
-                            PaneCard(model, member.icon, 18.dp, busy = member.busy, dark = chrome.dark)
-                        } else if (member.busy) {
-                            CircularProgressIndicator(Modifier.padding(3.dp).size(12.dp), strokeWidth = 1.5.dp, color = tint)
-                        } else {
-                            DesktopIcon("square-terminal", Modifier.padding(2.dp), size = 14.dp, tint = tint)
-                        }
-                        Text(
+                        PaneCard(model, member.icon ?: model.tabs?.icon, 22.dp, busy = member.busy, dark = chrome.dark)
+                        TabTitle(
                             member.title.ifEmpty { "shell" },
+                            current = lit,
                             color = tint,
-                            fontSize = 12.sp,
-                            fontWeight = if (lit) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = Modifier.weight(1f).padding(start = 6.dp, end = if (lit) 2.dp else 0.dp),
                         )
                         if (lit) {
                             Box(
-                                Modifier.size(20.dp).clip(CircleShape).clickable { model.chromeClick("close-pane", pane = member.pane) },
+                                Modifier.size(30.dp).clip(CircleShape).clickable { model.chromeClick("close-pane", pane = member.pane) },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                DesktopIcon("x", size = 12.dp, tint = tint.copy(alpha = tint.alpha * 0.8f))
+                                DesktopIcon("x", size = 14.dp, tint = tint.copy(alpha = tint.alpha * 0.8f))
                             }
                         }
                     }
                 }
-                PaneBarCircle("plus", buttons, glass) { model.chromeClick("new-pane", pane = r.pane) }
             }
+            if (showAdd) {
+                PaneBarCircle("plus", buttons, glass, size, tr("pane.new.tab"), onClick = add)
+                Spacer(Modifier.width(4.dp))
+            }
+            PaneBarCircle("maximize-2", buttons, glass, size, tr("zoom")) { model.chromeClick("zoom", pane = r.pane) }
             Box(Modifier.padding(start = 4.dp)) {
-                PaneBarCircle("ellipsis", buttons, glass) { menu = true }
-                AppContextMenu(model, "pane", r.pane.toString(), expanded = menu, onDismiss = { menu = false })
+                PaneBarCircle("ellipsis", buttons, glass, size) { menu = true }
+                AppContextMenu(model, "pane", r.pane.toString(), expanded = menu, onDismiss = { menu = false },
+                    extra = if (showAdd) null else ({
+                        AppMenuItem(text = { Text(tr("pane.new.tab")) }, leadingIcon = { MenuIcon("plus") }, onClick = add)
+                    }),
+                )
             }
         }
     }
@@ -1908,15 +1957,16 @@ private fun PaneBar(model: TerminalModel, nav: NavView, modifier: Modifier) {
 
 /// One of a pane bar's round buttons, in glass as the tabs are.
 @Composable
-private fun PaneBarCircle(icon: String, tint: Color, glass: com.kyant.backdrop.Backdrop?, onClick: () -> Unit) {
+private fun PaneBarCircle(icon: String, tint: Color, glass: com.kyant.backdrop.Backdrop?, size: Dp, label: String? = null, onClick: () -> Unit) {
     Box(
         Modifier
-            .size(24.dp)
+            .size(size)
             .glass(glass, LocalChrome.current.dark, CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .semantics { if (label != null) contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        DesktopIcon(icon, size = 14.dp, tint = tint)
+        DesktopIcon(icon, size = 17.dp, tint = tint)
     }
 }
 

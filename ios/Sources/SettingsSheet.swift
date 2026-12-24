@@ -381,8 +381,13 @@ struct SettingsPageView: View {
             } footer: {
                 Text(tr("i.byrepo.note"))
             }
-            Section(tr("sec.other")) {
+            Section(tr("tabs")) {
+                tabWidthRow(tr("i.tab.width"), $settings.windowTabWidth)
                 Toggle(tr("i.panebars"), isOn: $settings.paneBars)
+                tabWidthRow(tr("i.pane.tab.width"), $settings.paneTabWidth)
+                    .disabled(!settings.paneBars)
+            }
+            Section(tr("sec.other")) {
                 Toggle(tr("sky.haptics"), isOn: $settings.skyHaptics)
             }
         case .agents:
@@ -564,6 +569,16 @@ struct SettingsPageView: View {
                 Text(options.first { $0.value == selection.wrappedValue }?.label ?? selection.wrappedValue)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
+            }
+        }
+    }
+
+    private func tabWidthRow(_ title: String, _ width: Binding<Int>) -> some View {
+        Stepper(value: width, in: 100...600, step: 20) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(width.wrappedValue) pt").foregroundStyle(.secondary).monospacedDigit()
             }
         }
     }

@@ -4252,6 +4252,11 @@ impl<P: Platform, L: Link> App<P, L> {
     /// The bar above each pane, in CSS px.
     fn nav_css(inner: &Inner<P, L>) -> f64 {
         if inner.platform.is_mobile() {
+            // The native shells show these bars only for a wide split. Reserve
+            // room for the larger tabs without covering a terminal row.
+            if inner.platform.bare_lone_pane() && !inner.platform.one_pane() {
+                return crate::navbar::SPLIT_NAV_CSS;
+            }
             return crate::navbar::MOBILE_NAV_CSS;
         }
         let cell_css = inner.glyphs.metrics.cell_size.height as f64 / inner.dpr.max(0.1);

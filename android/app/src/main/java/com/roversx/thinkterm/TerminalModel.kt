@@ -133,6 +133,8 @@ class TerminalModel(
         private set
     var navs by mutableStateOf<List<NavView>>(emptyList())
         private set
+    var dividers by mutableStateOf<List<PaneDivider>>(emptyList())
+        private set
     /// The panes of the tab on show, for the switcher under the terminal.
     var panes by mutableStateOf<PanesView?>(null)
         private set
@@ -1772,7 +1774,10 @@ class TerminalModel(
                 showToast(status?.toast)
             }
         }
-        if (views.layout != last?.layout) Views.layout(views.layout)?.let { layout ->
+        if (views.layout != last?.layout) {
+            val layout = Views.layout(views.layout)
+            dividers = layout?.dividers.orEmpty()
+            if (layout == null) return
             // Another pane focused takes away the chip opened over the
             // last. Only a change counts: a layout the core published
             // before the right click that focused the chip's own pane
