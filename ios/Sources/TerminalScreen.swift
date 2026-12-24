@@ -166,7 +166,8 @@ struct TerminalScreen: View {
                         sidebar(live: true, locateSelection: model.chatWith != nil).frame(width: Self.columnWidth)
                         Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1).ignoresSafeArea()
                     }
-                    screen
+                    TerminalPage { screen }
+                        .environment(\.statusAnimationsVisible, !fromChat)
                         // The whole screen's height, the status bar's band
                         // and the home indicator's included: clipped to its
                         // own frame, the card stopped short of both and the
@@ -608,6 +609,7 @@ struct TerminalScreen: View {
             live: live,
             cover: cover
         )
+        .environment(\.statusAnimationsVisible, live)
     }
 
     /// The terminal's page: the bar, then the strip, the terminal, the
@@ -1943,6 +1945,15 @@ struct TerminalScreen: View {
     }
 }
 
+/// Evaluate the terminal after the column layout has returned. Building
+/// both view trees on the same stack can exhaust the iPhone main thread
+/// stack in a debug build.
+private struct TerminalPage<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
+}
+
 /// What a menu is about, for the sheet.
 struct MenuSheet: Identifiable {
     var kind: String
@@ -2021,11 +2032,9 @@ struct ThreadMark: View {
             .frame(width: side, height: side)
             .overlay {
                 if let mark {
-                    if mark.frames.count > 1 {
-                        TimelineView(.periodic(from: .now, by: mark.step)) { moment in
-                            let step = Int(moment.date.timeIntervalSince1970 / mark.step)
-                            Image(uiImage: mark.frames[step % mark.frames.count]).fixedSize()
-                        }
+                    if mark.frames.count > 1 && mark.step > 0 {
+                        StatusAnimation(picture: .frames(mark))
+                            .frame(width: mark.frames[0].size.width, height: mark.frames[0].size.height)
                     } else {
                         Image(uiImage: mark.frames[0]).fixedSize()
                     }
@@ -2038,20 +2047,115 @@ struct ThreadMark: View {
 /// 0.96 s, drawn to the size it is given.
 struct Spinner: View {
     var color: Color
-    @State private var turning = false
 
     var body: some View {
-        Circle()
-            .trim(from: 0, to: 0.75)
-            .stroke(color, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-            .rotationEffect(.degrees(turning ? 360 : 0))
-            // Started again each time it shows: a lazy list's row comes
-            // back with its state, and an animation that ran out.
-            .onAppear {
-                turning = false
-                withAnimation(.linear(duration: 0.96).repeatForever(autoreverses: false)) { turning = true }
+        StatusAnimation(picture: .ring(color))
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var statusAnimationsVisible = true
+}
+
+/// Keep the repeating work off the main thread. The terminal stays mounted
+/// under chat, and a closed drawer can still have a window.
+private struct StatusAnimation: UIViewRepresentable {
+    enum Picture {
+        case ring(Color)
+        case frames(ThreadMarkImages.Mark)
+    }
+
+    let picture: Picture
+
+    func makeUIView(context: Context) -> Icon { Icon() }
+
+    func updateUIView(_ view: Icon, context: Context) {
+        let env = context.environment
+        view.update(picture, environment: env)
+    }
+
+    final class Icon: UIView {
+        private let drawing = CAShapeLayer()
+        private var frames: ThreadMarkImages.Mark?
+        private var active = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            drawing.fillColor = nil
+            drawing.lineWidth = 1.6
+            drawing.lineCap = .round
+            layer.addSublayer(drawing)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func update(_ picture: Picture, environment: EnvironmentValues) {
+            active = environment.statusAnimationsVisible && environment.scenePhase == .active
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            drawing.contentsScale = environment.displayScale
+            switch picture {
+            case .ring(let color):
+                drawing.strokeColor = color.resolve(in: environment).cgColor
+            case .frames(let mark):
+                if frames?.frames.first !== mark.frames[0] {
+                    drawing.removeAnimation(forKey: "motion")
+                    frames = mark
+                    drawing.contents = mark.frames[0].cgImage
+                }
             }
-            .onDisappear { turning = false }
+            CATransaction.commit()
+            animate()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            drawing.frame = bounds
+            if frames == nil {
+                drawing.path = UIBezierPath(
+                    arcCenter: CGPoint(x: bounds.midX, y: bounds.midY),
+                    radius: min(bounds.width, bounds.height) / 2,
+                    startAngle: 0, endAngle: .pi * 1.5, clockwise: true
+                ).cgPath
+            }
+            CATransaction.commit()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            animate()
+        }
+
+        private func animate() {
+            guard active, window != nil else {
+                drawing.removeAnimation(forKey: "motion")
+                return
+            }
+            guard drawing.animation(forKey: "motion") == nil else { return }
+            let motion: CAAnimation
+            if let frames {
+                let steps = CAKeyframeAnimation(keyPath: "contents")
+                steps.values = frames.frames.compactMap(\.cgImage)
+                steps.calculationMode = .discrete
+                steps.duration = frames.step * Double(frames.frames.count)
+                // Rows appearing at different times share the same step.
+                steps.beginTime = drawing.convertTime(CACurrentMediaTime(), from: nil)
+                steps.timeOffset = Date().timeIntervalSince1970.truncatingRemainder(dividingBy: steps.duration)
+                motion = steps
+            } else {
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0
+                spin.toValue = Double.pi * 2
+                spin.duration = 0.96
+                motion = spin
+            }
+            motion.timingFunction = CAMediaTimingFunction(name: .linear)
+            motion.repeatCount = .infinity
+            drawing.add(motion, forKey: "motion")
+        }
     }
 }
 
