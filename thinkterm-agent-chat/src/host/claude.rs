@@ -2525,6 +2525,7 @@ impl Chat {
             id: key.clone(),
             kind,
             network_access: false,
+            cancel_turn: false,
             body,
             reason: (!reason.is_empty()).then(|| reason.join("\n")),
             // Where a command would run; a question is asked of no folder.

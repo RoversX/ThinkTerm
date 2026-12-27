@@ -962,6 +962,10 @@ pub struct Ask {
     /// so phones predating `access` can still show and answer the request.
     #[serde(default, skip_serializing_if = "is_false")]
     pub network_access: bool,
+    /// The negative answer also stops the turn. Keep the wire choice
+    /// `decline` so older phones can still receive the entire card.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancel_turn: bool,
     /// The command it would run, or the files it would change.
     pub body: String,
     /// Why, in the agent's words, and what a yes for the session lets pass

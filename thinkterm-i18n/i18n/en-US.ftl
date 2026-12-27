@@ -2328,6 +2328,7 @@ chat-ask-in = In { $dir }
 chat-choice-accept = Allow
 chat-choice-session = Allow for this session
 chat-choice-decline = Decline
+chat-choice-cancel-turn = Cancel turn
 chat-choice-answer = Send
 chat-guessed = Several { $agent } conversations are open in this folder; this is the latest.
 chat-more = Earlier messages

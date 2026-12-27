@@ -2214,6 +2214,7 @@ chat-ask-in = В { $dir }
 chat-choice-accept = Разрешить
 chat-choice-session = Разрешить на этот сеанс
 chat-choice-decline = Отклонить
+chat-choice-cancel-turn = Отменить ход
 chat-choice-answer = Отправить
 chat-guessed = В этой папке открыто несколько разговоров { $agent }; показан самый новый.
 chat-more = Ранние сообщения

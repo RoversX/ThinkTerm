@@ -2240,6 +2240,7 @@ chat-ask-in = 在 { $dir }
 chat-choice-accept = 允许
 chat-choice-session = 这次都允许
 chat-choice-decline = 拒绝
+chat-choice-cancel-turn = 取消本轮
 chat-choice-answer = 发送
 chat-guessed = 这个文件夹里开着好几个 { $agent } 对话，这里显示的是最近的一个。
 chat-more = 更早的消息

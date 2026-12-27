@@ -2325,6 +2325,7 @@ chat-ask-in = Dans { $dir }
 chat-choice-accept = Autoriser
 chat-choice-session = Autoriser pour cette session
 chat-choice-decline = Refuser
+chat-choice-cancel-turn = Annuler le tour
 chat-choice-answer = Envoyer
 chat-guessed = Plusieurs conversations { $agent } sont ouvertes dans ce dossier ; voici la plus récente.
 chat-more = Messages précédents

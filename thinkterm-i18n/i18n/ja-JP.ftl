@@ -2240,6 +2240,7 @@ chat-ask-in = 場所：{ $dir }
 chat-choice-accept = 許可
 chat-choice-session = このセッション中は許可
 chat-choice-decline = 拒否
+chat-choice-cancel-turn = ターンを中止
 chat-choice-answer = 送信
 chat-guessed = このフォルダーでは { $agent } の会話が複数開いています。最新のものを表示しています。
 chat-more = 以前のメッセージ

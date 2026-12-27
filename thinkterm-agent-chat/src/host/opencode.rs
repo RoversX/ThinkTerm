@@ -2283,6 +2283,7 @@ fn permission_ask(api: &Api, chat: &Chat, request: &Value) -> Ask {
         id,
         kind,
         network_access: false,
+        cancel_turn: false,
         body,
         reason: request["message"].as_str().filter(|m| !m.is_empty()).map(str::to_string),
         // A command may be run in another folder than the session's.
@@ -2496,6 +2497,7 @@ fn form_ask(form: &Value) -> Option<Ask> {
         id,
         kind: AskKind::Tool,
         network_access: false,
+        cancel_turn: false,
         body: cut(&body, ASK_KEPT),
         reason: form["title"].as_str().map(str::to_string),
         cwd: None,
@@ -3702,6 +3704,7 @@ mod tests {
             id: id.into(),
             kind: AskKind::Command,
             network_access: false,
+            cancel_turn: false,
             body: "ls".into(),
             reason: None,
             cwd: None,

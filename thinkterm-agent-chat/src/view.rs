@@ -3113,7 +3113,7 @@ fn ask_view(ask: &Ask) -> AskView {
                 },
                 Choice::Decline => ChoiceView {
                     id: "decline",
-                    label: tr("chat-choice-decline"),
+                    label: tr(if ask.cancel_turn { "chat-choice-cancel-turn" } else { "chat-choice-decline" }),
                     lead: false,
                 },
             })
@@ -3842,6 +3842,9 @@ mod tests {
         let choices: Vec<_> = card.choices.iter().map(|c| c.id).collect();
         assert_eq!(choices, ["accept", "decline"]);
         assert!(card.terminal.is_none());
+        assert_eq!(card.choices[1].label, tr("chat-choice-decline"));
+        line["ask"]["cancel_turn"] = true.into();
+        assert_eq!(show(&line).choices[1].label, tr("chat-choice-cancel-turn"));
     }
 
     #[test]
@@ -3856,6 +3859,7 @@ mod tests {
                 id: "7".into(),
                 kind: AskKind::Command,
                 network_access: false,
+                cancel_turn: false,
                 body: "rm -rf build".into(),
                 reason: None,
                 cwd: Some("/home/me/project".into()),
@@ -3877,6 +3881,7 @@ mod tests {
                 id: "t1".into(),
                 kind: AskKind::Tool,
                 network_access: false,
+                cancel_turn: false,
                 body: "web_search {\"query\":\"x\"}".into(),
                 reason: None,
                 cwd: None,
@@ -3896,6 +3901,7 @@ mod tests {
                 id: "8".into(),
                 kind: AskKind::Access,
                 network_access: false,
+                cancel_turn: false,
                 body: "network\nwrite /w/out".into(),
                 reason: Some("to fetch crates".into()),
                 cwd: None,
@@ -3926,6 +3932,7 @@ mod tests {
                 id: "t1".into(),
                 kind: AskKind::Command,
                 network_access: false,
+                cancel_turn: false,
                 body: "make".into(),
                 reason: None,
                 cwd: None,
@@ -5408,6 +5415,7 @@ mod tests {
                 id: "1".into(),
                 kind: AskKind::Command,
                 network_access: false,
+                cancel_turn: false,
                 body: "pwd".into(),
                 reason: None,
                 cwd: Some(dir.into()),

@@ -1408,6 +1408,7 @@ fn ask_of(
         id: ask_id(request),
         kind,
         network_access: false,
+        cancel_turn: false,
         body,
         reason: params["reason"].as_str().map(str::to_string),
         cwd: cwd.map(str::to_string),
@@ -1443,15 +1444,34 @@ fn ask_of(
                     display_command(params["command"].as_str().unwrap_or_default()),
                 ),
             };
-            // For the session where Codex says that it may be: it does not say
-            // so of a plain command, and takes that for one all the same.
-            let plain =
-                host.is_none() && more.is_empty() && params["kind"].as_str() != Some("writeStdin");
-            let offered = params["availableDecisions"]
-                .as_array()
-                .is_none_or(|all| all.iter().any(|one| one == "acceptForSession"));
-            let mut choices = approval();
-            choices.retain(|choice| plain || offered || *choice != Choice::AcceptForSession);
+            // An explicit list is authoritative even for ordinary commands.
+            // The phone has one negative button. Prefer declining without
+            // stopping the turn if both negative actions are available.
+            let offered = &params["availableDecisions"];
+            let mut choices = Vec::new();
+            let mut cancel_turn = false;
+            if offered.is_null() {
+                choices = approval();
+            } else if let Some(decisions) = offered.as_array() {
+                let can_decline = decisions.iter().any(|d| d == "decline");
+                for decision in decisions {
+                    let choice = match decision.as_str() {
+                        Some("accept") => Choice::Accept,
+                        Some("acceptForSession") => Choice::AcceptForSession,
+                        Some("decline") => Choice::Decline,
+                        Some("cancel") if !can_decline => {
+                            cancel_turn = true;
+                            Choice::Decline
+                        }
+                        // Persistent policy changes require the terminal.
+                        _ => continue,
+                    };
+                    if !choices.contains(&choice) {
+                        choices.push(choice);
+                    }
+                }
+            }
+            let answering = if choices.is_empty() { Answering::Terminal } else { Answering::Decision };
             let mut approval = ask(
                 kind,
                 besides(cut(&body, ASK_KEPT), &more),
@@ -1459,7 +1479,17 @@ fn ask_of(
                 choices,
             );
             approval.network_access = host.is_some();
-            (approval, Answering::Decision)
+            approval.cancel_turn = cancel_turn;
+            // Older phones understand the negative button only as "Decline".
+            // State its effect separately from the command and permissions.
+            if cancel_turn {
+                let reason = approval.reason.get_or_insert_with(String::new);
+                if !reason.is_empty() {
+                    reason.push('\n');
+                }
+                reason.push_str("Declining also stops the current turn.");
+            }
+            (approval, answering)
         }
         "item/fileChange/requestApproval" => {
             let item = params["itemId"].as_str().unwrap_or_default();
@@ -1680,6 +1710,7 @@ fn answer_of(
         Answering::Decision => json!({ "decision": match choice {
             Choice::Accept => "accept",
             Choice::AcceptForSession => "acceptForSession",
+            Choice::Decline if asked.cancel_turn => "cancel",
             Choice::Decline => "decline",
         } }),
         // None answered, as Codex's terminal sends a question left so.
@@ -3004,6 +3035,43 @@ mod tests {
     }
 
     #[test]
+    fn explicit_command_decisions_limit_both_the_card_and_the_reply() {
+        let command = |offered: Value| {
+            ask_of(
+                "item/commandExecution/requestApproval",
+                &json!(1),
+                &json!({"kind":"command","command":"pwd","availableDecisions":offered}),
+                &HashMap::new(),
+            ).unwrap()
+        };
+        for (offered, choices, negative) in [
+            (json!(["accept", "cancel"]), vec![Choice::Accept, Choice::Decline], "cancel"),
+            (json!(["decline", "accept", "accept"]), vec![Choice::Decline, Choice::Accept], "decline"),
+            (json!(["cancel", "decline"]), vec![Choice::Decline], "decline"),
+            (json!(["acceptForSession"]), vec![Choice::AcceptForSession], ""),
+            (json!([]), vec![], ""),
+            (json!(["unknown", {"acceptWithExecpolicyAmendment": {}}]), vec![], ""),
+            (json!("accept"), vec![], ""),
+        ] {
+            let (ask, answering) = command(offered.clone());
+            assert_eq!(ask.choices, choices, "{offered}");
+            for (choice, reply) in [
+                (Choice::Accept, "accept"),
+                (Choice::AcceptForSession, "acceptForSession"),
+                (Choice::Decline, negative),
+            ] {
+                let result = answer_of(&ask, &answering, choice, vec![], vec![]);
+                if choices.contains(&choice) {
+                    assert_eq!(result.unwrap(), json!({"decision": reply}), "{offered}");
+                } else {
+                    assert!(result.is_err(), "{offered}");
+                }
+            }
+        }
+        assert_eq!(command(Value::Null).0.choices, [Choice::Accept, Choice::AcceptForSession, Choice::Decline]);
+    }
+
+    #[test]
     fn a_network_approval_is_readable_by_phones_before_access() {
         let mut params = json!({
             "kind": "command",
@@ -3024,11 +3092,13 @@ mod tests {
         // 0.7.1 ignores new fields, but drops the whole event for a new kind.
         assert_eq!(line["ask"]["kind"], "tool");
         assert_eq!(line["ask"]["network_access"], true);
+        assert_eq!(line["ask"]["cancel_turn"], true);
+        assert_eq!(line["ask"]["reason"], "Declining also stops the current turn.");
         assert_eq!(line["ask"]["body"], "network example.com (https)");
         assert_eq!(line["ask"]["choices"], json!(["accept", "decline"]));
         let reply = |choice| answer_of(&ask, &answering, choice, vec![], vec![]);
         assert_eq!(reply(Choice::Accept).unwrap(), json!({"decision": "accept"}));
-        assert_eq!(reply(Choice::Decline).unwrap(), json!({"decision": "decline"}));
+        assert_eq!(reply(Choice::Decline).unwrap(), json!({"decision": "cancel"}));
         assert!(reply(Choice::AcceptForSession).is_err());
 
         params["availableDecisions"] = json!(["accept", "acceptForSession", "cancel"]);
@@ -3053,10 +3123,13 @@ mod tests {
         // of an older one.
         let plain = json!({ "kind": "command", "command": "/bin/bash -lc 'ls /srv'", "cwd": "/w",
             "availableDecisions": ["accept", { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["ls"] } }, "cancel"] });
-        for params in [plain, json!({ "command": "ls /srv", "cwd": "/w" })] {
+        for (params, expected) in [
+            (plain, once.as_slice()),
+            (json!({ "command": "ls /srv", "cwd": "/w" }), for_session.as_slice()),
+        ] {
             let ask = command(params);
             assert_eq!((ask.kind, ask.body.as_str()), (AskKind::Command, "ls /srv"));
-            assert_eq!(ask.choices, for_session);
+            assert_eq!(ask.choices, expected);
         }
 
         // More than its sandbox lets it, with the command that needs it.
@@ -3071,7 +3144,7 @@ mod tests {
             ask.body,
             "touch /srv/x\n\nadditional permissions:\nnetwork\nwrite /srv"
         );
-        assert_eq!(ask.reason.as_deref(), Some("to fetch crates"));
+        assert_eq!(ask.reason.as_deref(), Some("to fetch crates\nDeclining also stops the current turn."));
         assert_eq!(ask.choices, once);
         // That is said of a command too long to be shown whole as well.
         more["command"] = json!("x".repeat(ASK_KEPT + 1));
