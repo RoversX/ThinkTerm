@@ -2645,7 +2645,7 @@ fn estimate(text: &str) -> u64 {
 fn handle_op(api: &Api, chat: &mut Chat, out: &Out, op: Op) -> Result<()> {
     let session = encode(&chat.session);
     match op {
-        Op::Send { text, attachments } => {
+        Op::Send { text, attachments, .. } => {
             if text.trim().is_empty() && attachments.is_empty() {
                 return Ok(());
             }
@@ -2766,7 +2766,7 @@ fn handle_op(api: &Api, chat: &mut Chat, out: &Out, op: Op) -> Result<()> {
                 reset: false,
             })?,
         },
-        Op::SetModel { model, effort } => {
+        Op::SetModel { model, effort, .. } => {
             let Some((provider, id)) = model.split_once('/') else {
                 out.refused(format!("not a model OpenCode names: {model}"))?;
                 return Ok(());
@@ -2829,7 +2829,7 @@ fn own_command(api: &Api, chat: &mut Chat, out: &Out, text: &str) -> Result<bool
                     Some((model, effort)) => (model.to_string(), Some(effort.trim().to_string())),
                     None => (args.to_string(), None),
                 };
-                handle_op(api, chat, out, Op::SetModel { model, effort })?;
+                handle_op(api, chat, out, Op::SetModel { model, effort, binding: None })?;
             }
             return Ok(true);
         }

@@ -10,7 +10,7 @@
 // turns all of it into the chat.
 import type { Register } from 'claude-code'
 
-const MOD_VERSION = 10
+const MOD_VERSION = 16
 
 /** ThinkTerm's chat folder, under the home folder. */
 const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
@@ -74,6 +74,8 @@ type Way = { path: string; door?: Door }
 
 type Link = Way & {
   queue: unknown[]
+  /** For older bridges that cannot tag a send with the last model refusal. */
+  deliveredFailure?: string
   /** What is in the queue is to go now. */
   due: boolean
   sending: boolean
@@ -130,6 +132,9 @@ const done = new Map<string, { bridge: string; seq: number }>()
 /** What was said on the phone goes to Claude in that order: settled once the
  * last of it is on its way. */
 let lastSaid: Promise<unknown> = Promise.resolve()
+// A selection may finish after its session has ended.
+let selection: { changing: boolean; failure?: string } = { changing: false }
+let failures = 0
 /** How many files were left for bridges on a port. */
 let left = 0
 let watching = false
@@ -375,18 +380,21 @@ async function flush($: any, link: Link) {
     while (link.alive && link.due && link.queue.length) {
       // As many as fit one post: one larger than that goes alone.
       const events: string[] = []
+      let failure: string | undefined
       const most = link.parts ? REQUEST_MOST : PIECE_MOST
       let size = 0
       while (link.queue.length && events.length < 500) {
         const event = JSON.stringify(link.queue[0])
         if (events.length && size + event.length > most) break
-        link.queue.shift()
+        const queued = link.queue.shift() as { modelFailure?: string }
+        if (queued.modelFailure) failure = queued.modelFailure
         events.push(event)
         size += event.length
       }
       // What comes from here on says for itself whether it is.
       link.due = link.queue.length > 0
       await post($, link, posted(events))
+      if (failure) link.deliveredFailure = failure
       // Holds that had no bridge to ask now have this one, told of them.
       if (!link.heard) {
         link.heard = true
@@ -538,22 +546,21 @@ async function look($: any) {
 
 async function link($: any, path: string) {
   let door: Door | undefined
-  if (path.endsWith('.port')) {
-    greeted.add(path)
-    try {
-      door = await greet($, path)
-    } catch (err) {
-      leave($, path)
-      return
-    } finally {
-      greeted.delete(path)
-    }
+  greeted.add(path)
+  try {
+    if (path.endsWith('.port')) door = await greet($, path)
+    // Existing bridges need the reset before this one gets its hello.
+    await resync($)
+  } catch {
+    leave($, path)
+    return
+  } finally {
+    greeted.delete(path)
   }
   const link: Link = { path, door, queue: [], due: false, sending: false, collecting: false, alive: true, heard: false }
   links.set(path, link)
   try {
     const version = await $.session.version()
-    sessionId = await $.session.id()
     // Taken in mid-turn, this mod saw no turn start: Claude says whether
     // it is busy.
     if (turnId === undefined) {
@@ -561,12 +568,14 @@ async function link($: any, path: string) {
       if (busyUnseen) lookTillIdle($)
     }
     title = await keptTitle($)
+    const cwd = await $.session.cwd()
     tell($, link, {
       t: 'hello',
       mod: MOD_VERSION,
       claude: version.version,
       session: sessionId,
-      cwd: await $.session.cwd(),
+      modelFailure: selection.failure,
+      cwd,
       working: turnId !== undefined || busyUnseen,
       mode,
       title,
@@ -619,29 +628,34 @@ async function opsFrom($: any, link: Link) {
 }
 
 async function obey($: any, link: Link, op: any) {
+  const session = op.session ?? sessionId
   try {
     switch (op.op) {
       case 'history':
         return await history($, link, Number(op.last) || 200)
       case 'send':
-        return await inOrder($, () => say($, link, op))
+        // Session tags and model acknowledgements arrived together. On an
+        // older bridge use only refusals delivered before this batch.
+        if (op.session == null && op.modelAck === undefined) op.modelAck = link.deliveredFailure
+        return await inOrder($, () => say($, link, op, session))
       case 'interrupt':
         if (turnId === undefined) return refuse($, link, 'nothing is running')
         return await $.turn.abort({ turnId })
       case 'model':
-        return await inOrder($, () => setModel($, link, op))
+        return await inOrder($, () => setModel($, link, op, session))
       case 'refresh':
         return await refresh($)
       default:
         return refuse($, link, `unknown ask: ${String(op.op)}`)
     }
   } catch (err) {
-    refuse($, link, err)
+    refuse($, link, err, op.itemId)
   }
 }
 
-function refuse($: any, link: Link, why: unknown) {
-  tell($, link, { t: 'refused', message: String((why as any)?.message ?? why) })
+function refuse($: any, link: Link, why: unknown, itemId?: string, modelFailure?: string) {
+  tell($, link, { t: 'refused', message: String((why as any)?.message ?? why), modelFailure,
+    ...(itemId ? { dropped: true, itemId } : {}) })
 }
 
 /** Has `goes` go on by itself: the phone hears where it fails. */
@@ -666,8 +680,9 @@ function inOrder($: any, goes: () => Promise<void>): Promise<void> {
 }
 
 async function history($: any, link: Link, last: number) {
+  const session = sessionId
   const rows = await $.session.messages({ last: Math.max(1, Math.min(ROWS_MOST, last)) })
-  sessionId = await $.session.id()
+  if (session !== sessionId) return
   // The pictures the newest calls gave back, as Claude saw them: a few,
   // newest first, within a budget of bytes.
   const pictures = new Map<string, unknown[]>()
@@ -690,9 +705,12 @@ async function history($: any, link: Link, last: number) {
       }
     }
   }
+  // The old session's history must not replace the new conversation.
+  await resync($)
+  if (session !== sessionId) return
   tell($, link, {
     t: 'rows',
-    session: sessionId,
+    session,
     asked: last,
     rows: Array.isArray(rows)
       ? rows.map((row: any) => ({
@@ -723,54 +741,141 @@ function cutUnits(content: unknown, limit: number): number | undefined {
   return typeof text === 'string' && text.length > limit ? text.length : undefined
 }
 
+// The session.end hook resyncs later. Check Claude itself after any wait.
+async function current($: any, session: string) {
+  try {
+    const active = await $.session.id()
+    return !!session && session === sessionId && session === active
+  } catch {
+    return false
+  }
+}
+
 /** What was said on the phone, as typed: a command runs; else it is a prompt.
  * Done once Claude has it to do, which may be a while before it does it. */
-async function say($: any, link: Link, op: any): Promise<void> {
+async function say($: any, link: Link, op: any, session: string): Promise<void> {
   const text = String(op.text ?? '')
   const pictures: string[] = Array.isArray(op.pictures) ? op.pictures.map(String) : []
   const files: string[] = Array.isArray(op.files) ? op.files.map(String) : []
-  const typed = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
-  if (typed && !pictures.length && !files.length) {
-    if (!commandNames.size) await listCommands($)
-    const name = typed[1] ?? ''
-    if (commandNames.has(name)) {
-      return byItself($, link, async () => {
-        await $.command.run({ command: name, args: typed[2] ?? '' })
-        if (name === 'model' || name === 'effort') await models($)
-      })
-    }
-  }
-  // Files go by their paths after the words, a line each, as a person
-  // pasting them would write them; Claude reads a picture to see it.
+  // Files follow the caption, one per line.
   const words = [text, ...pictures, ...files].filter((part) => part.length).join('\n')
   if (!words.trim()) return
+  const drop = (message: string) => {
+    if (op.itemId) return refuse($, link, message, op.itemId)
+    tell($, link, { t: 'refused', message, dropped: true, words: slim(words, 0), cutUnits: cutUnits(words, TEXT_KEPT) })
+  }
+  const commandDone = () => {
+    if (op.itemId) tell($, link, { t: 'commandDone', itemId: op.itemId })
+  }
+  const typed = pictures.length || files.length ? null : /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
+  const name = typed?.[1]
+  const args = typed?.[2] ?? ''
+  if (name === 'model') {
+    const changed = await changeModel($, link, session, async check => {
+      if (!commandNames.size) await listCommands($)
+      if (!commandNames.has(name)) throw new Error('The model command is unavailable in this session.')
+      await check()
+      await $.command.run({ command: name, args })
+      // Hooks can return transcript text without running the command.
+      await check()
+      await models($, args.trim())
+    }, op.itemId)
+    if (changed) commandDone()
+    return
+  }
+  if (name && !commandNames.size) await listCommands($)
+  if (!(await current($, session))) {
+    return drop('Cannot confirm the original session. Check the session before sending again.')
+  }
+  if (selection.changing || (selection.failure !== undefined && op.modelAck !== selection.failure)) {
+    return drop('Model change not confirmed. Check the model and send the message again.')
+  }
+  if (name && commandNames.has(name)) {
+    return byItself($, link, async () => {
+      try {
+        await $.command.run({ command: name, args })
+      } catch (err) {
+        return drop(String((err as any)?.message ?? err))
+      }
+      commandDone()
+      if (name === 'effort') await models($)
+    })
+  }
+  // Dispatch now, before the next model change. A refusal can arrive later.
   byItself($, link, async () => {
     let why: unknown
     try {
-      // A path may start with a slash. Submit it literally, and respect a
-      // refusal without retrying it as a command or editing the message.
       why = (await $.prompt.submit({ text: words, asUser: true }))?.drop
     } catch (err) {
       why = (err as any)?.message ?? String(err)
     }
-    // A hook of the session's turned it away, or Claude Code did: the phone
-    // shows it was not sent.
     if (why !== undefined) {
       const hint = words.trimStart().startsWith('/') ? ' For plain text, put a few words before the slash.' : ''
-      const message = `Claude Code did not take it: ${String(why)}${hint}`
-      tell($, link, { t: 'refused', message, dropped: true, words: slim(words, 0), cutUnits: cutUnits(words, TEXT_KEPT) })
+      drop(`Claude Code did not take it: ${String(why)}${hint}`)
+    } else if (op.itemId) {
+      tell($, link, { t: 'submitted', itemId: op.itemId })
     }
   })
 }
 
-async function setModel($: any, link: Link, op: any): Promise<void> {
+function modelDenied($: any, link: Link, err: unknown, itemId?: string) {
+  const modelFailure = `${copy}-${++failures}`
+  selection.failure = modelFailure
+  refuse($, link, err, itemId, modelFailure)
+  // Other bridges share the model, but the error belongs to the sender.
+  for (const other of links.values()) {
+    if (other.path !== link.path) tell($, other, { t: 'modelFailure', modelFailure })
+  }
+  return false
+}
+
+/** A denied selection must also stop prompts already queued behind it. */
+async function changeModel($: any, link: Link, session: string, apply: (check: () => Promise<void>) => Promise<void>, itemId?: string) {
+  const state = selection
+  const stale = () => {
+    refuse($, link, 'The session changed before the model could be selected.', itemId)
+    return false
+  }
+  if (!session || session !== sessionId) return stale()
+  if (state.changing) {
+    if (!(await current($, session)) || state !== selection) return stale()
+    return modelDenied($, link, 'A model change is still pending. Check the model before retrying.', itemId)
+  }
+  const before = state.failure
+  state.changing = true
+  try {
+    const check = async () => {
+      if (!(await current($, session)) || state !== selection) throw new Error('The session changed.')
+    }
+    await apply(check)
+    if (!(await current($, session)) || state !== selection) return stale()
+    // A second selection refused during our wait is newer than this success.
+    if (before && before === state.failure) {
+      state.failure = undefined
+      push($, { t: 'modelFailure', modelFailure: null })
+    }
+    return true
+  } catch (err) {
+    if (!(await current($, session)) || state !== selection) return stale()
+    return modelDenied($, link, err, itemId)
+  } finally {
+    state.changing = false
+  }
+}
+
+async function setModel($: any, link: Link, op: any, session: string): Promise<void> {
   const model = typeof op.model === 'string' ? op.model : ''
   const level = typeof op.effort === 'string' ? op.effort : ''
-  if (model) {
-    const set = await $.config.set({ key: 'model', value: model })
-    if (set && set.deny) refuse($, link, set.deny)
+  if (model || selection.changing) {
+    const changed = await changeModel($, link, session, async check => {
+      await check()
+      const set = await $.config.set({ key: 'model', value: model })
+      if (set?.deny !== undefined) throw new Error(String(set.deny))
+    })
+    if (!changed) return
   }
   const other = level !== '' && level !== (effortNext ?? effort)
+  if (other && !(await current($, session))) return refuse($, link, 'The session changed before effort could be set.')
   if (other) effortNext = level
   byItself($, link, async () => {
     try {
@@ -803,16 +908,26 @@ async function refresh($: any) {
   await usage($)
 }
 
-async function models($: any) {
+async function models($: any, requested?: string) {
   const rows = await $.config.list()
   const row = rows.find((r: any) => r.key === 'model')
+  const model = await $.session.model()
   push($, {
     t: 'models',
     options: Array.isArray(row?.options) ? row.options : [],
     value: row?.value,
-    model: await $.session.model(),
+    model,
     effort,
   })
+  // Claude accepts /model Opus and reports the built-in alias as opus.
+  // Provider model IDs can be case-sensitive.
+  const alias = requested?.toLowerCase()
+  const listed = alias && /^(?:sonnet|opus|haiku|fable|best|opusplan|default)(?:\[1m\])?$/.test(alias)
+    && Array.isArray(row?.options) && row.options.includes(alias)
+  if (requested && requested !== model && requested !== row?.value &&
+      !(listed && alias === row?.value) && !(alias === 'default' && row?.value === 'Default (recommended)')) {
+    throw new Error('Claude did not confirm the requested model.')
+  }
 }
 
 /** What Claude says it is doing: busy, waiting or idle; none where it does
@@ -880,6 +995,8 @@ async function resync($: any) {
   const now = await $.session.id()
   if (now === sessionId) return
   sessionId = now
+  lastSaid = Promise.resolve()
+  selection = { changing: false }
   turnId = undefined
   asks.clear()
   await writeNote($)
@@ -1234,6 +1351,7 @@ export const register: Register = (on) => {
   })
 
   on('session.append', async ($, e, next) => {
+    const session = sessionId
     const kept: any = await next(e)
     const message: any = kept?.message ?? e.message
     // A call's result, in any loop: its prompt, if one waits, is answered.
@@ -1245,6 +1363,7 @@ export const register: Register = (on) => {
     if (links.size && e.agentId === undefined && DOORS.includes(e.door)) {
       const origin: any = e.origin
       const content = message.content
+      if (session !== sessionId) return kept
       push($, {
         t: 'row',
         door: e.door,

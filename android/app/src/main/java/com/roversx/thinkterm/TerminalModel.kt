@@ -1439,7 +1439,8 @@ class TerminalModel(
         val previous = chat
         if (previous?.binding == next.binding && previous?.sessionKey == next.sessionKey) return
         val key = draftKey(next)
-        val first = chatWith?.agent == "codex" && previous?.binding == null && !next.binding.isNullOrEmpty()
+        val first = (chatWith?.agent == "codex" || chatWith?.agent == "claude") &&
+            previous?.binding == null && !next.binding.isNullOrEmpty()
         if (first) {
             chatDrafts.remove(draftKey(previous))
             val saved = chatDrafts.put(key, chatDraft)
@@ -1668,7 +1669,7 @@ class TerminalModel(
 
     private fun submitChat(text: String, binding: String?, attachments: List<ChatAttachment>, refused: (Boolean) -> Unit, accepted: () -> Unit) {
         if (binding != chat?.binding) return refused(false)
-        if (chatWith?.agent == "codex" || (binding != null && chat?.sessionKey != null)) {
+        if (chatWith?.agent == "codex" || chatWith?.agent == "claude" || (binding != null && chat?.sessionKey != null)) {
             if (pendingChatSubmission != null) return refused(false)
             val request = java.util.UUID.randomUUID().toString()
             pendingChatSubmission = ChatSubmission(request, accepted, refused)
@@ -1689,7 +1690,7 @@ class TerminalModel(
     fun chatAnswerQuestions(ask: String, answers: List<List<String>>) = core.chatAnswerSelectionsBound(ask, answers, chat?.binding)
     fun chatInterrupt(binding: String?) = core.chatInterruptBound(binding)
     /// Send again what was said as the user row `id` and did not go.
-    fun chatResend(id: String) = core.chatResendBound(id, chat?.binding)
+    fun chatResend(id: String, binding: String?) = core.chatResendBound(id, binding)
     /// The chat's background tasks, as their sheet shows them now.
     fun tasksPage(): TasksPage? = ChatTasks.page(core.view("tasks"))
     /// One agent of run `run`, as its own page shows it; null when it is gone.

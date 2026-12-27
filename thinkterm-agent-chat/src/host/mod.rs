@@ -183,6 +183,7 @@ impl Out {
     pub fn refused(&self, message: impl Into<String>) -> io::Result<()> {
         self.send(&Ev::Refused {
             message: message.into(),
+            item_id: None,
         })
     }
 }

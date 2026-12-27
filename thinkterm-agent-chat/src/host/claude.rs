@@ -1460,6 +1460,9 @@ struct Chat {
     copy: String,
     /// The running mod's version.
     version: u32,
+    /// The session and model refusal known when the phone queued a send.
+    session: Option<String>,
+    model_ack: Option<String>,
     /// Since when the turn has been running.
     since: Option<u64>,
     state: Option<AgentState>,
@@ -1516,11 +1519,23 @@ enum HistoryPosition {
 
 /// Something said here that Claude has not taken yet.
 struct Words {
-    /// What it shows by.
+    /// The bridge's submission ID. The phone may already have its own row.
     id: String,
+    client_id: Option<String>,
+    receipt: Receipt,
     said: String,
     /// The newest row of what was said when this was: its own comes after.
     after: HistoryPosition,
+}
+
+// Claude echoes only text. If several identical sends are pending, pair
+// the echo with the ID from prompt.submit, whichever arrives first.
+#[derive(PartialEq)]
+enum Receipt {
+    Pending,
+    Accepted,
+    // One echo for this text, not yet assigned to a phone row.
+    Echoed,
 }
 
 /// Whether `text`, a row's, is what was `said` here.
@@ -1544,6 +1559,8 @@ impl Chat {
             hello: false,
             copy: String::new(),
             version: 0,
+            session: None,
+            model_ack: None,
             since: None,
             state: None,
             asks: Vec::new(),
@@ -1617,19 +1634,62 @@ impl Chat {
         enqueue(&self.link, json!({ "op": "history", "last": last }));
     }
 
+    fn binding(&self) -> Option<String> {
+        self.session.as_ref().map(|session| {
+            format!("claude:{session}:{}", self.model_ack.as_deref().unwrap_or_default())
+        })
+    }
+
+    fn tell_binding(&self) -> Result<()> {
+        if let (Some(session), Some(binding)) = (&self.session, self.binding()) {
+            self.out.send(&Ev::ClaudeState { binding, session_key: format!("claude:{session}") })?;
+        }
+        Ok(())
+    }
+
+    fn queue_selection_or_send(&self, mut op: Value) {
+        if let Some(session) = &self.session {
+            op["session"] = json!(session);
+        }
+        if let Some(failure) = &self.model_ack {
+            op["modelAck"] = json!(failure);
+        }
+        enqueue(&self.link, op);
+    }
+
     /// The client's ask.
     fn op(&mut self, op: Op) -> Result<()> {
         if !self.hello {
             self.out.refused("Claude's chat is starting")?;
             return Ok(());
         }
+        // Compare the phone's snapshot before creating a preview or exposing
+        // text or paths to the plugin. Older phones have no binding field.
+        let observed = match &op {
+            Op::Send { binding, .. } | Op::SetModel { binding, .. } => binding.as_ref(),
+            _ => None,
+        };
+        if observed.is_some() && observed != self.binding().as_ref() {
+            let row = match op {
+                Op::Send { client_id, .. } => client_id,
+                _ => None,
+            };
+            self.out.send(&Ev::Refused {
+                message: "The Claude session or model changed. Check it before trying again.".into(),
+                item_id: Some(row.unwrap_or_default()),
+            })?;
+            return Ok(());
+        }
         match op {
             // These two open a picker in the terminal when given nothing:
             // the model menu is the phone's own.
-            Op::Send { text, attachments } if attachments.is_empty() && matches!(text.trim(), "/model" | "/effort") => {
-                self.out.refused("choose the model and how hard it thinks in the model menu")?;
+            Op::Send { text, attachments, client_id, .. } if attachments.is_empty() && matches!(text.trim(), "/model" | "/effort") => {
+                self.out.send(&Ev::Refused {
+                    message: "choose the model and how hard it thinks in the model menu".into(),
+                    item_id: client_id,
+                })?;
             }
-            Op::Send { text, attachments } => {
+            Op::Send { text, attachments, client_id, .. } => {
                 let (pictures, files): (Vec<_>, Vec<_>) = attachments.into_iter().filter(|a| a.path.is_some()).partition(|a| a.image);
                 let paths = |list: Vec<Attachment>| list.into_iter().filter_map(|a| a.path).collect::<Vec<_>>();
                 let (pictures, files) = (paths(pictures), paths(files));
@@ -1647,41 +1707,47 @@ impl Chat {
                     .filter(|part| !part.is_empty())
                     .collect();
                 let words = words.join("\n");
-                // A command shows once Claude runs it. A path, which has
-                // more slashes than its first, is words.
-                let first = text
-                    .split_whitespace()
-                    .next()
-                    .and_then(|word| word.strip_prefix('/'));
-                let may_be_command = first.is_some_and(|name| !name.contains('/'))
-                    && pictures.is_empty()
-                    && files.is_empty();
-                // Shown at once: Claude takes it when it rests, which may be
-                // a while into its turn. The row it is kept as, once taken,
-                // goes by the same id.
-                if !may_be_command && !words.trim().is_empty() {
+                let may_be_command = pictures.is_empty() && files.is_empty() && crate::claude_command(&text).is_some();
+                let client_id = client_id.filter(|id| id.starts_with("outgoing-") && id.len() <= 64);
+                let mut send = json!({ "op": "send", "text": text, "pictures": pictures, "files": files });
+                if may_be_command {
+                    // A command can be rejected before it ever reaches the
+                    // transcript. v15 reports its outcome using the phone ID.
+                    if let Some(id) = client_id {
+                        if self.version >= 15 {
+                            send["itemId"] = json!(id);
+                        } else {
+                            // Older plugins have no command completion event.
+                            self.out.send(&Ev::RemoveItems { ids: vec![id] })?;
+                        }
+                    }
+                } else if !words.trim().is_empty() {
                     self.sent += 1;
                     let id = format!("sent-{}-{}", super::now(), self.sent);
-                    if let Some(Said::Item(Item::User { text, attachments, .. })) = said(&id, &words, 0, self.cwd()) {
-                        self.send_item(Item::User {
-                            id: id.clone(),
-                            text,
-                            attachments,
-                        })?;
+                    if let Some(Said::Item(item @ Item::User { .. })) = said(&id, &words, 0, self.cwd()) {
+                        // A tagged phone already shows the original until Claude takes it.
+                        if client_id.is_none() {
+                            self.send_item(item)?;
+                        }
+                        if self.version >= 12 {
+                            send["itemId"] = json!(id);
+                        }
                         self.waiting_words.push_back(Words {
                             id,
-                            said: words.clone(),
+                            client_id,
+                            receipt: Receipt::Pending,
+                            said: words,
                             after: self.last_said.clone(),
                         });
                     }
                 }
-                enqueue(&self.link, json!({ "op": "send", "text": text, "pictures": pictures, "files": files }));
+                self.queue_selection_or_send(send);
             }
             Op::Interrupt => enqueue(&self.link, json!({ "op": "interrupt" })),
-            Op::SetModel { model, effort } => {
+            Op::SetModel { model, effort, .. } => {
                 let current = self.models.as_ref().map(|(_, value, _)| value.clone());
                 let model = (Some(&model) != current.as_ref() && !model.is_empty()).then_some(model);
-                enqueue(&self.link, json!({ "op": "model", "model": model, "effort": effort }));
+                self.queue_selection_or_send(json!({ "op": "model", "model": model, "effort": effort }));
             }
             Op::Answer { ask, choice, answers, .. } => self.answer(&ask, choice, answers)?,
             Op::Older => self.older()?,
@@ -1765,7 +1831,13 @@ impl Chat {
         match s("t") {
             "hello" => {
                 // The mod's first word, again after each reload of it.
-                let again = self.hello;
+                let session = ev["session"].as_str().map(str::to_owned);
+                if self.session.is_some() && session != self.session {
+                    self.waiting_words.clear();
+                }
+                self.session = session;
+                self.model_ack = ev["modelFailure"].as_str().map(str::to_owned);
+                self.tell_binding()?;
                 self.hello = true;
                 self.last_said = HistoryPosition::Unknown;
                 self.copy = copy.to_string();
@@ -1792,7 +1864,6 @@ impl Chat {
                 if self.version < version_in_folder(target) {
                     self.out.send(&Ev::Outdated)?;
                 }
-                let _ = again;
                 if let Some(mode) = ev["mode"].as_str().filter(|m| !m.is_empty()) {
                     self.out.send(&Ev::Mode { mode: mode.to_string() })?;
                 }
@@ -1801,9 +1872,12 @@ impl Chat {
             }
             "rows" => self.rows(ev)?,
             "reset" => {
+                self.waiting_words.clear();
+                self.session = ev["session"].as_str().map(str::to_owned);
+                self.model_ack = None;
+                self.tell_binding()?;
                 self.held.clear();
                 self.asks.clear();
-                self.waiting_words.clear();
                 self.last_said = HistoryPosition::Unknown;
                 self.tools.clear();
                 self.ended.clear();
@@ -1878,18 +1952,64 @@ impl Chat {
                     text: String::new(),
                 })?;
             }
-            "refused" => {
+            "commandDone" if s("itemId").starts_with("outgoing-") => {
+                self.out.send(&Ev::RemoveItems { ids: vec![s("itemId").to_string()] })?;
+            }
+            "submitted" => {
+                let pending = &mut self.waiting_words;
+                let Some(at) = pending.iter().position(|w| w.id == s("itemId")) else { return Ok(()) };
+                if pending[at].receipt != Receipt::Echoed {
+                    pending[at].receipt = Receipt::Accepted;
+                    let Some(early) = pending.iter().position(|w| {
+                        w.receipt == Receipt::Echoed && w.said.trim() == pending[at].said.trim()
+                    }) else { return Ok(()) };
+                    pending[early].receipt = Receipt::Pending;
+                }
+                let words = pending.remove(at).expect("matched submission");
+                let id = words.client_id.unwrap_or(words.id);
+                if let Some(item) = said(&id, &words.said, 0, self.cwd()) {
+                    self.said_item(item)?;
+                }
+            }
+            "modelFailure" | "refused" => {
+                if s("t") == "modelFailure" {
+                    self.model_ack = ev["modelFailure"].as_str().map(str::to_owned);
+                    return self.tell_binding();
+                }
                 // Something said here that Claude did not take: not shown
                 // again as waiting.
+                let mut item_id = String::new();
                 if ev["dropped"].as_bool() == Some(true) {
-                    let at = match ev["words"].as_str() {
-                        Some(words) => self.waiting(words, ev["cutUnits"].as_u64()),
+                    let at = match (ev["itemId"].as_str(), ev["words"].as_str()) {
+                        (Some(id), ..) if id.starts_with("outgoing-") => {
+                            item_id = id.to_string();
+                            None
+                        }
+                        (Some(id), ..) => self.waiting_words.iter().position(|words| words.id == id),
+                        (None, Some(words)) => self.waiting(words, ev["cutUnits"].as_u64()),
                         // A mod that does not say which: they go in order.
-                        None => Some(0),
+                        (None, None) => Some(0),
                     };
-                    at.and_then(|at| self.waiting_words.remove(at));
+                    if let Some(words) = at.and_then(|at| self.waiting_words.remove(at)) {
+                        if words.receipt == Receipt::Echoed {
+                            // This echo belongs to a different copy of the same prompt.
+                            if let Some(other) = self.waiting_words.iter_mut().find(|w| {
+                                w.client_id.is_some() && w.receipt == Receipt::Pending && w.said.trim() == words.said.trim()
+                            }) {
+                                other.receipt = Receipt::Echoed;
+                            }
+                        }
+                        item_id = words.client_id.unwrap_or(words.id);
+                    }
                 }
-                self.out.refused(s("message"))?
+                self.out.send(&Ev::Refused {
+                    message: s("message").to_owned(),
+                    item_id: Some(item_id),
+                })?;
+                if let Some(failure) = ev["modelFailure"].as_str() {
+                    self.model_ack = Some(failure.to_owned());
+                    self.tell_binding()?;
+                }
             }
             "mode" if !s("mode").is_empty() => self.out.send(&Ev::Mode { mode: s("mode").to_string() })?,
             // Renamed, or a session taken up with a name of its own (or none).
@@ -1907,7 +2027,10 @@ impl Chat {
         self.asked = asked;
         self.more = rows.len() >= asked && asked < ROWS_MOST;
         if ev["rows"].is_array() && asked > 0 {
-            self.found_kept(&rows);
+            let ids = self.found_kept(&rows);
+            if !ids.is_empty() {
+                self.out.send(&Ev::RemoveItems { ids })?;
+            }
         }
         let items = history_items(&rows, self.cwd());
         if self.paging {
@@ -1937,6 +2060,7 @@ impl Chat {
         let waiting: Vec<Item> = self
             .waiting_words
             .iter()
+            .filter(|words| words.client_id.is_none())
             .filter_map(|words| match said(&words.id, &words.said, 0, self.cwd()) {
                 Some(Said::Item(item)) => Some(item),
                 _ => None,
@@ -1954,16 +2078,44 @@ impl Chat {
             .iter()
             .enumerate()
             .filter(|(_, words)| same_words(&words.said, text, cut_units));
-        let (at, _) = matches.next()?;
-        if cut_units.is_some() && matches.next().is_some() {
+        let (at, first) = matches.next()?;
+        // A shared prefix cannot identify different endings. Identical
+        // originals can still be told apart by the plugin's receipt.
+        if cut_units.is_some() && matches.any(|(_, w)| {
+            self.version < 16 || first.client_id.is_none() || w.client_id.is_none() || w.said != first.said
+        }) {
             return None;
         }
         Some(at)
     }
 
+    fn take_echo(&mut self, at: usize) -> Option<Words> {
+        let pending = &mut self.waiting_words;
+        if pending[at].client_id.is_none() {
+            return pending.drain(..=at).last();
+        }
+        if self.version >= 16 {
+            let text = pending[at].said.trim();
+            let mut same = pending.iter().enumerate()
+                .filter(|(_, w)| w.client_id.is_some() && w.said.trim() == text);
+            if same.clone().nth(1).is_some() {
+                if let Some((i, _)) = same.clone().find(|(_, w)| w.receipt == Receipt::Accepted) {
+                    return pending.remove(i);
+                }
+                // The phone already shows both originals. Don't create a third row.
+                if let Some((i, _)) = same.find(|(_, w)| w.receipt == Receipt::Pending) {
+                    pending[i].receipt = Receipt::Echoed;
+                }
+                return None;
+            }
+        }
+        pending.remove(at)
+    }
+
     /// Lets go of what waits no more, going by the session's `rows`: they
     /// hold what was taken while no link told of it.
-    fn found_kept(&mut self, rows: &[Value]) {
+    fn found_kept(&mut self, rows: &[Value]) -> Vec<String> {
+        let mut confirmed = Vec::new();
         let said: Vec<_> = rows
             .iter()
             .filter(|row| row["role"] == "user")
@@ -1997,6 +2149,9 @@ impl Chat {
                 }
             });
             if let Some(at) = kept {
+                if let Some(id) = words.client_id.take() {
+                    confirmed.push(id);
+                }
                 from = start + at + 1;
                 false
             } else {
@@ -2013,6 +2168,7 @@ impl Chat {
         } else if rows.is_empty() && !self.paging {
             self.last_said = HistoryPosition::Empty;
         }
+        confirmed
     }
 
     /// A row the session kept, as it was kept.
@@ -2031,10 +2187,8 @@ impl Chat {
             "prompt" | "command" => {
                 let text = texts(&content);
                 let pictures = content.iter().filter(|b| b["type"] == "image").count();
-                // Said here and shown already: kept under the id it showed
-                // by. The mod says so of another phone's words too, which
-                // are none that wait here. What was said before it was taken
-                // before it.
+                // A phone keeps its own pending rows until their individual
+                // outcomes arrive. A later echo cannot confirm an earlier row.
                 let ours = ev["door"] == "prompt" && ev["ours"].as_bool() == Some(true);
                 let taken = ours
                     .then(|| self.waiting(&text, ev["cutUnits"].as_u64()))
@@ -2042,17 +2196,18 @@ impl Chat {
                     .filter(|&at| {
                         !matches!(&self.waiting_words[at].after, HistoryPosition::After(id) if id == &uuid)
                     });
-                let id = match taken.and_then(|at| self.waiting_words.drain(..=at).last()) {
-                    Some(words) => {
-                        // History can also repeat a prompt seen live.
-                        for waiting in &mut self.waiting_words {
-                            waiting.after = HistoryPosition::After(uuid.clone());
-                        }
-                        words.id
+                self.last_said = HistoryPosition::After(uuid.clone());
+                let (id, text) = if let Some(at) = taken {
+                    let words = self.take_echo(at);
+                    // A replay of this row cannot confirm another send.
+                    for waiting in &mut self.waiting_words {
+                        waiting.after = self.last_said.clone();
                     }
-                    None => uuid.clone(),
+                    let Some(words) = words else { return Ok(()) };
+                    (words.client_id.unwrap_or(words.id), words.said)
+                } else {
+                    (uuid, text)
                 };
-                self.last_said = HistoryPosition::After(uuid);
                 if let Some(item) = said(&id, &text, pictures, self.cwd()) {
                     self.said_item(item)?;
                 }
@@ -4311,7 +4466,7 @@ mod tests {
             path: Some("/h/ThinkTerm_Uploads/a.png".into()),
             thumb: None,
         };
-        chat.op(Op::Send { text: "look".into(), attachments: vec![picture] }).unwrap();
+        chat.op(Op::Send { text: "look".into(), attachments: vec![picture], client_id: None, binding: None }).unwrap();
         let ops = &take_ops(&link, "c1", 1, Duration::ZERO)["ops"];
         assert_eq!(ops[0], json!({"op": "send", "seq": 2, "text": "look", "pictures": ["/h/ThinkTerm_Uploads/a.png"], "files": []}));
         let shown = lines(&buffer).into_iter().find_map(|ev| match ev { Ev::Item { item: Item::User { id, text, attachments }, .. } => Some((id, text, attachments)), _ => None }).unwrap();
@@ -4333,11 +4488,13 @@ mod tests {
             chat.op(Op::Send {
                 text: text.into(),
                 attachments: vec![],
+                client_id: None,
+                binding: None,
             })
             .unwrap();
             assert!(lines(&buffer).is_empty(), "{text}");
         }
-        chat.op(Op::Send { text: "/model".into(), attachments: vec![] }).unwrap();
+        chat.op(Op::Send { text: "/model".into(), attachments: vec![], client_id: None, binding: None }).unwrap();
         assert!(matches!(&lines(&buffer)[..], [Ev::Refused { .. }]));
     }
 
@@ -4378,6 +4535,8 @@ mod tests {
             chat.op(Op::Send {
                 text: text.into(),
                 attachments,
+                client_id: None,
+                binding: None,
             })
             .unwrap();
             let expected = taken.lines().next().unwrap();
@@ -4424,6 +4583,8 @@ mod tests {
             chat.op(Op::Send {
                 text: text.to_string(),
                 attachments: vec![],
+                client_id: None,
+                binding: None,
             })
             .unwrap();
         }
@@ -4487,7 +4648,7 @@ mod tests {
                     assert!(matches!(chat.last_said, HistoryPosition::Unknown));
                 }
             }
-            chat.op(Op::Send { text: "continue".into(), attachments: vec![] }).unwrap();
+            chat.op(Op::Send { text: "continue".into(), attachments: vec![], client_id: None, binding: None }).unwrap();
             told_said(&buffer);
             // Either the initial history arrived late or the anchor was
             // omitted. In neither case can we date the identical prompt.
@@ -4565,6 +4726,8 @@ mod tests {
         chat.op(Op::Send {
             text: "and this".into(),
             attachments: vec![],
+            client_id: None,
+            binding: None,
         })
         .unwrap();
         chat.event("c1", &taken("u4", "and this"), &t).unwrap();
@@ -4580,6 +4743,8 @@ mod tests {
         chat.op(Op::Send {
             text: "yes".into(),
             attachments: vec![],
+            client_id: None,
+            binding: None,
         })
         .unwrap();
         told_said(&buffer);
@@ -4669,6 +4834,420 @@ mod tests {
         // A short one is that only as a whole.
         assert!(!same_words("go on with it", "go on", None));
         assert!(same_words(" go on\n", "go on", None));
+    }
+
+    #[test]
+    fn sends_keep_the_session_and_denial_known_when_queued() {
+        let (mut chat, buffer, link) = chat();
+        let t = target(1, None);
+        chat.event("c", &json!({"t":"hello","mod":12,"session":"one"}), &t).unwrap();
+        let send = || Op::Send { text: "go".into(), attachments: vec![], client_id: None, binding: None };
+        chat.op(Op::SetModel { model: "opus".into(), effort: None, binding: None }).unwrap();
+        chat.op(send()).unwrap();
+        chat.event("c", &json!({"t":"refused","modelFailure":"denial","message":"no"}), &t).unwrap();
+        chat.op(send()).unwrap();
+        let ops = &take_ops(&link, "c", 0, Duration::ZERO)["ops"];
+        assert_eq!(ops[1]["session"], "one");
+        assert_eq!(ops[2]["session"], "one");
+        assert!(ops[2]["modelAck"].is_null());
+        assert_eq!(ops[3]["modelAck"], "denial");
+
+        // Even identical messages can be refused in reverse order.
+        let refused = json!({"t":"refused","dropped":true,"itemId":ops[3]["itemId"],"message":"no"});
+        chat.event("c", &refused, &t).unwrap();
+        assert_eq!(chat.waiting_words.len(), 1);
+        assert_eq!(ops[2]["itemId"], chat.waiting_words[0].id);
+        assert!(matches!(lines(&buffer).last(), Some(Ev::Refused {item_id: Some(id), ..}) if id == &ops[3]["itemId"]));
+        chat.event("c", &json!({"t":"reset","session":"two"}), &t).unwrap();
+        chat.op(send()).unwrap();
+        chat.event("c", &refused, &t).unwrap();
+        assert_eq!(chat.waiting_words.len(), 1);
+        let batch = take_ops(&link, "c", 4, Duration::ZERO);
+        assert_eq!(batch["ops"][1]["session"], "two");
+        assert!(batch["ops"][1]["modelAck"].is_null());
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn a_late_claude_echo_after_a_reconnect_retires_only_the_uncertain_send() {
+        use crate::view::{Chat as Phone, Row};
+        let t = target(1, None);
+        let hello = json!({"t":"hello","session":"one","mod":15});
+        let empty = json!({"t":"rows","asked":400,"rows":[]});
+        let deliver = |phone: &mut Phone, buffer: &Arc<Mutex<Vec<u8>>>| {
+            for event in lines(buffer) { phone.apply(event); }
+            buffer.lock().unwrap().clear();
+        };
+        for history in [false, true] {
+            let text = "continue".to_string();
+            let mut phone = Phone::new(1, "claude");
+            let (mut first, buffer, _) = chat();
+            first.event("c", &hello, &t).unwrap();
+            first.event("c", &empty, &t).unwrap();
+            deliver(&mut phone, &buffer);
+            let id = phone.sending(&text, &[]).unwrap();
+            first.op(Op::Send {
+                text: text.clone(), attachments: vec![], client_id: Some(id.clone()),
+                binding: phone.binding().map(str::to_owned),
+            }).unwrap();
+            deliver(&mut phone, &buffer);
+            phone.lost();
+            phone.reconnecting();
+            let (mut next, buffer, _) = chat();
+            next.event("c", &hello, &t).unwrap();
+            if history {
+                let row = kept("u", &text);
+                next.event("c", &json!({"t":"rows","asked":400,"rows":[row]}), &t).unwrap();
+            } else {
+                next.event("c", &empty, &t).unwrap();
+                deliver(&mut phone, &buffer);
+                next.event("c", &taken("u", &text), &t).unwrap();
+            }
+            deliver(&mut phone, &buffer);
+            let rows = phone.view().rows;
+            assert_eq!(rows.iter().filter(|r| matches!(r, Row::User { .. })).count(), 1, "{history}");
+            assert!(phone.resend(&id).is_none(), "a confirmed send must not run twice");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn claude_commands_survive_a_refusal_and_retire_on_success() {
+        let t = target(1, None);
+        for switched in [true, false] {
+            let (mut host, buffer, link) = chat();
+            let mut phone = crate::view::Chat::new(1, "claude");
+            let deliver = |phone: &mut crate::view::Chat| {
+                for event in lines(&buffer) { phone.apply(event); }
+                buffer.lock().unwrap().clear();
+            };
+            host.event("c", &json!({"t":"hello","session":"one","mod":15}), &t).unwrap();
+            host.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+            deliver(&mut phone);
+            let text = format!("/review {}", "details ".repeat(10_000));
+            let id = phone.sending(&text, &[]).expect("command needs a local original");
+            let send = |binding: &str| Op::Send {
+                text: text.clone(), attachments: vec![], client_id: Some(id.clone()), binding: Some(binding.into()),
+            };
+            if switched {
+                host.event("c", &json!({"t":"reset","session":"two"}), &t).unwrap();
+            }
+            host.op(send(phone.binding().unwrap())).unwrap();
+            if !switched {
+                let ops = take_ops(&link, "c", 0, Duration::ZERO);
+                let tag = &ops["ops"][1]["itemId"];
+                assert_eq!(tag, &id);
+                host.event("c", &json!({"t":"refused","message":"pending","dropped":true,"itemId":tag}), &t).unwrap();
+            }
+            deliver(&mut phone);
+            let (original, _) = phone.resend(&id).expect("retry refused command");
+            assert_eq!(original.len(), text.len());
+            assert_eq!(original, text);
+            host.op(send(phone.binding().unwrap())).unwrap();
+            host.event("c", &json!({"t":"commandDone","itemId":id}), &t).unwrap();
+            deliver(&mut phone);
+            assert!(phone.into_pending_sends().is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn a_replacement_bridge_cannot_lose_or_resubmit_an_unconfirmed_send() {
+        let t = target(1, None);
+        let text = "x".repeat(300_000);
+        let file = Attachment {
+            name: "a.txt".into(), path: Some("/h/ThinkTerm_Uploads/a.txt".into()), image: false, thumb: None,
+        };
+        let greet = |phone: &mut crate::view::Chat| {
+            let (mut bridge, buffer, _) = chat();
+            bridge.event("c", &json!({"t":"hello","session":"one","mod":14}), &t).unwrap();
+            bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+            for event in lines(&buffer) { phone.apply(event); }
+            buffer.lock().unwrap().clear();
+            (bridge, buffer)
+        };
+        for loss in ["lost", "ended", "evicted", "during replay"] {
+            let mut phone = crate::view::Chat::new(1, "claude");
+            let (mut bridge, buffer) = greet(&mut phone);
+            let id = phone.sending(&text, std::slice::from_ref(&file)).unwrap();
+            bridge.op(Op::Send {
+                text: text.clone(), attachments: vec![file.clone()], client_id: Some(id.clone()),
+                binding: phone.binding().map(str::to_owned),
+            }).unwrap();
+            for event in lines(&buffer) { phone.apply(event); }
+            buffer.lock().unwrap().clear();
+            match loss {
+                "lost" => phone.lost(),
+                "ended" => phone.ended(false, "closed"),
+                "evicted" => phone = phone.into_pending_sends().unwrap().into_chat(1),
+                _ => {
+                    bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+                    phone.apply(lines(&buffer).into_iter().next().unwrap());
+                }
+            }
+            phone.reconnecting();
+            greet(&mut phone);
+            assert!(phone.take_held().is_empty(), "{loss}");
+            let (again, files) = phone.resend(&id).unwrap();
+            assert_eq!(again.len(), text.len());
+            assert_eq!(again, text);
+            assert_eq!(files, [file.clone()]);
+            assert!(phone.resend(&id).is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn a_model_correction_keeps_held_sends_bound_across_reconnect() {
+        let (mut bridge, buffer, _) = chat();
+        let t = target(1, None);
+        let mut phone = crate::view::Chat::new(1, "claude");
+        let mut apply = |phone: &mut crate::view::Chat, event: Value| {
+            bridge.event("c", &event, &t).unwrap();
+            for event in lines(&buffer) { phone.apply(event); }
+            buffer.lock().unwrap().clear();
+        };
+        let hello = json!({"t":"hello","session":"one","mod":14});
+        apply(&mut phone, hello.clone());
+        apply(&mut phone, json!({"t":"refused","message":"denied","modelFailure":"denial"}));
+        assert_eq!(phone.binding(), Some("claude:one:denial"));
+        apply(&mut phone, json!({"t":"modelFailure","modelFailure":null}));
+        assert_eq!(phone.binding(), Some("claude:one:"));
+        phone.lost();
+        let id = phone.sending("held", &[]).unwrap();
+        phone.reconnecting();
+        apply(&mut phone, hello);
+        apply(&mut phone, json!({"t":"rows","asked":400,"rows":[]}));
+        assert_eq!(phone.take_held(), [(id, "held".into(), vec![])]);
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn a_send_in_transit_cannot_adopt_a_later_session_or_model_refusal() {
+        let target = target(1, None);
+        for change in [
+            json!({"t":"reset","session":"two"}),
+            json!({"t":"refused","modelFailure":"denial","message":"model denied"}),
+        ] {
+            let (mut bridge, buffer, link) = chat();
+            let mut phone = crate::view::Chat::new(1, "claude");
+            let deliver = |phone: &mut crate::view::Chat| {
+                for event in lines(&buffer) { phone.apply(event); }
+                buffer.lock().unwrap().clear();
+            };
+            bridge.event("c", &json!({"t":"hello","session":"one","mod":13}), &target).unwrap();
+            bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &target).unwrap();
+            deliver(&mut phone);
+            let observed = phone.binding().unwrap().to_owned();
+            let file = Attachment {
+                name: "a.txt".into(), path: Some("/h/ThinkTerm_Uploads/a.txt".into()), image: false, thumb: None,
+            };
+            let id = phone.sending("go", std::slice::from_ref(&file)).unwrap();
+            let send = |binding: &str| Op::Send {
+                text: "go".into(), attachments: vec![file.clone()], client_id: Some(id.clone()), binding: Some(binding.into()),
+            };
+            // No update has reached the phone yet.
+            bridge.event("c", &change, &target).unwrap();
+            bridge.op(send(&observed)).unwrap();
+            bridge.op(Op::SetModel { model: "opus".into(), effort: None, binding: Some(observed.clone()) }).unwrap();
+            assert!(bridge.waiting_words.is_empty());
+            let ops = take_ops(&link, "c", 0, Duration::ZERO);
+            assert!(ops["ops"].as_array().unwrap().iter().all(|op| op["op"] == "history"));
+            bridge.event("c", &json!({"t":"rows","asked":400,"rows":[kept("other", "go")]}), &target).unwrap();
+            deliver(&mut phone);
+            assert_ne!(phone.binding(), Some(observed.as_str()));
+            assert!(phone.take_held().is_empty());
+            assert_eq!(phone.resend(&id), Some(("go".into(), vec![file.clone()])));
+            bridge.op(send(phone.binding().unwrap())).unwrap();
+            assert_eq!(bridge.waiting_words.len(), 1);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn a_reset_returns_pending_prompts_even_if_the_refusal_follows_history() {
+        let (mut bridge, buffer, _) = chat();
+        let mut phone = crate::view::Chat::new(1, "claude");
+        let t = target(1, None);
+        let deliver = |phone: &mut crate::view::Chat| {
+            for event in lines(&buffer) { phone.apply(event); }
+            buffer.lock().unwrap().clear();
+        };
+        bridge.event("c", &json!({"t":"hello","session":"one","mod":13}), &t).unwrap();
+        bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+        deliver(&mut phone);
+        let done = phone.sending("already sent", &[]).unwrap();
+        bridge.op(Op::Send {
+            text: "already sent".into(), attachments: vec![], client_id: Some(done.clone()),
+            binding: phone.binding().map(str::to_owned),
+        }).unwrap();
+        let id = phone.sending("continue", &[]).unwrap();
+        bridge.op(Op::Send {
+            text: "continue".into(), attachments: vec![], client_id: Some(id.clone()),
+            binding: phone.binding().map(str::to_owned),
+        }).unwrap();
+        bridge.event("c", &json!({"t":"rows","asked":400,"rows":[kept("prior", "already sent")]}), &t).unwrap();
+        assert_eq!(bridge.waiting_words.len(), 1);
+        let item = bridge.waiting_words[0].id.clone();
+        deliver(&mut phone);
+        bridge.event("c", &json!({"t":"reset","session":"two"}), &t).unwrap();
+        bridge.event("c", &json!({"t":"rows","asked":400,"rows":[kept("new", "continue")]}), &t).unwrap();
+        bridge.event("c", &json!({"t":"refused","itemId":item,"dropped":true,"message":"changed"}), &t).unwrap();
+        deliver(&mut phone);
+        assert!(phone.take_held().is_empty());
+        assert!(phone.resend(&done).is_none());
+        assert_eq!(phone.resend(&id), Some(("continue".into(), vec![])));
+        assert!(phone.resend(&id).is_none());
+    }
+
+    #[test]
+    fn two_identical_echoes_can_precede_both_submission_results() {
+        let (mut bridge, buffer, _) = chat();
+        let t = target(1, None);
+        bridge.event("c", &json!({"t":"hello","mod":16,"session":"one"}), &t).unwrap();
+        let text = "a".repeat(20_000);
+        for id in ["outgoing-1", "outgoing-2"] {
+            bridge.op(Op::Send {
+                text: text.clone(), attachments: vec![], client_id: Some(id.into()), binding: None,
+            }).unwrap();
+        }
+        for uuid in ["u1", "u2"] {
+            let mut echo = taken(uuid, &text[..16_384]);
+            echo["cutUnits"] = json!(text.len());
+            bridge.event("c", &echo, &t).unwrap();
+        }
+        for i in [1, 0] {
+            let receipt = json!({"t":"submitted","itemId":bridge.waiting_words[i].id});
+            bridge.event("c", &receipt, &t).unwrap();
+        }
+        assert!(bridge.waiting_words.is_empty());
+        assert_eq!(told_said(&buffer), told(&[("outgoing-2", &text), ("outgoing-1", &text)]));
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn identical_prompts_keep_the_refused_phone_row_retryable() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let t = target(1, None);
+            let (mut bridge, buffer, _) = chat();
+            let mut phone = crate::view::Chat::new(1, "claude");
+            bridge.event("c", &json!({"t":"hello","mod":16,"session":"one"}), &t).unwrap();
+            bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+            for event in lines(&buffer) { phone.apply(event); }
+            buffer.lock().unwrap().clear();
+            let mut send = || {
+                let id = phone.sending("continue", &[]).unwrap();
+                bridge.op(Op::Send {
+                    text: "continue".into(), attachments: vec![], client_id: Some(id.clone()),
+                    binding: phone.binding().map(str::to_owned),
+                }).unwrap();
+                (id, bridge.waiting_words.back().unwrap().id.clone())
+            };
+            let (first, first_tag) = send();
+            let (second, second_tag) = send();
+            let echo = taken("second", "continue");
+            let accepted = json!({"t":"submitted","itemId":second_tag});
+            let refused = json!({"t":"refused","itemId":first_tag,"dropped":true,"message":"denied"});
+            for which in order {
+                bridge.event("c", [&echo, &accepted, &refused][which], &t).unwrap();
+                for event in lines(&buffer) { phone.apply(event); }
+                buffer.lock().unwrap().clear();
+                let rows = phone.view().rows;
+                assert_eq!(rows.iter().filter(|r| matches!(r, crate::view::Row::User { .. })).count(), 2);
+            }
+            assert_eq!(phone.resend(&first), Some(("continue".into(), vec![])));
+            assert!(phone.resend(&second).is_none());
+            assert!(bridge.waiting_words.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn overlapping_refusals_follow_the_original_phone_rows() {
+        use crate::view::Row;
+        let (mut bridge, buffer, _) = chat();
+        let mut phone = crate::view::Chat::new(1, "claude");
+        let t = target(1, None);
+        let deliver = |phone: &mut crate::view::Chat| {
+            for event in lines(&buffer) {
+                assert!(phone.line(&serde_json::to_string(&event).unwrap()));
+            }
+            buffer.lock().unwrap().clear();
+        };
+        let hello = json!({"t":"hello","mod":15,"session":"one"});
+        bridge.event("c", &hello, &t).unwrap();
+        bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+        deliver(&mut phone);
+        let mut ids = Vec::new();
+        for text in ["one", "two", "three"] {
+            let id = phone.sending(text, &[]).unwrap();
+            ids.push(id.clone());
+            phone.sent_as(Some(id.clone()));
+            bridge.op(Op::Send { text: text.into(), attachments: vec![], client_id: Some(id), binding: None }).unwrap();
+            deliver(&mut phone);
+        }
+        let failed = |phone: &crate::view::Chat| {
+            phone.view().rows.into_iter().filter_map(|row| match row {
+                Row::User { text, sending: Some("failed"), .. } => Some(text),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        // A history reset must leave the pending originals on the phone.
+        bridge.event("c", &hello, &t).unwrap();
+        bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+        deliver(&mut phone);
+        assert_eq!(phone.view().rows.iter().filter(|row| matches!(row, Row::User { .. })).count(), 3);
+        bridge.event("c", &taken("u3", "three"), &t).unwrap();
+        deliver(&mut phone);
+        assert_eq!(bridge.waiting_words.len(), 2);
+        bridge.event("c", &json!({"t":"refused","message":"model denied"}), &t).unwrap();
+        deliver(&mut phone);
+        assert!(failed(&phone).is_empty());
+        for index in 0..2 {
+            bridge.event("c", &json!({
+                "t":"refused","message":"not sent","dropped":true,"itemId":bridge.waiting_words[0].id
+            }), &t).unwrap();
+            deliver(&mut phone);
+            assert_eq!(failed(&phone), &["one","two"][..=index]);
+        }
+        for (id, text) in ids.iter().zip(["one","two"]) {
+            assert_eq!(phone.resend(id).unwrap().0, text);
+        }
+        assert!(phone.resend(&ids[2]).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn dropped_slash_text_is_retryable() {
+        retry_dropped_prompt("/ is full");
+    }
+
+    #[test]
+    #[cfg(feature = "view")]
+    fn a_dropped_long_prompt_can_be_retried_in_full() {
+        retry_dropped_prompt(&"x".repeat(300_000));
+    }
+
+    #[cfg(feature = "view")]
+    fn retry_dropped_prompt(text: &str) {
+        let (mut bridge, buffer, _) = chat();
+        let t = target(1, None);
+        let mut phone = crate::view::Chat::new(1, "claude");
+        let deliver = |phone: &mut crate::view::Chat| {
+            for event in lines(&buffer) { phone.apply(event); }
+            buffer.lock().unwrap().clear();
+        };
+        bridge.event("c", &json!({"t":"hello","mod":15,"session":"one"}), &t).unwrap();
+        bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+        deliver(&mut phone);
+        let id = phone.sending(text, &[]).unwrap();
+        phone.sent_as(Some(id.clone()));
+        bridge.op(Op::Send { text: text.into(), attachments: vec![], client_id: Some(id.clone()), binding: None }).unwrap();
+        deliver(&mut phone);
+        let drop = json!({"t":"refused","message":"not sent","dropped":true,"itemId":bridge.waiting_words[0].id});
+        bridge.event("c", &drop, &t).unwrap();
+        deliver(&mut phone);
+        assert_eq!(phone.resend(&id).unwrap().0, text);
     }
 
     #[test]

@@ -32,6 +32,9 @@ type Options = {
   /** The bridge is of a ThinkTerm from before posts came in parts. */
   older?: boolean
   commands?: string[]
+  modelOptions?: string[]
+  modelCommandError?: string
+  denyModel?: (name: string) => string | undefined
   /** Why another hook of the session's turns a prompt away, where one does;
    * throws where Claude Code itself does. */
   drops?: (text: string) => string | undefined
@@ -66,7 +69,7 @@ async function hmac(key: Uint8Array, what: string): Promise<string> {
 
 /** What is beneath the mod: a session in a ThinkTerm pane, `files` on the
  * disk, and a bridge that has the key and does as `host/claude.rs` does. */
-function world(on: any, env: Record<string, string>, files: Record<string, string> = {}, { instead, older, commands = [], drops, theirs }: Options = {}) {
+function world(on: any, env: Record<string, string>, files: Record<string, string> = {}, { instead, older, commands = [], modelOptions = [], modelCommandError, denyModel, drops, theirs }: Options = {}) {
   const clock = mock.clock(on)
   const disk = new Map(Object.entries(files))
   const asked: Asked[] = []
@@ -95,12 +98,18 @@ function world(on: any, env: Record<string, string>, files: Record<string, strin
 
   mock.env(on, { WEZTERM_PANE: '7', ...env })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'one' }))
+  let session = 'one'
+  on('session.id', () => ({ value: session }))
   on('session.cwd', () => ({ value: '/w' }))
   on('session.version', () => ({ value: { version: '2.1.354', base: '2.1.354' } }))
   on('session.info', () => ({ value: { transcriptPath: '', state: { status: 'waiting' } } }))
-  on('session.messages', () => ({ value: rows }))
-  on('session.model', () => ({ value: 'claude' }))
+  on('session.messages', async () => {
+    const value = rows.slice()
+    await held.get('history')
+    return { value }
+  })
+  let model = 'claude'
+  on('session.model', () => ({ value: model }))
   on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: [], cost: {} } }))
   on('command.list', async () => {
     await held.get('list')
@@ -109,17 +118,23 @@ function world(on: any, env: Record<string, string>, files: Record<string, strin
   on('command.run', async (_: any, e: any) => {
     did.push(`/${e.command} ${e.args}`.trim())
     await held.get(e.command)
+    if (e.command === 'model' && modelCommandError) return { text: modelCommandError }
+    if (e.command === 'model') model = modelOptions.find(name => name === e.args.toLowerCase()) ?? e.args
     return { text: '' }
   })
-  on('config.list', () => ({ value: [] }))
+  on('config.list', () => ({ value: [{ key: 'model', value: model, options: modelOptions }] }))
   on('config.set', async (_: any, e: any) => {
     await held.get(e.key)
+    const deny = e.key === 'model' && denyModel?.(e.value)
+    if (deny) return { deny }
+    if (e.key === 'model') model = e.value
     did.push(`${e.key}=${e.value}`)
     return { value: e.value }
   })
-  on('prompt.submit', (_: any, e: any) => {
+  on('prompt.submit', async (_: any, e: any) => {
     // The plugin runtime itself rejects leading slashes before this hook.
     const drop = drops?.(e.text)
+    if (drop) await held.get('refusal')
     if (drop) return { drop }
     prompts.push(e.text)
     did.push(e.text)
@@ -248,6 +263,9 @@ function world(on: any, env: Record<string, string>, files: Record<string, strin
 
   return {
     clock,
+    switchSession(id: string) {
+      session = id
+    },
     settle,
     /** Lets time pass, so much of it after the other. */
     async pass(ms: number, step = 500) {
@@ -724,6 +742,37 @@ test('the phone or bridge supplies a visible caption for attachments sent on the
   expect(prompts).toEqual([`Photos\n${A_PICTURE}`, `Attachments\n${file}`])
 })
 
+test('a history read spanning a session switch cannot replace the new conversation', async ($, on) => {
+  const { events, rows, ask, hold, settle, switchSession } = world(on, LINUX, A_SOCKET)
+  await $.session.start(SESSION)
+  await settle()
+  rows.push({ role: 'user', uuid: 'old', text: 'old message' })
+  const release = hold('history')
+  ask({ op: 'history', last: 400 })
+  await settle()
+  switchSession('two')
+  release()
+  await settle()
+  expect(events.filter(e => e.t === 'rows')).toEqual([])
+  expect(events.filter(e => e.t === 'reset').map(e => e.session)).toEqual(['two'])
+  rows.splice(0, 1, { role: 'user', uuid: 'new', text: 'new message' })
+  ask({ op: 'history', last: 400 })
+  await settle()
+  expect(events.filter(e => e.t === 'rows').map(e => e.rows[0].text)).toEqual(['new message'])
+})
+
+test('linking a second phone after a session switch resets the first phone', async ($, on) => {
+  const { disk, asked, settle, switchSession, pass } = world(on, LINUX, A_SOCKET)
+  await $.session.start(SESSION)
+  await settle()
+  switchSession('two')
+  disk.set(ON_SOCKET.replace('-9.sock', '-10.sock'), '')
+  await pass(1500)
+  const first = asked.filter(a => a.way === ON_SOCKET && a.path.startsWith('/ev?'))
+    .flatMap(a => JSON.parse(a.body).events)
+  expect(first.filter(e => e.t === 'reset').map(e => e.session)).toEqual(['two'])
+})
+
 test('only shortened prompts carry their original UTF-16 length', async ($, on) => {
   const { events, rows, ask, settle } = world(on, LINUX, A_SOCKET)
   const messages = ['a'.repeat(4096), 'a'.repeat(5000), 'a'.repeat(16384), 'a'.repeat(16383) + '😀']
@@ -823,16 +872,226 @@ test('each operation gets its own wait once it reaches the front', async ($, on)
   expect(did).toEqual(['/clear', 'model=opus', 'use opus'])
 })
 
-test('one that does not come to an end holds up the rest for a moment only', async ($, on) => {
-  const { did, ask, hold, pass } = world(on, WINDOWS, A_PORT)
-  hold('model')
+for (const change of [{ op: 'model', model: 'opus' }, { op: 'send', text: '/model opus' }]) {
+  test(`an unconfirmed ${change.op} cannot take a queued prompt to the old model`, async ($, on) => {
+    const { ask, hold, pass, settle, prompts, events } = world(on, LINUX, A_SOCKET, { commands: ['model'] })
+    const release = hold('model')
+    ask(change, { op: 'send', text: 'private', pictures: [A_PICTURE], itemId: 'first' })
+    await $.session.start(SESSION)
+    await pass(4000)
+    expect(events.some(e => e.dropped)).toBe(false)
+    await pass(2000)
+    expect(prompts).toEqual([])
+    expect(events.filter(e => e.dropped).map(e => e.itemId)).toEqual(['first'])
+    release()
+    await settle()
+    ask({ op: 'send', text: 'after' })
+    await settle()
+    expect(prompts).toEqual(['after'])
+  })
+}
+
+test('the configured model alias can have different casing from the typed command', async ($, on) => {
+  const { ask, settle, prompts, events } = world(on, LINUX, A_SOCKET, {
+    commands: ['model'], modelOptions: ['opus', 'sonnet'],
+  })
+  ask({ op: 'send', text: '/model Opus', itemId: 'outgoing-1' }, { op: 'send', text: 'for opus' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(prompts).toEqual(['for opus'])
+  expect(events.filter(e => e.t === 'commandDone').map(e => e.itemId)).toEqual(['outgoing-1'])
+})
+
+test('a case mismatch in a provider model ID does not confirm the selection', async ($, on) => {
+  const { ask, settle, prompts, events } = world(on, LINUX, A_SOCKET, {
+    commands: ['model'], modelOptions: ['provider/alpha'],
+  })
+  ask({ op: 'send', text: '/model Provider/Alpha', itemId: 'outgoing-1' }, { op: 'send', text: 'private' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(prompts).toEqual([])
+  expect(events.find(e => e.modelFailure)?.itemId).toBe('outgoing-1')
+})
+
+test('a command reports success or refusal for exactly its own phone row', async ($, on) => {
+  const { ask, settle, events, did } = world(on, LINUX, A_SOCKET, { commands: ['review'] })
+  ask({ op: 'send', session: 'past', text: '/review previous', itemId: 'outgoing-1' },
+      { op: 'send', session: 'one', text: '/review this', itemId: 'outgoing-2' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(did).toEqual(['/review this'])
+  expect(events.filter(e => e.dropped).map(e => e.itemId)).toEqual(['outgoing-1'])
+  expect(events.filter(e => e.t === 'commandDone').map(e => e.itemId)).toEqual(['outgoing-2'])
+})
+
+test('a successful model selection supersedes an earlier denial for later prompts', async ($, on) => {
+  const { did, events, ask, settle } = world(on, LINUX, A_SOCKET, {
+    denyModel: name => name === 'unavailable' ? 'not available' : undefined,
+  })
+  ask({ op: 'model', model: 'unavailable' }, { op: 'model', model: 'opus' }, { op: 'send', text: 'use opus' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(did).toEqual(['model=opus', 'use opus'])
+  expect(events.some(event => event.dropped)).toBe(false)
+  expect(events.filter(e => e.t === 'modelFailure').map(e => e.modelFailure)).toEqual([null])
+})
+
+test('a stale model request cannot block sends in the new session', async ($, on) => {
+  const { ask, settle, switchSession, prompts, events, did } = world(on, LINUX, A_SOCKET, { commands: ['model'] })
+  await $.session.start(SESSION)
+  await settle()
+  switchSession('two')
+  ask({ op: 'history', last: 400 })
+  await settle()
+  ask({ op: 'model', session: 'one', model: 'opus' }, { op: 'send', session: 'one', text: '/model opus' },
+      { op: 'send', session: 'two', text: 'new' })
+  await settle()
+  expect(events.filter(e => e.t === 'refused')).toHaveLength(2)
+  expect(events.some(e => e.modelFailure)).toBe(false)
+  expect(did).toEqual(['new'])
+  expect(prompts).toEqual(['new'])
+})
+
+test('a model denial arriving after reset belongs to the old session', async ($, on) => {
+  const { ask, hold, settle, pass, switchSession, prompts, events } = world(on, LINUX, A_SOCKET, {
+    denyModel: () => 'not available',
+  })
+  const release = hold('model')
+  ask({ op: 'model', session: 'one', model: 'opus' })
+  await $.session.start(SESSION)
+  await settle()
+  switchSession('two')
+  ask({ op: 'history', last: 400 })
+  await pass(6000)
+  ask({ op: 'send', session: 'two', text: 'before' })
+  await settle()
+  release()
+  await settle()
+  ask({ op: 'send', session: 'two', text: 'after' })
+  await settle()
+  expect(events.some(e => e.modelFailure)).toBe(false)
+  expect(prompts).toEqual(['before', 'after'])
+})
+
+test('a typed model selection can correct a denied model before the next send', async ($, on) => {
+  const { did, ask, settle } = world(on, LINUX, A_SOCKET, { commands: ['model'], denyModel: () => 'unavailable' })
+  ask({ op: 'model', model: 'unavailable' }, { op: 'send', text: '/model opus' }, { op: 'send', text: 'use opus' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(did).toEqual(['/model opus', 'use opus'])
+})
+
+test('a queued prompt stays in its original session even before the reset notification', async ($, on) => {
+  const { ask, hold, settle, switchSession, prompts, events } = world(on, LINUX, A_SOCKET)
+  const release = hold('model')
+  ask({ op: 'model', model: 'opus' }, { op: 'send', text: 'private', itemId: 'pending', pictures: [A_PICTURE] })
+  await $.session.start(SESSION)
+  await settle()
+  switchSession('two')
+  release()
+  await settle()
+  expect(prompts).toEqual([])
+  expect(events.filter(event => event.dropped).map(event => event.itemId)).toEqual(['pending'])
+  expect(events.some(event => event.words?.includes(A_PICTURE))).toBe(false)
+})
+
+test('a command returning transcript text without changing the model does not release a prompt', async ($, on) => {
+  const { ask, settle, prompts, events } = world(on, LINUX, A_SOCKET, {
+    commands: ['model'], modelCommandError: 'Model unavailable',
+  })
+  ask({ op: 'send', text: '/model opus' }, { op: 'send', text: 'one' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(prompts).toEqual([])
+  expect(events.filter(event => event.dropped).map(event => event.words)).toEqual(['one'])
+})
+
+test('a denied model change blocks every poll until the bridge has seen the denial', async ($, on) => {
+  const { did, events, ask, settle } = world(on, LINUX, A_SOCKET, { denyModel: () => 'unavailable' })
   ask({ op: 'model', model: 'opus' }, { op: 'send', text: 'one' })
   await $.session.start(SESSION)
-  await pass(4000)
+  await settle()
   expect(did).toEqual([])
-  await pass(2000)
-  expect(did).toEqual(['one'])
+  expect(events.filter(event => event.dropped).map(event => event.words)).toEqual(['one'])
+  // Already queued on the bridge, delivered in a separate poll.
+  ask({ op: 'send', text: 'two', session: 'one' })
+  await settle()
+  expect(did).toEqual([])
+  expect(events.filter(event => event.dropped).map(event => event.words)).toEqual(['one', 'two'])
+  const denial = events.find(event => event.t === 'refused' && !event.dropped)
+  ask({ op: 'send', text: 'sent deliberately', modelAck: denial.modelFailure })
+  await settle()
+  expect(did).toEqual(['sent deliberately'])
 })
+
+for (const second of [{ op: 'model', model: 'sonnet' }, { op: 'send', text: '/model sonnet' }]) {
+  test(`a late success cannot clear a newer ${second.op} refusal`, async ($, on) => {
+    const { ask, hold, events, did, pass, settle } = world(on, LINUX, A_SOCKET, {
+      commands: ['model'], denyModel: name => name === 'sonnet' ? 'unavailable' : undefined, modelCommandError: 'unavailable',
+    })
+    const release = hold('model')
+    ask({ op: 'model', model: 'opus' }, second)
+    await $.session.start(SESSION)
+    await pass(6000)
+    const failures = events.filter(e => e.t === 'refused' && e.modelFailure)
+    expect(failures).toHaveLength(1)
+    release()
+    await settle()
+    ask({ op: 'send', session: 'one', text: 'for sonnet' })
+    await settle()
+    expect(did).toEqual(['model=opus'])
+    expect(events.some(e => e.dropped && e.words === 'for sonnet')).toBe(true)
+    ask({ op: 'send', session: 'one', modelAck: failures[0].modelFailure, text: 'for opus' })
+    await settle()
+    expect(did).toEqual(['model=opus', 'for opus'])
+  })
+}
+
+test('an older bridge can retry after delivery of the failure, but its queued prompt cannot', async ($, on) => {
+  const { ask, settle, did, events } = world(on, LINUX, A_SOCKET, { older: true, denyModel: () => 'denied' })
+  ask({ op: 'model', model: 'opus' }, { op: 'send', text: 'already waiting' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(events.some(e => e.dropped && e.words === 'already waiting')).toBe(true)
+  ask({ op: 'send', text: 'retry' })
+  await settle()
+  expect(did).toEqual(['retry'])
+})
+
+test('a slow refusal does not delay another prompt', async ($, on) => {
+  const { ask, settle, hold, prompts, events } = world(on, LINUX, A_SOCKET, {
+    drops: text => text === 'one' ? 'denied' : undefined,
+  })
+  const release = hold('refusal')
+  ask({ op: 'send', itemId: 'first', text: 'one' }, { op: 'send', itemId: 'second', text: 'two' })
+  await $.session.start(SESSION)
+  await settle()
+  expect(prompts).toEqual(['two'])
+  release()
+  await settle()
+  expect(events.filter(e => e.dropped).map(e => e.itemId)).toEqual(['first'])
+})
+
+for (const elapsed of [1000, 6000]) {
+  test(`both identical prompts are submitted before a later model change (refusal after ${elapsed}ms)`, async ($, on) => {
+    let calls = 0
+    const { ask, pass, settle, hold, did, events } = world(on, LINUX, A_SOCKET, {
+      drops: () => ++calls === 1 ? 'denied' : undefined,
+    })
+    const release = hold('refusal')
+    ask({ op: 'send', itemId: 'first', session: 'one', text: 'continue' },
+        { op: 'send', itemId: 'second', session: 'one', text: 'continue' },
+        { op: 'model', session: 'one', model: 'opus' })
+    await $.session.start(SESSION)
+    await pass(elapsed)
+    expect(did).toEqual(['continue', 'model=opus'])
+    expect(events.filter(e => e.t === 'submitted').map(e => e.itemId)).toEqual(['second'])
+    release()
+    await settle()
+    expect(events.filter(e => e.dropped).map(e => e.itemId)).toEqual(['first'])
+    expect(did).toEqual(['continue', 'model=opus'])
+  })
+}
 
 test('words are told some at a time, and what comes after them at once', async ($, on) => {
   const { asked, events, settle, pass } = world(on, WINDOWS, A_PORT)

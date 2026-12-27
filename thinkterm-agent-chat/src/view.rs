@@ -169,6 +169,8 @@ struct Outgoing {
     attachments: Vec<Attachment>,
     /// Why it did not go, when it did not.
     failed: Option<String>,
+    /// An explicit refusal cannot be acknowledged by matching history text.
+    retry_only: bool,
     /// Said while the chat was not connected: it goes once it is
     /// (`take_held`), as nothing of it left the phone.
     held: bool,
@@ -842,6 +844,9 @@ impl Chat {
         match ev {
             Ev::RemoveItems { ids } => {
                 let removed: HashSet<_> = ids.into_iter().collect();
+                if self.agent == "claude" {
+                    self.outgoing.retain(|out| !removed.contains(&out.id));
+                }
                 self.items.retain(|item| !removed.contains(item.id()));
                 self.writing.retain(|id| !removed.contains(id));
                 self.times.retain(|id, _| !removed.contains(id));
@@ -872,6 +877,30 @@ impl Chat {
                 }
             }
             Ev::Unconfirmed => self.notify(tr("chat-submission-unconfirmed")),
+            Ev::ClaudeState { binding, session_key } => {
+                if self.binding.as_ref() != Some(&binding) {
+                    // The initial binding belongs to this subscription.
+                    // What was typed during discovery has not left the phone.
+                    let switched = self.session_key.as_ref().is_some_and(|old| old != &session_key);
+                    if switched {
+                        self.last_taken = None;
+                        self.stand_ins.clear();
+                        self.items.clear();
+                        self.asks.clear();
+                        self.history_seen = false;
+                        self.history_loaded = false;
+                    }
+                    for out in &mut self.outgoing {
+                        if switched || (self.binding.is_some() && out.held) {
+                            out.held = false;
+                            out.retry_only = true;
+                            out.failed.get_or_insert_with(|| "Check the Claude session and model before resending.".into());
+                        }
+                    }
+                    self.binding = Some(binding);
+                    self.session_key = Some(session_key);
+                }
+            }
             Ev::Binding { id, session_key } => {
                 if self.binding.as_ref() != Some(&id) {
                     *self = Self::new(self.pane, &self.agent);
@@ -1034,14 +1063,16 @@ impl Chat {
                 self.notify(tr_args("chat-installed", &args));
                 self.problem = Some((Some(Need::PiRestart), String::new()));
             }
-            Ev::Refused { message } => {
+            Ev::Refused { message, item_id } => {
                 // What was refused may be the older history asked for, the
                 // reload sent, or what was just said: then marked as not
                 // sent.
                 let theirs = self.loading_older || self.reloading;
                 self.loading_older = false;
                 self.reloading = false;
-                if let Some(id) = self.last_sent.take().filter(|_| !theirs) {
+                if let Some(id) = item_id {
+                    self.not_sent(&id, &message);
+                } else if let Some(id) = self.last_sent.take().filter(|_| !theirs) {
                     self.refused_send(&id, &message);
                 }
                 let mut args = FluentArgs::new();
@@ -1526,6 +1557,8 @@ impl Chat {
         self.mark_answers(&mut rows, resting);
         // What was said here and not taken yet, after all of it.
         for out in &self.outgoing {
+            let uncertain = self.agent == "claude" && out.failed.is_some() && !out.retry_only;
+            let retry = out.failed.is_some() && (!uncertain || self.history_ready());
             rows.push(Row::User {
                 id: out.id.clone(),
                 text: out.text.clone(),
@@ -1539,9 +1572,10 @@ impl Chat {
                         path: sent.path.clone(),
                     })
                     .collect(),
-                sending: Some(if out.failed.is_some() { "failed" } else { "sending" }),
-                failed: out.failed.as_ref().map(|_| tr("chat-not-sent")),
-                note: if out.failed.is_some() { None } else { self.mid_turn_note(&out.id) },
+                sending: Some(if retry { "failed" } else { "sending" }),
+                failed: retry.then(|| tr(if uncertain { "chat-retry" } else { "chat-not-sent" })),
+                note: if uncertain { Some(tr("chat-submission-unconfirmed")) }
+                    else if out.failed.is_some() { None } else { self.mid_turn_note(&out.id) },
             });
         }
         rows
@@ -1583,13 +1617,14 @@ impl Chat {
 
     /// The person said `text`, with `attachments`: on show at once as
     /// sending, until the agent takes it. Its id, for whether it went
-    /// (`sent_as`, `not_sent`) -- none for a command (`/compact`), which no
-    /// agent shows as said; words that only start with a slash (a path) or
+    /// (`sent_as`, `not_sent`). Bound Claude commands keep a local original
+    /// until acknowledged. Words that only start with a slash (a path) or
     /// a dollar sign are words. Said while the chat is not connected, it is
     /// held, to go once it is (`take_held`).
     pub fn sending(&mut self, text: &str, attachments: &[Attachment]) -> Option<String> {
         let words = text.trim();
-        if attachments.is_empty() && (words.is_empty() || command_typed(words).is_some()) {
+        let tracks_commands = self.agent == "claude" && self.binding.is_some() && self.connected();
+        if attachments.is_empty() && (words.is_empty() || (!tracks_commands && command_typed(&self.agent, words).is_some())) {
             return None;
         }
         self.sent_count += 1;
@@ -1601,6 +1636,7 @@ impl Chat {
             text: text.to_string(),
             attachments: attachments.to_vec(),
             failed: None,
+            retry_only: false,
             held: !self.connected(),
         });
         Some(id)
@@ -1642,6 +1678,7 @@ impl Chat {
     pub fn not_sent(&mut self, id: &str, why: &str) {
         if let Some(out) = self.outgoing.iter_mut().find(|out| out.id == id) {
             out.failed = Some(why.to_string());
+            out.retry_only = self.agent == "claude";
             out.held = false;
         }
     }
@@ -1676,7 +1713,13 @@ impl Chat {
     pub fn resend(&mut self, id: &str) -> Option<(String, Vec<Attachment>)> {
         let ready = self.connected() && self.history_seen;
         let out = self.outgoing.iter_mut().find(|out| out.id == id && out.failed.is_some())?;
+        // A tap just as the channel drops cannot pre-authorize a duplicate
+        // before the new history has had a chance to confirm the original.
+        if self.agent == "claude" && !out.retry_only && !ready {
+            return None;
+        }
         out.failed = None;
+        out.retry_only = false;
         out.held = !ready;
         let again = ready.then(|| (out.text.clone(), out.attachments.clone()));
         // Said again: into the turn under way now, if any.
@@ -1710,26 +1753,32 @@ impl Chat {
     /// files, whose words a bridge puts its own way (their paths after them).
     /// What is held never left the phone, and is no item's.
     fn taken(&mut self, item: &Item, fresh: bool) {
-        let Item::User { id, text, .. } = item else {
+        let Item::User { id, text, attachments } = item else {
             return;
         };
         if self.outgoing.is_empty() || self.stand_ins.contains_key(id) || self.evicted_user_ids.contains(id) {
             return;
         }
-        let words = uploads_named(text).0;
-        let at = self
-            .outgoing
-            .iter()
-            .position(|out| !out.held && out.text.trim() == words.trim())
-            .or_else(|| {
-                fresh
-                    .then(|| {
-                        self.outgoing
-                            .iter()
-                            .position(|out| !out.held && out.failed.is_none() && !out.attachments.is_empty())
-                    })
-                    .flatten()
-            });
+        // On a live Claude link only the phone's own row can confirm a send.
+        // A new link can instead find an uncertain send in the transcript.
+        let at = if self.agent == "claude" && self.binding.is_some() {
+            self.outgoing.iter().position(|out| {
+                if out.held || out.retry_only {
+                    return false;
+                }
+                if id.starts_with("outgoing-") {
+                    return out.id == *id;
+                }
+                out.failed.is_some()
+                    && out.text.trim() == text.trim()
+                    && out.attachments.iter().map(|a| &a.path).eq(attachments.iter().map(|a| &a.path))
+            })
+        } else {
+            let words = uploads_named(text).0;
+            self.outgoing.iter().position(|out| !out.held && out.text.trim() == words.trim()).or_else(|| {
+                self.outgoing.iter().position(|out| fresh && !out.held && out.failed.is_none() && !out.attachments.is_empty())
+            })
+        };
         if let Some(at) = at {
             let out = self.outgoing.remove(at);
             self.stand_ins.insert(id.clone(), out.id.clone());
@@ -1952,7 +2001,7 @@ impl Chat {
     /// is kept in mind, to tell when the agent has taken it.
     pub fn may_send(&mut self, text: &str) -> bool {
         let again = self.refused.take().is_some_and(|refused| refused == text);
-        let Some(name) = command_typed(text) else {
+        let Some(name) = command_typed(&self.agent, text) else {
             return true;
         };
         // The agent has not said what it takes (an older bridge).
@@ -3172,7 +3221,10 @@ fn command_kind(command: &CommandInfo) -> CommandKind {
 
 /// The command `text` begins with, when it begins with one: `/name`, a
 /// word of its own (not a path such as `/usr/bin`).
-fn command_typed(text: &str) -> Option<&str> {
+fn command_typed<'a>(agent: &str, text: &'a str) -> Option<&'a str> {
+    if agent == "claude" {
+        return crate::claude_command(text);
+    }
     let word = text.split_whitespace().next()?;
     let name = word.strip_prefix('/')?;
     let mut chars = name.chars();
@@ -4437,6 +4489,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_tagged_claude_echo_can_claim_a_live_send() {
+        let file = Attachment {
+            name: "a.png".into(), image: true, path: Some("/h/ThinkTerm_Uploads/a.png".into()), thumb: None,
+        };
+        let user = |id: &str, text: &str, attachments| Item::User { id: id.into(), text: text.into(), attachments };
+        let mut chat = Chat::new(1, "claude");
+        let hello = || Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false };
+        let history = |items| Ev::History { items, more: false, reset: true };
+        chat.apply(Ev::ClaudeState { binding: "claude:one:".into(), session_key: "claude:one".into() });
+        chat.apply(hello());
+        chat.apply(history(vec![]));
+        let id = chat.sending("look", std::slice::from_ref(&file)).unwrap();
+        chat.apply(Ev::item(user("terminal", "another prompt", vec![])));
+        chat.apply(Ev::item(user("other", "look", vec![])));
+        assert_eq!(chat.outgoing[0].id, id);
+        chat.apply(Ev::Refused { item_id: Some(id.clone()), message: "denied".into() });
+        assert_eq!(chat.resend(&id), Some(("look".into(), vec![file.clone()])));
+
+        // On a replacement channel a bare caption is still not the upload.
+        chat.lost();
+        assert!(chat.resend(&id).is_none(), "a lost answer cannot become a queued retry");
+        chat.apply(hello());
+        chat.apply(history(vec![user("caption", "look", vec![])]));
+        assert_eq!(chat.outgoing[0].id, id);
+        assert!(matches!(chat.view().rows.last(), Some(Row::User {
+            sending: Some("failed"), note: Some(warning), ..
+        }) if warning == &tr("chat-submission-unconfirmed")));
+        chat.reconnecting();
+        chat.apply(hello());
+        chat.apply(history(vec![user("received", "look", vec![file])]));
+        assert!(chat.outgoing.is_empty());
+        assert!(chat.take_held().is_empty());
+    }
+
+    #[test]
     fn replaying_an_old_identical_message_does_not_acknowledge_an_evicted_send() {
         let hello = || Ev::Hello { protocol: 3, agent: "pi".into(), title: None, guessed: false };
         let user = |id: &str| Item::User { id: id.into(), text: "again".into(), attachments: vec![] };
@@ -4506,7 +4593,7 @@ mod tests {
         // Refused just after it went: not sent, and a tap sends it again.
         let refused = chat.sending("again", &[]).unwrap();
         chat.sent_as(Some(refused.clone()));
-        chat.apply(Ev::Refused { message: "busy".into() });
+        chat.apply(Ev::Refused { message: "busy".into(), item_id: None });
         assert_eq!(state_of(&chat, "again"), Some(Some("failed")));
         assert_eq!(chat.resend(&refused).map(|(text, _)| text), Some("again".to_string()));
         assert_eq!(state_of(&chat, "again"), Some(Some("sending")));
@@ -4514,10 +4601,10 @@ mod tests {
         // A refusal of something else marks nothing: another op, or the
         // older history asked for just before.
         chat.sent_as(None);
-        chat.apply(Ev::Refused { message: "nothing is running".into() });
+        chat.apply(Ev::Refused { message: "nothing is running".into(), item_id: None });
         chat.sent_as(Some(refused.clone()));
         chat.loading_older = true;
-        chat.apply(Ev::Refused { message: "no older history".into() });
+        chat.apply(Ev::Refused { message: "no older history".into(), item_id: None });
         assert_eq!(state_of(&chat, "again"), Some(Some("sending")));
 
         // A bridge that shows what was said at once, then refuses it: back
@@ -4526,7 +4613,7 @@ mod tests {
         chat.sent_as(Some(shown.clone()));
         chat.apply(Ev::Item { item: user("sent-1", "look here"), partial: false });
         assert_eq!(state_of(&chat, "look here"), Some(None));
-        chat.apply(Ev::Refused { message: "dropped".into() });
+        chat.apply(Ev::Refused { message: "dropped".into(), item_id: None });
         assert_eq!(state_of(&chat, "look here"), Some(Some("failed")));
         assert!(!chat.items.iter().any(|item| item.id() == "sent-1"));
 

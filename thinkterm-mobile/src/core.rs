@@ -1724,8 +1724,8 @@ impl State {
             self.publish_chat();
             return;
         };
-        if chat.agent == "codex" {
-            // Codex's bridge has no Submission event. The core owns a row
+        if matches!(chat.agent.as_str(), "codex" | "claude") {
+            // Neither bridge emits Submission events. The core owns a row
             // once sent or held for this conversation, even during a redial.
             let accepted = self.chat_say(text, attachments);
             self.publish_submission(&request, accepted);
@@ -1734,7 +1734,8 @@ impl State {
         }
         // Keep the editor's draft until the host confirms this exact request.
         let row = chat.model.sending(&text, &attachments);
-        if self.chat_op_with_request(ChatOp::Send { text, attachments }, Some(&request)) {
+        let op = ChatOp::Send { text, attachments, client_id: None, binding: None };
+        if self.chat_op_with_request(op, Some(&request)) {
             self.pending_submission = Some(PendingSubmission { request, sent: Instant::now(), probed: false });
             self.chat.as_mut().unwrap().model.sent_as(row);
         } else {
@@ -1828,7 +1829,7 @@ impl State {
                 }
             }
             ChatCmd::SetModel { model, effort } => {
-                self.chat_op_or_end(ChatOp::SetModel { model, effort });
+                self.chat_op_or_end(ChatOp::SetModel { model, effort, binding: None });
             }
             ChatCmd::Answer { ask, choice, answers, selections } => {
                 let choice = match choice.as_str() {
@@ -2153,7 +2154,9 @@ impl State {
         if let (Some((generation, _)), Some(link)) = (kept.channel, &self.link) {
             link.chat_close(generation);
         }
-        let binding = kept.model.binding().map(str::to_owned);
+        // Claude restores the local outbox by pane. The next ClaudeState
+        // checks its saved binding before any held message can leave.
+        let binding = kept.model.binding().filter(|_| kept.agent != "claude").map(str::to_owned);
         if let Some(pending) = kept.model.into_pending_sends() {
             self.pending_sends.insert((kept.server, kept.pane, kept.agent, binding), pending);
         }
@@ -2232,6 +2235,8 @@ impl State {
         let Some(chat) = self.chat.as_mut() else {
             return false;
         };
+        // chat_accepts already compared the native snapshot with this exact
+        // binding. The remote bridge must still check it after SSH transit.
         let encoded = if let Some(id) = chat.model.binding() {
             serde_json::to_value(&op).and_then(|mut v| {
                 v["binding"] = serde_json::json!(id);
@@ -2285,9 +2290,12 @@ impl State {
         text: String,
         attachments: Vec<thinkterm_agent_chat::Attachment>,
     ) -> bool {
+        let client_id = id.clone().filter(|_| self.chat.as_ref().is_some_and(|chat| chat.agent == "claude"));
         let sent = self.chat_op(ChatOp::Send {
             text: text.clone(),
             attachments,
+            client_id,
+            binding: None,
         });
         let Some(chat) = self.chat.as_mut() else {
             return false;
@@ -4853,6 +4861,68 @@ mod tests {
     }
 
     #[test]
+    fn claude_sends_words_held_during_discovery_once_after_history() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "claude".into(), subscription: Some(1) });
+        let generation = state.chat.as_ref().unwrap().generation;
+        let event = |state: &mut State, ev: Ev| {
+            let line = serde_json::to_string(&ev).unwrap();
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line });
+        };
+        state.chat_submit("early".into(), 1, None, "hello".into(), vec![]);
+        event(&mut state, Ev::ClaudeState { binding: "claude:one:".into(), session_key: "claude:one".into() });
+        event(&mut state, Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false });
+        while let Ok(message) = wire.try_recv() {
+            assert!(!matches!(message, Out::ChatLine { .. }));
+        }
+        for _ in 0..2 {
+            event(&mut state, Ev::History { items: vec![], more: false, reset: true });
+        }
+        let Out::ChatLine { line, .. } = wire.try_recv().unwrap() else { panic!("no send") };
+        assert!(matches!(serde_json::from_str::<ChatOp>(&line).unwrap(),
+            ChatOp::Send { binding: Some(b), text, client_id: Some(_), .. } if b == "claude:one:" && text == "hello"));
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[test]
+    fn claude_uses_the_phones_binding_and_does_not_retarget_held_sends() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "claude".into(), subscription: Some(1) });
+        let context = |id: &str| Ev::ClaudeState { binding: id.into(), session_key: "claude:one".into() };
+        let model = &mut state.chat.as_mut().unwrap().model;
+        model.apply(context("seen"));
+        model.apply(Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false });
+        model.apply(Ev::History { items: vec![], more: false, reset: true });
+        state.chat_submit("send".into(), 1, Some("seen".into()), "hello".into(), vec![]);
+        assert!(state.pending_submission.is_none());
+        state.handle(Cmd::ChatAction(Some("seen".into()), ChatCmd::SetModel { model: "opus".into(), effort: None }));
+        state.chat.as_mut().unwrap().model.lost();
+        state.chat_submit("held".into(), 1, Some("seen".into()), "wait".into(), vec![]);
+        let model = &mut state.chat.as_mut().unwrap().model;
+        model.apply(context("denied"));
+        model.apply(Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false });
+        model.apply(Ev::History { items: vec![], more: false, reset: true });
+        state.chat_send_held();
+        state.chat_submit("stale".into(), 1, Some("seen".into()), "stale".into(), vec![]);
+        let mut sent = Vec::new();
+        while let Ok(message) = wire.try_recv() {
+            if let Out::ChatLine { line, .. } = message {
+                sent.push(serde_json::from_str::<ChatOp>(&line).unwrap());
+            }
+        }
+        assert!(matches!(&sent[..], [
+            ChatOp::Send { binding: Some(a), client_id: Some(_), .. },
+            ChatOp::SetModel { binding: Some(b), .. },
+        ] if a == "seen" && a == b));
+    }
+
+    #[test]
     fn claude_sends_the_caption_shown_for_a_bare_attachment_and_keeps_paths_literal() {
         use crate::ssh::Out;
         use thinkterm_agent_chat::{Attachment, Ev};
@@ -4880,6 +4950,8 @@ mod tests {
         let caption = sent[0]["text"].as_str().unwrap();
         assert!(!caption.trim().is_empty());
         assert_eq!(sent[0]["attachments"][0]["path"], path);
+        assert_eq!(sent[0]["client_id"], "outgoing-1");
+        assert_eq!(sent[1]["client_id"], "outgoing-2");
         assert_eq!(sent[1]["text"], "/usr/bin/x is missing");
         let view = state.chat.as_ref().unwrap().model.view();
         assert!(view.rows.iter().any(|row| {
@@ -6007,7 +6079,7 @@ mod tests {
                 let mut sends = Vec::new();
                 while let Ok(msg) = wire.try_recv() {
                     if let Out::ChatLine { line, .. } = msg {
-                        if let ChatOp::Send { text, attachments } = serde_json::from_str(&line).unwrap() {
+                        if let ChatOp::Send { text, attachments, .. } = serde_json::from_str(&line).unwrap() {
                             sends.push((text, attachments));
                         }
                     }

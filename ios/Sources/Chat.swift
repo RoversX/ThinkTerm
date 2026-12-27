@@ -1391,16 +1391,16 @@ struct ChatPage: View {
                             )
                     }
                 }
-                // Said while it worked: whether the turn under way took it.
-                if let note, sending != "failed" {
+                // Keep a delivery warning separate from the retry button.
+                if let note {
                     Text(note)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .padding(.trailing, 6)
                 }
-                // Not sent: said so under it, and a tap sends it again.
                 if sending == "failed" {
-                    Button { model.chatResend(id) } label: {
+                    let binding = feed.chat?.binding
+                    Button { model.chatResend(id, binding: binding) } label: {
                         HStack(spacing: 6) {
                             DesktopIcon(name: "triangle-alert", size: 14)
                             Text(failed ?? "")

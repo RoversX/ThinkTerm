@@ -51,6 +51,15 @@ pub fn chat_agent(agent_id: &str) -> bool {
     matches!(agent_id, "codex" | "soul" | "pi" | "omp" | "opencode" | "claude")
 }
 
+/// Claude command names can contain non-ASCII characters. A slash alone
+/// and a path like /usr/bin are ordinary prompts on both ends.
+#[cfg(any(feature = "host", feature = "view"))]
+fn claude_command(text: &str) -> Option<&str> {
+    let word = text.split_whitespace().next()?;
+    let name = word.strip_prefix('/')?;
+    (!name.is_empty() && !name.contains('/')).then_some(word)
+}
+
 /// Bumped when a line changes meaning. Either side ignores the fields it
 /// does not know. 2: what is said may carry attachments, and the model
 /// can be changed ([`Op::SetModel`], [`Ev::Models`]). 3: the agent says
@@ -85,6 +94,12 @@ pub enum Op {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// The phone's outgoing row, for Claude's acknowledgement or refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        /// The conversation and last model refusal seen by the sender.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<String>,
     },
     /// Stop the running turn.
     Interrupt,
@@ -117,6 +132,8 @@ pub enum Op {
         model: String,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<String>,
     },
     /// Show the file at `path`, one the conversation named (sent, read,
     /// changed, a picture it looked at): absolute, or from where the agent
@@ -151,6 +168,10 @@ pub enum Ev {
     /// that does not know it: an older phone, which would wipe what was
     /// typed and not sent yet.
     Conversation { id: String },
+    /// Claude can change sessions on a live channel. The draft key stays
+    /// stable across model refusals while the binding for new sends changes.
+    /// Older clients ignore this event and keep their existing composer.
+    ClaudeState { binding: String, session_key: String },
     /// Completion of a specific native composer submission.
     Submission { request: String, accepted: bool },
     /// The terminal accepted an offer but its final outcome is unavailable.
@@ -219,7 +240,13 @@ pub enum Ev {
     Done { what: Done },
     /// What the client asked could not be done; the chat goes on.
     /// `message` is the agent's own word on why, in English.
-    Refused { message: String },
+    Refused {
+        message: String,
+        /// Outgoing row rejected by the agent. Empty for a
+        /// refusal unrelated to a row, absent on legacy bridges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+    },
     /// The bridge cannot go on, or did not get started. `need` says what
     /// would help; `message` is the detail, in English, for a person who
     /// wants it.

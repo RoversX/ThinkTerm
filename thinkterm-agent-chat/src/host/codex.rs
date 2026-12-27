@@ -1063,7 +1063,7 @@ fn turn_note(turn: &Value) -> Option<Item> {
 
 fn handle_op(daemon: &mut Daemon, chat: &mut Chat, out: &Out, op: Op) -> Result<()> {
     match op {
-        Op::Send { text, attachments } => {
+        Op::Send { text, attachments, .. } => {
             if text.trim().is_empty() && attachments.is_empty() {
                 return Ok(());
             }
@@ -1082,7 +1082,7 @@ fn handle_op(daemon: &mut Daemon, chat: &mut Chat, out: &Out, op: Op) -> Result<
                 None => chat.start(daemon, input)?,
             }
         }
-        Op::SetModel { model, effort } => {
+        Op::SetModel { model, effort, .. } => {
             if !chat.models.is_empty() && !chat.models.iter().any(|known| known.id == model) {
                 out.refused(format!("Codex has no model {model}"))?;
                 return Ok(());
@@ -2019,6 +2019,7 @@ fn own_command(daemon: &mut Daemon, chat: &mut Chat, out: &Out, text: &str) -> R
                     Op::SetModel {
                         model: args.to_string(),
                         effort: None,
+                        binding: None,
                     },
                 )?;
             }

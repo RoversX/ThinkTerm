@@ -1407,17 +1407,17 @@ private fun ChatRowView(row: ChatRow, model: TerminalModel, dark: Boolean, revea
                     )
                 }
             }
-            // Said while it worked: whether the turn under way took it.
-            if (row.note != null && row.sending != "failed") {
+            // Keep a delivery warning separate from the retry button.
+            if (row.note != null) {
                 Text(row.note, fontSize = 12.sp, color = secondary, modifier = Modifier.padding(end = 6.dp))
             }
-            // Not sent: said so under it, and a tap sends it again.
             if (row.sending == "failed") {
                 val again = row.failed.orEmpty()
+                val binding = model.chat?.binding
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(role = Role.Button) { model.chatResend(row.id) }
+                        .clickable(role = Role.Button) { model.chatResend(row.id, binding) }
                         .semantics { contentDescription = again }
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -4537,8 +4537,10 @@ private enum class ModelPage { ROOT, MODELS, EFFORTS }
 /// is for, the efforts one under another -- whose pick comes back here.
 /// What the model chip and `/model` raise.
 @Composable
-private fun ModelSheet(menu: ChatModelMenu, model: TerminalModel, dark: Boolean, onPicked: () -> Unit = {}, onDismiss: () -> Unit) {
-    val binding = remember { model.chat?.binding }
+private fun ModelSheet(
+    menu: ChatModelMenu, model: TerminalModel, dark: Boolean, onPicked: () -> Unit = {}, onDismiss: () -> Unit,
+) = key(model.chat?.binding) {
+    val binding = model.chat?.binding
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val view = LocalView.current

@@ -1945,7 +1945,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private func updateDraft(_ previous: ChatState?, _ next: ChatState) {
         guard previous?.binding != next.binding || previous?.session_key != next.session_key else { return }
         let key = draftKey(next)
-        let first = chatWith?.agent == "codex" && previous?.binding == nil && next.binding?.isEmpty == false
+        let first = (chatWith?.agent == "codex" || chatWith?.agent == "claude")
+            && previous?.binding == nil && next.binding?.isEmpty == false
         if first {
             chatDrafts.removeValue(forKey: draftKey(previous))
             if let saved = chatDrafts.updateValue(chatDraft, forKey: key), saved !== chatDraft {
@@ -2189,7 +2190,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     private func submitChat(_ text: String, binding: String?, attachments: [ChatAttachment], refused: @escaping (Bool) -> Void, accepted: @escaping () -> Void) {
         guard binding == chatFeed.chat?.binding else { return refused(false) }
-        if chatWith?.agent == "codex" || (binding != nil && chatFeed.chat?.session_key != nil) {
+        if chatWith?.agent == "codex" || chatWith?.agent == "claude" || (binding != nil && chatFeed.chat?.session_key != nil) {
             guard pendingChatSubmission == nil else { return refused(false) }
             let id = UUID().uuidString
             pendingChatSubmission = (id, accepted, refused)
@@ -2210,7 +2211,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func chatAnswerQuestions(ask: String, answers: [[String]]) { core.chatAnswerSelectionsBound(ask: ask, selections: answers, binding: chatFeed.chat?.binding) }
     func chatInterrupt(binding: String?) { core.chatInterruptBound(binding: binding) }
     /// Send again what was said as the user row `id` and did not go.
-    func chatResend(_ id: String) { core.chatResendBound(id: id, binding: chatFeed.chat?.binding) }
+    func chatResend(_ id: String, binding: String?) { core.chatResendBound(id: id, binding: binding) }
     func chatOlder() { core.chatOlder() }
     /// The chat's background tasks, as their sheet shows them now.
     func tasksPage() -> TasksPage? { ViewJSON.decode(TasksPage.self, core.view(name: "tasks")) }

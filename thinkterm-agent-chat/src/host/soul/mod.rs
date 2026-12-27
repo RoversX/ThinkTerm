@@ -120,7 +120,7 @@ fn bridge(
                     let result = (|| {
                         let c = chat.as_mut().context("Soul session is unavailable")?;
                         ensure!(op.binding == c.identity(), "Soul conversation changed");
-                        if let Op::Send { text, attachments } = op.op {
+                        if let Op::Send { text, attachments, .. } = op.op {
                             return c.submit(&mut gw, out, text, attachments);
                         }
                         c.operate(&mut gw, out, op.op)?;
@@ -1587,7 +1587,7 @@ impl Chat {
                     )?;
                 }
             }
-            Op::SetModel { model, effort } => {
+            Op::SetModel { model, effort, .. } => {
                 let result =
                     self.action(gw, json!({"kind":"model","model":model,"effort":effort}))?;
                 self.action_result(result, out)?;
