@@ -105,10 +105,51 @@ mod host_icon_serde {
     }
 }
 
+/// A separately verified system at a saved address. The original host
+/// keeps its old record and domain names. Only additional systems need an
+/// opaque id, independent of both their display name and key rotations.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostKey {
+    pub system: Option<u64>,
+    sealed: String,
+}
+
+impl std::fmt::Debug for HostKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("HostKey").finish_non_exhaustive()
+    }
+}
+
+impl HostKey {
+    pub fn new(system: Option<u64>, fingerprint: &str) -> Result<Self> {
+        anyhow::ensure!(
+            wezterm_ssh::valid_host_fingerprint(fingerprint),
+            "invalid SSH host fingerprint"
+        );
+        Ok(Self {
+            system,
+            sealed: crate::secret::encrypt(&format!("host-key-v1 {fingerprint}"))?,
+        })
+    }
+
+    /// The catalog travels in backups. A pin that cannot be opened here
+    /// must never silently turn back into a first-use trust prompt.
+    pub fn fingerprint(&self) -> Option<String> {
+        if !crate::secret::is_encrypted(&self.sealed) {
+            return None;
+        }
+        let value = crate::secret::open(&self.sealed).ok()??;
+        let fingerprint = value.strip_prefix("host-key-v1 ")?;
+        wezterm_ssh::valid_host_fingerprint(fingerprint).then(|| fingerprint.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SshHostSpec {
     pub label: String,
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<HostKey>,
     #[serde(default)]
     pub network: SshNetwork,
     /// The WireGuard tunnel the host is reached through, by name, when its
@@ -335,6 +376,7 @@ pub fn parse_system_ssh_config(content: &str) -> Vec<SshHostEntry> {
                     quic: true,
                     icon: None,
                     jump_host: None,
+                    host_key: None,
                     from_ssh_config: true,
                 },
             });
@@ -410,6 +452,33 @@ fn system_host_id(alias: &str) -> SshHostId {
     format!("system-ssh-{:x}", fnv1a(&format!("system:{alias}")))
 }
 
+pub fn system_id(spec: &SshHostSpec) -> Option<u64> {
+    spec.host_key.as_ref()?.system
+}
+
+/// Legacy ids are endpoint-based. An additional system can have exactly
+/// the same account, host, port and network as the existing record.
+pub fn host_id_for_host(spec: &SshHostSpec) -> SshHostId {
+    if let Some(id) = system_id(spec) {
+        return format!("ssh-system-{id:016x}");
+    }
+    let key = format!(
+        "ssh:{}@{}:{}",
+        spec.username.as_deref().unwrap_or(""),
+        spec.host,
+        spec.port.unwrap_or(22)
+    );
+    let key = match spec.network {
+        SshNetwork::System => key,
+        SshNetwork::Tailnet => format!("tailnet:{key}"),
+        SshNetwork::WireGuard => format!(
+            "wireguard:{}:{key}",
+            spec.wireguard_tunnel.as_deref().unwrap_or("")
+        ),
+    };
+    format!("ssh-{:x}", fnv1a(&key))
+}
+
 pub fn endpoint(spec: &SshHostSpec) -> String {
     let host = match spec.port {
         Some(port) if port != 22 => format!("{}:{port}", spec.host),
@@ -422,6 +491,9 @@ pub fn endpoint(spec: &SshHostSpec) -> String {
 }
 
 pub fn ssh_domain_name(spec: &SshHostSpec) -> String {
+    if let Some(id) = system_id(spec) {
+        return format!("ssh:system:{id:016x}");
+    }
     match spec.network {
         SshNetwork::System => format!("ssh:{}", endpoint(spec)),
         SshNetwork::Tailnet => format!("ssh:tailnet:{}", endpoint(spec)),
@@ -437,6 +509,7 @@ pub fn ssh_domain_name(spec: &SshHostSpec) -> String {
 /// after: its address, so that saving it on the other network makes a new
 /// domain rather than finding the old one, connected the old way.
 pub const TAILNET_CONNECT_PREFIX: &str = "tailnet:";
+pub const SYSTEM_CONNECT_PREFIX: &str = "ssh-system:";
 
 /// The same for a host reached through a WireGuard tunnel: the tunnel's
 /// name and the host's address, as two tunnels can reach two machines at
@@ -448,6 +521,9 @@ pub const WIREGUARD_CONNECT_PREFIX: &str = "wireguard:";
 /// the TUI name them alike, so that hosts on two tunnels at one address are
 /// two domains in both.
 pub fn connect_domain_name(spec: &SshHostSpec) -> String {
+    if let Some(id) = system_id(spec) {
+        return format!("{SYSTEM_CONNECT_PREFIX}{id:016x}");
+    }
     match spec.network {
         SshNetwork::System => spec.label.clone(),
         SshNetwork::Tailnet => format!("{TAILNET_CONNECT_PREFIX}{}", endpoint(spec)),
@@ -481,12 +557,45 @@ pub fn parse_other_addresses(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Only for comparing in-memory snapshots. A system id survives an
+/// address change, but a pending verification for its old route must not.
+/// Never use this value for host authentication or as a persistent id.
+pub fn saved_host_route(spec: &SshHostSpec) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut tag = std::collections::hash_map::DefaultHasher::new();
+    let mut options = spec.ssh_options.iter().collect::<Vec<_>>();
+    options.sort_unstable();
+    (
+        &spec.host,
+        spec.port,
+        &spec.username,
+        spec.network,
+        &spec.wireguard_tunnel,
+        &spec.jump_host,
+        &spec.other_addresses,
+        options,
+    )
+        .hash(&mut tag);
+    format!("{:016x}", tag.finish())
+}
+
 pub fn build_ssh_domain(spec: &SshHostSpec) -> SshDomain {
     let mut ssh_option = spec
         .ssh_options
         .iter()
         .map(|(key, value)| (key.to_lowercase(), value.clone()))
         .collect::<HashMap<_, _>>();
+    if !spec.from_ssh_config {
+        ssh_option.insert(wezterm_ssh::SAVED_HOST_ID.into(), host_id_for_host(spec));
+        ssh_option.insert(wezterm_ssh::SAVED_HOST_ROUTE.into(), saved_host_route(spec));
+    }
+    if let Some(key) = &spec.host_key {
+        // Empty means locked. Both backends refuse it before signing in.
+        ssh_option.insert(
+            wezterm_ssh::HOST_PIN.into(),
+            key.fingerprint().unwrap_or_default(),
+        );
+    }
     // A saved host goes the way its Network picker says, the system's
     // included, over a `Host *` line in the ssh config or one typed into
     // its options (the form refuses those). A host from ~/.ssh/config goes
@@ -637,6 +746,40 @@ pub fn goes_through(spec: &SshHostSpec, id: &str, hosts: &[SshHostEntry]) -> boo
     false
 }
 
+pub fn same_server(a: &SshHostSpec, b: &SshHostSpec) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host)
+        && a.port.unwrap_or(22) == b.port.unwrap_or(22)
+        && a.network == b.network
+        && a.wireguard_tunnel == b.wireguard_tunnel
+        && a.jump_host == b.jump_host
+}
+
+/// A system added at a shared address belongs to its own host record.
+/// Even a key added to the shared file later cannot sign the old entry in
+/// to the new system. Separate accounts on the original OS still work.
+pub fn is_another_system(host: &SshHostSpec, other: &SshHostSpec) -> bool {
+    system_id(other).is_some() && same_server(host, other)
+}
+
+fn domain_with_exclusions(spec: &SshHostSpec, hosts: &[SshHostEntry]) -> SshDomain {
+    let mut domain = build_ssh_domain(spec);
+    if !spec.from_ssh_config && spec.host_key.is_none() {
+        let mut other_keys = hosts
+            .iter()
+            .filter(|entry| is_another_system(spec, &entry.spec))
+            .filter_map(|entry| entry.spec.host_key.as_ref()?.fingerprint())
+            .map(|pin| wezterm_ssh::host_key_tag(&pin))
+            .collect::<Vec<_>>();
+        if !other_keys.is_empty() {
+            other_keys.sort_unstable();
+            domain
+                .ssh_option
+                .insert(wezterm_ssh::OTHER_SYSTEMS.into(), other_keys.join(" "));
+        }
+    }
+    domain
+}
+
 /// [`build_ssh_domain`] for a host that may be reached through others:
 /// with the jump hosts on its way (see [`jump_chain`]), each as its own
 /// record has it. Their passwords are left out, as the host's own is.
@@ -644,11 +787,11 @@ pub fn build_ssh_domain_among(
     spec: &SshHostSpec,
     hosts: &[SshHostEntry],
 ) -> std::result::Result<SshDomain, JumpHostError> {
-    let mut dom = build_ssh_domain(spec);
+    let mut dom = domain_with_exclusions(spec, hosts);
     dom.jump_hosts = jump_chain(spec, hosts)?
         .into_iter()
         .map(|entry| {
-            let hop = build_ssh_domain(&entry.spec);
+            let hop = domain_with_exclusions(&entry.spec, hosts);
             SshJumpHost {
                 remote_address: hop.remote_address,
                 username: hop.username,
@@ -675,6 +818,54 @@ mod tests {
             source: SshHostSource::ThinkTerm,
             spec,
         }
+    }
+
+    #[test]
+    fn an_unreadable_pin_never_falls_back_to_shared_host_keys() {
+        let mut original = entry("example", "devbox", None).spec;
+        let old_id = host_id_for_host(&original);
+        let old_domain = ssh_domain_name(&original);
+        original
+            .ssh_options
+            .insert(wezterm_ssh::HOST_PIN.into(), "ignored".into());
+        assert!(!build_ssh_domain(&original)
+            .ssh_option
+            .contains_key(wezterm_ssh::HOST_PIN));
+        let mut another = original.clone();
+        another.host_key = Some(HostKey {
+            system: Some(11),
+            sealed: "unreadable".into(),
+        });
+        let locked = build_ssh_domain(&another);
+        assert!(locked.ssh_option[wezterm_ssh::HOST_PIN].is_empty());
+        assert_ne!(old_id, host_id_for_host(&another));
+        assert_ne!(old_domain, locked.name);
+        let id = host_id_for_host(&another);
+        let connect = connect_domain_name(&another);
+        another.label = "Windows".into();
+        assert_eq!(host_id_for_host(&another), id);
+        assert_eq!(connect_domain_name(&another), connect);
+        original.host_key = Some(HostKey {
+            system: None,
+            sealed: "unreadable".into(),
+        });
+        assert_eq!(old_id, host_id_for_host(&original));
+        assert_eq!(old_domain, ssh_domain_name(&original));
+        let target = entry("target", "server-a", Some("relay")).spec;
+        let relay = SshHostEntry {
+            id: "relay".into(),
+            source: SshHostSource::ThinkTerm,
+            spec: another,
+        };
+        let through = build_ssh_domain_among(&target, &[relay]).unwrap();
+        assert_eq!(
+            through.jump_hosts[0].ssh_option[wezterm_ssh::SAVED_HOST_ID],
+            id
+        );
+        assert!(through.jump_hosts[0]
+            .ssh_option
+            .contains_key(wezterm_ssh::HOST_PIN));
+        assert!(!through.ssh_option.contains_key(wezterm_ssh::HOST_PIN));
     }
 
     /// Two hosts at one address on two tunnels, saved under one name, are
@@ -984,6 +1175,7 @@ mod tests {
             quic: true,
             icon: None,
             jump_host: None,
+            host_key: None,
             from_ssh_config: false,
         };
         assert_eq!(ssh_domain_name(&spec), "ssh:root@example.test");

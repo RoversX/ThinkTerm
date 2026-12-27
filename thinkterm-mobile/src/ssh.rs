@@ -263,8 +263,24 @@ pub enum Out {
     Unanswered,
 }
 
+/// Only the local host editor receives the two fingerprints. Diagnostics
+/// and reconnect status must not contain either value.
+pub struct HostKeyChange {
+    pub request_id: String,
+    pub expected: String,
+    pub fingerprint: String,
+    pub jump: bool,
+}
+
+impl std::fmt::Debug for HostKeyChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostKeyChange").field("jump", &self.jump).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub enum Net {
+    HostKeyChanged(HostKeyChange),
     /// Transport stopped before authentication; only explicit approval may retry.
     HostKeyRequired {
         request_id: String,
@@ -351,7 +367,7 @@ impl Handler for HostKeyCheck {
         *self.seen.lock().unwrap() = Some(fingerprint.clone());
         match &self.known {
             Some(known) if known != &fingerprint => Err(anyhow!(
-                "the host's key changed: expected {known}, got {fingerprint}. If the host was reinstalled, forget it and add it again"
+                "the host's key changed. Sign-in stopped before authentication"
             )),
             Some(_) => Ok(true),
             None => Err(anyhow!("host key approval required before authentication")),
@@ -1871,6 +1887,17 @@ fn timed_out(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| cause.is::<TimedOut>())
 }
 
+/// A legacy editor could leave an imported private key in a password
+/// field. Do not send it even if that record predates separate drafts.
+fn check_password(value: &str) -> Result<()> {
+    let header = value.trim_start().lines().next().unwrap_or_default();
+    anyhow::ensure!(
+        !(header.starts_with("-----BEGIN ") && header.ends_with("PRIVATE KEY-----")),
+        "an SSH key cannot be used as a password. Edit this login before reconnecting"
+    );
+    Ok(())
+}
+
 /// Sign in to a session's host as `user`. `who` names that host in what
 /// goes wrong, so a jump host's key or password that fails is not taken
 /// for the host's behind it; `host` and `port` are its address as saved,
@@ -1927,6 +1954,7 @@ async fn sign_in(
                 .await?
             }
             Auth::Password(password) => {
+                check_password(password)?;
                 bounded("password auth", session.authenticate_password(user, password.as_str())).await?
             }
         })
@@ -2106,20 +2134,28 @@ where
     }
 }
 
-/// The jump host's key is not pinned yet: the person is asked about it
-/// (`HostKeyRequired` with `jump`) only once no other way to the host got
-/// through -- a later address may reach it over the tailnet instead, with
-/// no jump host -- and nothing goes to the jump host meanwhile.
-#[derive(Debug)]
+/// Report a jump host's key only when no other route worked. A later
+/// address might reach the target over the tailnet without this jump.
 struct JumpKeyAsked {
     fingerprint: String,
+    expected: Option<String>,
     /// The jump host's other address that showed it, if not its own.
     address: Option<String>,
 }
 
+impl std::fmt::Debug for JumpKeyAsked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 impl std::fmt::Display for JumpKeyAsked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the jump host's ssh transport: host key approval required before authentication")
+        f.write_str(if self.expected.is_some() {
+            "the jump host's ssh transport: the host's key changed. Sign-in stopped before authentication"
+        } else {
+            "the jump host's ssh transport: host key approval required before authentication"
+        })
     }
 }
 
@@ -2155,10 +2191,13 @@ async fn sign_in_to_jump(jump: &JumpParams, config: &Arc<client::Config>) -> Res
             return Err(err.context("connecting to the jump host"));
         }
     };
-    if dial.is_err() && jump.known_host.is_none() {
-        if let Some(fingerprint) = seen.lock().unwrap().clone() {
+    if dial.is_err() {
+        if let Some(fingerprint) = seen.lock().unwrap().clone().filter(|key| {
+            jump.known_host.is_none() || (address == own && jump.known_host.as_ref() != Some(key))
+        }) {
             return Err(JumpKeyAsked {
                 fingerprint,
+                expected: jump.known_host.clone(),
                 address: (address != own).then(|| addresses::shown(&address, own.1)),
             }
             .into());
@@ -2292,12 +2331,21 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
                 // asks for that now, no other way having got through.
                 if let Some(Some(Err(failed))) = jump_login.as_ref().map(|login| login.peek()) {
                     if let Some(asked) = failed.downcast_ref::<JumpKeyAsked>() {
-                        deliver(Net::HostKeyRequired {
-                            request_id: params.request_id.clone(),
-                            fingerprint: asked.fingerprint.clone(),
-                            jump: true,
-                            address: asked.address.clone(),
-                        });
+                        if let Some(expected) = &asked.expected {
+                            deliver(Net::HostKeyChanged(HostKeyChange {
+                                request_id: params.request_id.clone(),
+                                expected: expected.clone(),
+                                fingerprint: asked.fingerprint.clone(),
+                                jump: true,
+                            }));
+                        } else {
+                            deliver(Net::HostKeyRequired {
+                                request_id: params.request_id.clone(),
+                                fingerprint: asked.fingerprint.clone(),
+                                jump: true,
+                                address: asked.address.clone(),
+                            });
+                        }
                     }
                     return Err(anyhow!("{failed:#}"));
                 }
@@ -2312,14 +2360,25 @@ async fn signed_in(params: &SshParams, deliver: &dyn Fn(Net)) -> Result<SignedIn
         _ => None,
     };
     drop(jump_login);
-    if dial.is_err() && params.known_host.is_none() {
+    if dial.is_err() {
         if let Some(fingerprint) = seen.lock().unwrap().clone() {
-            deliver(Net::HostKeyRequired {
-                request_id: params.request_id.clone(),
-                fingerprint,
-                jump: false,
-                address: (address != own).then(|| addresses::shown(&address, params.port)),
-            });
+            match &params.known_host {
+                Some(expected) if address == own && expected != &fingerprint => {
+                    deliver(Net::HostKeyChanged(HostKeyChange {
+                        request_id: params.request_id.clone(),
+                        expected: expected.clone(),
+                        fingerprint,
+                        jump: false,
+                    }));
+                }
+                None => deliver(Net::HostKeyRequired {
+                    request_id: params.request_id.clone(),
+                    fingerprint,
+                    jump: false,
+                    address: (address != own).then(|| addresses::shown(&address, params.port)),
+                }),
+                Some(_) => {}
+            }
         }
     }
     let mut session = dial.context("ssh transport")?;
@@ -3668,6 +3727,16 @@ mod host_key_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn credentials_from_a_key_editor_are_not_passwords() {
+        for kind in ["OPENSSH ", "RSA ", "EC ", "ENCRYPTED ", ""] {
+            let header = format!("  -----BEGIN {kind}PRIVATE KEY-----\r\n");
+            let err = check_password(&header).unwrap_err();
+            assert!(!err.to_string().contains("PRIVATE KEY"));
+        }
+        assert!(check_password("example").is_ok());
+    }
+
     struct PasswordServer(Arc<AtomicUsize>);
     impl russh::server::Handler for PasswordServer {
         type Error = anyhow::Error;
@@ -3678,10 +3747,7 @@ mod host_key_tests {
         }
     }
 
-    /// A server with a key of its own, on a port of its own, that takes
-    /// one connection: its key's fingerprint, its port, and how many
-    /// logins it took.
-    async fn one_server() -> (String, u16, Arc<AtomicUsize>) {
+    fn system() -> (String, Arc<russh::server::Config>) {
         let key = russh::keys::PrivateKey::random(
             &mut crate::SysRng(ring::rand::SystemRandom::new()),
             russh::keys::Algorithm::Ed25519,
@@ -3694,6 +3760,14 @@ mod host_key_tests {
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..Default::default()
         });
+        (fingerprint, config)
+    }
+
+    /// A server with a key of its own, on a port of its own, that takes
+    /// one connection: its key's fingerprint, its port, and how many
+    /// logins it took.
+    async fn one_server() -> (String, u16, Arc<AtomicUsize>) {
+        let (fingerprint, config) = system();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let count = Arc::new(AtomicUsize::new(0));
@@ -3743,7 +3817,9 @@ mod host_key_tests {
         assert!(result.is_err());
         assert_eq!(host_logins.load(Ordering::SeqCst), 1, "the host's own key let the login through");
         assert_eq!(elsewhere_logins.load(Ordering::SeqCst), 0, "another machine never sees the password");
-        assert!(!events.borrow().iter().any(|event| matches!(event, Net::HostKeyRequired { .. })));
+        assert!(!events.borrow().iter().any(|event| matches!(
+            event, Net::HostKeyRequired { .. } | Net::HostKeyChanged(_)
+        )));
         // The address that got through goes first next time.
         assert_eq!(
             addresses::candidates("127.0.0.1", closed, "", &others)[0],
@@ -3864,30 +3940,28 @@ mod host_key_tests {
 
     #[tokio::test]
     async fn unknown_and_changed_keys_never_receive_credentials() {
-        let key = russh::keys::PrivateKey::random(
-            &mut crate::SysRng(ring::rand::SystemRandom::new()),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .unwrap();
-        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
-        // The same real SSH transport is exercised with no pin, a mismatched
-        // pin and the explicitly approved pin. No UI or transport mock.
-        for (known_host, expected_auth, expected_challenge) in [
-            (None, 0, true),
-            (Some("SHA256:wrong".to_string()), 0, false),
-            (Some(fingerprint.clone()), 1, false),
+        // A dual-boot host keeps the same address, port and login as the
+        // running system changes. Switching back must check the first pin
+        // again, even after a successful login to the second system.
+        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let (first, a) = system();
+        let (second, b) = system();
+        let invalid = "SHA256:wrong".to_owned();
+        for (config, fingerprint, known_host, expected_auth) in [
+            (&a, &first, None, 0),
+            (&a, &first, Some(&invalid), 0),
+            (&a, &first, Some(&first), 1),
+            (&b, &second, Some(&first), 0),
+            (&b, &second, Some(&second), 1),
+            (&a, &first, Some(&second), 0),
+            (&a, &first, Some(&first), 1),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
+            let listener = Arc::clone(&listener);
+            let expected_challenge = known_host.is_none();
             let count = Arc::new(AtomicUsize::new(0));
             let server_count = count.clone();
-            let server_config = config.clone();
+            let server_config = Arc::clone(config);
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 if let Ok(session) =
@@ -3899,13 +3973,14 @@ mod host_key_tests {
             });
             let (_sender, receiver) = unbounded_channel();
             let events = std::cell::RefCell::new(Vec::new());
+            let expected_change = known_host.filter(|pin| *pin != fingerprint);
             let params = SshParams {
                 request_id: "attempt-42".into(),
                 host: "127.0.0.1".into(),
                 port,
                 user: "test".into(),
                 auth: Auth::Password("test-secret".into()),
-                known_host,
+                known_host: known_host.cloned(),
                 remote_command: "test".into(),
                 keepalive_secs: 0,
                 jump: None,
@@ -3919,12 +3994,24 @@ mod host_key_tests {
                 run(params, receiver, &|event| events.borrow_mut().push(event)),
             )
             .await;
-            assert!(result
-                .expect("transport completes within the test deadline")
-                .is_err());
+            let err = result.expect("transport completes within the test deadline").unwrap_err();
+            let events = events.into_inner();
+            let changes: Vec<_> = events.iter().filter_map(|event| match event {
+                Net::HostKeyChanged(change) => Some(change),
+                _ => None,
+            }).collect();
+            assert_eq!(changes.len(), usize::from(expected_change.is_some()));
+            if let Some(expected) = expected_change {
+                let change = changes[0];
+                assert_eq!(change.request_id, "attempt-42");
+                assert!(!change.jump);
+                assert!(change.expected == *expected && change.fingerprint == *fingerprint);
+                assert!(key_refused(&err) && fails_again(&err));
+                let diagnostic = format!("{err:#} {change:?}");
+                assert!(!diagnostic.contains("SHA256:"));
+            }
             assert_eq!(count.load(Ordering::SeqCst), expected_auth);
             let challenges: Vec<_> = events
-                .borrow()
                 .iter()
                 .filter_map(|event| match event {
                     Net::HostKeyRequired {
@@ -4081,6 +4168,7 @@ mod jump_tests {
         /// Each `HostKeyRequired`: its fingerprint, and whether it was the
         /// jump host's.
         asked: Vec<(String, bool)>,
+        changed: Vec<HostKeyChange>,
         connected: bool,
         data: Vec<u8>,
     }
@@ -4130,6 +4218,10 @@ mod jump_tests {
                 })
                 .flatten()
                 .collect(),
+            changed: events.into_iter().filter_map(|event| match event {
+                Net::HostKeyChanged(change) => Some(change),
+                _ => None,
+            }).collect(),
         }
     }
 
@@ -4192,7 +4284,19 @@ mod jump_tests {
         let err = format!("{:#}", changed.result.unwrap_err());
         assert!(err.contains("the host's key changed"), "{err}");
         assert!(changed.asked.is_empty());
+        assert_eq!(changed.changed.len(), 1);
+        let change = &changed.changed[0];
+        assert!(change.jump && change.expected == target_print && change.fingerprint == jump_print);
+        assert!(!err.contains("SHA256:"));
         assert_eq!(jump_logins.load(Ordering::SeqCst), logins);
+
+        // A changed target behind the same jump host belongs to the target.
+        let changed = attempt(target_port, Some(&jump_print), jump(Some(&jump_print), "jump-secret")).await;
+        assert!(changed.result.is_err() && changed.asked.is_empty());
+        assert_eq!(changed.changed.len(), 1);
+        let change = &changed.changed[0];
+        assert!(!change.jump && change.expected == jump_print && change.fingerprint == target_print);
+        assert_eq!(target_logins.load(Ordering::SeqCst), 1);
 
         // A jump host that turns the login down: said so, and the host is
         // never asked for.
@@ -5506,6 +5610,19 @@ mod other_shell_tests {
     }
 }
 
+/// Use the same explicitly selected test daemon for all loopback SSH
+/// tests. On macOS the system daemon cannot start its own sandbox inside
+/// a test sandbox that denies access to the user's SSH directory.
+#[cfg(test)]
+fn sshd_binary() -> Option<std::ffi::OsString> {
+    std::env::var_os("THINKTERM_TEST_PQ_SSHD").or_else(|| {
+        ["/usr/sbin/sshd", "/usr/bin/sshd"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .map(Into::into)
+    })
+}
+
 /// A test's sshd, ended along with the test. `Child` has no `Drop` that ends
 /// the process, so a test that panicked after starting one would leave it
 /// running, listening on its port.
@@ -5584,12 +5701,6 @@ mod security_key_tests {
         fn usb_read(&self, _timeout_ms: u32) -> Option<Vec<u8>> {
             None
         }
-    }
-
-    fn sshd_binary() -> Option<&'static str> {
-        ["/usr/sbin/sshd", "/usr/bin/sshd"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).exists())
     }
 
     #[test]
@@ -5882,12 +5993,6 @@ mod install_tests {
     use super::*;
     use crate::install::Host;
     use std::process::Command;
-
-    fn sshd_binary() -> Option<&'static str> {
-        ["/usr/sbin/sshd", "/usr/bin/sshd"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).exists())
-    }
 
     /// A signed-in session to a test sshd of this user's, and the sshd.
     async fn reached(dir: &std::path::Path) -> Option<(Remote, TestSshd)> {
@@ -6612,6 +6717,18 @@ mod quic_tests {
     impl Told {
         fn tell(&self, net: Net) {
             self.0.borrow_mut().push(net);
+        }
+
+        fn assert_changed_key(&self, host: &Host) {
+            let events = self.0.borrow();
+            assert!(!events.iter().any(|net| matches!(net, Net::HostKeyRequired { .. })));
+            let mut changes = events.iter().filter_map(|net| match net {
+                Net::HostKeyChanged(change) => Some(change),
+                _ => None,
+            });
+            let change = changes.next().expect("the stopped connection offers a key review");
+            assert!(!change.jump && change.fingerprint == host.fingerprint);
+            assert!(changes.next().is_none());
         }
 
         /// Whether it said it connected, and over QUIC.
@@ -8130,6 +8247,7 @@ mod quic_tests {
         let deliver = |net| told.tell(net);
         let err = ended(std::pin::pin!(run(elsewhere.clone(), out_rx, &deliver)), Duration::from_secs(10)).await.unwrap_err();
         assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        told.assert_changed_key(&host);
         assert_eq!(told.connected(), None);
         assert_eq!(server.connections(), before, "no QUIC with what was said under the old key");
         assert!(!crate::quic::has_ticket(&target));
@@ -8145,6 +8263,7 @@ mod quic_tests {
         let deliver = |net| told.tell(net);
         let err = ended(std::pin::pin!(run(elsewhere.clone(), out_rx, &deliver)), Duration::from_secs(10)).await.unwrap_err();
         assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        told.assert_changed_key(&host);
         // QUIC does not go on without it, and nothing is kept to come back
         // without SSH: the next connection signs in first. QUIC itself is
         // not held against the host.
@@ -8163,6 +8282,7 @@ mod quic_tests {
         let deliver = |net| told.tell(net);
         let err = ended(std::pin::pin!(run(elsewhere, out_rx, &deliver)), Duration::from_secs(10)).await.unwrap_err();
         assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        told.assert_changed_key(&host);
         assert_eq!(told.connected(), None);
         assert_eq!(server.connections(), before);
     }
@@ -8191,6 +8311,7 @@ mod quic_tests {
         let deliver = |net| told.tell(net);
         let err = ended(std::pin::pin!(run(approved, out_rx, &deliver)), Duration::from_secs(5)).await.unwrap_err();
         assert!(format!("{err:#}").contains("the host's key changed"), "{err:#}");
+        told.assert_changed_key(&host);
         assert_eq!(told.connected(), None);
         assert!(!crate::quic::has_ticket(&target));
         assert!(target.may_try());

@@ -318,15 +318,31 @@ the partial-success flag in the relevant rejection paths, so they use the indepe
 server in `wezterm-ssh/tests/fixtures/authentication-server.py`. It handles one loopback exchange,
 has a bounded lifetime, and never reads actual OS accounts, configuration, or user keys.
 
-From the repository root, use a disposable environment and keep the existing Cargo caches:
+Run from the repository root in an isolated account with no personal SSH
+files or agent. A temporary HOME alone does not isolate a native SSH client.
+In particular, libssh can expand its default identity paths using the account
+database. On macOS the following wrapper also denies access to that account's
+SSH directory. If sandbox-exec is unavailable, use a disposable VM or account.
 
 ```sh
 check_root=$(mktemp -d /tmp/tt-connect-check.XXXXXX)
 mkdir -p "$check_root/home" "$check_root/run"
 python3 -m venv "$check_root/python"
 "$check_root/python/bin/python" -m pip --isolated install --no-cache-dir 'paramiko==5.1.0'
-for backend in libssh-rs ssh2; do
-  env -u SSH_AUTH_SOCK -u SSH_AGENT_PID \
+run_isolated() {
+  if [ "$(uname -s)" = Darwin ]; then
+    account_dir=$(python3 -c 'import os,pwd; print(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))') || return 1
+    /usr/bin/sandbox-exec -D "USERDIR=$account_dir" -p '
+      (version 1)
+      (allow default)
+      (deny file-read* file-write*
+        (subpath (string-append (param "USERDIR") "/.ssh")))' "$@"
+  else
+    "$@"
+  fi
+}
+for backend in libssh-rs ssh2 libssh-rs,ssh2; do
+  run_isolated env -u SSH_AUTH_SOCK -u SSH_AGENT_PID -u SSH_ASKPASS \
     HOME="$check_root/home" \
     CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
     RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \

@@ -26,10 +26,14 @@ pub enum LoginKey {
 }
 
 /// One session's sign-in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Login {
     /// The session configuration's [`DIALED_AS`].
     pub dialed_as: String,
+    /// Catalog records may share a login address, even the account.
+    pub saved_host_id: Option<String>,
+    /// The verified server key on this connection, for display only.
+    pub host_fingerprint: Option<String>,
     /// The account signed in to.
     pub user: String,
     /// The steps that succeeded or partially succeeded, in order, as
@@ -37,6 +41,14 @@ pub struct Login {
     pub methods: Vec<AuthenticationMethod>,
     /// The key, where a key step succeeded and which one did is certain.
     pub key: Option<LoginKey>,
+}
+
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Login")
+            .field("methods", &self.methods)
+            .finish_non_exhaustive()
+    }
 }
 
 type Observer = Box<dyn Fn(&Login) + Send + Sync>;
@@ -337,6 +349,8 @@ impl crate::sessioninner::SessionInner {
         };
         report(&Login {
             dialed_as: dialed_as.clone(),
+            saved_host_id: self.config.get(crate::SAVED_HOST_ID).cloned(),
+            host_fingerprint: self.verified_host_key.clone(),
             user: self.config.get("user").cloned().unwrap_or_default(),
             methods: info.methods().to_vec(),
             key,

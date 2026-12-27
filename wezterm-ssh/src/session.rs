@@ -218,7 +218,22 @@ impl Session {
         mut config: ConfigMap,
         transport: Option<Socket>,
     ) -> anyhow::Result<(Self, Receiver<SessionEvent>)> {
-        crate::through::keep_tunnel_keys_apart(&mut config);
+        anyhow::ensure!(
+            crate::host_identity_current(&config),
+            HostIdentityUnavailable
+        );
+        // Preserve the typed refusal before any earlier hop can sign in.
+        // A failure inside a nested session would otherwise become text.
+        for hop in crate::jump_hosts(&config)? {
+            anyhow::ensure!(crate::host_identity_current(&hop), HostIdentityUnavailable);
+        }
+        if !config.contains_key(crate::HOST_PIN) {
+            crate::through::keep_tunnel_keys_apart(&mut config);
+        } else if let Some(history) = config.get(crate::HOST_KEY_HISTORY) {
+            if let Some(file) = crate::through::tunnel_key_file(&config, history) {
+                config.insert(crate::HOST_KEY_HISTORY.into(), file);
+            }
+        }
         // Room for what a sign-in says unasked -- banners, mostly -- before
         // whoever connects starts reading: a session reached through jump
         // hosts passes theirs on too, up to `MAX_JUMP_HOSTS` sessions' worth,
@@ -249,6 +264,7 @@ impl Session {
         let security_key_declined = Arc::new(AtomicBool::new(false));
 
         let mut inner = SessionInner {
+            verified_host_key: None,
             config,
             tx_event,
             rx_req,

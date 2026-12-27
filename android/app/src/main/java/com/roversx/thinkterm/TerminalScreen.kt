@@ -1715,6 +1715,16 @@ private fun BoxScope.TerminalOverlays(model: TerminalModel, showLog: Boolean, wi
         )
     }
     model.pendingHostKey?.let { challenge ->
+        val review = challenge.review ?: remember(challenge) {
+            HostKeyReview(challenge.endpoint, challenge.fingerprint, challenge.jump).takeIf {
+                challenge.endpoint.id != Host.PROBE_ID && it.matching(challenge.fingerprint, model.store.hosts) != null
+            }
+        }
+        if (review != null) {
+            HostKeyReviewDialog(model.store, review, onClose = { model.disconnect() },
+                isCurrent = { model.pendingHostKey?.requestId == challenge.requestId })
+            return@let
+        }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { model.disconnect() },
             title = { Text(tr(if (challenge.jump) "hostkey.approve.jumptitle" else "hostkey.approve.title")) },
@@ -2082,7 +2092,7 @@ sealed class ConnectionPhase {
 /// all, and a list its slow scroll.
 internal fun Modifier.stopsTouches(): Modifier = pointerInput(Unit) {}
 
-enum class CardAction { Retry, ForgetKeyAndRetry, Edit, Back, Install, Update }
+enum class CardAction { Retry, Edit, Back, Install, Update }
 
 /// The connection page, over the whole screen, the bars included: the star
 /// sky, and on it how the connection is going (`ConnectionCard`).
@@ -2155,7 +2165,6 @@ private fun BoxScope.ConnectionCards(model: TerminalModel, phase: ConnectionPhas
         ) { action ->
             when (action) {
                 CardAction.Retry -> model.connect()
-                CardAction.ForgetKeyAndRetry -> model.forgetKeyAndRetry((phase as? ConnectionPhase.Failed)?.reason.orEmpty())
                 CardAction.Edit -> onEditHost()
                 CardAction.Back -> onBack()
                 CardAction.Install -> model.installStart(update = false)
@@ -2295,11 +2304,7 @@ private fun BoxScope.ConnectionCard(
                                 act(if (update) CardAction.Update else CardAction.Install)
                             }
                         }
-                        if (phase.reason.contains("key changed") && canEdit) {
-                            PageButton(tr("forgetretry"), lead = true) { act(CardAction.ForgetKeyAndRetry) }
-                        } else {
-                            PageButton(tr("retry"), lead = offer == null) { act(CardAction.Retry) }
-                        }
+                        PageButton(tr("retry"), lead = offer == null) { act(CardAction.Retry) }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             if (canEdit) PageButton(tr("edithost"), lead = false, Modifier.weight(1f)) { act(CardAction.Edit) }
                             PageButton(tr("back"), lead = false, Modifier.weight(1f)) { act(CardAction.Back) }

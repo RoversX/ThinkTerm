@@ -23,9 +23,9 @@ use std::sync::Arc;
 use wezterm_ssh::{Session, SessionEvent};
 
 pub use thinkterm_core::ssh_hosts::{
-    connect_domain_name, default_mosh_server_command, parse_other_addresses, HostIcon,
-    ShellIntegrationFailure, SshHostEntry, SshHostId, SshHostSource, SshHostSpec, SshNetwork,
-    DEFAULT_MOSH_SERVER_COMMAND,
+    connect_domain_name, default_mosh_server_command, host_id_for_host, parse_other_addresses,
+    same_server, HostIcon, ShellIntegrationFailure, SshHostEntry, SshHostId, SshHostSource,
+    SshHostSpec, SshNetwork, DEFAULT_MOSH_SERVER_COMMAND,
 };
 use thinkterm_core::ssh_hosts::{TAILNET_CONNECT_PREFIX, WIREGUARD_CONNECT_PREFIX};
 
@@ -193,16 +193,61 @@ pub fn host_exists(host_id: &str) -> bool {
     host_store().map(|store| store.hosts.iter().any(|record| record.id == host_id)).unwrap_or(false)
 }
 
-pub fn try_create_host(spec: SshHostSpec) -> Result<SshHostId> {
-    // Refuse rather than replace. `upsert_host` matches on an id derived from
-    // the endpoint, so saving a *new* host that dials an endpoint some other
-    // host already uses used to overwrite that host's whole record -- its
-    // saved password included -- and leave one card behind wearing the new
-    // name.
-    if host_store()?.hosts.iter().any(|record| record.id == host_id_for_host(&spec)) {
-        bail!("a saved host already uses {}", endpoint(&spec));
+/// Bind an open verification form to its source. A second window can
+/// change or remove the record before the person presses Save.
+#[derive(Clone)]
+pub(crate) struct KeySource {
+    id: SshHostId,
+    route: String,
+    key: Option<thinkterm_core::ssh_hosts::HostKey>,
+}
+
+impl KeySource {
+    pub fn new(id: &str, host: &SshHostSpec) -> Self {
+        Self {
+            id: id.into(),
+            route: thinkterm_core::ssh_hosts::saved_host_route(host),
+            key: host.host_key.clone(),
+        }
     }
-    let (host_id, spec) = upsert_host(spec)?;
+
+    pub fn is_pinned(&self) -> bool {
+        self.key.is_some()
+    }
+
+    fn check(&self, store: &SshHostStore) -> Result<()> {
+        if store.hosts.iter().any(|record| {
+            record.id == self.id
+                && record.spec.host_key == self.key
+                && thinkterm_core::ssh_hosts::saved_host_route(&record.spec) == self.route
+        }) {
+            Ok(())
+        } else {
+            bail!(crate::i18n::tr("ssh-host-key-stale"))
+        }
+    }
+}
+
+pub fn try_create_host(spec: SshHostSpec) -> Result<SshHostId> {
+    create_host_from(spec, None)
+}
+
+pub(crate) fn create_host_from(spec: SshHostSpec, source: Option<&KeySource>) -> Result<SshHostId> {
+    let host_id = host_id_for_host(&spec);
+    {
+        let mut store = host_store()?;
+        if let Some(source) = source {
+            source.check(&store)?;
+        }
+        check_host_change(&store, None, &spec)?;
+        let mut next = store.clone();
+        next.hosts.push(SshHostRecord {
+            id: host_id.clone(),
+            spec: spec.clone(),
+        });
+        save_ssh_host_store(&next)?;
+        *store = next;
+    }
     // Saved either way: a jump host that cannot be followed is told when
     // the host is connected to (`ensure_ssh_domain_registered`).
     if let Err(err) = register_ssh_domain(&spec) {
@@ -225,59 +270,87 @@ pub fn try_import_legacy_host(spec: SshHostSpec) -> Result<SshHostId> {
     Ok(host_id)
 }
 
-fn upsert_host(spec: SshHostSpec) -> Result<(SshHostId, SshHostSpec)> {
-    let mut store = host_store()?;
-    let host_id = host_id_for_host(&spec);
-    if let Some(record) = store.hosts.iter_mut().find(|record| record.id == host_id) {
-        record.spec = spec;
-    } else {
-        store.hosts.push(SshHostRecord {
-            id: host_id.clone(),
-            spec,
-        });
-    }
-    save_ssh_host_store(&store)?;
-    let saved_spec = store
+/// A system can share its address with another, but its own key and
+/// display name must distinguish it. Check and write under the same lock.
+fn check_host_change(
+    store: &SshHostStore,
+    editing: Option<&str>,
+    spec: &SshHostSpec,
+) -> Result<()> {
+    let id = host_id_for_host(spec);
+    for other in store
         .hosts
         .iter()
-        .find(|record| record.id == host_id)
-        .map(|record| record.spec.clone())
-        .expect("host was just inserted");
-    Ok((host_id, saved_spec))
+        .filter(|record| Some(record.id.as_str()) != editing)
+    {
+        if other.id == id {
+            bail!("a saved host already uses {}", endpoint(spec));
+        }
+        if spec.host_key.is_none() && other.spec.host_key.is_none() {
+            continue;
+        }
+        if spec.label == connect_domain_name(&other.spec)
+            || other.spec.label == connect_domain_name(spec)
+            || spec.label == other.spec.label
+        {
+            bail!(crate::i18n::tr("ssh-host-key-name"));
+        }
+        if same_server(spec, &other.spec) && spec.username == other.spec.username {
+            if let (Some(a), Some(b)) = (&spec.host_key, &other.spec.host_key) {
+                if a.fingerprint()
+                    .is_some_and(|pin| Some(pin) == b.fingerprint())
+                {
+                    bail!(crate::i18n::tr("ssh-host-key-duplicate"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Save an edited host. Returns the record's id, which is *not* always the
-/// one passed in: the id is derived from the endpoint, so an edit that moves
-/// the host to a different `user@host:port` has to re-key the record or it
-/// stops matching its own spec. `None` means there was no such editable
-/// record.
-pub fn try_update_host(host_id: &str, mut spec: SshHostSpec) -> Result<Option<SshHostId>> {
+/// A legacy record moves with its endpoint. An additional system
+/// keeps its own id, even when its address changes.
+pub fn try_update_host(host_id: &str, spec: SshHostSpec) -> Result<Option<SshHostId>> {
+    let expected = spec.host_key.clone();
+    update_host_with_key(host_id, spec, expected.as_ref(), None)
+}
+
+/// A stale window cannot restore a retired key. Publish the new trust
+/// decision in memory only after the atomic catalog write succeeds.
+pub(crate) fn update_host_with_key(
+    host_id: &str,
+    mut spec: SshHostSpec,
+    expected: Option<&thinkterm_core::ssh_hosts::HostKey>,
+    source: Option<&KeySource>,
+) -> Result<Option<SshHostId>> {
     if is_system_host_id(host_id) {
         return Ok(None);
     }
     let mut store = host_store()?;
-    // The same invariant `try_create_host` enforces, and for the same reason:
-    // one record per endpoint. Editing a host onto an endpoint another record
-    // already owns would leave two records dialing it, both registering a
-    // domain under the single name `ssh_domain_name` derives.
-    let new_id = host_id_for_host(&spec);
-    if new_id != host_id && store.hosts.iter().any(|record| record.id == new_id) {
-        bail!("a saved host already uses {}", endpoint(&spec));
-    }
-    let Some(record) = store.hosts.iter_mut().find(|record| record.id == host_id) else {
+    let Some(index) = store.hosts.iter().position(|record| record.id == host_id) else {
         return Ok(None);
     };
-    keep_what_connections_found(&record.spec, &mut spec);
-    let reached_as_before = same_ssh_domain(&record.spec, &spec);
-    record.id = new_id.clone();
-    record.spec = spec;
-    repoint_jump_hosts(&mut store.hosts, host_id, &new_id);
-    save_ssh_host_store(&store)?;
-    let spec = store
-        .hosts
-        .iter()
-        .find(|record| record.id == new_id)
-        .map(|record| record.spec.clone());
+    if let Some(source) = source {
+        source.check(&store)?;
+    }
+    let old = &store.hosts[index].spec;
+    if old.host_key.as_ref() != expected
+        || thinkterm_core::ssh_hosts::system_id(old) != thinkterm_core::ssh_hosts::system_id(&spec)
+    {
+        bail!(crate::i18n::tr("ssh-host-key-stale"));
+    }
+    check_host_change(&store, Some(host_id), &spec)?;
+    let new_id = host_id_for_host(&spec);
+    keep_what_connections_found(old, &mut spec);
+    let reached_as_before = same_ssh_domain(old, &spec);
+    let mut next = store.clone();
+    next.hosts[index] = SshHostRecord {
+        id: new_id.clone(),
+        spec: spec.clone(),
+    };
+    repoint_jump_hosts(&mut next.hosts, host_id, &new_id);
+    save_ssh_host_store(&next)?;
+    *store = next;
     let entries = store
         .hosts
         .iter()
@@ -289,7 +362,7 @@ pub fn try_update_host(host_id: &str, mut spec: SshHostSpec) -> Result<Option<Ss
         .collect::<Vec<_>>();
     rebind_saved_passwords(host_id, &new_id, &entries);
     drop(store);
-    if let Some(spec) = spec {
+    {
         // Reached the way it was, the host has its domain already: the mux
         // keeps every domain it is given, so another would only show up
         // beside it, in the command palette for one.
@@ -341,11 +414,12 @@ fn repoint_jump_hosts(records: &mut [SshHostRecord], from: &str, to: &str) {
 /// endpoint, which ThinkTerm has set nothing up on yet. Over the other
 /// network, it is the same host.
 fn keep_what_connections_found(record: &SshHostSpec, spec: &mut SshHostSpec) {
-    if endpoint(spec) == endpoint(record) {
+    if endpoint(spec) == endpoint(record) && record.host_key == spec.host_key {
         spec.shell_integration_applied = record.shell_integration_applied;
         spec.shell_integration_unsupported = record.shell_integration_unsupported.clone();
         spec.shell_integration_failure = record.shell_integration_failure.clone();
     } else {
+        spec.detected_distro = None;
         spec.shell_integration_applied = false;
         spec.shell_integration_unsupported = None;
         spec.shell_integration_failure = None;
@@ -376,12 +450,13 @@ pub fn try_remove_host(host_id: &str) -> Result<bool> {
             .collect::<Vec<_>>();
         bail!("{} connect through this host", labels.join(", "));
     }
-    let before = store.hosts.len();
-    store.hosts.retain(|record| record.id != host_id);
-    if store.hosts.len() == before {
+    let mut next = store.clone();
+    next.hosts.retain(|record| record.id != host_id);
+    if next.hosts.len() == store.hosts.len() {
         return Ok(false);
     }
-    save_ssh_host_store(&store)?;
+    save_ssh_host_store(&next)?;
+    *store = next;
     SSH_CONNECTIONS.lock().remove(host_id);
     Ok(true)
 }
@@ -549,7 +624,10 @@ pub(crate) fn endpoint(spec: &SshHostSpec) -> String {
 }
 
 pub fn host_project_path(spec: &SshHostSpec) -> PathBuf {
-    PathBuf::from(format!("ssh://{}", endpoint(spec)))
+    match thinkterm_core::ssh_hosts::system_id(spec) {
+        Some(id) => PathBuf::from(format!("ssh://system-{id:016x}")),
+        None => PathBuf::from(format!("ssh://{}", endpoint(spec))),
+    }
 }
 
 /// Build the fallback command line for connecting to `spec` via the `mosh` wrapper:
@@ -632,6 +710,14 @@ fn check_mosh_network(spec: &SshHostSpec) -> Result<()> {
 }
 
 pub fn build_mosh_fallback_spawn(spec: &SshHostSpec) -> Result<SpawnCommand> {
+    // The external wrapper cannot check an application pin.
+    if spec.host_key.is_some()
+        || list_hosts()
+            .iter()
+            .any(|(_, other)| thinkterm_core::ssh_hosts::is_another_system(spec, other))
+    {
+        bail!(crate::i18n::tr("ssh-host-key-mosh"));
+    }
     check_mosh_network(spec)?;
     Ok(SpawnCommand {
         label: Some(format!("mosh {}", spec.label)),
@@ -732,7 +818,8 @@ async fn connect_mosh_bootstrap_session(spec: &SshHostSpec) -> Result<(Session, 
                     .context("answer SSH authentication prompt")?;
             }
             SessionEvent::HostVerificationFailed(failed) => {
-                bail!("SSH host verification failed: {}", failed);
+                crate::ssh_host_keys::notice(&failed);
+                return Err(failed.into());
             }
             SessionEvent::Error(err) | SessionEvent::AuthenticationRefused(err) => {
                 bail!("SSH error: {}", err)
@@ -744,7 +831,23 @@ async fn connect_mosh_bootstrap_session(spec: &SshHostSpec) -> Result<(Session, 
     bail!("SSH authentication did not complete")
 }
 
-pub async fn build_integrated_mosh_spawn(spec: &SshHostSpec) -> Result<SpawnCommand> {
+/// Only construct the external command after an eligible bootstrap
+/// failure. A rejected identity must never be retried by a different client.
+pub async fn build_mosh_spawn(spec: &SshHostSpec) -> Result<SpawnCommand> {
+    match build_integrated_mosh_spawn(spec).await {
+        Ok(spawn) => Ok(spawn),
+        Err(err) if !allow_mosh_fallback(spec, &err) => Err(err),
+        Err(err) => build_mosh_fallback_spawn(spec).map_err(|_| err),
+    }
+}
+
+fn allow_mosh_fallback(spec: &SshHostSpec, error: &anyhow::Error) -> bool {
+    spec.host_key.is_none()
+        && !error.is::<wezterm_ssh::HostVerificationFailed>()
+        && !error.is::<wezterm_ssh::HostIdentityUnavailable>()
+}
+
+async fn build_integrated_mosh_spawn(spec: &SshHostSpec) -> Result<SpawnCommand> {
     check_mosh_network(spec)?;
     let command = spec.mosh_server_command.trim();
     if command.is_empty() {
@@ -1031,7 +1134,8 @@ pub fn register_saved_hosts() {
 /// tunnel is named otherwise, and only a host saved here can be on one --
 /// `~/.ssh/config` has none.
 pub fn connect_domain_label(domain_name: &str) -> String {
-    if domain_name.starts_with(TAILNET_CONNECT_PREFIX)
+    if domain_name.starts_with(thinkterm_core::ssh_hosts::SYSTEM_CONNECT_PREFIX)
+        || domain_name.starts_with(TAILNET_CONNECT_PREFIX)
         || domain_name.starts_with(WIREGUARD_CONNECT_PREFIX)
     {
         if let Ok(store) = host_store() {
@@ -1129,10 +1233,27 @@ pub fn host_for_connect_domain<'a>(
     hosts: &'a [SshHostEntry],
     name: &str,
 ) -> Option<&'a SshHostEntry> {
-    hosts
-        .iter()
+    // A second system has an opaque domain name. Its display name still
+    // selects the saved record ahead of an unrelated OpenSSH alias.
+    let saved = || {
+        hosts
+            .iter()
+            .filter(|entry| entry.source == SshHostSource::ThinkTerm)
+    };
+    saved()
         .find(|entry| connect_domain_name(&entry.spec) == name)
         .or_else(|| hosts.iter().find(|entry| entry.id == name))
+        .or_else(|| {
+            saved().find(|entry| {
+                thinkterm_core::ssh_hosts::system_id(&entry.spec).is_some()
+                    && entry.spec.label == name
+            })
+        })
+        .or_else(|| {
+            hosts
+                .iter()
+                .find(|entry| connect_domain_name(&entry.spec) == name)
+        })
         .or_else(|| hosts.iter().find(|entry| entry.spec.label == name))
 }
 
@@ -1433,6 +1554,7 @@ fn parse_system_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
                 quic: true,
                 icon: None,
                 jump_host: None,
+                host_key: None,
                 from_ssh_config: true,
             };
             out.push(SshHostEntry {
@@ -1520,28 +1642,6 @@ fn fnv1a(input: &str) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
-}
-
-/// The record id for a host, derived from its network and `user@host:port`: two
-/// hosts that dial the same endpoint are the same record no matter what they
-/// are named. Both save paths lean on that: see `try_create_host` and
-/// `try_update_host`.
-pub fn host_id_for_host(spec: &SshHostSpec) -> SshHostId {
-    let key = format!(
-        "ssh:{}@{}:{}",
-        spec.username.as_deref().unwrap_or(""),
-        spec.host,
-        spec.port.unwrap_or(22)
-    );
-    let key = match spec.network {
-        SshNetwork::System => key,
-        SshNetwork::Tailnet => format!("tailnet:{key}"),
-        SshNetwork::WireGuard => format!(
-            "wireguard:{}:{key}",
-            spec.wireguard_tunnel.as_deref().unwrap_or("")
-        ),
-    };
-    format!("ssh-{:x}", fnv1a(&key))
 }
 
 fn system_host_id(alias: &str) -> SshHostId {
@@ -1850,6 +1950,35 @@ mod tests {
     }
 
     #[test]
+    fn mosh_never_retries_a_refused_identity_externally() {
+        let mut spec = spec_with_options(HashMap::new());
+        let ordinary = anyhow::anyhow!("needs interactive login");
+        assert!(allow_mosh_fallback(&spec, &ordinary));
+        let failure = wezterm_ssh::HostVerificationFailed {
+            remote_address: "devbox".into(),
+            key: String::new(),
+            file: None,
+            jump: None,
+            review: None,
+        };
+        assert!(!allow_mosh_fallback(
+            &spec,
+            &anyhow::Error::new(failure).context("ssh")
+        ));
+        assert!(!allow_mosh_fallback(
+            &spec,
+            &wezterm_ssh::HostIdentityUnavailable.into()
+        ));
+        spec.host_key = Some(
+            serde_json::from_value(serde_json::json!({
+                "system": 4, "sealed": "unavailable"
+            }))
+            .unwrap(),
+        );
+        assert!(!allow_mosh_fallback(&spec, &ordinary));
+    }
+
+    #[test]
     fn mosh_fallback_requires_a_resolved_route() {
         let mut spec = spec_with_options(HashMap::new());
         spec.host = "mosh-route.invalid".into();
@@ -1878,6 +2007,34 @@ mod tests {
         );
         // Any other domain is already called what it is named.
         assert_eq!(connect_domain_label("server-b"), "server-b");
+    }
+
+    #[test]
+    fn a_saved_system_precedes_an_openssh_alias_with_the_same_label() {
+        let mut hosts = parse_system_ssh_config_str("Host Windows\n");
+        let mut spec = spec_with_options(HashMap::new());
+        spec.label = "Windows".into();
+        spec.host_key = Some(
+            serde_json::from_value(serde_json::json!({
+                "system": 9, "sealed": "unavailable"
+            }))
+            .unwrap(),
+        );
+        let id = host_id_for_host(&spec);
+        let canonical = connect_domain_name(&spec);
+        hosts.push(SshHostEntry {
+            id: id.clone(),
+            spec,
+            source: SshHostSource::ThinkTerm,
+        });
+        for name in ["Windows", &id, &canonical] {
+            assert_eq!(host_for_connect_domain(&hosts, name).unwrap().id, id);
+        }
+        let alias = &hosts[0].id;
+        assert_eq!(
+            host_for_connect_domain(&hosts, alias).unwrap().source,
+            SshHostSource::System
+        );
     }
 
     #[test]
@@ -2240,6 +2397,7 @@ Host prod *.internal
             quic: true,
             icon: None,
             jump_host: None,
+            host_key: None,
             from_ssh_config: false,
         }
     }

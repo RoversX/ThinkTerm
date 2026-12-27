@@ -7879,18 +7879,6 @@ impl super::TermWindow {
             return false;
         };
 
-        let fallback_spawn = match crate::ssh_hosts::build_mosh_fallback_spawn(&spec) {
-            Ok(spawn) => spawn,
-            Err(err) => {
-                if let Some(view_id) = view_id {
-                    self.fail_remote_connect(view_id, &format!("{err:#}"));
-                } else {
-                    log::error!("cannot connect with Mosh: {err:#}");
-                }
-                return true;
-            }
-        };
-
         self.snapshot_active_workspace_thread_layout();
         if view_id.is_none() {
             self.workspace_sidebar_pending_thread_selection = None;
@@ -7930,28 +7918,14 @@ impl super::TermWindow {
             Arc::new(TermConfig::with_config(self.config.clone()));
         let window = self.window.clone();
         let thread_id_for_task = thread_id.clone();
-        let label = spec.label.clone();
-        let bootstrap_spec = spec.clone();
+        let bootstrap_spec = spec;
         let cancel_token_for_task = cancel_token.clone();
 
         promise::spawn::spawn(async move {
             let spawn_result = promise::spawn::spawn_into_new_thread(move || {
-                promise::spawn::block_on(crate::ssh_hosts::build_integrated_mosh_spawn(
-                    &bootstrap_spec,
-                ))
+                promise::spawn::block_on(crate::ssh_hosts::build_mosh_spawn(&bootstrap_spec))
             })
             .await;
-            let spawn = match spawn_result {
-                Ok(spawn) => spawn,
-                Err(err) => {
-                    log::warn!(
-                        "integrated mosh bootstrap failed for {:?}: {err:#}; falling back to external mosh",
-                        label
-                    );
-                    fallback_spawn
-                }
-            };
-
             if cancel_token_for_task
                 .as_ref()
                 .is_some_and(|token| token.load(Ordering::SeqCst))
@@ -7959,6 +7933,27 @@ impl super::TermWindow {
                 return;
             }
 
+            let spawn = match spawn_result {
+                Ok(spawn) => spawn,
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    if let (Some(window), Some(view_id)) = (window, view_id) {
+                        window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                            if tw
+                                .mosh_connects
+                                .get(&view_id)
+                                .is_some_and(|state| Some(state.generation) == mosh_generation)
+                            {
+                                tw.mosh_connects.remove(&view_id);
+                                tw.fail_remote_connect(view_id, &message);
+                            }
+                        })));
+                    } else {
+                        log::warn!("Mosh bootstrap failed");
+                    }
+                    return;
+                }
+            };
             front_end().set_switching_workspaces(true);
             let materialized = match crate::workspace_threads::materialize_thread_spawn(
                 workspace_name.clone(),

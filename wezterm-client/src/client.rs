@@ -3477,11 +3477,11 @@ impl Client {
                                 }
                                 Err(err) => {
                                     backoff = (backoff + backoff).min(MAX_INTERVAL);
-                                    ui.output_str(&format!(
-                                        "problem reconnecting: {}; will reconnect in {:?}\n",
-                                        err, backoff
-                                    ));
-                                    if is_auth_cancelled(&err) {
+                                    if err.is::<wezterm_ssh::HostVerificationFailed>()
+                                        || err.is::<wezterm_ssh::HostIdentityUnavailable>()
+                                    {
+                                        suspend = Some("the SSH host key changed".to_string());
+                                    } else if is_auth_cancelled(&err) {
                                         // We asked and they declined; another
                                         // attempt would only ask again.
                                         suspend = Some("authentication was declined".to_string());
@@ -3491,6 +3491,11 @@ impl Client {
                                         // sign-ins from this address.
                                         suspend =
                                             Some("the stored password was refused".to_string());
+                                    } else {
+                                        ui.output_str(&format!(
+                                            "problem reconnecting: {}; will reconnect in {:?}\n",
+                                            err, backoff
+                                        ));
                                     }
                                 }
                             }

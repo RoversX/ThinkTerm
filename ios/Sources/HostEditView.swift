@@ -15,9 +15,16 @@ struct HostEditView: View {
     @EnvironmentObject var store: HostStore
     @State var host: Host
     var page: HostPage? = nil
+    var verification: HostKeyEdit? = nil
+    @State private var managingKey: Host?
     @ObservedObject private var lang = AppLanguage.shared
-    @State private var secret = ""
+    // A key import can finish after the picker moved to Password. Never
+    // use either credential as the other method's draft.
+    @State private var keyText = ""
+    @State private var password = ""
     @State private var passphrase = ""
+    private var secret: String { host.auth == .key ? keyText : password }
+    private var keyPassphrase: String? { host.auth == .key && !passphrase.isEmpty ? passphrase : nil }
     @State private var hasStoredSecret = false
     @State private var showKeyText = false
     @State private var forgottenHostKey: String?
@@ -45,6 +52,22 @@ struct HostEditView: View {
             form(page)
                 .navigationTitle("")
                 .navigationBarTitleDisplayMode(.inline)
+                .sheet(item: $managingKey) { saved in
+                    HostKeyReviewView(review: HostKeyReview(source: saved, received: nil), sessions: page.sessions,
+                        finished: {
+                            if let current = store.hosts.first(where: { $0.id == host.id }),
+                               current.credentialVersion != host.credentialVersion {
+                                host = current
+                                kept = current
+                                keyText = ""
+                                password = ""
+                                passphrase = ""
+                                keptSecret = ""
+                                keptPassphrase = ""
+                                hasStoredSecret = true
+                            }
+                        })
+                }
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button(tr("save")) { keep() }
@@ -69,14 +92,15 @@ struct HostEditView: View {
         } else {
             NavigationStack {
                 form(nil)
-                    .navigationTitle(host.hostname.isEmpty ? tr("newhost") : host.display)
+                    .navigationTitle(verification.map { tr($0.adding ? "hostkey.another" : "hostkey.replace") }
+                        ?? (host.hostname.isEmpty ? tr("newhost") : host.display))
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button(tr("cancel")) { dismiss() } }
                         ToolbarItem(placement: .confirmationAction) {
                             Button(tr("save")) {
-                                save(edited(), secret, passphrase.isEmpty ? nil : passphrase)
-                                dismiss()
+                                save(edited(), secret, keyPassphrase)
+                                if verification == nil { dismiss() }
                             }
                             .fontWeight(.semibold)
                             .disabled(!canSave)
@@ -88,7 +112,23 @@ struct HostEditView: View {
 
     private func form(_ page: HostPage?) -> some View {
         Form {
-            if let page {
+            if let verification {
+                Section {
+                    Text(verbatim: "\(host.hostname):\(host.port)")
+                    Text(verbatim: verification.fingerprint)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    labelled(tr("f.name")) {
+                        TextField(tr("f.name"), text: $host.name)
+                    }
+                    labelled(tr("f.user")) {
+                        TextField(tr("f.user"), text: $host.user)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                } footer: {
+                    Text(tr(verification.adding ? "hostkey.newlogin" : "hostkey.relogin"))
+                }
+            } else if let page {
                 // The host as kept, its session and the way in, over its
                 // picture's choices.
                 Section {
@@ -105,19 +145,23 @@ struct HostEditView: View {
             } else {
                 Section(tr("f.icon")) { iconRow }
             }
-            hostSection
-            othersSection
-            groupSection
+            if verification == nil {
+                hostSection
+                othersSection
+                groupSection
+            }
             authSection
-            jumpSection
-            advancedSection
+            if verification == nil {
+                jumpSection
+                advancedSection
+            }
             if let page { manageSection(page) }
         }
         .scrollContentBackground(.hidden)
         .background(Color.pageBackdrop.ignoresSafeArea())
         .performancePage(page == nil ? .hostEditor : .hostDetails)
         .onAppear {
-            hasStoredSecret = Keychain.load(account: host.id.uuidString) != nil
+            hasStoredSecret = verification == nil && Keychain.load(account: host.credentialAccount) != nil
             if kept == nil { kept = host }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .text]) { result in
@@ -186,6 +230,10 @@ struct HostEditView: View {
             // The key as the store has it now: a connection made from this
             // page may have pinned one since it opened.
             if store.hosts.first(where: { $0.id == host.id })?.knownHost != nil {
+                Button(tr("hostkey.manage")) {
+                    managingKey = store.hosts.first { $0.id == host.id }
+                }
+                .disabled(changed)
                 Button(tr("forgetkey")) { page.sessions.forgetHostKey(host.id, store: store) }
             }
             Button(tr("host.delete"), role: .destructive) {
@@ -222,7 +270,7 @@ struct HostEditView: View {
         edited.auth = host.auth
         edited.remoteCommand = host.remoteCommand
         edited.group = host.group
-        edited.publicKey = host.publicKey
+        edited.publicKey = host.auth == .key ? host.publicKey : nil
         edited.autoConnect = host.autoConnect
         edited.icon = host.icon
         edited.jumpHost = host.jumpHost
@@ -237,8 +285,9 @@ struct HostEditView: View {
     /// only when it is new since the last keep.
     private func keep() {
         let edited = edited()
-        let newSecret = secret == keptSecret ? "" : secret
-        let newPassphrase = passphrase == keptPassphrase || passphrase.isEmpty ? nil : passphrase
+        let methodChanged = kept?.auth != host.auth
+        let newSecret = !methodChanged && secret == keptSecret ? "" : secret
+        let newPassphrase = !methodChanged && newSecret.isEmpty && passphrase == keptPassphrase ? nil : keyPassphrase
         save(edited, newSecret, newPassphrase)
         let now = store.hosts.first { $0.id == host.id } ?? edited
         host = now
@@ -366,7 +415,7 @@ struct HostEditView: View {
                 Button { pasteKey() } label: { Label(tr("key.paste"), systemImage: "doc.on.clipboard") }
                 Button { importing = true } label: { Label(tr("key.import"), systemImage: "folder") }
                 Button { generateKey() } label: { Label(tr("key.generate"), systemImage: "key.fill") }
-                if !secret.isEmpty || hasStoredSecret {
+                if !keyText.isEmpty || (hasStoredSecret && kept?.auth == .key) {
                     Button { exportKey() } label: {
                         Label(
                             exported ? tr("key.exported") : tr("key.export"),
@@ -378,17 +427,17 @@ struct HostEditView: View {
                     publicKeyRow(publicKey)
                 }
                 DisclosureGroup(tr("key.pastetext"), isExpanded: $showKeyText) {
-                    TextEditor(text: $secret)
+                    TextEditor(text: $keyText)
                         .font(.system(size: 11, design: .monospaced))
                         .frame(minHeight: 120)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .scrollContentBackground(.hidden)
-                        .onChange(of: secret) { _, _ in refreshPublicKey() }
+                        .onChange(of: keyText) { _, _ in refreshPublicKey() }
                 }
                 SecureField(tr("key.passphrase"), text: $passphrase)
             } else {
-                SecureField(tr("f.password"), text: $secret)
+                SecureField(tr("f.password"), text: $password)
             }
         }
     }
@@ -450,7 +499,7 @@ struct HostEditView: View {
                         Text(known)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
-                            .lineLimit(3)
+                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.vertical, 4)
@@ -482,6 +531,13 @@ struct HostEditView: View {
         guard !host.hostname.trimmingCharacters(in: .whitespaces).isEmpty,
               !host.user.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         guard (1...65535).contains(host.port) else { return false }
+        if let verification {
+            return !secret.isEmpty && verification.validated(host, in: store.hosts) != nil
+        }
+        if let current = store.hosts.first(where: { $0.id == host.id }) {
+            if current.credentialVersion != host.credentialVersion { return false }
+            if current.auth != host.auth { return !secret.isEmpty }
+        }
         // A new host has nothing in the Keychain yet, so it needs a secret now.
         return isExisting || hasStoredSecret || !secret.isEmpty
     }
@@ -492,7 +548,7 @@ struct HostEditView: View {
                 ? (tr("key.loaded"), "checkmark.seal.fill", .green)
                 : (tr("key.loaded.ed25519"), "checkmark.seal.fill", .green)
         }
-        if hasStoredSecret { return (tr("key.stored"), "lock.fill", .green) }
+        if hasStoredSecret && kept?.auth == .key { return (tr("key.stored"), "lock.fill", .green) }
         return (tr("key.none"), "exclamationmark.triangle.fill", .orange)
     }
 
@@ -501,18 +557,19 @@ struct HostEditView: View {
     private func pasteKey() {
         guard let text = UIPasteboard.general.string,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        secret = text
+        keyText = text
         refreshPublicKey()
     }
 
     private func generateKey() {
         let key = SSHKey.generate(comment: keyComment)
-        secret = key.privatePEM
+        keyText = key.privatePEM
         host.publicKey = key.publicLine
         copiedPublicKey = false
     }
 
     private func importKey(_ result: Result<URL, Error>) {
+        guard host.auth == .key else { return }
         switch result {
         case .success(let url):
             let scoped = url.startAccessingSecurityScopedResource()
@@ -521,7 +578,7 @@ struct HostEditView: View {
                 importError = tr("key.notext")
                 return
             }
-            secret = text
+            keyText = text
             refreshPublicKey()
         case .failure(let error):
             importError = error.localizedDescription
@@ -531,7 +588,7 @@ struct HostEditView: View {
     /// Only an unencrypted ed25519 key yields a public line; for anything
     /// else the user pastes the public half on the host themselves.
     private func refreshPublicKey() {
-        host.publicKey = SSHKey.publicLine(ofPrivate: secret, comment: keyComment)
+        host.publicKey = SSHKey.publicLine(ofPrivate: keyText, comment: keyComment)
         copiedPublicKey = false
     }
 
@@ -541,11 +598,12 @@ struct HostEditView: View {
     private func exportKey() {
         Task {
             guard await AppLock.shared.confirm(reason: tr("key.export.check")) else { return }
-            let account = host.id.uuidString
-            let pem = secret.isEmpty ? Keychain.load(account: account) ?? "" : secret
+            guard host.auth == .key, !keyText.isEmpty || kept?.auth == .key else { return }
+            let account = host.credentialAccount
+            let pem = keyText.isEmpty ? Keychain.load(account: account) ?? "" : keyText
             // The passphrase in the field, else the stored key's own.
             let own = !passphrase.isEmpty ? passphrase
-                : secret.isEmpty ? Keychain.load(account: account + ".passphrase") : nil
+                : keyText.isEmpty ? Keychain.load(account: account + ".passphrase") : nil
             guard let facts = keyExport(pem: pem, passphrase: own, host: host.name.isEmpty ? host.hostname : host.name) else {
                 exportError = tr("key.export.unreadable")
                 return

@@ -1,6 +1,8 @@
 //! Real SSH exchanges against a loopback-only, synthetic account. Client
-//! configuration, host trust and throwaway identities stay in a temporary
-//! directory; neither backend reads the user's SSH configuration or keys.
+//! configuration, host trust and throwaway identities use a temporary
+//! directory. Isolate the OS account as well: libssh may expand its built-in
+//! identity paths using the account database even with a temporary HOME.
+//! See the SSH exchange test instructions in the Connect implementation guide.
 
 use crate::authentication::{AuthenticationBackend, AuthenticationInfo, AuthenticationMethod};
 use crate::session::{SessionEvent, SessionShutdown};
@@ -147,6 +149,7 @@ fn test_inner(root: &Path) -> (SessionInner, Receiver<SessionEvent>) {
     ]);
     (
         SessionInner {
+            verified_host_key: None,
             config,
             tx_event,
             rx_req,
@@ -592,4 +595,299 @@ fn the_agent_forwarded_is_the_one_ssh_would_forward() {
         forwarded(&mut inner, Some("/tmp/other.sock")),
         (true, other)
     );
+}
+
+/// Alternate synthetic systems behind one listening address. A rejection
+/// must precede even a password prompt, including when a shared file already
+/// trusts the key that the selected system rejects.
+#[tokio::test]
+async fn separate_systems_at_one_endpoint_never_authenticate_as_each_other() {
+    use crate::{Session, HOST_PIN, LIBSSH_READS_CONFIG, SAVED_HOST_ID};
+    use russh::keys::HashAlg;
+
+    let key = |number| PrivateKey::from(Ed25519Keypair::from_seed(&[number; 32]));
+    let fingerprint = |number| {
+        key(number)
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string()
+    };
+    for backend in backends() {
+        let home = assert_fs::TempDir::new().unwrap();
+        let file = home.path().join(".ssh/known_hosts");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = ConfigMap::from([
+            ("hostname".into(), Ipv4Addr::LOCALHOST.to_string()),
+            ("port".into(), port.to_string()),
+            ("user".into(), "example".into()),
+            ("identityagent".into(), "none".into()),
+            ("identitiesonly".into(), "yes".into()),
+            (
+                "identityfile".into(),
+                home.path().join("unused").display().to_string(),
+            ),
+            (LIBSSH_READS_CONFIG.into(), "no".into()),
+            (
+                "wezterm_ssh_backend".into(),
+                match backend {
+                    AuthenticationBackend::LibSsh => "libssh",
+                    AuthenticationBackend::Ssh2 => "ssh2",
+                }
+                .into(),
+            ),
+            (
+                "userknownhostsfile".into(),
+                crate::join_file_list(&[
+                    file.display().to_string(),
+                    format!("{}2", file.display()),
+                ]),
+            ),
+        ]);
+        let behind = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        behind.set_nonblocking(true).unwrap();
+        let mut original_file = None;
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Policy {
+            Standard,
+            Explicit,
+            Global,
+            Later,
+            AnotherSystem,
+            Jump,
+            ConflictingUser,
+            ConflictingGlobal,
+            SplitAlgorithms,
+            SplitReversed,
+            PreserveAlgorithm,
+        }
+        use Policy::*;
+        let blank = home.path().join("blank");
+        std::fs::write(&blank, "").unwrap();
+
+        // A second host-key type offered by the same synthetic SSH service.
+        // Generate it for this test only, without drawing on any user files.
+        let ephemeral = home.path().join("test-ecdsa");
+        assert!(Command::new("ssh-keygen")
+            .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-C", "example", "-f"])
+            .arg(&ephemeral)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        let ec = russh::keys::load_secret_key(&ephemeral, None).unwrap();
+        let write_entry = |name, identity: &PrivateKey| {
+            let path = home.path().join(name);
+            let public = identity.public_key().to_openssh().unwrap();
+            std::fs::write(
+                &path,
+                format!("[{}]:{port} {public}\n", Ipv4Addr::LOCALHOST),
+            )
+            .unwrap();
+            path.display().to_string()
+        };
+        let matching = write_entry("matching", &key(2));
+        let other_kind = write_entry("another-kind", &ec);
+        for (index, (system, selected, policy, accepted)) in [
+            (1, None, Standard, true),
+            (2, None, Standard, false),
+            (2, Some(2), Standard, true),
+            (1, Some(2), Standard, false),
+            (1, None, Standard, true),
+            (3, Some(2), Standard, false),
+            (3, Some(3), Standard, true),
+            (2, Some(3), Standard, false),
+            (1, Some(1), Standard, true),
+            (2, Some(2), Explicit, false),
+            (2, Some(2), Global, false),
+            (2, None, Later, false),
+            (1, None, Later, true),
+            (2, Some(2), Later, false),
+            (1, None, AnotherSystem, false),
+            (2, Some(1), Jump, false),
+            (2, Some(2), ConflictingUser, false),
+            (2, Some(2), ConflictingGlobal, false),
+            (1, None, SplitAlgorithms, true),
+            (1, None, SplitReversed, true),
+            (2, Some(2), PreserveAlgorithm, true),
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let mut cfg = config.clone();
+            let mut resolver = crate::Config::new();
+            resolver.assign_environment(ConfigMap::from([
+                ("HOME".into(), home.path().display().to_string()),
+                ("USER".into(), "example".into()),
+            ]));
+            if selected.is_some() && policy != Explicit {
+                let profile = resolver.for_pinned_host("devbox");
+                cfg.insert(
+                    crate::HOST_KEY_HISTORY.into(),
+                    profile[crate::HOST_KEY_HISTORY].clone(),
+                );
+                cfg.insert(
+                    "userknownhostsfile".into(),
+                    profile["userknownhostsfile"].clone(),
+                );
+            }
+            if policy == Global {
+                cfg.insert("globalknownhostsfile".into(), file.display().to_string());
+            }
+            if policy == Later {
+                cfg.insert(
+                    "userknownhostsfile".into(),
+                    crate::join_file_list(&[
+                        blank.display().to_string(),
+                        file.display().to_string(),
+                    ]),
+                );
+            }
+            cfg.insert(SAVED_HOST_ID.to_string(), "example".into());
+            if let Some(selected) = selected {
+                cfg.insert(HOST_PIN.to_string(), fingerprint(selected));
+            }
+            let mut keys = vec![key(system)];
+            match policy {
+                ConflictingUser | ConflictingGlobal => {
+                    let mut paths = [file.display().to_string(), matching.clone()];
+                    if policy == ConflictingGlobal {
+                        paths.reverse();
+                    }
+                    cfg.remove(crate::HOST_KEY_HISTORY);
+                    cfg.insert("userknownhostsfile".into(), paths[0].clone());
+                    cfg.insert("globalknownhostsfile".into(), paths[1].clone());
+                }
+                SplitAlgorithms | SplitReversed => {
+                    let mut paths = [file.display().to_string(), other_kind.clone()];
+                    if policy == SplitReversed {
+                        paths.reverse();
+                    }
+                    cfg.insert("userknownhostsfile".into(), crate::join_file_list(&paths));
+                }
+                PreserveAlgorithm if backend == AuthenticationBackend::LibSsh => {
+                    // With no algorithm history the default is Ed25519.
+                    cfg.insert(crate::HOST_KEY_HISTORY.into(), other_kind.clone());
+                    cfg.insert(
+                        HOST_PIN.into(),
+                        ec.public_key().fingerprint(HashAlg::Sha256).to_string(),
+                    );
+                    keys.push(ec.clone());
+                }
+                _ => {}
+            }
+            if policy == AnotherSystem {
+                // Even a key the shared file accepts belongs to another
+                // record if the catalog says that system has claimed it.
+                cfg.insert(
+                    crate::OTHER_SYSTEMS.to_string(),
+                    crate::host_key_tag(&fingerprint(1)),
+                );
+            }
+            if policy == Jump {
+                // This refusal must be attributed to the hop. The desktop
+                // must never offer to install the hop's key for the target.
+                let mut target = config.clone();
+                target.insert(
+                    "port".into(),
+                    behind.local_addr().unwrap().port().to_string(),
+                );
+                target.insert(SAVED_HOST_ID.to_string(), "target".into());
+                crate::set_jump_hosts(&mut target, &[cfg]);
+                cfg = target;
+            }
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let handler = TestServer {
+                scenario: Scenario::Password,
+                first_step: false,
+                credential_attempts: attempts.clone(),
+            };
+            let server = Arc::new(russh::server::Config {
+                keys,
+                methods: handler.available_methods(),
+                auth_rejection_time: Duration::ZERO,
+                auth_rejection_time_initial: Some(Duration::ZERO),
+                inactivity_timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            });
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (client, events) = Session::connect(cfg).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let serving = tokio::spawn(async move {
+                    if let Ok(session) = russh::server::run_stream(server, stream, handler).await {
+                        let _ = session.await;
+                    }
+                });
+                let mut asked = false;
+                let signed_in = loop {
+                    match events.recv().await.unwrap() {
+                        SessionEvent::Banner(_) => {}
+                        SessionEvent::HostVerify(verify) => {
+                            assert_eq!(
+                                index, 0,
+                                "unexpected trust prompt with {:?}: {:?}",
+                                backend, policy
+                            );
+                            assert!(verify.message.contains(&fingerprint(system)));
+                            asked = true;
+                            verify.answer(true).await.unwrap();
+                        }
+                        SessionEvent::HostVerificationFailed(failed) => {
+                            assert!(failed.key == fingerprint(system));
+                            assert_eq!(
+                                failed.review.is_some(),
+                                selected.is_none() || policy == Standard
+                            );
+                            assert_eq!(failed.jump.is_some(), policy == Jump);
+                            break false;
+                        }
+                        SessionEvent::Authenticate(auth) => {
+                            assert!(
+                                accepted,
+                                "prompt before verification with {:?}: {:?}",
+                                backend, policy
+                            );
+                            auth.answer(vec!["example-password".into()]).await.unwrap();
+                        }
+                        SessionEvent::Authenticated => break true,
+                        _ => panic!(
+                            "unexpected failure on exchange {} with {:?}",
+                            index, backend
+                        ),
+                    }
+                };
+                assert_eq!(signed_in, accepted);
+                assert_eq!(asked, index == 0);
+                assert_eq!(attempts.load(Ordering::SeqCst), usize::from(accepted));
+                client.shutdown();
+                serving.abort();
+                let _ = serving.await;
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "exchange {} timed out with {:?}: {:?}",
+                    index, backend, policy
+                )
+            });
+            assert!(
+                matches!(behind.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            assert_eq!(blank.metadata().unwrap().len(), 0);
+            let metadata = file.metadata().unwrap();
+            let stamp = (metadata.len(), metadata.modified().unwrap());
+            assert!(stamp.0 > 0);
+            assert_eq!(stamp, *original_file.get_or_insert(stamp));
+            assert_eq!(
+                std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+                1
+            );
+        }
+    }
 }

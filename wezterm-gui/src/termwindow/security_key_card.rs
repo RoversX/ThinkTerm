@@ -8,10 +8,11 @@
 
 use super::{TermWindow, LAST_FOCUSED_WINDOW};
 use crate::security_key_prompt::{self, KeyOptions, Purpose, Shown, Stage};
+use crate::ssh_host_keys::Action as HostAction;
 use crate::termwindow::ui::icons::SvgIcon;
 use crate::ui::{
-    draw_button, draw_text_input, rect, ButtonSpec, ButtonVariant, ControlState, DrawContext,
-    InteractionState, TextInputSpec, UiContext, UiTokens, WidgetKind,
+    apply_wheel, draw_button, draw_text_input, rect, ButtonSpec, ButtonVariant, ControlState,
+    DrawContext, InteractionState, ScrollState, TextInputSpec, UiContext, UiTokens, WidgetKind,
 };
 use crate::utilsprites::RenderMetrics;
 use anyhow::Context;
@@ -54,6 +55,7 @@ pub(crate) enum CardAction {
     Pin,
     /// Copy the new key's public line.
     CopyPublic,
+    CopyFingerprint,
     /// The kind of key to make: Ed25519, or ECDSA.
     SetEd25519(bool),
     /// The PIN at every sign-in, or a touch alone.
@@ -64,6 +66,7 @@ pub(crate) enum CardAction {
     Choose(usize),
     Page(usize),
     RecoverCopy,
+    ReviewHost(HostAction),
 }
 
 /// The card's own state in this window.
@@ -72,7 +75,9 @@ pub(crate) struct SecurityKeyCard {
     widgets: UiContext<CardAction>,
     interaction: InteractionState<CardAction>,
     painted: Option<(u64, Instant)>,
+    copied_until: Option<Instant>,
     page: usize,
+    review_scroll: Option<ScrollState>,
 }
 
 fn tr_with(id: &str, args: &[(&str, String)]) -> String {
@@ -102,6 +107,17 @@ fn words(shown: &Shown) -> (String, String, String) {
         })
     };
     let (title, detail) = match &shown.stage {
+        Stage::HostChanged(review) => {
+            let detail = match &review.other {
+                Some((_, label)) => tr_with("ssh-host-key-recognized", &[("name", label.clone())]),
+                None => crate::i18n::tr("ssh-host-key-warning"),
+            };
+            return (
+                crate::i18n::tr("ssh-host-key-changed"),
+                detail,
+                String::new(),
+            );
+        }
         Stage::InsertKey => (
             crate::i18n::tr("sk-card-insert-title"),
             match shown.purpose {
@@ -219,7 +235,10 @@ fn options_hint(options: KeyOptions) -> String {
 }
 
 fn detail_lines(stage: &Stage, detail: String, measure: impl FnMut(&str) -> f32) -> Vec<String> {
-    if matches!(stage, Stage::Failed(_) | Stage::Recover { .. }) {
+    if matches!(
+        stage,
+        Stage::HostChanged(_) | Stage::Failed(_) | Stage::Recover { .. }
+    ) {
         crate::termwindow::ui::right_sidebar::wrap_snippet_text_for_width(
             &detail, 8, false, measure,
         )
@@ -238,6 +257,28 @@ fn choice_rows(
 ) -> Vec<Vec<(CardAction, String, bool)>> {
     let tr = crate::i18n::tr;
     match &shown.stage {
+        Stage::HostChanged(review) => {
+            if review.other.is_some() {
+                vec![vec![(
+                    CardAction::ReviewHost(HostAction::Select),
+                    tr("ssh-host-key-other"),
+                    false,
+                )]]
+            } else {
+                vec![
+                    vec![(
+                        CardAction::ReviewHost(HostAction::Add),
+                        tr("ssh-host-key-add"),
+                        false,
+                    )],
+                    vec![(
+                        CardAction::ReviewHost(HostAction::Replace),
+                        tr("ssh-host-key-replace"),
+                        false,
+                    )],
+                ]
+            }
+        }
         Stage::Options => {
             let options = shown.options;
             vec![
@@ -360,7 +401,16 @@ impl TermWindow {
         card_state.widgets.clear();
         if card_state.painted != Some((shown.id, shown.since)) {
             card_state.interaction = InteractionState::default();
+            card_state.copied_until = None;
             card_state.page = 0;
+            card_state.review_scroll = None;
+        }
+        if card_state
+            .review_scroll
+            .as_mut()
+            .is_some_and(|scroll| scroll.advance_animation(now))
+        {
+            self.update_next_frame_time(Some(now + Duration::from_millis(8)));
         }
         card_state.painted = Some((shown.id, shown.since));
         let gl_state = self
@@ -401,9 +451,11 @@ impl TermWindow {
             Stage::Created { public_line, .. } => Some(public_line.clone()),
             _ => None,
         };
-        let pad = ctx.px(CARD_PAD);
+        let reviewing = matches!(shown.stage, Stage::HostChanged(_));
+        let compact = reviewing && (window_h < ctx.px(1000.0) || window_w < ctx.px(750.0));
+        let pad = ctx.px(if compact { 22.0 } else { CARD_PAD });
         let card_w = ctx
-            .px(CARD_WIDTH)
+            .px(if reviewing { 1000.0 } else { CARD_WIDTH })
             .min(window_w - ctx.px(48.0))
             .max(ctx.px(360.0));
         let inner = card_w - pad * 2.0;
@@ -419,15 +471,46 @@ impl TermWindow {
         } else {
             0.0
         };
-        let base_height = ctx.px(TOP_PAD)
-            + ctx.px(DISC)
-            + ctx.px(GAP_AFTER_DISC)
+        let fingerprints = match &shown.stage {
+            Stage::HostChanged(review) => {
+                crate::ssh_host_keys::fingerprint_lines(&review.fingerprint, |text| {
+                    ctx.measure_text_width(&body, text) / (inner - ctx.px(24.0)).max(1.0)
+                })
+            }
+            _ => Vec::new(),
+        };
+        let key_h = if reviewing {
+            line_h * fingerprints.len() as f32 + ctx.px(24.0)
+        } else {
+            0.0
+        };
+        let top_pad = ctx.px(if compact {
+            20.0
+        } else if reviewing {
+            42.0
+        } else {
+            TOP_PAD
+        });
+        let disc = ctx.px(if compact {
+            52.0
+        } else if reviewing {
+            92.0
+        } else {
+            DISC
+        });
+        let after_disc = ctx.px(if compact { 10.0 } else { GAP_AFTER_DISC });
+        let section_gap = ctx.px(if compact { 14.0 } else { SECTION_GAP });
+        let base_height = top_pad
+            + disc
+            + after_disc
+            + key_h
+            + if reviewing { ctx.px(12.0) } else { 0.0 }
             + title_h
             + ctx.px(LINE_GAP)
             + line_h * details.len() as f32
             + ctx.px(LINE_GAP) * 0.6
             + line_h
-            + ctx.px(SECTION_GAP)
+            + section_gap
             + if pin {
                 ctx.px(FIELD_HEIGHT) + ctx.px(BUTTON_GAP)
             } else {
@@ -449,7 +532,16 @@ impl TermWindow {
         let card_h = base_height + rows_h;
         let card_x = ((window_w - card_w) / 2.0).round();
         // A little above the middle, where the eye lands.
-        let card_y = ((window_h - card_h) * 0.42).round().max(ctx.px(24.0));
+        let mut card_y = ((window_h - card_h) * 0.42).round().max(ctx.px(24.0));
+        if reviewing {
+            // Keep every fingerprint character readable, even when the
+            // available height cannot fit the warning and all actions.
+            let scroll = card_state
+                .review_scroll
+                .get_or_insert_with(ScrollState::new);
+            scroll.set_extents(window_h, card_h + ctx.px(48.0));
+            card_y -= scroll.offset;
+        }
         let card = rect(card_x, card_y, card_w, card_h);
         ctx.draw_elevated_surface(
             &mut layers,
@@ -463,8 +555,7 @@ impl TermWindow {
 
         // The key, in a disc of the accent, pulsing while it waits.
         let cx = card_x + card_w / 2.0;
-        let disc = ctx.px(DISC);
-        let cy = card_y + ctx.px(TOP_PAD) + disc / 2.0;
+        let cy = card_y + top_pad + disc / 2.0;
         if waiting {
             let elapsed = now.duration_since(shown.since).as_secs_f32();
             let period = PULSE.as_secs_f32();
@@ -489,15 +580,25 @@ impl TermWindow {
             disc,
             crate::ui::color::mix(
                 palette.control_bg,
-                palette.accent,
-                if dark { 0.3 } else { 0.16 },
+                if reviewing {
+                    palette.danger
+                } else {
+                    palette.accent
+                },
+                if reviewing {
+                    0.14
+                } else if dark {
+                    0.3
+                } else {
+                    0.16
+                },
             ),
         )?;
-        let icon = ctx.px(ICON);
+        let icon = ctx.px(ICON).min(disc * 0.6);
         let (glyph, ink) = match shown.stage {
             Stage::Pin { .. } => (SvgIcon::Shield, palette.accent),
             Stage::Created { .. } => (SvgIcon::CircleCheck, palette.accent),
-            Stage::Failed(_) => (SvgIcon::CircleAlert, palette.danger),
+            Stage::Failed(_) | Stage::HostChanged(_) => (SvgIcon::CircleAlert, palette.danger),
             _ => (SvgIcon::KeyRound, palette.accent),
         };
         ctx.draw_svg_icon(
@@ -520,7 +621,7 @@ impl TermWindow {
             let width = ctx.measure_text_width(font, text).min(inner);
             ctx.draw_text(layers, font, cx - width / 2.0, y, text, color, inner)
         };
-        let mut y = card_y + ctx.px(TOP_PAD) + disc + ctx.px(GAP_AFTER_DISC);
+        let mut y = card_y + top_pad + disc + after_disc;
         centred(
             &title_ctx,
             &mut layers,
@@ -541,8 +642,38 @@ impl TermWindow {
             y += line_h;
         }
         y += ctx.px(LINE_GAP) * 0.6;
+        let for_text = if let Stage::HostChanged(review) = &shown.stage {
+            let suffix = format!(" · {}", review.address);
+            let room = (inner - ctx.measure_text_width(&body, &suffix)).max(0.0);
+            format!(
+                "{}{suffix}",
+                ctx.text_with_ellipsis(&body, &review.label, room)
+            )
+        } else {
+            for_text
+        };
         centred(&ctx, &mut layers, &body, y, &for_text, palette.muted_text)?;
-        y += line_h + ctx.px(SECTION_GAP);
+        y += line_h;
+        if reviewing {
+            y += ctx.px(12.0);
+            ctx.draw_rounded_rect(
+                &mut layers,
+                0,
+                cx - inner / 2.0,
+                y,
+                inner,
+                key_h,
+                palette.separator.mul_alpha(0.45),
+                ctx.px(14.0),
+            )?;
+            y += ctx.px(12.0);
+            for line in fingerprints {
+                centred(&ctx, &mut layers, &body, y, &line, palette.text)?;
+                y += line_h;
+            }
+            y += ctx.px(12.0);
+        }
+        y += section_gap;
         // The choices, drawn with the buttons below.
         let rows_y = y;
         y += rows_h;
@@ -723,6 +854,24 @@ impl TermWindow {
                     card_state.page + 1 < pages,
                 ),
             ],
+            Stage::HostChanged(_) => vec![
+                (
+                    CardAction::CopyFingerprint,
+                    crate::i18n::tr(if card_state.copied_until.is_some_and(|end| now < end) {
+                        "ssh-host-key-copied"
+                    } else {
+                        "ssh-host-key-copy"
+                    }),
+                    ButtonVariant::Glass,
+                    true,
+                ),
+                (
+                    CardAction::Cancel,
+                    crate::i18n::tr("sk-card-cancel"),
+                    ButtonVariant::Glass,
+                    true,
+                ),
+            ],
             Stage::Created { .. } => vec![
                 (
                     CardAction::CopyPublic,
@@ -785,6 +934,18 @@ impl TermWindow {
         Ok(())
     }
 
+    fn copy_host_fingerprint(&mut self, shown: &Shown) {
+        if let Stage::HostChanged(review) = &shown.stage {
+            if self.security_key_card.painted == Some((shown.id, shown.since)) {
+                self.copy_to_clipboard(
+                    config::keyassignment::ClipboardCopyDestination::Clipboard,
+                    review.fingerprint.clone(),
+                );
+                self.security_key_card.copied_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+    }
+
     /// The card takes every key while it is up. Returns whether it is up.
     pub(crate) fn security_key_card_key(
         &mut self,
@@ -797,8 +958,41 @@ impl TermWindow {
         if !key.key_is_down {
             return true;
         }
+        if matches!(shown.stage, Stage::HostChanged(_)) {
+            let step = self.ui_f32(68.0);
+            let card = &mut self.security_key_card;
+            if let Some(scroll) = card.review_scroll.as_mut() {
+                let delta = match key.key {
+                    KeyCode::UpArrow => -step,
+                    KeyCode::DownArrow => step,
+                    KeyCode::PageUp => -scroll.viewport_extent,
+                    KeyCode::PageDown => scroll.viewport_extent,
+                    KeyCode::Home => -scroll.content_extent,
+                    KeyCode::End => scroll.content_extent,
+                    _ => 0.0,
+                };
+                if delta != 0.0 {
+                    scroll.scroll_by(delta);
+                    card.interaction = InteractionState::default();
+                    card.widgets.clear();
+                    context.invalidate();
+                    return true;
+                }
+            }
+        }
         let pin = shown.stage.takes_text();
         let mods = (key.modifiers - Modifiers::SHIFT).remove_positional_mods();
+        if matches!(shown.stage, Stage::HostChanged(_))
+            && (mods == Modifiers::CTRL || mods == Modifiers::SUPER)
+            && matches!(
+                crate::inputmap::shortcut_event(key).key,
+                KeyCode::Char('c' | 'C')
+            )
+        {
+            self.copy_host_fingerprint(&shown);
+            context.invalidate();
+            return true;
+        }
         // A character AltGr made (Ctrl+Alt on Windows) is typed as well.
         let plain = mods.is_empty() || mods == Modifiers::CTRL | Modifiers::ALT;
         // A passphrase is as often pasted, from a password manager, as typed
@@ -852,6 +1046,25 @@ impl TermWindow {
         true
     }
 
+    fn review_host_key(&mut self, action: HostAction, review: Box<crate::ssh_host_keys::Review>) {
+        use super::content_view::RemoteHostCommand;
+        use super::ssh_hosts_view::{SshHostsView, SSH_HOSTS_CONTENT_VIEW_KEY};
+        let id = match self.content_view_id_for_key(SSH_HOSTS_CONTENT_VIEW_KEY) {
+            Some(id) => {
+                self.activate_content_view(id);
+                id
+            }
+            None => {
+                self.open_content_view(Box::new(SshHostsView::new().in_window(self.window.clone())))
+            }
+        };
+        if let Some(view) = self.content_view_mut_by_id(id) {
+            let host_id = review.id.clone();
+            view.run_remote_host_command(&host_id, RemoteHostCommand::ReviewKey(action, review));
+        }
+        self.invalidate_window();
+    }
+
     /// The card takes every pointer event while it is up. Returns whether
     /// it is up.
     pub(crate) fn mouse_event_security_key_card(
@@ -864,6 +1077,7 @@ impl TermWindow {
         };
         let x = event.coords.x as f32;
         let y = event.coords.y as f32;
+        let scale = self.ui_f32(1.0);
         let card = &mut self.security_key_card;
         if card.painted != Some((shown.id, shown.since)) {
             // A click on the old card cannot answer a new recovery prompt.
@@ -872,6 +1086,17 @@ impl TermWindow {
         }
         let hit = card.widgets.hit_test(x, y).map(|target| target.action);
         match event.kind {
+            MouseEventKind::VertWheel(_) => {
+                if card
+                    .review_scroll
+                    .as_mut()
+                    .is_some_and(|scroll| apply_wheel(event, scroll, scale))
+                {
+                    card.interaction = InteractionState::default();
+                    card.widgets.clear();
+                    context.invalidate();
+                }
+            }
             MouseEventKind::Move => {
                 let hovered = hit.filter(|action| *action != CardAction::Pin);
                 if card.interaction.hovered != hovered {
@@ -892,6 +1117,12 @@ impl TermWindow {
                 let pressed = card.interaction.pressed.take();
                 if pressed.is_some() && pressed == hit {
                     match hit {
+                        Some(CardAction::ReviewHost(action)) => {
+                            if let Stage::HostChanged(review) = shown.stage {
+                                security_key_prompt::cancel(shown.id);
+                                self.review_host_key(action, review);
+                            }
+                        }
                         Some(CardAction::Cancel) => security_key_prompt::cancel(shown.id),
                         Some(CardAction::Submit) if shown.stage == Stage::Options => {
                             security_key_prompt::choose(shown.id, 0)
@@ -924,6 +1155,7 @@ impl TermWindow {
                         Some(CardAction::Submit) if !shown.pin.is_empty() => {
                             security_key_prompt::submit_pin(shown.id)
                         }
+                        Some(CardAction::CopyFingerprint) => self.copy_host_fingerprint(&shown),
                         Some(CardAction::CopyPublic) => {
                             if let Stage::Created { public_line, .. } = &shown.stage {
                                 self.copy_to_clipboard(
@@ -953,6 +1185,7 @@ mod tests {
             id: 1,
             purpose: Purpose::SignIn,
             about: SecurityKeyUse {
+                saved_host_id: None,
                 host: "lab".into(),
                 key: "id_ecdsa_sk".into(),
             },
@@ -961,6 +1194,38 @@ mod tests {
             pin: String::new(),
             options: KeyOptions::default(),
         }
+    }
+
+    #[test]
+    fn host_key_warning_only_offers_review_or_an_already_matching_host() {
+        let mut review = crate::ssh_host_keys::Review {
+            id: "example".into(),
+            route: "example".into(),
+            label: "Linux".into(),
+            address: "192.0.2.10:22".into(),
+            expected: None,
+            fingerprint: format!("SHA256:{}", "A".repeat(43)),
+            other: None,
+        };
+        let buttons = |r| {
+            choice_rows(&shown(Stage::HostChanged(Box::new(r))), 0, 1)
+                .into_iter()
+                .flatten()
+                .map(|(action, _, _)| action)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            buttons(review.clone()),
+            [
+                CardAction::ReviewHost(HostAction::Add),
+                CardAction::ReviewHost(HostAction::Replace),
+            ]
+        );
+        review.other = Some(("system-b".into(), "Windows".into()));
+        assert_eq!(
+            buttons(review),
+            [CardAction::ReviewHost(HostAction::Select)]
+        );
     }
 
     #[test]

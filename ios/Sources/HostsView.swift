@@ -202,8 +202,8 @@ struct HostsView: View {
     /// or key is a connection made again.
     private func keep(_ host: Host, secret: String, passphrase: String?) {
         let before = store.hosts.first { $0.id == host.id }
-        if !secret.isEmpty { Keychain.save(secret, account: host.id.uuidString) }
-        if let passphrase { Keychain.save(passphrase, account: host.id.uuidString + ".passphrase") }
+        if !secret.isEmpty { Keychain.save(secret, account: host.credentialAccount) }
+        if let passphrase { Keychain.save(passphrase, account: host.credentialAccount + ".passphrase") }
         store.upsert(host)
         guard let saved = store.hosts.first(where: { $0.id == host.id }) else { return }
         let credentialsChanged = !secret.isEmpty || passphrase != nil
@@ -222,13 +222,14 @@ struct HostsView: View {
     private func duplicate(_ host: Host) {
         var copy = host
         copy.id = UUID()
+        copy.credentialVersion = nil
         copy.name = (host.name.isEmpty ? host.display : host.name) + tr("host.copysuffix")
         copy.lastConnected = nil
-        if let secret = Keychain.load(account: host.id.uuidString) {
-            Keychain.save(secret, account: copy.id.uuidString)
+        if let secret = Keychain.load(account: host.credentialAccount) {
+            Keychain.save(secret, account: copy.credentialAccount)
         }
-        if let passphrase = Keychain.load(account: host.id.uuidString + ".passphrase") {
-            Keychain.save(passphrase, account: copy.id.uuidString + ".passphrase")
+        if let passphrase = Keychain.load(account: host.credentialAccount + ".passphrase") {
+            Keychain.save(passphrase, account: copy.credentialAccount + ".passphrase")
         }
         store.upsert(copy)
     }

@@ -890,7 +890,8 @@ fn connection_catalog(
         saved
             .iter()
             .find(|entry| {
-                entry.spec.network != thinkterm_core::ssh_hosts::SshNetwork::System
+                (entry.spec.network != thinkterm_core::ssh_hosts::SshNetwork::System
+                    || thinkterm_core::ssh_hosts::system_id(&entry.spec).is_some())
                     && thinkterm_core::ssh_hosts::connect_domain_name(&entry.spec) == name
             })
             .map_or_else(|| name.to_string(), |entry| entry.spec.label.clone())

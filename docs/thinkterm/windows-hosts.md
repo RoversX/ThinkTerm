@@ -16,6 +16,9 @@ network there.
 This page says what the computer needs, what is run on it, and what is
 different from a host with a Unix shell.
 
+For a computer that also boots into Linux, see
+[two operating systems at one SSH address](ssh-host-identities.md).
+
 ## What the computer needs
 
 - **An SSH server.** Windows has one as an optional feature, OpenSSH Server

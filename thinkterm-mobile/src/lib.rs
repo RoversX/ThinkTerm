@@ -71,6 +71,9 @@ pub trait Notify: Send + Sync {
     /// (`connect`'s `other_addresses`), empty when its own did: one the
     /// person should see before taking the key as the host's.
     fn on_host_key_required(&self, request_id: String, fingerprint: String, jump: bool, address: String);
+    /// The handshake has ended. A changed pin is never a first-use request.
+    /// The shell checks both the request and its original pin before review.
+    fn on_host_key_changed(&self, request_id: String, expected: String, fingerprint: String, jump: bool);
     /// Something the App publishes for the display layer, keyed: "bg" is
     /// the terminal's background as a hex colour, for the chrome around it;
     /// "link" is "down" from the moment the App's connection drops until it
@@ -243,6 +246,13 @@ pub struct ConnectRequest {
     /// The TTF files to shape with, the base face first.
     pub font_paths: Vec<String>,
     pub size_pt: f64,
+}
+
+/// A closed host can still have a resumable QUIC ticket. Replacing
+/// its key retires that ticket even when no terminal model exists.
+#[uniffi::export]
+pub fn retire_host_key(host: String, port: u16, user: String) {
+    quic::forget_endpoint(&host, port, &user);
 }
 
 /// A login's secret as `connect` is given it.

@@ -126,6 +126,7 @@ class HostPageActions(
 fun HostEditScreen(
     store: HostStore,
     host: Host,
+    verification: HostKeyEdit? = null,
     onSave: (Host, String, String?) -> Unit,
     onCancel: () -> Unit,
     page: HostPageActions? = null,
@@ -135,13 +136,19 @@ fun HostEditScreen(
     var draft by remember { mutableStateOf(host) }
     var forgottenHostKey by remember { mutableStateOf<String?>(null) }
     var portText by remember { mutableStateOf(host.port.toString()) }
-    var secret by remember { mutableStateOf("") }
+    // Keep asynchronous imports and hardware-key replies out of the
+    // password field even if the authentication method changes meanwhile.
+    var keyText by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
+    val secret = if (draft.auth == "key") keyText else password
+    val keyPassphrase = passphrase.takeIf { draft.auth == "key" && it.isNotEmpty() }
     var showKeyText by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
     var importError by remember { mutableStateOf<String?>(null) }
     var copied by remember { mutableStateOf(false) }
-    var hasStoredSecret by remember { mutableStateOf(store.secret(host.id).isNotEmpty()) }
+    var hasStoredSecret by remember { mutableStateOf(verification == null && store.secret(host.credentialAccount).isNotEmpty()) }
+    var keyReview by remember { mutableStateOf<HostKeyReview?>(null) }
     val isExisting = remember { store.hosts.any { it.id == host.id } }
     // The page's host as last kept, and the secrets as they were then:
     // what Save compares the fields with.
@@ -168,7 +175,8 @@ fun HostEditScreen(
     /// Only an unencrypted ed25519 key yields a public line; for anything
     /// else the user pastes the public half on the host themselves.
     fun loadKey(text: String) {
-        secret = text
+        if (draft.auth != "key") return
+        keyText = text
         draft = draft.copy(
             publicKey = try {
                 sshPublicLine(text, passphrase.ifEmpty { null }, keyComment)
@@ -232,7 +240,9 @@ fun HostEditScreen(
 
     val portOk = portText.isEmpty() || portText.toIntOrNull()?.let { it in 1..65535 } == true
     val canSave = draft.hostname.isNotBlank() && draft.user.isNotBlank() && portOk &&
-        (isExisting || hasStoredSecret || secret.isNotEmpty())
+        (secret.isNotEmpty() || (draft.auth == kept.auth && (isExisting || hasStoredSecret))) &&
+        (verification == null || (secret.isNotEmpty() && verification.validated(draft, store.hosts) != null)) &&
+        (!isExisting || store.hosts.any { it.id == kept.id && it.credentialVersion == kept.credentialVersion })
     val changed = !sameEdits(draft, kept) || secret != keptSecret || passphrase != keptPassphrase
 
     /// The edit onto the host as the store has it now: the key a
@@ -249,7 +259,7 @@ fun HostEditScreen(
             remoteCommand = draft.remoteCommand,
             knownHost = now.knownHost?.takeUnless { it == forgottenHostKey },
             group = draft.group,
-            publicKey = draft.publicKey,
+            publicKey = draft.publicKey.takeIf { draft.auth == "key" },
             icon = draft.icon,
             autoConnect = draft.autoConnect,
             jumpHost = draft.jumpHost,
@@ -262,12 +272,8 @@ fun HostEditScreen(
     /// passphrase in the field, whether that changed or not.
     fun keep() {
         val edited = edited()
-        val newSecret = if (secret == keptSecret) "" else secret
-        val newPassphrase = when {
-            newSecret.isNotEmpty() -> passphrase.ifEmpty { null }
-            passphrase == keptPassphrase || passphrase.isEmpty() -> null
-            else -> passphrase
-        }
+        val newSecret = if (draft.auth == kept.auth && secret == keptSecret) "" else secret
+        val newPassphrase = if (newSecret.isEmpty() && passphrase == keptPassphrase) null else keyPassphrase
         onSave(edited, newSecret, newPassphrase)
         val saved = store.hosts.firstOrNull { it.id == draft.id } ?: edited
         draft = saved
@@ -281,6 +287,7 @@ fun HostEditScreen(
     GroupedPage(
         when {
             page != null -> ""
+            verification != null -> tr(if (verification.adding) "hostkey.another" else "hostkey.replace")
             draft.hostname.isBlank() -> tr("newhost")
             else -> draft.display
         },
@@ -291,7 +298,7 @@ fun HostEditScreen(
                 GlassTextButton(tr("save"), bold = true, enabled = changed && canSave) { keep() }
             } else {
                 GlassTextButton(tr("save"), bold = true, enabled = canSave) {
-                    onSave(edited(), secret, passphrase.ifEmpty { null })
+                    onSave(edited(), secret, keyPassphrase)
                 }
             }
         },
@@ -300,13 +307,27 @@ fun HostEditScreen(
             // The host as kept, its session and the way in.
             HostHero(kept, hostLine(store, kept), page)
         }
-        Group(tr("f.icon")) {
+        if (verification != null) {
+            Group(tr("f.host"), footer = tr(if (verification.adding) "hostkey.newlogin" else "hostkey.relogin")) {
+                GroupRow {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(draft.hostname + ":" + draft.port, color = colors.primary)
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(verification.fingerprint, fontFamily = FontFamily.Monospace, color = colors.secondary)
+                        }
+                    }
+                }
+                FieldRow(tr("f.name"), draft.name, { draft = draft.copy(name = it) })
+                FieldRow(tr("f.user"), draft.user, { draft = draft.copy(user = it.trim()) })
+            }
+        }
+        if (verification == null) Group(tr("f.icon")) {
             GroupRow {
                 HostIconRow(draft.icon) { draft = draft.copy(icon = it) }
             }
         }
 
-        Group(tr("f.host")) {
+        if (verification == null) Group(tr("f.host")) {
             FieldRow(tr("f.name"), draft.name, { draft = draft.copy(name = it) }, placeholder = tr("optional"))
             FieldRow(
                 tr("f.hostname"),
@@ -326,7 +347,7 @@ fun HostEditScreen(
         }
 
         // Raced with the hostname, the first to answer carrying the session.
-        Group(tr("f.others"), footer = tr("f.others.foot")) {
+        if (verification == null) Group(tr("f.others"), footer = tr("f.others.foot")) {
             FieldRow(
                 "",
                 draft.otherAddresses,
@@ -337,7 +358,7 @@ fun HostEditScreen(
             )
         }
 
-        Group(tr("f.group"), footer = tr("f.groupfoot")) {
+        if (verification == null) Group(tr("f.group"), footer = tr("f.groupfoot")) {
             FieldRow(tr("f.group"), draft.group, { draft = draft.copy(group = it) }, placeholder = tr("none"))
             val groups = store.groups
             if (groups.isNotEmpty()) {
@@ -375,7 +396,7 @@ fun HostEditScreen(
                 KeyStatusRow(
                     hasNewSecret = secret.isNotEmpty(),
                     ed25519 = draft.publicKey != null,
-                    stored = hasStoredSecret,
+                    stored = hasStoredSecret && kept.auth == "key",
                     securityKey = draft.publicKey?.startsWith("sk-") == true,
                 )
                 ActionRow("clipboard", tr("key.paste")) {
@@ -391,7 +412,7 @@ fun HostEditScreen(
                         null
                     }
                     if (pair != null) {
-                        secret = pair.privatePem
+                        keyText = pair.privatePem
                         draft = draft.copy(publicKey = pair.publicLine)
                         copied = false
                     }
@@ -413,8 +434,9 @@ fun HostEditScreen(
                                 emptyList()
                             }
                         }
+                        if (draft.auth != "key") return@launch
                         if (pairs.size == 1) {
-                            secret = pairs[0].privatePem
+                            keyText = pairs[0].privatePem
                             draft = draft.copy(publicKey = pairs[0].publicLine)
                             copied = false
                         } else {
@@ -425,14 +447,14 @@ fun HostEditScreen(
                 // The key handed out as a file, for another device or a
                 // copy kept: the one in the field, else the stored one,
                 // and only after the phone's own check.
-                if (secret.isNotEmpty() || hasStoredSecret) {
+                if (keyText.isNotEmpty() || (hasStoredSecret && kept.auth == "key")) {
                     ActionRow(if (exported) "check" else "share", if (exported) tr("key.exported") else tr("key.export")) {
                         val at = activity ?: return@ActionRow
                         AppLock.confirm(at, tr("key.export.check")) { ok ->
                             if (ok) {
-                                val pem = secret.ifEmpty { store.secret(draft.id) }
+                                val pem = keyText.ifEmpty { store.secret(draft.credentialAccount) }
                                 // The passphrase in the field, else the stored key's own.
-                                val own = passphrase.ifEmpty { if (secret.isEmpty()) store.passphrase(draft.id).orEmpty() else "" }.ifEmpty { null }
+                                val own = passphrase.ifEmpty { if (keyText.isEmpty()) store.passphrase(draft.credentialAccount).orEmpty() else "" }.ifEmpty { null }
                                 val name = draft.name.ifEmpty { draft.hostname }
                                 scope.launch {
                                     val facts = withContext(Dispatchers.Default) {
@@ -458,21 +480,21 @@ fun HostEditScreen(
                 }
                 Disclosure(tr("key.pastetext"), showKeyText) { showKeyText = !showKeyText }
                 if (showKeyText) {
-                    FieldRow("", secret, { loadKey(it) }, keyboard = KeyboardType.Ascii, monospace = true, singleLine = false, minLines = 6)
+                    FieldRow("", keyText, { loadKey(it) }, keyboard = KeyboardType.Ascii, monospace = true, singleLine = false, minLines = 6)
                 }
                 IncognitoKeyboard {
                     FieldRow(tr("key.passphrase"), passphrase, { passphrase = it }, keyboard = KeyboardType.Password, secret = true)
                 }
             } else {
                 IncognitoKeyboard {
-                    FieldRow(tr("f.password"), secret, { secret = it }, keyboard = KeyboardType.Password, secret = true)
+                    FieldRow(tr("f.password"), password, { password = it }, keyboard = KeyboardType.Password, secret = true)
                 }
             }
         }
 
-        JumpHostGroup(store, draft) { draft = draft.copy(jumpHost = it) }
+        if (verification == null) JumpHostGroup(store, draft) { draft = draft.copy(jumpHost = it) }
 
-        Group(footer = if (showAdvanced) tr("f.remotecmd.foot") else null) {
+        if (verification == null) Group(footer = if (showAdvanced) tr("f.remotecmd.foot") else null) {
             Disclosure(tr("f.advanced"), showAdvanced) { showAdvanced = !showAdvanced }
             if (showAdvanced) {
                 FieldRow(tr("f.remotecmd"), draft.remoteCommand, { draft = draft.copy(remoteCommand = it) }, monospace = true)
@@ -480,14 +502,9 @@ fun HostEditScreen(
                     GroupRow {
                         Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
                             Text(tr("f.hostkey"), color = colors.primary, fontSize = 16.sp)
-                            Text(
-                                known,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = colors.secondary,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                Text(known, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.secondary)
+                            }
                         }
                     }
                     if (page == null) {
@@ -510,11 +527,29 @@ fun HostEditScreen(
                 // The key as the store has it now: a connection made from
                 // this page may have pinned one since it opened.
                 if (store.hosts.firstOrNull { it.id == draft.id }?.knownHost != null) {
+                    if (!changed) GroupRow(onClick = {
+                        store.hosts.firstOrNull { it.id == draft.id }?.let { keyReview = HostKeyReview(it, null) }
+                    }) { RowTitle(tr("hostkey.manage"), color = LeadBlue) }
                     GroupRow(onClick = { forgetHostKey(store, draft.id) }) { RowTitle(tr("forgetkey"), color = LeadBlue) }
                 }
                 GroupRow(onClick = { confirmDelete = true }) { RowTitle(tr("host.delete"), color = colors.destructive) }
             }
         }
+    }
+
+    keyReview?.let { review ->
+        HostKeyReviewDialog(store, review, onClose = { keyReview = null }, onKept = { saved ->
+            if (saved.id == draft.id) {
+                draft = saved
+                kept = saved
+                keyText = ""
+                password = ""
+                keptSecret = ""
+                passphrase = ""
+                keptPassphrase = ""
+                hasStoredSecret = true
+            }
+        })
     }
 
     skOptions?.let { options ->
@@ -533,8 +568,8 @@ fun HostEditScreen(
                         null
                     }
                 }
-                if (pair != null) {
-                    secret = pair.privatePem
+                if (pair != null && draft.auth == "key") {
+                    keyText = pair.privatePem
                     draft = draft.copy(publicKey = pair.publicLine)
                     copied = false
                 }
@@ -551,7 +586,7 @@ fun HostEditScreen(
                     // the start of every public line of a kind is the same.
                     skLoaded.forEach { kept ->
                         TextButton(onClick = {
-                            secret = kept.privatePem
+                            keyText = kept.privatePem
                             draft = draft.copy(publicKey = kept.publicLine)
                             copied = false
                             skLoaded = emptyList()

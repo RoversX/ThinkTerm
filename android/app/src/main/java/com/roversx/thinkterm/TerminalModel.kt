@@ -113,6 +113,7 @@ class TerminalModel(
         val fingerprint: String,
         val jump: Boolean = false,
         val shownAt: String = "",
+        val review: HostKeyReview? = null,
     )
     var pendingHostKey by mutableStateOf<HostKeyChallenge?>(null)
         private set
@@ -701,9 +702,9 @@ class TerminalModel(
         }
         requestedJump = jump
         connected = true
-        val secret = if (h.id == Host.PROBE_ID) probeKey() else store.secret(h.id)
-        val passphrase = if (h.id == Host.PROBE_ID) null else store.passphrase(h.id)
-        log("shell: connecting ${h.address}" + (jump?.let { " via ${it.address}" } ?: "") + ", ${secret.length} chars of secret")
+        val secret = if (h.id == Host.PROBE_ID) probeKey() else store.secret(h.credentialAccount)
+        val passphrase = if (h.id == Host.PROBE_ID) null else store.passphrase(h.credentialAccount)
+        log(if (jump == null) "shell: connecting" else "shell: connecting through a jump host")
         core.connect(
             ConnectRequest(
                 requestId = requestId,
@@ -722,8 +723,8 @@ class TerminalModel(
                         otherAddresses = listOf(j.otherAddresses),
                         user = j.user,
                         authKind = j.auth,
-                        secret = store.secret(j.id),
-                        passphrase = store.passphrase(j.id),
+                        secret = store.secret(j.credentialAccount),
+                        passphrase = store.passphrase(j.credentialAccount),
                         knownHost = j.knownHost,
                     )
                 },
@@ -768,7 +769,7 @@ class TerminalModel(
     /// same way. The host's own key, pinned or not, has no say in it.
     private fun currentJumpEndpoint(requestId: String): Host? {
         val asked = requestedJump?.takeIf { activeRequestId == requestId } ?: return null
-        return store.hosts.firstOrNull { it.id == asked.id }?.takeIf { it.sameJumpWay(asked) }
+        return store.hosts.firstOrNull { it.id == asked.id }?.takeIf { it.sameJumpWay(asked) && it.credentialVersion == asked.credentialVersion }
     }
 
     /// The key a host's question is about was pinned in the store since the
@@ -791,6 +792,7 @@ class TerminalModel(
         // That redial is still this request's, now without its pin: the
         // question it asks is this one's to put to the user.
         requestedHost = requestedHost?.copy(knownHost = null)
+        pendingHostKey = null
         core.forgetHostKey()
     }
 
@@ -798,21 +800,17 @@ class TerminalModel(
     fun forgetJumpHostKey() {
         files.hostChanged()
         requestedJump = requestedJump?.copy(knownHost = null)
+        if (pendingHostKey?.jump == true) pendingHostKey = null
         core.forgetJumpHostKey()
     }
 
-    /// The failure card's "forget the key and retry": the key that changed
-    /// is the jump host's when the failure says so. Either way it goes from
-    /// every session that holds it, the ones reached through it too.
-    fun forgetKeyAndRetry(reason: String) {
-        val jump = store.jumpOf(host)
-        if (jump != null && reason.contains("the jump host")) {
-            com.roversx.thinkterm.forgetHostKey(store, jump.id)
-        } else {
-            com.roversx.thinkterm.forgetHostKey(store, host.id)
-            host = host.copy(knownHost = null)
-        }
-        connect()
+    fun stopForHostKeyChange(saved: Host) {
+        closeChat()
+        draftsOf = null
+        disconnect()
+        // Revoke again on the core thread after the last dial has stopped.
+        core.forgetHostKey()
+        if (host.id == saved.id) host = saved
     }
 
     /// The jump host this host is reached through was edited: a session up
@@ -827,16 +825,23 @@ class TerminalModel(
     }
 
     fun approveHostKey(challenge: HostKeyChallenge) {
+        if (challenge.review != null) return
         if (challenge.jump) {
             val now = currentJumpEndpoint(challenge.requestId)?.takeIf { it.sameJumpWay(challenge.endpoint) } ?: return
             // One pinned meanwhile, in another session, is the one dialled
             // with: a key it does not match is the failure's to say.
-            if (now.knownHost == null) store.rememberHostKey(now.id, challenge.fingerprint)
+            if (now.knownHost == null && !store.rememberHostKey(challenge.endpoint, challenge.fingerprint)) {
+                disconnect()
+                return
+            }
             connect()
             return
         }
         if (currentHostKeyEndpoint(challenge.requestId)?.sameSshConnection(challenge.endpoint) != true) return
-        if (host.id != Host.PROBE_ID) store.rememberHostKey(host.id, challenge.fingerprint)
+        if (host.id != Host.PROBE_ID && !store.rememberHostKey(challenge.endpoint, challenge.fingerprint)) {
+            disconnect()
+            return
+        }
         host = host.copy(knownHost = challenge.fingerprint)
         connect()
     }
@@ -2124,6 +2129,17 @@ class TerminalModel(
                 cursorTop = top
                 cursorWidth = width
                 cursorHeight = height
+            }
+        }
+
+        override fun onHostKeyChanged(requestId: String, expected: String, fingerprint: String, jump: Boolean) {
+            main.post {
+                if (activeRequestId != requestId || expected == fingerprint || !HostKeyReview.valid(fingerprint)) return@post
+                val asked = (if (jump) requestedJump else requestedHost) ?: return@post
+                if (asked.knownHost != expected || asked.id == Host.PROBE_ID) return@post
+                val now = store.hosts.firstOrNull { it.sameSshConnection(asked) } ?: return@post
+                pendingHostKey = HostKeyChallenge(requestId, now, fingerprint, jump,
+                    review = HostKeyReview(now, fingerprint, jump))
             }
         }
 

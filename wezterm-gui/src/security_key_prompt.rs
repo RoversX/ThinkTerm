@@ -41,6 +41,9 @@ pub(crate) struct KeyOptions {
 /// What a request asks of the person now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Stage {
+    /// A failed host verification is informational. It has no waiting
+    /// SSH thread and cannot be answered with a PIN or a trust reply.
+    HostChanged(Box<crate::ssh_host_keys::Review>),
     InsertKey,
     /// The key waits for a touch; its product name.
     TouchKey(String),
@@ -151,6 +154,37 @@ fn repaint() {
     .detach();
 }
 
+// A burst of failing reconnects cannot displace a hardware-key prompt.
+// Retire notices on dismissal, after three minutes, or at the queue limit.
+static HOST_NOTICES: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+
+pub(crate) fn review_host(review: crate::ssh_host_keys::Review) {
+    let mut notices = HOST_NOTICES.lock();
+    notices.retain(|n| n.since.elapsed() < ANSWER_WAIT);
+    if notices.len() >= 8
+        || notices
+            .iter()
+            .any(|n| matches!(&n.stage, Stage::HostChanged(r) if r.id == review.id))
+    {
+        return;
+    }
+    notices.push(Shown {
+        id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+        purpose: Purpose::SignIn,
+        about: SecurityKeyUse {
+            saved_host_id: None,
+            host: String::new(),
+            key: String::new(),
+        },
+        stage: Stage::HostChanged(Box::new(review)),
+        since: Instant::now(),
+        pin: String::new(),
+        options: KeyOptions::default(),
+    });
+    drop(notices);
+    repaint();
+}
+
 /// The request the card shows: the oldest that asks for something.
 pub(crate) fn shown() -> Option<Shown> {
     REQUESTS
@@ -158,6 +192,11 @@ pub(crate) fn shown() -> Option<Shown> {
         .iter()
         .find(|request| request.asking)
         .map(|request| request.shown.clone())
+        .or_else(|| {
+            let mut notices = HOST_NOTICES.lock();
+            notices.retain(|n| n.since.elapsed() < ANSWER_WAIT);
+            notices.first().cloned()
+        })
 }
 
 fn with_shown<T>(id: u64, f: impl FnOnce(&mut Request) -> T) -> Option<T> {
@@ -167,6 +206,7 @@ fn with_shown<T>(id: u64, f: impl FnOnce(&mut Request) -> T) -> Option<T> {
 
 /// The person gave up on the request `id`, or is done reading it.
 pub(crate) fn cancel(id: u64) {
+    HOST_NOTICES.lock().retain(|n| n.id != id);
     with_shown(id, |request| {
         request.cancelled.store(true, Ordering::SeqCst);
         if let Some(reply) = request.pin_reply.take() {
@@ -280,15 +320,21 @@ struct CardPrompt {
 impl CardPrompt {
     fn begin(about: &SecurityKeyUse, purpose: Purpose) -> Self {
         let mut about = about.clone();
-        // A saved host by its name, as its card has it.
-        if let Some(entry) = crate::ssh_hosts::list_all_hosts()
-            .into_iter()
-            .find(|entry| {
-                thinkterm_core::ssh_hosts::build_ssh_domain(&entry.spec).remote_address
-                    == about.host
-            })
-        {
-            about.host = entry.spec.label;
+        if let Some(id) = &about.saved_host_id {
+            if let Some(saved) = crate::ssh_hosts::saved_host_spec_if_loaded(id) {
+                about.host = saved.label;
+            }
+        } else if purpose == Purpose::SignIn {
+            // An address alone does not distinguish operating systems.
+            let mut matching = crate::ssh_hosts::list_all_hosts()
+                .into_iter()
+                .filter(|entry| {
+                    thinkterm_core::ssh_hosts::build_ssh_domain(&entry.spec).remote_address
+                        == about.host
+                });
+            if let (Some(entry), None) = (matching.next(), matching.next()) {
+                about.host = entry.spec.label;
+            }
         }
         let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -566,6 +612,7 @@ pub(crate) fn create_file_key(host: String, selected: SelectedKey) {
         .spawn(move || {
             let prompt = CardPrompt::begin(
                 &SecurityKeyUse {
+                    saved_host_id: None,
                     host,
                     key: String::new(),
                 },
@@ -599,6 +646,7 @@ pub(crate) fn create_key(host: String, selected: SelectedKey) {
         .spawn(move || {
             let mut prompt = CardPrompt::begin(
                 &SecurityKeyUse {
+                    saved_host_id: None,
                     host: host.clone(),
                     key: String::new(),
                 },
@@ -659,6 +707,7 @@ pub(crate) fn load_keys(host: String, selected: SelectedKey) {
         .spawn(move || {
             let mut prompt = CardPrompt::begin(
                 &SecurityKeyUse {
+                    saved_host_id: None,
                     host,
                     key: String::new(),
                 },
@@ -889,6 +938,7 @@ pub(crate) fn preview(stage: &str) {
             };
             let mut prompt = CardPrompt::begin(
                 &SecurityKeyUse {
+                    saved_host_id: None,
                     host: "lab".into(),
                     key: "id_ecdsa_sk".into(),
                 },
@@ -1150,6 +1200,7 @@ R6Wi6lB3DI9Rush1LhCROY/5tuATnkz/V7mfPozLtIhuOHJfaZ83zM9L5b5XeSwkQsoQ==
                 id: 1,
                 purpose: Purpose::Create,
                 about: SecurityKeyUse {
+                    saved_host_id: None,
                     host: String::new(),
                     key: String::new(),
                 },

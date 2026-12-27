@@ -163,6 +163,7 @@ pub(crate) fn target(
     ssh_config: &ConfigMap,
 ) -> Option<Target> {
     if setting != SshQuic::Auto
+        || !wezterm_ssh::host_identity_current(ssh_config)
         || ssh_dom.override_proxy_command.is_some()
         || !ssh_dom.jump_hosts.is_empty()
         || kept_on_ssh_by(ssh_config).is_some()
@@ -179,7 +180,7 @@ pub(crate) fn target(
         return None;
     }
     let id = format!(
-        "{}{}@{}:{}",
+        "{}{}@{}:{}{}",
         match network {
             Network::Tailnet => "tailnet:",
             _ => "",
@@ -187,6 +188,7 @@ pub(crate) fn target(
         ssh_config.get("user").map_or("", |user| user.trim()),
         hostname,
         ssh_config.get("port").map_or("22", |port| port.trim()),
+        wezterm_ssh::host_key_scope(ssh_config),
     );
     let mut hosts = vec![hostname.to_string()];
     // Through the tailnet, the one name the node is asked about: its
@@ -1326,6 +1328,26 @@ mod tests {
         let straight = target(SshQuic::Auto, true, &domain(), &plain).unwrap();
         assert_eq!(straight.id, "me@box.example:22");
         assert_eq!(straight.network, Network::System);
+    }
+
+    #[test]
+    fn another_system_or_a_rotated_pin_cannot_reuse_a_ticket() {
+        let for_host = |id: &str, key: char| {
+            let pin = format!("SHA256:{}A", key.to_string().repeat(42));
+            let way = config(&[
+                ("hostname", "devbox"),
+                ("user", "example"),
+                (wezterm_ssh::SAVED_HOST_ID, id),
+                (wezterm_ssh::HOST_PIN, &pin),
+            ]);
+            target(SshQuic::Auto, true, &domain(), &way).unwrap()
+        };
+        let a = for_host("system-a", 'A');
+        assert!(a.same_host_as(&for_host("system-a", 'A')));
+        assert!(!a.same_host_as(&for_host("system-b", 'A')));
+        assert!(!a.same_host_as(&for_host("system-a", 'B')));
+        let locked = config(&[("hostname", "devbox"), (wezterm_ssh::HOST_PIN, "")]);
+        assert!(target(SshQuic::Auto, true, &domain(), &locked).is_none());
     }
 
     #[test]

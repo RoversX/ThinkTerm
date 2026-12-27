@@ -23,6 +23,8 @@ struct Host: Codable, Identifiable, Hashable {
     var auth: AuthKind = .key
     /// The host key fingerprint seen on the first connection.
     var knownHost: String?
+    /// A replacement key must never inherit the old system's credentials.
+    var credentialVersion: UUID?
     /// Set when the remote runs the probe's wrapper rather than an
     /// installed `thinkterm`; empty means the default proxy command.
     var remoteCommand: String = ""
@@ -50,7 +52,7 @@ struct Host: Codable, Identifiable, Hashable {
 
     // Fields added later are absent from hosts saved before them.
     private enum Keys: String, CodingKey {
-        case id, name, hostname, port, otherAddresses, user, auth, knownHost, remoteCommand, group, publicKey, lastConnected, icon, autoConnect, jumpHost
+        case id, name, hostname, port, otherAddresses, user, auth, knownHost, credentialVersion, remoteCommand, group, publicKey, lastConnected, icon, autoConnect, jumpHost
     }
 
     init(from decoder: Decoder) throws {
@@ -63,6 +65,7 @@ struct Host: Codable, Identifiable, Hashable {
         user = try c.decodeIfPresent(String.self, forKey: .user) ?? ""
         auth = try c.decodeIfPresent(AuthKind.self, forKey: .auth) ?? .key
         knownHost = try c.decodeIfPresent(String.self, forKey: .knownHost)
+        credentialVersion = try c.decodeIfPresent(UUID.self, forKey: .credentialVersion)
         remoteCommand = try c.decodeIfPresent(String.self, forKey: .remoteCommand) ?? ""
         group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
         publicKey = try c.decodeIfPresent(String.self, forKey: .publicKey)
@@ -134,18 +137,47 @@ final class HostStore: ObservableObject {
     }
 
     func remove(_ host: Host) {
+        guard let current = hosts.first(where: { $0.id == host.id }) else { return }
         hosts.removeAll { $0.id == host.id }
-        Keychain.delete(account: host.id.uuidString)
-        Keychain.delete(account: host.id.uuidString + ".passphrase")
+        deleteCredentials(current.credentialAccount)
         save()
     }
 
-    func rememberHostKey(_ fingerprint: String, for id: UUID) {
-        guard let i = hosts.firstIndex(where: { $0.id == id }) else { return }
-        if hosts[i].knownHost != fingerprint {
-            hosts[i].knownHost = fingerprint
-            save()
+    private func deleteCredentials(_ account: String) {
+        Keychain.delete(account: account)
+        Keychain.delete(account: account + ".passphrase")
+    }
+
+    /// Stage the new login under a fresh account. A failed Keychain write
+    /// leaves the original pin and credentials together.
+    func keepVerified(_ edit: HostKeyEdit, draft: Host, secret: String, passphrase: String?) -> Host? {
+        guard !secret.isEmpty, let saved = edit.validated(draft, in: hosts) else { return nil }
+        var next = hosts
+        if let index = next.firstIndex(where: { $0.id == saved.id }) { next[index] = saved }
+        else { next.append(saved) }
+        guard let data = try? JSONEncoder().encode(next) else { return nil }
+        let account = saved.credentialAccount
+        guard Keychain.save(secret, account: account) else { return nil }
+        if draft.auth == .key, let passphrase, !Keychain.save(passphrase, account: account + ".passphrase") {
+            deleteCredentials(account)
+            return nil
         }
+        UserDefaults.standard.set(data, forKey: key)
+        hosts = next
+        if !edit.adding { deleteCredentials(edit.review.source.credentialAccount) }
+        return saved
+    }
+
+    /// Only a still-unpinned record can accept a first-use answer. A
+    /// second session may have saved a different pin in the meantime.
+    func rememberHostKey(_ fingerprint: String, for asked: Host) -> Bool {
+        guard asked.knownHost == nil, HostKeyReview.valid(fingerprint),
+              let i = hosts.firstIndex(where: { $0.sameDial(as: asked) }),
+              HostKeyReview(source: asked, received: fingerprint).matching(fingerprint, in: hosts) == nil
+        else { return false }
+        hosts[i].knownHost = fingerprint
+        save()
+        return true
     }
 
     /// A connection reached the terminal: the list shows when.
@@ -222,7 +254,8 @@ final class HostStore: ObservableObject {
 enum Keychain {
     private static let service = "com.roversx.thinkterm.ssh"
 
-    static func save(_ secret: String, account: String) {
+    @discardableResult
+    static func save(_ secret: String, account: String) -> Bool {
         let data = Data(secret.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -241,8 +274,9 @@ enum Keychain {
         }
         if status != errSecSuccess {
             // -34018 is a missing entitlement: an unsigned simulator build.
-            NSLog("keychain: saving %@ failed with %d", account, status)
+            NSLog("keychain: saving failed with %d", status)
         }
+        return status == errSecSuccess
     }
 
     static func load(account: String) -> String? {

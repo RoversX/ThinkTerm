@@ -67,6 +67,28 @@ pub fn wireguard_revision(config: &ConfigMap) -> Option<u64> {
     config.get(WIREGUARD_REVISION)?.trim().parse().ok()
 }
 
+/// Use the same history for algorithm selection as for the original
+/// host on this tunnel. Looking it up must not create or change a file.
+pub(crate) fn tunnel_key_file(config: &ConfigMap, first: &str) -> Option<String> {
+    if config.get(NETWORK).map(|network| network.trim()) != Some("wireguard") {
+        return None;
+    }
+    let tunnel = config.get(WIREGUARD_TUNNEL)?.trim();
+    if tunnel.is_empty() {
+        return None;
+    }
+    let tunnel: String = tunnel
+        .chars()
+        .map(
+            |c| match c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                true => c,
+                false => '_',
+            },
+        )
+        .collect();
+    Some(format!("{first}.wireguard-{tunnel}"))
+}
+
 /// Where the keys of a host reached through a WireGuard tunnel are kept,
 /// when its configuration names no known hosts file of its own: a file of
 /// the tunnel's, beside the default one (`known_hosts.wireguard-NAME`).
@@ -75,16 +97,9 @@ pub fn wireguard_revision(config: &ConfigMap) -> Option<u64> {
 /// whose key changed. Made, empty, when missing: ssh2 asks about a key
 /// only with a file there to keep it in.
 pub fn keep_tunnel_keys_apart(config: &mut ConfigMap) {
-    if config.get(NETWORK).map(|network| network.trim()) != Some("wireguard") {
+    if !config.contains_key(WIREGUARD_TUNNEL) {
         return;
     }
-    let Some(tunnel) = config
-        .get(WIREGUARD_TUNNEL)
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-    else {
-        return;
-    };
     let Some(files) = config.get("userknownhostsfile") else {
         return;
     };
@@ -96,16 +111,9 @@ pub fn keep_tunnel_keys_apart(config: &mut ConfigMap) {
     if !first.ends_with("/.ssh/known_hosts") || *second != format!("{first}2") {
         return;
     }
-    let tunnel: String = tunnel
-        .chars()
-        .map(
-            |c| match c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                true => c,
-                false => '_',
-            },
-        )
-        .collect();
-    let file = format!("{first}.wireguard-{tunnel}");
+    let Some(file) = tunnel_key_file(config, first) else {
+        return;
+    };
     // Made now for both backends alike; one that cannot be made stops the connection
     // before it signs in (`host_verification`), rather than letting it go on unchecked.
     if let Err(err) = make_known_hosts_file(std::path::Path::new(&file)) {

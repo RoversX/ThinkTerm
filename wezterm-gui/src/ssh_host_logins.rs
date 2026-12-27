@@ -29,6 +29,8 @@ pub enum LoginStep {
 pub struct LastLogin {
     /// The steps that succeeded, in order.
     pub steps: Vec<LoginStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed: Option<thinkterm_core::ssh_hosts::HostKey>,
     /// The name of the key file a key step signed with, where that is
     /// certain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +73,7 @@ impl LastLogin {
         };
         Some(Self {
             steps,
+            observed: None,
             key_file,
             agent,
             security_key,
@@ -126,12 +129,24 @@ pub fn last_login(host_id: &str) -> Option<LastLogin> {
     with_store(|store, _| store.hosts.get(host_id).cloned()).flatten()
 }
 
+/// Only a display hint. The handshake never consults this history to
+/// decide whether to accept a key.
+pub fn last_fingerprint(id: &str) -> Option<String> {
+    last_login(id)?.observed?.fingerprint()
+}
+
 /// The hosts `login` signed in to: those saved at the address its session
 /// was built for, as that account where they name one.
 fn hosts_signed_in(login: &Login, hosts: &[SshHostEntry]) -> Vec<String> {
     hosts
         .iter()
         .filter(|entry| {
+            if let Some(id) = &login.saved_host_id {
+                return id == &entry.id;
+            }
+            if entry.spec.host_key.is_some() {
+                return false;
+            }
             let domain = thinkterm_core::ssh_hosts::build_ssh_domain(&entry.spec);
             domain.remote_address == login.dialed_as
                 && domain
@@ -158,8 +173,25 @@ fn record(login: &Login) {
     with_store(|store, path| {
         let mut changed = false;
         for id in ids {
+            let mut last = last.clone();
+            if let Some(fingerprint) = login.host_fingerprint.as_deref().filter(|_| {
+                login.saved_host_id.is_some()
+                    && hosts
+                        .iter()
+                        .any(|entry| entry.id == id && entry.spec.host_key.is_none())
+            }) {
+                // Keep the last confirmed fingerprint private, as for an
+                // explicit pin. Reuse the sealed value on an unchanged login.
+                last.observed = store
+                    .hosts
+                    .get(&id)
+                    .and_then(|old| old.observed.as_ref())
+                    .filter(|key| key.fingerprint().as_deref() == Some(fingerprint))
+                    .cloned()
+                    .or_else(|| thinkterm_core::ssh_hosts::HostKey::new(None, fingerprint).ok());
+            }
             if store.hosts.get(&id) != Some(&last) {
-                store.hosts.insert(id, last.clone());
+                store.hosts.insert(id, last);
                 changed = true;
             }
         }
@@ -189,6 +221,8 @@ mod tests {
     fn login(methods: &[AuthenticationMethod], key: Option<LoginKey>) -> Login {
         Login {
             dialed_as: "box.example:2222".into(),
+            saved_host_id: None,
+            host_fingerprint: None,
             user: "me".into(),
             methods: methods.to_vec(),
             key,
@@ -265,5 +299,17 @@ mod tests {
             hosts_signed_in(&login(&[], None), &hosts),
             ["same", "any-user"]
         );
+    }
+    #[test]
+    fn a_login_at_a_shared_address_belongs_to_the_selected_record_only() {
+        let hosts = [
+            entry("system-a", "devbox", Some(2222), Some("example")),
+            entry("system-b", "devbox", Some(2222), Some("example")),
+        ];
+        let mut sign_in = login(&[], None);
+        sign_in.user = "example".into();
+        sign_in.dialed_as = "devbox:2222".into();
+        sign_in.saved_host_id = Some("system-b".into());
+        assert_eq!(hosts_signed_in(&sign_in, &hosts), ["system-b"]);
     }
 }

@@ -2632,6 +2632,7 @@ mod tests {
         fn on_focus_input(&self) {}
         fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
         fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
+        fn on_host_key_changed(&self, _: String, _: String, _: String, _: bool) {}
         fn on_published(&self, key: String, value: String) {
             self.0.lock().unwrap().push((key, value));
         }

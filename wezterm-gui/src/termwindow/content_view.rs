@@ -602,6 +602,10 @@ pub(crate) enum RemoteHostCommand {
     Connect,
     Edit,
     Duplicate,
+    ReviewKey(
+        crate::ssh_host_keys::Action,
+        Box<crate::ssh_host_keys::Review>,
+    ),
     Delete,
     /// The icon picked in the form's icon menu, for the host the form edits
     /// (an empty id: the new one it is making).

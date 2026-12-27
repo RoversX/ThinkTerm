@@ -20,7 +20,7 @@ use termwiz::cell::{unicode_column_width, AttributeChange, Intensity};
 use termwiz::input::{InputEvent, InputParser};
 use termwiz::lineedit::*;
 use termwiz::render::terminfo::TerminfoRenderer;
-use termwiz::surface::{Change, LineAttribute};
+use termwiz::surface::Change;
 use termwiz::terminal::{ScreenSize, Terminal, TerminalWaker};
 use thiserror::Error;
 use wezterm_ssh::{
@@ -110,7 +110,13 @@ pub struct JumpPassword {
 /// HostName and Port, from the ssh config files or set for it, count.
 fn resolved_endpoint(config: &ConfigMap) -> String {
     let get = |key: &str| config.get(key).map(String::as_str).unwrap_or("");
-    format!("{}@{}:{}", get("user"), get("hostname"), get("port"))
+    format!(
+        "{}@{}:{}{}",
+        get("user"),
+        get("hostname"),
+        get("port"),
+        wezterm_ssh::host_key_scope(config)
+    )
 }
 
 /// Where a connection made with `config` goes, and how: the hosts it
@@ -656,42 +662,49 @@ fn refused_sign_in(
     }
 }
 
+type HostKeyNotice = dyn Fn(&HostVerificationFailed) -> bool + Send + Sync;
+static HOST_KEY_NOTICE: std::sync::OnceLock<Box<HostKeyNotice>> = std::sync::OnceLock::new();
+
+/// Only the two interactive sign-in paths offer a review. A file panel,
+/// relay or unattended reconnect must not be able to start one.
+pub fn on_host_key_change(
+    notice: impl Fn(&HostVerificationFailed) -> bool + Send + Sync + 'static,
+) {
+    let _ = HOST_KEY_NOTICE.set(Box::new(notice));
+}
+
 fn format_host_verification_for_terminal(failed: &HostVerificationFailed) -> Vec<Change> {
+    let target = match &failed.jump {
+        Some(hop) => format!("Jump host {hop}"),
+        None => failed.remote_address.clone(),
+    };
+    let recognized =
+        failed.review.is_some() && HOST_KEY_NOTICE.get().is_some_and(|notice| notice(failed));
+    let reason = if recognized {
+        "This fingerprint matches another saved host. Check which system is running."
+    } else {
+        "This could be a man-in-the-middle attack, a reinstallation,\r\n\
+         or a different operating system at the same address."
+    };
+    let mut message = format!(
+        "Connection to {target} stopped before authentication.\r\n{reason}\r\n\r\n\
+         Received fingerprint:\r\n{}\r\n",
+        failed.key
+    );
+    if let Some(review) = &failed.review {
+        if let Some(expected) = &review.expected {
+            message.push_str(&format!("Saved fingerprint:\r\n{expected}\r\n"));
+        }
+    }
+    message.push_str(
+        "\r\nVerify the fingerprint on the host console or with its administrator\r\n\
+        before trusting a different key. Do not remove trusted keys to silence this warning.\r\n",
+    );
     vec![
         AttributeChange::Intensity(Intensity::Bold).into(),
-        LineAttribute::DoubleHeightTopHalfLine.into(),
-        Change::Text("REMOTE HOST IDENTIFICATION CHANGED\r\n".to_string()),
-        LineAttribute::DoubleHeightBottomHalfLine.into(),
-        Change::Text("REMOTE HOST IDENTIFICATION CHANGED\r\n".to_string()),
-        Change::Text("SOMEONE MAY BE DOING SOMETHING NASTY!\r\n".to_string()),
+        Change::Text("REMOTE HOST IDENTIFICATION CHANGED\r\n".into()),
         AttributeChange::Intensity(Intensity::Normal).into(),
-        Change::Text("\r\nThere are two likely causes for this:\r\n".to_string()),
-        Change::Text(
-            " 1. Someone is eavesdropping right now (man-in-the-middle attack)\r\n".to_string(),
-        ),
-        Change::Text(" 2. The host key may have been changed by the administrator\r\n".to_string()),
-        Change::Text("\r\n".to_string()),
-        AttributeChange::Intensity(Intensity::Bold).into(),
-        Change::Text(
-            "Please contact your system administrator to discuss how to proceed!\r\n".to_string(),
-        ),
-        AttributeChange::Intensity(Intensity::Normal).into(),
-        Change::Text("\r\n".to_string()),
-        match failed.file.as_ref() {
-            Some(file) => Change::Text(format!(
-                "The host is {}, and its fingerprint is\r\n{}\r\n\
-                If the administrator confirms that the key has changed, you can\r\n\
-                fix this for yourself by removing the offending entry from\r\n\
-                {} and then try connecting again.\r\n",
-                failed.remote_address,
-                failed.key,
-                file.display(),
-            )),
-            None => Change::Text(format!(
-                "The host is {}, and its fingerprint is\r\n{}\r\n",
-                failed.remote_address, failed.key
-            )),
-        },
+        Change::Text(message),
     ]
 }
 
@@ -856,7 +869,14 @@ fn host_ssh_config(
             .map(String::as_str)
             .unwrap_or(backend),
     );
-    let mut config = resolver.for_host(remote_host_name);
+    let mut config = if ssh_option.contains_key(wezterm_ssh::HOST_PIN) {
+        resolver.for_pinned_host(remote_host_name)
+    } else {
+        resolver.for_host(remote_host_name)
+    };
+    if ssh_option.contains_key("userknownhostsfile") {
+        config.remove(wezterm_ssh::HOST_KEY_HISTORY);
+    }
     for (k, v) in ssh_option {
         config.insert(k.to_string(), v.to_string());
     }
@@ -1961,6 +1981,41 @@ impl std::io::Read for PtyReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_answers_are_bound_to_the_system_on_every_hop() {
+        let config = |system: &str, pin: char| {
+            ConfigMap::from([
+                ("hostname".into(), "devbox".into()),
+                ("user".into(), "example".into()),
+                ("port".into(), "2222".into()),
+                (wezterm_ssh::SAVED_HOST_ID.into(), system.into()),
+                (
+                    wezterm_ssh::HOST_PIN.into(),
+                    format!("SHA256:{}A", pin.to_string().repeat(42)),
+                ),
+            ])
+        };
+        let original = config("system-a", 'A');
+        let mut changed_key = config("system-a", 'B');
+        let another = config("system-b", 'A');
+        let bound = |cfg: &ConfigMap| StoredPasswords {
+            way: way_of(cfg),
+            host: Some("example".into()),
+            ..Default::default()
+        };
+        let saved = bound(&original);
+        assert!(saved.clone().for_attempt(&original).host.is_some());
+        assert!(saved.clone().for_attempt(&another).host.is_none());
+        assert!(saved.clone().for_attempt(&changed_key).host.is_none());
+        changed_key.remove(wezterm_ssh::HOST_PIN);
+        assert!(saved.for_attempt(&changed_key).host.is_none());
+        let mut target = ConfigMap::from([("hostname".into(), "server-a".into())]);
+        wezterm_ssh::set_jump_hosts(&mut target, std::slice::from_ref(&original));
+        let through = bound(&target);
+        wezterm_ssh::set_jump_hosts(&mut target, &[another]);
+        assert!(through.for_attempt(&target).host.is_none());
+    }
 
     #[test]
     fn an_unattended_login_checks_new_security_keys_before_connecting() {

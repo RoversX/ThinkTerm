@@ -79,6 +79,7 @@ mod shapecache;
 mod shell_catalog;
 mod snippets;
 mod spawn;
+mod ssh_host_keys;
 mod ssh_host_logins;
 mod ssh_hosts;
 mod start_request;
@@ -378,17 +379,38 @@ async fn attach_domain_in_window_with_retry(
             ..Default::default()
         })
     };
-    attach_domain_with_retry(
+    let keep_ui = ui.clone();
+    let result = attach_domain_with_retry(
         domain,
         Some(window_id),
-        ui.clone(),
-        move || Mux::get().get_window(window_id).is_some() && !ui.abandoned(),
+        ui,
+        move || Mux::get().get_window(window_id).is_some() && !keep_ui.abandoned(),
         Some(std::time::Duration::from_secs(60)),
         // Startup and spawns attach on their own: the time budget, without
         // the try cap (see ATTACH_MAX_ATTEMPTS).
         None,
     )
-    .await
+    .await;
+    if let Err(err) = &result {
+        if err
+            .downcast_ref::<wezterm_ssh::HostVerificationFailed>()
+            .is_some_and(|failed| failed.review.is_some())
+        {
+            // Starting directly in a Connect domain can fail before the
+            // first GUI window exists. Keep its stopped connection visible
+            // for review. Never spawn the requested command on another host.
+            if Mux::get().get_window(window_id).is_some() {
+                let front = crate::frontend::front_end();
+                if !front.has_mux_window(window_id) && front.gui_windows().is_empty() {
+                    front.claim_spawned_mux_window(window_id);
+                    TermWindow::new_window_without_restore(window_id).await?;
+                }
+                front.startup_settled_soon();
+                return Ok(AttachRetryOutcome::Cancelled);
+            }
+        }
+    }
+    result
 }
 
 /// Returns the domain id to tag domain-owned mux windows with, when the
@@ -540,11 +562,29 @@ pub(crate) fn connect_domain_from_ssh_host(name: &str) -> anyhow::Result<Arc<dyn
         anyhow!("invalid domain {name}: not in ssh_domains and not a saved SSH host")
     })?;
     let domain_name = match entry.spec.network {
-        crate::ssh_hosts::SshNetwork::System => name.to_string(),
-        crate::ssh_hosts::SshNetwork::Tailnet | crate::ssh_hosts::SshNetwork::WireGuard => {
-            crate::ssh_hosts::connect_domain_name(&entry.spec)
+        crate::ssh_hosts::SshNetwork::System
+            if thinkterm_core::ssh_hosts::system_id(&entry.spec).is_none() =>
+        {
+            name.to_string()
         }
+        _ => crate::ssh_hosts::connect_domain_name(&entry.spec),
     };
+    // Startup resolves a CLI label twice, once for the default and once
+    // for the actual attach. Both must point at the same mux domain.
+    if domain_name != name {
+        if let Some(domain) = Mux::get().get_domain_by_name(&domain_name) {
+            let same_record = domain
+                .downcast_ref::<ClientDomain>()
+                .and_then(|client| client.ssh_connection_config())
+                .is_some_and(|connection| {
+                    connection.domain.ssh_option.get(wezterm_ssh::SAVED_HOST_ID) == Some(&entry.id)
+                });
+            if same_record {
+                return Ok(domain);
+            }
+            anyhow::bail!("the saved SSH system's domain name is already in use");
+        }
+    }
     add_ssh_host_client_domain(&entry.spec, domain_name)
 }
 
@@ -1660,6 +1700,7 @@ fn setup_mux(
     crate::ssh_hosts::register_saved_hosts();
     // Each sign-in from now on is kept for its host's card.
     crate::ssh_host_logins::install();
+    crate::ssh_host_keys::install();
     // A security key asks for a touch or its PIN through a card.
     crate::security_key_prompt::install();
     if let Ok(stage) = std::env::var("THINKTERM_SECURITY_KEY_CARD") {

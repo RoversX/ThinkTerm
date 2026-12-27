@@ -139,7 +139,9 @@ pub fn attach_failure(err: &anyhow::Error) -> &'static str {
                 Some("sign-in cancelled")
             } else if cause.is::<mux::ssh::StoredPasswordRefused>() {
                 Some("stored password refused")
-            } else if cause.is::<wezterm_ssh::HostVerificationFailed>() {
+            } else if cause.is::<wezterm_ssh::HostVerificationFailed>()
+                || cause.is::<wezterm_ssh::HostIdentityUnavailable>()
+            {
                 Some("host key mismatch")
             } else {
                 None
@@ -521,6 +523,7 @@ pub fn is_fatal_attach_error(err: &anyhow::Error) -> bool {
             || cause
                 .downcast_ref::<wezterm_ssh::HostVerificationFailed>()
                 .is_some()
+            || cause.is::<wezterm_ssh::HostIdentityUnavailable>()
             // A host with no ThinkTerm stays without one until somebody
             // installs it; trying again would only ask again.
             || cause
@@ -5938,6 +5941,8 @@ mod tests {
                 remote_address: "example.test:22".to_string(),
                 key: "SHA256:test".to_string(),
                 file: None,
+                jump: None,
+                review: None,
             })
             .context("host verification"),
             anyhow::Error::new(crate::client::RemoteMuxMissing {

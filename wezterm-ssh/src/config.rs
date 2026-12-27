@@ -725,6 +725,17 @@ impl Config {
         host: &str,
         default_backend: &str,
     ) -> ConfigMap {
+        self.resolve_host(host, default_backend, false)
+    }
+
+    /// The catalog already has the exact fingerprint for this system.
+    /// Keep a user's explicitly configured files as additional checks,
+    /// even if they happen to have the same names as the defaults.
+    pub fn for_pinned_host(&self, host: &str) -> ConfigMap {
+        self.resolve_host(host, DEFAULT_BACKEND, true)
+    }
+
+    fn resolve_host(&self, host: &str, default_backend: &str, pinned: bool) -> ConfigMap {
         let local_user = self.resolve_local_user();
         // The user signed in as, where it was given ahead of the files, as
         // `ssh -l` gives it: `Match user` is about that one.
@@ -814,13 +825,21 @@ impl Config {
 
         if !result.contains_key("userknownhostsfile") {
             if let Some(home) = self.resolve_home() {
-                result.insert(
-                    "userknownhostsfile".to_string(),
-                    join_file_list(&[
+                let files = if pinned {
+                    // Preserve libssh's preference for algorithms already
+                    // seen at this address. History never authorizes a pin.
+                    result.insert(
+                        crate::HOST_KEY_HISTORY.into(),
+                        format!("{home}/.ssh/known_hosts"),
+                    );
+                    vec![format!("{home}/.ssh/known_hosts.thinkterm-systems")]
+                } else {
+                    vec![
                         format!("{home}/.ssh/known_hosts"),
                         format!("{home}/.ssh/known_hosts2"),
-                    ]),
-                );
+                    ]
+                };
+                result.insert("userknownhostsfile".to_string(), join_file_list(&files));
             }
         }
 

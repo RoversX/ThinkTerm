@@ -745,16 +745,6 @@ struct TerminalScreen: View {
                     case .retry: model.connect()
                     case .install: model.installStart(update: false)
                     case .update: model.installStart(update: true)
-                    case .forgetKeyAndRetry:
-                        if case .failed(let reason) = phase {
-                            model.forgetKeyAndRetry(reason: reason, sessions: sessions)
-                        } else {
-                            if let host = model.host {
-                                model.store?.forgetHostKey(for: host.id)
-                                model.host?.knownHost = nil
-                            }
-                            model.connect()
-                        }
                     case .edit: editingHost = model.host
                     case .back: leave()
                     }
@@ -953,31 +943,37 @@ struct TerminalScreen: View {
             }
         }
         .sheet(item: $model.pendingHostKey) { challenge in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Text(tr(challenge.jump ? "hostkey.approve.jumptitle" : "hostkey.approve.title")).font(.headline)
-                    if challenge.jump {
-                        Text(tr("hostkey.approve.jumpwho", challenge.jumpName))
-                    }
-                    // Verbatim: an interpolated number is localised, "2,299".
-                    Text(verbatim: "\(challenge.hostname):\(challenge.port)")
-                    if !challenge.shownAt.isEmpty {
-                        // Shown by another of the host's addresses: one the
-                        // person should know is this host before taking it.
-                        Label(tr("hostkey.approve.shownat", challenge.shownAt), systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Text(challenge.fingerprint).font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    Text(tr("hostkey.approve.body"))
-                    HStack {
-                        Button(tr("cancel"), role: .cancel) { model.disconnect() }
-                        Spacer()
-                        Button(tr("hostkey.approve.accept")) { model.approveHostKey(challenge) }
-                    }
-                }.padding(24)
-            }.performancePage(.hostApproval).presentationDetents([.medium, .large])
+            if let review = challenge.review {
+                HostKeyReviewView(review: review, sessions: sessions,
+                    isCurrent: { model.pendingHostKey?.id == challenge.id },
+                    finished: { model.disconnect() })
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(tr(challenge.jump ? "hostkey.approve.jumptitle" : "hostkey.approve.title")).font(.headline)
+                        if challenge.jump {
+                            Text(tr("hostkey.approve.jumpwho", challenge.jumpName))
+                        }
+                        // Verbatim: an interpolated number is localised, "2,299".
+                        Text(verbatim: "\(challenge.hostname):\(challenge.port)")
+                        if !challenge.shownAt.isEmpty {
+                            // Shown by another of the host's addresses: one the
+                            // person should know is this host before taking it.
+                            Label(tr("hostkey.approve.shownat", challenge.shownAt), systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(challenge.fingerprint).font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        Text(tr("hostkey.approve.body"))
+                        HStack {
+                            Button(tr("cancel"), role: .cancel) { model.disconnect() }
+                            Spacer()
+                            Button(tr("hostkey.approve.accept")) { model.approveHostKey(challenge) }
+                        }
+                    }.padding(24)
+                }.performancePage(.hostApproval).presentationDetents([.medium, .large])
+            }
         }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -1077,8 +1073,8 @@ struct TerminalScreen: View {
         }
         .sheet(item: $editingHost) { host in
             HostEditView(host: host) { edited, secret, passphrase in
-                if !secret.isEmpty { Keychain.save(secret, account: edited.id.uuidString) }
-                if let passphrase { Keychain.save(passphrase, account: edited.id.uuidString + ".passphrase") }
+                if !secret.isEmpty { Keychain.save(secret, account: edited.credentialAccount) }
+                if let passphrase { Keychain.save(passphrase, account: edited.credentialAccount + ".passphrase") }
                 let before = model.store?.hosts.first { $0.id == edited.id }
                 model.store?.upsert(edited)
                 // As stored: a new address drops the old pin.
@@ -2469,7 +2465,7 @@ enum ConnectionPhase: Equatable {
 /// where a thumb is. The sky is night whatever the terminal's colours, so
 /// the words are white.
 struct ConnectionCard: View {
-    enum Action { case retry, forgetKeyAndRetry, edit, back, install, update }
+    enum Action { case retry, edit, back, install, update }
 
     @ObservedObject private var lang = AppLanguage.shared
 
@@ -2655,9 +2651,7 @@ struct ConnectionCard: View {
                         act(offer == .update ? .update : .install)
                     }
                 }
-                if reason.contains("key changed") && canEdit {
-                    lead(tr("forgetretry")) { act(.forgetKeyAndRetry) }
-                } else if offer != nil {
+                if offer != nil {
                     plain(tr("retry")) { act(.retry) }
                 } else {
                     lead(tr("retry")) { act(.retry) }

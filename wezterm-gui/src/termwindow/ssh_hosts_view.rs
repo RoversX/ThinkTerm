@@ -8,6 +8,8 @@
 
 #[path = "forward_settings.rs"]
 mod forward_settings;
+#[path = "host_key_editor.rs"]
+mod host_key_editor;
 
 use crate::quad::{HeapQuadAllocator, QuadClipRect, TripleLayerQuadAllocator};
 use crate::ssh_hosts::{
@@ -54,7 +56,8 @@ const FIELD_IDENTITY: usize = 6;
 const FIELD_WORKSPACE: usize = 7;
 const FIELD_MOSH_SERVER: usize = 8;
 const BASE_FIELD_COUNT: usize = 8;
-const FIELD_COUNT: usize = 9;
+const FIELD_FINGERPRINT: usize = 9;
+const FIELD_COUNT: usize = 10;
 
 /// Where focus lands when the Advanced section is collapsed. Rows inside it
 /// stop being drawn, so a focus still pointing at one would silently edit an
@@ -72,6 +75,9 @@ fn tab_stops_for(form: &HostForm) -> Vec<Focus> {
     let mut stops: Vec<Focus> = (0..SshHostsView::visible_field_count(form))
         .map(Focus::Field)
         .collect();
+    if form.entering_fingerprint() {
+        stops.insert(0, Focus::Field(FIELD_FINGERPRINT));
+    }
     if form.advanced_open {
         for index in 0..form.options.len() {
             stops.push(Focus::OptionKey(index));
@@ -178,8 +184,18 @@ fn ssh_error(id: &'static str, error: impl Into<String>) -> String {
 /// Saves `spec` as the saved host `id` (see `ssh_hosts::try_update_host`),
 /// and what goes with it.
 fn update_saved_host(id: &str, spec: SshHostSpec) -> anyhow::Result<Option<String>> {
+    let expected = spec.host_key.clone();
+    update_after_review(id, spec, expected.as_ref(), None)
+}
+
+fn update_after_review(
+    id: &str,
+    spec: SshHostSpec,
+    expected: Option<&thinkterm_core::ssh_hosts::HostKey>,
+    source: Option<&ssh_hosts::KeySource>,
+) -> anyhow::Result<Option<String>> {
     let before = ssh_hosts::host_spec(id);
-    let Some(saved_id) = ssh_hosts::try_update_host(id, spec)? else {
+    let Some(saved_id) = ssh_hosts::update_host_with_key(id, spec, expected, source)? else {
         return Ok(None);
     };
     if let (Some(before), Some(after)) = (before, ssh_hosts::host_spec(&saved_id)) {
@@ -302,6 +318,9 @@ enum SshViewAction {
     PickJumpHost,
     SetNetwork(SshNetwork),
     ToggleDetect,
+    EditKey(crate::ssh_host_keys::Action),
+    ConfirmKey,
+    CopyFingerprint,
     /// One of the three ways to reach the host.
     SetMode(HostMode),
     ToggleShellIntegration,
@@ -680,6 +699,9 @@ struct HostForm {
     selected_key: crate::security_key_prompt::SelectedKey,
     editing: Option<String>,
     original: Option<SshHostSpec>,
+    key_edit: Option<host_key_editor::KeyEdit>,
+    previous_fingerprint: Option<String>,
+    fingerprint_copied_until: Option<Instant>,
     fields: [TextInputState; FIELD_COUNT],
     /// Free-form `ssh_config` overrides, edited as key/value rows. Kept as a
     /// Vec (not a map) so a half-typed key does not collide or reorder while
@@ -987,7 +1009,7 @@ impl SshHostsView {
 
     fn visible_field_count(form: &HostForm) -> usize {
         if form.use_mosh {
-            FIELD_COUNT
+            FIELD_MOSH_SERVER + 1
         } else {
             BASE_FIELD_COUNT
         }
@@ -1124,6 +1146,12 @@ impl SshHostsView {
         self.form = Some(HostForm {
             selected_key: Default::default(),
             editing: Some(project_id.to_string()),
+            key_edit: None,
+            fingerprint_copied_until: None,
+            previous_fingerprint: match &spec.host_key {
+                Some(key) => key.fingerprint(),
+                None => crate::ssh_host_logins::last_fingerprint(project_id),
+            },
             original: Some(spec),
             fields,
             options,
@@ -1244,8 +1272,18 @@ impl SshHostsView {
             quic: true,
             icon: None,
             jump_host: None,
+            host_key: None,
             from_ssh_config: false,
         });
+        match form.checked_key() {
+            Ok(Some(key)) => spec.host_key = Some(key),
+            Ok(None) => {}
+            Err(err) => {
+                form.error = Some(err.to_string());
+                self.form_scroll.reset();
+                return None;
+            }
+        }
         spec.label = label;
         spec.host = host;
         spec.port = port;
@@ -1333,10 +1371,16 @@ impl SshHostsView {
             return None;
         }
 
+        let source = form.key_edit.as_ref().map(|edit| &edit.source);
         let project_id = match &form.editing {
             // Not `id`: moving the host to another endpoint re-keys the
             // record, and the caller selects what comes back.
-            Some(id) => match update_saved_host(id, spec) {
+            Some(id) => match update_after_review(
+                id,
+                spec,
+                form.original.as_ref().and_then(|s| s.host_key.as_ref()),
+                source,
+            ) {
                 Ok(Some(saved_id)) => saved_id,
                 Ok(None) => {
                     form.error = Some(crate::i18n::tr("ssh-error-host-missing"));
@@ -1347,7 +1391,7 @@ impl SshHostsView {
                     return None;
                 }
             },
-            None => match ssh_hosts::try_create_host(spec) {
+            None => match ssh_hosts::create_host_from(spec, source) {
                 Ok(id) => id,
                 Err(err) => {
                     form.error = Some(ssh_error("ssh-error-save", format!("{err:#}")));
@@ -1368,6 +1412,9 @@ impl SshHostsView {
         let Some(form) = self.form.as_mut() else {
             return;
         };
+        if form.key_edit.is_some() {
+            return;
+        }
         let Some(id) = form.editing.clone() else {
             return;
         };
@@ -1375,6 +1422,11 @@ impl SshHostsView {
             form.error = Some(crate::i18n::tr("ssh-error-host-missing"));
             return;
         };
+        if form.original.as_ref().and_then(|s| s.host_key.as_ref()) != saved.host_key.as_ref() {
+            form.error = Some(crate::i18n::tr("ssh-host-key-stale"));
+            choice.show_saved(&saved, form);
+            return;
+        }
         let mut spec = saved.clone();
         choice.apply_to(&mut spec);
         // Made already: there is nothing to write.
@@ -1695,6 +1747,54 @@ impl SshHostsView {
                 }
                 ContentViewResponse::Redraw
             }
+            SshViewAction::EditKey(action) => {
+                if !self.can_review_key() {
+                    return ContentViewResponse::Redraw;
+                }
+                if let Some((id, spec)) = self
+                    .form
+                    .as_ref()
+                    .and_then(|form| Some((form.editing.clone()?, form.original.clone()?)))
+                {
+                    self.begin_key_edit(action, &id, spec, None);
+                }
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::CopyFingerprint => {
+                let Some(form) = self.form.as_mut() else {
+                    return ContentViewResponse::Redraw;
+                };
+                let Some(value) = form
+                    .previous_fingerprint
+                    .clone()
+                    .filter(|_| form.key_edit.is_none())
+                else {
+                    return ContentViewResponse::Redraw;
+                };
+                form.fingerprint_copied_until = Some(Instant::now() + COPIED_FOR);
+                ContentViewResponse::Run(Box::new(move |term_window| {
+                    term_window.copy_to_clipboard(
+                        config::keyassignment::ClipboardCopyDestination::Clipboard,
+                        value,
+                    );
+                    term_window.invalidate_window();
+                }))
+            }
+            SshViewAction::ConfirmKey => {
+                if let Some(form) = self.form.as_mut() {
+                    form.confirm_key();
+                }
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::FocusField(FIELD_FINGERPRINT)
+                if self
+                    .form
+                    .as_ref()
+                    .is_some_and(HostForm::entering_fingerprint) =>
+            {
+                self.focus = Focus::Field(FIELD_FINGERPRINT);
+                ContentViewResponse::Redraw
+            }
             SshViewAction::FocusField(n) => {
                 let count = self
                     .form
@@ -1898,6 +1998,15 @@ impl SshHostsView {
                 ContentViewResponse::Redraw
             }
             SshViewAction::Save => {
+                self.persist_form();
+                ContentViewResponse::Redraw
+            }
+            SshViewAction::SaveAndConnect
+                if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.key_edit.is_some()) =>
+            {
                 self.persist_form();
                 ContentViewResponse::Redraw
             }
@@ -2249,8 +2358,12 @@ impl SshHostsView {
             if let Some(workspace) = spec.default_workspace.clone() {
                 form.fields[FIELD_WORKSPACE].set_text_end(workspace);
             }
-            if let Some(password) = spec.password.as_deref().map(crate::secret::reveal) {
-                form.fields[FIELD_PASSWORD] = text_input_with(password);
+            // A duplicate targets another address and has no verified
+            // binding of its own. Never carry a pinned system's password.
+            if spec.host_key.is_none() {
+                if let Some(password) = spec.password.as_deref().map(crate::secret::reveal) {
+                    form.fields[FIELD_PASSWORD] = text_input_with(password);
+                }
             }
             form.fields[FIELD_MOSH_SERVER] = text_input_with(spec.mosh_server_command.clone());
             form.detect_os = spec.detect_os;
@@ -2292,6 +2405,10 @@ impl SshHostsView {
                 ContentViewResponse::Redraw
             }
             RemoteHostCommand::Duplicate => self.duplicate_host(host_id),
+            RemoteHostCommand::ReviewKey(action, review) => {
+                self.review_key(action, &review);
+                ContentViewResponse::Redraw
+            }
             RemoteHostCommand::Delete => self.delete_host(host_id),
             RemoteHostCommand::SetIcon(icon) => self.set_form_icon(host_id, icon),
             RemoteHostCommand::SetJumpHost(jump_host) => {
@@ -2530,7 +2647,15 @@ impl SshHostsView {
                 }
             }
             (KeyCode::Enter, _) => {
-                if in_form {
+                if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.key_edit.is_some())
+                {
+                    // A verification edit never doubles as a sign-in shortcut.
+                    self.persist_form();
+                    ContentViewResponse::Redraw
+                } else if in_form {
                     match self.persist_form() {
                         Some(id) => open_thread_response(id),
                         None => ContentViewResponse::Redraw,
@@ -5133,7 +5258,8 @@ impl SshHostsView {
         });
         // Connect is only meaningful once the host exists on disk; before
         // that, "Save & Open" at the bottom is the way through.
-        let connect = editing.is_some();
+        let key_edit = form.key_edit.is_some();
+        let connect = editing.is_some() && !key_edit;
         let mut header_h = title_h + ctx.px(4.0);
         if endpoint.is_some() {
             header_h += line_h;
@@ -5155,7 +5281,7 @@ impl SshHostsView {
             SshViewAction::Cancel,
             ButtonVariant::Secondary,
         )];
-        if editing.is_none() {
+        if editing.is_none() && !key_edit {
             buttons.push((
                 crate::i18n::tr("ssh-save"),
                 SshViewAction::Save,
@@ -5221,6 +5347,39 @@ impl SshHostsView {
         let body_widgets_start = self.widgets.len();
         {
             let mut body_layers = TripleLayerQuadAllocator::Heap(&mut heap);
+
+            if key_edit {
+                if let Some(err) = &error {
+                    for line in wrap_snippet_text_for_width(err, 6, false, |text| {
+                        ctx.measure_text_width(font, text) / inner.max(1.0)
+                    }) {
+                        ctx.draw_text(
+                            &mut body_layers,
+                            font,
+                            x + pad,
+                            y,
+                            &line,
+                            palette.danger,
+                            inner,
+                        )?;
+                        y += line_h;
+                    }
+                    y += gap;
+                }
+                y = self.paint_host_key(
+                    ctx,
+                    section_ctx,
+                    &mut body_layers,
+                    font,
+                    section_font,
+                    palette,
+                    tokens,
+                    cursor_on,
+                    x,
+                    y,
+                    w,
+                )?;
+            }
 
             // ---- Connection
             // The built-in tailnet can be chosen once Tailscale is on; a host
@@ -5729,6 +5888,21 @@ impl SshHostsView {
                 )?;
             }
             y += auth_h + card_gap;
+            if !key_edit && editing.is_some() {
+                y = self.paint_host_key(
+                    ctx,
+                    section_ctx,
+                    &mut body_layers,
+                    font,
+                    section_font,
+                    palette,
+                    tokens,
+                    cursor_on,
+                    x,
+                    y,
+                    w,
+                )?;
+            }
 
             // ---- Session
             // Only plain ssh needs the shell to report what runs: Connect
@@ -6039,7 +6213,7 @@ impl SshHostsView {
                 y += ctx.px(BTN_H) + ctx.px(18.0);
             }
 
-            if let Some(err) = &error {
+            if let Some(err) = error.as_ref().filter(|_| !key_edit) {
                 ctx.draw_text(
                     &mut body_layers,
                     font,
@@ -8933,6 +9107,7 @@ mod tests {
             quic: true,
             icon: None,
             jump_host: None,
+            host_key: None,
             from_ssh_config: false,
         }
     }

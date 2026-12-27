@@ -273,10 +273,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         /// The other address of the host's that showed the key, when its own
         /// did not: one to check is that host before the key is taken.
         var shownAt = ""
+        var review: HostKeyReview?
     }
     @Published var pendingHostKey: HostKeyChallenge? { didSet { noteConnection() } }
     private var activeRequestID: String?
     private var requestedEndpoint: (hostname: String, port: Int, hostID: UUID?)?
+    private var requestedHost: Host?
     /// The jump host as the request dialled it, if it went through one.
     private var requestedJump: Host?
 
@@ -557,11 +559,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// left for the user's retry is down, though its status still names the
     /// pane: an edit elsewhere is not that retry.
     func applyHostEdit(_ saved: Host, credentialsChanged: Bool, connectOnSave: Bool) {
-        let changed = host?.hostname != saved.hostname || host?.port != saved.port
-            || host?.user != saved.user || host?.auth != saved.auth
-            || host?.remoteCommand != saved.remoteCommand || host?.knownHost != saved.knownHost
-            || host?.jumpHost != saved.jumpHost || host?.otherAddresses != saved.otherAddresses
-            || credentialsChanged
+        let changed = host?.sameDial(as: saved) != true || credentialsChanged
         let lost = reconnecting && !autoReconnect
         let redial = changed ? ((isConnected && !lost) || connectOnSave) : (connectOnSave && connectionDown)
         if changed {
@@ -616,7 +614,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             draftFiles.removeAll()
             draftsOf = host.id
         }
-        let account = host.id.uuidString
+        let account = host.credentialAccount
         let secret = Keychain.load(account: account) ?? ""
         let passphrase = Keychain.load(account: account + ".passphrase")
         connect(
@@ -642,10 +640,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let requestID = UUID().uuidString
         activeRequestID = requestID
         requestedEndpoint = (hostname, port, host?.id)
+        requestedHost = host
         requestedJump = jump
         // The jump host signs in with its own login, from its own items.
         let through = jump.map { jump -> JumpHost in
-            let account = jump.id.uuidString
+            let account = jump.credentialAccount
             return JumpHost(
                 host: jump.hostname, port: UInt16(clamping: jump.port), otherAddresses: [jump.otherAddresses],
                 user: jump.user,
@@ -676,6 +675,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private func clearHostKeyRequest() {
         activeRequestID = nil
         requestedEndpoint = nil
+        requestedHost = nil
         requestedJump = nil
         pendingHostKey = nil
     }
@@ -687,7 +687,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         guard activeRequestID == requestID, let asked = requestedJump,
               let now = store?.hosts.first(where: { $0.id == asked.id }),
               now.hostname == asked.hostname, now.port == asked.port,
-              now.user == asked.user, now.auth == asked.auth else { return nil }
+              now.user == asked.user, now.auth == asked.auth, now.otherAddresses == asked.otherAddresses,
+              now.credentialVersion == asked.credentialVersion else { return nil }
         return now
     }
 
@@ -704,6 +705,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func forgetHostKey() {
         files.hostChanged()
         host?.knownHost = nil
+        requestedHost?.knownHost = nil
+        pendingHostKey = nil
         core.forgetHostKey()
     }
 
@@ -711,21 +714,19 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func forgetJumpHostKey() {
         files.hostChanged()
         requestedJump?.knownHost = nil
+        if pendingHostKey?.jump == true { pendingHostKey = nil }
         core.forgetJumpHostKey()
     }
 
-    /// The failure card's "forget the key and retry": the key that changed
-    /// is the jump host's when the failure says so. Either way it goes from
-    /// every session that holds it, the ones reached through it too.
-    func forgetKeyAndRetry(reason: String, sessions: Sessions) {
-        guard let store, let host else { return connect() }
-        if let jump = store.jump(of: host), reason.contains("the jump host") {
-            sessions.forgetHostKey(jump.id, store: store)
-        } else {
-            sessions.forgetHostKey(host.id, store: store)
-            self.host?.knownHost = nil
-        }
-        connect()
+    /// Saving a verified identity stops the old session. Only an explicit
+    /// new connection may use the replacement credentials.
+    func stopForHostKeyChange(_ saved: Host) {
+        closeChat()
+        draftsOf = nil
+        disconnect()
+        // Revoke again on the core thread after the last dial has stopped.
+        core.forgetHostKey()
+        if host?.id == saved.id { host = saved }
     }
 
     /// The jump host this host is reached through was edited: a session up
@@ -740,12 +741,19 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     func approveHostKey(_ challenge: HostKeyChallenge) {
+        guard challenge.review == nil else { return }
         if challenge.jump {
             guard let jump = currentJump(challenge.id), jump.id == challenge.hostID,
                   jump.hostname == challenge.hostname, jump.port == challenge.port else { return }
             // One pinned meanwhile, in another session, is the one dialled
             // with: a key it does not match is the failure's to say.
-            if jump.knownHost == nil { store?.rememberHostKey(challenge.fingerprint, for: jump.id) }
+            if jump.knownHost == nil {
+                guard let asked = requestedJump,
+                      store?.rememberHostKey(challenge.fingerprint, for: asked) == true else {
+                    disconnect()
+                    return
+                }
+            }
             connect()
             return
         }
@@ -756,8 +764,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         if var host = host {
             guard host.hostname == challenge.hostname, host.port == challenge.port,
                   host.knownHost == nil else { return }
+            guard let asked = requestedHost,
+                  store?.rememberHostKey(challenge.fingerprint, for: asked) == true else {
+                disconnect()
+                return
+            }
             host.knownHost = challenge.fingerprint
-            store?.rememberHostKey(challenge.fingerprint, for: host.id)
             self.host = host
         } else {
             hostKeyToRemember = challenge.fingerprint
@@ -2689,6 +2701,30 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         }
     }
 
+    fileprivate func coreHostKeyChanged(_ requestID: String, _ expected: String, _ fingerprint: String, _ jump: Bool) {
+        DispatchQueue.main.async {
+            guard self.activeRequestID == requestID, let store = self.store,
+                  let asked = jump ? self.requestedJump : self.requestedHost,
+                  asked.knownHost == expected, expected != fingerprint,
+                  HostKeyReview.valid(fingerprint),
+                  let now = store.hosts.first(where: { $0.id == asked.id }),
+                  now.sameDial(as: asked) else { return }
+            self.pendingHostKey = HostKeyChallenge(
+                id: requestID, hostname: now.hostname, port: now.port, hostID: now.id,
+                fingerprint: fingerprint, jump: jump, jumpName: jump ? now.display : "",
+                review: HostKeyReview(source: now, received: fingerprint, jump: jump))
+        }
+    }
+
+    private func askForFirstKey(_ challenge: HostKeyChallenge) {
+        var question = challenge
+        if let source = challenge.jump ? requestedJump : requestedHost, let store {
+            let review = HostKeyReview(source: source, received: challenge.fingerprint, jump: challenge.jump)
+            if review.matching(challenge.fingerprint, in: store.hosts) != nil { question.review = review }
+        }
+        pendingHostKey = question
+    }
+
     fileprivate func coreHostKeyRequired(_ requestID: String, _ fingerprint: String, _ jump: Bool, _ address: String) {
         DispatchQueue.main.async {
             // The old connection stayed usable after its key was forgotten.
@@ -2703,9 +2739,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                     self.connect()
                     return
                 }
-                self.pendingHostKey = HostKeyChallenge(
+                self.askForFirstKey(HostKeyChallenge(
                     id: requestID, hostname: through.hostname, port: through.port, hostID: through.id,
-                    fingerprint: fingerprint, jump: true, jumpName: through.display, shownAt: address)
+                    fingerprint: fingerprint, jump: true, jumpName: through.display, shownAt: address))
                 return
             }
             guard self.activeRequestID == requestID, let endpoint = self.requestedEndpoint,
@@ -2732,7 +2768,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                 return
             }
             #endif
-            self.pendingHostKey = challenge
+            self.askForFirstKey(challenge)
         }
     }
 
@@ -3211,6 +3247,9 @@ private final class NotifySink: Notify, @unchecked Sendable {
         DispatchQueue.main.async {
             self.model?.cursorRect = CGRect(x: left, y: top, width: width, height: height)
         }
+    }
+    func onHostKeyChanged(requestId: String, expected: String, fingerprint: String, jump: Bool) {
+        model?.coreHostKeyChanged(requestId, expected, fingerprint, jump)
     }
     func onHostKeyRequired(requestId: String, fingerprint: String, jump: Bool, address: String) {
         model?.coreHostKeyRequired(requestId, fingerprint, jump, address)

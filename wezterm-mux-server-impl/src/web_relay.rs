@@ -586,11 +586,16 @@ fn machines_from(kept: &KeptFile, hosts: &[SshHostEntry]) -> Vec<Machine> {
 /// The ssh domain of a machine's host, through the jump hosts its record
 /// names, as the saved hosts have them now. Without their passwords: a
 /// jump host asks the page for its own.
-fn machine_ssh_domain(spec: &SshHostSpec) -> anyhow::Result<config::SshDomain> {
-    if spec.jump_host.is_none() {
+fn machine_ssh_domain(machine: &Machine) -> anyhow::Result<config::SshDomain> {
+    let spec = &machine.spec;
+    let hosts = if spec.jump_host.is_some() {
+        thinkterm_core::ssh_hosts::list_all_hosts()?
+    } else if machine.source == Source::Saved {
+        // A direct host may share its address with another saved system.
+        thinkterm_core::ssh_hosts::list_saved_hosts()?
+    } else {
         return Ok(thinkterm_core::ssh_hosts::build_ssh_domain(spec));
-    }
-    let hosts = thinkterm_core::ssh_hosts::list_all_hosts()?;
+    };
     Ok(thinkterm_core::ssh_hosts::build_ssh_domain_among(
         spec, &hosts,
     )?)
@@ -1489,7 +1494,7 @@ fn relay_agent() -> Option<String> {
 /// and asking the page the rest.
 fn authenticate(machine: &mut Machine, page: &Page) -> Result<Session, Failure> {
     page.attempt.check().map_err(Failure::failed)?;
-    let dom = machine_ssh_domain(&machine.spec).map_err(Failure::failed)?;
+    let dom = machine_ssh_domain(machine).map_err(Failure::failed)?;
     let mut config = mux::ssh::ssh_domain_to_ssh_config(&dom).map_err(Failure::failed)?;
     // This server scrubs SSH_AUTH_SOCK from its own environment, and ssh
     // here only finds an agent through it: name the one its panes get, as
@@ -2431,7 +2436,7 @@ fn plain_ssh_domain(machine: &Machine) -> Option<String> {
     if registered.is_some() && matches!(machine.source, Source::SshConfig) {
         return Some(name);
     }
-    let mut dom = match machine_ssh_domain(&machine.spec) {
+    let mut dom = match machine_ssh_domain(machine) {
         Ok(dom) => dom,
         Err(err) => {
             log::warn!("web relay: no plain ssh domain for {}: {err:#}", machine.id);

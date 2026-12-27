@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.runtime.mutableStateMapOf
+import com.roversx.thinkterm.core.retireHostKey
 import com.roversx.thinkterm.core.tailnetRestart
 
 /// The open connections, one per host, outliving the terminal screen:
@@ -29,6 +30,12 @@ object Sessions {
     fun existing(hostId: String): TerminalModel? = models[hostId]
 
     fun isConnected(hostId: String): Boolean = models[hostId]?.isConnected == true
+
+    fun replacedHostKey(saved: Host, previous: Host, store: HostStore) {
+        retireHostKey(previous.hostname, previous.port.coerceIn(1, 65535).toUShort(), previous.user)
+        existing(saved.id)?.stopForHostKeyChange(saved)
+        for (behind in store.reachedThrough(saved.id)) existing(behind.id)?.stopForHostKeyChange(behind)
+    }
 
     fun close(hostId: String) {
         models.remove(hostId)?.shutdown()

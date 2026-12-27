@@ -80,6 +80,7 @@ pub(crate) type ChannelId = usize;
 
 pub(crate) struct SessionInner {
     pub config: ConfigMap,
+    pub(crate) verified_host_key: Option<String>,
     pub tx_event: Sender<SessionEvent>,
     pub rx_req: Receiver<SessionRequest>,
     pub channels: HashMap<ChannelId, ChannelInfo>,
@@ -269,10 +270,12 @@ impl SessionInner {
                     not_this_host.push(other.clone());
                     continue;
                 }
-                if matches!(
-                    sess.is_known_server()?,
-                    libssh_rs::KnownHosts::Changed | libssh_rs::KnownHosts::Other
-                ) {
+                if self.other_system(&Self::libssh_fingerprint(&sess)?)?
+                    || matches!(
+                        self.libssh_known_host(&sess)?,
+                        libssh_rs::KnownHosts::Changed | libssh_rs::KnownHosts::Other
+                    )
+                {
                     self.pass_over(&hostname, other)?;
                     not_this_host.push(other.clone());
                     continue;
@@ -362,28 +365,7 @@ impl SessionInner {
             // Else libssh reads them itself when it connects.
             sess.set_option(libssh_rs::SshOption::ProcessConfig(false))?;
         }
-        #[cfg(windows)]
-        {
-            // The global known hosts file, for the same reason: the one
-            // wezterm-ssh's own config reading found, the person's or the
-            // global file's, else this machine's ProgramData. Set after the
-            // config, as libssh 0.12 skips a config line for an option the
-            // application has already set.
-            let known = self
-                .config
-                .get("globalknownhostsfile")
-                .and_then(|files| crate::config::split_file_list(files).into_iter().next())
-                .or_else(|| {
-                    crate::config::program_data().map(|dir| {
-                        dir.join("ssh")
-                            .join("ssh_known_hosts")
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                })
-                // Where there is no telling, none: not libssh's built-in
-                // C:/ProgramData.
-                .unwrap_or_else(|| "NUL".to_string());
+        if let Some(known) = self.libssh_global_file() {
             sess.set_option(libssh_rs::SshOption::GlobalKnownHosts(Some(known)))?;
         }
         if let Some(agent) = self.config.get("identityagent") {
@@ -421,7 +403,11 @@ impl SessionInner {
                 sess.set_option(libssh_rs::SshOption::AddIdentity(file))?;
             }
         }
-        if let Some(kh) = self.config.get("userknownhostsfile") {
+        // Negotiation happens in connect(). Switch away from this history
+        // before any trust check or first-use write (libssh_known_host).
+        if let Some(history) = self.config.get(crate::HOST_KEY_HISTORY) {
+            sess.set_option(libssh_rs::SshOption::KnownHosts(Some(history.clone())))?;
+        } else if let Some(kh) = self.config.get("userknownhostsfile") {
             if let Some(file) = crate::config::split_file_list(kh).into_iter().next() {
                 sess.set_option(libssh_rs::SshOption::KnownHosts(Some(file)))?;
             }
@@ -509,7 +495,9 @@ impl SessionInner {
                     not_this_host.push(other.clone());
                     continue;
                 }
-                if self.known_key_differs(&sess, &hostname, port)? {
+                if self.other_system(&Self::ssh2_fingerprint(&sess)?)?
+                    || self.known_key_differs(&sess, &hostname, port)?
+                {
                     self.pass_over(&hostname, other)?;
                     not_this_host.push(other.clone());
                     continue;
@@ -873,9 +861,12 @@ impl SessionInner {
                     verify.jump.get_or_insert_with(|| hop.clone());
                     SessionEvent::HostVerify(verify)
                 }
-                event @ (SessionEvent::Banner(_) | SessionEvent::HostVerificationFailed(_)) => {
-                    event
+                SessionEvent::HostVerificationFailed(mut failed) => {
+                    failed.jump.get_or_insert_with(|| hop.clone());
+                    failed.review = None;
+                    SessionEvent::HostVerificationFailed(failed)
                 }
+                event @ SessionEvent::Banner(_) => event,
             };
             self.send_event(event)?;
         }

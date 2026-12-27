@@ -28,6 +28,8 @@ data class Host(
     val auth: String = "key",
     /// The fingerprint seen on the first connection.
     val knownHost: String? = null,
+    /// Replacing the host key rotates the account for its local credentials.
+    val credentialVersion: String? = null,
     /// Empty means the default proxy command on the host.
     val remoteCommand: String = "",
     /// A label the list groups by; empty is no group.
@@ -48,7 +50,7 @@ data class Host(
     fun sameSshConnection(other: Host): Boolean =
         id == other.id && hostname == other.hostname && port == other.port &&
             user == other.user && auth == other.auth && remoteCommand == other.remoteCommand &&
-            knownHost == other.knownHost && jumpHost == other.jumpHost && otherAddresses == other.otherAddresses
+            knownHost == other.knownHost && credentialVersion == other.credentialVersion && jumpHost == other.jumpHost && otherAddresses == other.otherAddresses
 
     /// Reached the same way as a jump host: what a session through it signs
     /// in to it with, its pinned key aside. Its command is never run.
@@ -137,19 +139,48 @@ class HostStore private constructor(context: Context) {
     /// its passphrase unless a new one was typed: the field starts empty,
     /// so an empty one (null) is no change.
     fun saveEdit(host: Host, secret: String, passphrase: String?): Host {
-        if (secret.isNotEmpty() || secret(host.id).isEmpty()) {
-            putSecret(host.id, secret, passphrase)
+        val account = host.credentialAccount
+        if (secret.isNotEmpty() || secret(account).isEmpty()) {
+            putSecret(account, secret, passphrase)
         } else if (passphrase != null) {
-            putSecret(host.id, secret(host.id), passphrase)
+            putSecret(account, secret(account), passphrase)
         }
         upsert(host)
         return hosts.firstOrNull { it.id == host.id } ?: host
     }
 
     fun remove(host: Host) {
+        val current = hosts.firstOrNull { it.id == host.id } ?: return
         hosts = hosts.filter { it.id != host.id }
-        secrets.edit().remove(host.id).remove(host.id + ".passphrase").apply()
+        deleteCredentials(current.credentialAccount)
         save()
+    }
+
+    private fun deleteCredentials(account: String) {
+        secrets.edit().remove(account).remove(account + ".passphrase").apply()
+    }
+
+    /// Keep a new login and its pin together. A failed write cannot bind
+    /// either the new pin to the old password or the reverse.
+    fun keepVerified(edit: HostKeyEdit, draft: Host, secret: String, passphrase: String?): Host? {
+        if (secret.isEmpty()) return null
+        val saved = edit.validated(draft, hosts) ?: return null
+        val next = if (edit.adding) hosts + saved else hosts.map { if (it.id == saved.id) saved else it }
+        val account = saved.credentialAccount
+        val written = runCatching {
+            secrets.edit()
+                .putString(account, secret)
+                .putString(account + ".passphrase", passphrase?.takeIf { saved.auth == "key" }.orEmpty())
+                .commit() && prefs.edit().putString(KEY, encode(next)).commit()
+        }.getOrDefault(false)
+        if (!written) {
+            runCatching { deleteCredentials(account) }
+            save()
+            return null
+        }
+        hosts = next
+        if (!edit.adding) runCatching { deleteCredentials(edit.review.source.credentialAccount) }
+        return saved
     }
 
     /// A connection reached the terminal: the list shows when.
@@ -208,17 +239,21 @@ class HostStore private constructor(context: Context) {
         val copy = host.copy(
             id = UUID.randomUUID().toString(),
             name = host.name.ifEmpty { host.display } + nameSuffix,
+            credentialVersion = null,
             lastConnected = null,
         )
-        putSecret(copy.id, secret(host.id), passphrase(host.id))
+        putSecret(copy.credentialAccount, secret(host.credentialAccount), passphrase(host.credentialAccount))
         upsert(copy)
     }
 
-    fun rememberHostKey(id: String, fingerprint: String) {
-        val at = hosts.indexOfFirst { it.id == id }
-        if (at < 0 || hosts[at].knownHost == fingerprint) return
+    fun rememberHostKey(asked: Host, fingerprint: String): Boolean {
+        val at = hosts.indexOfFirst { it.sameSshConnection(asked) }
+        if (at < 0 || asked.knownHost != null || !HostKeyReview.valid(fingerprint) ||
+            HostKeyReview(asked, fingerprint).matching(fingerprint, hosts) != null
+        ) return false
         hosts = hosts.toMutableList().also { it[at] = it[at].copy(knownHost = fingerprint) }
         save()
+        return true
     }
 
     fun secret(id: String): String = secrets.getString(id, "") ?: ""
@@ -232,6 +267,10 @@ class HostStore private constructor(context: Context) {
     }
 
     private fun save() {
+        prefs.edit().putString(KEY, encode(hosts)).apply()
+    }
+
+    private fun encode(hosts: List<Host>): String {
         val arr = JSONArray()
         for (h in hosts) {
             arr.put(
@@ -244,6 +283,7 @@ class HostStore private constructor(context: Context) {
                     .put("user", h.user)
                     .put("auth", h.auth)
                     .put("knownHost", h.knownHost ?: JSONObject.NULL)
+                    .put("credentialVersion", h.credentialVersion ?: JSONObject.NULL)
                     .put("remoteCommand", h.remoteCommand)
                     .put("group", h.group)
                     .put("publicKey", h.publicKey ?: JSONObject.NULL)
@@ -253,7 +293,7 @@ class HostStore private constructor(context: Context) {
                     .put("jumpHost", h.jumpHost ?: JSONObject.NULL)
             )
         }
-        prefs.edit().putString(KEY, arr.toString()).apply()
+        return arr.toString()
     }
 
     private fun decode(json: String): List<Host> {
@@ -271,6 +311,7 @@ class HostStore private constructor(context: Context) {
                     user = o.optString("user"),
                     auth = o.optString("auth", "key"),
                     knownHost = o.stringOrNull("knownHost"),
+                    credentialVersion = o.stringOrNull("credentialVersion"),
                     remoteCommand = o.optString("remoteCommand"),
                     group = o.optString("group"),
                     publicKey = o.stringOrNull("publicKey"),

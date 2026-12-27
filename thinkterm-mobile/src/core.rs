@@ -759,7 +759,7 @@ struct PendingSubmission {
 }
 
 struct UploadStart {
-    host: Option<(String, u16, String)>,
+    owner: UploadOwner,
     /// A folder picked in Files belongs to this particular connection.
     connection: Option<String>,
 }
@@ -834,9 +834,7 @@ struct State {
     /// anew, which a reconnect of the App's own can meet. An entry goes
     /// when its upload ends.
     upload_panes: std::collections::HashMap<u64, (thinkterm_proto::PaneId, Option<String>)>,
-    /// The host each upload begun was begun on (`last_host` then): one
-    /// whose host has changed by the time its file is ready -- edited and
-    /// connected to again -- is not sent to the new one.
+    /// Authorize a late file only for the verified login that selected it.
     upload_hosts: std::collections::HashMap<u64, UploadStart>,
     /// The link's dial each upload under way went on (`SshLink::upload`):
     /// it ends as that dial's connection does, not as one before or after
@@ -955,6 +953,7 @@ struct State {
     /// Last endpoint (address, port, user). Retain it across disconnects
     /// for the icon cache and host-key invalidation, without retaining a login.
     last_host: Option<(String, u16, String)>,
+    last_pin: Option<String>,
     /// A frame was painted since: the rows may have changed.
     screen_dirty: bool,
     /// The shell just asked for the rows: the next made go out as new.
@@ -1120,6 +1119,7 @@ impl State {
             repos_wanted: false,
             icons,
             last_host: None,
+            last_pin: None,
             screen_dirty: false,
             screen_fresh: false,
             views_made: Instant::now(),
@@ -2504,6 +2504,7 @@ impl State {
                 }
             }
             Cmd::Disconnect => {
+                self.cancel_preparations();
                 self.disconnect();
                 self.set_status("disconnected");
                 // Asked for (not a redial, which `connect` makes): no word
@@ -2586,8 +2587,10 @@ impl State {
                 if let Some(app) = &self.app {
                     self.upload_panes.insert(id, (app.focused_pane(), app.server_id()));
                 }
-                let start = UploadStart { host: self.last_host.clone(), connection: self.upload_connection() };
-                self.upload_hosts.insert(id, start);
+                if let Some(owner) = self.upload_owner() {
+                    let start = UploadStart { owner, connection: self.upload_connection() };
+                    self.upload_hosts.insert(id, start);
+                }
             }
             Cmd::Upload { id, name, path, draft } => {
                 // The pane focused as it was begun; one begun with no App
@@ -2595,15 +2598,14 @@ impl State {
                 if let Some(app) = &self.app {
                     self.upload_panes.entry(id).or_insert_with(|| (app.focused_pane(), app.server_id()));
                 }
-                let moved = self.upload_hosts.remove(&id).is_some_and(|begun| begun.host != self.last_host);
-                if moved {
+                let owner = self.upload_hosts.remove(&id).map(|start| start.owner);
+                if owner.is_none() || owner != self.upload_owner() {
                     self.upload_ended(id, Err("the host changed".into()));
                 } else {
                     match self.link.as_ref().and_then(|link| link.upload(id, name, path, draft)) {
                         Some(dial) => {
                             self.upload_dials.insert(id, dial);
                             if draft {
-                                let owner = self.upload_owner();
                                 self.draft_uploads.insert(id, DraftUpload::Uploading {
                                     owner, discard: false, sent_all: false,
                                 });
@@ -2618,7 +2620,7 @@ impl State {
                 // The picker can outlive the listing's connection. UploadFor
                 // only runs once it returns, before the local file is copied.
                 let same = self.upload_hosts.remove(&id).is_some_and(|begun| {
-                    begun.host.is_some() && begun.host == self.last_host
+                    Some(begun.owner) == self.upload_owner()
                         && begun.connection.as_ref() == Some(&connection)
                         && begun.connection == self.upload_connection()
                 });
@@ -3224,9 +3226,7 @@ impl State {
     fn forget_file_destinations(&mut self) {
         self.files_lost(None);
         self.files.forget_folder();
-        for start in self.upload_hosts.values_mut() {
-            start.connection = None;
-        }
+        self.cancel_preparations();
     }
 
     /// Upload `id` is over: where it is on the host, or why it is not,
@@ -3257,8 +3257,22 @@ impl State {
 
     fn upload_connection(&self) -> Option<String> {
         use thinkterm_session::host::PduLink;
+        let ssh = self.ssh.as_ref()?;
+        let (host, port, user) = self.last_host.as_ref()?;
+        if (host, *port, user) != (&ssh.host, ssh.port, &ssh.user) {
+            return None;
+        }
         let link = self.link.as_ref().filter(|link| link.is_open())?;
         Some(format!("{}:{}", self.link_serial, link.connection_generation()))
+    }
+
+    /// Retire unfinished selections even if the same fingerprint is
+    /// restored before the picker finishes copying the file.
+    fn cancel_preparations(&mut self) {
+        for id in self.upload_hosts.keys() {
+            self.upload_panes.remove(id);
+        }
+        self.upload_hosts.clear();
     }
 
     fn upload_owner(&self) -> Option<UploadOwner> {
@@ -3419,7 +3433,9 @@ impl State {
         // No host's cards on another's tabs: the built-in ones until this
         // host's are read. The same host again keeps its own meanwhile.
         let host = (params.ssh.host.clone(), params.ssh.port, params.ssh.user.clone());
-        if self.last_host.as_ref() != Some(&host) {
+        if self.last_host.as_ref() != Some(&host) || self.last_pin != params.ssh.known_host {
+            self.cancel_preparations();
+            self.last_pin = params.ssh.known_host.clone();
             self.monitor.forget_host();
             self.show_icons(icons::catalog());
             self.last_host = Some(host);
@@ -3724,7 +3740,8 @@ impl State {
             // A dial of this link's since shut down or replaced: what it
             // says of its transport is not the current dial's, and its close
             // would fail the dial now on its way. Its uploads end with it.
-            Net::Connected { .. } | Net::Via(_) | Net::Data(_) | Net::HostKeyRequired { .. } if earlier => {}
+            Net::Connected { .. } | Net::Via(_) | Net::Data(_)
+            | Net::HostKeyRequired { .. } | Net::HostKeyChanged(_) if earlier => {}
             // The session beside QUIC signed in to again: the server status
             // page's runs that failed with the one before open on it.
             Net::Window { upload } => {
@@ -3865,6 +3882,9 @@ impl State {
                     link.closed(format!("{err:#}"));
                 }
             }
+            Net::HostKeyChanged(change) => self.notify.on_host_key_changed(
+                change.request_id, change.expected, change.fingerprint, change.jump,
+            ),
             Net::HostKeyRequired {
                 request_id,
                 fingerprint,
@@ -4776,6 +4796,7 @@ mod tests {
         fn on_focus_input(&self) {}
         fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
         fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
+        fn on_host_key_changed(&self, _: String, _: String, _: String, _: bool) {}
         fn on_published(&self, key: String, value: String) {
             if let Some(sent) = &self.publications {
                 sent.send((key, value)).unwrap();
@@ -5958,6 +5979,18 @@ mod tests {
         state.handle(Cmd::ForgetHostKey);
         assert!(!crate::quic::has_ticket(&target));
         assert_eq!(state.ssh.as_ref().unwrap().known_host, None);
+    }
+
+    #[test]
+    fn changing_a_closed_hosts_pin_retires_its_ticket_even_if_changed_back() {
+        let _one = crate::quic::one_at_a_time();
+        let params = SshParams { quic: true, ..quic_params() };
+        let target = crate::quic::target(&params).unwrap();
+        crate::quic::keep_a_ticket(&target, &[7; thinkterm_quic::PUBLIC_KEY_LEN], &["192.0.2.7:60001".parse().unwrap()]);
+        assert!(crate::quic::has_ticket(&target));
+        crate::retire_host_key(params.host.clone(), params.port, params.user.clone());
+        assert!(!crate::quic::has_ticket(&target));
+        assert!(crate::quic::redial(&crate::quic::target(&params).unwrap()).is_none());
     }
 
     #[test]
@@ -7635,6 +7668,7 @@ mod tests {
         fn on_focus_input(&self) {}
         fn on_ime_anchor(&self, _: f64, _: f64, _: f64, _: f64) {}
         fn on_host_key_required(&self, _: String, _: String, _: bool, _: String) {}
+        fn on_host_key_changed(&self, _: String, _: String, _: String, _: bool) {}
         fn on_published(&self, key: String, value: String) {
             if key == "via" {
                 self.0.lock().unwrap().push(value);
@@ -7745,6 +7779,8 @@ mod tests {
     fn upload_on(state: &mut State, wire: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ssh::Out>, id: u64) {
         let status = crate::UploadStatus { total: 10, ..Default::default() };
         state.published.lock().unwrap().uploads.insert(id, status);
+        state.ssh.get_or_insert_with(quic_params);
+        state.handle(Cmd::UploadFor(id));
         state.handle(Cmd::Upload { draft: false, id, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() });
         assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Upload { id: sent, .. }) if sent == id));
     }
@@ -7804,28 +7840,60 @@ mod tests {
         assert!(wire.try_recv().is_err());
     }
 
+    fn folder_host(state: &mut State) {
+        let params = quic_params();
+        state.last_host = Some((params.host.clone(), params.port, params.user.clone()));
+        state.ssh = Some(params);
+    }
+
     /// A folder is one of the host's it was chosen on, and of no other's.
     #[test]
     fn an_upload_into_a_folder_goes_to_the_host_it_was_chosen_on() {
         use crate::ssh::Out;
         let mut state = state();
         let mut wire = chat_link(&mut state);
-        let host = |name: &str| Some((name.to_string(), 22, "me".to_string()));
+        folder_host(&mut state);
         let connection = state.upload_connection().unwrap();
         let upload = |id| Cmd::UploadTo {
             id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into(), connection: connection.clone(),
         };
-        state.last_host = host("one");
         state.handle(Cmd::UploadFor(1));
         state.handle(upload(1));
         assert!(matches!(wire.try_recv(), Ok(Out::UploadTo { id: 1, folder, .. }) if folder == "/src"));
         state.published.lock().unwrap().uploads.insert(2, Default::default());
         state.handle(Cmd::UploadFor(2));
-        state.last_host = host("two");
+        state.last_host.as_mut().unwrap().0 = "other.example".into();
         state.handle(upload(2));
         assert!(wire.try_recv().is_err());
         let upload = upload_now(&state, 2);
         assert!(upload.done && !upload.error.is_empty());
+    }
+
+    #[test]
+    fn a_folder_upload_requires_the_same_verified_login_even_on_a_live_link() {
+        for change in ["unverified", "changed", "forgotten"] {
+            let mut state = state();
+            let mut wire = chat_link(&mut state);
+            folder_host(&mut state);
+            if change == "unverified" {
+                state.ssh.as_mut().unwrap().known_host = None;
+            }
+            state.published.lock().unwrap().uploads.insert(1, Default::default());
+            state.handle(Cmd::UploadFor(1));
+            match change {
+                "changed" => state.ssh.as_mut().unwrap().known_host = Some("new".into()),
+                "forgotten" => {
+                    state.handle(Cmd::ForgetHostKey);
+                    state.ssh = Some(quic_params());
+                }
+                _ => {}
+            }
+            let connection = state.upload_connection().unwrap();
+            state.handle(Cmd::UploadTo { id: 1, name: "a".into(), path: "/phone/a".into(), folder: "/src".into(), connection });
+            let upload = upload_now(&state, 1);
+            assert!(upload.done && !upload.error.is_empty(), "{change}");
+            assert!(wire.try_recv().is_err(), "{change}");
+        }
     }
 
     #[test]
@@ -7834,7 +7902,7 @@ mod tests {
         for forget in [Cmd::ForgetHostKey, Cmd::ForgetJumpHostKey] {
             let mut state = state();
             let mut wire = chat_link(&mut state);
-            state.last_host = Some(("server".into(), 22, "me".into()));
+            folder_host(&mut state);
             state.handle(Cmd::FilesList { request: 7, path: "/old".into() });
             assert!(matches!(wire.try_recv(), Ok(Out::Files(Ask::List { request: 7, .. }))));
             let connection = state.upload_connection().unwrap();
@@ -7854,7 +7922,7 @@ mod tests {
     fn a_folder_chosen_before_the_picker_cannot_follow_a_redial() {
         let mut state = state();
         let _wire = chat_link(&mut state);
-        state.last_host = Some(("server".into(), 22, "me".into()));
+        folder_host(&mut state);
         let folder = "/chosen".to_string();
         let picked_on = state.upload_connection().unwrap();
         let link = state.link.clone().unwrap();
@@ -7884,12 +7952,13 @@ mod tests {
     fn folder_uploads_require_the_same_open_connection_through_preparation() {
         let mut state = state();
         let mut wire = chat_link(&mut state);
-        state.last_host = Some(("server".into(), 22, "me".into()));
+        folder_host(&mut state);
+        let connection = state.upload_connection().unwrap();
         let send = |state: &mut State, id| {
             state.published.lock().unwrap().uploads.insert(id, Default::default());
             state.handle(Cmd::UploadTo {
                 id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into(),
-                connection: state.upload_connection().unwrap(),
+                connection: connection.clone(),
             });
             let upload = upload_now(state, id);
             assert!(upload.done && !upload.error.is_empty());
@@ -7914,6 +7983,37 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_file_never_crosses_an_identity_change() {
+        for draft in [false, true] {
+            for change in ["pin", "disconnect", "forgotten", "jump", "cancelled"] {
+                let mut state = state();
+                state.ssh = Some(quic_params());
+                let id = 42;
+                state.handle(Cmd::UploadFor(id));
+                match change {
+                    "pin" => state.ssh.as_mut().unwrap().known_host = Some("new".into()),
+                    "disconnect" => {
+                        state.handle(Cmd::Disconnect);
+                        state.ssh = Some(quic_params());
+                    }
+                    "forgotten" => {
+                        state.handle(Cmd::ForgetHostKey);
+                        state.ssh = Some(quic_params());
+                    }
+                    "jump" => state.handle(Cmd::ForgetJumpHostKey),
+                    _ => state.handle(Cmd::CancelUpload(id)),
+                }
+                let mut wire = chat_link(&mut state);
+                state.published.lock().unwrap().uploads.insert(id, Default::default());
+                state.handle(Cmd::Upload { id, name: "notes".into(), path: "/phone".into(), draft });
+                assert!(wire.try_recv().is_err(), "{change}");
+                assert!(upload_now(&state, id).done);
+                assert!(state.upload_hosts.is_empty() && state.upload_dials.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn losing_the_upload_reply_warns_once_without_guessing_a_path() {
         use crate::ssh::Out;
         for (sent, total, draft, warn) in [(9, 10, true, false), (10, 10, true, true),
@@ -7924,6 +8024,7 @@ mod tests {
             state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
             state.ssh = Some(quic_params());
             let id = 42;
+            state.handle(Cmd::UploadFor(id));
             state.handle(Cmd::Upload { id, name: "photo".into(), path: "/phone".into(), draft });
             assert!(matches!(wire.try_recv(), Ok(Out::Upload { .. })));
             let dial = state.upload_dials[&id];
@@ -7945,6 +8046,7 @@ mod tests {
         state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
         let begin = |state: &mut State, id| {
             state.ssh = Some(quic_params());
+            state.handle(Cmd::UploadFor(id));
             state.handle(Cmd::Upload { id, name: "photo".into(), path: "/phone".into(), draft: true });
         };
         let landed = |state: &mut State, id| {
@@ -8009,6 +8111,7 @@ mod tests {
             state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
             state.ssh = Some(quic_params());
             let id = 1;
+            state.handle(Cmd::UploadFor(id));
             state.handle(Cmd::Upload { id, name: "a".into(), path: "/phone".into(), draft: true });
             assert!(matches!(wire.try_recv(), Ok(Out::Upload { .. })));
             let dial = state.upload_dials[&id];
@@ -8055,6 +8158,7 @@ mod tests {
             state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
             state.ssh = Some(quic_params());
             let id = 1;
+            state.handle(Cmd::UploadFor(id));
             state.handle(Cmd::Upload { id, name: "photo".into(), path: "/phone".into(), draft: true });
             assert!(matches!(wire.try_recv(), Ok(Out::Upload { draft: true, .. })));
             let dial = state.upload_dials[&id];

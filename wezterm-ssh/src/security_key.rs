@@ -20,6 +20,8 @@ pub use thinkterm_security_key::{
 /// What a security key is asked to sign for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityKeyUse {
+    /// The catalog record chosen for this connection, including a jump.
+    pub saved_host_id: Option<String>,
     /// The host signed in to, as the session's configuration names it.
     pub host: String,
     /// The key file's name.
@@ -274,6 +276,7 @@ impl crate::sessioninner::SessionInner {
             .or_else(|| self.config.get("hostname"))
             .cloned()
             .unwrap_or_default();
+        let saved_host_id = self.config.get(crate::SAVED_HOST_ID).cloned();
         let upstream = self.identity_agent().map(PathBuf::from);
         let kept_upstream = upstream.clone();
         let tx = self.tx_event.clone();
@@ -285,6 +288,7 @@ impl crate::sessioninner::SessionInner {
             Mutex::default();
         let signer = move |key: &AgentKey, data: &[u8]| -> Result<Vec<u8>, KeyError> {
             let about = SecurityKeyUse {
+                saved_host_id: saved_host_id.clone(),
                 host: host.clone(),
                 key: key
                     .path

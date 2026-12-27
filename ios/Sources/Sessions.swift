@@ -48,6 +48,12 @@ final class Sessions: ObservableObject {
         for behind in store.reachedThrough(saved.id) { existing(behind.id)?.applyJumpHostEdit() }
     }
 
+    func replacedHostKey(_ host: Host, previous: Host, store: HostStore) {
+        retireHostKey(host: previous.hostname, port: UInt16(clamping: previous.port), user: previous.user)
+        existing(host.id)?.stopForHostKeyChange(host)
+        for behind in store.reachedThrough(host.id) { existing(behind.id)?.stopForHostKeyChange(behind) }
+    }
+
     func close(_ id: UUID) {
         models.removeValue(forKey: id)?.shutdown()
     }
