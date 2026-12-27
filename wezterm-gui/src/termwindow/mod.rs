@@ -1506,6 +1506,32 @@ pub(crate) enum TabWheelSurface {
     PaneStack(PaneStackId),
 }
 
+// A GUI window can switch between several mux windows. Only look in the
+// others for scroll positions we couldn't account for in the current one.
+fn prune_pane_nav_scroll(
+    offsets: &mut HashMap<PaneStackId, f32>,
+    targets: &mut HashMap<PaneStackId, f32>,
+    current: &HashSet<PaneStackId>,
+    other_stacks: impl Iterator<Item = PaneStackId>,
+) {
+    let mut missing: HashSet<_> = offsets
+        .keys()
+        .chain(targets.keys())
+        .copied()
+        .filter(|id| !current.contains(id))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    for id in other_stacks {
+        if missing.remove(&id) && missing.is_empty() {
+            return;
+        }
+    }
+    offsets.retain(|id, _| !missing.contains(id));
+    targets.retain(|id, _| !missing.contains(id));
+}
+
 #[derive(Clone, Debug)]
 struct FileDragState {
     payload: FileDragPayload,
@@ -3520,8 +3546,8 @@ pub struct TermWindow {
     chrome_motion: chrome_motion::ChromeMotion,
     docking_actions: Option<Box<render::pane::DockingActions>>,
     main_window_glass: bool,
-    pane_nav_tab_scroll_offsets: HashMap<PaneId, f32>,
-    pane_nav_tab_scroll_targets: HashMap<PaneId, f32>,
+    pane_nav_tab_scroll_offsets: HashMap<PaneStackId, f32>,
+    pane_nav_tab_scroll_targets: HashMap<PaneStackId, f32>,
     collapsed_pane_layouts: CollapsedPanes,
     tab_wheel_surface_lock: Option<(TabWheelSurface, Instant)>,
     tab_wheel_direction_lock: Option<(TabWheelSurface, i16, Instant)>,
@@ -14142,8 +14168,7 @@ impl TermWindow {
         }
     }
 
-    /// Keep collapse and scroll positions for every stack still in this
-    /// window, including hidden tabs and panes behind a zoomed pane.
+    /// Collapse belongs to this mux window. Scroll follows a live stack.
     fn prune_pane_stack_state(&mut self) {
         if self.collapsed_pane_layouts.is_empty()
             && self.pane_nav_tab_scroll_offsets.is_empty()
@@ -14152,23 +14177,31 @@ impl TermWindow {
             return;
         }
         let mux = Mux::get();
-        let Some(tabs) = mux
-            .get_window(self.mux_window_id)
-            .map(|window| window.iter().cloned().collect::<Vec<_>>())
-        else {
+        let stack_ids = |id| {
+            let tabs = mux.get_window(id)?.iter().cloned().collect::<Vec<_>>();
+            Some(
+                tabs.into_iter()
+                    .flat_map(|tab| tab.iter_panes_ignoring_zoom())
+                    .map(|pos| pos.pane_stack_id),
+            )
+        };
+        let window_id = self.mux_window_id;
+        let Some(stacks) = stack_ids(window_id) else {
             return;
         };
-        let live: HashSet<_> = tabs
-            .iter()
-            .flat_map(|tab| tab.iter_panes_ignoring_zoom())
-            .map(|pos| pos.pane_stack_id)
-            .collect();
+        let current: HashSet<_> = stacks.collect();
         self.collapsed_pane_layouts
-            .retain(|stack_id, _| live.contains(stack_id));
-        self.pane_nav_tab_scroll_offsets
-            .retain(|id, _| live.contains(id));
-        self.pane_nav_tab_scroll_targets
-            .retain(|id, _| live.contains(id));
+            .retain(|id, _| current.contains(id));
+        prune_pane_nav_scroll(
+            &mut self.pane_nav_tab_scroll_offsets,
+            &mut self.pane_nav_tab_scroll_targets,
+            &current,
+            mux.iter_windows()
+                .into_iter()
+                .filter(|id| *id != window_id)
+                .filter_map(stack_ids)
+                .flatten(),
+        );
     }
 
     fn do_open_link_at_mouse_cursor(&self, pane: &Arc<dyn Pane>) {
@@ -14977,6 +15010,21 @@ fn content_view_output_repaint(
     } else {
         ContentViewOutputRepaint::Defer { due: next_allowed }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pane_nav_scroll_survives_removals_in_other_windows() {
+    let mut offsets = HashMap::from([(1, 25.0), (2, 45.0), (3, 60.0)]);
+    let mut targets = HashMap::from([(1, 50.0), (2, 90.0), (4, 120.0)]);
+    prune_pane_nav_scroll(
+        &mut offsets,
+        &mut targets,
+        &HashSet::from([2]),
+        std::iter::once(1),
+    );
+    assert_eq!(offsets, HashMap::from([(1, 25.0), (2, 45.0)]));
+    assert_eq!(targets, HashMap::from([(1, 50.0), (2, 90.0)]));
 }
 
 #[cfg(test)]

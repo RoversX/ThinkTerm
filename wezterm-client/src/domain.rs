@@ -1248,7 +1248,7 @@ pub struct ClientInner {
     /// stack ids live in different id spaces; translating (rather than
     /// adopting) avoids collisions with locally-created stacks while keeping
     /// each remote stack's local id stable across resyncs.
-    remote_to_local_stack: Mutex<HashMap<usize, usize>>,
+    remote_to_local_stack: Mutex<StackIds>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
     /// When we last advised the server of a focus change. Used to discard
     /// stale PaneFocused echoes that would otherwise yank the active tab
@@ -1377,6 +1377,13 @@ impl ClientInner {
             .unwrap()
             .retain(|_remote_pane_id, local_pane_id| mux.get_pane(*local_pane_id).is_some());
 
+        let track_stacks = !self
+            .remote_to_local_stack
+            .lock()
+            .unwrap()
+            .by_remote
+            .is_empty();
+        let mut live_stacks = HashSet::new();
         self.remote_to_local_tab
             .lock()
             .unwrap()
@@ -1385,6 +1392,16 @@ impl ClientInner {
                     Some(tab) => {
                         for pane in tab.iter_all_panes() {
                             if pane.domain_id() == self.local_domain_id {
+                                // The wire has no id for a surviving single-pane
+                                // stack. Take every live leaf, including unzoomed
+                                // siblings, from the local tree instead.
+                                if track_stacks {
+                                    live_stacks.extend(
+                                        tab.iter_panes_ignoring_zoom()
+                                            .into_iter()
+                                            .map(|pos| pos.pane_stack_id),
+                                    );
+                                }
                                 return true;
                             }
                         }
@@ -1399,6 +1416,13 @@ impl ClientInner {
                     None => false,
                 },
             );
+
+        if track_stacks {
+            self.remote_to_local_stack
+                .lock()
+                .unwrap()
+                .retain_live(&live_stacks);
+        }
 
         self.remote_to_local_window
             .lock()
@@ -1586,11 +1610,24 @@ impl ClientInner {
             }
             PaneNode::Stack(entry) => {
                 if let Some(remote_id) = entry.pane_stack_id {
-                    let mut map = self.remote_to_local_stack.lock().unwrap();
-                    let local_id = *map
-                        .entry(remote_id)
-                        .or_insert_with(mux::tab::alloc_pane_stack_id);
-                    entry.pane_stack_id = Some(local_id);
+                    let id = local_stack_id(&self.remote_to_local_stack, remote_id, || {
+                        // A single pane was a Leaf on the wire. Its first
+                        // Stack can already be on screen under a local id.
+                        let tab_id = self.remote_to_local_tab_id(entry.panes.first()?.tab_id)?;
+                        let tab = Mux::get().get_tab(tab_id)?;
+                        let server = self.client.remote_server_id();
+                        tab.iter_panes_ignoring_zoom().into_iter().find_map(|pos| {
+                            let pane = pos.pane.downcast_ref::<ClientPane>()?;
+                            (pane.domain_id() == self.local_domain_id
+                                && pane.belongs_to_remote_server(server.as_deref())
+                                && entry
+                                    .panes
+                                    .iter()
+                                    .any(|p| p.pane_id == pane.remote_pane_id()))
+                            .then_some(pos.pane_stack_id)
+                        })
+                    });
+                    entry.pane_stack_id = Some(id);
                 }
             }
             PaneNode::Leaf(_) | PaneNode::Empty => {}
@@ -2142,7 +2179,7 @@ impl ClientInner {
             reported_viewports: Mutex::new(ReportedViewports::default()),
             frontend_recovery_intents: Mutex::new(HashMap::new()),
             frontend_claim_locks: Mutex::new(HashMap::new()),
-            remote_to_local_stack: Mutex::new(HashMap::new()),
+            remote_to_local_stack: Mutex::default(),
             focused_remote_pane_id: Mutex::new(None),
             focus_advised_at: Mutex::new(None),
             mutations_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -2220,6 +2257,46 @@ fn place_listed_tab(
     if let Some(mut window) = mux.get_window_mut(window_id) {
         place_in_listed_order(&mut window, placed.entry(window_id).or_insert(0), tab_id);
     }
+}
+
+#[derive(Default)]
+struct StackIds {
+    by_remote: HashMap<usize, usize>,
+    locals: HashSet<usize>,
+}
+
+impl StackIds {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn retain_live(&mut self, live: &HashSet<usize>) {
+        self.by_remote.retain(|_, local| live.contains(local));
+        self.locals.retain(|local| live.contains(local));
+    }
+}
+
+/// Bind a newly named stack to its existing leaf once. Never give a
+/// second remote stack the same local id, even when a pane moved.
+fn local_stack_id(
+    ids: &Mutex<StackIds>,
+    remote: usize,
+    previous: impl FnOnce() -> Option<usize>,
+) -> usize {
+    if let Some(id) = ids.lock().unwrap().by_remote.get(&remote) {
+        return *id;
+    }
+    // Looking up the previous pane takes mux and tab locks.
+    let previous = previous();
+    let mut ids = ids.lock().unwrap();
+    let StackIds { by_remote, locals } = &mut *ids;
+    *by_remote.entry(remote).or_insert_with(|| {
+        let id = previous
+            .filter(|id| !locals.contains(id))
+            .unwrap_or_else(mux::tab::alloc_pane_stack_id);
+        locals.insert(id);
+        id
+    })
 }
 
 /// The panes the server lists under each remote tab. A tab whose tree is
@@ -7838,6 +7915,37 @@ mod reattach_viewport_tests {
             cache.tabs[&7].accepted.as_ref().unwrap().viewport,
             grid(100)
         );
+    }
+
+    #[test]
+    fn first_named_stack_preserves_the_leaf_and_does_not_alias_another_stack() {
+        use super::local_stack_id;
+        let ids = Default::default();
+        let leaf = mux::tab::alloc_pane_stack_id();
+        assert_eq!(local_stack_id(&ids, 42, || Some(leaf)), leaf);
+        assert_eq!(local_stack_id(&ids, 42, || panic!("already mapped")), leaf);
+        let split = local_stack_id(&ids, 43, || Some(leaf));
+        assert_ne!(split, leaf);
+        assert_eq!(local_stack_id(&ids, 43, || None), split);
+        assert_ne!(local_stack_id(&ids, 44, || None), leaf);
+    }
+
+    #[test]
+    fn stack_id_lookup_releases_dead_stacks_and_keeps_single_panes() {
+        use super::local_stack_id;
+        let ids = Default::default();
+        let leaf = local_stack_id(&ids, 1, || None);
+        let live = HashSet::from([leaf]);
+        for remote in 2..258 {
+            assert_ne!(local_stack_id(&ids, remote, || Some(leaf)), leaf);
+            let mut ids = ids.lock().unwrap();
+            ids.retain_live(&live);
+            assert_eq!(ids.by_remote.len(), 1);
+            assert_eq!(ids.locals, live);
+        }
+        assert_eq!(local_stack_id(&ids, 1, || panic!("still live")), leaf);
+        ids.lock().unwrap().retain_live(&HashSet::new());
+        assert_eq!(local_stack_id(&ids, 300, || Some(leaf)), leaf);
     }
 
     #[test]

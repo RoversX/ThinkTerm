@@ -1041,14 +1041,7 @@ impl super::TermWindow {
             let pane_y = top_bar_height + border.top.get() as f32 + pos.top as f32 * cell_height
                 - self.pane_nav_lift(&pos);
             if x >= pane_x && x < pane_x + pane_width && y >= pane_y && y < pane_y + nav_height {
-                // The zoomed branch of iter_panes fills pane_stack_id with
-                // the pane's own id, not the real stack id; resolve through
-                // the mux like the ui-item branch above so the wheel
-                // scrolls the stack actually under the pointer.
-                let stack_id = Mux::get()
-                    .pane_stack_id(pos.pane.pane_id())
-                    .unwrap_or(pos.pane_stack_id);
-                return Some(TabWheelSurface::PaneStack(stack_id));
+                return Some(TabWheelSurface::PaneStack(pos.pane_stack_id));
             }
         }
 

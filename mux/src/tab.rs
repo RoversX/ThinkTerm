@@ -158,7 +158,21 @@ impl PaneStack {
     /// `along_bottom`: whether the stack runs along the tree's bottom edge,
     /// where a frontend may let its panes take the room under the tree.
     fn resize(&self, size: TerminalSize, along_bottom: bool) -> anyhow::Result<()> {
+        self.resize_except(size, along_bottom, None)
+    }
+
+    fn resize_except(
+        &self,
+        size: TerminalSize,
+        along_bottom: bool,
+        zoomed: Option<PaneId>,
+    ) -> anyhow::Result<()> {
         for pane in &self.panes {
+            // Pruning adjusts the underlying splits. The front end may
+            // have given the zoomed PTY its own chrome-adjusted size.
+            if Some(pane.pane_id()) == zoomed {
+                continue;
+            }
             // Remote mirror panes are sized by the GUI layer, which
             // subtracts per-pane chrome (the pane nav bar) from the cell
             // size; forcing them to the raw cell size here would undo that
@@ -251,6 +265,8 @@ struct TabInner {
     pane: Option<Tree>,
     size: TerminalSize,
     size_before_zoom: TerminalSize,
+    native_viewport: bool,
+    deferred_split_resize: Option<(PaneId, TerminalSize, bool)>,
     active: usize,
     zoomed: Option<Arc<dyn Pane>>,
     title: String,
@@ -1270,6 +1286,14 @@ impl Tab {
         self.inner.lock().resize(size)
     }
 
+    pub(crate) fn resize_for_viewport(&self, viewport: &crate::FrontendViewport) {
+        let mut inner = self.inner.lock();
+        // A native driver supplies PTY sizes separately from the split
+        // frames, even when the size of the tab itself hasn't changed.
+        inner.native_viewport = matches!(viewport, crate::FrontendViewport::Native { .. });
+        inner.resize(viewport.size());
+    }
+
     /// Called when running in the mux server after an individual pane
     /// has been resized.
     /// Because the split manipulation happened on the GUI we "lost"
@@ -1607,6 +1631,8 @@ impl TabInner {
             pane: Some(Tree::new()),
             size: *size,
             size_before_zoom: *size,
+            native_viewport: false,
+            deferred_split_resize: None,
             active: 0,
             zoomed: None,
             title: String::new(),
@@ -1658,8 +1684,7 @@ impl TabInner {
         // server's (possibly stale) snapshot; adopting them would flip a
         // level-2 tab selection that the user changed while this resync
         // was already in flight, with nothing left to switch it back.
-        // Genuinely external focus changes still arrive via PaneFocused,
-        // so preferring the local selection here does not hide them.
+        // A newly focused pane can arrive in the snapshot alone.
         let mut prior_stack_actives: HashMap<PaneStackId, PaneId> = HashMap::new();
         let mut prior_active_stack: Option<PaneStackId> = None;
         if let Some(old) = self.pane.as_ref() {
@@ -1697,10 +1722,8 @@ impl TabInner {
             );
         }
 
-        // A pane the old tree did not have is one the server just made, and
-        // a split there sends no PaneFocused: the new pane has the focus, as
-        // it has there. (While single panes changed stack ids on every
-        // rebuild, no prior stack matched and the wire's choice won anyway.)
+        // A new foreground pane may be in a new split or in a stack
+        // whose id survived the rebuild.
         let wire_active_is_new = active
             .as_ref()
             .is_some_and(|pane| !self.contains_pane(pane.pane_id()));
@@ -1710,15 +1733,15 @@ impl TabInner {
         let mut index = 0;
         loop {
             if let Some(stack) = cursor.leaf_mut() {
-                // Restore the locally-selected pane in stacks that survived
-                // the rebuild (set_active_pane leaves the wire selection in
-                // place when that pane is no longer a member).
-                if let Some(pane_id) = prior_stack_actives.get(&stack.id()) {
-                    stack.set_active_pane(*pane_id);
+                let wire_active_here = active
+                    .as_ref()
+                    .is_some_and(|pane| stack.contains_pane(pane.pane_id()));
+                if wire_active_here {
+                    wire_active_index.get_or_insert(index);
                 }
-                if let Some(active) = &active {
-                    if stack.contains_pane(active.pane_id()) {
-                        wire_active_index.get_or_insert(index);
+                if !(wire_active_here && wire_active_is_new) {
+                    if let Some(pane_id) = prior_stack_actives.get(&stack.id()) {
+                        stack.set_active_pane(*pane_id);
                     }
                 }
                 if prior_active_stack == Some(stack.id()) {
@@ -1743,6 +1766,7 @@ impl TabInner {
         self.recency.tag(self.active);
         self.pane.replace(cursor.tree());
         self.zoomed = zoomed;
+        self.deferred_split_resize = None;
         let retained: Vec<_> = self
             .delegated_panes
             .keys()
@@ -1940,7 +1964,18 @@ impl TabInner {
             // and stay zoomed while this frontend has already unzoomed.
             zoomed.set_zoomed(false);
             self.size = self.size_before_zoom;
-            resize_applied = self.resize(size).to_string();
+            let resized = self.resize(size);
+            resize_applied = resized.to_string();
+            // A real tree resize already sized the underlying splits. On a
+            // no-op, finish just the PTY resize skipped during pruning.
+            if let Some((id, frame, bottom)) = self.deferred_split_resize.take() {
+                if !resized && !self.native_viewport && zoomed.pane_id() == id {
+                    let size = crate::pane::apply_frontend_cell_metrics(id, frame, bottom);
+                    if let Err(err) = zoomed.resize(size) {
+                        log::error!("failed to resize pane after unzoom: {err:#}");
+                    }
+                }
+            }
         } else {
             // We weren't zoomed, but now we want to zoom.
             // Locate the active pane
@@ -1975,17 +2010,18 @@ impl TabInner {
     }
 
     fn contains_pane(&self, pane: PaneId) -> bool {
-        fn contains(tree: &Tree, pane: PaneId) -> bool {
+        self.pane_stack_id(pane).is_some()
+    }
+
+    fn pane_stack_id(&self, pane: PaneId) -> Option<PaneStackId> {
+        fn find(tree: &Tree, pane: PaneId) -> Option<PaneStackId> {
             match tree {
-                Tree::Empty => false,
-                Tree::Node { left, right, .. } => contains(left, pane) || contains(right, pane),
-                Tree::Leaf(stack) => stack.contains_pane(pane),
+                Tree::Empty => None,
+                Tree::Node { left, right, .. } => find(left, pane).or_else(|| find(right, pane)),
+                Tree::Leaf(stack) => stack.contains_pane(pane).then_some(stack.id()),
             }
         }
-        match &self.pane {
-            Some(root) => contains(root, pane),
-            None => false,
-        }
+        find(self.pane.as_ref()?, pane)
     }
 
     /// Walks the pane tree to produce the topologically ordered flattened
@@ -2043,30 +2079,6 @@ impl TabInner {
         }
 
         tabs
-    }
-
-    fn pane_stack_id(&mut self, pane_id: PaneId) -> Option<PaneStackId> {
-        let mut pane_stack_id = None;
-        let mut cursor = self.pane.take().unwrap().cursor();
-
-        loop {
-            if cursor.is_leaf() {
-                let stack = cursor.leaf_mut().unwrap();
-                if stack.contains_pane(pane_id) {
-                    pane_stack_id = Some(stack.id());
-                }
-            }
-
-            match cursor.preorder_next() {
-                Ok(c) if pane_stack_id.is_none() => cursor = c,
-                Ok(c) | Err(c) => {
-                    self.pane.replace(c.tree());
-                    break;
-                }
-            }
-        }
-
-        pane_stack_id
     }
 
     fn pane_split_direction_by_index(&mut self, pane_index: usize) -> Option<SplitDirection> {
@@ -2221,7 +2233,11 @@ impl TabInner {
             if let Some(zoomed) = self.zoomed.as_ref() {
                 let size = self.size;
                 panes.push(PositionedPane {
-                    pane_stack_id: zoomed.pane_id(),
+                    // The header's scroll position belongs to the stack,
+                    // including when zoom passes to a newly opened tab.
+                    pane_stack_id: self
+                        .pane_stack_id(zoomed.pane_id())
+                        .unwrap_or(zoomed.pane_id()),
                     index: 0,
                     is_active: true,
                     is_zoomed: true,
@@ -2979,6 +2995,18 @@ impl TabInner {
             .next()
     }
 
+    fn resize_after_removal(&mut self, stack: &PaneStack, frame: TerminalSize, bottom: bool) {
+        let zoomed = self.zoomed.as_ref().map(|p| p.pane_id());
+        if let Some(pane) = &self.zoomed {
+            if !pane.is_remote_mirror() && stack.contains_pane(pane.pane_id()) {
+                self.deferred_split_resize = Some((pane.pane_id(), frame, bottom));
+            }
+        }
+        if let Err(err) = stack.resize_except(frame, bottom, zoomed) {
+            log::error!("failed to resize pane stack after removal: {err:#}");
+        }
+    }
+
     fn remove_pane_if<F>(&mut self, f: F, kill: bool) -> Vec<Arc<dyn Pane>>
     where
         F: Fn(usize, &Arc<dyn Pane>) -> bool,
@@ -3020,6 +3048,7 @@ impl TabInner {
                         {
                             // If we removed the zoomed pane, un-zoom our state!
                             self.zoomed.take();
+                            self.deferred_split_resize = None;
                         }
                         dead_panes.extend(removed);
                     }
@@ -3056,9 +3085,7 @@ impl TabInner {
 
                         let along_bottom = runs_along_bottom(&cursor);
                         if let Some(stack) = cursor.leaf_mut() {
-                            if let Err(err) = stack.resize(size, along_bottom) {
-                                log::error!("failed to resize pane stack after removal: {err:#}");
-                            }
+                            self.resize_after_removal(stack, size, along_bottom);
                         } else {
                             self.apply_pane_size(size, &mut cursor);
                         }
@@ -3066,9 +3093,7 @@ impl TabInner {
                         // Apply our revised size to the tty
                         let along_bottom = runs_along_bottom(&cursor);
                         if let Some(stack) = cursor.leaf_mut() {
-                            if let Err(err) = stack.resize(pane_size, along_bottom) {
-                                log::error!("failed to resize pane stack after removal: {err:#}");
-                            }
+                            self.resize_after_removal(stack, pane_size, along_bottom);
                         }
                     }
 
@@ -5580,6 +5605,21 @@ mod test {
     }
 
     #[test]
+    fn zoomed_pane_tabs_keep_the_same_stack_id_when_focus_changes() {
+        let _mux = install_mux();
+        let size = test_size();
+        let tab = Tab::new(&size);
+        tab.assign_pane(&FakePane::new(1, size));
+        let stack = tab.iter_panes()[0].pane_stack_id;
+        tab.set_zoomed(true);
+        tab.add_pane_to_stack(1, FakePane::new(2, size)).unwrap();
+        assert_eq!(tab.iter_panes()[0].pane_stack_id, stack);
+        tab.activate_pane_in_stack(1).unwrap();
+        assert_eq!(tab.iter_panes()[0].pane_stack_id, stack);
+        assert_eq!(tab.pane_stack_id(2), Some(stack));
+    }
+
+    #[test]
     fn pane_stack_add_switch_and_remove() {
         let _mux = install_mux();
         let size = test_size();
@@ -6551,6 +6591,28 @@ mod test {
             |entry| FakePane::new(entry.pane_id, entry.size),
         );
         assert_eq!(active_pane(&tab), Some(302));
+    }
+
+    #[test]
+    fn sync_with_pane_tree_follows_a_new_foreground_pane_in_the_same_stack() {
+        let size = test_size();
+        for zoomed in [false, true] {
+            let tab = Tab::new(&size);
+            let make_pane = |entry: PaneEntry| FakePane::new(entry.pane_id, entry.size);
+            tab.sync_with_pane_tree(size, PaneNode::Leaf(pane_entry(1, size, true)), make_pane);
+            let id = tab.pane_stack_id(1).unwrap();
+            let mut new = pane_entry(2, size, true);
+            new.is_zoomed_pane = zoomed;
+            let root = PaneNode::Stack(PaneStackEntry {
+                active: 1,
+                panes: vec![pane_entry(1, size, false), new],
+                pane_stack_id: Some(id),
+            });
+            tab.sync_with_pane_tree(size, root, make_pane);
+            assert_eq!(tab.pane_stack_id(2), Some(id));
+            assert_eq!(tab.get_active_pane().unwrap().pane_id(), 2);
+            assert!(tab.pane_stack_tabs(1)[1].is_active);
+        }
     }
 
     #[test]

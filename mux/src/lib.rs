@@ -2443,7 +2443,7 @@ impl Mux {
         let result = (|| {
             let size = viewport.size();
             self.frontend_geometry_step("resizing the tab root")?;
-            tab.resize(size);
+            tab.resize_for_viewport(viewport);
 
             if let FrontendViewport::Native { panes, .. } = viewport {
                 for pane_viewport in panes {
