@@ -64,6 +64,12 @@ fn is_false(b: &bool) -> bool {
 /// The most of a table cell kept, in characters.
 const CELL_KEPT: usize = 400;
 
+/// The most that the addresses of a text's links take together. Each run of
+/// a link's text has the whole address, so one long link cut into many runs
+/// would take thousands of times what it was written in. Past this, a
+/// link's words stay and it leads nowhere.
+const ADDRESSES_MOST: usize = 1 << 20;
+
 #[derive(Default)]
 struct Style {
     bold: u32,
@@ -106,7 +112,8 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
         });
     }
 
-    let push = |spans: &mut Vec<Span>, style: &Style, text: &str, code: bool| {
+    let mut addresses = 0;
+    let mut push = |spans: &mut Vec<Span>, style: &Style, text: &str, code: bool| {
         if text.is_empty() {
             return;
         }
@@ -116,7 +123,7 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
             italic: style.italic > 0,
             code,
             strike: style.strike > 0,
-            link: style.link.last().cloned(),
+            link: style.link.last().filter(|link| addresses + link.len() <= ADDRESSES_MOST).cloned(),
         };
         match spans.last_mut() {
             Some(last)
@@ -129,7 +136,10 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
             {
                 last.text.push_str(text)
             }
-            _ => spans.push(span),
+            _ => {
+                addresses += span.link.as_ref().map_or(0, String::len);
+                spans.push(span)
+            }
         }
     };
 
@@ -366,6 +376,19 @@ mod tests {
         assert!(spans.iter().any(|s| s.bold && s.text == "bold"));
         assert!(spans.iter().any(|s| s.code && s.text == "code"));
         assert!(spans.iter().any(|s| s.link.as_deref() == Some("https://x.y")));
+    }
+
+    /// Each run of a link's text has its address; a long one in many runs
+    /// takes only so much.
+    #[test]
+    fn the_addresses_of_links_take_only_so_much() {
+        let address = format!("http://{}", "x".repeat(32 << 10));
+        let got = blocks(&format!("[{}]({address})", "*a*b".repeat(8 << 10)));
+        let Block::Para { spans } = &got[0] else { panic!("no paragraph") };
+        assert_eq!(plain(spans), "ab".repeat(8 << 10));
+        assert!(spans[0].link.as_ref() == Some(&address));
+        let taken: usize = spans.iter().filter_map(|span| span.link.as_ref()).map(String::len).sum();
+        assert!(taken <= ADDRESSES_MOST, "{taken}");
     }
 
     #[test]
