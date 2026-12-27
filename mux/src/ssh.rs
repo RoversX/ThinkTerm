@@ -680,14 +680,14 @@ fn format_host_verification_for_terminal(failed: &HostVerificationFailed) -> Vec
     };
     let recognized =
         failed.review.is_some() && HOST_KEY_NOTICE.get().is_some_and(|notice| notice(failed));
-    let reason = if recognized {
+    let context = if recognized {
         "This fingerprint matches another saved host. Check which system is running."
     } else {
-        "This could be a man-in-the-middle attack, a reinstallation,\r\n\
-         or a different operating system at the same address."
+        "A reinstall or a different operating system can also change the key."
     };
     let mut message = format!(
-        "Connection to {target} stopped before authentication.\r\n{reason}\r\n\r\n\
+        "Connection to {target} stopped before authentication.\r\n\
+         WARNING: Possible man-in-the-middle attack.\r\n{context}\r\n\r\n\
          Received fingerprint:\r\n{}\r\n",
         failed.key
     );

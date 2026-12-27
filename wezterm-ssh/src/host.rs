@@ -87,7 +87,7 @@ fn identity_allows(config: &crate::ConfigMap, seen: Option<&str>) -> bool {
 /// let the interrupted connection proceed. A desktop may offer to review
 /// the fingerprint for a later connection to this particular saved host.
 #[derive(Clone, thiserror::Error)]
-#[error("SSH host key changed. Connection stopped before authentication.")]
+#[error("SSH host key changed. Possible man-in-the-middle attack. Connection stopped before authentication.")]
 pub struct HostVerificationFailed {
     pub remote_address: String,
     pub key: String,

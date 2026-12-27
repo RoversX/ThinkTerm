@@ -86,13 +86,14 @@ internal fun HostKeyReviewDialog(
             ) {
                 Text(review.source.display, style = MaterialTheme.typography.titleMedium)
                 Text(review.source.hostname + ":" + review.source.port)
+                if (review.received != null) {
+                    Text(tr("hostkey.stopped"), color = MaterialTheme.colorScheme.error)
+                }
                 if (current && other != null) {
                     Text(tr("hostkey.match"), style = MaterialTheme.typography.labelLarge)
                     Text(other.display, style = MaterialTheme.typography.titleMedium)
                     Text(hostLine(store, other))
                     Text(tr("hostkey.usematch"))
-                } else if (review.received != null) {
-                    Text(tr("hostkey.stopped"), color = MaterialTheme.colorScheme.error)
                 }
                 review.source.knownHost?.let {
                     Text(tr("hostkey.previous"), style = MaterialTheme.typography.labelLarge)

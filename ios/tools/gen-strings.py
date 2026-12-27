@@ -380,11 +380,11 @@ EXTRA = {
         "Keine Verbindung zu %@",
     ],
     "hostkey.stopped": [
-        "Sign-in stopped. Someone may be intercepting this connection.",
-        "已停止登录，连接可能被拦截。",
-        "ログインを停止しました。通信が傍受されている可能性があります。",
-        "Connexion interrompue. Quelqu’un pourrait intercepter la connexion.",
-        "Anmeldung gestoppt. Die Verbindung könnte abgefangen werden.",
+        "Sign-in stopped. Possible man-in-the-middle attack. Verify the full fingerprint on the host.",
+        "已停止登录。可能存在中间人攻击，请在目标主机上核对完整指纹。",
+        "ログインを停止しました。中間者攻撃の可能性があります。接続先の端末で指紋全体を照合してください。",
+        "Connexion interrompue. Attaque de l’homme du milieu possible. Vérifiez toute l’empreinte sur l’hôte.",
+        "Anmeldung gestoppt. Ein Man-in-the-Middle-Angriff ist möglich. Prüfen Sie den vollständigen Fingerabdruck am Zielgerät.",
     ],
     "hostkey.jump": [
         "Jump host key",

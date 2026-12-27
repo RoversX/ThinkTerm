@@ -108,10 +108,12 @@ fn words(shown: &Shown) -> (String, String, String) {
     };
     let (title, detail) = match &shown.stage {
         Stage::HostChanged(review) => {
-            let detail = match &review.other {
-                Some((_, label)) => tr_with("ssh-host-key-recognized", &[("name", label.clone())]),
-                None => crate::i18n::tr("ssh-host-key-warning"),
-            };
+            // A match is a hint, never proof that the selected host is safe.
+            let mut detail = crate::i18n::tr("ssh-host-key-warning");
+            if let Some((_, label)) = &review.other {
+                detail.push(' ');
+                detail.push_str(&tr_with("ssh-host-key-recognized", &[("name", label.clone())]));
+            }
             return (
                 crate::i18n::tr("ssh-host-key-changed"),
                 detail,
@@ -1207,8 +1209,12 @@ mod tests {
             fingerprint: format!("SHA256:{}", "A".repeat(43)),
             other: None,
         };
+        crate::i18n::install();
         let buttons = |r| {
-            choice_rows(&shown(Stage::HostChanged(Box::new(r))), 0, 1)
+            let card = shown(Stage::HostChanged(Box::new(r)));
+            let (_, detail, _) = words(&card);
+            assert!(detail.starts_with(&crate::i18n::tr("ssh-host-key-warning")));
+            choice_rows(&card, 0, 1)
                 .into_iter()
                 .flatten()
                 .map(|(action, _, _)| action)

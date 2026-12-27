@@ -43,7 +43,7 @@ struct HostKeyReviewView: View {
                             Label(review.source.display, systemImage: review.jump ? "arrow.triangle.branch" : "server.rack")
                             Text(verbatim: "\(review.source.hostname):\(review.source.port)")
                                 .foregroundStyle(.secondary)
-                            if review.received != nil && other == nil {
+                            if review.received != nil {
                                 Label(tr("hostkey.stopped"), systemImage: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
                                     .fixedSize(horizontal: false, vertical: true)
