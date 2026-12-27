@@ -647,12 +647,16 @@ mod tests {
             let (stderr, mut err) = filedescriptor::socketpair().unwrap();
             out.write_all(b"missing\n").unwrap();
             err.write_all(b"ignored").unwrap();
-            if stalled == "oversize" {
-                out.write_all(&[0; 16 * 1024]).unwrap();
-            }
-            if stalled != "stdout" {
-                drop(out);
-            }
+            // The payload can exceed the socket buffer before read_answer
+            // starts draining it. Let the reader and writer make progress together.
+            let writer = if stalled == "oversize" {
+                Some(std::thread::spawn(move || out.write_all(&[0; 16 * 1024])))
+            } else {
+                if stalled != "stdout" {
+                    drop(out);
+                }
+                None
+            };
             if stalled != "stderr" {
                 drop(err);
             }
@@ -661,6 +665,9 @@ mod tests {
             } else {
                 read_answer(stdin, stdout, stderr, soon(), ready(()))
             };
+            if let Some(writer) = writer {
+                writer.join().unwrap().unwrap();
+            }
             assert_eq!(
                 reply.as_deref(),
                 (stalled == "none").then_some("missing\n"),
