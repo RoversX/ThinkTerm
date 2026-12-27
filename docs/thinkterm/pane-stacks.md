@@ -7,6 +7,9 @@ These shortcuts apply to the native desktop client:
 | Ctrl+Alt+PageUp | Previous pane in the focused stack |
 | Ctrl+Alt+PageDown | Next pane in the focused stack |
 
+For a background job in the same local pane, use
+[`thinkterm cli spawn --stack`](../cli/cli/spawn.md#background-pane-tabs).
+
 Cycling follows the second-level tab bar's order and wraps at either end.
 It stays within the focused stack when the tab also contains splits, preserves
 zoom, and does nothing for a stack with one pane. Ctrl+PageUp/PageDown still

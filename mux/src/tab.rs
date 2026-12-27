@@ -78,6 +78,14 @@ pub struct PaneStackTab {
     pub is_active: bool,
 }
 
+/// Whether adding a pane selects it. A background spawn leaves both the
+/// stack's selected tab and the window's focused split alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackFocus {
+    Activate,
+    Preserve,
+}
+
 impl PaneStack {
     fn new(pane: Arc<dyn Pane>) -> Self {
         Self::from_panes(vec![pane], 0)
@@ -1508,7 +1516,18 @@ impl Tab {
         base_pane_id: PaneId,
         pane: Arc<dyn Pane>,
     ) -> anyhow::Result<usize> {
-        self.inner.lock().add_pane_to_stack(base_pane_id, pane)
+        self.add_pane_to_stack_with_focus(base_pane_id, pane, StackFocus::Activate)
+    }
+
+    pub(crate) fn add_pane_to_stack_with_focus(
+        &self,
+        base_pane_id: PaneId,
+        pane: Arc<dyn Pane>,
+        focus: StackFocus,
+    ) -> anyhow::Result<usize> {
+        self.inner
+            .lock()
+            .add_pane_to_stack(base_pane_id, pane, focus)
     }
 
     /// Move an existing pane out of its current stack and into the stack
@@ -3359,6 +3378,7 @@ impl TabInner {
         &mut self,
         base_pane_id: PaneId,
         pane: Arc<dyn Pane>,
+        focus: StackFocus,
     ) -> anyhow::Result<usize> {
         let prior = self.get_active_pane();
         let mut cursor = self.pane.take().unwrap().cursor();
@@ -3369,10 +3389,18 @@ impl TabInner {
             if cursor.is_leaf() {
                 let stack = cursor.leaf_mut().unwrap();
                 if stack.contains_pane(base_pane_id) {
-                    if let Some(base) = stack.active_pane() {
-                        pane.resize(base.summary_without_waiting().terminal_size())?;
+                    if let Some(base) = stack.active_pane().filter(|_| !pane.is_remote_mirror()) {
+                        if let Err(err) =
+                            pane.resize(base.summary_without_waiting().terminal_size())
+                        {
+                            self.pane.replace(cursor.tree());
+                            return Err(err);
+                        }
                     }
-                    stack.push_and_activate(Arc::clone(&pane));
+                    match focus {
+                        StackFocus::Activate => stack.push_and_activate(Arc::clone(&pane)),
+                        StackFocus::Preserve => stack.panes.push(Arc::clone(&pane)),
+                    }
                     found = true;
                 }
                 if !found {
@@ -3391,6 +3419,13 @@ impl TabInner {
 
         if !found {
             anyhow::bail!("pane {} not found in tab", base_pane_id);
+        }
+
+        if focus == StackFocus::Preserve {
+            // Notify mirrors of the layout change without sending a focus
+            // event or transferring a different split's zoom.
+            Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+            return Ok(pane_index);
         }
 
         self.active = pane_index;
@@ -4575,6 +4610,13 @@ mod test {
         assert_eq!(dimensions.viewport_rows, pane_size.rows);
         assert_eq!(tab.iter_panes()[0].width, tab_size.cols);
         assert_eq!(tab.iter_panes()[0].height, tab_size.rows);
+
+        tab.add_pane_to_stack_with_focus(1, FakePane::new(2, tab_size), StackFocus::Preserve)
+            .unwrap();
+        tab.remove_pane(2).unwrap();
+        tab.toggle_zoom();
+        assert_eq!(pane.get_dimensions().cols, pane_size.cols);
+        assert_eq!(pane.get_dimensions().viewport_rows, pane_size.rows);
     }
 
     #[test]
@@ -5617,6 +5659,146 @@ mod test {
         tab.activate_pane_in_stack(1).unwrap();
         assert_eq!(tab.iter_panes()[0].pane_stack_id, stack);
         assert_eq!(tab.pane_stack_id(2), Some(stack));
+    }
+
+    #[test]
+    fn background_stack_spawn_keeps_the_selected_tab_and_zoom() {
+        let _mux = install_mux();
+        let size = test_size();
+        let tab = Tab::new(&size);
+        tab.assign_pane(&FakePane::new(1, size));
+        tab.add_pane_to_stack(1, FakePane::new(2, size)).unwrap();
+        tab.set_zoomed(true);
+        // A command still running in the hidden first tab opens a third.
+        tab.add_pane_to_stack_with_focus(1, FakePane::new(3, size), StackFocus::Preserve)
+            .unwrap();
+        let tabs = tab.pane_stack_tabs(1);
+        assert_eq!(
+            tabs.iter()
+                .map(|t| (t.pane_id, t.is_active))
+                .collect::<Vec<_>>(),
+            [(1, false), (2, true), (3, false)]
+        );
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 2);
+        assert_eq!(tab.get_zoomed_pane().unwrap().pane_id(), 2);
+        tab.remove_pane(3).unwrap();
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 2);
+        assert_eq!(tab.get_zoomed_pane().unwrap().pane_id(), 2);
+    }
+
+    #[test]
+    fn background_exit_preserves_the_zoomed_pty_in_a_split() {
+        let _mux = install_mux();
+        let size = test_size();
+        let tab = Tab::new(&size);
+        let visible = FakePane::new(1, size);
+        tab.assign_pane(&visible);
+        let split = tab.compute_split_size(0, SplitRequest::default()).unwrap();
+        tab.split_and_insert(0, SplitRequest::default(), FakePane::new(2, split.second))
+            .unwrap();
+        tab.set_active_idx(0);
+        tab.set_zoomed(true);
+        let zoomed = TerminalSize {
+            rows: size.rows - 1,
+            ..size
+        };
+        assert_ne!(zoomed.cols, split.first.cols);
+        visible.resize(zoomed).unwrap();
+        tab.add_pane_to_stack_with_focus(1, FakePane::new(3, size), StackFocus::Preserve)
+            .unwrap();
+        tab.remove_pane(3).unwrap();
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 1);
+        assert_eq!(tab.get_zoomed_pane().unwrap().pane_id(), 1);
+        assert_eq!(visible.get_dimensions().cols, zoomed.cols);
+        assert_eq!(visible.get_dimensions().viewport_rows, zoomed.rows);
+
+        // No root resize follows an unzoom on an unchanged window.
+        tab.set_zoomed(false);
+        assert_eq!(visible.get_dimensions().cols, split.first.cols);
+        assert_eq!(visible.get_dimensions().viewport_rows, split.first.rows);
+
+        // The neighboring split can disappear while the same PTY is zoomed.
+        tab.set_zoomed(true);
+        visible.resize(zoomed).unwrap();
+        tab.add_pane_to_stack_with_focus(1, FakePane::new(4, size), StackFocus::Preserve)
+            .unwrap();
+        tab.remove_pane(4).unwrap();
+        tab.remove_pane(2).unwrap();
+        assert_eq!(visible.get_dimensions().viewport_rows, zoomed.rows);
+        tab.set_zoomed(false);
+        assert_eq!(visible.get_dimensions().cols, size.cols);
+        assert_eq!(visible.get_dimensions().viewport_rows, size.rows);
+    }
+
+    #[test]
+    fn unzoom_after_pruning_respects_an_early_native_viewport() {
+        let _mux = install_mux();
+        let size = test_size();
+        let (tab, first, _) = split_tab_for_viewport(size);
+        tab.set_active_idx(0);
+        tab.set_zoomed(true);
+        tab.add_pane_to_stack_with_focus(1, FakePane::new(3, size), StackFocus::Preserve)
+            .unwrap();
+        tab.remove_pane(3).unwrap();
+
+        // A GUI can send its font-adjusted PTY size before SetPaneZoomed.
+        let frame = positioned_frame(&tab.iter_panes_ignoring_zoom()[0], size.dpi);
+        let pty = TerminalSize {
+            cols: frame.cols / 2,
+            rows: frame.rows - 1,
+            ..frame
+        };
+        Mux::get()
+            .apply_frontend_viewport(
+                tab.tab_id(),
+                &FrontendViewport::Native {
+                    size,
+                    panes: vec![FrontendPaneViewport {
+                        pane_id: first.pane_id(),
+                        size: pty,
+                        frame,
+                    }],
+                },
+            )
+            .unwrap();
+        tab.set_zoomed(false);
+        assert_eq!(first.get_dimensions().cols, pty.cols);
+        assert_eq!(first.get_dimensions().viewport_rows, pty.rows);
+    }
+
+    #[test]
+    fn background_stack_spawn_does_not_take_another_splits_focus() {
+        let _mux = install_mux();
+        let size = test_size();
+        let tab = Tab::new(&size);
+        tab.assign_pane(&FakePane::new(1, size));
+        let split = tab.compute_split_size(0, SplitRequest::default()).unwrap();
+        tab.split_and_insert(0, SplitRequest::default(), FakePane::new(2, split.second))
+            .unwrap();
+        tab.set_active_idx(0);
+        for (id, zoomed) in [(3, false), (4, true)] {
+            tab.set_zoomed(zoomed);
+            let before = tab.inner.lock().recency.count;
+            let pane = FakePane::new(id, size);
+            let index = tab
+                .add_pane_to_stack_with_focus(2, Arc::clone(&pane), StackFocus::Preserve)
+                .unwrap();
+            assert_eq!(index, 1);
+            assert_eq!(tab.inner.lock().recency.count, before);
+            assert_eq!(tab.get_active_idx(), 0);
+            assert_eq!(tab.get_active_pane().unwrap().pane_id(), 1);
+            assert_eq!(
+                tab.get_zoomed_pane().map(|p| p.pane_id()),
+                zoomed.then_some(1)
+            );
+            assert_eq!(tab.pane_stack_id(id), tab.pane_stack_id(2));
+            assert!(tab.pane_stack_tabs(2)[0].is_active);
+            assert_eq!(pane.get_dimensions().cols, split.second.cols);
+        }
+        tab.set_zoomed(false);
+        assert_eq!(tab.iter_panes().len(), 2);
+        assert_eq!(tab.pane_stack_tabs(2).len(), 3);
+        assert_eq!(tab.iter_panes()[1].pane.pane_id(), 2);
     }
 
     #[test]
@@ -6726,7 +6908,7 @@ mod test {
         assert!(is_send_and_sync::<Tab>());
     }
 
-    /// Detachable domain double whose only job is to count detach calls.
+    /// Detachable domain double that yields before returning a new pane.
     /// domain_id 1 matches what FakePane reports.
     struct FakeDetachableDomain {
         detach_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -6756,11 +6938,18 @@ mod test {
 
         async fn spawn_pane(
             &self,
-            _size: TerminalSize,
+            size: TerminalSize,
             _command: Option<portable_pty::CommandBuilder>,
             _command_dir: Option<String>,
         ) -> anyhow::Result<Arc<dyn Pane>> {
-            unimplemented!()
+            smol::future::yield_now().await;
+            let pane = FakePane::new(crate::pane::alloc_pane_id(), size);
+            Mux::get().add_pane(&pane)?;
+            Ok(pane)
+        }
+
+        fn supports_local_stack_spawn(&self) -> bool {
+            true
         }
 
         fn detachable(&self) -> bool {
@@ -6788,6 +6977,37 @@ mod test {
         fn state(&self) -> crate::domain::DomainState {
             crate::domain::DomainState::Attached
         }
+    }
+
+    #[test]
+    fn stack_spawn_discards_a_late_reply_after_tab_removal() {
+        let _guard = install_mux();
+        let mux = Mux::get();
+        let domain: Arc<dyn crate::domain::Domain> = Arc::new(FakeDetachableDomain {
+            detach_count: Default::default(),
+        });
+        mux.add_domain(&domain);
+        let size = test_size();
+        let tab = Arc::new(Tab::new(&size));
+        let base = FakePane::new(crate::pane::alloc_pane_id(), size);
+        tab.assign_pane(&base);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        let window = mux.new_empty_window(None, None);
+        mux.add_tab_to_window(&tab, *window).unwrap();
+
+        let mut spawn = std::pin::pin!(mux.spawn_pane_in_stack_with_focus(
+            base.pane_id(),
+            config::keyassignment::SpawnTabDomain::CurrentPaneDomain,
+            None,
+            None,
+            size,
+            StackFocus::Preserve,
+        ));
+        assert!(smol::block_on(smol::future::poll_once(spawn.as_mut())).is_none());
+        mux.remove_tab(tab.tab_id()).unwrap();
+        assert!(smol::block_on(spawn).is_err());
+        assert!(mux.iter_panes().is_empty());
+        assert_eq!(tab.iter_all_panes().len(), 1);
     }
 
     /// A window no domain created belongs to the domain of the first pane

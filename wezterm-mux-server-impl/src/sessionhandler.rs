@@ -8,7 +8,7 @@ use mux::command_spec::CommandSpecExt;
 use mux::domain::SplitSource;
 use mux::pane::{CachePolicy, Pane, PaneId};
 use mux::renderable::{RenderableDimensions, StableCursorPosition};
-use mux::tab::TabId;
+use mux::tab::{StackFocus, TabId};
 use mux::{
     ClientRegistrationId, FrontendAccessMode as MuxFrontendAccessMode,
     FrontendAccessState as MuxFrontendAccessState, FrontendPaneViewport, FrontendViewport,
@@ -1671,6 +1671,7 @@ fn requires_existing_frontend_access(pdu: &Pdu) -> bool {
             | Pdu::OpenFromStart(_)
             | Pdu::SplitPane(_)
             | Pdu::SpawnPaneInStack(_)
+            | Pdu::SpawnBackgroundPaneInStack(_)
             | Pdu::SpawnPage(_)
             | Pdu::ChangePage(_)
             | Pdu::ActivatePaneInStack(_)
@@ -2157,6 +2158,22 @@ impl SessionHandler {
                 address: service.name().to_string(),
             },
         ))
+    }
+
+    fn schedule_spawn_pane_in_stack(
+        &self,
+        request: StackSpawn,
+        respond: impl FnOnce(anyhow::Result<Pdu>) + Send + 'static,
+    ) {
+        let client_id = self.client_id.clone();
+        let registration = self.client_registration;
+        spawn_into_main_thread(async move {
+            promise::spawn::spawn(async move {
+                respond(spawn_pane_in_stack(request, client_id, registration).await)
+            })
+            .detach();
+        })
+        .detach();
     }
 
     pub fn process_one(&mut self, decoded: DecodedPdu) {
@@ -2918,10 +2935,17 @@ impl SessionHandler {
             }
 
             Pdu::SpawnPaneInStack(request) => {
-                spawn_into_main_thread(async move {
-                    schedule_spawn_pane_in_stack(request, send_response);
-                })
-                .detach();
+                self.schedule_spawn_pane_in_stack(StackSpawn::Foreground(request), send_response);
+            }
+
+            Pdu::SpawnBackgroundPaneInStack(request) => {
+                if self.direct_client_pid().is_none() {
+                    send_response(Err(anyhow!(
+                        "spawn --stack requires a direct local connection"
+                    )));
+                    return;
+                }
+                self.schedule_spawn_pane_in_stack(StackSpawn::Background(request), send_response);
             }
 
             Pdu::SpawnPage(request) => {
@@ -4321,14 +4345,6 @@ where
     promise::spawn::spawn(async move { send_response(split_pane(split).await) }).detach();
 }
 
-fn schedule_spawn_pane_in_stack<SND>(request: SpawnPaneInStack, send_response: SND)
-where
-    SND: Fn(anyhow::Result<Pdu>) + 'static,
-{
-    promise::spawn::spawn(async move { send_response(spawn_pane_in_stack(request).await) })
-        .detach();
-}
-
 fn schedule_move_pane_to_stack<SND>(request: MovePaneToStack, send_response: SND)
 where
     SND: Fn(anyhow::Result<Pdu>) + 'static,
@@ -4362,10 +4378,39 @@ where
     .detach();
 }
 
-async fn spawn_pane_in_stack(request: SpawnPaneInStack) -> anyhow::Result<Pdu> {
+enum StackSpawn {
+    Foreground(SpawnPaneInStack),
+    Background(SpawnBackgroundPaneInStack),
+}
+
+async fn spawn_pane_in_stack(
+    request: StackSpawn,
+    client_id: Option<Arc<ClientId>>,
+    registration: Option<ClientRegistrationId>,
+) -> anyhow::Result<Pdu> {
     let mux = Mux::get();
     // No identity: `spawn_pane_in_stack` reads none, and a guard held across
     // the await would leak the identity to unrelated main-thread work.
+
+    let (request, focus) = match request {
+        StackSpawn::Foreground(request) => (request, StackFocus::Activate),
+        StackSpawn::Background(request) => {
+            // Reconnection may have delivered this request to a replacement
+            // mux that has already reused the pane id.
+            if request.server_id.is_empty() || request.server_id != mux.runtime_server_id() {
+                anyhow::bail!("spawn --stack target belongs to another mux");
+            }
+            (
+                SpawnPaneInStack {
+                    pane_id: request.pane_id,
+                    domain: SpawnTabDomain::CurrentPaneDomain,
+                    command: request.command,
+                    command_dir: request.command_dir,
+                },
+                StackFocus::Preserve,
+            )
+        }
+    };
 
     let (_pane_domain_id, window_id, tab_id) = mux
         .resolve_pane_id(request.pane_id)
@@ -4385,13 +4430,16 @@ async fn spawn_pane_in_stack(request: SpawnPaneInStack) -> anyhow::Result<Pdu> {
         dpi: dims.dpi,
     };
 
+    // Both the connection and the Handoff owner may have changed since receipt.
+    require_registered_frontend_access(&mux, client_id.as_ref(), registration)?;
     let pane = mux
-        .spawn_pane_in_stack(
+        .spawn_pane_in_stack_with_focus(
             request.pane_id,
             request.domain,
             request.command.map(|c| c.into_command_builder()),
             request.command_dir,
             size,
+            focus,
         )
         .await?;
 
@@ -5413,6 +5461,21 @@ mod tests {
         });
 
         assert!(!requires_existing_frontend_access(&request));
+    }
+
+    #[test]
+    fn background_stack_spawn_requires_access_and_is_not_terminal_input() {
+        let request = Pdu::SpawnBackgroundPaneInStack(codec::SpawnBackgroundPaneInStack {
+            server_id: "server-a".into(),
+            pane_id: 7,
+            command: None,
+            command_dir: None,
+        });
+        assert!(requires_existing_frontend_access(&request));
+        assert!(!super::share_peer_may_send(&request));
+        assert!(!super::web_peer_may_send(&request));
+        assert!(!request.is_user_input());
+        assert!(!request.is_terminal_interaction());
     }
 
     #[test]

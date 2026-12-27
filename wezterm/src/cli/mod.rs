@@ -281,7 +281,7 @@ Outputs the pane-id for the newly created pane on success"
     #[command(
         name = "spawn",
         trailing_var_arg = true,
-        about = "Spawn a command into a new window or tab
+        about = "Spawn a command in a new tab, window, or background pane tab (--stack)
 Outputs the pane-id for the newly created pane on success"
     )]
     SpawnCommand(spawn_command::SpawnCommand),
@@ -477,7 +477,7 @@ async fn window_client_at(socket_path: std::path::PathBuf) -> Option<Client> {
     Some(client)
 }
 
-async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()> {
+async fn run_cli_async(opts: &crate::Opt, mut cli: CliCommand) -> anyhow::Result<()> {
     if let Some(class) = &cli.class {
         let _ = WINDOW_CLASS.set(class.clone());
     }
@@ -555,18 +555,35 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         CliSubCommand::Thread(_) | CliSubCommand::Project(_) | CliSubCommand::Space(_) => {
             Some(crate::init_config(opts)?)
         }
-        CliSubCommand::SpawnCommand(cmd) if cmd.puts_in_thread() => Some(crate::init_config(opts)?),
+        CliSubCommand::SpawnCommand(cmd) if cmd.puts_in_thread() || cmd.stack => {
+            Some(crate::init_config(opts)?)
+        }
         _ => None,
     };
-    let client = Client::new_default_unix_domain(
-        initial,
-        &mut ui,
-        no_auto_start,
-        prefer_mux,
-        cli.class
-            .as_deref()
-            .unwrap_or(wezterm_gui_subcommands::DEFAULT_WINDOW_CLASS),
-    )
+    let class = cli
+        .class
+        .as_deref()
+        .unwrap_or(wezterm_gui_subcommands::DEFAULT_WINDOW_CLASS);
+    let mut stack_origin = None;
+    let client = match &mut cli.sub {
+        CliSubCommand::SpawnCommand(cmd) if cmd.stack => {
+            stack_origin = cmd.require_stack_target(
+                std::env::var("WEZTERM_PANE").ok().as_deref(),
+                std::env::var("THINKTERM_MUX_SERVER_ID").ok(),
+            )?;
+            // Pane ids belong to one running mux. Neither start a server
+            // nor fall back from a stale GUI socket to a different mux.
+            let (domain, _) = Client::resolve_default_unix_domain(prefer_mux, class)
+                .context(ServerUnreachable)?;
+            if domain.proxy_command.is_some() {
+                return Err(
+                    UsageError("spawn --stack requires a direct local connection".into()).into(),
+                );
+            }
+            Client::new_unix_domain(None, &domain, initial, &mut ui, true)
+        }
+        _ => Client::new_default_unix_domain(initial, &mut ui, no_auto_start, prefer_mux, class),
+    }
     .context(ServerUnreachable)?;
 
     // Every ordinary RPC is deferred behind the client registration barrier
@@ -576,10 +593,14 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
     // discards this client and registers its own raw connection with
     // `is_proxy: true`.
     if !matches!(cli.sub, CliSubCommand::Proxy(_)) {
-        client
+        let hello = client
             .verify_version_compat(&ui)
             .await
             .context(ServerUnreachable)?;
+        spawn_command::SpawnCommand::verify_stack_origin(
+            stack_origin.as_deref(),
+            &hello.server_id,
+        )?;
     }
 
     match cli.sub {

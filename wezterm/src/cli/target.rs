@@ -141,13 +141,32 @@ async fn find(client: &Client, name: &str) -> anyhow::Result<PaneId> {
         return Err(UsageError("--pane needs a name or an id".to_string()).into());
     }
     let panes = candidates(client).await?;
-    // A name the caller's own thread holds once means that pane.
-    let here = std::env::var("WEZTERM_PANE")
-        .ok()
-        .and_then(|pane| pane.parse::<PaneId>().ok())
-        .and_then(|pane_id| panes.iter().find(|pane| pane.pane_id == pane_id))
-        .map(|pane| pane.workspace.clone());
-    choose(&panes, name, here.as_deref()).map_err(|why| NoSuchTarget(why).into())
+    let here = caller_workspace(
+        &panes,
+        std::env::var("WEZTERM_PANE").ok().as_deref(),
+        std::env::var("THINKTERM_MUX_SERVER_ID").ok().as_deref(),
+        client.remote_server_id().as_deref(),
+    );
+    choose(&panes, name, here).map_err(|why| NoSuchTarget(why).into())
+}
+
+// A replacement mux can reuse the caller's pane id in another workspace.
+// Without a match, only a name that stands on its own can select a pane.
+fn caller_workspace<'a>(
+    panes: &'a [Candidate],
+    current: Option<&str>,
+    origin: Option<&str>,
+    server: Option<&str>,
+) -> Option<&'a str> {
+    let origin = origin?;
+    if origin.is_empty() || Some(origin) != server {
+        return None;
+    }
+    let id = current?.parse::<PaneId>().ok()?;
+    panes
+        .iter()
+        .find(|p| p.pane_id == id)
+        .map(|p| p.workspace.as_str())
 }
 
 /// Every pane, with its label and its thread.
@@ -336,6 +355,30 @@ mod tests {
             thread: thread.map(|thread| ("project".to_string(), thread.to_string())),
             machine: None,
         }
+    }
+
+    #[test]
+    fn a_reused_caller_id_cannot_disambiguate_a_name() {
+        let panes = [
+            pane(7, Some("shell"), "one", None),
+            pane(8, Some("build"), "one", None),
+            pane(9, Some("build"), "two", None),
+        ];
+        let here = |origin, server| caller_workspace(&panes, Some("7"), origin, server);
+        for hint in [
+            here(Some("old"), Some("new")),
+            here(None, Some("new")),
+            here(None, None),
+            here(Some(""), Some("")),
+        ] {
+            assert!(choose(&panes, "build", hint).is_err());
+            assert_eq!(choose(&panes, "shell", hint), Ok(7));
+            assert_eq!(choose(&panes, "9", hint), Ok(9));
+        }
+        assert_eq!(
+            choose(&panes, "build", here(Some("new"), Some("new"))),
+            Ok(8)
+        );
     }
 
     /// Pane `pane_id` here, `there` on `machine`.

@@ -109,6 +109,7 @@ fn subject(pdu: &Pdu) -> Vec<(Subject, Use)> {
                 (Domain(req.domain.clone(), Some(req.pane_id)), Act),
             ]
         }
+        Pdu::SpawnBackgroundPaneInStack(req) => vec![(Pane(req.pane_id), Act)],
         // A page is of the domain the pane it is opened by is of.
         Pdu::SpawnPage(req) => {
             let current = SpawnTabDomain::CurrentPaneDomain;
@@ -195,6 +196,9 @@ fn gate_with_policy(mux: &Mux, policy: &Policy, pdu: &Pdu) -> anyhow::Result<()>
     );
     for (subject, what) in subjects {
         if let Some(domain) = foreign_domain_in(mux, policy, &subject) {
+            if matches!(pdu, Pdu::SpawnBackgroundPaneInStack(_)) {
+                anyhow::bail!("spawn --stack requires a local terminal on this machine");
+            }
             let machine = (policy.machine)(domain);
             allows(reach, what, &machine).map_err(anyhow::Error::msg)?;
             // What would be dropped without a word, typed into a terminal
@@ -418,6 +422,31 @@ mod tests {
             assert!(gate_with_policy(&mux, &test_policy(|| Reach::Read), &spawn).is_err());
             assert!(gate_with_policy(&mux, &test_policy(|| Reach::Type), &spawn).is_ok());
         }
+    }
+
+    #[test]
+    fn background_stack_spawn_stays_local_even_with_write_access() {
+        let mux = Mux::new(None);
+        let pane: std::sync::Arc<dyn mux::pane::Pane> = std::sync::Arc::new(
+            mux::pagepane::PagePane::new(7, 1, Default::default(), Default::default()),
+        );
+        mux.add_pane(&pane).unwrap();
+        let request = Pdu::SpawnBackgroundPaneInStack(codec::SpawnBackgroundPaneInStack {
+            server_id: mux.runtime_server_id().to_owned(),
+            pane_id: 7,
+            command: None,
+            command_dir: None,
+        });
+        for policy in [
+            test_policy(|| Reach::Off),
+            test_policy(|| Reach::Read),
+            test_policy(|| Reach::Type),
+        ] {
+            assert!(gate_with_policy(&mux, &policy, &request).is_err());
+        }
+        let mut local = test_policy(|| Reach::Off);
+        local.foreign = |_| false;
+        assert!(gate_with_policy(&mux, &local, &request).is_ok());
     }
 
     #[test]

@@ -4078,6 +4078,11 @@ impl Client {
     rpc!(spawn_v2, SpawnV2, SpawnResponse);
     rpc!(split_pane, SplitPane, SpawnResponse);
     rpc!(spawn_pane_in_stack, SpawnPaneInStack, SpawnResponse);
+    rpc!(
+        spawn_background_pane_in_stack,
+        SpawnBackgroundPaneInStack,
+        SpawnResponse
+    );
     rpc!(spawn_page, SpawnPage, SpawnPageResponse);
     rpc!(open_from_start, OpenFromStart, UnitResponse);
     rpc!(change_page, ChangePage, UnitResponse);

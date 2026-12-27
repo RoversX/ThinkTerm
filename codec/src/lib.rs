@@ -1088,7 +1088,10 @@ pdu! {
     ReadPaneFileResponse: 152,
     GetQuicCreds: 153,
     GetQuicCredsResponse: 154,
-    CheckScriptRelay: 155,
+    // Retire automatic close (155, 156) and the unbound background spawn
+    // (157). An older server must not execute a request without checking its id.
+    SpawnBackgroundPaneInStack: 158,
+    CheckScriptRelay: 159,
 }
 
 /// An optional, side-effect-free check made by `thinkterm run`. A
@@ -1572,6 +1575,18 @@ pub struct SpawnPaneInStack {
     pub command: Option<CommandSpec>,
     pub command_dir: Option<String>,
     pub domain: thinkterm_proto::SpawnTabDomain,
+}
+
+/// Append a terminal to a local stack without changing selection or zoom.
+/// A separate request lets an older server refuse it instead of activating
+/// the pane. The response is the usual SpawnResponse.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct SpawnBackgroundPaneInStack {
+    /// The mux runtime that allocated `pane_id`, even across a reconnect.
+    pub server_id: String,
+    pub pane_id: PaneId,
+    pub command: Option<CommandSpec>,
+    pub command_dir: Option<String>,
 }
 
 /// Make `pane_id` the visible pane of the stack that contains it.
@@ -3798,6 +3813,12 @@ mod test {
                 command_dir: None,
                 domain: SpawnTabDomain::DomainName("dom".to_string()),
             }),
+            Pdu::SpawnBackgroundPaneInStack(SpawnBackgroundPaneInStack {
+                server_id: "server-a".into(),
+                pane_id: 4,
+                command: Some(spec),
+                command_dir: Some("/tmp".to_string()),
+            }),
         ];
 
         for pdu in pdus {
@@ -4663,6 +4684,25 @@ mod test {
             },
             Pdu::decode(encoded.as_slice()).unwrap()
         );
+    }
+
+    #[test]
+    fn script_relay_probe_has_its_own_wire_id() {
+        let probe = Pdu::CheckScriptRelay(CheckScriptRelay {});
+        let mut encoded = Vec::new();
+        probe.encode(&mut encoded, 42).unwrap();
+        assert_eq!(decode_raw(encoded.as_slice()).unwrap().ident, 159);
+        assert_eq!(Pdu::decode(encoded.as_slice()).unwrap().pdu, probe);
+    }
+
+    #[test]
+    fn retired_close_and_unbound_spawn_messages_are_rejected() {
+        for ident in [155, 156, 157] {
+            let mut encoded = Vec::new();
+            encode_raw(ident, 42, &[], false, &mut encoded).unwrap();
+            let decoded = Pdu::decode(encoded.as_slice()).unwrap();
+            assert_eq!(decoded.pdu, Pdu::Invalid { ident });
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use mux::connui::{ConnectionUI, ConnectionUIParams};
 use mux::domain::{alloc_domain_id, Domain, DomainId, DomainState, SplitSource};
 use mux::pane::{Pane, PaneId};
 use mux::ssh::{SshConnectionConfig, StoredPasswords};
-use mux::tab::{SplitRequest, Tab, TabId};
+use mux::tab::{SplitRequest, StackFocus, Tab, TabId};
 use mux::window::{Window, WindowId};
 use mux::{Mux, MuxNotification};
 use portable_pty::CommandBuilder;
@@ -2036,6 +2036,18 @@ impl ClientInner {
         self.remote_frontend_gate().obscures_terminal()
     }
 
+    /// Connection readiness and Handoff ownership, independent of any tab's viewport.
+    fn remote_frontend_refusal(&self) -> Option<String> {
+        let gate = self.remote_frontend_gate();
+        if gate.obscures_terminal() {
+            return Some(match gate.overlay_message() {
+                Some((title, _)) => title,
+                None => "the terminal is not available here".to_string(),
+            });
+        }
+        None
+    }
+
     /// Why input for remote tab `remote_tab_id` would not reach the server
     /// from here now, or None if it may get there: what keeps a
     /// `ClientPane` from passing it on (its gate), and what
@@ -2043,14 +2055,8 @@ impl ClientInner {
     /// For input sent from where nothing shows why it went nowhere: a CLI,
     /// or a client of this process's own mux server.
     pub fn remote_tab_input_refusal(&self, remote_tab_id: TabId) -> Option<String> {
-        // The pane's gate holds input back for every server, this machine's
-        // own session host too.
-        let gate = self.remote_frontend_gate();
-        if gate.obscures_terminal() {
-            return Some(match gate.overlay_message() {
-                Some((title, _)) => title,
-                None => "the terminal is not available here".to_string(),
-            });
+        if let Some(why) = self.remote_frontend_refusal() {
+            return Some(why);
         }
         if self.client.is_local_session_host() {
             return None;
@@ -6578,6 +6584,7 @@ impl ClientDomain {
         &self,
         base_pane_id: PaneId,
         what: InPane,
+        focus: StackFocus,
     ) -> anyhow::Result<Arc<dyn Pane>> {
         let inner = self
             .inner()
@@ -6592,21 +6599,59 @@ impl ClientDomain {
             .downcast_ref::<ClientPane>()
             .ok_or_else(|| anyhow!("pane_id {} is not a ClientPane", base_pane_id))?;
 
-        if !inner.prepare_remote_tab_input(pane.remote_tab_id()).await? {
+        if focus == StackFocus::Preserve {
+            // A background job must never claim another device's viewport.
+            if inner.client.unix_socket_path().is_none() {
+                bail!("spawn --stack requires a direct local connection");
+            }
+            if !pane.belongs_to_client(&inner)
+                || !pane.belongs_to_remote_server(inner.client.remote_server_id().as_deref())
+            {
+                bail!("pane belongs to a stale client connection");
+            }
+            // The server sizes the new pane from the base, even in a tab
+            // for which this client has never published a viewport.
+            if let Some(why) = inner.remote_frontend_refusal() {
+                bail!("{why}");
+            }
+        } else if !inner.prepare_remote_tab_input(pane.remote_tab_id()).await? {
             bail!("terminal is being operated on another device");
         }
 
         let (result, page) = match what {
             InPane::Command(command, command_dir) => {
-                let spawned = inner
-                    .client
-                    .spawn_pane_in_stack(codec::SpawnPaneInStack {
-                        pane_id: pane.remote_pane_id,
-                        command: self.command_spec_for(command.as_ref()),
-                        command_dir,
-                        domain: SpawnTabDomain::CurrentPaneDomain,
-                    })
-                    .await?;
+                let command = self.command_spec_for(command.as_ref());
+                let pane_id = pane.remote_pane_id;
+                let spawned = match focus {
+                    StackFocus::Activate => {
+                        inner
+                            .client
+                            .spawn_pane_in_stack(codec::SpawnPaneInStack {
+                                pane_id,
+                                command,
+                                command_dir,
+                                domain: SpawnTabDomain::CurrentPaneDomain,
+                            })
+                            .await?
+                    }
+                    StackFocus::Preserve => {
+                        // A queued request can outlive the connection. Bind it
+                        // to the server that created this mirror's pane id.
+                        let server_id = pane
+                            .created_remote_server_id()
+                            .filter(|id| !id.is_empty())
+                            .context("cannot identify the pane's mux for spawn --stack")?;
+                        inner
+                            .client
+                            .spawn_background_pane_in_stack(codec::SpawnBackgroundPaneInStack {
+                                server_id: server_id.to_owned(),
+                                pane_id,
+                                command,
+                                command_dir,
+                            })
+                            .await?
+                    }
+                };
                 (spawned, None)
             }
             InPane::Page(page) => {
@@ -6754,6 +6799,10 @@ impl ClientDomain {
 
 #[async_trait(?Send)]
 impl Domain for ClientDomain {
+    fn supports_local_stack_spawn(&self) -> bool {
+        matches!(&self.config, ClientDomainConfig::Unix(unix) if unix.proxy_command.is_none())
+    }
+
     fn domain_id(&self) -> DomainId {
         self.local_domain_id
     }
@@ -6786,8 +6835,9 @@ impl Domain for ClientDomain {
         _size: TerminalSize,
         command: Option<CommandBuilder>,
         command_dir: Option<String>,
+        focus: StackFocus,
     ) -> anyhow::Result<Arc<dyn Pane>> {
-        self.spawn_in_stack(base_pane_id, InPane::Command(command, command_dir))
+        self.spawn_in_stack(base_pane_id, InPane::Command(command, command_dir), focus)
             .await
     }
 
@@ -6799,7 +6849,8 @@ impl Domain for ClientDomain {
         _size: TerminalSize,
         page: thinkterm_proto::PageSpec,
     ) -> anyhow::Result<Arc<dyn Pane>> {
-        self.spawn_in_stack(base_pane_id, InPane::Page(page)).await
+        self.spawn_in_stack(base_pane_id, InPane::Page(page), StackFocus::Activate)
+            .await
     }
 
     /// The pane of a page is the server's to make: there is none of it

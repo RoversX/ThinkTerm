@@ -36,7 +36,14 @@ its `pane` field. They are
 there only as far as the user lets programs reach them in ThinkTerm's Settings ›
 Agents: not at all (the default), to read, or to read and type.
 
-To start work the user should see, put it in a thread: `thinkterm cli spawn
+For a background job beside your current local terminal, use
+`thinkterm cli spawn --stack --label NAME -- PROGRAM`. It appends a pane tab
+without moving focus or zoom. Use the printed pane ID to follow the job,
+or add `--wait` before `--` for its exit status. Use `--pane-id ID` or
+`--pane NAME` to target another local stack. Keep `--stack` separate from
+`--thread` and `--new-window`.
+
+To start work the user should see in the sidebar, put it in a thread: `thinkterm cli spawn
 --thread NAME -- PROGRAM` puts it in the thread of that name in the project of
 the thread you run in (or `--project PROJECT`), making the thread when no
 thread has that name, and the user finds it in the sidebar. When several

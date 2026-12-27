@@ -8,7 +8,7 @@
 use crate::localpane::LocalPane;
 use crate::pagepane::PagePane;
 use crate::pane::{alloc_pane_id, Pane, PaneId};
-use crate::tab::{SplitRequest, Tab, TabId};
+use crate::tab::{SplitRequest, StackFocus, Tab, TabId};
 use crate::window::WindowId;
 use crate::Mux;
 use anyhow::{bail, Context, Error};
@@ -195,8 +195,15 @@ pub trait Domain: Downcast + Send + Sync {
         size: TerminalSize,
         command: Option<CommandBuilder>,
         command_dir: Option<String>,
+        _focus: StackFocus,
     ) -> anyhow::Result<Arc<dyn Pane>> {
         self.spawn_pane(size, command, command_dir).await
+    }
+
+    /// A background CLI spawn carries this machine's command and directory.
+    /// Only a local terminal or its local session server can accept it.
+    fn supports_local_stack_spawn(&self) -> bool {
+        false
     }
 
     /// Move an existing pane into the stack containing `target_pane_id`.
@@ -787,6 +794,10 @@ impl portable_pty::ChildKiller for FailedProcessSpawn {
 
 #[async_trait(?Send)]
 impl Domain for LocalDomain {
+    fn supports_local_stack_spawn(&self) -> bool {
+        self.is_plain_local()
+    }
+
     async fn spawn_pane(
         &self,
         size: TerminalSize,

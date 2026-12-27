@@ -1,7 +1,7 @@
 use crate::client::{ClientId, ClientInfo};
 use crate::pane::{CachePolicy, Pane, PaneId};
 use crate::ssh_agent::AgentProxy;
-use crate::tab::{SplitRequest, Tab, TabId};
+use crate::tab::{SplitRequest, StackFocus, Tab, TabId};
 use crate::window::{Window, WindowId, WindowUiSurfaceId};
 use anyhow::{anyhow, Context, Error};
 use config::keyassignment::SpawnTabDomain;
@@ -3962,6 +3962,26 @@ impl Mux {
         command_dir: Option<String>,
         size: TerminalSize,
     ) -> anyhow::Result<Arc<dyn Pane>> {
+        self.spawn_pane_in_stack_with_focus(
+            pane_id,
+            domain,
+            command,
+            command_dir,
+            size,
+            StackFocus::Activate,
+        )
+        .await
+    }
+
+    pub async fn spawn_pane_in_stack_with_focus(
+        &self,
+        pane_id: PaneId,
+        domain: SpawnTabDomain,
+        command: Option<CommandBuilder>,
+        command_dir: Option<String>,
+        size: TerminalSize,
+        focus: StackFocus,
+    ) -> anyhow::Result<Arc<dyn Pane>> {
         let (pane_domain_id, window_id, tab_id) = self
             .resolve_pane_id(pane_id)
             .ok_or_else(|| anyhow!("pane_id {} invalid", pane_id))?;
@@ -3977,6 +3997,12 @@ impl Mux {
             .resolve_spawn_tab_domain(Some(pane_id), &domain)
             .context("resolve_spawn_tab_domain")?;
 
+        if focus == StackFocus::Preserve
+            && (domain.domain_id() != pane_domain_id || !domain.supports_local_stack_spawn())
+        {
+            anyhow::bail!("spawn --stack requires a local terminal on this machine");
+        }
+
         if domain.state() == DomainState::Detached {
             domain.attach(Some(window_id)).await?;
         }
@@ -3984,11 +4010,17 @@ impl Mux {
         let current_pane = self
             .get_pane(pane_id)
             .ok_or_else(|| anyhow!("pane_id {} is invalid", pane_id))?;
+        if focus == StackFocus::Preserve && current_pane.is_page() {
+            anyhow::bail!("spawn --stack requires a local terminal on this machine");
+        }
         let term_config = current_pane.get_config();
+        // Let the session server read the live directory of a mirrored
+        // terminal. Its last report here may predate a recent cd.
+        let use_server_cwd = focus == StackFocus::Preserve && current_pane.is_remote_mirror();
         let cwd = self.resolve_cwd(
             command_dir,
-            if pane_domain_id == domain.domain_id() {
-                Some(current_pane)
+            if pane_domain_id == domain.domain_id() && !use_server_cwd {
+                Some(Arc::clone(&current_pane))
             } else {
                 None
             },
@@ -3997,7 +4029,7 @@ impl Mux {
         );
 
         let pane = domain
-            .spawn_pane_in_stack(pane_id, size, command, cwd)
+            .spawn_pane_in_stack(pane_id, size, command, cwd, focus)
             .await
             .with_context(|| format!("Spawning pane in domain `{}`", domain.domain_name()))?;
 
@@ -4005,7 +4037,24 @@ impl Mux {
             pane.set_config(config);
         }
 
-        tab.add_pane_to_stack(pane_id, Arc::clone(&pane))?;
+        // A removed tab's Arc still has its pane tree. Only insert into
+        // the live tab, where the insertion also checks stack membership.
+        let target_live = self.get_tab(tab_id).is_some_and(|t| Arc::ptr_eq(&t, &tab))
+            && self
+                .get_pane(pane_id)
+                .is_some_and(|p| Arc::ptr_eq(&p, &current_pane))
+            && self.window_containing_tab(tab_id).is_some();
+        let inserted = if target_live {
+            tab.add_pane_to_stack_with_focus(pane_id, Arc::clone(&pane), focus)
+        } else {
+            Err(anyhow!(
+                "pane {pane_id} or tab {tab_id} closed while spawning"
+            ))
+        };
+        if let Err(err) = inserted {
+            self.remove_pane(pane.pane_id());
+            return Err(err);
+        }
 
         Ok(pane)
     }

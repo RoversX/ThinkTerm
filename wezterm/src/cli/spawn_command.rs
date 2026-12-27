@@ -32,6 +32,14 @@ pub struct SpawnCommand {
     #[arg(long, conflicts_with = "pane_id")]
     pane: Option<String>,
 
+    /// Open a background tab in this pane's stack, preserving focus and
+    /// zoom. Uses --pane, --pane-id or WEZTERM_PANE. Requires an existing
+    /// local terminal. Inherits its directory unless --cwd is given.
+    #[arg(long, conflicts_with_all = &[
+        "thread", "project", "new_window", "window_id", "workspace", "domain_name"
+    ])]
+    pub(super) stack: bool,
+
     #[arg(long)]
     domain_name: Option<String>,
 
@@ -110,6 +118,36 @@ pub struct SpawnCommand {
 }
 
 impl SpawnCommand {
+    /// Don't guess from the last client to type. An unattended command
+    /// could otherwise start in a different window or project.
+    pub(super) fn require_stack_target(
+        &mut self,
+        current: Option<&str>,
+        origin: Option<String>,
+    ) -> anyhow::Result<Option<String>> {
+        if self.pane.is_some() || self.pane_id.is_some() {
+            return Ok(None);
+        }
+        let id = current.and_then(|id| id.parse().ok()).ok_or_else(|| {
+            UsageError("spawn --stack needs --pane or --pane-id outside a ThinkTerm pane".into())
+        })?;
+        let server = origin.filter(|id| !id.is_empty()).ok_or_else(|| {
+            UsageError("cannot identify the current pane's mux, specify --pane or --pane-id".into())
+        })?;
+        self.pane_id = Some(id);
+        Ok(Some(server))
+    }
+
+    pub(super) fn verify_stack_origin(origin: Option<&str>, server: &str) -> anyhow::Result<()> {
+        if origin.is_some_and(|id| id != server) {
+            return Err(UsageError(
+                "the current pane belongs to another mux, specify --pane or --pane-id".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// With `--thread`: the program goes in a thread of the server's.
     pub fn puts_in_thread(&self) -> bool {
         self.thread.is_some()
@@ -121,6 +159,9 @@ impl SpawnCommand {
             Some(text) => crate::cli::set_pane_label::checked_label(text)?,
             None => None,
         };
+        if self.stack {
+            return self.run_in_stack(client, label).await;
+        }
         if self.thread.is_some() {
             return self.run_in_thread(client, config, label).await;
         }
@@ -176,12 +217,7 @@ impl SpawnCommand {
                         SpawnTabDomain::DomainName(name)
                     }),
                 window_id,
-                command: if self.prog.is_empty() {
-                    None
-                } else {
-                    let builder = CommandBuilder::from_argv(self.prog);
-                    Some(CommandSpec::from_command_builder(&builder))
-                },
+                command: program(self.prog, false),
                 command_dir: resolve_relative_cwd(self.cwd)?,
                 size,
                 workspace,
@@ -189,6 +225,33 @@ impl SpawnCommand {
             .await?;
 
         log::debug!("{:?}", spawned);
+        finish(&client, spawned, label, self.wait, self.timeout).await
+    }
+
+    async fn run_in_stack(self, client: Client, label: Option<String>) -> anyhow::Result<()> {
+        let server_id = client
+            .remote_server_id()
+            .filter(|id| !id.is_empty())
+            .context("cannot identify the mux for spawn --stack")?;
+        let pane_id =
+            crate::cli::target::resolve(&client, self.pane_id, self.pane.as_deref()).await?;
+        let panes = client.list_panes().await?;
+        if panes.pane_machines.contains_key(&pane_id) || panes.pane_pages.contains_key(&pane_id) {
+            return Err(UsageError("spawn --stack requires a local terminal".into()).into());
+        }
+        if window_of(panes, |entry| entry.pane_id == pane_id).is_none() {
+            return Err(crate::cli::no_such_pane(pane_id));
+        }
+        let command_dir = resolve_relative_cwd(self.cwd)?;
+        let spawned = client
+            .spawn_background_pane_in_stack(codec::SpawnBackgroundPaneInStack {
+                server_id,
+                pane_id,
+                command: program(self.prog, command_dir.is_some()),
+                command_dir,
+            })
+            .await
+            .map_err(stack_spawn_error)?;
         finish(&client, spawned, label, self.wait, self.timeout).await
     }
 
@@ -382,19 +445,7 @@ impl SpawnCommand {
                 }
             }
         }
-        let command = match (self.prog.is_empty(), command_dir.is_some()) {
-            (true, false) => None,
-            (default_prog, required) => {
-                // The shell, as for `None`, when no program is given.
-                let mut builder = if default_prog {
-                    CommandBuilder::new_default_prog()
-                } else {
-                    CommandBuilder::from_argv(self.prog)
-                };
-                builder.set_require_cwd(required);
-                Some(CommandSpec::from_command_builder(&builder))
-            }
-        };
+        let command = program(self.prog, command_dir.is_some());
         panes
             .spawn_v2(codec::SpawnV2 {
                 domain: self
@@ -422,6 +473,40 @@ impl SpawnCommand {
                 }
             })
     }
+}
+
+fn stack_spawn_error(err: anyhow::Error) -> anyhow::Error {
+    let Some(reply) = err.downcast_ref::<wezterm_client::client::RemoteRpcError>() else {
+        return err;
+    };
+    if reply.reason.contains("invalid PDU Invalid") {
+        return anyhow::anyhow!(
+            "the running ThinkTerm window or session server does not support spawn --stack"
+        );
+    }
+    if let Some(missing) = RequiredCwdUnavailable::from_message(&reply.reason) {
+        return anyhow::anyhow!(
+            "cannot start in {} ({})",
+            quoted(&missing.dir.to_string_lossy()),
+            missing.detail
+        );
+    }
+    err
+}
+
+/// When the directory is required, even a default shell must carry that
+/// instruction to the server so it cannot silently start elsewhere.
+fn program(prog: Vec<OsString>, require_cwd: bool) -> Option<CommandSpec> {
+    if prog.is_empty() && !require_cwd {
+        return None;
+    }
+    let mut builder = if prog.is_empty() {
+        CommandBuilder::new_default_prog()
+    } else {
+        CommandBuilder::from_argv(prog)
+    };
+    builder.set_require_cwd(require_cwd);
+    Some(CommandSpec::from_command_builder(&builder))
 }
 
 /// Whether the directory `dir` opens, as the server requires it to for the
@@ -629,4 +714,101 @@ async fn finish(
         crate::cli::wait::exit_with(code);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{CliCommand, CliSubCommand};
+
+    fn spawn(args: &[&str]) -> Result<SpawnCommand, clap::Error> {
+        let cli = CliCommand::try_parse_from(["cli", "spawn"].iter().chain(args).copied())?;
+        match cli.sub {
+            CliSubCommand::SpawnCommand(cmd) => Ok(cmd),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn stack_spawn_does_not_guess_a_target_from_another_client() {
+        let mut implicit = spawn(&["--stack"]).unwrap();
+        let origin = || Some("first".to_string());
+        assert!(implicit.require_stack_target(None, origin()).is_err());
+        assert!(implicit
+            .require_stack_target(Some("invalid"), origin())
+            .is_err());
+        assert!(implicit.require_stack_target(Some("7"), None).is_err());
+        assert!(implicit
+            .require_stack_target(Some("7"), Some(String::new()))
+            .is_err());
+        let required = implicit.require_stack_target(Some("7"), origin()).unwrap();
+        assert_eq!(implicit.pane_id, Some(7));
+        assert!(SpawnCommand::verify_stack_origin(required.as_deref(), "replacement").is_err());
+        SpawnCommand::verify_stack_origin(required.as_deref(), "first").unwrap();
+
+        let mut named = spawn(&["--stack", "--pane", "build"]).unwrap();
+        assert_eq!(
+            named.require_stack_target(Some("5"), origin()).unwrap(),
+            None
+        );
+        assert_eq!(named.pane_id, None);
+        assert_eq!(named.pane.as_deref(), Some("build"));
+        let mut explicit = spawn(&["--pane-id", "0", "--stack"]).unwrap();
+        assert_eq!(explicit.require_stack_target(None, origin()).unwrap(), None);
+        SpawnCommand::verify_stack_origin(None, "replacement").unwrap();
+        assert_eq!(explicit.pane_id, Some(0));
+    }
+
+    #[test]
+    fn stack_spawn_rejects_competing_destinations() {
+        for args in [
+            &["--thread", "build"][..],
+            &["--thread", "build", "--project", "example"],
+            &["--window-id", "2"],
+            &["--new-window"],
+            &["--new-window", "--workspace", "example"],
+            &["--domain-name", "example"],
+            &["--pane", "build", "--pane-id", "1"],
+        ] {
+            let err = spawn(&[&["--stack"][..], args].concat()).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(!spawn(&["--new-window"]).unwrap().stack);
+    }
+
+    #[test]
+    fn stack_spawn_explains_an_old_servers_refusal() {
+        let err = wezterm_client::client::RemoteRpcError {
+            reason: "Error: invalid PDU Invalid { ident: 158 }".into(),
+        };
+        assert!(stack_spawn_error(err.into())
+            .to_string()
+            .contains("does not support spawn --stack"));
+    }
+
+    #[test]
+    fn stack_spawn_keeps_label_cwd_wait_timeout_and_program_args() {
+        let cmd = spawn(&[
+            "--stack",
+            "--label",
+            "build",
+            "--cwd",
+            "example",
+            "--wait",
+            "--for",
+            "2m",
+            "--",
+            "build",
+            "--release",
+        ])
+        .unwrap();
+        assert!(cmd.stack && cmd.wait);
+        assert_eq!(cmd.label.as_deref(), Some("build"));
+        assert_eq!(cmd.cwd, Some(OsString::from("example")));
+        assert_eq!(cmd.timeout, Some(std::time::Duration::from_secs(120)));
+        assert_eq!(cmd.prog, ["build", "--release"]);
+        assert!(program(cmd.prog, true).unwrap().require_cwd);
+        assert!(program(vec![], true).unwrap().require_cwd);
+        assert!(program(vec![], false).is_none());
+    }
 }

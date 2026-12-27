@@ -35,6 +35,7 @@ $ thinkterm cli spawn -- bash -l
 
 The following options affect the behavior:
 
+* `--stack` - Append a background tab to the target pane's stack. See [Background pane tabs](#background-pane-tabs).
 * `--cwd CWD` - Specifies the current working directory that should be set for the spawned program
 * `--domain-name DOMAIN_NAME` - Spawn into the named multiplexer domain. The default is to spawn into the domain of the current pane.
 * `--new-window` - Spawns the tab into a window of its own.
@@ -52,6 +53,35 @@ made the thread "fix the build" (thread-1795262878025-34ea9001) in the project "
 7
 ```
 
+
+## Background pane tabs
+
+Use `--stack` for a job that belongs beside the terminal you are using.
+It starts immediately and prints the new pane ID. The selected pane tab,
+keyboard focus, zoom and split layout stay in place.
+
+```sh
+thinkterm cli spawn --stack --label tests -- cargo test
+thinkterm cli spawn --stack --pane-id 7 --cwd . --wait -- cargo check
+```
+
+By default the target is the calling pane (`WEZTERM_PANE`). Its
+`THINKTERM_MUX_SERVER_ID` must match the running server. If the server
+restarted or you are outside a ThinkTerm pane, check `thinkterm cli list`
+and supply `--pane-id ID` or `--pane NAME`. When several workspaces use the
+same label, ThinkTerm can prefer a match in the caller's workspace only
+if the server identity matches. Otherwise, use a unique label or an
+explicit pane ID. A thread name alone identifies a pane only while the
+thread has just one.
+
+The target must be an existing local terminal. When a plugin page is
+visible, target the terminal behind it by ID or name. This command never
+starts a server. It cannot be combined with `--thread`, `--project`, `--new-window`,
+`--window-id`, `--workspace` or `--domain-name`. Without a program it opens
+the default shell. The new tab inherits the target's working directory
+when available. An explicit `--cwd` is relative to the caller's directory
+and must be accessible. Use `--wait` to return the program's exit status
+and `--timeout` or `--for` to limit the wait.
 
 ## Threads
 

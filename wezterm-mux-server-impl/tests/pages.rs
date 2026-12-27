@@ -201,6 +201,55 @@ async fn scenario() -> Result<()> {
     let domain = SpawnTabDomain::CurrentPaneDomain;
     let beside = mux.spawn_page_in_stack(terminal.pane_id(), domain, board(), size).await?;
     assert_eq!(beside.domain_id(), terminal.domain_id());
+
+    // The terminal behind a page can start a job without replacing the
+    // page on screen. Exercise the same wire request as cli spawn --stack.
+    let (_, window_id, tab_id) = mux.resolve_pane_id(terminal.pane_id()).context("tab")?;
+    let tab = mux.get_tab(tab_id).context("terminal tab")?;
+    let before = tab.iter_all_panes().len();
+    let background = |pane_id, server_id: &str| {
+        Pdu::SpawnBackgroundPaneInStack(codec::SpawnBackgroundPaneInStack {
+            server_id: server_id.to_owned(),
+            pane_id,
+            command: None,
+            command_dir: None,
+        })
+    };
+    let refused = client
+        .call(background(beside.pane_id(), mux.runtime_server_id()))
+        .await?;
+    assert!(matches!(refused, Pdu::ErrorResponse(_)), "{:?}", refused);
+    assert_eq!(tab.iter_all_panes().len(), before);
+    // A replacement server can have a terminal at exactly the old id.
+    for server_id in ["server-before-restart", ""] {
+        let reply = client
+            .call(background(terminal.pane_id(), server_id))
+            .await?;
+        assert!(
+            matches!(&reply, Pdu::ErrorResponse(err) if err.reason.contains("another mux")),
+            "{:?}",
+            reply
+        );
+        assert_eq!(tab.iter_all_panes().len(), before);
+    }
+    let opened = match client
+        .call(background(terminal.pane_id(), mux.runtime_server_id()))
+        .await?
+    {
+        Pdu::SpawnResponse(reply) => reply,
+        other => bail!("unexpected reply {other:?}"),
+    };
+    assert_eq!((opened.window_id, opened.tab_id), (window_id, tab_id));
+    let job = mux
+        .get_pane(opened.pane_id)
+        .context("background terminal")?;
+    assert_eq!(job.domain_id(), terminal.domain_id());
+    assert_eq!(directory_of(&job).await?, directory);
+    assert_eq!(
+        tab.pane_stack_id(opened.pane_id),
+        tab.pane_stack_id(beside.pane_id())
+    );
+    assert_eq!(tab.get_active_pane().unwrap().pane_id(), beside.pane_id());
     Ok(())
 }
 

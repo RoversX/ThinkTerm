@@ -7,7 +7,7 @@ use mux::connui::ConnectionUI;
 use mux::domain::Domain;
 use mux::pane::PaneId;
 use mux::renderable::{RenderableDimensions, StableCursorPosition};
-use mux::tab::{PaneEntry, PaneNode};
+use mux::tab::{PaneEntry, PaneNode, StackFocus};
 use mux::Mux;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,7 +97,11 @@ fn serve(mut client: UnixStream) -> anyhow::Result<()> {
             Pdu::GetCodecVersion(_) => Pdu::GetCodecVersionResponse(GetCodecVersionResponse {
                 codec_vers: CODEC_VERSION,
                 version_string: config::wezterm_version().into(),
-                server_id: "fixture".into(),
+                server_id: match stage {
+                    Stage::Attaching => "fixture",
+                    _ => "replacement",
+                }
+                .into(),
                 executable_path: "/fixture".into(),
                 config_file_path: None,
             }),
@@ -121,6 +125,16 @@ fn serve(mut client: UnixStream) -> anyhow::Result<()> {
             Pdu::ListPanes(_) => {
                 stage = Stage::Listed;
                 listed(vec![new_pane()])
+            }
+            Pdu::SpawnBackgroundPaneInStack(req)
+                if req.pane_id == PANE && req.server_id == "fixture" =>
+            {
+                Pdu::SpawnResponse(codec::SpawnResponse {
+                    window_id: 1,
+                    tab_id: 1,
+                    pane_id: PANE + 1,
+                    size: SIZE,
+                })
             }
             // Asked by the resync that brought the pane, which is known to
             // the client by now. The program writes again, and is done.
@@ -204,6 +218,50 @@ fn watch_a_pane_open() {
         smol::Timer::after(Duration::from_millis(200)).await;
         assert_eq!(pane.get_title(), "last");
         assert_eq!(pane.get_cursor_position().y, 5);
+        let (_, _, tab_id) = mux.resolve_pane_id(pane.pane_id()).unwrap();
+        let tab = mux.get_tab(tab_id).unwrap();
+
+        // This Unix client has never shown the tab or reported a viewport.
+        // A background spawn needs access, but must not take input ownership.
+        let spawn = || {
+            mux.spawn_pane_in_stack_with_focus(
+                pane.pane_id(),
+                config::keyassignment::SpawnTabDomain::CurrentPaneDomain,
+                None,
+                None,
+                SIZE,
+                StackFocus::Preserve,
+            )
+        };
+        domain.process_remote_access_state(codec::FrontendAccessState {
+            mode: codec::FrontendAccessMode::Handoff,
+            owner: None,
+            generation: 1,
+        });
+        assert!(spawn().await.is_err());
+        domain.process_remote_access_state(codec::FrontendAccessState {
+            mode: codec::FrontendAccessMode::TmuxLatest,
+            owner: None,
+            generation: 2,
+        });
+        let spawned = spawn().await.unwrap();
+        assert!(tab.contains_pane(spawned.pane_id()));
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), pane.pane_id());
+        let base = pane
+            .downcast_ref::<wezterm_client::pane::ClientPane>()
+            .unwrap();
+        assert!(base.input_refusal().is_some());
+
+        // A new handshake on the same client can precede reconciliation
+        // of the old mirrors. Never retarget a command to the new server.
+        let hello = client
+            .verify_version_compat(&ConnectionUI::new_headless())
+            .await
+            .unwrap();
+        assert_eq!(hello.server_id, "replacement");
+        assert_eq!(base.created_remote_server_id(), Some("fixture"));
+        let err = spawn().await.err().expect("stale mirror must be refused");
+        assert!(format!("{err:#}").contains("stale client connection"));
         domain.perform_detach();
     });
     while !watched.is_finished() {
