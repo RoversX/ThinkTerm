@@ -533,6 +533,28 @@ impl MenuRect {
 }
 
 impl crate::TermWindow {
+    /// Only the open fallback menu owns these keys. A dismissed menu can
+    /// still have entries in the application action table.
+    pub(crate) fn terminal_close_action(&self) -> Option<u64> {
+        self.context_menu.as_ref()?.items.iter().find_map(|item| {
+            let ContextMenuItem::Item {
+                action: ContextMenuAction::ApplicationAction(id),
+                enabled: true,
+                ..
+            } = item
+            else {
+                return None;
+            };
+            matches!(
+                self.context_menu_application_actions.get(id),
+                Some(
+                    crate::termwindow::ContextMenuApplicationAction::ResolveTerminalClose(Some(_))
+                )
+            )
+            .then_some(*id)
+        })
+    }
+
     pub(crate) fn begin_context_menu_application_actions(&mut self) {
         self.context_menu_application_actions.clear();
     }
@@ -925,6 +947,14 @@ impl crate::TermWindow {
             crate::termwindow::ContextMenuApplicationAction::ResolvePaste(paste) => {
                 if let Some((pane_id, text)) = paste {
                     self.paste_confirmed(pane_id, &text);
+                }
+            }
+            crate::termwindow::ContextMenuApplicationAction::CloseTabs(close) => {
+                self.request_terminal_close(close, true);
+            }
+            crate::termwindow::ContextMenuApplicationAction::ResolveTerminalClose(close) => {
+                if let Some(close) = close {
+                    self.finish_terminal_close(close);
                 }
             }
             crate::termwindow::ContextMenuApplicationAction::ResolveThreadDelete(delete) => {

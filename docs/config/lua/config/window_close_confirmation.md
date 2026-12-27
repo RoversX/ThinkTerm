@@ -8,6 +8,9 @@ Whether to display a confirmation prompt when the window is closed by the
 windowing environment, either because the user closed it with the window
 decorations, or instructed their window manager to close it.
 
+When closing a window only dismisses a view of sessions that keep
+running on a session server, ThinkTerm closes the view without asking.
+
 Set this to `"NeverPrompt"` if you don't like confirming closing
 windows every time.
 

@@ -13,11 +13,11 @@ config.keys = {
 }
 ```
 
-When `confirm` is true, an overlay will render over the tab to ask you to
-confirm whether you want to close it.  See also
+With `confirm = true`, ThinkTerm asks once if any pane in the tab requires
+confirmation, including hidden pane tabs. This includes terminals managed
+by a local or remote session server. For directly run terminals, see
 [skip_close_confirmation_for_processes_named](../config/skip_close_confirmation_for_processes_named.md).
 
-
-If `confirm` is false then this action will immediately close
-the tab and terminates its panes without prompting.
+With `confirm = false`, ThinkTerm immediately closes the tab and terminates
+its panes without prompting.
 

@@ -5,7 +5,7 @@
 use codec::{GetCodecVersionResponse, ListPanesResponse, Pdu, CODEC_VERSION};
 use mux::connui::ConnectionUI;
 use mux::domain::Domain;
-use mux::pane::PaneId;
+use mux::pane::{CloseReason, PaneId};
 use mux::renderable::{RenderableDimensions, StableCursorPosition};
 use mux::tab::{PaneEntry, PaneNode, StackFocus};
 use mux::Mux;
@@ -218,8 +218,13 @@ fn watch_a_pane_open() {
         smol::Timer::after(Duration::from_millis(200)).await;
         assert_eq!(pane.get_title(), "last");
         assert_eq!(pane.get_cursor_position().y, 5);
+        // Removing the actual pane or tab would terminate a hosted shell,
+        // even over a local Unix socket or inside a mixed window.
+        assert!(!pane.can_close_without_prompting(CloseReason::Pane));
         let (_, _, tab_id) = mux.resolve_pane_id(pane.pane_id()).unwrap();
         let tab = mux.get_tab(tab_id).unwrap();
+        assert!(!tab.can_close_without_prompting(CloseReason::Tab));
+        assert!(!tab.can_close_without_prompting(CloseReason::Window));
 
         // This Unix client has never shown the tab or reported a viewport.
         // A background spawn needs access, but must not take input ownership.

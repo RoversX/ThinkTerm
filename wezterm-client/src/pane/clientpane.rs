@@ -430,6 +430,9 @@ impl ClientPane {
             Pdu::PaneAdded(_) => {}
             Pdu::PaneRemoved(PaneRemoved { pane_id }) => {
                 log::trace!("remote pane {} has been removed", pane_id);
+                // Pruning the mirror must not send KillPane back to the
+                // server that just closed it.
+                self.ignore_next_kill();
                 self.session.set_dead(true);
                 // The prune below can be deferred (activity in flight, or
                 // the windows lock contended); the dead mirror must not
@@ -1424,16 +1427,11 @@ impl Pane for ClientPane {
         *self.unseen_output.lock()
     }
 
-    fn can_close_without_prompting(&self, reason: CloseReason) -> bool {
-        // Nothing is lost with a page: what it shows is its plugin's.
-        if self.page.lock().is_some() {
-            return true;
-        }
-        match reason {
-            CloseReason::Window => true,
-            CloseReason::Tab => false,
-            CloseReason::Pane => false,
-        }
+    fn can_close_without_prompting(&self, _reason: CloseReason) -> bool {
+        // A view-only close bypasses this check. Removing a window that
+        // mixes domains can still send KillPane to a connected host.
+        // Plugin pages have no running program of their own.
+        self.page.lock().is_some()
     }
 
     fn copy_user_vars(&self) -> HashMap<String, String> {

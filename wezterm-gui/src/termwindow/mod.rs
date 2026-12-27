@@ -5,9 +5,8 @@ use crate::colorease::ColorEase;
 use crate::frontend::{front_end, try_front_end};
 use crate::inputmap::InputMap;
 use crate::overlay::{
-    confirm_close_pane, confirm_close_tab, confirm_close_window, confirm_quit_program, launcher,
-    start_overlay, start_overlay_pane, CopyModeParams, CopyOverlay, LauncherArgs, LauncherFlags,
-    QuickSelectOverlay,
+    confirm_close_window, confirm_quit_program, launcher, start_overlay, CopyModeParams, CopyOverlay,
+    LauncherArgs, LauncherFlags, QuickSelectOverlay,
 };
 use crate::quad::{HeapQuadAllocator, HeapQuadMark};
 use crate::resize_increment_calculator::ResizeIncrementCalculator;
@@ -45,9 +44,7 @@ use config::{
 use lfucache::*;
 use mlua::{FromLua, LuaSerdeExt, UserData, UserDataFields};
 use mux::domain::DomainId;
-use mux::pane::{
-    CachePolicy, CloseReason, Pane, PaneId, Pattern as MuxPattern, PerformAssignmentResult,
-};
+use mux::pane::{CachePolicy, Pane, PaneId, Pattern as MuxPattern, PerformAssignmentResult};
 use mux::renderable::RenderableDimensions;
 use mux::tab::{
     CollapsedPanes, PaneStackId, PositionedPane, PositionedSplit, SplitDirection, SplitRequest,
@@ -183,6 +180,7 @@ pub mod charselect;
 mod chrome_motion;
 mod window_tab_motion;
 pub mod clipboard;
+mod close;
 pub mod content_view;
 #[cfg(target_os = "linux")]
 mod display_gpu;
@@ -873,6 +871,8 @@ pub(crate) enum ContextMenuApplicationAction {
     /// Answer to "this paste could run commands, paste anyway?": the pane
     /// and the text to paste into it, or `None` to leave it.
     ResolvePaste(Option<(PaneId, String)>),
+    CloseTabs(close::TerminalClose),
+    ResolveTerminalClose(Option<close::TerminalClose>),
     /// Answer to "delete this thread, ending the programs at work in it?":
     /// the thread, with the page it was asked from to close, or `None` to
     /// leave it.
@@ -4650,22 +4650,17 @@ impl TermWindow {
         )
     }
 
-    pub(crate) fn close_gui_window_preserving_mux(window: &Window) {
+    fn close_gui_window_preserving_mux(window: &Window) {
         window.close();
         front_end().forget_known_window(window);
     }
 
-    fn close_gui_window_now(&self, window: &Window, preserve_mux_window: bool) {
-        if !preserve_mux_window {
-            // The last window going takes the app with it, and its terminals
-            // end right here: what they show is kept first.
-            if self.config.quit_when_all_windows_are_closed && front_end().gui_windows().len() <= 1
-            {
-                crate::workspace_threads::keep_pane_output();
-            }
-            // Local windows retain the established destructive close behavior.
-            Mux::get().kill_window(self.mux_window_id);
+    fn close_gui_window_and_sessions(&self, window: &Window) {
+        // Keep the terminal output before closing the last window takes the app with it.
+        if self.config.quit_when_all_windows_are_closed && front_end().gui_windows().len() <= 1 {
+            crate::workspace_threads::keep_pane_output();
         }
+        Mux::get().kill_window(self.mux_window_id);
         Self::close_gui_window_preserving_mux(window);
     }
 
@@ -4683,22 +4678,25 @@ impl TermWindow {
         if let Some(thread_id) = &self.dedicated_thread {
             if front_end().gui_windows().len() > 1 {
                 crate::workspace_threads::note_thread_left_own_window(thread_id);
-                self.close_gui_window_now(window, true);
+                Self::close_gui_window_preserving_mux(window);
                 return;
             }
         }
 
+        if self.should_preserve_mux_window_on_gui_close() {
+            Self::close_gui_window_preserving_mux(window);
+            return;
+        }
         let mux = Mux::get();
-        let preserve_mux_window = self.should_preserve_mux_window_on_gui_close();
         match self.config.window_close_confirmation {
             WindowCloseConfirmation::NeverPrompt => {
-                self.close_gui_window_now(window, preserve_mux_window);
+                self.close_gui_window_and_sessions(window);
             }
             WindowCloseConfirmation::AlwaysPrompt => {
                 let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
                     Some(tab) => tab,
                     None => {
-                        self.close_gui_window_now(window, preserve_mux_window);
+                        self.close_gui_window_and_sessions(window);
                         return;
                     }
                 };
@@ -4709,12 +4707,12 @@ impl TermWindow {
                     .get_window(mux_window_id)
                     .map_or(false, |w| w.can_close_without_prompting());
                 if can_close {
-                    self.close_gui_window_now(window, preserve_mux_window);
+                    self.close_gui_window_and_sessions(window);
                     return;
                 }
                 let window = self.window.clone().unwrap();
                 let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_close_window(term, mux_window_id, window, tab_id, preserve_mux_window)
+                    confirm_close_window(term, mux_window_id, window, tab_id)
                 });
                 self.assign_overlay(tab.tab_id(), overlay);
                 promise::spawn::spawn(future).detach();
@@ -10196,11 +10194,15 @@ impl TermWindow {
 
     fn set_active_content_view_id(&mut self, id: Option<ContentViewId>) {
         let was_foreground = self.content_view_foreground();
+        let previous = self.active_content_view_id;
         self.active_content_view_id = id.filter(|id| {
             self.content_views
                 .iter()
                 .any(|tab| tab.id == *id && self.content_view_visible_in_active_space(tab))
         });
+        if self.active_content_view_id != previous {
+            self.terminal_close_view_changed();
+        }
         if self.content_view_is_full_window() {
             self.workspace_sidebar_swipe.cancel_immediately();
             self.clear_workspace_space_swipe_frame_transition();
@@ -10382,6 +10384,7 @@ impl TermWindow {
         }
 
         if was_foreground {
+            self.terminal_close_view_changed();
             self.active_content_view_id = self
                 .content_views
                 .iter()
@@ -14260,87 +14263,6 @@ impl TermWindow {
                 open_uri(lua, window, pane, link.uri().to_string(), anchor)
             }))
             .detach();
-        }
-    }
-    fn close_current_pane(&mut self, confirm: bool) {
-        let mux_window_id = self.mux_window_id;
-        let mux = Mux::get();
-        let tab = match mux.get_active_tab_for_window(mux_window_id) {
-            Some(tab) => tab,
-            None => return,
-        };
-        let pane = match tab.get_active_pane() {
-            Some(p) => p,
-            None => return,
-        };
-
-        self.close_pane(pane, confirm);
-    }
-
-    fn close_pane(&mut self, pane: Arc<dyn Pane>, confirm: bool) {
-        let mux_window_id = self.mux_window_id;
-        let mux = Mux::get();
-        let pane_id = pane.pane_id();
-        if confirm && !pane.can_close_without_prompting(CloseReason::Pane) {
-            let window = self.window.clone().unwrap();
-            let (overlay, future) = start_overlay_pane(self, &pane, move |pane_id, term| {
-                confirm_close_pane(pane_id, term, mux_window_id, window)
-            });
-            self.assign_overlay_for_pane(pane_id, overlay);
-            promise::spawn::spawn(future).detach();
-        } else {
-            mux.remove_pane(pane_id);
-        }
-    }
-
-    fn close_specific_tab(&mut self, tab_idx: usize, confirm: bool) {
-        let mux = Mux::get();
-        let mux_window_id = self.mux_window_id;
-        let mux_window = match mux.get_window(mux_window_id) {
-            Some(w) => w,
-            None => return,
-        };
-
-        let tab = match mux_window.get_by_idx(tab_idx) {
-            Some(tab) => Arc::clone(tab),
-            None => return,
-        };
-        drop(mux_window);
-
-        let tab_id = tab.tab_id();
-        if confirm && !tab.can_close_without_prompting(CloseReason::Tab) {
-            if self.activate_tab(tab_idx as isize).is_err() {
-                return;
-            }
-
-            let window = self.window.clone().unwrap();
-            let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                confirm_close_tab(tab_id, term, mux_window_id, window)
-            });
-            self.assign_overlay(tab_id, overlay);
-            promise::spawn::spawn(future).detach();
-        } else {
-            mux.remove_tab(tab_id);
-        }
-    }
-
-    fn close_current_tab(&mut self, confirm: bool) {
-        let mux = Mux::get();
-        let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-            Some(tab) => tab,
-            None => return,
-        };
-        let tab_id = tab.tab_id();
-        let mux_window_id = self.mux_window_id;
-        if confirm && !tab.can_close_without_prompting(CloseReason::Tab) {
-            let window = self.window.clone().unwrap();
-            let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                confirm_close_tab(tab_id, term, mux_window_id, window)
-            });
-            self.assign_overlay(tab_id, overlay);
-            promise::spawn::spawn(future).detach();
-        } else {
-            mux.remove_tab(tab_id);
         }
     }
 

@@ -1514,6 +1514,11 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
+        // A keyboard owner can also appear after the prompt was installed.
+        // Its search text must never answer an obscured confirmation.
+        if self.terminal_close_action().is_some() && self.terminal_close_keyboard_busy() {
+            self.dismiss_fallback_context_menu();
+        }
         // A security key waiting on the person takes the keyboard first.
         if self.security_key_card_key(&window_key, context) {
             return;
@@ -1522,6 +1527,25 @@ impl super::TermWindow {
         if self.menu_keys.owns_event(&window_key, menu_open) {
             if menu_open && window_key.key_is_down {
                 let escape = window_key.key.to_phys() == Some(PhysKeyCode::Escape);
+                // Only an explicit answer may act on a close confirmation.
+                if let Some(id) = self.terminal_close_action() {
+                    if escape {
+                        self.dismiss_fallback_context_menu();
+                    } else if (window_key.modifiers.remove_positional_mods() - Modifiers::SHIFT).is_empty() {
+                        match window_key.key {
+                            KeyCode::Char('y' | 'Y') => {
+                                self.close_fallback_context_menu();
+                                self.perform_context_menu_application_action(id);
+                            }
+                            KeyCode::Char('n' | 'N') => self.dismiss_fallback_context_menu(),
+                            _ => return,
+                        }
+                    } else {
+                        return;
+                    }
+                    context.invalidate();
+                    return;
+                }
                 let shortcut = menu_shortcut(&window_key, |key, mods| {
                     self.input_map
                         .lookup_key(key, mods, None)

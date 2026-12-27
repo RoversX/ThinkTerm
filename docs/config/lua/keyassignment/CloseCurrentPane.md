@@ -17,8 +17,9 @@ config.keys = {
 }
 ```
 
-When `confirm` is true, an overlay will render over the pane to ask you to
-confirm whether you want to close it.  See also
+With `confirm = true`, ThinkTerm asks before ending a terminal managed by a
+local or remote session server. For a terminal running directly in the desktop
+app, the prompt depends on
 [skip_close_confirmation_for_processes_named](../config/skip_close_confirmation_for_processes_named.md).
 
 If `confirm` is false then this action will immediately close

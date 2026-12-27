@@ -1158,11 +1158,6 @@ impl Pane for LocalPane {
 
     fn can_close_without_prompting(&self, _reason: CloseReason) -> bool {
         if let Some(info) = self.divine_process_list(CachePolicy::FetchImmediate) {
-            log::trace!(
-                "can_close_without_prompting? procs in pane {:#?}",
-                info.root
-            );
-
             let hook_result = config::run_immediate_with_lua_config(|lua| {
                 let lua = match lua {
                     Some(lua) => lua,
@@ -1222,17 +1217,9 @@ impl Pane for LocalPane {
 
             !is_stateful
         } else {
-            #[cfg(unix)]
-            {
-                // If the process is dead but exit_behavior is holding the
-                // window, we don't need to prompt to confirm closing.
-                // That is detectable as no longer having a process group leader.
-                if self.pty.lock().process_group_leader().is_none() {
-                    return true;
-                }
-            }
-
-            false
+            // A running SSH session may have neither a local PID nor a
+            // process group leader. Only a known exit is safe to dismiss.
+            !matches!(*self.process.lock(), ProcessState::Running { .. })
         }
     }
 
@@ -3007,6 +2994,19 @@ mod summary_tests {
             "test".into(),
         );
         (pane, sizes, exit_tx)
+    }
+
+    #[test]
+    fn closing_distinguishes_an_unknown_process_from_an_exited_one() {
+        let (pane, _sizes, _exit) = pane();
+        assert!(pane.root_process_id().is_none());
+        assert!(!pane.can_close_without_prompting(CloseReason::Pane));
+        assert!(!pane.can_close_without_prompting(CloseReason::Tab));
+        assert!(!pane.can_close_without_prompting(CloseReason::Window));
+        *pane.process.lock() = ProcessState::DeadPendingClose { killed: false };
+        assert!(pane.can_close_without_prompting(CloseReason::Pane));
+        assert!(pane.can_close_without_prompting(CloseReason::Tab));
+        assert!(pane.can_close_without_prompting(CloseReason::Window));
     }
 
     #[test]

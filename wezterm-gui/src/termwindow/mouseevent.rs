@@ -9180,13 +9180,6 @@ impl super::TermWindow {
                 self.arm_pane_tab_drag(item, target_pane_id, event);
             }
             PaneNavAction::Close(target_pane_id) => {
-                if let Some(tab) = mux.get_active_tab_for_window(self.mux_window_id) {
-                    if tab.pane_stack_tabs(target_pane_id).len() <= 1 {
-                        if let Some(stack_id) = tab.pane_stack_id(target_pane_id) {
-                            self.collapsed_pane_layouts.remove(&stack_id);
-                        }
-                    }
-                }
                 if let Some(pane) = mux.get_pane(target_pane_id) {
                     self.close_pane(pane, true);
                 }
@@ -9607,57 +9600,16 @@ impl super::TermWindow {
         KeyAssignment::Multiple(vec![KeyAssignment::ActivateTab(tab_idx as isize), action])
     }
 
-    fn close_tabs_to_left_action(tab_idx: usize) -> Option<KeyAssignment> {
-        if tab_idx == 0 {
-            return None;
-        }
-
-        let mut actions = Vec::with_capacity(tab_idx * 2);
-        for _ in 0..tab_idx {
-            actions.push(KeyAssignment::ActivateTab(0));
-            actions.push(KeyAssignment::CloseCurrentTab { confirm: false });
-        }
-        Some(KeyAssignment::Multiple(actions))
-    }
-
-    fn close_tabs_to_right_action(tab_idx: usize, tab_count: usize) -> Option<KeyAssignment> {
-        if tab_idx + 1 >= tab_count {
-            return None;
-        }
-
-        let mut actions = Vec::with_capacity((tab_count - tab_idx - 1) * 2);
-        for _ in tab_idx + 1..tab_count {
-            actions.push(KeyAssignment::ActivateTab((tab_idx + 1) as isize));
-            actions.push(KeyAssignment::CloseCurrentTab { confirm: false });
-        }
-        Some(KeyAssignment::Multiple(actions))
-    }
-
-    fn close_other_tabs_action(tab_idx: usize, tab_count: usize) -> Option<KeyAssignment> {
-        if tab_count <= 1 {
-            return None;
-        }
-
-        let mut actions = vec![];
-        if let Some(KeyAssignment::Multiple(mut right)) =
-            Self::close_tabs_to_right_action(tab_idx, tab_count)
-        {
-            actions.append(&mut right);
-        }
-        if let Some(KeyAssignment::Multiple(mut left)) = Self::close_tabs_to_left_action(tab_idx) {
-            actions.append(&mut left);
-        }
-        Some(KeyAssignment::Multiple(actions))
-    }
-
-    fn tab_context_menu_items(&self, tab_idx: usize) -> Vec<ContextMenuItem> {
-        let tab_count = Mux::get()
+    fn tab_context_menu_items(&mut self, tab_idx: usize) -> Vec<ContextMenuItem> {
+        let tabs = Mux::get()
             .get_window(self.mux_window_id)
-            .map(|window| window.len())
-            .unwrap_or(0);
-        if tab_count == 0 || tab_idx >= tab_count {
+            .map(|window| window.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let tab_count = tabs.len();
+        if tab_idx >= tab_count {
             return vec![];
         }
+        self.begin_context_menu_application_actions();
 
         let mut items = vec![ContextMenuItem::item_with_icon(
             crate::i18n::tr("menu-rename-tab"),
@@ -9665,28 +9617,7 @@ impl super::TermWindow {
             Self::tab_context_action(tab_idx, KeyAssignment::PromptRenameTab),
         )];
 
-        let mut close_items = vec![];
-        if let Some(action) = Self::close_tabs_to_left_action(tab_idx) {
-            close_items.push(ContextMenuItem::item_with_icon(
-                crate::i18n::tr("menu-close-tabs-left"),
-                ContextMenuIcon::Close,
-                action,
-            ));
-        }
-        if let Some(action) = Self::close_tabs_to_right_action(tab_idx, tab_count) {
-            close_items.push(ContextMenuItem::item_with_icon(
-                crate::i18n::tr("menu-close-tabs-right"),
-                ContextMenuIcon::Close,
-                action,
-            ));
-        }
-        if let Some(action) = Self::close_other_tabs_action(tab_idx, tab_count) {
-            close_items.push(ContextMenuItem::item_with_icon(
-                crate::i18n::tr("menu-close-other-tabs"),
-                ContextMenuIcon::Close,
-                action,
-            ));
-        }
+        let mut close_items = self.close_tabs_menu_items(&tabs, tab_idx);
         if !close_items.is_empty() {
             items.push(ContextMenuItem::Separator);
             items.append(&mut close_items);
@@ -9799,11 +9730,8 @@ impl super::TermWindow {
             },
             WMEK::Press(MousePress::Right) => match item {
                 TabBarItem::Tab { tab_idx, .. } => {
-                    self.show_term_context_menu(
-                        context,
-                        event.coords,
-                        self.tab_context_menu_items(tab_idx),
-                    );
+                    let items = self.tab_context_menu_items(tab_idx);
+                    self.show_term_context_menu(context, event.coords, items);
                 }
                 TabBarItem::NewTabButton { .. } => {
                     let menu_at = self
