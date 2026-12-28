@@ -388,13 +388,11 @@ impl TermWindow {
         }
     }
 
-    /// The right sidebar's toggle, which the top-right bar holds with
-    /// nothing else, goes up into the row as it comes down and back as it
-    /// goes, rather than out past the bar's end with the window's buttons:
-    /// the row is on its way.
+    /// Carry one toggle between headers. The window buttons keep their
+    /// own fixed positions even when both headers reserve space for them.
     pub(crate) fn pane_bar_toggle_travels(&self, parts: PaneBarWindowChrome) -> bool {
         let share = self.pane_bars_stand_in_share();
-        parts.right_sidebar_toggle && !parts.window_buttons && share > 0.0 && share < 1.0
+        parts.right_sidebar_toggle && share > 0.0 && share < 1.0
     }
 
     /// The right sidebar's toggle on its way between the top-right pane bar

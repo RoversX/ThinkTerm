@@ -9,7 +9,7 @@ use crate::markdown_editor::{
 use crate::quad::{
     QuadClipRect, QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorTrait,
 };
-use crate::termwindow::chrome_motion::Pill;
+use crate::termwindow::chrome_motion::{Pill, ToolFace, LABELED_TOOLS};
 use crate::termwindow::remote_files::{
     download_name_candidates, invalidate_remote_connection, invalidate_remote_connection_if_dead,
     local_path_is_occupied, remote_connection_key, remote_connection_manager,
@@ -94,11 +94,6 @@ const RIGHT_SIDEBAR_CLOSE_ICON_SIZE: usize = 27;
 const RIGHT_SIDEBAR_CLOSE_BUTTON_X_ADJUST: usize = 8;
 const RIGHT_SIDEBAR_CLOSE_BUTTON_Y_ADJUST: usize = 16;
 const RIGHT_SIDEBAR_MODE_HEIGHT: usize = 72;
-/// The most panels the selector names the active one of: past this its
-/// label has no room, and every panel is its icon alone, the active one
-/// told by its pill. The browser's selector does the same
-/// (thinkterm-web/src/agents.rs).
-const RIGHT_SIDEBAR_LABELED_MODES: usize = 5;
 const RIGHT_SIDEBAR_EMPTY_HEIGHT: usize = 88;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2061,8 +2056,8 @@ impl RightSidebarFileRowMetrics {
     }
 }
 
-/// A long translated label borrows space from its neighbours. Hit testing
-/// uses the final positions throughout the indicator's travel.
+/// A long translated label borrows space from its neighbours. These are
+/// the target columns; the painted edges also determine the hit regions.
 fn mode_segment(
     width: usize,
     count: usize,
@@ -3797,10 +3792,15 @@ impl crate::TermWindow {
     }
 
     pub(crate) fn right_sidebar_toggle_icon(&self) -> SvgIcon {
-        if self.right_sidebar_collapsed {
-            SvgIcon::PanelRightOpen
-        } else {
+        // Flip the chevron as the panel crosses the middle. A reversal
+        // before that point leaves the original glyph in place.
+        let open = self
+            .right_action_slide()
+            .map_or(!self.right_sidebar_collapsed, |out| out.clear >= 0.5);
+        if open {
             SvgIcon::PanelRightClose
+        } else {
+            SvgIcon::PanelRightOpen
         }
     }
 
@@ -9363,7 +9363,7 @@ impl crate::TermWindow {
         let muted_fg = chrome.secondary_text;
         let sidebar_bg = self.sidebar_surface(chrome.workspace_sidebar_bg);
         let see_through = self.chrome_see_through();
-        let settings = crate::native_settings::load();
+        let settings = crate::native_settings::load_shared();
         let base_font_size = crate::native_settings::right_sidebar_font_size(&settings);
         let ui_font = self
             .fonts
@@ -9527,16 +9527,19 @@ impl crate::TermWindow {
             height: rect.y.saturating_add(rect.height),
             item_type: UIItemType::RightSidebarBackground,
         });
+        // The divider moves with the sidebar. Stop it below the title
+        // buttons while their glyphs would straddle the moving boundary.
+        let divider_top = self.sliding_divider_top(ground_top);
         self.filled_rectangle(
             layers,
             1,
             euclid::rect(
                 rect.x as f32,
-                ground_top as f32,
+                divider_top as f32,
                 1.0,
                 rect.y
                     .saturating_add(rect.height)
-                    .saturating_sub(ground_top) as f32,
+                    .saturating_sub(divider_top) as f32,
             ),
             chrome.separator,
         )
@@ -9731,11 +9734,9 @@ impl crate::TermWindow {
             .clamp(self.ui_px(24), self.ui_px(30))
             .min(mode_height.saturating_sub(self.ui_px(22)))
             .max(1);
-        let labeled = modes.len() <= RIGHT_SIDEBAR_LABELED_MODES;
-        let active_label_target_width = if labeled {
-            let active_mode_label = self.right_sidebar_mode.label();
-            self.sidebar_text_width(&ui_font, &active_mode_label)?
-                .ceil() as usize
+        let active_label = (modes.len() <= LABELED_TOOLS).then(|| self.right_sidebar_mode.label());
+        let active_label_target_width = if let Some(label) = &active_label {
+            self.sidebar_text_width(&ui_font, label)?.ceil() as usize
                 + self.ui_px(MODE_LABEL_CLIP_SLOP)
         } else {
             0
@@ -9747,7 +9748,7 @@ impl crate::TermWindow {
         let inactive_segments_min_width =
             inactive_segment_min_width.saturating_mul(inactive_segment_count);
         let room_for_active = content_width.saturating_sub(inactive_segments_min_width);
-        let labeled = labeled
+        let labeled = active_label.is_some()
             && room_for_active
                 >= mode_icon_size
                     + self.ui_px(SIDEBAR_ICON_GAP)
@@ -9768,14 +9769,15 @@ impl crate::TermWindow {
         };
         let inset = self.ui_px(5);
         let segment = |index| {
-            let (offset, width) = mode_segment(
+            mode_segment(
                 content_width,
                 modes.len(),
                 selected,
                 active_segment_width,
                 index,
-            );
-            let x = content_x + offset;
+            )
+        };
+        let pill_at = |x: usize, width: usize| {
             let h = mode_height.saturating_sub(2 * inset);
             let w = width.saturating_sub(2 * inset);
             let (w, h) = if labeled {
@@ -9783,15 +9785,15 @@ impl crate::TermWindow {
             } else {
                 (w.min(h), w.min(h))
             };
-            let pill = euclid::rect(
+            euclid::rect(
                 (x + (width - w) / 2) as f32,
                 (mode_y + (mode_height - h) / 2) as f32,
                 w as f32,
                 h as f32,
-            );
-            (x, width, pill)
+            )
         };
-        let (_, _, mut indicator) = segment(selected);
+        let (offset, width) = segment(selected);
+        let mut indicator = pill_at(content_x + offset, width);
         // Keep the spring inside the groove's inset as it compresses.
         let rail_left = content_x + inset;
         let target = Pill {
@@ -9799,14 +9801,21 @@ impl crate::TermWindow {
             width: indicator.width(),
         };
         let prefs = self.chrome_motion.prefs;
-        if let Some(moving) = self.chrome_motion.tools.move_to(
+        let motion = prefs.indicator(prefs.tools && !self.sidebar_slides.is_running());
+        let moving = self.chrome_motion.tools.move_to(
             self.chrome_motion.now,
-            prefs.indicator(prefs.tools && !self.sidebar_slides.is_running()),
+            motion,
             selected,
             modes.len(),
             content_width.saturating_sub(2 * inset),
             target,
-        ) {
+        );
+        self.chrome_motion.tool_faces.follow(
+            &self.chrome_motion.tools,
+            self.chrome_motion.now,
+            motion,
+        );
+        if let Some(moving) = moving {
             indicator.origin.x = rail_left as f32 + moving.left;
             indicator.size.width = moving.width;
             self.update_next_frame_time(Some(self.chrome_motion.now));
@@ -9825,12 +9834,35 @@ impl crate::TermWindow {
             )
             .context("right sidebar active mode")?;
         }
+        let mut edge = 0;
         for (index, &mode) in modes.iter().enumerate() {
-            let (segment_x, segment_width, pill) = segment(index);
+            let (left, width) = segment(index);
+            let active = index == selected;
+            let label_width = if active && labeled {
+                active_label_target_width
+            } else {
+                0
+            };
+            let total_width = if label_width > 0 {
+                mode_icon_size + self.ui_px(SIDEBAR_ICON_GAP) + label_width
+            } else {
+                mode_icon_size
+            };
+            let face = self.chrome_motion.tool_faces.face(
+                index,
+                ToolFace {
+                    icon: (left + width.saturating_sub(total_width) / 2) as f32,
+                    right: (left + width) as f32,
+                    label_width,
+                    emphasis: active as u8 as f32,
+                },
+            );
+            let (offset, segment_width) = face.segment(&mut edge);
             if segment_width == 0 {
                 continue;
             }
-            let active = index == selected;
+            let segment_x = content_x + offset;
+            let pill = pill_at(segment_x, segment_width);
             let hovered =
                 self.is_pointer_over_ui_rect(segment_x, mode_y, segment_width, mode_height);
             self.ui_items.push(UIItem {
@@ -9855,23 +9887,7 @@ impl crate::TermWindow {
                 .context("right sidebar hovered mode")?;
             }
 
-            let label_width = if active && labeled {
-                segment_width
-                    .saturating_sub(
-                        mode_icon_size
-                            + self.ui_px(SIDEBAR_ICON_GAP)
-                            + self.ui_px(SIDEBAR_INSET) * 2,
-                    )
-                    .min(active_label_target_width)
-            } else {
-                0
-            };
-            let total_width = if label_width > 0 {
-                mode_icon_size + self.ui_px(SIDEBAR_ICON_GAP) + label_width
-            } else {
-                mode_icon_size
-            };
-            let icon_x = segment_x + (segment_width.saturating_sub(total_width) / 2);
+            let icon_x = content_x + face.icon.round() as usize;
             let icon_y =
                 (mode_y + (mode_height.saturating_sub(mode_icon_size)) / 2).saturating_sub(1);
             self.paint_sidebar_icon(
@@ -9880,23 +9896,54 @@ impl crate::TermWindow {
                 icon_x,
                 icon_y,
                 mode_icon_size,
-                if active || hovered {
+                if hovered || face.emphasis >= 1. {
                     foreground
+                } else if face.emphasis > 0. {
+                    mix(muted_fg, foreground, face.emphasis)
                 } else {
                     muted_fg
                 },
             )?;
-            if active && label_width > 0 {
-                let mode_label = mode.label();
-                self.paint_sidebar_text(
+            let alpha = face.label_opacity();
+            if face.label_width > 0 && alpha > 0. {
+                let icon_right = icon_x + mode_icon_size;
+                let limit = content_x + edge;
+                let gap = self.ui_px(SIDEBAR_ICON_GAP);
+                let text_x = (icon_right + gap)
+                    .min(limit.saturating_sub(face.label_width))
+                    .max(icon_right);
+                let available = limit.saturating_sub(text_x);
+                let room = available as f32 / face.label_width as f32;
+                // A caption can be much wider than the old segment. Wait
+                // until it fits before giving the glyphs their full ink.
+                let coverage = if moving.is_some() && !prefs.e_ink {
+                    let start = text_x as f32;
+                    let end = start + face.label_width as f32;
+                    let overlap = end.min(indicator.max_x()) - start.max(indicator.min_x());
+                    (overlap / face.label_width as f32).clamp(0., 1.)
+                } else {
+                    1.
+                };
+                let alpha = alpha * (0.4 + 0.6 * coverage) * ((room - 0.75) * 4.).clamp(0., 1.);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let label = if active {
+                    Cow::Borrowed(active_label.as_deref().unwrap_or_default())
+                } else {
+                    Cow::Owned(mode.label())
+                };
+                // Shape the complete label. A narrowing segment can clip it
+                // but must never cycle through different ellipsized strings.
+                self.paint_ui_title_text_cached(
                     layers,
                     &ui_font,
-                    ui_metrics,
-                    &mode_label,
-                    icon_x + mode_icon_size + self.ui_px(SIDEBAR_ICON_GAP),
+                    &ui_metrics,
+                    &label,
+                    text_x,
                     mode_y + (mode_height.saturating_sub(ui_cell_height)) / 2,
-                    label_width,
-                    foreground,
+                    face.label_width.min(available),
+                    foreground.mul_alpha(alpha),
                 )?;
             }
         }
@@ -21843,7 +21890,11 @@ impl crate::TermWindow {
                 layers,
                 1,
                 euclid::rect(x as f32, y as f32, size as f32, size as f32),
-                chrome.control_hover_bg,
+                if self.is_pointer_pressing_ui_rect(x, y, size, size) {
+                    chrome.control_pressed_bg
+                } else {
+                    chrome.control_hover_bg
+                },
                 WINDOW_TAB_ADD_BUTTON_RADIUS,
             )
             .context("right sidebar snippet icon button hover")?;
@@ -27385,6 +27436,74 @@ mod tests {
                     assert_eq!(edge, width);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn moving_mode_icons_stay_inside_their_own_hit_targets() {
+        use crate::termwindow::chrome_motion::{
+            IndicatorMotion, Pill, Selection, ToolFace, ToolFaces,
+        };
+        use std::time::{Duration, Instant};
+
+        // A long label can take more than half the strip. Cross two
+        // neighbours, reverse mid-flight, then let the selector settle.
+        for (width, preferred) in [(464, 254), (400, 156)] {
+            let mut marker = Selection::default();
+            let mut faces = ToolFaces::default();
+            let start = Instant::now();
+            let mut frame = |ms, selected| {
+                let now = start + Duration::from_millis(ms);
+                let column = |i| super::mode_segment(width, 4, selected, preferred, i);
+                let (left, span) = column(selected);
+                let motion = IndicatorMotion::Spring;
+                marker.move_to(
+                    now,
+                    motion,
+                    selected,
+                    4,
+                    width,
+                    Pill {
+                        left: left as f32,
+                        width: span as f32,
+                    },
+                );
+                faces.follow(&marker, now, motion);
+                let mut edge = 0;
+                let mut boundaries = [0; 4];
+                for (index, boundary) in boundaries.iter_mut().enumerate() {
+                    let (left, span) = column(index);
+                    let active = index == selected;
+                    let icon = left + if active { 30 } else { (span - 30) / 2 };
+                    let face = faces.face(
+                        index,
+                        ToolFace {
+                            icon: icon as f32,
+                            right: (left + span) as f32,
+                            label_width: if active { preferred - 100 } else { 0 },
+                            emphasis: active as u8 as f32,
+                        },
+                    );
+                    let (x, w) = face.segment(&mut edge);
+                    let painted = face.icon.round() as usize;
+                    assert!(x <= painted && painted + 30 <= x + w);
+                    *boundary = edge;
+                }
+                assert_eq!(edge, width);
+                boundaries
+            };
+            let first = frame(0, 0);
+            assert_eq!(frame(10, 2), first);
+            for ms in 11..85 {
+                frame(ms, 2);
+            }
+            let mid = frame(85, 2);
+            assert_ne!(mid, first);
+            assert_eq!(frame(85, 0), mid);
+            for ms in 86..240 {
+                frame(ms, 0);
+            }
+            assert_eq!(frame(500, 0), first);
         }
     }
 

@@ -180,6 +180,100 @@ impl MotionPreferences {
 
 const E_INK_SLIDE: Duration = Duration::from_millis(96);
 
+/// Only short tool strips have captions. Keep their geometry in rail
+/// coordinates so the panel can move without changing the animation.
+pub(super) const LABELED_TOOLS: usize = 5;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ToolFace {
+    pub icon: f32,
+    pub right: f32,
+    pub label_width: usize,
+    pub emphasis: f32,
+}
+
+impl ToolFace {
+    fn towards(self, goal: Self, t: f32) -> Self {
+        if t <= 0. {
+            return self;
+        }
+        if t >= 1. {
+            return goal;
+        }
+        // Interpolate all boundaries and icons together. With unequal
+        // columns, a faster icon can otherwise overtake its neighbour.
+        let position = t * t * (3. - 2. * t);
+        let ink = if goal.emphasis > 0. {
+            ((t - 0.27) / 0.73).max(0.)
+        } else {
+            (t / 0.56).min(1.)
+        };
+        let lerp = |a, b| a + (b - a) * position;
+        Self {
+            icon: lerp(self.icon, goal.icon),
+            right: lerp(self.right, goal.right),
+            label_width: if goal.label_width == 0 {
+                self.label_width
+            } else {
+                goal.label_width
+            },
+            emphasis: self.emphasis + (goal.emphasis - self.emphasis) * ink,
+        }
+    }
+
+    pub fn label_opacity(self) -> f32 {
+        // Leave the centre of the trip clear of two competing captions.
+        let t = self.emphasis.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+
+    /// Round a shared boundary only once for the two adjacent targets.
+    pub fn segment(self, edge: &mut usize) -> (usize, usize) {
+        let left = *edge;
+        *edge = self.right.round() as usize;
+        (left, edge.saturating_sub(left))
+    }
+}
+
+/// The marker owns the spring and the frame requests. Its contents
+/// follow the first stroke and stay put while the glass rebounds.
+#[derive(Default, Debug)]
+pub(super) struct ToolFaces {
+    shown: [ToolFace; LABELED_TOOLS],
+    from: [ToolFace; LABELED_TOOLS],
+    selected: Option<usize>,
+    amount: f32,
+    seen: bool,
+}
+
+impl ToolFaces {
+    pub fn follow(&mut self, selection: &Selection, now: Instant, motion: IndicatorMotion) {
+        self.seen = true;
+        let selected = selection.target.map(|stop| stop.index);
+        if selected != self.selected {
+            self.selected = selected;
+            self.from = self.shown;
+        }
+        // Use the marker's clock. A long spring crosses the centre very
+        // quickly, so opacity follows elapsed time, not pixels travelled.
+        self.amount = match (selection.travel, motion) {
+            (Some((start, _)), IndicatorMotion::Spring) => {
+                let elapsed = now.saturating_duration_since(start);
+                (elapsed.as_secs_f32() / 0.15).min(1.)
+            }
+            _ => 1.,
+        };
+    }
+
+    pub fn face(&mut self, index: usize, goal: ToolFace) -> ToolFace {
+        let Some(face) = self.shown.get_mut(index) else {
+            return goal;
+        };
+        *face = self.from[index].towards(goal, self.amount);
+        *face
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Selection {
     target: Option<Stop>,
@@ -479,6 +573,7 @@ pub(super) struct ChromeMotion {
     pub activate: Option<PaneId>,
     ui_press: Option<(PressOrigin, window::Point, Instant)>,
     pub tools: Selection,
+    pub tool_faces: ToolFaces,
     files: FileHover,
     folder: Option<FolderTurn>,
 }
@@ -494,6 +589,7 @@ impl Default for ChromeMotion {
             activate: None,
             ui_press: None,
             tools: Selection::default(),
+            tool_faces: ToolFaces::default(),
             files: FileHover::default(),
             folder: None,
         }
@@ -660,6 +756,7 @@ impl ChromeMotion {
         }
         if mode_changed || self.prefs.tools != prefs.tools {
             self.tools = Selection::default();
+            self.tool_faces = ToolFaces::default();
         }
         self.prefs = prefs;
     }
@@ -667,6 +764,10 @@ impl ChromeMotion {
     pub fn begin(&mut self, now: Instant, pointer: Option<window::Point>) {
         self.now = now;
         self.files.begin(now, pointer);
+        if !std::mem::take(&mut self.tool_faces.seen) && self.tools.target.is_some() {
+            self.tools = Selection::default();
+            self.tool_faces = ToolFaces::default();
+        }
         if self
             .folder
             .is_some_and(|turn| now.saturating_duration_since(turn.start) >= TURN)
@@ -892,6 +993,103 @@ impl crate::TermWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_captions_follow_the_glass_and_reverse_from_the_last_frame() {
+        let start = Instant::now();
+        let mut selection = Selection::default();
+        let mut faces = ToolFaces::default();
+        let mut frame = |ms, selected, motion| {
+            let now = start + Duration::from_millis(ms);
+            selection.move_to(
+                now,
+                motion,
+                selected,
+                4,
+                400,
+                Pill {
+                    left: selected as f32 * 100.,
+                    width: 100.,
+                },
+            );
+            faces.follow(&selection, now, motion);
+            std::array::from_fn::<_, 4, _>(|i| {
+                let active = i == selected;
+                faces.face(
+                    i,
+                    ToolFace {
+                        icon: i as f32 * 100. + if active { 17. } else { 42. },
+                        right: (i + 1) as f32 * 100.,
+                        label_width: if active { 45 } else { 0 },
+                        emphasis: active as u8 as f32,
+                    },
+                )
+            })
+        };
+        let spring = IndicatorMotion::Spring;
+        let old = frame(0, 0, spring);
+        assert_eq!(frame(10, 3, spring), old);
+        let leaving = frame(46, 3, spring);
+        assert!(leaving[0].label_opacity() > 0. && leaving[0].label_opacity() < 1.);
+        assert_eq!(leaving[3].label_opacity(), 0.);
+        assert!(leaving[0].icon > old[0].icon);
+        assert!(leaving[3].icon < old[3].icon);
+        let mid = frame(80, 3, spring);
+        assert_eq!(mid[1].label_opacity(), 0.);
+        assert_eq!(mid[2].label_opacity(), 0.);
+        let reversed = frame(80, 0, spring);
+        for (a, b) in mid.iter().zip(reversed.iter()) {
+            assert!((a.icon - b.icon).abs() < 0.1);
+            assert!((a.label_opacity() - b.label_opacity()).abs() < 0.01);
+        }
+        assert_eq!(frame(600, 0, spring), old);
+        for (mode, index) in [(IndicatorMotion::Brief, 1), (IndicatorMotion::Off, 2)] {
+            let instant = frame(700 + index as u64, index, mode);
+            assert_eq!(instant[index].label_opacity(), 1.);
+            assert_eq!(instant[index - 1].label_opacity(), 0.);
+        }
+    }
+
+    #[test]
+    fn resizing_or_hiding_the_tool_strip_discards_the_label_transition() {
+        let mut state = ChromeMotion::default();
+        for i in 0..2 {
+            state.tools.move_to(
+                state.now,
+                IndicatorMotion::Spring,
+                i,
+                2,
+                180,
+                Pill {
+                    left: i as f32 * 90.,
+                    width: 90.,
+                },
+            );
+            state
+                .tool_faces
+                .follow(&state.tools, state.now, IndicatorMotion::Spring);
+        }
+        assert!(state.tools.travel.is_some());
+        state.tools.move_to(
+            state.now,
+            IndicatorMotion::Spring,
+            0,
+            2,
+            140,
+            Pill {
+                left: 0.,
+                width: 70.,
+            },
+        );
+        state
+            .tool_faces
+            .follow(&state.tools, state.now, IndicatorMotion::Spring);
+        assert_eq!(state.tool_faces.amount, 1.);
+        state.begin(state.now, None);
+        state.begin(state.now, None);
+        assert!(state.tools.target.is_none());
+        assert!(state.tool_faces.selected.is_none());
+    }
 
     #[test]
     fn tab_ink_follows_actual_coverage_at_both_edges() {

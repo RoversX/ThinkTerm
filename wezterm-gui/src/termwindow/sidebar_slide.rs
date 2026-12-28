@@ -7,8 +7,8 @@
 //! towards its edge by the part of it still to come, or already gone. Beside
 //! the left panel the terminal -- tab row, panes, dividers -- goes along with
 //! the panel's edge rather than waiting under it or beside a gap. The right
-//! panel leaves the terminal's left edge fixed. When pinning a hover
-//! reveal, the actions on the right travel to the new edge. The panel can
+//! panel leaves the terminal's left edge fixed. The actions on the right
+//! travel to the new edge. When pinning a hover reveal, the panel can
 //! already be in place then, so only those actions need a drawing offset.
 //!
 //! Either way a panel goes a little past where it goes and comes back: out,
@@ -56,6 +56,11 @@ impl Out {
     /// row can also travel over the panel.
     pub(super) fn action_offset(self, width: usize, laid_out: bool, travel: usize) -> isize {
         let edge = if laid_out { width as isize } else { 0 };
+        // Follow the opening rebound into the terminal. On the return
+        // stroke the fixed window controls bound travel at the right.
+        if self.panel == self.clear && self.panel > 1. {
+            return edge - (self.panel * width as f32).round() as isize;
+        }
         let panel = self.panel.clamp(0., 1.);
         let clear = self.clear.clamp(0., panel);
         edge - (panel * width as f32 - (panel - clear) * travel.min(width) as f32).round() as isize
@@ -544,6 +549,12 @@ impl crate::TermWindow {
         self.sidebar_slides.right_dock(self.chrome_motion.now)
     }
 
+    /// Both a direct click and a dock from hover move the header actions.
+    /// Use the same sample as the panel, including mid-flight reversals.
+    pub(crate) fn right_action_slide(&self) -> Option<Out> {
+        self.sidebar_slides.out(Side::Right, self.chrome_motion.now)
+    }
+
     /// How this frame draws the sidebars on their way.
     pub(crate) fn sidebar_slide_frame(&self, now: Instant) -> Option<SidebarSlideFrame> {
         let left_out = self.sidebar_slides.out(Side::Left, now);
@@ -772,6 +783,22 @@ mod tests {
         let last = seen.last().unwrap();
         assert!((last.clear - 1.0).abs() < 0.005, "{:?}", seen);
         assert_eq!(gone, Gone::default());
+    }
+
+    #[test]
+    fn right_actions_meet_at_the_same_point_when_reversed() {
+        assert_eq!(Out::along(1.02).action_offset(300, true, 300), -6);
+        assert_eq!(Out::along(-0.02).action_offset(300, false, 300), 0);
+        for (width, buttons) in [(340, 96), (400, 98), (880, 196)] {
+            let travel = width - buttons;
+            for step in 0..=100 {
+                let out = Out::along(step as f32 / 100.);
+                let from_open = -(width as isize) + out.action_offset(travel, true, travel);
+                let from_closed = -(buttons as isize) + out.action_offset(travel, false, travel);
+                assert_eq!(from_open, from_closed);
+                assert!((-(width as isize)..=-(buttons as isize)).contains(&from_open));
+            }
+        }
     }
 
     #[test]

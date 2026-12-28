@@ -326,6 +326,7 @@ fn trailing_action_reserved_width(
     action_button_size: usize,
     action_button_gap: usize,
     window_button_count: usize,
+    window_button_size: usize,
 ) -> usize {
     fixed_clearance
         .saturating_add(action_button_count.saturating_mul(action_button_size))
@@ -336,7 +337,7 @@ fn trailing_action_reserved_width(
         )
         .saturating_add(if window_button_count > 0 {
             window_button_count
-                .saturating_mul(action_button_size + action_button_gap / 2)
+                .saturating_mul(window_button_size + action_button_gap / 2)
                 .saturating_add(action_button_gap)
         } else {
             0
@@ -411,13 +412,14 @@ mod window_tab_layout_tests {
 
     #[test]
     fn trailing_actions_keep_tabs_before_the_new_tab_button() {
-        assert_eq!(trailing_action_reserved_width(26, 2, 34, 8, 0), 102);
-        assert_eq!(trailing_action_reserved_width(26, 2, 64, 8, 0), 162);
+        assert_eq!(trailing_action_reserved_width(26, 2, 34, 8, 0, 34), 102);
+        assert_eq!(trailing_action_reserved_width(26, 2, 64, 8, 0, 60), 162);
     }
 
     #[test]
     fn trailing_actions_include_integrated_window_buttons() {
-        assert_eq!(trailing_action_reserved_width(26, 2, 34, 8, 3), 224);
+        assert_eq!(trailing_action_reserved_width(26, 2, 34, 8, 3, 34), 224);
+        assert_eq!(trailing_action_reserved_width(26, 2, 84, 8, 3, 60), 402);
     }
 
     #[test]
@@ -727,6 +729,7 @@ impl super::TermWindow {
             action_button_size,
             self.ui_px(WINDOW_TAB_LEADING_ACTION_GAP),
             window_button_count,
+            self.window_control_size(action_button_size),
         )
     }
 

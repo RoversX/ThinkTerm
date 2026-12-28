@@ -1202,7 +1202,7 @@ impl crate::TermWindow {
         let mut dock_offset = 0;
         let mut over_panel = None;
         if let Some(dock) = self
-            .right_dock()
+            .right_action_slide()
             .filter(|_| pane_right >= self.terminal_viewport_right() - 1.)
         {
             let width = self.right_sidebar_docked_width();
@@ -2032,8 +2032,6 @@ impl crate::TermWindow {
 
         let hovered = self.is_pointer_over_ui_rect(x, y, button_size, button_size);
         let pressed = hovered && self.is_pointer_pressing_ui_rect(x, y, button_size, button_size);
-        let press_inset = if pressed { 1 } else { 0 };
-        let visual_size = button_size.saturating_sub(press_inset * 2);
         if hovered {
             let chrome = self.chrome();
             let fill = if pressed {
@@ -2045,12 +2043,7 @@ impl crate::TermWindow {
             self.fill_rounded_rectangle_with_border(
                 layers,
                 1,
-                euclid::rect(
-                    (x + press_inset) as f32,
-                    (y + press_inset) as f32,
-                    visual_size as f32,
-                    visual_size as f32,
-                ),
+                euclid::rect(x as f32, y as f32, button_size as f32, button_size as f32),
                 fill,
                 color.mul_alpha(border_alpha),
                 PANE_NAV_ACTION_BUTTON_RADIUS,
@@ -2059,16 +2052,11 @@ impl crate::TermWindow {
             .context("pane nav button hover")?;
         }
 
-        let icon_size = if pressed {
-            icon_size.saturating_sub(1).max(1)
-        } else {
-            icon_size
-        };
         self.paint_pane_nav_icon(
             layers,
             icon,
-            x + press_inset + ((visual_size.saturating_sub(icon_size)) / 2),
-            y + press_inset + ((visual_size.saturating_sub(icon_size)) / 2),
+            x + button_size.saturating_sub(icon_size) / 2,
+            y + button_size.saturating_sub(icon_size) / 2,
             icon_size,
             if hovered { hover_color } else { color },
         )

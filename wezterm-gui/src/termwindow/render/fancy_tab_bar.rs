@@ -32,12 +32,23 @@ use window::WindowOps;
 use window::{IntegratedTitleButton, IntegratedTitleButtonStyle, WindowState};
 
 const WINDOW_TAB_INSET: usize = 8;
+// Keep the native-style controls clear of the sidebar tool strip even
+// when the user enlarges the tab text. Design units scale with DPI.
+const WINDOW_CONTROL_MAX: usize = 60;
 const WINDOW_TAB_ICON_GAP: usize = 8;
 const WINDOW_TAB_MIN_TEXT_COLS: usize = 3;
 const UI_SHAPE_CACHE_FONT_IDENTITY_BIT: u64 = 1u64 << 63;
 /// The largest recording of a tab row kept for the next frame.
 pub(crate) const TAB_ROW_SCRATCH_KEEP_BYTES: usize = 1 << 20;
 
+/// The Library pushes the terminal and its docked sidebar together. Only
+/// the part of the fixed button strip over the terminal needs a backing.
+fn library_button_backing(strip: usize, dock: usize, push: usize) -> usize {
+    if push == 0 {
+        return 0;
+    }
+    strip.saturating_sub(dock.saturating_sub(push))
+}
 
 /// One frame of a window tab, in row pixels. Its hit region follows
 /// the painted edges. A disappearing tab only blocks clicks.
@@ -631,7 +642,7 @@ impl crate::TermWindow {
     }
 
     pub(super) fn right_dock_tab_offset(&self, button_size: usize) -> isize {
-        let Some(dock) = self.right_dock() else {
+        let Some(dock) = self.right_action_slide() else {
             return 0;
         };
         // Window buttons stay in the corner. On macOS the toggle stays
@@ -685,10 +696,10 @@ impl crate::TermWindow {
         let mut ui_items = Vec::new();
         let mut action_right = row_right.saturating_sub(self.ui_px(WINDOW_TAB_INSET) + 2);
         // Over an open right sidebar the window's buttons are the sidebar's:
-        // see `paint_right_sidebar_window_buttons`. One sliding away holds
+        // see `paint_fixed_window_buttons`. One sliding away holds
         // them where they are, which is where the row's go once it is gone.
         if self.fancy_tab_bar_shows_window_buttons() && self.right_sidebar_width() == 0 {
-            action_right = if self.right_sidebar_holds_window_buttons() {
+            action_right = if self.window_buttons_are_fixed() {
                 action_right.saturating_sub(self.window_tab_window_buttons_width(button_size))
             } else {
                 self.paint_window_tab_window_buttons(
@@ -836,49 +847,112 @@ impl crate::TermWindow {
         Ok(ui_items)
     }
 
-    /// The window's own buttons while an open right sidebar holds them at its
-    /// top rather than the row at its end. They stay there whether the row
-    /// is shown, hidden or on its way: hidden with the row, a window that
-    /// draws its own frame could not be closed.
-    pub(crate) fn paint_right_sidebar_window_buttons(
+    pub(in crate::termwindow) fn window_control_size(&self, button_size: usize) -> usize {
+        // An overlay row uses the same slots as the header beneath it.
+        let size = if !self.window_tab_reveal.in_layout() && self.window_tab_row_drawn() {
+            self.pane_nav_button_metrics(self.pane_nav_bar_height()).2
+        } else {
+            button_size
+        };
+        size.min(self.ui_px(WINDOW_CONTROL_MAX))
+    }
+
+    fn window_control_height(&self, height: usize) -> usize {
+        height.min(self.ui_px(WINDOW_CONTROL_MAX) + 2 * self.ui_px(TAB_VERTICAL_PADDING))
+    }
+
+    /// Vertical offset, row height, glyph size and hit size. The divider
+    /// and window buttons must use the same metrics throughout the slide.
+    fn title_button_metrics(&self, row_height: usize) -> (usize, usize, usize, usize) {
+        // When the upper row is hidden the pane header owns the controls
+        // before and after docking. Its font and top inset can both differ
+        // from the upper row. Keep the anchor and hit boxes identical.
+        if !self.window_tab_reveal.in_layout() {
+            let height = self.window_control_height(self.pane_nav_bar_height());
+            let (icon, _, button) = self.pane_nav_button_metrics(height);
+            (0, height, icon, button)
+        } else {
+            let spacer = self.ui_px(WINDOW_TAB_TOP_SPACER).min(row_height);
+            let height = self.window_control_height(row_height - spacer);
+            let icon = self.ui_px(TAB_ICON_SIZE).min(height);
+            let button = height
+                .saturating_sub(self.ui_px(TAB_VERTICAL_PADDING) * 2)
+                .max(icon);
+            (spacer, height, icon, button)
+        }
+    }
+
+    pub(crate) fn sliding_divider_top(&self, top: usize) -> usize {
+        if self.right_action_slide().is_none() || !self.fancy_tab_bar_shows_window_buttons() {
+            return top;
+        }
+        let row = self.tab_bar_pixel_height().unwrap_or(0.).ceil() as usize;
+        let (offset, height, _, button) = self.title_button_metrics(row);
+        let room =
+            self.window_tab_window_buttons_width(button) + 2 * (self.ui_px(WINDOW_TAB_INSET) + 2);
+        if self.right_sidebar_on_screen_width(self.chrome_motion.now) < room as f32 {
+            top.max(self.get_os_border().top.get() as usize + offset + height)
+        } else {
+            top
+        }
+    }
+
+    /// Paint the window buttons once at the fixed corner while the header
+    /// or a panel travels underneath them. Their hit boxes stay there too.
+    pub(crate) fn paint_fixed_window_buttons(
         &self,
         layers: &mut TripleLayerQuadAllocator,
     ) -> anyhow::Result<Vec<UIItem>> {
         let row_height = self.tab_bar_pixel_height()?.ceil() as usize;
-        if row_height == 0 || !self.right_sidebar_holds_window_buttons() {
+        if row_height == 0 || !self.window_buttons_are_fixed() {
             return Ok(Vec::new());
         }
         let border = self.get_os_border();
-        let content_top_spacer = self.ui_px(WINDOW_TAB_TOP_SPACER).min(row_height);
-        let content_row_y = border.top.get() as usize + content_top_spacer;
-        let content_row_height = row_height.saturating_sub(content_top_spacer);
-        let icon_size = self.ui_px(TAB_ICON_SIZE).min(content_row_height);
-        let button_size = content_row_height
-            .saturating_sub(self.ui_px(TAB_VERTICAL_PADDING) * 2)
-            .max(icon_size);
+        let (top, content_row_height, icon_size, button_size) =
+            self.title_button_metrics(row_height);
+        let content_row_y = border.top.get() as usize + top;
         let right = self
             .dimensions
             .pixel_width
             .saturating_sub(border.right.get() as usize)
             .saturating_sub(self.ui_px(WINDOW_TAB_INSET) + 2);
         let chrome = self.chrome();
-        if self.library_push() > 0 && self.right_sidebar_width() == 0 {
-            // Over the row the Library pushed along, which goes on under
-            // them: on a ground of the row's own.
-            let width = self.window_tab_window_buttons_width(button_size) + self.ui_px(WINDOW_TAB_INSET) + 2;
+        let mut ui_items = Vec::new();
+        let inset = self.ui_px(WINDOW_TAB_INSET) + 2;
+        let left = right.saturating_sub(self.window_tab_window_buttons_width(button_size) + inset);
+        let strip = right + inset - left;
+        let width =
+            if self.window_tab_row_travel_shift().is_some() && self.right_sidebar_width() == 0 {
+                strip
+            } else {
+                library_button_backing(strip, self.right_sidebar_width(), self.library_drawn_push())
+            };
+        if width > 0 {
+            // The pane's split buttons can pass directly underneath, even
+            // with a dock still partly visible. Cover them on glass too.
+            let mut ground = self.tab_bar_surface(chrome.header_bg);
+            ground.3 = 1.0;
             self.filled_rectangle(
                 layers,
                 2,
                 euclid::rect(
-                    right.saturating_sub(width) as f32,
+                    left as f32,
                     border.top.get() as f32,
-                    (width + self.ui_px(WINDOW_TAB_INSET) + 2) as f32,
-                    row_height as f32,
+                    width as f32,
+                    (top + content_row_height) as f32,
                 ),
-                self.tab_bar_surface(chrome.header_bg),
+                ground,
             )?;
+            // Hit testing walks backwards. Leave the real buttons on top
+            // and absorb clicks in the gaps before they reach the pane.
+            ui_items.push(UIItem {
+                x: left,
+                y: border.top.get() as usize,
+                width,
+                height: top + content_row_height,
+                item_type: UIItemType::WindowTabsTravelling,
+            });
         }
-        let mut ui_items = Vec::new();
         self.paint_window_tab_window_buttons(
             layers,
             &mut ui_items,
@@ -916,7 +990,7 @@ impl crate::TermWindow {
         let mut x = bar_right.saturating_sub(self.ui_px(WINDOW_TAB_INSET) + 2);
         if parts.window_buttons {
             // A right sidebar sliding away holds them until it is gone.
-            x = if self.right_sidebar_holds_window_buttons() {
+            x = if self.window_buttons_are_fixed() {
                 x.saturating_sub(self.window_tab_window_buttons_width(button_size))
             } else {
                 self.paint_window_tab_window_buttons(
@@ -1056,13 +1130,12 @@ impl crate::TermWindow {
             && !self.config.integrated_title_buttons.is_empty()
     }
 
-    /// Whether the window's buttons are the right sidebar's, at its top
-    /// (see `paint_right_sidebar_window_buttons`): while it is docked, and
-    /// while it slides back into the edge after, the row and the pane bars
-    /// leaving them room where they go once it is gone.
-    pub(crate) fn right_sidebar_holds_window_buttons(&self) -> bool {
+    /// Let the moving row reserve the buttons' space without recording
+    /// their pixels into either the sliding row or the pane header.
+    fn window_buttons_are_fixed(&self) -> bool {
         self.fancy_tab_bar_shows_window_buttons()
-            && ((!self.right_sidebar_floats() && self.right_sidebar_docked_width() > 0)
+            && ((!self.window_tab_reveal.in_layout() && self.window_tab_row_drawn())
+                || (!self.right_sidebar_floats() && self.right_sidebar_docked_width() > 0)
                 // The row's end is pushed past the window's edge, or on its
                 // way back from there: they stay at its corner all the same.
                 || self.library_drawn_push() > 0)
@@ -1214,6 +1287,8 @@ impl crate::TermWindow {
         foreground: LinearRgba,
         muted_fg: LinearRgba,
     ) -> anyhow::Result<usize> {
+        let button_size = self.window_control_size(button_size);
+        let row_height = self.window_control_height(row_height);
         let gap = self.ui_px(WINDOW_TAB_LEADING_ACTION_GAP) / 2;
         for button in self.config.integrated_title_buttons.iter().rev() {
             action_right = action_right.saturating_sub(button_size);
@@ -1237,6 +1312,7 @@ impl crate::TermWindow {
 
     /// What `paint_window_tab_window_buttons` takes from the right.
     fn window_tab_window_buttons_width(&self, button_size: usize) -> usize {
+        let button_size = self.window_control_size(button_size);
         let gap = self.ui_px(WINDOW_TAB_LEADING_ACTION_GAP);
         self.config.integrated_title_buttons.len() * (button_size + gap / 2) + gap / 2
     }
@@ -1259,8 +1335,6 @@ impl crate::TermWindow {
         let hovered = self.is_pointer_over_ui_rect(button_x, button_y, button_size, button_size);
         let pressed = hovered
             && self.is_pointer_pressing_ui_rect(button_x, button_y, button_size, button_size);
-        let press_inset = if pressed { 1 } else { 0 };
-        let visual_size = button_size.saturating_sub(press_inset * 2);
         let close_button = button == IntegratedTitleButton::Close;
 
         if hovered {
@@ -1291,10 +1365,10 @@ impl crate::TermWindow {
                 layers,
                 2,
                 euclid::rect(
-                    (button_x + press_inset) as f32,
-                    (button_y + press_inset) as f32,
-                    visual_size as f32,
-                    visual_size as f32,
+                    button_x as f32,
+                    button_y as f32,
+                    button_size as f32,
+                    button_size as f32,
                 ),
                 fill,
                 border,
@@ -1321,11 +1395,6 @@ impl crate::TermWindow {
             IntegratedTitleButton::Maximize => SvgIcon::Square,
             IntegratedTitleButton::Close => SvgIcon::X,
         };
-        let icon_size = if pressed {
-            icon_size.saturating_sub(1).max(1)
-        } else {
-            icon_size
-        };
         let icon_color = if close_button && hovered {
             LinearRgba(1.0, 1.0, 1.0, 1.0)
         } else if hovered {
@@ -1336,8 +1405,8 @@ impl crate::TermWindow {
         self.paint_fancy_tab_icon(
             layers,
             icon,
-            button_x + press_inset + (visual_size.saturating_sub(icon_size) / 2),
-            button_y + press_inset + (visual_size.saturating_sub(icon_size) / 2),
+            button_x + (button_size.saturating_sub(icon_size) / 2),
+            button_y + (button_size.saturating_sub(icon_size) / 2),
             icon_size,
             icon_color,
         )
@@ -1807,8 +1876,6 @@ impl crate::TermWindow {
         let hovered = self.is_pointer_over_ui_rect(button_x, button_y, button_size, button_size);
         let pressed = hovered
             && self.is_pointer_pressing_ui_rect(button_x, button_y, button_size, button_size);
-        let press_inset = if pressed { 1 } else { 0 };
-        let visual_size = button_size.saturating_sub(press_inset * 2);
         if hovered {
             let chrome = self.chrome();
             let fill = if pressed {
@@ -1822,10 +1889,10 @@ impl crate::TermWindow {
                 layers,
                 2,
                 euclid::rect(
-                    (button_x + press_inset) as f32,
-                    (button_y + press_inset) as f32,
-                    visual_size as f32,
-                    visual_size as f32,
+                    button_x as f32,
+                    button_y as f32,
+                    button_size as f32,
+                    button_size as f32,
                 ),
                 fill,
                 foreground.mul_alpha(border_alpha),
@@ -1843,16 +1910,11 @@ impl crate::TermWindow {
             item_type,
         });
 
-        let icon_size = if pressed {
-            icon_size.saturating_sub(1).max(1)
-        } else {
-            icon_size
-        };
         self.paint_fancy_tab_icon(
             layers,
             icon,
-            button_x + press_inset + (visual_size.saturating_sub(icon_size) / 2),
-            button_y + press_inset + (visual_size.saturating_sub(icon_size) / 2),
+            button_x + (button_size.saturating_sub(icon_size) / 2),
+            button_y + (button_size.saturating_sub(icon_size) / 2),
             icon_size,
             if hovered || lit { foreground } else { muted_fg },
         )
@@ -1919,8 +1981,6 @@ impl crate::TermWindow {
         let hovered = self.is_pointer_over_ui_rect(button_x, button_y, button_size, button_size);
         let pressed = hovered
             && self.is_pointer_pressing_ui_rect(button_x, button_y, button_size, button_size);
-        let press_inset = if pressed { 1 } else { 0 };
-        let visual_size = button_size.saturating_sub(press_inset * 2);
         if hovered {
             let chrome = self.chrome();
             let fill = if pressed {
@@ -1934,10 +1994,10 @@ impl crate::TermWindow {
                 layers,
                 2,
                 euclid::rect(
-                    (button_x + press_inset) as f32,
-                    (button_y + press_inset) as f32,
-                    visual_size as f32,
-                    visual_size as f32,
+                    button_x as f32,
+                    button_y as f32,
+                    button_size as f32,
+                    button_size as f32,
                 ),
                 fill,
                 foreground.mul_alpha(border_alpha),
@@ -1955,16 +2015,11 @@ impl crate::TermWindow {
             item_type: UIItemType::RightSidebarToggle,
         });
 
-        let icon_size = if pressed {
-            icon_size.saturating_sub(1).max(1)
-        } else {
-            icon_size
-        };
         self.paint_fancy_tab_icon(
             layers,
             self.right_sidebar_toggle_icon(),
-            button_x + press_inset + (visual_size.saturating_sub(icon_size) / 2),
-            button_y + press_inset + (visual_size.saturating_sub(icon_size) / 2),
+            button_x + (button_size.saturating_sub(icon_size) / 2),
+            button_y + (button_size.saturating_sub(icon_size) / 2),
             icon_size,
             if hovered { foreground } else { muted_fg },
         )
@@ -2697,6 +2752,19 @@ mod pixel_clip_tests {
         slot.moving = true;
         slot.close_opacity = 0.;
         assert_eq!(slot.close_alpha(true, true), 0.);
+    }
+
+    #[test]
+    fn library_keeps_the_window_buttons_clear_of_the_moving_pane_header() {
+        for strip in [64, 110, 220] {
+            for dock in [0, 200, 400, 800] {
+                assert_eq!(super::library_button_backing(strip, dock, 0), 0);
+                for push in 1..=900 {
+                    let cover = super::library_button_backing(strip, dock, push);
+                    assert_eq!(cover + dock.saturating_sub(push).min(strip), strip);
+                }
+            }
+        }
     }
 
     #[test]

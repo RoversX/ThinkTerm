@@ -5950,8 +5950,9 @@ impl crate::TermWindow {
                     .context("paint_right_sidebar")?;
             }
 
+            let moving_actions = self.right_action_slide().is_some();
             let defer_trailing_actions =
-                docking.is_some() || (!cfg!(target_os = "macos") && right_hover_overlay.is_some());
+                moving_actions || (!cfg!(target_os = "macos") && right_hover_overlay.is_some());
             let tab_items = if let Some(slide) = sidebar_slide {
                 // With the rest of what is between the sidebars.
                 self.paint_tab_row_between_sliding_sidebars(
@@ -5984,11 +5985,6 @@ impl crate::TermWindow {
             }
             self.ui_items.extend(slide_items);
             self.ui_items.extend(tab_items);
-            // Over an open right sidebar, whatever the row is doing.
-            let window_buttons = self
-                .paint_right_sidebar_window_buttons(&mut chrome_layers)
-                .context("paint window buttons over the right sidebar")?;
-            self.ui_items.extend(window_buttons);
             drop(chrome_layers);
             // The sidebar on its way into its Library card, over the tab row.
             self.paint_library_flight()
@@ -6051,7 +6047,7 @@ impl crate::TermWindow {
                 buttons.apply_to_single_layer(&mut layers, 2, 0.0, clip)?;
                 self.ui_items
                     .extend(button_items.into_iter().filter_map(|mut item| {
-                        if docking.is_some()
+                        if moving_actions
                             && !matches!(item.item_type, UIItemType::RightSidebarToggle)
                         {
                             item.item_type = UIItemType::WindowTabsTravelling;
@@ -6079,6 +6075,14 @@ impl crate::TermWindow {
                     .context("paint right sidebar hover arming hint")?;
                 }
             }
+
+            // A floating sidebar paints a solid background over a fully
+            // revealed row. Keep fixed buttons and their hits above it,
+            // including when the auto-hidden row is held open.
+            let window_buttons = self
+                .paint_fixed_window_buttons(&mut layer.quad_allocator())
+                .context("paint fixed window buttons")?;
+            self.ui_items.extend(window_buttons);
 
             // The tab row's own, along the top edge, where the pointer goes
             // by on its way to the pane bars far more often: it fades up as

@@ -397,10 +397,17 @@ impl crate::TermWindow {
         // Keyed to the DOCKED state, not the transient hover reveal: while
         // the panel is only hover-previewed the button reads "open", telling
         // the truth about what a click does (pin it open).
-        if self.workspace_sidebar_collapsed {
-            SvgIcon::PanelLeftOpen
-        } else {
+        let open = self
+            .sidebar_slides
+            .out(
+                crate::termwindow::sidebar_slide::Side::Left,
+                self.chrome_motion.now,
+            )
+            .map_or(!self.workspace_sidebar_collapsed, |out| out.clear >= 0.5);
+        if open {
             SvgIcon::PanelLeftClose
+        } else {
+            SvgIcon::PanelLeftOpen
         }
     }
 
@@ -1819,7 +1826,16 @@ impl crate::TermWindow {
                         sidebar_toggle_size as f32,
                         sidebar_toggle_size as f32,
                     ),
-                    chrome.sidebar_button_hover_bg,
+                    if self.is_pointer_pressing_ui_rect(
+                        sidebar_toggle_x,
+                        sidebar_toggle_y,
+                        sidebar_toggle_size,
+                        sidebar_toggle_size,
+                    ) {
+                        chrome.sidebar_row_pressed_bg
+                    } else {
+                        chrome.sidebar_button_hover_bg
+                    },
                     self.ui_f32(SIDEBAR_ROW_RADIUS),
                 )
                 .context("sidebar toolbar toggle button")?;
@@ -4403,7 +4419,9 @@ impl crate::TermWindow {
             layers,
             layer_num,
             rect,
-            if hovered {
+            if hovered && !dimmed && !self.current_mouse_buttons.is_empty() {
+                chrome.sidebar_row_pressed_bg
+            } else if hovered {
                 chrome.sidebar_button_hover_bg
             } else {
                 chrome.sidebar_button_bg.mul_alpha(fade)
@@ -4599,7 +4617,9 @@ impl crate::TermWindow {
         chrome: UiPalette,
         hovered: bool,
     ) -> anyhow::Result<()> {
-        let (fill, strength) = if hovered {
+        let (fill, strength) = if hovered && !self.current_mouse_buttons.is_empty() {
+            (chrome.sidebar_row_pressed_bg, 1.0)
+        } else if hovered {
             (chrome.sidebar_button_hover_bg, 1.0)
         } else {
             (chrome.sidebar_button_bg, GLASS_BUTTON_STRENGTH)
