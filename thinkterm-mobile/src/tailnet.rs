@@ -848,19 +848,23 @@ mod held {
         }
 
         #[test]
-        fn the_datagrams_stream_is_wider_than_the_system_makes_one() {
-            let plain = std::os::unix::net::UnixStream::pair().unwrap().0;
-            let plain = socket2::SockRef::from(&plain);
+        fn both_datagram_stream_ends_get_the_buffer_space_the_kernel_grants() {
+            // The default can already be at the limit. Measure what a
+            // 512 KiB request gets on this kernel, separately each way.
+            let (reference, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let reference = socket2::SockRef::from(&reference);
+            let _ = reference.set_send_buffer_size(512 * 1024);
+            let _ = reference.set_recv_buffer_size(512 * 1024);
             let (near, far) = super::stream_pair().unwrap();
             for (which, end) in
                 [("near", socket2::SockRef::from(&near)), ("far", socket2::SockRef::from(&far))]
             {
                 assert!(
-                    end.send_buffer_size().unwrap() > plain.send_buffer_size().unwrap(),
+                    end.send_buffer_size().unwrap() >= reference.send_buffer_size().unwrap(),
                     "{which}: sending"
                 );
                 assert!(
-                    end.recv_buffer_size().unwrap() > plain.recv_buffer_size().unwrap(),
+                    end.recv_buffer_size().unwrap() >= reference.recv_buffer_size().unwrap(),
                     "{which}: receiving"
                 );
             }
