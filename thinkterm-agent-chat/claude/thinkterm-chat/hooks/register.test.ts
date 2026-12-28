@@ -873,21 +873,21 @@ test('each operation gets its own wait once it reaches the front', async ($, on)
 })
 
 for (const change of [{ op: 'model', model: 'opus' }, { op: 'send', text: '/model opus' }]) {
-  test(`an unconfirmed ${change.op} cannot take a queued prompt to the old model`, async ($, on) => {
+  test(`an unconfirmed ${change.op} holds a queued prompt for five seconds at most`, async ($, on) => {
     const { ask, hold, pass, settle, prompts, events } = world(on, LINUX, A_SOCKET, { commands: ['model'] })
     const release = hold('model')
     ask(change, { op: 'send', text: 'private', pictures: [A_PICTURE], itemId: 'first' })
     await $.session.start(SESSION)
     await pass(4000)
-    expect(events.some(e => e.dropped)).toBe(false)
-    await pass(2000)
     expect(prompts).toEqual([])
-    expect(events.filter(e => e.dropped).map(e => e.itemId)).toEqual(['first'])
+    await pass(2000)
+    expect(prompts).toEqual([`private\n${A_PICTURE}`])
     release()
     await settle()
     ask({ op: 'send', text: 'after' })
     await settle()
-    expect(prompts).toEqual(['after'])
+    expect(prompts).toEqual([`private\n${A_PICTURE}`, 'after'])
+    expect(events.some(e => e.dropped)).toBe(false)
   })
 }
 

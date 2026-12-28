@@ -10,7 +10,7 @@
 // turns all of it into the chat.
 import type { Register } from 'claude-code'
 
-const MOD_VERSION = 16
+const MOD_VERSION = 17
 
 /** ThinkTerm's chat folder, under the home folder. */
 const CHAT_DIR = '/.local/state/thinkterm/agent-chat'
@@ -787,7 +787,8 @@ async function say($: any, link: Link, op: any, session: string): Promise<void> 
   if (!(await current($, session))) {
     return drop('Cannot confirm the original session. Check the session before sending again.')
   }
-  if (selection.changing || (selection.failure !== undefined && op.modelAck !== selection.failure)) {
+  // One still pending has had its wait (`inOrder`); a denied one stops this.
+  if (selection.failure !== undefined && op.modelAck !== selection.failure) {
     return drop('Model change not confirmed. Check the model and send the message again.')
   }
   if (name && commandNames.has(name)) {
