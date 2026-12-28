@@ -9,7 +9,7 @@ use config::{
 use dwrote::{FontDescriptor, FontStretch, FontStyle, FontWeight};
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use winapi::shared::windef::{HDC, HFONT};
 use winapi::um::dwrite::*;
 use winapi::um::winbase::MulDiv;
@@ -22,50 +22,93 @@ use winapi::um::wingdi::{
 /// functions provided by the font-loader crate.
 pub struct GdiFontLocator {}
 
-fn extract_raw_font_data(font: HFONT, name: &str) -> anyhow::Result<FontDataSource> {
-    unsafe {
-        let hdc = CreateCompatibleDC(std::ptr::null_mut());
-        SelectObject(hdc, font as *mut _);
+// Weak references let the last user free even a large font collection.
+type LiveFonts = Mutex<Vec<Weak<Box<[u8]>>>>;
 
-        // GetFontData can retrieve different parts of the font data.
-        // We want to fetch the entire font file, but things are made
-        // more complicated because the file may be a TTC file.
-        // In that case, the full file data isn't full parsable
-        // as a TTF so we need to ask specifically for the TTC file,
-        // and then try to reverse engineer which element of the TTC
-        // is the one we were looking for.
-
-        // See if we can retrieve the ttc data as a first try
-        let ttc_table = 0x66637474; // 'ttcf'
-
-        let ttc_size = GetFontData(hdc, ttc_table, 0, std::ptr::null_mut(), 0);
-
-        let data = if ttc_size > 0 && ttc_size != GDI_ERROR {
-            let mut data = vec![0u8; ttc_size as usize];
-            GetFontData(hdc, ttc_table, 0, data.as_mut_ptr() as *mut _, ttc_size);
-
-            Ok(data)
-        } else {
-            // Otherwise: presumably a regular ttf
-
-            let size = GetFontData(hdc, 0, 0, std::ptr::null_mut(), 0);
-            match size {
-                _ if size > 0 && size != GDI_ERROR => {
-                    let mut data = vec![0u8; size as usize];
-                    GetFontData(hdc, 0, 0, data.as_mut_ptr() as *mut _, size);
-                    Ok(data)
-                }
-                _ => Err(anyhow::anyhow!("Failed to get font data")),
+/// GDI can return the same file for different sizes, weights and faces.
+/// Only share the bytes. Each handle still resolves its own face and style.
+fn read_font_data(
+    pool: &LiveFonts,
+    size: usize,
+    mut read: impl FnMut(usize, &mut [u8]) -> bool,
+) -> anyhow::Result<Arc<Box<[u8]>>> {
+    // Compare large fonts in chunks so a cache hit needs only a small
+    // scratch buffer. Never hold the lock across a call to GDI.
+    const CHUNK: usize = 256 * 1024;
+    if size > CHUNK {
+        let candidate = pool
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|data| data.len() == size);
+        if let Some(data) = candidate {
+            let mut scratch = vec![0; CHUNK];
+            if data.chunks(CHUNK).enumerate().all(|(index, chunk)| {
+                let buf = &mut scratch[..chunk.len()];
+                read(index * CHUNK, buf) && buf == chunk
+            }) {
+                return Ok(data);
             }
-        };
-        DeleteDC(hdc);
-        let data = data?;
-
-        Ok(FontDataSource::Memory {
-            data: Arc::new(data.into_boxed_slice()),
-            name: name.to_string(),
-        })
+        }
     }
+
+    // A partial read can fail even when the driver supports a full read.
+    // Check again under the lock in case another thread loaded the font.
+    let mut bytes = vec![0; size];
+    anyhow::ensure!(read(0, &mut bytes), "Failed to read the complete font");
+    let mut live = pool.lock().unwrap_or_else(|err| err.into_inner());
+    live.retain(|entry| entry.strong_count() > 0);
+    for data in live.iter().filter_map(Weak::upgrade) {
+        if data[..] == bytes[..] {
+            return Ok(data);
+        }
+    }
+
+    let data = Arc::new(bytes.into_boxed_slice());
+    live.push(Arc::downgrade(&data));
+    Ok(data)
+}
+
+unsafe fn read_selected_font(hdc: HDC) -> anyhow::Result<Arc<Box<[u8]>>> {
+    // Request the whole collection for TTC faces. A zero table selects
+    // the complete file for a standalone font.
+    let collection = u32::from_le_bytes(*b"ttcf");
+    let size = GetFontData(hdc, collection, 0, std::ptr::null_mut(), 0);
+    let (table, size) = if size > 0 && size != GDI_ERROR {
+        (collection, size)
+    } else {
+        (0, GetFontData(hdc, 0, 0, std::ptr::null_mut(), 0))
+    };
+    anyhow::ensure!(size > 0 && size != GDI_ERROR, "Failed to get font size");
+
+    static LIVE: LiveFonts = Mutex::new(Vec::new());
+    read_font_data(&LIVE, size as usize, |offset, buf| {
+        let len = buf.len() as u32;
+        GetFontData(hdc, table, offset as u32, buf.as_mut_ptr().cast(), len) == len
+    })
+}
+
+fn extract_raw_font_data(font: HFONT, name: &str) -> anyhow::Result<FontDataSource> {
+    anyhow::ensure!(!font.is_null(), "Failed to create font");
+    let data = unsafe {
+        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+        anyhow::ensure!(!hdc.is_null(), "Failed to create font device context");
+        let previous = SelectObject(hdc, font.cast());
+        if previous.is_null() {
+            DeleteDC(hdc);
+            anyhow::bail!("Failed to select font");
+        }
+        let result = read_selected_font(hdc);
+        SelectObject(hdc, previous);
+        DeleteDC(hdc);
+        result?
+    };
+
+    Ok(FontDataSource::Memory {
+        data,
+        name: name.to_string(),
+    })
 }
 
 fn extract_font_data(
@@ -398,5 +441,89 @@ impl FontLocator for GdiFontLocator {
         fonts.sort();
 
         Ok(fonts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_bytes(pool: &LiveFonts, bytes: &[u8]) -> Arc<Box<[u8]>> {
+        read_font_data(pool, bytes.len(), |offset, buf| {
+            buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+            true
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn large_font_hits_check_the_last_byte_without_a_full_size_read() {
+        let pool = LiveFonts::default();
+        let mut bytes = vec![42; 1024 * 1024 + 1];
+        let first = read_bytes(&pool, &bytes);
+        let same = read_font_data(&pool, bytes.len(), |offset, buf| {
+            assert!(buf.len() < bytes.len());
+            buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+            true
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+
+        *bytes.last_mut().unwrap() = 0;
+        let other = read_bytes(&pool, &bytes);
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(&other[..], &bytes[..]);
+    }
+
+    #[test]
+    fn partial_read_failure_falls_back_to_a_checked_full_read() {
+        let pool = LiveFonts::default();
+        let bytes = vec![17; 512 * 1024 + 3];
+        let first = read_bytes(&pool, &bytes);
+        let same = read_font_data(&pool, bytes.len(), |_, buf| {
+            if buf.len() != bytes.len() {
+                return false;
+            }
+            buf.copy_from_slice(&bytes);
+            true
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(read_font_data(&pool, bytes.len(), |_, _| false).is_err());
+    }
+
+    #[test]
+    fn concurrent_reads_share_font_bytes_only_while_in_use() {
+        let pool = LiveFonts::default();
+        let barrier = std::sync::Barrier::new(2);
+        let load = || {
+            read_font_data(&pool, 4, |_, buf| {
+                // Both readers start with an empty pool.
+                barrier.wait();
+                buf.copy_from_slice(&[1, 2, 3, 4]);
+                true
+            })
+            .unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let other = scope.spawn(load);
+            (load(), other.join().unwrap())
+        });
+        let weak = Arc::downgrade(&first);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        drop(second);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn same_length_and_prefix_do_not_identify_a_font() {
+        let pool = LiveFonts::default();
+        let first = read_bytes(&pool, &[5, 6, 7, 8]);
+        let other = read_bytes(&pool, &[5, 6, 7, 9]);
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(&other[..], &[5, 6, 7, 9]);
     }
 }
