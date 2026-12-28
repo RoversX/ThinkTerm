@@ -1431,7 +1431,8 @@ class TerminalModel(
     val chatFiles = mutableStateListOf<ChatFile>()
 
     /// The composer and any outstanding receipt keep the same draft when
-    /// Codex first names its thread. A replacement thread gets its own.
+    /// Codex first names its thread. A replacement thread gets its own;
+    /// with Claude the draft stays in the field whichever session is on show.
     class ChatDraft {
         var text by mutableStateOf("")
         var maybeSent by mutableStateOf<String?>(null)
@@ -1449,9 +1450,9 @@ class TerminalModel(
         val previous = chat
         if (previous?.binding == next.binding && previous?.sessionKey == next.sessionKey) return
         val key = draftKey(next)
-        val first = (chatWith?.agent == "codex" || chatWith?.agent == "claude") &&
-            previous?.binding == null && !next.binding.isNullOrEmpty()
-        if (first) {
+        val stays = !next.binding.isNullOrEmpty() &&
+            (chatWith?.agent == "claude" || chatWith?.agent == "codex" && previous?.binding == null)
+        if (stays) {
             chatDrafts.remove(draftKey(previous))
             val saved = chatDrafts.put(key, chatDraft)
             if (saved != null && saved !== chatDraft) {

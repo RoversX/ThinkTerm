@@ -1936,7 +1936,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published private(set) var chatThumbs: [String: UIImage] = [:] { didSet { chatFeed.thumbs = chatThumbs } }
     private var chatFilesTimer: Timer?
     /// The editor and any pending receipt refer to the same draft through
-    /// discovery. Another conversation gets its own object.
+    /// discovery. Another conversation gets its own object; with Claude the
+    /// draft stays in the field whichever session is on show.
     final class ChatDraft: ObservableObject {
         @Published var text = ""
         @Published var maybeSent: String?
@@ -1958,9 +1959,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private func updateDraft(_ previous: ChatState?, _ next: ChatState) {
         guard previous?.binding != next.binding || previous?.session_key != next.session_key else { return }
         let key = draftKey(next)
-        let first = (chatWith?.agent == "codex" || chatWith?.agent == "claude")
-            && previous?.binding == nil && next.binding?.isEmpty == false
-        if first {
+        let stays = next.binding?.isEmpty == false
+            && (chatWith?.agent == "claude" || chatWith?.agent == "codex" && previous?.binding == nil)
+        if stays {
             chatDrafts.removeValue(forKey: draftKey(previous))
             if let saved = chatDrafts.updateValue(chatDraft, forKey: key), saved !== chatDraft {
                 chatDraft.text = [saved.text, chatDraft.text].filter { !$0.isEmpty }.joined(separator: "\n")
