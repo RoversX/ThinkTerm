@@ -176,8 +176,8 @@ struct Outgoing {
     failed: Option<String>,
     /// An explicit refusal cannot be acknowledged by matching history text.
     retry_only: bool,
-    /// Said while the chat was not connected: it goes once it is
-    /// (`take_held`), as nothing of it left the phone.
+    /// Nothing of this left the phone. Unless marked failed, it goes
+    /// once the chat is connected (`take_held`).
     held: bool,
     /// The Claude session it was said in, when another is on show, and that
     /// one's older messages: only a newer one there shows it arrived.
@@ -1119,10 +1119,20 @@ impl Chat {
             Ev::Commands { commands } => self.commands = commands,
             Ev::Context { context } => self.context = Some(context),
             Ev::Ask { ask } => {
+                if self.agent == "codex" && ask.id.starts_with(crate::CODEX_PICK) {
+                    self.give_up("the Codex conversation is not confirmed");
+                }
                 self.asks.retain(|held| held.id != ask.id);
                 self.asks.push(ask);
             }
-            Ev::Resolved { id } => self.asks.retain(|held| held.id != id),
+            Ev::Resolved { id } => {
+                // Conversation may just have restored held rows. Choosing
+                // history to view is not consent to send them.
+                if self.agent == "codex" && id.starts_with(crate::CODEX_PICK) {
+                    self.give_up("the Codex conversation needed confirmation");
+                }
+                self.asks.retain(|held| held.id != id);
+            }
             Ev::Done { what: Done::Installed } => {
                 let mut args = FluentArgs::new();
                 args.set("agent", display_name(&self.agent));
@@ -1488,8 +1498,10 @@ impl Chat {
 
     pub fn view(&self) -> ChatView {
         let agent = display_name(&self.agent);
+        let choosing = self.codex_picker().is_some();
         let (state, state_label) = match (&self.problem, self.state) {
             (Some(_), _) => ("problem", String::new()),
+            (None, _) if choosing => ("blocked", tr("right-agents-state-blocked")),
             (None, None) if self.again => ("connecting", tr("chat-reconnecting")),
             // Why it is not connected yet, when the bridge is having the
             // agent take its extension in.
@@ -1598,10 +1610,11 @@ impl Chat {
             binding: self.binding.clone(),
             session_key: self.session_key.clone(),
             can_send: self.problem.is_none()
+                && !choosing
                 && self.binding.as_deref() != Some("")
                 && (self.agent != "soul" || (self.binding.is_some() && self.connected())),
             can_stop: self.problem.is_none() && self.state == Some(AgentState::Working),
-            can_attach: self.problem.is_none() && self.protocol >= 2,
+            can_attach: self.problem.is_none() && !choosing && self.protocol >= 2,
             commands: self.command_views(),
             context: self.context_view(),
             outdated: (self.outdated && self.problem.is_none()).then(|| {
@@ -1667,6 +1680,16 @@ impl Chat {
             });
         }
         rows
+    }
+
+    /// The active picker whose answer can confirm a conversation.
+    pub fn codex_picker(&self) -> Option<&str> {
+        let id = self.asks.first()?.id.as_str();
+        (self.agent == "codex" && id.starts_with(crate::CODEX_PICK)).then_some(id)
+    }
+
+    fn codex_send_blocked(&self) -> bool {
+        self.agent == "codex" && (self.problem.is_some() || self.codex_picker().is_some())
     }
 
     /// The agent can be spoken to now: greeted, and nothing wrong.
@@ -1800,6 +1823,9 @@ impl Chat {
     /// now, or none while the chat is not connected -- it is held then, to
     /// go once it is.
     pub fn resend(&mut self, id: &str) -> Option<(String, Vec<Attachment>)> {
+        if self.codex_send_blocked() {
+            return None;
+        }
         let ready = self.connected() && self.history_seen;
         let out = self.outgoing.iter_mut().find(|out| out.id == id && out.failed.is_some())?;
         // A tap just as the channel drops cannot pre-authorize a duplicate
@@ -1830,8 +1856,9 @@ impl Chat {
     /// The chat stopped, and does not come back by itself: all that is on
     /// its way, held or not, is marked, to be sent again.
     fn give_up(&mut self, why: &str) {
+        // Failure stops automatic delivery. Keep held rows distinct from
+        // sends that a matching history item could still acknowledge.
         for out in &mut self.outgoing {
-            out.held = false;
             out.failed.get_or_insert_with(|| why.to_string());
         }
         self.last_sent = None;
@@ -2078,6 +2105,10 @@ impl Chat {
     /// prompt. An attachment alone would start with a Unix path, which
     /// Claude Code treats as a slash command.
     pub fn prepare_send(&mut self, text: String, attachments: &[Attachment]) -> Option<String> {
+        if self.codex_send_blocked() {
+            self.draft_kept();
+            return None;
+        }
         if attachments.is_empty() {
             return self.may_send(&text).then_some(text);
         }
@@ -3182,6 +3213,7 @@ fn ask_view(ask: &Ask) -> AskView {
             AskKind::Tool => tr("chat-ask-tool"),
             AskKind::Access => tr("chat-ask-access"),
             // One question is the card's own; several are listed under it.
+            AskKind::Question if ask.id.starts_with(crate::CODEX_PICK) => tr("chat-pick-codex-thread"),
             AskKind::Question => match &ask.questions[..] {
                 [only] => only.question.clone(),
                 _ => tr("chat-ask-questions"),
@@ -3267,6 +3299,7 @@ fn problem_view(need: Option<Need>, detail: &str, agent_id: &str, can_load: bool
         ),
         Some(Need::PiRestart) => ("chat-need-pi-restart", retry()),
         Some(Need::CodexDaemon) => ("chat-need-codex-daemon", retry()),
+        Some(Need::CodexThread) if detail == crate::CODEX_UNCERTAIN => ("chat-uncertain-codex-thread", retry()),
         Some(Need::CodexThread) => ("chat-need-codex-thread", retry()),
         Some(Need::OpenCodeService) => ("chat-need-opencode-service", retry()),
         Some(Need::OpenCodeSession) => ("chat-need-opencode-session", retry()),
@@ -3729,6 +3762,28 @@ mod tests {
             assert_eq!(chat.view().binding.as_deref(), Some(next));
             assert_eq!(chat.view().session_key.as_deref(), (!next.is_empty()).then_some(next));
         }
+    }
+
+    #[test]
+    fn a_codex_pick_keeps_an_unsent_draft_even_if_history_has_the_same_text() {
+        let mut chat = Chat::new(1, "codex");
+        let id = format!("{}1", crate::CODEX_PICK);
+        let early = chat.sending("continue", &[]).unwrap();
+        chat.apply(Ev::Ask { ask: Ask {
+            id: id.clone(), kind: AskKind::Question, network_access: false, cancel_turn: false,
+            body: String::new(), reason: None, cwd: None, choices: vec![Choice::Accept], questions: vec![],
+        }});
+        assert!(chat.resend(&early).is_none());
+        chat.apply(Ev::Conversation { id: "codex:a".into() });
+        chat.apply(Ev::Resolved { id });
+        chat.apply(Ev::Hello { protocol: crate::PROTOCOL, agent: "codex".into(), title: None, guessed: false });
+        let message = |id: &str| Item::User { id: id.into(), text: "continue".into(), attachments: vec![] };
+        chat.apply(Ev::History { items: vec![message("old")], more: false, reset: true });
+        assert!(chat.take_held().is_empty());
+        assert_eq!(chat.view().rows.len(), 2);
+        assert_eq!(chat.resend(&early), Some(("continue".into(), vec![])));
+        chat.apply(Ev::Item { item: message("new"), partial: false });
+        assert!(chat.outgoing.is_empty());
     }
 
     #[test]

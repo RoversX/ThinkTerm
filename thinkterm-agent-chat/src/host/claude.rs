@@ -1750,6 +1750,7 @@ impl Chat {
                 self.queue_selection_or_send(json!({ "op": "model", "model": model, "effort": effort }));
             }
             Op::Answer { ask, choice, answers, .. } => self.answer(&ask, choice, answers)?,
+            Op::PickCodex { .. } => self.out.refused("no Codex conversation to choose")?,
             Op::Older => self.older()?,
             // Open is answered where ops are read (`read_ops`).
             Op::Install | Op::Reload | Op::Open { .. } => {}

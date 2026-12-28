@@ -1599,6 +1599,7 @@ impl Chat {
             // Only the terminal connection validates the pane binding. The gateway
             // supports workflow mutations only on its unrestricted connection.
             Op::Task { .. } => bail!(crate::WORKFLOW_CONTROLS_UNAVAILABLE),
+            Op::PickCodex { .. } => bail!("no Codex conversation to choose"),
             Op::Open { path } => {
                 let location = self.action(gw, json!({"kind":"working_directory"}))?;
                 let cwd = PathBuf::from(

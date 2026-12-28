@@ -34,6 +34,11 @@ mod paths;
 #[cfg(feature = "view")]
 pub mod view;
 
+/// A bridge question answered locally, before joining a Codex thread.
+pub const CODEX_PICK: &str = "thinkterm:codex:pick:";
+/// Keep the existing CodexThread wire error so older clients also stop retrying.
+pub const CODEX_UNCERTAIN: &str = "Cannot confirm this pane's Codex conversation";
+
 /// The command that has a running agent take ThinkTerm's extension in
 /// anew: Pi's `/reload`; OMP's reloads only its plugins, and its
 /// `/restart` the extensions too; Claude Code's `/reload-plugins`.
@@ -116,6 +121,9 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         selections: Vec<Vec<String>>,
     },
+    /// Only a client that blocks sending during the picker and keeps
+    /// queued drafts for manual retry may confirm a Codex conversation.
+    PickCodex { ask: String, thread: String },
     /// History from before the oldest item sent so far.
     Older,
     /// Put ThinkTerm's extension into the agent, after an

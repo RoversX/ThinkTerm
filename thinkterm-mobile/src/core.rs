@@ -1863,7 +1863,19 @@ impl State {
                     "accept_for_session" => ChatChoice::AcceptForSession,
                     _ => ChatChoice::Decline,
                 };
-                self.chat_op_or_end(ChatOp::Answer { ask, choice, answers, selections });
+                if let Some(picker) = self.chat.as_ref().and_then(|chat| chat.model.codex_picker()) {
+                    if ask != picker || choice != ChatChoice::Accept {
+                        return;
+                    }
+                    let thread = match (selections.as_slice(), answers.as_slice()) {
+                        ([], [one]) => one,
+                        ([picks], _) if picks.len() == 1 => &picks[0],
+                        _ => return,
+                    };
+                    self.chat_op_or_end(ChatOp::PickCodex { ask, thread: thread.clone() });
+                } else {
+                    self.chat_op_or_end(ChatOp::Answer { ask, choice, answers, selections });
+                }
             }
             ChatCmd::Interrupt => {
                 self.chat_op_or_end(ChatOp::Interrupt);
@@ -3804,7 +3816,31 @@ impl State {
                             }
                             return;
                         }
+                        // Older hosts join their best guess without asking.
+                        // Retire that generation before history or a rename
+                        // can make it look like a confirmed conversation.
+                        if matches!(&event, thinkterm_agent_chat::Ev::Hello { agent, guessed: true, .. } if agent == "codex") {
+                            if let Some(link) = &self.link { link.chat_close(generation); }
+                            chat.generation = 0;
+                            chat.model.apply(thinkterm_agent_chat::Ev::Error {
+                                need: Some(thinkterm_agent_chat::Need::CodexThread),
+                                message: thinkterm_agent_chat::CODEX_UNCERTAIN.into(),
+                                can_load: false,
+                            });
+                            self.chat_ended(false, thinkterm_agent_chat::CODEX_UNCERTAIN);
+                            self.publish_chat();
+                            return;
+                        }
                         let rebound = match &event {
+                            thinkterm_agent_chat::Ev::Ask { ask }
+                                if chat.agent == "codex" && ask.id.starts_with(thinkterm_agent_chat::CODEX_PICK)
+                                    && chat.model.binding().is_some() =>
+                            {
+                                // The previous channel may have left an empty
+                                // binding, on which the shell cannot answer.
+                                chat.leave_codex(&mut self.pending_sends);
+                                true
+                            }
                             thinkterm_agent_chat::Ev::Conversation { id } if chat.model.binding() != Some(id.as_str()) => {
                                 if chat.agent == "codex" && id.is_empty() {
                                     // Codex's conversation went (its terminal
@@ -5505,6 +5541,88 @@ mod tests {
             assert_eq!(send["binding"], "codex:a");
             assert_eq!(send["attachments"][0]["name"], name);
         }
+    }
+
+    #[test]
+    fn a_guess_from_an_older_codex_bridge_cannot_receive_a_message() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::Ev;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "codex".into(), subscription: Some(1) });
+        let generation = state.chat.as_ref().unwrap().generation;
+        let deliver = |state: &mut State, event: Ev| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let send = || ChatCmd::Send { text: "draft".into(), attachments: vec![] };
+        state.chat_cmd(send());
+        deliver(&mut state, Ev::Conversation { id: "codex:new".into() });
+        for guessed in [true, false] {
+            deliver(&mut state, Ev::Hello { protocol: 3, agent: "codex".into(), title: None, guessed });
+        }
+        deliver(&mut state, Ev::History { items: vec![], more: false, reset: true });
+        state.handle(Cmd::ChatAction(Some("codex:new".into()), send()));
+        let chat = state.chat.as_ref().unwrap();
+        assert!(chat.model.has_problem());
+        assert!(!chat.model.view().can_send);
+        assert_eq!(chat.generation, 0);
+        assert!(state.chat_redial_at.is_none());
+        assert!(!std::iter::from_fn(|| wire.try_recv().ok()).any(|op| matches!(op, Out::ChatLine { .. })));
+    }
+
+    #[test]
+    fn choosing_a_codex_conversation_does_not_send_a_held_draft() {
+        use crate::ssh::Out;
+        use thinkterm_agent_chat::{Ask, AskKind, Choice, Ev, Item};
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        state.chat_cmd(ChatCmd::Open { pane: 9, agent: "codex".into(), subscription: Some(1) });
+        let generation = state.chat.as_ref().unwrap().generation;
+        let deliver = |state: &mut State, event: Ev| {
+            state.on_net(state.link_serial, 0, Net::ChatLine { generation, line: serde_json::to_string(&event).unwrap() });
+        };
+        let id = format!("{}1", thinkterm_agent_chat::CODEX_PICK);
+        let send = |text: &str| ChatCmd::Send { text: text.into(), attachments: vec![] };
+        // A previous connection also left a held message under this binding.
+        let mut previous = ChatModel::new(9, "codex");
+        previous.apply(Ev::Conversation { id: "codex:a".into() });
+        previous.sending("continue", &[]).unwrap();
+        let key = (state.chat_server(), 9, "codex".into(), Some("codex:a".into()));
+        state.pending_sends.insert(key, previous.into_pending_sends().unwrap());
+        state.chat_cmd(send("early"));
+        deliver(&mut state, Ev::Ask { ask: Ask {
+            id: id.clone(), kind: AskKind::Question, network_access: false, cancel_turn: false,
+            body: String::new(), reason: None, cwd: None, choices: vec![Choice::Accept], questions: vec![],
+        }});
+        let view = state.chat.as_ref().unwrap().model.view();
+        assert!(view.ask.is_some() && !view.can_send && !view.can_attach);
+        state.handle(Cmd::ChatAction(None, send("during")));
+        let answer = |ask: &str, picks: Vec<String>| Cmd::ChatAction(None, ChatCmd::Answer {
+            ask: ask.into(), choice: "accept".into(), answers: vec![picks.join(", ")], selections: vec![picks],
+        });
+        state.handle(answer("stale", vec!["a".into()]));
+        state.handle(answer(&id, vec!["a".into(), "b".into()]));
+        state.handle(answer(&id, vec!["a".into()]));
+        deliver(&mut state, Ev::Conversation { id: "codex:a".into() });
+        deliver(&mut state, Ev::Resolved { id });
+        deliver(&mut state, Ev::Hello { protocol: 3, agent: "codex".into(), title: None, guessed: false });
+        deliver(&mut state, Ev::History {
+            items: vec![Item::User { id: "old".into(), text: "continue".into(), attachments: vec![] }],
+            more: false, reset: true,
+        });
+        let view = state.chat.as_ref().unwrap().model.view();
+        assert!(view.can_send && view.ask.is_none());
+        assert_eq!(view.rows.len(), 3, "the old item and both drafts stay visible");
+        assert!(state.pending_sends.is_empty());
+        state.handle(Cmd::ChatAction(Some("codex:a".into()), send("confirmed")));
+        let ops: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok()).filter_map(|op| match op {
+            Out::ChatLine { line, .. } => Some(serde_json::from_str::<ChatOp>(&line).unwrap()),
+            _ => None,
+        }).collect();
+        assert!(matches!(ops.as_slice(), [
+            ChatOp::PickCodex { ask, thread }, ChatOp::Send { binding: Some(binding), text, .. }
+        ] if ask.starts_with(thinkterm_agent_chat::CODEX_PICK) && thread == "a"
+            && binding == "codex:a" && text == "confirmed"));
     }
 
     #[test]

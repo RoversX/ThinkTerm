@@ -2794,6 +2794,7 @@ fn handle_op(api: &Api, chat: &mut Chat, out: &Out, op: Op) -> Result<()> {
         Op::Install => out.refused("OpenCode needs nothing installed")?,
         Op::Reload => out.refused("OpenCode has no extension to load")?,
         Op::Task { .. } => out.refused("OpenCode tells of no workflow runs")?,
+        Op::PickCodex { .. } => out.refused("no Codex conversation to choose")?,
         // Answered where ops are read (`read_ops`).
         Op::Open { .. } => {}
     }

@@ -43,8 +43,7 @@ const THREADS_LOOKED_AT: usize = 64;
 /// resumes: its own, on a port the UI listens on. Which UI a thread is
 /// with, then, however many share its folder.
 const UI_SERVER: &str = "codex_tui";
-/// How long the daemon may take, all told, to say where the threads' UIs
-/// listen.
+/// How long to wait for each batch of thread metadata or UI origins.
 const OWNERS_WAIT: Duration = Duration::from_secs(5);
 /// The terminal can exit without the shared daemon closing our thread.
 const UI_CHECK: Duration = Duration::from_secs(1);
@@ -237,8 +236,7 @@ fn connect(target: &Target, input: impl BufRead + Send + 'static, out: &Out, pla
     Ok(daemon)
 }
 
-/// The pane's thread: a loaded one, not a sub-agent's, that the pane's
-/// Codex serves (see [`pick`]).
+/// A loaded conversation that may belong to the pane.
 #[derive(Debug)]
 struct Found {
     id: String,
@@ -246,7 +244,7 @@ struct Found {
     ui_pid: Option<u32>,
     name: Option<String>,
     status: Value,
-    guessed: bool,
+    preview: String,
     /// The file Codex keeps of the thread.
     path: Option<PathBuf>,
 }
@@ -316,55 +314,66 @@ fn local_port(origin: &str) -> Option<u16> {
 
 /// The mux can see a new Codex before it has registered its UI server.
 /// While the pane's Codex listens on no port yet, give that server a
-/// chance to appear before falling back to the folder. One that listens
+/// chance to appear before offering folder matches. One that listens
 /// already, or no Codex in the pane, is not waited for: a thread another
 /// kind of client started has no UI server to wait for.
-fn current_thread(
+fn current_threads(
     daemon: &mut Daemon,
     cwd: Option<&Path>,
     mut ports: impl FnMut() -> Option<Vec<(u16, u32)>>,
-) -> Result<Option<Found>> {
+) -> Result<Vec<Found>> {
     let started = Instant::now();
     let mut listening = ports();
-    let mut found = find_thread(daemon, cwd, listening.as_deref().unwrap_or_default())?;
+    let mut found = find_threads(daemon, cwd, listening.as_deref().unwrap_or_default())?;
     for delay in [100, 250, 500] {
         let starting = listening.as_ref().is_some_and(Vec::is_empty);
         if !starting
-            || found.as_ref().is_some_and(|f| f.ui_pid.is_some())
+            || found.iter().any(|f| f.ui_pid.is_some())
             || started.elapsed() >= Duration::from_secs(1)
         {
             break;
         }
         std::thread::sleep(Duration::from_millis(delay));
         listening = ports();
-        found = find_thread(daemon, cwd, listening.as_deref().unwrap_or_default())?;
+        if SEES_PANE_PROCESSES && listening.is_none() {
+            return Ok(Vec::new());
+        }
+        found = find_threads(daemon, cwd, listening.as_deref().unwrap_or_default())?;
     }
     Ok(found)
 }
 
-fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>, ports: &[(u16, u32)]) -> Result<Option<Found>> {
-    let mut ids = Vec::new();
+fn find_threads(daemon: &mut Daemon, cwd: Option<&Path>, ports: &[(u16, u32)]) -> Result<Vec<Found>> {
+    let mut ids = Vec::<String>::new();
     let mut cursor = Value::Null;
     loop {
         let listed = daemon.call("thread/loaded/list", json!({ "cursor": cursor }))?;
-        ids.extend(
-            listed["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|id| id.as_str().map(str::to_string)),
-        );
+        let page = listed["data"].as_array().context("missing loaded Codex threads")?;
+        for id in page {
+            let id = id.as_str().filter(|s| !s.is_empty()).context("invalid Codex thread id")?;
+            if ids.len() == THREADS_LOOKED_AT || ids.iter().any(|seen| seen == id) {
+                anyhow::bail!("incomplete list of loaded Codex threads");
+            }
+            ids.push(id.to_owned());
+        }
         cursor = listed.get("nextCursor").cloned().unwrap_or(Value::Null);
-        if cursor.is_null() || ids.len() >= THREADS_LOOKED_AT {
+        if cursor.is_null() {
             break;
         }
+        if page.is_empty() || ids.len() == THREADS_LOOKED_AT {
+            anyhow::bail!("incomplete list of loaded Codex threads");
+        }
     }
+    // A partial scan could make several threads look like a unique match.
+    let reads = ids.iter().map(|id| ("thread/read", json!({ "threadId": id }))).collect();
+    let replies = daemon.call_all(reads, OWNERS_WAIT)?;
     let mut threads = Vec::new();
-    for id in ids.into_iter().take(THREADS_LOOKED_AT) {
-        let Ok(read) = daemon.call("thread/read", json!({ "threadId": id })) else {
-            continue;
-        };
+    for (id, read) in ids.iter().zip(replies) {
+        let read = read.context("incomplete Codex thread metadata")?;
         let thread = &read["thread"];
+        if thread["id"].as_str() != Some(id.as_str()) {
+            anyhow::bail!("mismatched Codex thread id");
+        }
         // A sub-agent's thread names its parent in its source.
         if thread["source"].is_object() || thread["ephemeral"].as_bool() == Some(true) {
             continue;
@@ -383,17 +392,17 @@ fn find_thread(daemon: &mut Daemon, cwd: Option<&Path>, ports: &[(u16, u32)]) ->
             })
             .collect();
         let listed = daemon.call_all(calls, OWNERS_WAIT)?;
+        if listed.iter().any(|reply| reply.as_ref().and_then(|v| v["data"].as_array()).is_none()) {
+            anyhow::bail!("incomplete Codex UI ownership information");
+        }
         listed.iter().map(|listed| owner_of(listed.as_ref(), ports)).collect()
     };
-    Ok(pick(threads, &owners, cwd))
+    Ok(candidates(threads, &owners, cwd))
 }
 
-/// The pane's thread among the loaded ones, given whose each is (`owners`,
-/// in the same order; empty when that cannot be told): the one the pane's
-/// Codex serves; else, as a guess, one started where the pane is that no
-/// other Codex serves. Among several the one working, else the one last
-/// active.
-fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Found> {
+/// A terminal can keep serving a thread it left with /new or /resume.
+/// Neither turn activity nor recency identifies what it is showing.
+fn candidates(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Vec<Found> {
     let owner = |at: usize| owners.get(at).copied().unwrap_or(Owner::Unknown);
     let mut served = Vec::new();
     let mut here = Vec::new();
@@ -404,10 +413,7 @@ fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Fou
             Owner::Unknown => {
                 let started_here = match (cwd, thread["cwd"].as_str()) {
                     (Some(cwd), Some(theirs)) => same_dir(cwd, Path::new(theirs)),
-                    // A Windows pane can report a share we cannot trust.
-                    // Without a verified directory, require a UI port match.
-                    (None, _) => !cfg!(windows),
-                    (Some(_), None) => false,
+                    _ => false,
                 };
                 if started_here {
                     here.push((thread, None));
@@ -415,30 +421,117 @@ fn pick(threads: Vec<Value>, owners: &[Owner], cwd: Option<&Path>) -> Option<Fou
             }
         }
     }
-    let (mut candidates, guessed) = if served.is_empty() {
-        // Not knowing where the pane is, any one found is a guess; so is
-        // any found where the pane's Codex could have been seen to serve
-        // its thread and was not.
-        let told = owners.iter().any(|owner| *owner != Owner::Unknown);
-        let guessed = here.len() > 1 || cwd.is_none() || told;
-        (here, guessed)
-    } else {
-        // A thread it left (`/new`, `/resume`) stays loaded a while, and
-        // still names it.
-        let guessed = served.len() > 1;
-        (served, guessed)
-    };
-    let working = |thread: &Value| thread["status"]["type"].as_str() == Some("active");
-    let updated = |thread: &Value| thread["updatedAt"].as_i64().unwrap_or(0);
-    candidates.sort_by(|(a, _), (b, _)| working(b).cmp(&working(a)).then(updated(b).cmp(&updated(a))));
-    candidates.into_iter().next().map(|(thread, ui_pid)| Found {
+    let choices = if served.is_empty() { here } else { served };
+    choices.into_iter().map(|(thread, ui_pid)| Found {
         id: thread["id"].as_str().unwrap_or_default().to_string(),
         ui_pid,
         name: thread["name"].as_str().map(str::to_string),
         status: thread["status"].clone(),
-        guessed,
+        preview: head(thread["preview"].as_str().unwrap_or_default(), 160),
         path: thread["path"].as_str().map(PathBuf::from),
-    })
+    }).collect()
+}
+
+/// The alternatives the person saw (or the only UI match). A new one
+/// arriving after /resume calls for another choice, even with the same PID.
+struct Selection {
+    offered: HashMap<String, Option<u32>>,
+    question: Option<String>,
+}
+
+impl Selection {
+    fn new(threads: &[Found]) -> Self {
+        let automatic = matches!(threads, [Found { ui_pid: Some(_), .. }]);
+        Self {
+            offered: threads.iter().map(|t| (t.id.clone(), t.ui_pid)).collect(),
+            question: (!automatic).then(|| format!("{}{}:{}", crate::CODEX_PICK, std::process::id(), now())),
+        }
+    }
+
+    fn confirm(&self, threads: Vec<Found>, id: &str) -> Option<Found> {
+        if threads.iter().any(|t| self.offered.get(&t.id) != Some(&t.ui_pid)) {
+            return None;
+        }
+        threads.into_iter().find(|t| t.id == id)
+    }
+
+    fn recheck(
+        &self,
+        daemon: &mut Daemon,
+        target: &Target,
+        mut ports: impl FnMut() -> Option<Vec<(u16, u32)>>,
+        id: &str,
+    ) -> Option<Found> {
+        let listening = ports();
+        if SEES_PANE_PROCESSES && listening.is_none() {
+            return None;
+        }
+        let threads = find_threads(daemon, target.cwd.as_deref(), listening.as_deref().unwrap_or_default()).ok()?;
+        // Discovery buffers notifications for the event loop. Do not write
+        // ahead of a close received while waiting for the daemon.
+        if daemon.later.iter().any(|input| matches!(input, Input::Agent(message)
+            if message["method"] == "thread/closed" && message["params"]["threadId"] == id))
+        {
+            return None;
+        }
+        let found = self.confirm(threads, id)?;
+        // A folder match has no watched UI. Check the original pane
+        // processes again after the daemon's blocking discovery calls.
+        if SEES_PANE_PROCESSES && found.ui_pid.is_none() && ports().is_none() {
+            return None;
+        }
+        Some(found)
+    }
+}
+
+/// Reuse the phone's single-choice card. Only the id identifies a
+/// conversation, including when titles are identical.
+fn choose(daemon: &mut Daemon, out: &Out, question: &str, threads: &[Found]) -> Result<Option<String>> {
+    let options = threads.iter().map(|t| QuestionOption {
+        label: t.id.clone(),
+        // A shared folder alone does not entitle the pane to previews.
+        description: match t.ui_pid {
+            Some(_) => head(t.name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&t.preview), 160),
+            None => String::new(),
+        },
+    }).collect();
+    out.send(&Ev::Ask { ask: Ask {
+        id: question.into(),
+        kind: AskKind::Question,
+        network_access: false,
+        cancel_turn: false,
+        body: String::new(),
+        reason: None,
+        cwd: None,
+        choices: vec![Choice::Accept],
+        questions: vec![Question {
+            question: "Check the conversation ID in the terminal and choose which Codex chat to open.".into(),
+            header: String::new(),
+            options,
+            multi: false,
+        }],
+    }})?;
+    while let Some(Some(input)) = daemon.next(None) {
+        match input {
+            Input::Op(Op::PickCodex { ask, thread }) if ask == question => {
+                if threads.iter().any(|t| t.id == thread) {
+                    return Ok(Some(thread));
+                }
+                out.refused("choose one of the listed Codex conversations")?;
+            }
+            // Older clients answer ordinary questions and then automatically
+            // flush their outbox with the newly announced binding.
+            Input::Op(Op::Answer { ask, .. }) if ask == question => {
+                out.error(Some(Need::CodexThread), "Update ThinkTerm on the phone to choose a Codex conversation.")?;
+                return Ok(None);
+            }
+            Input::Op(_) => out.refused("choose a Codex conversation first")?,
+            Input::Agent(_) => {}
+            Input::AgentGone(why) => anyhow::bail!("the Codex daemon went away: {why}"),
+            Input::ClientGone => break,
+        }
+    }
+    Ok(None)
 }
 
 fn state_of(status: &Value) -> AgentState {
@@ -760,12 +853,12 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
     // what it held into it.
     let mut matched = target.clone();
     let recover_folder = cfg!(windows) && target.cwd.is_none();
-    let mut seen = {
+    let (mut seen, original) = {
         let procs = super::pane_procs(target, PROGRAMS);
         if recover_folder {
             matched.cwd = pane_folder(&procs);
         }
-        Some(ui_ports(&procs))
+        (Some(ui_ports(&procs)), procs.iter().map(|p| p.pid).collect::<Vec<_>>())
     };
     if SEES_PANE_PROCESSES && seen == Some(None) {
         out.error(Some(Need::CodexThread), "Codex is not running in this pane")?;
@@ -779,34 +872,55 @@ pub fn run(target: &Target, input: impl BufRead + Send + 'static, out: Out) -> R
             return Ok(());
         }
     };
-    let ports = || seen.take().unwrap_or_else(|| ui_ports(&super::pane_procs(target, PROGRAMS)));
-    let found = match current_thread(&mut daemon, matched.cwd.as_deref(), ports) {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            out.error(
-                Some(Need::CodexThread),
-                format!(
-                    "no Codex conversation loaded in {}",
-                    matched.cwd.as_deref().map_or("this pane".into(), |cwd| cwd.display().to_string())
-                ),
-            )?;
-            daemon.close();
-            return Ok(());
+    let ports = || seen.take().unwrap_or_else(|| {
+        let procs = super::pane_procs(target, PROGRAMS);
+        // A folder match has no UI owner to watch. A replacement process
+        // must not inherit the previous process's selection.
+        if procs.len() != original.len() || procs.iter().any(|p| !original.contains(&p.pid)) {
+            return None;
         }
-        Err(err) => {
-            out.error(Some(Need::CodexDaemon), format!("{err:#}"))?;
-            daemon.close();
+        ui_ports(&procs)
+    });
+    let result = open_chat(&mut daemon, &mut matched, &out, recover_folder.then_some(&place), ports);
+    daemon.close();
+    result
+}
+
+fn open_chat(
+    daemon: &mut Daemon,
+    target: &mut Target,
+    out: &Out,
+    recover_folder: Option<&super::Place>,
+    mut ports: impl FnMut() -> Option<Vec<(u16, u32)>>,
+) -> Result<()> {
+    let mut threads = match current_threads(daemon, target.cwd.as_deref(), &mut ports) {
+        Ok(threads) => threads,
+        Err(_) => {
+            out.error(Some(Need::CodexThread), crate::CODEX_UNCERTAIN)?;
             return Ok(());
         }
     };
-    if recover_folder && found.ui_pid.is_some() {
+    if threads.is_empty() {
+        out.error(Some(Need::CodexThread), "no Codex conversation loaded for this pane")?;
+        return Ok(());
+    }
+    let selection = Selection::new(&threads);
+    let found = if let Some(question) = &selection.question {
+        let Some(id) = choose(daemon, out, question, &threads)? else { return Ok(()) };
+        let Some(found) = selection.recheck(daemon, target, &mut ports, &id) else {
+            out.error(Some(Need::CodexThread), crate::CODEX_UNCERTAIN)?;
+            return Ok(());
+        };
+        found
+    } else {
+        threads.pop().expect("unique UI match")
+    };
+    if let Some(place) = recover_folder.filter(|_| found.ui_pid.is_some()) {
         // A confirmed UI can disambiguate multiple processes.
         place.use_process_folder(found.ui_pid);
-        matched.cwd = place.get();
+        target.cwd = place.get();
     }
-    let result = follow(&mut daemon, found, &matched, &out);
-    daemon.close();
-    result
+    follow(daemon, found, target, out, selection, ports)
 }
 
 /// A current phone retires this channel on Conversation. Older clients
@@ -825,7 +939,14 @@ fn ui_left(ui: Option<&Watched>, out: &Out) -> Result<bool> {
     Ok(false)
 }
 
-fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Result<()> {
+fn follow(
+    daemon: &mut Daemon,
+    found: Found,
+    target: &Target,
+    out: &Out,
+    selection: Selection,
+    mut ports: impl FnMut() -> Option<Vec<(u16, u32)>>,
+) -> Result<()> {
     let ui = found.ui_pid.map(Watched::new);
     let ui = ui.as_ref();
     if ui_left(ui, out)? {
@@ -835,13 +956,12 @@ fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Resu
     // Only the thread id identifies a conversation across bridge openings.
     // Not a Binding: a phone from before this would clear the chat on it,
     // and with it what was typed while the channel opened.
-    out.send(&Ev::Conversation { id: format!("codex:{}", found.id) })?;
-    out.send(&Ev::Hello {
-        protocol: crate::PROTOCOL,
-        agent: "codex".into(),
-        title: found.name,
-        guessed: found.guessed,
-    })?;
+    let binding = format!("codex:{}", found.id);
+    out.send(&Ev::Conversation { id: binding.clone() })?;
+    if let Some(id) = &selection.question {
+        out.send(&Ev::Resolved { id: id.clone() })?;
+    }
+    let has_history = found.path.is_some() || !found.preview.is_empty();
     let mut chat = Chat {
         thread: found.id,
         joined: false,
@@ -868,8 +988,18 @@ fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Resu
     // cannot be joined; it is joined as soon as it starts.
     match daemon.call("thread/resume", json!({ "threadId": chat.thread, "excludeTurns": true })) {
         Ok(resumed) => {
+            if resumed["thread"]["id"].as_str().is_some_and(|id| id != chat.thread) {
+                out.error(Some(Need::CodexThread), crate::CODEX_UNCERTAIN)?;
+                return Ok(());
+            }
             chat.joined = true;
             settings_of(&mut chat, &resumed);
+        }
+        // A failed resume of an existing conversation must not look
+        // like a blank thread ready for its first message.
+        Err(_) if has_history => {
+            out.error(Some(Need::CodexThread), crate::CODEX_UNCERTAIN)?;
+            return Ok(());
         }
         Err(err) => log::info!("agent chat: not joined yet: {err:#}"),
     }
@@ -887,6 +1017,12 @@ fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Resu
     if ui_left(ui, out)? {
         return Ok(());
     }
+    out.send(&Ev::Hello {
+        protocol: crate::PROTOCOL,
+        agent: "codex".into(),
+        title: found.name,
+        guessed: false,
+    })?;
     chat.older = turns.older;
     chat.turn = turns.running;
     chat.worked = turns.worked;
@@ -938,6 +1074,29 @@ fn follow(daemon: &mut Daemon, found: Found, target: &Target, out: &Out) -> Resu
             }
             continue;
         };
+        // Check at the point of use, not on a timer or on every streamed
+        // reply. A failed steer can itself issue a second write (turn/start).
+        let writing = match &input {
+            Input::Op(Op::Send { binding: sent, .. } | Op::SetModel { binding: sent, .. }) => {
+                if sent.as_ref().map_or(selection.question.is_some(), |id| id != &binding) {
+                    out.refused("the Codex conversation changed")?;
+                    continue;
+                }
+                true
+            }
+            Input::Op(Op::Answer { .. } | Op::Interrupt) => true,
+            Input::Agent(message) if message.get("error").is_some() && message.get("method").is_none() => {
+                matches!(message["id"].as_u64().and_then(|id| chat.pending.get(&id)), Some(Pending::Steer(_)))
+            }
+            _ => false,
+        };
+        if writing && selection.recheck(daemon, target, &mut ports, &chat.thread).is_none() {
+            out.error(Some(Need::CodexThread), crate::CODEX_UNCERTAIN)?;
+            break;
+        }
+        if writing && ui_left(ui, out)? {
+            break;
+        }
         let going = match input {
             Input::ClientGone => false,
             Input::AgentGone(why) => {
@@ -1150,6 +1309,7 @@ fn handle_op(daemon: &mut Daemon, chat: &mut Chat, out: &Out, op: Op) -> Result<
         Op::Install => out.refused("Codex needs nothing installed")?,
         Op::Reload => out.refused("Codex has no extension to load")?,
         Op::Task { .. } => out.refused("Codex tells of no workflow runs")?,
+        Op::PickCodex { .. } => out.refused("the Codex conversation was already chosen")?,
         // Answered where ops are read (`read_ops`).
         Op::Open { .. } => {}
     }
@@ -1187,6 +1347,10 @@ fn handle_message(daemon: &mut Daemon, chat: &mut Chat, out: &Out, message: Valu
                     out.refused(err)?;
                 }
                 (Pending::Join, None) => {
+                    if message["result"]["thread"]["id"].as_str().is_some_and(|id| id != chat.thread) {
+                        out.error(Some(Need::CodexThread), crate::CODEX_UNCERTAIN)?;
+                        return Ok(false);
+                    }
                     chat.joined = true;
                     if let Some(path) = message["result"]["thread"]["path"].as_str() {
                         chat.rollout.found(PathBuf::from(path));
@@ -2625,53 +2789,62 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         let threads = vec![thread_in(&here, "mine", 1, "idle"), thread_in(other.path(), "other", 2, "active")];
         let cwd = pane_folder(std::slice::from_ref(&proc)).unwrap();
-        assert_eq!(pick(threads.clone(), &[], Some(&cwd)).unwrap().id, "mine");
+        let matches = candidates(threads.clone(), &[], Some(&cwd));
+        assert_eq!(matches[0].id, "mine");
+        assert!(Selection::new(&matches).question.is_some());
         assert!(pane_folder(&[proc.clone(), proc]).is_none());
         assert!(pane_folder(&[]).is_none());
-        if cfg!(windows) {
-            assert!(pick(threads.clone(), &[], None).is_none());
-        }
-        assert_eq!(pick(threads, &[Owner::Pane(42)], None).unwrap().id, "mine");
+        assert!(candidates(threads.clone(), &[], None).is_empty());
+        assert_eq!(candidates(threads, &[Owner::Pane(42)], None)[0].id, "mine");
     }
 
     #[test]
-    fn of_two_codex_in_one_folder_the_panes_own_is_picked() {
+    fn only_a_unique_ui_match_is_automatic() {
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path();
-        // The other one is working, and was active last: still not the pane's.
-        let threads = vec![thread_in(here, "mine", 1, "idle"), thread_in(here, "other", 2, "active")];
-        let found = pick(threads, &[Owner::Pane(42), Owner::Other], Some(here)).unwrap();
-        assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
-        // Its own, wherever it was started.
-        let threads = vec![thread_in(Path::new("/elsewhere"), "mine", 1, "idle"), thread_in(here, "other", 2, "idle")];
-        let found = pick(threads, &[Owner::Pane(42), Owner::Unknown], Some(here)).unwrap();
-        assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
-        // Two it serves, one of them left with /new: the latest, as a guess.
-        let threads = vec![thread_in(here, "left", 1, "idle"), thread_in(here, "new", 3, "idle")];
-        let found = pick(threads, &[Owner::Pane(42), Owner::Pane(42)], Some(here)).unwrap();
-        assert_eq!((found.id.as_str(), found.guessed), ("new", true));
+        for other in [Owner::Other, Owner::Unknown] {
+            let mine = if other == Owner::Other { here } else { Path::new("/elsewhere") };
+            let threads = vec![thread_in(mine, "mine", 1, "idle"), thread_in(here, "other", 2, "active")];
+            let found = candidates(threads, &[Owner::Pane(42), other], Some(here));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].id, "mine");
+            assert!(Selection::new(&found).question.is_none());
+        }
+        // /resume can leave both the old conversation and a newer blank
+        // one on the same port. A running turn does not break the tie.
+        for state in ["idle", "active"] {
+            let threads = vec![thread_in(here, "history", 1, "idle"), thread_in(here, "new", 3, state)];
+            for owners in [&[Owner::Pane(42), Owner::Pane(42)][..], &[]] {
+                let found = candidates(threads.clone(), owners, Some(here));
+                assert_eq!(found.len(), 2);
+                assert!(Selection::new(&found).question.is_some());
+            }
+        }
     }
 
     #[test]
-    fn untold_the_folder_is_what_a_thread_is_guessed_by() {
+    fn a_folder_alone_needs_confirmation_and_never_takes_another_terminals_thread() {
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path();
         let two = vec![thread_in(here, "a", 1, "idle"), thread_in(here, "b", 2, "idle")];
-        // Nothing told (the pane's ports unread): as before.
-        let found = pick(two.clone(), &[], Some(here)).unwrap();
-        assert_eq!((found.id.as_str(), found.guessed), ("b", true));
-        let found = pick(vec![thread_in(here, "a", 1, "idle")], &[], Some(here)).unwrap();
-        assert_eq!((found.id.as_str(), found.guessed), ("a", false));
-        assert!(pick(vec![thread_in(Path::new("/elsewhere"), "x", 1, "idle")], &[], Some(here)).is_none());
-        // Another Codex's is never taken; one no UI serves is, as a guess.
-        let found = pick(two.clone(), &[Owner::Unknown, Owner::Other], Some(here)).unwrap();
-        assert_eq!((found.id.as_str(), found.guessed), ("a", true));
-        assert!(pick(two, &[Owner::Other, Owner::Other], Some(here)).is_none());
+        assert!(candidates(two.clone(), &[], None).is_empty());
+        assert!(candidates(two.clone(), &[Owner::Other, Owner::Other], Some(here)).is_empty());
+        assert!(candidates(vec![thread_in(Path::new("/elsewhere"), "x", 1, "idle")], &[], Some(here)).is_empty());
+        let found = candidates(two, &[Owner::Unknown, Owner::Other], Some(here));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "a");
+        assert!(Selection::new(&found).question.is_some());
     }
 
     /// A daemon of the test's on a Unix socket: each request is answered
     /// with what `answer` gives for its method and params, or not at all.
     fn fake_daemon(answer: impl Fn(&str, &Value) -> Option<Value> + Send + 'static) -> (tempfile::TempDir, Daemon) {
+        fake_daemon_rpc(move |method, params| answer(method, params).map(Ok))
+    }
+
+    fn fake_daemon_rpc(
+        answer: impl Fn(&str, &Value) -> Option<Result<Value, &'static str>> + Send + 'static,
+    ) -> (tempfile::TempDir, Daemon) {
         use std::io::{Read, Write};
         #[cfg(unix)]
         use std::os::unix::net::UnixListener;
@@ -2724,7 +2897,10 @@ mod tests {
                 let Some(result) = answer(method, &message["params"]) else {
                     continue;
                 };
-                let text = json!({ "id": id, "result": result }).to_string();
+                let text = match result {
+                    Ok(result) => json!({ "id": id, "result": result }),
+                    Err(message) => json!({ "id": id, "error": { "message": message } }),
+                }.to_string();
                 let mut frame = vec![0x81];
                 if text.len() < 126 {
                     frame.push(text.len() as u8);
@@ -2755,6 +2931,226 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_resume_is_not_a_blank_chat_when_there_was_history() {
+        for preview in ["previous turn", ""] {
+            let (_dir, mut daemon) = fake_daemon_rpc(move |method, _| {
+                Some(match method {
+                    "thread/loaded/list" => Ok(json!({ "data": ["t"] })),
+                    "thread/read" => Ok(json!({ "thread": { "id": "t", "preview": preview } })),
+                    "mcpServerStatus/list" => Ok(json!({ "data": [{ "name": UI_SERVER, "httpOrigin": "http://localhost:4001" }] })),
+                    "thread/resume" => Err("not available"),
+                    _ => Ok(json!({})),
+                })
+            });
+            let sink = Sink::default();
+            let out = Out::new(Box::new(sink.clone()));
+            daemon.later.push_back(Input::ClientGone);
+            open_chat(&mut daemon, &mut Target::default(), &out, None, || Some(vec![(4001, std::process::id())])).unwrap();
+            let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+                .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
+            if preview.is_empty() {
+                assert!(matches!(events[2], Ev::History { reset: true, .. }));
+            } else {
+                assert!(matches!(events.as_slice(), [Ev::Conversation { .. }, Ev::Error { need: Some(Need::CodexThread), .. }]));
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_the_picker_neither_joins_nor_sends_and_folder_matches_have_no_preview() {
+        let folder = tempfile::tempdir().unwrap();
+        let here = folder.path().to_owned();
+        let (sent, received) = mpsc::channel();
+        let (_dir, mut daemon) = fake_daemon(move |method, params| {
+            Some(match method {
+                "thread/loaded/list" => json!({ "data": ["one", "two"] }),
+                "thread/read" => json!({ "thread": {
+                    "id": params["threadId"], "cwd": here, "name": "title", "preview": "private",
+                }}),
+                "mcpServerStatus/list" => json!({ "data": [] }),
+                "barrier" => json!({}),
+                _ => {
+                    sent.send(method.to_owned()).unwrap();
+                    json!({})
+                }
+            })
+        });
+        let mut target = Target { cwd: Some(folder.path().to_owned()), ..Target::default() };
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        daemon.later.push_back(Input::Op(Op::Send {
+            text: "early".into(), attachments: vec![], client_id: None, binding: None,
+        }));
+        daemon.later.push_back(Input::ClientGone);
+        open_chat(&mut daemon, &mut target, &out, None, || Some(vec![(4001, 42)])).unwrap();
+        daemon.call("barrier", json!({})).unwrap();
+        assert!(received.try_recv().is_err());
+        let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+            .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(matches!(events.as_slice(), [Ev::Ask { ask }, Ev::Refused { .. }]
+            if ask.questions[0].options.len() == 2 && ask.questions[0].options.iter().all(|o| o.description.is_empty())));
+    }
+
+    #[test]
+    fn a_legacy_question_answer_cannot_authorize_a_codex_pick() {
+        let (_dir, mut daemon) = fake_daemon(|_, _| None);
+        let threads = candidates(vec![json!({"id":"a"}), json!({"id":"b"})], &[Owner::Pane(42); 2], None);
+        let question = Selection::new(&threads).question.unwrap();
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        // An older phone echoes the question and can rebind its outbox to b.
+        daemon.later.extend([
+            Input::Op(Op::Answer {
+                ask: question.clone(), choice: Choice::Accept, answers: vec!["b".into()], selections: vec![vec!["b".into()]],
+            }),
+            Input::Op(Op::Send {
+                text: "early".into(), attachments: vec![], client_id: None, binding: Some("codex:b".into()),
+            }),
+            Input::ClientGone,
+        ]);
+        assert!(choose(&mut daemon, &out, &question, &threads).unwrap().is_none());
+        let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+            .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(matches!(events.as_slice(), [Ev::Ask { .. }, Ev::Error { need: Some(Need::CodexThread), .. }]));
+    }
+
+    #[test]
+    fn same_ui_threads_wait_for_a_valid_pick_and_only_write_to_that_id() {
+        let (sent, received) = mpsc::channel();
+        let (_dir, mut daemon) = fake_daemon(move |method, params| {
+            let id = params["threadId"].as_str().unwrap_or_default();
+            Some(match method {
+                "thread/loaded/list" => json!({ "data": ["new", "history"] }),
+                "thread/read" => json!({ "thread": {
+                    "id": id, "name": "same title", "updatedAt": if id == "new" { 2 } else { 1 },
+                    "status": { "type": "idle" },
+                }}),
+                "mcpServerStatus/list" => json!({ "data": [{ "name": UI_SERVER, "httpOrigin": "http://localhost:4001" }] }),
+                "thread/resume" | "thread/turns/list" | "turn/start" => {
+                    sent.send((method.to_owned(), id.to_owned())).unwrap();
+                    json!({ "thread": { "id": id }, "data": [] })
+                }
+                _ => json!({}),
+            })
+        });
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        let ports = || Some(vec![(4001, std::process::id())]);
+        let target = Target::default();
+        let threads = find_threads(&mut daemon, None, &ports().unwrap()).unwrap();
+        let selection = Selection::new(&threads);
+        let question = selection.question.as_deref().unwrap();
+        let send = |id: Option<&str>| Input::Op(Op::Send {
+            text: "hello".into(), attachments: vec![], client_id: None, binding: id.map(str::to_owned),
+        });
+        let answer = |ask: &str, id: &str| Input::Op(Op::PickCodex { ask: ask.into(), thread: id.into() });
+        daemon.later.extend([
+            send(None), answer("stale", "new"), answer(question, "other"), answer(question, "history"),
+            send(None), send(Some("codex:new")), send(Some("codex:history")), Input::ClientGone,
+        ]);
+        let id = choose(&mut daemon, &out, question, &threads).unwrap().unwrap();
+        assert_eq!(id, "history");
+        let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+            .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(matches!(events.as_slice(), [Ev::Ask { ask }, Ev::Refused { .. }, Ev::Refused { .. }, Ev::Refused { .. }]
+            if ask.questions[0].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>() == ["new", "history"]));
+        assert!(received.try_recv().is_err());
+        let found = selection.recheck(&mut daemon, &target, ports, &id).unwrap();
+        follow(&mut daemon, found, &target, &out, selection, ports).unwrap();
+        daemon.call("barrier", json!({})).unwrap();
+        let calls: Vec<_> = received.try_iter().collect();
+        assert_eq!(calls, ["thread/resume", "thread/turns/list", "turn/start"].map(|m| (m.into(), "history".into())));
+    }
+
+    #[test]
+    fn a_folder_match_cannot_receive_a_write_if_the_pane_exits_during_discovery() {
+        if !SEES_PANE_PROCESSES {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let thread = thread_in(folder.path(), "a", 1, "idle");
+        let mut threads = candidates(vec![thread.clone()], &[], Some(folder.path()));
+        let selection = Selection::new(&threads);
+        let (exited, gone) = mpsc::channel();
+        let (sent, received) = mpsc::channel();
+        let (_dir, mut daemon) = fake_daemon(move |method, _| {
+            Some(match method {
+                "thread/loaded/list" => json!({ "data": ["a"] }),
+                "thread/read" => {
+                    // The shared daemon keeps the thread loaded without a close.
+                    exited.send(()).unwrap();
+                    json!({ "thread": thread })
+                }
+                "turn/start" | "turn/steer" => {
+                    sent.send(()).unwrap();
+                    json!({})
+                }
+                _ => json!({ "data": [] }),
+            })
+        });
+        let target = Target { cwd: Some(folder.path().to_owned()), ..Target::default() };
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        daemon.later.push_back(Input::Op(Op::Send {
+            text: "early".into(), attachments: vec![], client_id: None, binding: Some("codex:a".into()),
+        }));
+        daemon.later.push_back(Input::ClientGone);
+        follow(&mut daemon, threads.pop().unwrap(), &target, &out, selection, || {
+            gone.try_recv().is_err().then(Vec::new)
+        }).unwrap();
+        daemon.call("barrier", json!({})).unwrap();
+        assert!(received.try_recv().is_err());
+        let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+            .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(matches!(events.last(), Some(Ev::Error { need: Some(Need::CodexThread), .. })));
+    }
+
+    #[test]
+    fn a_new_thread_on_the_same_port_before_a_send_stops_the_write() {
+        let (sent, received) = mpsc::channel();
+        let (_dir, mut daemon) = fake_daemon(move |method, params| {
+            let id = &params["threadId"];
+            Some(match method {
+                "thread/loaded/list" => json!({ "data": ["history", "new"] }),
+                "thread/read" => json!({ "thread": { "id": id } }),
+                "mcpServerStatus/list" => json!({ "data": [{ "name": UI_SERVER, "httpOrigin": "http://localhost:4001" }] }),
+                "turn/start" | "turn/steer" => {
+                    sent.send(()).unwrap();
+                    json!({})
+                }
+                _ => json!({ "data": [] }),
+            })
+        });
+        let sink = Sink::default();
+        let out = Out::new(Box::new(sink.clone()));
+        let pid = std::process::id();
+        let mut threads = candidates(vec![json!({"id":"history"})], &[Owner::Pane(pid)], None);
+        let selection = Selection::new(&threads);
+        daemon.later.push_back(Input::Op(Op::Send {
+            text: "hello".into(), attachments: vec![], client_id: None, binding: Some("codex:history".into()),
+        }));
+        daemon.later.push_back(Input::ClientGone);
+        follow(&mut daemon, threads.pop().unwrap(), &Target::default(), &out, selection, || Some(vec![(4001, pid)])).unwrap();
+        daemon.call("barrier", json!({})).unwrap();
+        assert!(received.try_recv().is_err());
+        let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
+            .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(matches!(events.last(), Some(Ev::Error { need: Some(Need::CodexThread), .. })));
+    }
+
+    #[test]
+    fn a_partial_listing_does_not_make_a_thread_unique() {
+        let (_dir, mut daemon) = fake_daemon(|method, params| {
+            Some(match method {
+                "thread/loaded/list" => json!({ "data": ["a", "b"] }),
+                "thread/read" if params["threadId"] == "a" => json!({ "thread": { "id": "a" } }),
+                _ => json!({}),
+            })
+        });
+        assert!(find_threads(&mut daemon, None, &[(4001, 42)]).is_err());
+    }
+
+    #[test]
     fn the_pane_s_thread_is_found_by_the_port_its_ui_serves_it_on() {
         let folder = tempfile::tempdir().unwrap();
         let here = folder.path().to_path_buf();
@@ -2776,12 +3172,14 @@ mod tests {
                 _ => None,
             }
         });
-        let found = find_thread(&mut daemon, Some(folder.path()), &[(4001, 42)]).unwrap().unwrap();
-        assert_eq!(found.ui_pid, Some(42));
-        assert_eq!((found.id.as_str(), found.guessed), ("mine", false));
-        // Without the pane's ports, the one working there, as a guess.
-        let found = find_thread(&mut daemon, Some(folder.path()), &[]).unwrap().unwrap();
-        assert_eq!((found.id.as_str(), found.guessed), ("other", true));
+        let found = find_threads(&mut daemon, Some(folder.path()), &[(4001, 42)]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].ui_pid, Some(42));
+        assert_eq!(found[0].id, "mine");
+        assert!(Selection::new(&found).question.is_none());
+        let found = find_threads(&mut daemon, Some(folder.path()), &[]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(Selection::new(&found).question.is_some());
     }
 
     #[test]
@@ -2809,7 +3207,9 @@ mod tests {
         for ports in [Some(vec![(4001, 42)]), None] {
             lists.store(0, Ordering::SeqCst);
             let mut once = Some(ports);
-            let found = current_thread(&mut daemon, Some(folder.path()), || once.take().flatten()).unwrap().unwrap();
+            let found = current_threads(&mut daemon, Some(folder.path()), || once.take().flatten()).unwrap();
+            assert!(Selection::new(&found).question.is_some());
+            let found = &found[0];
             assert_eq!((found.id.as_str(), found.ui_pid), ("other", None));
             assert_eq!(lists.load(Ordering::SeqCst), 1);
         }
@@ -2841,11 +3241,14 @@ mod tests {
         });
         // Before the terminal starts listening, a folder match would pick "old".
         let mut ports = [Some(vec![]), Some(vec![(4002, std::process::id())])].into_iter();
-        let found = current_thread(&mut daemon, Some(folder.path()), || ports.next().unwrap()).unwrap().unwrap();
+        let mut found = current_threads(&mut daemon, Some(folder.path()), || ports.next().unwrap()).unwrap();
+        let selection = Selection::new(&found);
+        assert!(selection.question.is_none());
+        let found = found.pop().unwrap();
         assert_eq!(found.id, "new");
         let sink = Sink::default();
         daemon.later.push_back(Input::ClientGone);
-        follow(&mut daemon, found, &Target::default(), &Out::new(Box::new(sink.clone()))).unwrap();
+        follow(&mut daemon, found, &Target::default(), &Out::new(Box::new(sink.clone())), selection, || None).unwrap();
         let events = serde_json::Deserializer::from_slice(&sink.0.lock().unwrap())
             .into_iter::<Ev>().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(events[0], Ev::Conversation { id: "codex:new".into() });
