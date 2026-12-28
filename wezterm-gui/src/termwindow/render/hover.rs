@@ -269,7 +269,16 @@ impl TermWindow {
     ) -> anyhow::Result<()> {
         let window_w = self.dimensions.pixel_width as f32;
         let window_h = self.dimensions.pixel_height as f32;
-        let max_width = self.ui_f32(TAG_MAX_WIDTH).min(window_w * 0.6).max(80.0);
+        let filename = is_file_row(&item.item_type);
+        let max_width = if filename {
+            // Use the space beside the tree for the name. Keep the other
+            // rows clear while the user looks for similarly named files.
+            self.ui_f32(880.)
+                .min(window_w * 0.65)
+                .min((window_w - self.ui_f32(TAG_PAD_X * 2. + GAP)).max(1.))
+        } else {
+            self.ui_f32(TAG_MAX_WIDTH).min(window_w * 0.6).max(80.0)
+        };
         let lines =
             self.wrap_hover_text(&style.body, &style.metrics, label, max_width, TAG_LINES)?;
         let mut text_width = 0.0f32;
@@ -333,6 +342,19 @@ impl TermWindow {
             by - gap - tip_h
         } else {
             (by + bh + gap).min((window_h - tip_h).max(0.0))
+        };
+
+        let (x, y) = if filename {
+            file_tag_origin(
+                (bx, by, bh),
+                (tip_w, tip_h),
+                (window_w, window_h),
+                self.ui_f32(CARD_GAP) + gap,
+                gap,
+                (x, y),
+            )
+        } else {
+            (x, y)
         };
 
         let gl_state = self.render_state.as_ref().context("hover render state")?;
@@ -1294,6 +1316,34 @@ pub(crate) fn agent_card_pane(item_type: &UIItemType) -> Option<PaneId> {
     }
 }
 
+pub(crate) fn is_file_row(item: &UIItemType) -> bool {
+    matches!(
+        item,
+        UIItemType::RightSidebarFileRow(_) | UIItemType::RightSidebarRemoteFileRow(_)
+    )
+}
+
+fn file_tag_origin(
+    (row_x, row_y, height): (f32, f32, f32),
+    (width, tag_h): (f32, f32),
+    (win_w, win_h): (f32, f32),
+    gap: f32,
+    margin: f32,
+    fallback: (f32, f32),
+) -> (f32, f32) {
+    let left = row_x - gap - width;
+    let (x, y) = if left >= margin {
+        (left, row_y + (height - tag_h) * 0.5)
+    } else {
+        fallback
+    };
+    let fit = |p: f32, room: f32| {
+        let inset = margin.min(room.max(0.) / 2.);
+        p.round().clamp(inset, (room - inset).max(inset))
+    };
+    (fit(x, win_w - width), fit(y, win_h - tag_h))
+}
+
 /// Whether the pointer moving from `a` to `b` stays on one surface: the same
 /// item, or two parts of the same agent's row.
 pub(crate) fn same_hover_target(a: &UIItemType, b: &UIItemType) -> bool {
@@ -1303,6 +1353,24 @@ pub(crate) fn same_hover_target(a: &UIItemType, b: &UIItemType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{card_under, label_changes_in, wrap_glyphs};
+
+    #[test]
+    fn a_filename_stays_beside_its_row_or_uses_the_normal_vertical_fallback() {
+        let place = |left, top, width| {
+            super::file_tag_origin(
+                (left, top, 30.),
+                (width, 26.),
+                (900., 600.),
+                16.,
+                4.,
+                (630., 80.),
+            )
+        };
+        assert_eq!(place(700., 100., 260.), (424., 102.));
+        assert_eq!(place(700., 589., 260.), (424., 570.));
+        assert_eq!(place(200., 100., 360.), (536., 80.));
+        assert_eq!(place(80., 100., 930.), (0., 80.));
+    }
 
     #[test]
     fn a_tab_card_goes_under_the_tab_from_its_left_edge() {

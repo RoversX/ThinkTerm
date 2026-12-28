@@ -97,9 +97,21 @@ impl Default for Phase {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SidebarHoverReveal {
     phase: Phase,
+    instant: bool,
 }
 
 impl SidebarHoverReveal {
+    /// Disabling motion preserves the hover dwell and the exit grace.
+    pub(crate) fn set_animated(&mut self, enabled: bool) {
+        if !enabled && !self.instant {
+            match &mut self.phase {
+                Phase::Departing { travel, .. } => *travel = Timeline::settled(Instant::now(), 1.),
+                _ => self.settle_immediately(),
+            }
+        }
+        self.instant = !enabled;
+    }
+
     /// The whole transition. Call once per frame and once per mouse event.
     pub(crate) fn step(&mut self, input: HoverInput, now: Instant) -> HoverFrame {
         let phase = std::mem::take(&mut self.phase);
@@ -231,6 +243,14 @@ impl SidebarHoverReveal {
             }
         };
         self.phase = phase;
+        if self.instant
+            && matches!(
+                self.phase,
+                Phase::Revealing { .. } | Phase::Retreating { .. }
+            )
+        {
+            self.settle_immediately();
+        }
         frame
     }
 
@@ -284,6 +304,9 @@ impl SidebarHoverReveal {
 
     /// How far a dwell that is counting down has got, 0 to 1.
     pub(crate) fn arming_progress(&self, now: Instant) -> Option<f32> {
+        if self.instant {
+            return None;
+        }
         match self.phase {
             Phase::Arming { since } => Some(
                 (now.saturating_duration_since(since).as_secs_f32() / DWELL.as_secs_f32())
@@ -332,6 +355,10 @@ impl SidebarHoverReveal {
     /// Bring the panel out now, as if the dwell had just run out: for a
     /// reveal asked for by something other than the pointer.
     pub(crate) fn reveal_now(&mut self, now: Instant) {
+        if self.instant {
+            self.present_immediately();
+            return;
+        }
         self.phase = match std::mem::take(&mut self.phase) {
             Phase::Retreating { mut travel } => {
                 travel.retarget(now, 1.0, REVEAL, Easing::OutCubic);
@@ -407,6 +434,27 @@ mod tests {
             }
         }
         panic!("panel never settled");
+    }
+
+    #[test]
+    fn instant_sidebars_keep_dwell_and_grace_without_travel_frames() {
+        let start = Instant::now();
+        let mut machine = SidebarHoverReveal::default();
+        machine.set_animated(false);
+        let hot = input(PointerZone::HotZone);
+        assert_eq!(machine.step(hot, start), HoverFrame::At(start + DWELL));
+        assert!(machine.progress(start).is_none());
+        assert!(machine.arming_progress(start + DWELL / 2).is_none());
+        let opened = start + DWELL;
+        machine.step(hot, opened);
+        assert_eq!(machine.progress(opened), Some(1.));
+        assert!(!machine.needs_frames());
+        let away = input(PointerZone::Away);
+        assert_eq!(machine.step(away, opened), HoverFrame::At(opened + GRACE));
+        assert_eq!(machine.progress(opened), Some(1.));
+        machine.step(away, opened + GRACE);
+        assert!(machine.progress(opened + GRACE).is_none());
+        assert!(!machine.needs_frames());
     }
 
     #[test]

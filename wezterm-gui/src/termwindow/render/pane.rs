@@ -5,6 +5,7 @@ use crate::quad::{
 };
 use crate::selection::SelectionRange;
 use crate::termwindow::box_model::*;
+use crate::termwindow::chrome_motion::tab_close_hit;
 use crate::termwindow::render::{
     same_hyperlink, CursorProperties, LineQuadCacheKey, LineQuadCacheValue, LineToEleShapeCacheKey,
     RenderScreenLineParams,
@@ -44,6 +45,16 @@ use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{Line, StableRowIndex};
 use window::color::LinearRgba;
 use window::MouseEventKind as WMEK;
+
+/// For a hidden window tab row, the top pane carries its controls.
+/// Replay just that group above the sidebar, with its own hit targets.
+pub(in crate::termwindow) struct DockingActions {
+    pub(super) quads: HeapQuadAllocator,
+    pub(super) offset: f32,
+    pub(super) clip: QuadClipRect,
+    pub(super) shield: UIItem,
+    pub(super) toggle: Option<UIItem>,
+}
 
 /// Inside a viewer pane's pill, either side of its icon and words.
 const SHARE_PILL_PAD: usize = 12;
@@ -883,12 +894,14 @@ impl crate::TermWindow {
         let max_tab_right = button_x.saturating_sub(COLLAPSED_SECTION_GAP);
         let viewport_width = max_tab_right.saturating_sub(tab_start);
         let max_scroll = total_tab_width.saturating_sub(viewport_width) as f32;
-        let scroll_offset = self
-            .pane_nav_tab_scroll_offsets
-            .get(&pos.pane_stack_id)
-            .copied()
-            .unwrap_or(0.0)
-            .clamp(0.0, max_scroll.max(0.0));
+        let (scroll_offset, marker) = self.pane_tab_layout(
+            pos.pane_stack_id,
+            &tabs,
+            tab_width,
+            tab_step,
+            viewport_width,
+            max_scroll,
+        );
         let suppress_hover = self
             .current_mouse_event
             .as_ref()
@@ -905,6 +918,19 @@ impl crate::TermWindow {
         row.recycle();
         let row_start = row.mark();
         let layers = &mut TripleLayerQuadAllocator::Heap(&mut row);
+        let marker = marker.map(|mut marker| {
+            marker.left += tab_start as f32;
+            marker
+        });
+        if let Some(marker) = marker {
+            self.paint_moving_tab(
+                layers,
+                marker,
+                tab_y,
+                tab_height,
+                self.ui_f32(PANE_NAV_TAB_RADIUS),
+            )?;
+        }
         for (idx, tab) in tabs.into_iter().enumerate() {
             if tab_width <= icon_size + self.ui_px(PANE_NAV_ICON_GAP) + button_size
                 || viewport_width == 0
@@ -966,20 +992,21 @@ impl crate::TermWindow {
             let mut content_layers = TripleLayerQuadAllocator::Heap(&mut content);
             let layers = &mut content_layers;
 
-            self.paint_tab_capsule(
-                layers,
-                1,
-                tab_y,
-                tab_width,
-                tab_height,
-                self.ui_f32(PANE_NAV_TAB_RADIUS),
-                tab_surface_color,
-                tab_border_color,
-                selected_tab,
-            )
-            .context("pane nav tab surface")?;
+            if !marker.is_some_and(|m| selected_tab || m.covers(tab_left, tab_width)) {
+                self.paint_tab_capsule(
+                    layers,
+                    1,
+                    tab_y,
+                    tab_width,
+                    tab_height,
+                    self.ui_f32(PANE_NAV_TAB_RADIUS),
+                    tab_surface_color,
+                    tab_border_color,
+                    selected_tab,
+                )
+                .context("pane nav tab surface")?;
+            }
 
-            let title_icon_y = tab_y + ((tab_height.saturating_sub(icon_size)) / 2);
             let raw_title = self.pane_nav_tab_title(tab.pane_id, &tab.title);
             let (title, status) =
                 if let Some(title) = split_leading_legacy_progress_marker(&raw_title) {
@@ -1003,75 +1030,22 @@ impl crate::TermWindow {
             )?;
 
             let close_slot_reserved = !is_renaming_tab;
-            // The button slides to stay inside the tab's visible sliver, so a
-            // half-scrolled tab keeps a usable close target instead of letting
-            // it scroll off with the rest. The clamp is in the tab's own space
-            // and derived from its *true* origin: it used to be computed from
-            // an origin clamped to 0, which is what put the button on a
-            // neighbouring tab.
-            let view_left = (tab_start as f32 - tab_left).max(0.0);
-            let view_right = (max_tab_right as f32 - tab_left).min(tab_width as f32);
-            let close_x = (self.tab_close_button_x(tab_width, button_size, icon_size) as f32)
-                .min(view_right - button_size as f32)
-                .max(view_left)
-                .max(0.0) as usize;
-            let close_screen_x = tab_left + close_x as f32;
-            let close_hit_visible = view_right - view_left >= button_size as f32;
-            let close_hit_x = close_screen_x.max(0.0) as usize;
-            let show_close = close_slot_reserved && (selected_tab || is_hovered);
-            if show_close {
-                // Hover feedback follows the hit target, or a half-clipped
-                // button lights up and then passes the click through.
-                let close_hovered = close_hit_visible
-                    && self.is_pointer_over_ui_rect(close_hit_x, tab_y, button_size, button_size);
-                if close_hovered {
-                    let hover_alpha = if self.is_pointer_pressing_ui_rect(
-                        close_hit_x,
+            let close_x = self.tab_close_button_x(tab_width, button_size, icon_size);
+            if close_slot_reserved && (selected_tab || is_hovered) {
+                if let Some(hit_x) =
+                    tab_close_hit(tab_left, visible_left, visible_right, close_x, button_size)
+                {
+                    self.paint_pane_close(
+                        layers,
+                        pos,
+                        tab.pane_id,
+                        close_x,
+                        hit_x,
                         tab_y,
                         button_size,
-                        button_size,
-                    ) {
-                        0.20
-                    } else {
-                        0.12
-                    };
-                    let hover_inset = self.ui_px(TAB_CLOSE_HOVER_INSET).min(button_size / 2);
-                    let hover_size = button_size.saturating_sub(hover_inset * 2);
-                    self.fill_rounded_rectangle(
-                        layers,
-                        1,
-                        euclid::rect(
-                            (close_x + hover_inset) as f32,
-                            (tab_y + hover_inset) as f32,
-                            hover_size as f32,
-                            hover_size as f32,
-                        ),
-                        foreground.mul_alpha(hover_alpha),
-                        TAB_CLOSE_HOVER_RADIUS,
-                    )
-                    .context("collapsed pane nav close hover")?;
+                        icon_size,
+                    )?;
                 }
-                if close_hit_visible {
-                    self.ui_items.push(UIItem {
-                        x: close_hit_x,
-                        y: tab_y,
-                        width: button_size,
-                        height: button_size,
-                        item_type: UIItemType::PaneNav {
-                            pane_id: pos.pane.pane_id(),
-                            pane_index: pos.index,
-                            action: PaneNavAction::Close(tab.pane_id),
-                        },
-                    });
-                }
-                self.paint_pane_nav_icon(
-                    layers,
-                    SvgIcon::X,
-                    close_x + ((button_size.saturating_sub(icon_size)) / 2),
-                    title_icon_y,
-                    icon_size,
-                    if close_hovered { foreground } else { muted_fg },
-                )?;
             }
 
             let ui_font = self
@@ -1083,10 +1057,7 @@ impl crate::TermWindow {
             let ui_metrics = RenderMetrics::with_font_metrics(&ui_font.metrics());
             let text_x = icon_right + self.ui_px(PANE_NAV_ICON_GAP);
             let text_right = if close_slot_reserved {
-                // The tab's own close slot, not the slid-out position. Letting
-                // the title chase the slide collapsed `text_right` below
-                // `text_x` on a narrow sliver and dropped the title whole.
-                self.tab_close_button_x(tab_width, button_size, icon_size)
+                close_x
             } else {
                 tab_width.saturating_sub(self.ui_px(TAB_CONTENT_INSET))
             };
@@ -1162,6 +1133,58 @@ impl crate::TermWindow {
         )?;
 
         Ok(strip_height)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pane_close(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator,
+        pos: &PositionedPane,
+        target: PaneId,
+        local_x: usize,
+        hit_x: usize,
+        top: usize,
+        size: usize,
+        icon_size: usize,
+    ) -> anyhow::Result<()> {
+        let chrome = self.chrome();
+        let hovered = self.is_pointer_over_ui_rect(hit_x, top, size, size);
+        if hovered {
+            let pressed = self.is_pointer_pressing_ui_rect(hit_x, top, size, size);
+            let inset = self.ui_px(TAB_CLOSE_HOVER_INSET).min(size / 2);
+            let width = size.saturating_sub(inset * 2) as f32;
+            self.fill_rounded_rectangle(
+                layers,
+                1,
+                euclid::rect((local_x + inset) as f32, (top + inset) as f32, width, width),
+                chrome.text.mul_alpha(if pressed { 0.20 } else { 0.12 }),
+                TAB_CLOSE_HOVER_RADIUS,
+            )?;
+        }
+        self.ui_items.push(UIItem {
+            x: hit_x,
+            y: top,
+            width: size,
+            height: size,
+            item_type: UIItemType::PaneNav {
+                pane_id: pos.pane.pane_id(),
+                pane_index: pos.index,
+                action: PaneNavAction::Close(target),
+            },
+        });
+        let pad = size.saturating_sub(icon_size) / 2;
+        self.paint_pane_nav_icon(
+            layers,
+            SvgIcon::X,
+            local_x + pad,
+            top + pad,
+            icon_size,
+            if hovered {
+                chrome.text
+            } else {
+                chrome.secondary_text
+            },
+        )
     }
 
     /// The tabs `pos`'s nav bar shows: those of its stack, or, for a closed
@@ -1302,15 +1325,62 @@ impl crate::TermWindow {
         // The right sidebar's toggle on its own goes up into the row instead
         // (see `pane_bar_toggle_travels`).
         let mut window_items = Vec::new();
+        let window_chrome = self.pane_bar_window_chrome(pos);
+        let room = self.pane_bar_window_chrome_room(pos, button_size);
+        // Clip only the end actions as they emerge. The pane, its text
+        // and the left end of its tab strip keep their normal origin.
+        let pane_right = pane_x + pane_width;
+        let mut bar_right = pane_right;
+        let mut dock_offset = 0;
+        let mut over_panel = None;
+        if let Some(dock) = self
+            .right_dock()
+            .filter(|_| pane_right >= self.terminal_viewport_right() - 1.)
+        {
+            let width = self.right_sidebar_docked_width();
+            let laid_out = !self.right_sidebar_collapsed;
+            let actions = self.pane_nav_actions_width(pos, button_size) + room;
+            let title_bar =
+                !cfg!(target_os = "macos") && window_chrome.any() && self.pane_bars_stand_in();
+            if title_bar {
+                // This bar is the title bar. Its actions start over the
+                // full reveal, just before the fixed window buttons.
+                dock_offset = self.right_dock_tab_offset(button_size);
+                if laid_out {
+                    bar_right += width as f32;
+                }
+            } else {
+                dock_offset = dock.action_offset(width, laid_out, actions);
+                bar_right += dock.action_offset(width, laid_out, 0) as f32;
+            }
+            // A double click on a gap between moving buttons must not
+            // reach the header's new-tab or window-zoom action.
+            if dock_offset != 0 {
+                let start =
+                    (pane_right.min(pane_right + dock_offset as f32) - actions as f32).max(pane_x);
+                let end = (pane_right + dock_offset as f32).min(bar_right);
+                let shield = UIItem {
+                    x: start as usize,
+                    y: pane_y as usize,
+                    width: (end - start).max(0.) as usize,
+                    height: nav_height,
+                    item_type: UIItemType::WindowTabsTravelling,
+                };
+                if title_bar {
+                    over_panel = Some(shield);
+                } else {
+                    self.ui_items.push(shield);
+                }
+            }
+        }
         let bar_clip = QuadClipRect::from_top_left_pixels(
             pane_x,
             pane_y,
-            pane_x + pane_width,
+            bar_right.max(pane_x),
             pane_y + nav_height as f32,
             &self.dimensions,
         );
-        let window_chrome = self.pane_bar_window_chrome(pos);
-        let room = self.pane_bar_window_chrome_room(pos, button_size);
+        let mut deferred = None;
         if window_chrome.any() {
             let mut held = HeapQuadAllocator::default();
             let mut held_layers = TripleLayerQuadAllocator::Heap(&mut held);
@@ -1327,18 +1397,63 @@ impl crate::TermWindow {
             drop(held_layers);
             if self.pane_bar_toggle_travels(window_chrome) {
                 self.window_tab_reveal.note_toggle_in_bar(ToggleSlot {
-                    x: toggle_x as f32,
+                    x: toggle_x as f32 + dock_offset as f32,
                     y: (pane_y as usize + nav_height.saturating_sub(button_size) / 2) as f32,
                     size: button_size as f32,
                     icon: icon_size as f32,
                 });
             }
             let out = button_x.saturating_sub(left).saturating_sub(room) as f32;
-            held.apply_to_clipped_at(layers, out, 0.0, bar_clip, self.pane_bars_stand_in_share())
+            let drawn = super::split_slide::Drawn {
+                shift: (out + dock_offset as f32, 0.),
+                clip: euclid::rect(
+                    pane_x,
+                    pane_y,
+                    (bar_right - pane_x).max(0.),
+                    nav_height as f32,
+                ),
+            };
+            if let Some(shield) = over_panel {
+                let toggle = window_items
+                    .drain(..)
+                    .find_map(|item| super::paint::sliding_toggle_hit(&item, drawn));
+                deferred = Some(Box::new(DockingActions {
+                    quads: held,
+                    offset: drawn.shift.0,
+                    clip: bar_clip,
+                    shield,
+                    toggle,
+                }));
+            } else {
+                // On macOS the toggle can return to the pane before a
+                // reversed dock finishes. Its hit area follows the paint.
+                if dock_offset != 0 {
+                    window_items.retain_mut(|item| {
+                        if !matches!(item.item_type, UIItemType::RightSidebarToggle) {
+                            return true;
+                        }
+                        if let Some(hit) = super::paint::sliding_toggle_hit(item, drawn) {
+                            *item = hit;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                held.apply_to_clipped_at(
+                    layers,
+                    drawn.shift.0,
+                    0.0,
+                    bar_clip,
+                    self.pane_bars_stand_in_share(),
+                )
                 .context("pane bar window buttons")?;
+            }
             if self.pane_bars_stand_in() {
-                self.window_tab_reveal
-                    .note_window_chrome(left, pane_y as usize + nav_height);
+                self.window_tab_reveal.note_window_chrome(
+                    left.saturating_add_signed(dock_offset),
+                    pane_y as usize + nav_height,
+                );
             }
         }
         button_x = button_x.saturating_sub(room);
@@ -1371,103 +1486,39 @@ impl crate::TermWindow {
         if self.pane_bars_stand_in() {
             self.ui_items.extend(window_items);
         }
-        let mut actions = vec![
-            (SvgIcon::Plus, PaneNavAction::NewTab),
-            (SvgIcon::SplitVertical, PaneNavAction::SplitDown),
-            (SvgIcon::SplitHorizontal, PaneNavAction::SplitRight),
-        ];
-        if self.can_collapse_pane_stack(pos) {
-            actions.push((SvgIcon::Shrink, PaneNavAction::ToggleCollapse));
-        }
-        if self.pane_bar_shows_zoom(pos) {
-            actions.push((
-                if pos.is_zoomed {
-                    SvgIcon::Minimize2
-                } else {
-                    SvgIcon::Maximize2
-                },
-                PaneNavAction::ToggleZoom,
-            ));
-        }
-        // A shared pane's button wears the accent while the share lasts,
-        // and a dot while someone asks to type; a pane watching another
-        // account's share has its pill in the button's place.
-        let share_state = self.pane_share_state(&pos.pane);
-        let watch_pill = self.share_pill(pos.pane.pane_id());
-        if self.pane_can_share(&pos.pane) || watch_pill.is_some() {
-            actions.push((SvgIcon::Share, PaneNavAction::Share));
-        }
-        let accent = self.chrome().accent;
-        for (icon, action) in actions {
-            if action == PaneNavAction::Share {
-                if let Some(pill) = &watch_pill {
-                    let width = self
-                        .pane_share_pill_width(pos, button_size)
-                        .unwrap_or(button_size);
-                    button_x = button_x.saturating_sub(width + self.ui_px(PANE_NAV_BUTTON_GAP));
-                    if (button_x as f32) < pane_x {
-                        break;
-                    }
-                    self.paint_pane_share_pill(
-                        layers,
-                        pill,
-                        button_x,
-                        button_y,
-                        width,
-                        button_size,
-                        action_icon_size,
-                        pos,
-                        foreground,
-                    )?;
-                    continue;
-                }
-            }
-            let (color, hover_color) =
-                if share_state.is_some() && action == PaneNavAction::Share {
-                    (accent, accent)
-                } else {
-                    (muted_fg, foreground)
-                };
-            button_x = button_x.saturating_sub(button_size + self.ui_px(PANE_NAV_BUTTON_GAP));
-            // Stop once a button would spill past the pane's left edge (happens
-            // when the pane is too narrow to hold all the action buttons).
-            if (button_x as f32) < pane_x {
-                break;
-            }
-            self.paint_pane_nav_icon_button(
+        let paint_actions = |this: &mut Self, layers: &mut TripleLayerQuadAllocator| {
+            this.paint_pane_nav_actions(
                 layers,
-                icon,
+                pos,
+                pane_x,
                 button_x,
                 button_y,
                 button_size,
                 action_icon_size,
-                color,
-                hover_color,
-                pos,
-                action,
-            )?;
-            if share_state == Some(true) && action == PaneNavAction::Share {
-                let dot = self.ui_px(SHARE_ASKING_DOT);
-                self.fill_rounded_rectangle(
-                    layers,
-                    2,
-                    euclid::rect(
-                        (button_x + button_size).saturating_sub(dot + self.ui_px(4)) as f32,
-                        (button_y + self.ui_px(4)) as f32,
-                        dot as f32,
-                        dot as f32,
-                    ),
-                    AGENT_BLOCKED_COLOR,
-                    dot as f32 / 2.0,
-                )
-                .context("pane share asking dot")?;
+            )
+        };
+        if dock_offset == 0 {
+            paint_actions(self, layers)?;
+        } else {
+            let mut moving = HeapQuadAllocator::default();
+            let quads = deferred
+                .as_mut()
+                .map_or(&mut moving, |group| &mut group.quads);
+            let first_action = self.ui_items.len();
+            paint_actions(self, &mut TripleLayerQuadAllocator::Heap(quads))?;
+            self.ui_items.truncate(first_action);
+            if deferred.is_some() {
+                self.docking_actions = deferred;
+            } else {
+                moving.apply_to_clipped_at(layers, dock_offset as f32, 0., bar_clip, 1.)?;
             }
         }
 
         let tabs = self.pane_nav_tabs(pos);
         let tab_start = pane_x as usize + self.pane_nav_tab_left_inset(pos);
         let tab_gap = self.ui_px(PANE_NAV_TAB_GAP);
-        let viewport_width = self.pane_nav_tab_viewport_width(pos) as usize;
+        let viewport_width = (self.pane_nav_tab_viewport_width(pos) as usize)
+            .saturating_add_signed(dock_offset.min(0));
         let max_tab_right = tab_start.saturating_add(viewport_width);
         let tab_width = self
             .adaptive_tab_width(tabs.len(), viewport_width as f32, tab_gap as f32)
@@ -1478,12 +1529,14 @@ impl crate::TermWindow {
             .saturating_mul(tab_width)
             .saturating_add(tabs.len().saturating_sub(1).saturating_mul(tab_gap));
         let max_scroll = total_tab_width.saturating_sub(viewport_width) as f32;
-        let scroll_offset = self
-            .pane_nav_tab_scroll_offsets
-            .get(&pos.pane_stack_id)
-            .copied()
-            .unwrap_or(0.0)
-            .clamp(0.0, max_scroll.max(0.0));
+        let (scroll_offset, marker) = self.pane_tab_layout(
+            pos.pane_stack_id,
+            &tabs,
+            tab_width,
+            tab_step,
+            viewport_width,
+            max_scroll,
+        );
         let suppress_hover = self
             .current_mouse_event
             .as_ref()
@@ -1540,6 +1593,19 @@ impl crate::TermWindow {
         row.recycle();
         let row_start = row.mark();
         let layers = &mut TripleLayerQuadAllocator::Heap(&mut row);
+        let marker = marker.map(|mut marker| {
+            marker.left += tab_start as f32;
+            marker
+        });
+        if let Some(marker) = marker {
+            self.paint_moving_tab(
+                layers,
+                marker,
+                tab_y,
+                tab_height,
+                self.ui_f32(PANE_NAV_TAB_RADIUS),
+            )?;
+        }
         for place in places {
             if tab_width <= icon_size + self.ui_px(PANE_NAV_ICON_GAP) + button_size
                 || viewport_width == 0
@@ -1661,20 +1727,21 @@ impl crate::TermWindow {
             let mut content_layers = TripleLayerQuadAllocator::Heap(&mut content);
             let layers = &mut content_layers;
 
-            self.paint_tab_capsule(
-                layers,
-                1,
-                tab_y,
-                tab_width,
-                tab_height,
-                self.ui_f32(PANE_NAV_TAB_RADIUS),
-                tab_surface_color,
-                tab_border_color,
-                selected_tab,
-            )
-            .context("pane nav tab surface")?;
+            if !marker.is_some_and(|m| selected_tab || m.covers(tab_left, tab_width)) {
+                self.paint_tab_capsule(
+                    layers,
+                    1,
+                    tab_y,
+                    tab_width,
+                    tab_height,
+                    self.ui_f32(PANE_NAV_TAB_RADIUS),
+                    tab_surface_color,
+                    tab_border_color,
+                    selected_tab,
+                )
+                .context("pane nav tab surface")?;
+            }
 
-            let title_icon_y = tab_y + ((tab_height.saturating_sub(icon_size)) / 2);
             let raw_title = self.pane_nav_tab_title(tab.pane_id, &tab.title);
             let (title, status) =
                 if let Some(title) = split_leading_legacy_progress_marker(&raw_title) {
@@ -1698,75 +1765,22 @@ impl crate::TermWindow {
             )?;
 
             let close_slot_reserved = !is_renaming_tab;
-            // The button slides to stay inside the tab's visible sliver, so a
-            // half-scrolled tab keeps a usable close target instead of letting
-            // it scroll off with the rest. The clamp is in the tab's own space
-            // and derived from its *true* origin: it used to be computed from
-            // an origin clamped to 0, which is what put the button on a
-            // neighbouring tab.
-            let view_left = (tab_start as f32 - tab_left).max(0.0);
-            let view_right = (max_tab_right as f32 - tab_left).min(tab_width as f32);
-            let close_x = (self.tab_close_button_x(tab_width, button_size, icon_size) as f32)
-                .min(view_right - button_size as f32)
-                .max(view_left)
-                .max(0.0) as usize;
-            let close_screen_x = tab_left + close_x as f32;
-            let close_hit_visible = view_right - view_left >= button_size as f32;
-            let close_hit_x = close_screen_x.max(0.0) as usize;
-            let show_close = close_slot_reserved && (selected_tab || is_hovered);
-            if show_close {
-                // Hover feedback follows the hit target, or a half-clipped
-                // button lights up and then passes the click through.
-                let close_hovered = close_hit_visible
-                    && self.is_pointer_over_ui_rect(close_hit_x, tab_y, button_size, button_size);
-                if close_hovered {
-                    let hover_alpha = if self.is_pointer_pressing_ui_rect(
-                        close_hit_x,
+            let close_x = self.tab_close_button_x(tab_width, button_size, icon_size);
+            if place.kept && close_slot_reserved && (selected_tab || is_hovered) {
+                if let Some(hit_x) =
+                    tab_close_hit(tab_left, visible_left, visible_right, close_x, button_size)
+                {
+                    self.paint_pane_close(
+                        layers,
+                        pos,
+                        tab.pane_id,
+                        close_x,
+                        hit_x,
                         tab_y,
                         button_size,
-                        button_size,
-                    ) {
-                        0.20
-                    } else {
-                        0.12
-                    };
-                    let hover_inset = self.ui_px(TAB_CLOSE_HOVER_INSET).min(button_size / 2);
-                    let hover_size = button_size.saturating_sub(hover_inset * 2);
-                    self.fill_rounded_rectangle(
-                        layers,
-                        1,
-                        euclid::rect(
-                            (close_x + hover_inset) as f32,
-                            (tab_y + hover_inset) as f32,
-                            hover_size as f32,
-                            hover_size as f32,
-                        ),
-                        foreground.mul_alpha(hover_alpha),
-                        TAB_CLOSE_HOVER_RADIUS,
-                    )
-                    .context("pane nav close hover")?;
+                        icon_size,
+                    )?;
                 }
-                if close_hit_visible {
-                    self.ui_items.push(UIItem {
-                        x: close_hit_x,
-                        y: tab_y,
-                        width: button_size,
-                        height: button_size,
-                        item_type: UIItemType::PaneNav {
-                            pane_id: pos.pane.pane_id(),
-                            pane_index: pos.index,
-                            action: PaneNavAction::Close(tab.pane_id),
-                        },
-                    });
-                }
-                self.paint_pane_nav_icon(
-                    layers,
-                    SvgIcon::X,
-                    close_x + ((button_size.saturating_sub(icon_size)) / 2),
-                    title_icon_y,
-                    icon_size,
-                    if close_hovered { foreground } else { muted_fg },
-                )?;
             }
 
             let ui_font = self
@@ -1778,10 +1792,7 @@ impl crate::TermWindow {
             let ui_metrics = RenderMetrics::with_font_metrics(&ui_font.metrics());
             let text_x = icon_right + self.ui_px(PANE_NAV_ICON_GAP);
             let text_right = if close_slot_reserved {
-                // The tab's own close slot, not the slid-out position. Letting
-                // the title chase the slide collapsed `text_right` below
-                // `text_x` on a narrow sliver and dropped the title whole.
-                self.tab_close_button_x(tab_width, button_size, icon_size)
+                close_x
             } else {
                 tab_width.saturating_sub(self.ui_px(TAB_CONTENT_INSET))
             };
@@ -1857,6 +1868,113 @@ impl crate::TermWindow {
         )?;
 
         Ok(nav_height)
+    }
+
+    fn paint_pane_nav_actions(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator,
+        pos: &PositionedPane,
+        pane_x: f32,
+        mut button_x: usize,
+        button_y: usize,
+        button_size: usize,
+        action_icon_size: usize,
+    ) -> anyhow::Result<()> {
+        let chrome = self.chrome();
+        let foreground = chrome.text;
+        let muted_fg = chrome.secondary_text;
+        let mut actions = vec![
+            (SvgIcon::Plus, PaneNavAction::NewTab),
+            (SvgIcon::SplitVertical, PaneNavAction::SplitDown),
+            (SvgIcon::SplitHorizontal, PaneNavAction::SplitRight),
+        ];
+        if self.can_collapse_pane_stack(pos) {
+            actions.push((SvgIcon::Shrink, PaneNavAction::ToggleCollapse));
+        }
+        if self.pane_bar_shows_zoom(pos) {
+            actions.push((
+                if pos.is_zoomed {
+                    SvgIcon::Minimize2
+                } else {
+                    SvgIcon::Maximize2
+                },
+                PaneNavAction::ToggleZoom,
+            ));
+        }
+        // A shared pane's button wears the accent while the share lasts,
+        // and a dot while someone asks to type; a pane watching another
+        // account's share has its pill in the button's place.
+        let share_state = self.pane_share_state(&pos.pane);
+        let watch_pill = self.share_pill(pos.pane.pane_id());
+        if self.pane_can_share(&pos.pane) || watch_pill.is_some() {
+            actions.push((SvgIcon::Share, PaneNavAction::Share));
+        }
+        let accent = chrome.accent;
+        for (icon, action) in actions {
+            if action == PaneNavAction::Share {
+                if let Some(pill) = &watch_pill {
+                    let width = self
+                        .pane_share_pill_width(pos, button_size)
+                        .unwrap_or(button_size);
+                    button_x = button_x.saturating_sub(width + self.ui_px(PANE_NAV_BUTTON_GAP));
+                    if (button_x as f32) < pane_x {
+                        break;
+                    }
+                    self.paint_pane_share_pill(
+                        layers,
+                        pill,
+                        button_x,
+                        button_y,
+                        width,
+                        button_size,
+                        action_icon_size,
+                        pos,
+                        foreground,
+                    )?;
+                    continue;
+                }
+            }
+            let (color, hover_color) = if share_state.is_some() && action == PaneNavAction::Share {
+                (accent, accent)
+            } else {
+                (muted_fg, foreground)
+            };
+            button_x = button_x.saturating_sub(button_size + self.ui_px(PANE_NAV_BUTTON_GAP));
+            // Stop once a button would spill past the pane's left edge (happens
+            // when the pane is too narrow to hold all the action buttons).
+            if (button_x as f32) < pane_x {
+                break;
+            }
+            self.paint_pane_nav_icon_button(
+                layers,
+                icon,
+                button_x,
+                button_y,
+                button_size,
+                action_icon_size,
+                color,
+                hover_color,
+                pos,
+                action,
+            )?;
+            if share_state == Some(true) && action == PaneNavAction::Share {
+                let dot = self.ui_px(SHARE_ASKING_DOT);
+                self.fill_rounded_rectangle(
+                    layers,
+                    2,
+                    euclid::rect(
+                        (button_x + button_size).saturating_sub(dot + self.ui_px(4)) as f32,
+                        (button_y + self.ui_px(4)) as f32,
+                        dot as f32,
+                        dot as f32,
+                    ),
+                    AGENT_BLOCKED_COLOR,
+                    dot as f32 / 2.0,
+                )
+                .context("pane share asking dot")?;
+            }
+        }
+        Ok(())
     }
 
     fn paint_pane_nav_icon_button(
@@ -1978,11 +2096,15 @@ impl crate::TermWindow {
         // Filled as the active tab's glass is; `over` mixes in linear light.
         let ground = self.tab_bar_surface(chrome.header_bg);
         let surface = crate::termwindow::render::paint::drag_ghost_surface(
-            crate::termwindow::ui::glass::GlassEdge::over(chrome.header_bg).fill(
-                chrome.active_tab_surface(),
-                ground,
-                true,
-            ),
+            if self.main_window_glass {
+                crate::termwindow::ui::glass::GlassEdge::over(chrome.header_bg).fill(
+                    chrome.active_tab_surface(),
+                    ground,
+                    true,
+                )
+            } else {
+                chrome.active_tab_surface()
+            },
             ground,
         );
         let ui_font = self
@@ -2124,7 +2246,12 @@ impl crate::TermWindow {
             .map(|dot| (dot, surface));
         // A plugin's page: its own icon, in the circle a terminal's has.
         if let Some(page) = pane.as_ref().and_then(|pane| pane.page()) {
-            return self.paint_tab_page_icon(layers, &page, tab_y, tab_height);
+            return self.paint_tab_page_icon(
+                layers,
+                SvgIcon::for_panel(&page.icon),
+                tab_y,
+                tab_height,
+            );
         }
         let icon = pane
             .as_ref()
@@ -2246,7 +2373,7 @@ impl crate::TermWindow {
     pub(crate) fn paint_tab_page_icon(
         &self,
         layers: &mut TripleLayerQuadAllocator,
-        page: &thinkterm_proto::PageSpec,
+        icon: SvgIcon,
         tab_y: usize,
         tab_height: usize,
     ) -> anyhow::Result<usize> {
@@ -2273,7 +2400,7 @@ impl crate::TermWindow {
         let glyph_y = y + (diameter - glyph.min(diameter)) / 2;
         self.paint_pane_nav_icon(
             layers,
-            SvgIcon::for_panel(&page.icon),
+            icon,
             glyph_x,
             glyph_y,
             glyph,

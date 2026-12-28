@@ -4,6 +4,8 @@ use crate::quad::{
 };
 use crate::shapecache::{BorrowedShapeCacheKey, ShapedInfo};
 use crate::tabbar::{TabBarItem, TabEntry};
+use crate::termwindow::chrome_motion::{tab_close_hit, Pill, Tabs};
+use crate::termwindow::window_tab_motion::{Caption, Geometry, Key, Pose};
 use crate::termwindow::ui::icons::SvgIcon;
 use crate::termwindow::ui::platform_chrome::uses_integrated_window_buttons;
 use crate::termwindow::ui::tokens::{
@@ -37,41 +39,101 @@ const UI_SHAPE_CACHE_FONT_IDENTITY_BIT: u64 = 1u64 << 63;
 pub(crate) const TAB_ROW_SCRATCH_KEEP_BYTES: usize = 1 << 20;
 
 
+/// One frame of a window tab, in row pixels. Its hit region follows
+/// the painted edges. A disappearing tab only blocks clicks.
+#[derive(Clone, Copy)]
+struct TabSlot {
+    left: f32,
+    width: usize,
+    visible_left: f32,
+    visible_width: f32,
+    opacity: f32,
+    close_opacity: f32,
+    surface_opacity: f32,
+    moving: bool,
+    leaving: bool,
+}
+
+impl TabSlot {
+    fn visible(
+        pose: Pose,
+        origin: f32,
+        viewport: (usize, usize),
+        height: usize,
+        moving: bool,
+        leaving: bool,
+    ) -> Option<Self> {
+        let left = origin + pose.left.round();
+        let width = pose.width.round() as usize;
+        let visible_left = left.max(viewport.0 as f32);
+        let visible_width = (left + width as f32).min(viewport.1 as f32) - visible_left;
+        if visible_width <= 1. || pose.opacity <= 0.01 || width < height {
+            return None;
+        }
+        Some(Self {
+            left,
+            width,
+            visible_left,
+            visible_width,
+            opacity: pose.opacity,
+            // Retire the old X before it can sweep across the title.
+            close_opacity: if leaving {
+                (pose.opacity * 4. - 3.).max(0.)
+            } else {
+                1.
+            },
+            surface_opacity: 1.,
+            moving,
+            leaving,
+        })
+    }
+}
+
 impl crate::TermWindow {
     pub fn invalidate_fancy_tab_bar(&mut self) {
         self.fancy_tab_bar.take();
     }
 
-    /// Scroll the window tab row to bring the active tab into view, once for
-    /// each tab opened, closed or switched to: a row the wheel has moved away
-    /// from it stays where it was put until then. A tab wider than the row
-    /// shows its start, where its title is.
-    fn reveal_active_window_tab(&mut self, tab_width: f32, viewport_width: f32, max_scroll: f32) {
-        let Some(position) = self.active_window_tab_position() else {
-            return;
+    /// Moving the selection must not compete with a scroll or a resize.
+    fn window_tab_marker(
+        &mut self,
+        width: usize,
+        viewport: usize,
+        max_scroll: f32,
+        selected: Option<usize>,
+    ) -> Option<Pill> {
+        let tabs = Tabs {
+            index: selected?,
+            count: self.window_tab_bar_item_count(),
+            width,
+            step: width + self.ui_px(WINDOW_TAB_GAP),
+            viewport,
         };
-        let revealed = (position, self.window_tab_bar_item_count());
-        if self.tab_bar_revealed == Some(revealed) {
-            return;
-        }
-        self.tab_bar_revealed = Some(revealed);
-        let left = position as f32 * (tab_width + self.ui_px(WINDOW_TAB_GAP) as f32);
-        let right = left + tab_width;
-        let target = self.tab_bar_scroll_target;
-        let to = if left < target || tab_width > viewport_width {
-            left
-        } else if right > target + viewport_width {
-            right - viewport_width
+        let current = self.tab_bar_scroll_offset.clamp(0., max_scroll);
+        let target = self.tab_bar_scroll_target.clamp(0., max_scroll);
+        let to = self.chrome_motion.window.reveal(tabs, false, target);
+        let prefs = self.chrome_motion.prefs;
+        let stable = !self.sidebar_slides.is_running() && self.inline_tab_rename.is_none();
+        self.tab_bar_scroll_target = to;
+        self.tab_bar_scroll_offset = if stable && prefs.animate_tab_layout() {
+            current
         } else {
-            return;
+            to
         };
-        let to = to.clamp(0.0, max_scroll.max(0.0));
-        if (to - target).abs() > f32::EPSILON {
-            self.tab_bar_scroll_target = to;
-            if let Some(window) = self.window.as_ref() {
-                window.invalidate();
-            }
+        let marker = self.chrome_motion.window.movement(
+            self.chrome_motion.now,
+            tabs,
+            self.tab_bar_scroll_offset,
+            prefs.indicator(prefs.tabs && stable && current == to),
+        );
+        if marker.is_some() {
+            self.update_next_frame_time(Some(self.chrome_motion.now));
+        } else if self.tab_bar_scroll_offset != to && to != target {
+            self.update_next_frame_time(Some(
+                self.chrome_motion.now + std::time::Duration::from_millis(16),
+            ));
         }
+        marker
     }
 
     /// Where the active tab is in the window tab row, counted as
@@ -112,6 +174,7 @@ impl crate::TermWindow {
         let chrome = self.chrome();
         let row_height = self.tab_bar_pixel_height()?.ceil() as usize;
         if row_height == 0 || !self.window_tab_row_drawn() {
+            self.chrome_motion.window_edits = Default::default();
             return Ok(vec![]);
         }
 
@@ -146,8 +209,10 @@ impl crate::TermWindow {
         let row_right = row_x + row_width;
         let viewport_left = (row_x as f32 + self.window_tab_left_padding_pixels()).ceil() as usize
             + self.ui_px(TAB_ROW_START_PADDING);
-        let viewport_right =
-            row_right.saturating_sub(self.window_tab_trailing_action_reserved_width());
+        // Keep the returning controls clear of the last tab on reversal.
+        let viewport_right = row_right
+            .saturating_sub(self.window_tab_trailing_action_reserved_width())
+            .saturating_add_signed(self.right_dock_tab_offset(button_size).min(0));
         let viewport_width = viewport_right.saturating_sub(viewport_left);
 
         self.filled_rectangle(
@@ -199,11 +264,13 @@ impl crate::TermWindow {
         }
 
         if viewport_width == 0 || tab_width == 0 {
+            self.chrome_motion.window_edits = Default::default();
             return Ok(ui_items);
         }
 
-        let max_scroll = self.max_window_tab_scroll_offset();
-        self.reveal_active_window_tab(tab_width as f32, viewport_width as f32, max_scroll);
+        let max_scroll = self.window_tab_scroll_limit(viewport_width as f32);
+        let selected = self.active_window_tab_position();
+        let selection = self.window_tab_marker(tab_width, viewport_width, max_scroll, selected);
         let scroll_offset = self.tab_bar_scroll_offset.clamp(0.0, max_scroll.max(0.0));
         let inline_rename_tab_idx = self.inline_window_tab_rename_tab_id().and_then(|tab_id| {
             mux::Mux::get()
@@ -218,6 +285,102 @@ impl crate::TermWindow {
         let cv_active = self.active_content_view_shown_in_tab_bar();
         let show_mux_tabs = !self.active_content_view_is_remote_thread();
 
+        let geometry = Geometry {
+            width: tab_width,
+            step: tab_width + self.ui_px(WINDOW_TAB_GAP),
+            viewport: viewport_width,
+            mux_visible: show_mux_tabs,
+        };
+        let enabled = self.chrome_motion.prefs.animate_tab_layout()
+            && self.occluded.is_none()
+            && self.window_tab_row_in_place()
+            && !self.sidebar_slides.is_running()
+            && self.inline_tab_rename.is_none()
+            && !self.library_presented();
+        let editing = if self.content_views.is_empty()
+            && !self.chrome_motion.window_edits.needs_update(
+                enabled,
+                geometry,
+                selected,
+                scroll_offset,
+            ) {
+            false
+        } else {
+            let mut edits = std::mem::take(&mut self.chrome_motion.window_edits);
+            let keys = self
+                .tab_bar
+                .items()
+                .iter()
+                .filter(move |_| show_mux_tabs)
+                .filter_map(|entry| entry.tab_id.map(Key::Tab))
+                .chain(
+                    self.content_views
+                        .iter()
+                        .filter(|view| self.content_view_shown_in_tab_bar(view))
+                        .map(|view| Key::View(view.id)),
+                );
+            let editing = edits.update(
+                self.chrome_motion.now,
+                enabled,
+                geometry,
+                selected,
+                scroll_offset,
+                keys,
+            );
+            self.chrome_motion.window_edits = edits;
+            editing
+        };
+        if editing {
+            if self.tab_bar_scroll_target != scroll_offset {
+                self.chrome_motion
+                    .window_edits
+                    .reveal_during_edit(self.tab_bar_scroll_target);
+                self.tab_bar_scroll_offset = self.tab_bar_scroll_target;
+            }
+            self.update_next_frame_time(Some(self.chrome_motion.now));
+        }
+        let edits = &self.chrome_motion.window_edits;
+        let marker = if editing {
+            edits.closing_marker()
+        } else {
+            selection
+        }
+        .map(|mut pill| {
+            pill.left += viewport_left as f32;
+            pill
+        });
+        let scroll_offset = if editing {
+            edits.drawn_scroll()
+        } else {
+            scroll_offset
+        };
+        let viewport = (viewport_left, viewport_right);
+        let origin = viewport_left as f32 - scroll_offset;
+        let returning = scroll_offset != self.tab_bar_scroll_offset;
+        let arriving = edits.arriving_surface();
+        let slot_at = |index: usize| {
+            let pose = edits.pose(index, geometry);
+            let moving = editing
+                && (pose.width != tab_width as f32
+                    || pose.left != (index * geometry.step) as f32
+                    || returning);
+            let mut slot = TabSlot::visible(pose, origin, viewport, button_size, moving, false)?;
+            if editing && selected == Some(index) {
+                if let Some(opacity) = arriving {
+                    slot.moving = true;
+                    slot.surface_opacity = opacity;
+                    slot.close_opacity = opacity;
+                } else if let Some(pill) = marker {
+                    slot.moving = true;
+                    // Keep the new X out of the departing title. Reveal it
+                    // as the leading cap reaches the destination icon.
+                    let remaining = (pill.left - slot.left) / button_size.max(1) as f32;
+                    slot.close_opacity = (1. - remaining).clamp(0., 1.);
+                }
+            }
+            Some(slot)
+        };
+
         // The tabs are recorded, so that where the row runs on past its
         // viewport it can fade out in their own alpha: over a see-through
         // bar a fade of its ground would show as a band.
@@ -227,7 +390,67 @@ impl crate::TermWindow {
         let row_start = row.mark();
         let layers = &mut TripleLayerQuadAllocator::Heap(&mut row);
 
-        let tab_step = tab_width + self.ui_px(WINDOW_TAB_GAP);
+        if let Some(marker) = marker {
+            self.paint_moving_tab(
+                layers,
+                marker,
+                content_row_y + content_row_height.saturating_sub(button_size) / 2,
+                button_size,
+                self.ui_f32(WINDOW_TAB_RADIUS),
+            )?;
+        }
+        if let Some((caption, pose, active)) = edits.outgoing() {
+            if let Some(slot) = TabSlot::visible(pose, origin, viewport, button_size, true, true) {
+                let color = if active { foreground } else { muted_fg };
+                match caption {
+                    Caption::Tab(item) => {
+                        self.paint_window_tab(
+                            layers,
+                            &mut ui_items,
+                            item,
+                            0,
+                            active,
+                            marker,
+                            false,
+                            slot,
+                            viewport_left,
+                            viewport_right,
+                            content_row_y,
+                            content_row_height,
+                            button_size,
+                            icon_size,
+                            &font,
+                            metrics,
+                            chrome,
+                            background,
+                            color,
+                        )?;
+                    }
+                    Caption::View(id, title) => {
+                        self.paint_content_view_tab(
+                            layers,
+                            &mut ui_items,
+                            *id,
+                            title,
+                            active,
+                            marker,
+                            slot,
+                            viewport_left,
+                            viewport_right,
+                            content_row_y,
+                            content_row_height,
+                            button_size,
+                            icon_size,
+                            &font,
+                            metrics,
+                            chrome,
+                            background,
+                            color,
+                        )?;
+                    }
+                }
+            }
+        }
         let mut tab_sequence_idx = 0usize;
         let mut cut_titles = Vec::new();
         if show_mux_tabs {
@@ -237,37 +460,22 @@ impl crate::TermWindow {
                 };
                 let active = active && !cv_active;
 
-                let virtual_left = tab_sequence_idx as f32 * tab_step as f32 - scroll_offset;
+                let slot = slot_at(tab_sequence_idx);
                 tab_sequence_idx += 1;
-
-                let tab_left = viewport_left as f32 + virtual_left;
-                let tab_right = tab_left + tab_width as f32;
-                if tab_right <= viewport_left as f32 || tab_left >= viewport_right as f32 {
-                    continue;
-                }
-
-                let visible_left = tab_left.max(viewport_left as f32);
-                let visible_right = tab_right.min(viewport_right as f32);
-                let visible_width = (visible_right - visible_left).max(0.0);
-                if visible_width <= 1.0 {
-                    continue;
-                }
-
+                let Some(slot) = slot else { continue };
                 let cut = self.paint_window_tab(
                     layers,
                     &mut ui_items,
                     item,
                     tab_idx,
                     active,
+                    marker,
                     inline_rename_tab_idx == Some(tab_idx),
-                    tab_left,
-                    visible_left,
-                    visible_width,
+                    slot,
                     viewport_left,
                     viewport_right,
                     content_row_y,
                     content_row_height,
-                    tab_width,
                     button_size,
                     icon_size,
                     &font,
@@ -291,45 +499,35 @@ impl crate::TermWindow {
             if !self.content_view_shown_in_tab_bar(content_tab) {
                 continue;
             }
-            let virtual_left = tab_sequence_idx as f32 * tab_step as f32 - scroll_offset;
+            let slot = slot_at(tab_sequence_idx);
             tab_sequence_idx += 1;
-            let tab_left = viewport_left as f32 + virtual_left;
-            let tab_right = tab_left + tab_width as f32;
-            if tab_right > viewport_left as f32 && tab_left < viewport_right as f32 {
-                let visible_left = tab_left.max(viewport_left as f32);
-                let visible_right = tab_right.min(viewport_right as f32);
-                let visible_width = (visible_right - visible_left).max(0.0);
-                if visible_width > 1.0 {
-                    let active = active_content_view_id == Some(content_tab.id);
-                    let cut = self.paint_content_view_tab(
-                        layers,
-                        &mut ui_items,
-                        content_tab.id,
-                        &content_tab.view.title(),
-                        active,
-                        tab_left,
-                        visible_left,
-                        visible_width,
-                        viewport_left,
-                        viewport_right,
-                        content_row_y,
-                        content_row_height,
-                        tab_width,
-                        button_size,
-                        icon_size,
-                        &font,
-                        metrics,
-                        chrome,
-                        background,
-                        if active { foreground } else { muted_fg },
-                    )?;
-                    if let Some(title) = cut {
-                        cut_titles.push((
-                            UIItemType::TabBar(TabBarItem::ContentView { id: content_tab.id }),
-                            title,
-                        ));
-                    }
-                }
+            let Some(slot) = slot else { continue };
+            let active = active_content_view_id == Some(content_tab.id);
+            let cut = self.paint_content_view_tab(
+                layers,
+                &mut ui_items,
+                content_tab.id,
+                &content_tab.view.title(),
+                active,
+                marker,
+                slot,
+                viewport_left,
+                viewport_right,
+                content_row_y,
+                content_row_height,
+                button_size,
+                icon_size,
+                &font,
+                metrics,
+                chrome,
+                background,
+                if active { foreground } else { muted_fg },
+            )?;
+            if let Some(title) = cut {
+                cut_titles.push((
+                    UIItemType::TabBar(TabBarItem::ContentView { id: content_tab.id }),
+                    title,
+                ));
             }
         }
         self.window_tab_cut_titles = cut_titles;
@@ -412,6 +610,29 @@ impl crate::TermWindow {
         applied
     }
 
+    pub(super) fn right_dock_tab_offset(&self, button_size: usize) -> isize {
+        let Some(dock) = self.right_dock() else {
+            return 0;
+        };
+        // Window buttons stay in the corner. On macOS the toggle stays
+        // on the panel, and the other actions emerge from behind it.
+        let slot = button_size + self.ui_px(WINDOW_TAB_LEADING_ACTION_GAP);
+        let reserved = if cfg!(target_os = "macos") {
+            slot
+        } else if self.fancy_tab_bar_shows_window_buttons() {
+            self.window_tab_window_buttons_width(button_size)
+        } else {
+            0
+        };
+        let width = self.right_sidebar_docked_width().saturating_sub(reserved);
+        let travel = if cfg!(target_os = "macos") {
+            slot * (1 + usize::from(self.window_tab_reveal.shows_pin()))
+        } else {
+            width
+        };
+        dock.action_offset(width, !self.right_sidebar_collapsed, travel)
+    }
+
     pub(crate) fn paint_window_tab_trailing_actions(
         &mut self,
         layers: &mut TripleLayerQuadAllocator,
@@ -463,6 +684,8 @@ impl crate::TermWindow {
                 )?
             };
         }
+
+        action_right = action_right.saturating_add_signed(self.right_dock_tab_offset(button_size));
 
         // An auto-hiding row's pin takes the new-tab button's slot, just
         // right of it, and moves the button one slot left.
@@ -1100,6 +1323,63 @@ impl crate::TermWindow {
         )
     }
 
+    // A tab sliding into the selection keeps its caption opaque as the
+    // glass appears underneath. Replay just the surface, then reuse the
+    // same quad storage for the caption. Other tabs still use one replay.
+    #[allow(clippy::too_many_arguments)]
+    fn window_tab_surface(
+        &self,
+        out: &mut TripleLayerQuadAllocator,
+        slot: TabSlot,
+        marker: Option<Pill>,
+        active: bool,
+        row_y: usize,
+        row_height: usize,
+        button_size: usize,
+        surface: LinearRgba,
+        background: LinearRgba,
+        clip: QuadClipRect,
+    ) -> anyhow::Result<HeapQuadAllocator> {
+        let mut content = HeapQuadAllocator::default();
+        if marker.is_some_and(|m| active || m.covers(slot.left, slot.width))
+            || slot.surface_opacity <= 0.
+        {
+            return Ok(content);
+        }
+        let layers = &mut TripleLayerQuadAllocator::Heap(&mut content);
+        // A second coat would show as a darker block on a see-through bar.
+        if !self.chrome_see_through() {
+            self.filled_rectangle(
+                layers,
+                1,
+                euclid::rect(0.0, row_y as f32, slot.width as f32, row_height as f32),
+                background,
+            )
+            .context("window tab background")?;
+        }
+        self.paint_tab_capsule(
+            layers,
+            1,
+            row_y + row_height.saturating_sub(button_size) / 2,
+            slot.width,
+            button_size,
+            self.ui_f32(WINDOW_TAB_RADIUS),
+            surface,
+            if active {
+                self.chrome().control_border
+            } else {
+                LinearRgba::TRANSPARENT
+            },
+            active,
+        )
+        .context("window tab surface")?;
+        if slot.surface_opacity < 1. {
+            content.apply_to_clipped_at(out, slot.left, 0., clip, slot.surface_opacity)?;
+            content.recycle();
+        }
+        Ok(content)
+    }
+
     /// Returns the tab's whole title when it did not fit, for its hover card.
     #[allow(clippy::too_many_arguments)]
     fn paint_window_tab(
@@ -1109,15 +1389,13 @@ impl crate::TermWindow {
         item: &TabEntry,
         tab_idx: usize,
         active: bool,
+        marker: Option<Pill>,
         is_renaming: bool,
-        tab_left: f32,
-        visible_left: f32,
-        visible_width: f32,
+        slot: TabSlot,
         viewport_left: usize,
         viewport_right: usize,
         row_y: usize,
         row_height: usize,
-        tab_width: usize,
         button_size: usize,
         icon_size: usize,
         font: &Rc<LoadedFont>,
@@ -1126,6 +1404,13 @@ impl crate::TermWindow {
         background: LinearRgba,
         foreground: LinearRgba,
     ) -> anyhow::Result<Option<String>> {
+        let TabSlot {
+            left: tab_left,
+            width: tab_width,
+            visible_left,
+            visible_width,
+            ..
+        } = slot;
         let hover_x = visible_left.max(0.0) as usize;
         let hover_width = visible_width.max(0.0) as usize;
         let is_hovered = self.is_pointer_over_ui_rect(hover_x, row_y, hover_width, row_height);
@@ -1146,7 +1431,11 @@ impl crate::TermWindow {
             y: row_y,
             width: visible_width.max(0.0) as usize,
             height: row_height,
-            item_type: UIItemType::TabBar(TabBarItem::Tab { tab_idx, active }),
+            item_type: if slot.leaving {
+                UIItemType::WindowTabsTravelling
+            } else {
+                UIItemType::TabBar(TabBarItem::Tab { tab_idx, active })
+            },
         });
 
         // The whole tab -- backdrop, capsule, shadow and content -- is recorded
@@ -1165,45 +1454,34 @@ impl crate::TermWindow {
         // out from a clamped 0 drew the wrong slice and dropped the close
         // target on a neighbouring tab.
         let out_layers = layers;
-        let mut content = HeapQuadAllocator::default();
+        let clip = QuadClipRect::from_top_left_pixels(
+            viewport_left as f32,
+            row_y as f32,
+            viewport_right as f32,
+            (row_y + row_height) as f32,
+            &self.dimensions,
+        );
+        let mut content = self.window_tab_surface(
+            out_layers,
+            slot,
+            marker,
+            active,
+            row_y,
+            row_height,
+            button_size,
+            tab_surface_color,
+            background,
+            clip,
+        )?;
         let mut content_layers = TripleLayerQuadAllocator::Heap(&mut content);
         let layers = &mut content_layers;
-
-        // The bar's own ground under the tab. Over a see-through bar a second
-        // coat of it would show as a darker block.
-        if !self.chrome_see_through() {
-            self.filled_rectangle(
-                layers,
-                1,
-                euclid::rect(0.0, row_y as f32, tab_width as f32, row_height as f32),
-                background,
-            )
-            .context("window tab background")?;
-        }
-
-        self.paint_tab_capsule(
-            layers,
-            1,
-            tab_surface_y,
-            tab_width,
-            button_size,
-            self.ui_f32(WINDOW_TAB_RADIUS),
-            tab_surface_color,
-            if active {
-                chrome.control_border
-            } else {
-                LinearRgba::TRANSPARENT
-            },
-            active,
-        )
-        .context("window tab surface")?;
 
         let icon_y = row_y + (row_height.saturating_sub(icon_size) / 2);
         // The terminal card's circle, as the pane tabs draw it; the tab's
         // status keeps its own place after it.
-        let icon_right = match self.window_tab_page(tab_idx) {
-            // A tab that shows a plugin's page is headed by the page's icon.
-            Some(page) => self.paint_tab_page_icon(layers, &page, tab_surface_y, button_size)?,
+        let icon_right = match item.page_icon {
+            // The icon belongs to the tab, even after its index is reused.
+            Some(icon) => self.paint_tab_page_icon(layers, icon, tab_surface_y, button_size)?,
             None => self.paint_tab_circle_icon(
                 layers,
                 &crate::tab_icons::resolve_window_tab(),
@@ -1216,20 +1494,18 @@ impl crate::TermWindow {
 
         let close_x = self.tab_close_button_x(tab_width, button_size, icon_size);
         let close_y = row_y + (row_height.saturating_sub(button_size) / 2);
-        // Where the button really lands, for hover and hit testing. A target
-        // placed from a clamped origin used to sit over the neighbouring tab
-        // and close the wrong one.
-        let close_screen_x = tab_left + close_x as f32;
-        let close_hit_visible = close_screen_x >= viewport_left as f32
-            && close_screen_x + button_size as f32 <= viewport_right as f32;
         let close_slot_reserved = self.config.show_close_tab_button_in_tabs && !is_renaming;
-        let show_close = close_slot_reserved && (active || is_hovered);
-        if show_close {
-            // Hover feedback follows the hit target: a half-clipped button that
-            // lit up without accepting the click sent it through to the tab
-            // underneath, switching tabs instead of closing one.
-            let close_hit_x = close_screen_x.max(0.0) as usize;
-            let close_hovered = close_hit_visible
+        let close_hit = tab_close_hit(
+            tab_left,
+            visible_left,
+            viewport_right as f32,
+            close_x,
+            button_size,
+        );
+        if let Some(close_hit_x) =
+            close_hit.filter(|_| close_slot_reserved && (active || is_hovered))
+        {
+            let close_hovered = !slot.moving
                 && self.is_pointer_over_ui_rect(close_hit_x, close_y, button_size, button_size);
             if close_hovered {
                 let hover_alpha = if self.is_pointer_pressing_ui_rect(
@@ -1258,15 +1534,17 @@ impl crate::TermWindow {
                 )
                 .context("window tab close hover")?;
             }
-            if close_hit_visible {
-                ui_items.push(UIItem {
-                    x: close_hit_x,
-                    y: close_y,
-                    width: button_size,
-                    height: button_size,
-                    item_type: UIItemType::CloseTab(tab_idx),
-                });
-            }
+            ui_items.push(UIItem {
+                x: close_hit_x,
+                y: close_y,
+                width: button_size,
+                height: button_size,
+                item_type: if slot.moving {
+                    UIItemType::WindowTabsTravelling
+                } else {
+                    UIItemType::CloseTab(tab_idx)
+                },
+            });
             let close_fg = if close_hovered {
                 foreground
             } else {
@@ -1278,12 +1556,15 @@ impl crate::TermWindow {
                 close_x + (button_size.saturating_sub(icon_size) / 2),
                 icon_y,
                 icon_size,
-                close_fg,
+                close_fg.mul_alpha(slot.close_opacity),
             )?;
         }
 
         let mut text_x = icon_right + self.ui_px(WINDOW_TAB_ICON_GAP);
-        if let Some(status) = item.status {
+        if let Some(status) = item
+            .status
+            .filter(|_| !slot.moving || text_x + icon_size <= close_x)
+        {
             let status_x = text_x;
             self.paint_status_icon(layers, 2, status, status_x, icon_y, icon_size, foreground)
                 .context("window tab status icon")?;
@@ -1331,21 +1612,9 @@ impl crate::TermWindow {
 
         drop(content_layers);
         content
-            .apply_to_clipped_at(
-                out_layers,
-                tab_left,
-                0.0,
-                QuadClipRect::from_top_left_pixels(
-                    viewport_left as f32,
-                    row_y as f32,
-                    viewport_right as f32,
-                    (row_y + row_height) as f32,
-                    &self.dimensions,
-                ),
-                1.0,
-            )
+            .apply_to_clipped_at(out_layers, tab_left, 0., clip, slot.opacity)
             .context("window tab content")?;
-        Ok(cut_title)
+        Ok(cut_title.filter(|_| !slot.moving))
     }
 
     /// Returns the tab's whole title when it did not fit, as
@@ -1358,14 +1627,12 @@ impl crate::TermWindow {
         id: crate::termwindow::content_view::ContentViewId,
         title: &str,
         active: bool,
-        tab_left: f32,
-        visible_left: f32,
-        visible_width: f32,
+        marker: Option<Pill>,
+        slot: TabSlot,
         viewport_left: usize,
         viewport_right: usize,
         row_y: usize,
         row_height: usize,
-        tab_width: usize,
         button_size: usize,
         icon_size: usize,
         font: &Rc<LoadedFont>,
@@ -1374,6 +1641,13 @@ impl crate::TermWindow {
         background: LinearRgba,
         foreground: LinearRgba,
     ) -> anyhow::Result<Option<String>> {
+        let TabSlot {
+            left: tab_left,
+            width: tab_width,
+            visible_left,
+            visible_width,
+            ..
+        } = slot;
         let is_hovered = self.is_pointer_over_ui_rect(
             visible_left.max(0.0) as usize,
             row_y,
@@ -1390,49 +1664,43 @@ impl crate::TermWindow {
         } else {
             background
         };
-        let tab_surface_y = row_y + (row_height.saturating_sub(button_size) / 2);
 
         ui_items.push(UIItem {
             x: visible_left.max(0.0) as usize,
             y: row_y,
             width: visible_width.max(0.0) as usize,
             height: row_height,
-            item_type: UIItemType::TabBar(TabBarItem::ContentView { id }),
+            item_type: if slot.leaving {
+                UIItemType::WindowTabsTravelling
+            } else {
+                UIItemType::TabBar(TabBarItem::ContentView { id })
+            },
         });
 
         // Whole tab recorded at full width in the tab's own space, replayed
         // clipped to the row. See `paint_window_tab`.
         let out_layers = layers;
-        let mut content = HeapQuadAllocator::default();
+        let clip = QuadClipRect::from_top_left_pixels(
+            viewport_left as f32,
+            row_y as f32,
+            viewport_right as f32,
+            (row_y + row_height) as f32,
+            &self.dimensions,
+        );
+        let mut content = self.window_tab_surface(
+            out_layers,
+            slot,
+            marker,
+            active,
+            row_y,
+            row_height,
+            button_size,
+            surface,
+            background,
+            clip,
+        )?;
         let mut content_layers = TripleLayerQuadAllocator::Heap(&mut content);
         let layers = &mut content_layers;
-
-        // As for a window tab: no second coat of a see-through bar.
-        if !self.chrome_see_through() {
-            self.filled_rectangle(
-                layers,
-                1,
-                euclid::rect(0.0, row_y as f32, tab_width as f32, row_height as f32),
-                background,
-            )
-            .context("content view tab background")?;
-        }
-        self.paint_tab_capsule(
-            layers,
-            1,
-            tab_surface_y,
-            tab_width,
-            button_size,
-            self.ui_f32(WINDOW_TAB_RADIUS),
-            surface,
-            if active {
-                chrome.control_border
-            } else {
-                LinearRgba::TRANSPARENT
-            },
-            active,
-        )
-        .context("content view tab surface")?;
 
         let icon_x = self.ui_px(TAB_CONTENT_INSET);
         let icon_y = row_y + (row_height.saturating_sub(icon_size) / 2);
@@ -1447,34 +1715,34 @@ impl crate::TermWindow {
 
         let close_x = self.tab_close_button_x(tab_width, button_size, icon_size);
         let close_y = row_y + (row_height.saturating_sub(button_size) / 2);
-        let close_screen_x = tab_left + close_x as f32;
-        let close_hit_visible = close_screen_x >= viewport_left as f32
-            && close_screen_x + button_size as f32 <= viewport_right as f32;
-        let show_close = active || is_hovered;
-        if show_close {
-            let close_hit_x = close_screen_x.max(0.0) as usize;
-            let close_hovered = close_hit_visible
+        let close_hit = tab_close_hit(
+            tab_left,
+            visible_left,
+            viewport_right as f32,
+            close_x,
+            button_size,
+        );
+        if let Some(close_hit_x) = close_hit.filter(|_| active || is_hovered) {
+            let close_hovered = !slot.moving
                 && self.is_pointer_over_ui_rect(close_hit_x, close_y, button_size, button_size);
-            if close_hit_visible {
-                ui_items.push(UIItem {
-                    x: close_hit_x,
-                    y: close_y,
-                    width: button_size,
-                    height: button_size,
-                    item_type: UIItemType::ContentViewClose(id),
-                });
-            }
+            ui_items.push(UIItem {
+                x: close_hit_x,
+                y: close_y,
+                width: button_size,
+                height: button_size,
+                item_type: if slot.moving {
+                    UIItemType::WindowTabsTravelling
+                } else {
+                    UIItemType::ContentViewClose(id)
+                },
+            });
             self.paint_fancy_tab_icon(
                 layers,
                 SvgIcon::X,
                 close_x + (button_size.saturating_sub(icon_size) / 2),
                 icon_y,
                 icon_size,
-                if close_hovered {
-                    foreground
-                } else {
-                    foreground.mul_alpha(0.82)
-                },
+                foreground.mul_alpha(slot.close_opacity * if close_hovered { 1. } else { 0.82 }),
             )?;
         }
 
@@ -1490,21 +1758,9 @@ impl crate::TermWindow {
 
         drop(content_layers);
         content
-            .apply_to_clipped_at(
-                out_layers,
-                tab_left,
-                0.0,
-                QuadClipRect::from_top_left_pixels(
-                    viewport_left as f32,
-                    row_y as f32,
-                    viewport_right as f32,
-                    (row_y + row_height) as f32,
-                    &self.dimensions,
-                ),
-                1.0,
-            )
+            .apply_to_clipped_at(out_layers, tab_left, 0., clip, slot.opacity)
             .context("content view tab content")?;
-        Ok(cut_title)
+        Ok(cut_title.filter(|_| !slot.moving))
     }
 
     /// A square icon button at the row's end: the new-tab button, the pin.

@@ -9,6 +9,7 @@ pub(crate) mod icons;
 pub(crate) mod keys;
 pub(crate) mod primitives;
 pub(crate) mod shadow;
+pub(crate) mod spring;
 pub(crate) mod state;
 pub(crate) mod tile;
 pub(crate) mod tokens;

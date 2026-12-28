@@ -67,7 +67,7 @@ impl crate::TermWindow {
     ) -> anyhow::Result<()> {
         let rect = euclid::rect(0.0, y as f32, width as f32, height as f32);
         let ground = self.chrome().header_bg;
-        let glass = active.then(|| glass::GlassEdge::over(ground));
+        let glass = (active && self.main_window_glass).then(|| glass::GlassEdge::over(ground));
         if let Some(edge) = glass.filter(|_| self.glass_lets_through()) {
             return self.paint_through_glass(
                 layers,
@@ -114,7 +114,7 @@ impl crate::TermWindow {
             self.fill_rounded_rectangle(layers, layer_num, rect, drawn, radius)?;
             drawn
         } else {
-            if active {
+            if active && self.main_window_glass {
                 self.paint_active_surface_shadow(layers, layer_num, rect, radius)?;
             }
             self.fill_rounded_rectangle_with_border(

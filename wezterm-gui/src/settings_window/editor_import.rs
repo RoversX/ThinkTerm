@@ -21,7 +21,7 @@ pub(super) enum EditorImportAction {
     Clear,
     SpaceMenu,
     /// Add to a local Space, by its place in the menu.
-    Space(u8),
+    Space(usize),
     Add,
 }
 
@@ -525,51 +525,18 @@ impl SettingsWindow {
         y: f32,
         width: f32,
     ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        let (control_x, control_y, control_width) = self.dropdown_control_geometry(x, y, width);
-        self.note_dropdown_anchor(
-            SettingsDropdown::EditorImportSpace,
-            (control_x, control_y, control_width),
-        );
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let action = SettingsAction::EditorImport(EditorImportAction::SpaceMenu);
         let label = self.ui.editor_import.space_name();
-        let pill = self.dropdown_pill_rect(control_x, control_y, control_width, &label);
-        let open = self.ui.open_dropdown == Some(SettingsDropdown::EditorImportSpace);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
-        } else {
-            palette.control_bg
-        };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-        self.ui_context.push(pill, WidgetKind::Button, action);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-import-editors-add-to"),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(
+        let extra = self.paint_choice_dropdown_row(
             layers,
             x,
             y,
-            &crate::i18n::tr("settings-import-editors-add-to-description"),
-            text_width,
+            width,
+            true,
+            SettingsDropdown::EditorImportSpace,
+            SettingsAction::EditorImport(EditorImportAction::SpaceMenu),
+            "settings-import-editors-add-to",
+            label,
         )?;
-        self.paint_dropdown_pill(layers, pill, &label, bg, border)?;
         Ok(y + self.settings_row_visual_height() + extra)
     }
 
@@ -584,7 +551,7 @@ impl SettingsWindow {
             .map(|(index, (id, name))| {
                 (
                     name.clone(),
-                    SettingsAction::EditorImport(EditorImportAction::Space(index as u8)),
+                    SettingsAction::EditorImport(EditorImportAction::Space(index)),
                     Some(id) == chosen.as_ref(),
                 )
             })
@@ -733,11 +700,12 @@ impl SettingsWindow {
             }
             EditorImportAction::Space(place) => {
                 self.ui.open_dropdown = None;
-                let Some((id, _)) = self.ui.editor_import.spaces.get(place as usize).cloned()
-                else {
+                let Some((id, _)) = self.ui.editor_import.spaces.get(place).cloned() else {
                     return;
                 };
-                self.ui.editor_import.retarget(Some(id));
+                if self.ui.editor_import.space.as_ref() != Some(&id) {
+                    self.ui.editor_import.retarget(Some(id));
+                }
             }
             EditorImportAction::Add => {
                 let editor_import = &self.ui.editor_import;

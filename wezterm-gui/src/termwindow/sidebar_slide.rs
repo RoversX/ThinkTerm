@@ -7,14 +7,9 @@
 //! towards its edge by the part of it still to come, or already gone. Beside
 //! the left panel the terminal -- tab row, panes, dividers -- goes along with
 //! the panel's edge rather than waiting under it or beside a gap. The right
-//! panel moves alone: the terminal keeps its left edge, and is narrower or
-//! wider at once. Room the terminal does not reach yet looks like the panes
-//! beside it. Its right edge stays where it is either way, and so do the
-//! buttons along it, at the ends of the tab row and of the panes' bars.
-//!
-//! A panel a hover reveal has out over the terminal, docked, comes the rest
-//! of the way out, and the terminal beside the left one comes out from
-//! under it to make way.
+//! panel leaves the terminal's left edge fixed. When pinning a hover
+//! reveal, the actions on the right travel to the new edge. The panel can
+//! already be in place then, so only those actions need a drawing offset.
 //!
 //! Either way a panel goes a little past where it goes and comes back: out,
 //! it is off its edge by a sliver for a moment, which is drawn from what it
@@ -56,6 +51,16 @@ pub(crate) struct Out {
 }
 
 impl Out {
+    /// Offset relative to the final layout. Actions hidden behind a hover
+    /// panel need only travel their own width to emerge. The window tab
+    /// row can also travel over the panel.
+    pub(super) fn action_offset(self, width: usize, laid_out: bool, travel: usize) -> isize {
+        let edge = if laid_out { width as isize } else { 0 };
+        let panel = self.panel.clamp(0., 1.);
+        let clear = self.clear.clamp(0., panel);
+        edge - (panel * width as f32 - (panel - clear) * travel.min(width) as f32).round() as isize
+    }
+
     /// `out` of the panel out, the terminal along with its edge.
     pub(crate) fn along(out: f32) -> Self {
         Self {
@@ -173,6 +178,17 @@ impl SidebarSlides {
                 .out(now)
                 .unwrap_or(Out::along(if slide.opening { 1.0 } else { 0.0 })),
         )
+    }
+
+    /// A hover reveal has a head start over the buttons. Preserve that
+    /// difference if the slide reverses before it reaches the dock.
+    fn right_dock(&self, now: Instant) -> Option<Out> {
+        let slide = self.right.as_ref()?;
+        if slide.from.panel > slide.from.clear {
+            slide.out(now)
+        } else {
+            None
+        }
     }
 
     /// Whether `side` is on its way back: collapsed, and still on screen.
@@ -430,15 +446,8 @@ impl crate::TermWindow {
         true
     }
 
-    /// Set `side`, docked from a hover reveal `revealed` of the way out, on
-    /// its way the rest of the way, and the terminal beside the left one
-    /// out from under it -- as `slide_sidebar` does, unless the window draws
-    /// nothing a slide can move. Returns whether it is on its way.
+    /// Finish revealing the panel and bring the terminal out from under it.
     pub(crate) fn dock_revealed_sidebar(&mut self, side: Side, revealed: f32) -> bool {
-        // All the way out, the right one has nothing to move.
-        if side == Side::Right && revealed >= 1.0 {
-            return false;
-        }
         if !self.sidebar_slides_drawable() {
             self.finish_sidebar_slides();
             return false;
@@ -472,7 +481,8 @@ impl crate::TermWindow {
     /// painted straight to the window, nor while the Library is in the left
     /// sidebar's place, laid out as it is and moving its own way.
     fn sidebar_slides_drawable(&self) -> bool {
-        self.occluded.is_none()
+        self.chrome_motion.prefs.sidebars
+            && self.occluded.is_none()
             && !self.config.use_box_model_render
             && !self.content_view_foreground()
             && self.content_view_fade.is_none()
@@ -530,10 +540,19 @@ impl crate::TermWindow {
         self.right_sidebar_width() as f32
     }
 
+    pub(crate) fn right_dock(&self) -> Option<Out> {
+        self.sidebar_slides.right_dock(self.chrome_motion.now)
+    }
+
     /// How this frame draws the sidebars on their way.
     pub(crate) fn sidebar_slide_frame(&self, now: Instant) -> Option<SidebarSlideFrame> {
         let left_out = self.sidebar_slides.out(Side::Left, now);
-        let right_out = self.sidebar_slides.out(Side::Right, now);
+        // A fully revealed right panel stays in place. Leave the terminal
+        // on its live rendering path while the action rows settle.
+        let right_out = self
+            .sidebar_slides
+            .out(Side::Right, now)
+            .filter(|out| out.panel != 1.0 || out.clear == 1.0);
         if left_out.is_none() && right_out.is_none() {
             return None;
         }
@@ -753,6 +772,48 @@ mod tests {
         let last = seen.last().unwrap();
         assert!((last.clear - 1.0).abs() < 0.005, "{:?}", seen);
         assert_eq!(gone, Gone::default());
+    }
+
+    #[test]
+    fn pinning_the_right_reveal_moves_only_the_end_actions() {
+        let mut now = Instant::now();
+        let mut slides = SidebarSlides::default();
+        slides.dock(Side::Right, 1.0, now);
+        let mut previous = 302;
+        while slides.is_running() {
+            slides.advance(now);
+            if let Some(out) = slides.right_dock(now) {
+                assert_eq!(out.panel, 1.);
+                let buttons = out.action_offset(302, true, 302);
+                assert!((0..=previous).contains(&buttons));
+                assert!((0..=96).contains(&out.action_offset(400, true, 96)));
+                previous = buttons;
+            }
+            slides.shown();
+            now += FRAME;
+        }
+        assert!(previous < 2);
+        assert_eq!(slides.right_dock(now), None);
+        slides.start(Side::Right, false, PAST, now);
+        assert_eq!(slides.right_dock(now), None);
+    }
+
+    #[test]
+    fn a_partial_reveal_and_its_reverse_share_the_same_button_positions() {
+        let out = Out {
+            panel: 0.75,
+            clear: 0.25,
+        };
+        // The panel has 100 px left to travel. Half of the buttons are hidden.
+        assert_eq!(out.action_offset(400, true, 96), 148);
+        assert_eq!(out.action_offset(400, false, 96), -252);
+        assert_eq!(out.action_offset(302, true, 302), 226);
+        assert_eq!(out.action_offset(302, false, 302), -76);
+        let now = Instant::now();
+        let mut slides = SidebarSlides::default();
+        slides.dock(Side::Right, 0.75, now);
+        slides.start(Side::Right, false, PAST, now);
+        assert!(slides.right_dock(now).is_some());
     }
 
     #[test]

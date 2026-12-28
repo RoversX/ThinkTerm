@@ -315,6 +315,7 @@ struct PaintKey {
     /// The sidebar's ground as the frame holds it, and how the frame mixes:
     /// what glass is worked out for.
     glass_ground: (LinearRgba, bool),
+    main_window_glass: bool,
     sizes: [f64; 3],
     mono_size: f64,
 }
@@ -1630,6 +1631,7 @@ impl TermWindow {
             shapes: self.shape_generation,
             chrome: *chrome,
             see_through: self.chrome_see_through(),
+            main_window_glass: self.main_window_glass,
             glass_ground: (
                 self.sidebar_surface(chrome.workspace_sidebar_bg),
                 self.glass_mixes_in_linear(),

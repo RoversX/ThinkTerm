@@ -84,6 +84,9 @@ pub(crate) fn terminal_bar_kind(
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabEntry {
     pub item: TabBarItem,
+    /// Stable across index changes and duplicate or changing titles.
+    pub(crate) tab_id: Option<mux::tab::TabId>,
+    pub(crate) page_icon: Option<crate::termwindow::ui::icons::SvgIcon>,
     pub title: Line,
     pub status: Option<UiStatusKind>,
     x: usize,
@@ -397,6 +400,8 @@ impl TabBarState {
         Self {
             line: Line::with_width(1, SEQ_ZERO),
             items: vec![TabEntry {
+                tab_id: None,
+                page_icon: None,
                 item: TabBarItem::None,
                 title: Line::from_text(" ", &CellAttributes::blank(), 1, None),
                 status: None,
@@ -412,6 +417,18 @@ impl TabBarState {
 
     pub fn items(&self) -> &[TabEntry] {
         &self.items
+    }
+
+    /// Move a departing tab out of the previous bar. Its old display
+    /// title is enough to paint the exit without retaining any pane.
+    pub(crate) fn into_removed_tab(self, next: &Self) -> Option<TabEntry> {
+        if self.items.len() <= next.items.len() {
+            return None;
+        }
+        let mut remaining = next.items.iter().filter_map(|entry| entry.tab_id);
+        self.items
+            .into_iter()
+            .find(|entry| entry.tab_id.is_some() && remaining.next() != entry.tab_id)
     }
 
     fn integrated_title_buttons(
@@ -492,6 +509,8 @@ impl TabBarState {
 
             let width = title.len();
             items.push(TabEntry {
+                tab_id: None,
+                page_icon: None,
                 item: TabBarItem::WindowButton(*button),
                 title: title.to_owned(),
                 status: None,
@@ -650,6 +669,8 @@ impl TabBarState {
 
         if left_status_line.len() > 0 {
             items.push(TabEntry {
+                tab_id: None,
+                page_icon: None,
                 item: TabBarItem::LeftStatus,
                 title: left_status_line.clone(),
                 status: None,
@@ -721,6 +742,8 @@ impl TabBarState {
             let width = tab_line.len();
 
             items.push(TabEntry {
+                tab_id: fancy.then_some(tab_info[tab_idx].tab_id),
+                page_icon: tab_info[tab_idx].page_icon,
                 item: TabBarItem::Tab { tab_idx, active },
                 title,
                 status,
@@ -744,6 +767,8 @@ impl TabBarState {
             line.append_line(new_tab_button.clone(), SEQ_ZERO);
 
             items.push(TabEntry {
+                tab_id: None,
+                page_icon: None,
                 item: TabBarItem::NewTabButton,
                 title: new_tab_button.clone(),
                 status: None,
@@ -807,6 +832,8 @@ impl TabBarState {
 
         let mut right_status_line = parse_status_text(right_status, black_cell.attrs().clone());
         items.push(TabEntry {
+            tab_id: None,
+            page_icon: None,
             item: TabBarItem::RightStatus,
             title: right_status_line.clone(),
             status: None,

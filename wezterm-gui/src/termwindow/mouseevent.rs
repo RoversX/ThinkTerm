@@ -391,6 +391,15 @@ fn adaptive_tab_width_pixels(
     (usable / count).floor().clamp(floor, target)
 }
 
+/// A single fixed-width tab may overhang a window or split. Its trailing
+/// close button must still be reachable with the wheel.
+fn tab_scroll_limit(count: usize, width: f32, gap: f32, viewport: f32) -> f32 {
+    if viewport <= 0.0 {
+        return 0.0;
+    }
+    (count as f32 * width + count.saturating_sub(1) as f32 * gap - viewport).max(0.0)
+}
+
 #[cfg(test)]
 mod window_tab_layout_tests {
     use super::{
@@ -789,20 +798,17 @@ impl super::TermWindow {
     }
 
     pub(super) fn max_window_tab_scroll_offset(&self) -> f32 {
+        self.window_tab_scroll_limit(self.window_tab_viewport_width())
+    }
+
+    pub(super) fn window_tab_scroll_limit(&self, viewport: f32) -> f32 {
         let tab_count = self.window_tab_bar_item_count();
-        // One tab scrolls too, when it is set wider than the row: its end,
-        // and the close button there, would be out of reach otherwise.
-        if tab_count == 0 {
-            return 0.0;
-        }
-
-        let tab_width = self.window_tab_width_pixels();
-        let tab_gap = self.window_tab_gap_pixels();
-        let total_width =
-            tab_count as f32 * tab_width + tab_count.saturating_sub(1) as f32 * tab_gap;
-        let available_width = self.window_tab_viewport_width();
-
-        (total_width - available_width).max(0.0)
+        tab_scroll_limit(
+            tab_count,
+            self.window_tab_width_pixels(),
+            self.window_tab_gap_pixels(),
+            viewport,
+        )
     }
 
     fn scroll_window_tab_bar(&mut self, amount: i16, context: &dyn WindowOps) {
@@ -824,8 +830,9 @@ impl super::TermWindow {
             return 0.0;
         };
 
-        let Some(pos) = tab
-            .iter_panes_ignoring_zoom()
+        // Use the same visible stack identity and zoomed geometry as paint.
+        let Some(pos) = self
+            .get_pos_panes_for_tab(&tab)
             .into_iter()
             .find(|pos| pos.pane_stack_id == stack_id)
         else {
@@ -833,7 +840,7 @@ impl super::TermWindow {
         };
 
         let tab_count = Mux::get().pane_stack_tabs(pos.pane.pane_id()).len();
-        if tab_count <= 1 {
+        if tab_count == 0 {
             return 0.0;
         }
 
@@ -857,10 +864,7 @@ impl super::TermWindow {
                 self.adaptive_tab_width(tab_count, viewport_width, tab_gap),
             )
         };
-        let total_width =
-            tab_count as f32 * tab_width + tab_count.saturating_sub(1) as f32 * tab_gap;
-
-        (total_width - viewport_width).max(0.0)
+        tab_scroll_limit(tab_count, tab_width, tab_gap, viewport_width)
     }
 
     fn set_tab_wheel_surface_lock(&mut self, surface: TabWheelSurface) {
@@ -1895,7 +1899,7 @@ impl super::TermWindow {
             | UIItemType::RightSidebarToggle
             | UIItemType::WindowTabsPin
             | UIItemType::WindowTabsTravelling
-            | UIItemType::RightSidebarMode(_)
+            | UIItemType::RightSidebarMode { .. }
             | UIItemType::RightSidebarBackground
             | UIItemType::RightSidebarResize
             | UIItemType::RightSidebarFilePreviewResize
@@ -1940,7 +1944,7 @@ impl super::TermWindow {
             | UIItemType::RightSidebarFileRefresh
             | UIItemType::RightSidebarFileRow(_)
             | UIItemType::RightSidebarFileBack
-            | UIItemType::RightSidebarFileOpen
+            | UIItemType::RightSidebarFileOpen { .. }
             | UIItemType::RightSidebarFileOpenMenu
             | UIItemType::RightSidebarFileReveal
             | UIItemType::RightSidebarFileCopyText
@@ -2019,10 +2023,13 @@ impl super::TermWindow {
                     hover.item = item.clone();
                 }
                 _ => {
-                    let warm = was_visible
-                        || self
-                            .hover_tooltip_warm_until
-                            .is_some_and(|until| Instant::now() < until);
+                    // Every clipped file needs a fresh dwell. Sweeping
+                    // through a directory should leave the preview clear.
+                    let warm = !crate::termwindow::render::hover::is_file_row(&item.item_type)
+                        && (was_visible
+                            || self
+                                .hover_tooltip_warm_until
+                                .is_some_and(|until| Instant::now() < until));
                     let shortcut = self.hover_shortcut(&item.item_type);
                     self.hover_tooltip = Some(crate::termwindow::HoverTooltip {
                         item: item.clone(),
@@ -2088,7 +2095,7 @@ impl super::TermWindow {
             | UIItemType::RightSidebarToggle
             | UIItemType::WindowTabsPin
             | UIItemType::WindowTabsTravelling
-            | UIItemType::RightSidebarMode(_)
+            | UIItemType::RightSidebarMode { .. }
             | UIItemType::RightSidebarBackground
             | UIItemType::RightSidebarResize
             | UIItemType::RightSidebarFilePreviewResize
@@ -2136,7 +2143,7 @@ impl super::TermWindow {
             | UIItemType::RightSidebarFileRefresh
             | UIItemType::RightSidebarFileRow(_)
             | UIItemType::RightSidebarFileBack
-            | UIItemType::RightSidebarFileOpen
+            | UIItemType::RightSidebarFileOpen { .. }
             | UIItemType::RightSidebarFileOpenMenu
             | UIItemType::RightSidebarFileReveal
             | UIItemType::RightSidebarFileCopyText
@@ -2259,7 +2266,25 @@ impl super::TermWindow {
 
     pub fn mouse_event_impl(&mut self, event: MouseEvent, context: &dyn WindowOps) {
         log::trace!("{:?}", event);
+        // A discarded UI click owns its whole gesture, including a
+        // drag and release outside the strip over a mouse-reporting pane.
+        if self.current_mouse_capture == Some(MouseCapture::GuardedClick) {
+            match event.kind {
+                WMEK::Move => return,
+                WMEK::Release(MousePress::Left) => {
+                    self.release_pointer_ownership(&event);
+                    self.current_mouse_event = Some(event);
+                    context.invalidate();
+                    return;
+                }
+                WMEK::Press(MousePress::Left) => self.current_mouse_capture = None,
+                _ => {}
+            }
+        }
         if matches!(event.kind, WMEK::Press(_)) {
+            if event.kind != WMEK::Press(MousePress::Left) {
+                self.chrome_motion.forget_ui_press();
+            }
             self.interrupt_thread_numbers(false);
         }
         // A move that does not reach the terminal -- the tab bar, a sidebar
@@ -2853,6 +2878,19 @@ impl super::TermWindow {
             context.invalidate();
         }
 
+        if event.kind == WMEK::Press(MousePress::Left) {
+            if let Some(item) = &ui_item {
+                if self
+                    .chrome_motion
+                    .guard_ui_press(&item.item_type, event.coords, Instant::now())
+                {
+                    self.current_mouse_capture = Some(MouseCapture::GuardedClick);
+                    return;
+                }
+            } else {
+                self.chrome_motion.forget_ui_press();
+            }
+        }
         if let Some(item) = ui_item.clone() {
             if capture_mouse {
                 self.current_mouse_capture = Some(MouseCapture::UI);
@@ -4437,7 +4475,7 @@ impl super::TermWindow {
             UIItemType::WindowTabsTravelling => {
                 context.set_cursor(Some(MouseCursor::Arrow));
             }
-            UIItemType::RightSidebarMode(mode) => {
+            UIItemType::RightSidebarMode { mode, .. } => {
                 self.mouse_event_right_sidebar_mode(mode, event, context);
             }
             UIItemType::RightSidebarBackground => {
@@ -4544,7 +4582,7 @@ impl super::TermWindow {
             | UIItemType::RightSidebarFileRefresh
             | UIItemType::RightSidebarFileRow(_)
             | UIItemType::RightSidebarFileBack
-            | UIItemType::RightSidebarFileOpen
+            | UIItemType::RightSidebarFileOpen { .. }
             | UIItemType::RightSidebarFileOpenMenu
             | UIItemType::RightSidebarFileReveal
             | UIItemType::RightSidebarFileCopyText => {
@@ -5112,7 +5150,7 @@ impl super::TermWindow {
             UIItemType::WindowTabsTravelling => {
                 context.set_cursor(Some(MouseCursor::Arrow));
             }
-            UIItemType::RightSidebarMode(mode) => {
+            UIItemType::RightSidebarMode { mode, .. } => {
                 self.mouse_event_right_sidebar_mode(mode, event, context);
             }
             UIItemType::RightSidebarBackground => {
@@ -5219,7 +5257,7 @@ impl super::TermWindow {
             | UIItemType::RightSidebarFileRefresh
             | UIItemType::RightSidebarFileRow(_)
             | UIItemType::RightSidebarFileBack
-            | UIItemType::RightSidebarFileOpen
+            | UIItemType::RightSidebarFileOpen { .. }
             | UIItemType::RightSidebarFileOpenMenu
             | UIItemType::RightSidebarFileReveal
             | UIItemType::RightSidebarFileCopyText => {
@@ -6027,7 +6065,7 @@ impl super::TermWindow {
                 self.clear_right_sidebar_text_focus();
                 self.leave_right_sidebar_file_preview();
             }
-            (UIItemType::RightSidebarFileOpen, WMEK::Press(MousePress::Left)) => {
+            (UIItemType::RightSidebarFileOpen { .. }, WMEK::Press(MousePress::Left)) => {
                 self.clear_right_sidebar_text_focus();
                 self.open_right_sidebar_selected_file_with_current_app();
             }
@@ -9149,6 +9187,8 @@ impl super::TermWindow {
                     context.invalidate();
                     return;
                 }
+                // Also reveal a partially visible tab that was already active.
+                self.chrome_motion.activate = Some(target_pane_id);
                 self.arm_pane_tab_drag(item, target_pane_id, event);
             }
             PaneNavAction::Close(target_pane_id) => {
@@ -9722,10 +9762,12 @@ impl super::TermWindow {
         match event.kind {
             WMEK::Press(MousePress::Left) => match item {
                 TabBarItem::Tab { tab_idx, .. } => {
+                    self.chrome_motion.window.request_reveal();
                     self.set_content_view_active(false);
                     self.activate_tab(tab_idx as isize).ok();
                 }
                 TabBarItem::ContentView { id } => {
+                    self.chrome_motion.window.request_reveal();
                     self.activate_content_view(id);
                 }
                 TabBarItem::NewTabButton { .. } => {
@@ -11326,7 +11368,16 @@ mod space_menu_tests {
 
 #[cfg(test)]
 mod adaptive_tab_width_tests {
-    use super::adaptive_tab_width_pixels;
+    use super::{adaptive_tab_width_pixels, tab_scroll_limit};
+
+    #[test]
+    fn a_single_tab_in_a_narrow_split_can_scroll_to_its_trailing_edge() {
+        assert_eq!(tab_scroll_limit(1, 180., 10., 144.), 36.);
+        assert_eq!(tab_scroll_limit(1, 210., 10., 104.), 106.);
+        assert_eq!(tab_scroll_limit(2, 180., 10., 300.), 70.);
+        assert_eq!(tab_scroll_limit(1, 120., 10., 180.), 0.);
+        assert_eq!(tab_scroll_limit(1, 210., 10., 0.), 0.);
+    }
 
     const TARGET: f32 = 300.0;
     const FLOOR: f32 = 160.0;

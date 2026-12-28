@@ -9,6 +9,7 @@ use crate::markdown_editor::{
 use crate::quad::{
     QuadClipRect, QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorTrait,
 };
+use crate::termwindow::chrome_motion::Pill;
 use crate::termwindow::remote_files::{
     download_name_candidates, invalidate_remote_connection, invalidate_remote_connection_if_dead,
     local_path_is_occupied, remote_connection_key, remote_connection_manager,
@@ -49,6 +50,7 @@ use crate::termwindow::{
     RightSidebarOpenWithCacheEntry, RightSidebarSnippetField, RightSidebarSnippetView,
     TermWindowNotif, UIItem, UIItemType, UiShapeCacheLookup,
 };
+use crate::ui::color::mix;
 use crate::ui::{scale_ui_usize, unscale_ui_usize, EditModifiers, TextInputState, UiPalette};
 use crate::utilsprites::RenderMetrics;
 use crate::workspace_threads;
@@ -146,12 +148,27 @@ const PREVIEW_HEADER_BUTTON: usize = 44;
 const PREVIEW_HEADER_ACTION_GAP: usize = 6;
 /// Icon + inner padding + gaps that the "Open With" label sits inside.
 const PREVIEW_OPEN_LABEL_CHROME: usize = 12 + 10 + 36 + 6;
-/// Room kept for the filename before the action buttons may grow.
-const PREVIEW_HEADER_NAME_RESERVE: usize = 72;
-const PREVIEW_OPEN_BUTTON_MIN: usize = 80;
-/// Narrower than this and the "Open With" button drops its dropdown arrow.
-const PREVIEW_OPEN_SPLIT_MIN_WIDTH: usize = 112;
 const PREVIEW_OPEN_ARROW_WIDTH: usize = 36;
+
+/// Never truncate the application label or let it displace the filename.
+/// A compact action still exposes the separate "Open With" arrow.
+#[derive(Debug, PartialEq, Eq)]
+enum OpenLabel {
+    Application,
+    Short,
+    Icon,
+}
+
+fn preview_open_label(room: usize, title: usize, full: usize, short: usize) -> OpenLabel {
+    let available = room.saturating_sub(title);
+    if full <= available && full <= room / 2 {
+        OpenLabel::Application
+    } else if short <= available {
+        OpenLabel::Short
+    } else {
+        OpenLabel::Icon
+    }
+}
 /// Empty-state geometry for the remote Files panel, in design pixels. The
 /// Status panel's empty state uses it too.
 pub(crate) const REMOTE_EMPTY_ICON_SIZE: usize = 40;
@@ -2027,6 +2044,51 @@ pub(crate) struct RightSidebarFileRowMetrics {
     pub(crate) icon_gap: usize,
 }
 
+impl RightSidebarFileRowMetrics {
+    /// Fit the tree's decoration before shortening a name. Deep directories
+    /// keep a text column even at the minimum split width.
+    fn in_column(mut self, width: usize, depth: usize, inset: usize) -> (Self, usize, usize) {
+        let inset = inset.min(width / 32);
+        self.icon_size = (self.row_height * 2 / 3).min(width / 7).max(1);
+        self.chevron_size = (self.icon_size * 7 / 10).max(1);
+        self.icon_gap = (self.icon_size / 3).min(width / 32);
+        let reserve = 2 * (inset + self.icon_gap) + self.chevron_size + 3 * self.icon_size;
+        let step = (self.row_height / 2).min(width / 20);
+        let indent = depth
+            .saturating_mul(step)
+            .min(width.saturating_sub(reserve));
+        (self, inset, indent)
+    }
+}
+
+/// A long translated label borrows space from its neighbours. Hit testing
+/// uses the final positions throughout the indicator's travel.
+fn mode_segment(
+    width: usize,
+    count: usize,
+    active: usize,
+    preferred: usize,
+    index: usize,
+) -> (usize, usize) {
+    debug_assert!(active < count && index < count);
+    if count == 1 {
+        return (0, width);
+    }
+    let selected = preferred.min(width);
+    let spare = width - selected;
+    let others = count - 1;
+    let pitch = spare / others;
+    let extra = spare % others;
+    let before = index - usize::from(index > active);
+    let start = before * pitch + before.min(extra) + if index > active { selected } else { 0 };
+    let span = if index == active {
+        selected
+    } else {
+        pitch + usize::from(before < extra)
+    };
+    (start, span)
+}
+
 impl RightSidebarMode {
     /// Selector order, and the order `fall_back_to_an_enabled_panel` walks --
     /// so the first entry is where a disabled panel falls back to.
@@ -2112,7 +2174,7 @@ impl RightSidebarMode {
         }
     }
 
-    fn label(self) -> String {
+    pub(in crate::termwindow) fn label(self) -> String {
         match self {
             Self::Chat => crate::i18n::tr("right-mode-files"),
             Self::Tasks => crate::i18n::tr("right-mode-notes"),
@@ -2137,12 +2199,58 @@ pub fn right_sidebar_width_for_metrics(render_metrics: &RenderMetrics, dpi: usiz
         .clamp(min_width, max_width)
 }
 
+/// The outer edge is still chosen by the existing sidebar sizing rules.
+/// With no explicit split, give the file about three fifths of that room.
+/// A narrow tree never grows to meet the ratio.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct FileColumns {
+    tree: usize,
+    preview: usize,
+}
+
+fn file_columns(
+    tree: usize,
+    preferred: usize,
+    default_preview: usize,
+    limit: usize,
+    min_tree: usize,
+    min_preview: usize,
+) -> Option<FileColumns> {
+    let room = limit.saturating_sub(tree);
+    let total = if room >= min_preview {
+        let preview = if preferred == 0 {
+            default_preview
+        } else {
+            preferred
+        };
+        tree + preview.clamp(min_preview, room)
+    } else {
+        // A resize used to drop the preview while leaving the file tree
+        // open. Use that same space when it can accommodate both columns.
+        tree.min(limit)
+    };
+    if total < min_tree.saturating_add(min_preview) {
+        return None;
+    }
+    let tree = if preferred == 0 {
+        (total * 2 / 5).max(min_tree)
+    } else {
+        total.saturating_sub(preferred).max(min_tree)
+    }
+    .min(tree)
+    .min(total - min_preview);
+    Some(FileColumns {
+        tree,
+        preview: total - tree,
+    })
+}
+
+/// Zero denotes an automatic split. An explicit width remains in device pixels.
 pub fn right_sidebar_file_preview_width(dpi: usize) -> usize {
     let min_width = scale_ui_usize(FILE_PREVIEW_PANE_MIN_WIDTH, dpi);
     crate::native_settings::right_sidebar_file_preview_width()
-        .map(|width| scale_ui_usize(width, dpi))
-        .unwrap_or_else(|| scale_ui_usize(FILE_PREVIEW_PANE_DEFAULT_WIDTH, dpi))
-        .max(min_width)
+        .map(|width| scale_ui_usize(width, dpi).max(min_width))
+        .unwrap_or(0)
 }
 
 pub fn right_sidebar_note_pane_width_for_dpi(dpi: usize) -> usize {
@@ -2179,7 +2287,8 @@ impl crate::TermWindow {
 
     fn right_sidebar_tree_width(&self) -> usize {
         let width = if self.right_sidebar_file_preview_active() {
-            self.right_sidebar_file_tree_width
+            self.file_preview_columns()
+                .map_or(self.right_sidebar_file_tree_width, |columns| columns.tree)
         } else {
             self.right_sidebar_width
         };
@@ -2210,31 +2319,45 @@ impl crate::TermWindow {
             .min(available_width)
     }
 
-    fn right_sidebar_file_preview_width(&self) -> Option<usize> {
-        if !self.right_sidebar_presented()
-            || self.right_sidebar_mode != RightSidebarMode::Chat
-            || self.right_sidebar_file_view != RightSidebarFileView::Preview
-            || (self.right_sidebar_file_selected.is_none()
-                && self.right_sidebar_remote_files.selected.is_none())
-        {
-            return None;
+    fn prepare_file_preview_columns(&mut self) {
+        if self.right_sidebar_file_preview_active() {
+            return;
         }
-
-        let max_preview_width = self
+        let min = self.ui_px(RIGHT_SIDEBAR_MIN_WIDTH);
+        let max = self
             .right_sidebar_pane_total_max_width()
-            .saturating_sub(self.right_sidebar_tree_width());
-        if max_preview_width < self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH) {
+            .saturating_sub(self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH))
+            .max(min);
+        // Keep a manually adjusted divider when reopening a preview in
+        // this window. The standalone sidebar retains its original width.
+        let tree = if self.right_sidebar_file_preview_width == 0 {
+            self.right_sidebar_width
+        } else {
+            self.right_sidebar_file_tree_width
+        };
+        self.right_sidebar_file_tree_width = tree.clamp(min, max);
+    }
+
+    fn file_preview_columns(&self) -> Option<FileColumns> {
+        if !self.right_sidebar_file_preview_active() {
             return None;
         }
+        let min_tree = self.ui_px(RIGHT_SIDEBAR_MIN_WIDTH);
+        let tree = self
+            .right_sidebar_file_tree_width
+            .clamp(min_tree, self.right_sidebar_max_width());
+        file_columns(
+            tree,
+            self.right_sidebar_file_preview_width,
+            self.ui_px(FILE_PREVIEW_PANE_DEFAULT_WIDTH),
+            self.right_sidebar_pane_total_max_width(),
+            min_tree,
+            self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH),
+        )
+    }
 
-        let configured_width = if self.right_sidebar_file_preview_width == 0 {
-            self.ui_px(FILE_PREVIEW_PANE_DEFAULT_WIDTH)
-        } else {
-            self.right_sidebar_file_preview_width
-        };
-        let width =
-            configured_width.clamp(self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH), max_preview_width);
-        Some(width)
+    fn right_sidebar_file_preview_width(&self) -> Option<usize> {
+        self.file_preview_columns().map(|columns| columns.preview)
     }
 
     pub(crate) fn right_sidebar_note_pane_active(&self) -> bool {
@@ -2343,9 +2466,11 @@ impl crate::TermWindow {
         // The file preview pane, the Note pane and a plugin's extended view
         // are mutually exclusive (different sidebar modes); at most one is
         // non-zero.
+        if let Some(columns) = self.file_preview_columns() {
+            return columns.tree + columns.preview;
+        }
         let pane_width = self
-            .right_sidebar_file_preview_width()
-            .or_else(|| self.right_sidebar_note_pane_width())
+            .right_sidebar_note_pane_width()
             .or_else(|| self.right_sidebar_plugin_extended_width())
             .unwrap_or(0);
         self.right_sidebar_tree_width()
@@ -2412,6 +2537,7 @@ impl crate::TermWindow {
             self.ui_px(RIGHT_SIDEBAR_MIN_WIDTH),
             self.right_sidebar_max_width(),
         );
+        self.right_sidebar_file_tree_width = self.right_sidebar_width;
     }
 
     fn set_right_sidebar_file_tree_width(&mut self, width: usize) -> bool {
@@ -2445,10 +2571,15 @@ impl crate::TermWindow {
             return false;
         }
 
-        let old_width = self.right_sidebar_file_preview_width;
-        self.right_sidebar_file_preview_width =
-            width.clamp(self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH), max_preview_width);
-        old_width != self.right_sidebar_file_preview_width
+        let width = width.clamp(self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH), max_preview_width);
+        if self.right_sidebar_file_preview_width() == Some(width) {
+            return false;
+        }
+        // The outer handle resizes the preview. Freeze the tree where it
+        // was actually drawn, even on the first drag of an automatic split.
+        self.right_sidebar_file_tree_width = self.right_sidebar_tree_width();
+        self.right_sidebar_file_preview_width = width;
+        true
     }
 
     pub(crate) fn set_right_sidebar_note_pane_total_width(&mut self, width: usize) -> bool {
@@ -2483,6 +2614,9 @@ impl crate::TermWindow {
     }
 
     pub fn persist_right_sidebar_file_preview_width(&self) {
+        if self.right_sidebar_file_preview_width == 0 {
+            return;
+        }
         let width = self
             .right_sidebar_file_preview_width()
             .unwrap_or(self.right_sidebar_file_preview_width)
@@ -2494,8 +2628,8 @@ impl crate::TermWindow {
     }
 
     pub fn toggle_right_sidebar(&mut self) {
-        // Docking a hover reveal moves nothing but what of the panel is not
-        // out yet.
+        // Capture the reveal before suppressing hover so the panel and
+        // the terminal's trailing actions finish docking together.
         let revealed = self.right_sidebar_hover.progress(Instant::now());
         // Collapsing must not instantly re-reveal under a pointer still on the
         // button, and docking makes a reveal moot.
@@ -4000,7 +4134,11 @@ impl crate::TermWindow {
         self.right_sidebar_file_focus = None;
         if path.is_dir() {
             let key = path_key(&path);
-            if self.right_sidebar_file_expanded.contains(&key) {
+            let was_open = self.right_sidebar_file_expanded.contains(&key);
+            if self.chrome_motion.prefs.folders {
+                self.chrome_motion.turn_folder(&path, was_open);
+            }
+            if was_open {
                 self.right_sidebar_file_expanded.remove(&key);
             } else {
                 self.right_sidebar_file_expanded.insert(key);
@@ -4013,15 +4151,7 @@ impl crate::TermWindow {
             return;
         }
 
-        if !self.right_sidebar_file_preview_active() {
-            let max_tree_for_preview = self
-                .right_sidebar_pane_total_max_width()
-                .saturating_sub(self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH))
-                .max(self.ui_px(RIGHT_SIDEBAR_MIN_WIDTH));
-            self.right_sidebar_file_tree_width = self
-                .right_sidebar_width
-                .clamp(self.ui_px(RIGHT_SIDEBAR_MIN_WIDTH), max_tree_for_preview);
-        }
+        self.prepare_file_preview_columns();
         self.right_sidebar_file_selected = Some(path.clone());
         self.right_sidebar_file_view = RightSidebarFileView::Preview;
         self.prefetch_right_sidebar_file_open_with(&path);
@@ -5053,10 +5183,7 @@ impl crate::TermWindow {
         }
         // The font the preview is painted in: the columns are found among
         // its glyphs as painted, from the same shapes the paint cached.
-        let font = self
-            .fonts
-            .title_font_with_size(self.right_sidebar_file_preview_font_size())
-            .ok()?;
+        let font = self.file_preview_font().ok()?;
         let preview_metrics = RenderMetrics::with_font_metrics(&font.metrics());
         let metrics = self.right_sidebar_file_preview_body_metrics(preview_metrics)?;
         let visible_height =
@@ -8628,6 +8755,9 @@ impl crate::TermWindow {
         let split_x = split_x.clamp(min_split as isize, max_split as isize) as usize;
         let preview_width = split_x.saturating_sub(total_left);
         let tree_width = total_right.saturating_sub(split_x);
+        if self.right_sidebar_file_preview_width() == Some(preview_width) {
+            return false;
+        }
         let old_preview = self.right_sidebar_file_preview_width;
         self.right_sidebar_file_preview_width = preview_width;
         let tree_changed = self.set_right_sidebar_file_tree_width(tree_width);
@@ -8832,9 +8962,13 @@ impl crate::TermWindow {
         (base_font_size + 2.0).max(FILE_FONT_MIN_SIZE)
     }
 
-    fn right_sidebar_file_preview_render_metrics(&self) -> RenderMetrics {
+    fn file_preview_font(&self) -> anyhow::Result<Rc<LoadedFont>> {
         self.fonts
-            .title_font_with_size(self.right_sidebar_file_preview_font_size())
+            .title_font_with_size_and_weight(self.right_sidebar_file_preview_font_size(), 400)
+    }
+
+    fn right_sidebar_file_preview_render_metrics(&self) -> RenderMetrics {
+        self.file_preview_font()
             .map(|font| RenderMetrics::with_font_metrics(&font.metrics()))
             .unwrap_or(self.render_metrics)
     }
@@ -9247,10 +9381,8 @@ impl crate::TermWindow {
         }
 
         if let Some(preview_rect) = self.right_sidebar_file_preview_rect() {
-            let file_font_size = self.right_sidebar_file_preview_font_size();
             let file_font = self
-                .fonts
-                .title_font_with_size(file_font_size)
+                .file_preview_font()
                 .context("right sidebar file preview font")?;
             let file_metrics = RenderMetrics::with_font_metrics(&file_font.metrics());
             self.paint_right_sidebar_file_preview_pane(
@@ -9586,6 +9718,14 @@ impl crate::TermWindow {
         }
 
         let modes = RightSidebarMode::enabled_panels();
+        let Some(selected) = modes
+            .iter()
+            .position(|mode| *mode == self.right_sidebar_mode)
+        else {
+            // A panel was turned off while it was open.
+            self.fall_back_to_an_enabled_panel();
+            return Ok(());
+        };
         const MODE_LABEL_CLIP_SLOP: usize = 4;
         let mode_icon_size = (ui_cell_height + self.ui_px(12))
             .clamp(self.ui_px(24), self.ui_px(30))
@@ -9606,52 +9746,91 @@ impl crate::TermWindow {
         let inactive_segment_count = modes.len().saturating_sub(1);
         let inactive_segments_min_width =
             inactive_segment_min_width.saturating_mul(inactive_segment_count);
+        let room_for_active = content_width.saturating_sub(inactive_segments_min_width);
+        let labeled = labeled
+            && room_for_active
+                >= mode_icon_size
+                    + self.ui_px(SIDEBAR_ICON_GAP)
+                    + active_label_target_width
+                    + self.ui_px(SIDEBAR_INSET) * 2;
         let active_segment_width = if labeled {
             (mode_icon_size
                 + self.ui_px(SIDEBAR_ICON_GAP)
                 + active_label_target_width
                 + self.ui_px(SIDEBAR_INSET) * 6)
-                .min(
-                    content_width
-                        .saturating_sub(inactive_segments_min_width)
-                        .max(1),
-                )
+                // Equal columns keep the other icons still when the label fits.
+                .max(content_width / modes.len())
+                .min(room_for_active)
                 .max(1)
         } else {
             // A share like the others'.
             (content_width / modes.len()).max(1)
         };
-        let inactive_segments_width = content_width.saturating_sub(active_segment_width);
-        let inactive_segment_width = if inactive_segment_count > 0 {
-            inactive_segments_width / inactive_segment_count
-        } else {
-            0
-        };
-        let mut inactive_segment_remainder = if inactive_segment_count > 0 {
-            inactive_segments_width % inactive_segment_count
-        } else {
-            0
-        };
-        let mut segment_x = content_x;
-        for mode in modes.iter() {
-            let mode = *mode;
-            let active = mode == self.right_sidebar_mode;
-            let segment_width = if active {
-                active_segment_width
+        let inset = self.ui_px(5);
+        let segment = |index| {
+            let (offset, width) = mode_segment(
+                content_width,
+                modes.len(),
+                selected,
+                active_segment_width,
+                index,
+            );
+            let x = content_x + offset;
+            let h = mode_height.saturating_sub(2 * inset);
+            let w = width.saturating_sub(2 * inset);
+            let (w, h) = if labeled {
+                (w, h)
             } else {
-                let extra = usize::from(inactive_segment_remainder > 0);
-                inactive_segment_remainder = inactive_segment_remainder.saturating_sub(extra);
-                inactive_segment_width.saturating_add(extra)
+                (w.min(h), w.min(h))
             };
-            let remaining_width = content_x
-                .saturating_add(content_width)
-                .saturating_sub(segment_x);
-            let segment_width = segment_width.min(remaining_width);
-            let segment_right = segment_x.saturating_add(segment_width);
+            let pill = euclid::rect(
+                (x + (width - w) / 2) as f32,
+                (mode_y + (mode_height - h) / 2) as f32,
+                w as f32,
+                h as f32,
+            );
+            (x, width, pill)
+        };
+        let (_, _, mut indicator) = segment(selected);
+        // Keep the spring inside the groove's inset as it compresses.
+        let rail_left = content_x + inset;
+        let target = Pill {
+            left: indicator.min_x() - rail_left as f32,
+            width: indicator.width(),
+        };
+        let prefs = self.chrome_motion.prefs;
+        if let Some(moving) = self.chrome_motion.tools.move_to(
+            self.chrome_motion.now,
+            prefs.indicator(prefs.tools && !self.sidebar_slides.is_running()),
+            selected,
+            modes.len(),
+            content_width.saturating_sub(2 * inset),
+            target,
+        ) {
+            indicator.origin.x = rail_left as f32 + moving.left;
+            indicator.size.width = moving.width;
+            self.update_next_frame_time(Some(self.chrome_motion.now));
+        }
+        if indicator.width() > 0. && indicator.height() > 0. {
+            self.paint_sidebar_glass(
+                layers,
+                2,
+                indicator,
+                indicator.height().min(indicator.width()) / 2.0,
+                row_chrome.sidebar_row_active_bg,
+                row_chrome.sidebar_row_active_border,
+                Some(groove),
+                1.0,
+                false,
+            )
+            .context("right sidebar active mode")?;
+        }
+        for (index, &mode) in modes.iter().enumerate() {
+            let (segment_x, segment_width, pill) = segment(index);
             if segment_width == 0 {
                 continue;
             }
-
+            let active = index == selected;
             let hovered =
                 self.is_pointer_over_ui_rect(segment_x, mode_y, segment_width, mode_height);
             self.ui_items.push(UIItem {
@@ -9659,46 +9838,13 @@ impl crate::TermWindow {
                 y: mode_y,
                 width: segment_width,
                 height: mode_height,
-                item_type: UIItemType::RightSidebarMode(mode),
+                item_type: UIItemType::RightSidebarMode {
+                    mode,
+                    labeled: active && labeled,
+                },
             });
 
-            // The pill the active segment is filled with, and the hover:
-            // the segment less an inset, or with icons alone, a circle
-            // round the icon.
-            let inner_inset = self.ui_px(5);
-            let pill = if labeled {
-                euclid::rect(
-                    (segment_x + inner_inset) as f32,
-                    (mode_y + inner_inset) as f32,
-                    segment_width.saturating_sub(inner_inset * 2) as f32,
-                    mode_height.saturating_sub(inner_inset * 2) as f32,
-                )
-            } else {
-                let diameter = segment_width
-                    .min(mode_height)
-                    .saturating_sub(inner_inset * 2);
-                euclid::rect(
-                    (segment_x + segment_width.saturating_sub(diameter) / 2) as f32,
-                    (mode_y + mode_height.saturating_sub(diameter) / 2) as f32,
-                    diameter as f32,
-                    diameter as f32,
-                )
-            };
-            if active {
-                // Glass in the groove, as the selected row is on its sidebar.
-                self.paint_sidebar_glass(
-                    layers,
-                    2,
-                    pill,
-                    pill.height().min(pill.width()) / 2.0,
-                    row_chrome.sidebar_row_active_bg,
-                    row_chrome.sidebar_row_active_border,
-                    Some(groove),
-                    1.0,
-                    false,
-                )
-                .context("right sidebar active mode")?;
-            } else if hovered {
+            if !active && hovered && !indicator.intersects(&pill) {
                 self.fill_rounded_rectangle(
                     layers,
                     2,
@@ -9753,16 +9899,9 @@ impl crate::TermWindow {
                     foreground,
                 )?;
             }
-            segment_x = segment_right;
         }
 
         let content_top = mode_y + mode_height + self.ui_px(RIGHT_SIDEBAR_SECTION_GAP);
-        // A panel turned off while it was open would paint a stranded mode:
-        // the selector no longer offers it, so nothing could switch away.
-        if !self.right_sidebar_mode.panel_enabled() {
-            self.fall_back_to_an_enabled_panel();
-            return Ok(());
-        }
         // A plugin's panel on show only while its mode is: the plugin is
         // told it went, and what it held is let go.
         if !matches!(self.right_sidebar_mode, RightSidebarMode::Plugin(_)) {
@@ -9808,10 +9947,11 @@ impl crate::TermWindow {
     ) -> anyhow::Result<()> {
         match self.right_sidebar_mode {
             RightSidebarMode::Chat => {
-                let file_font_size = self.right_sidebar_file_preview_font_size();
+                // Use the panel's type size, independently of the larger
+                // preview. Folder emphasis comes from colour and icons.
                 let file_font = self
                     .fonts
-                    .title_font_with_size(file_font_size)
+                    .title_font_with_size_and_weight(base_font_size, 400)
                     .context("right sidebar file font")?;
                 let file_metrics = RenderMetrics::with_font_metrics(&file_font.metrics());
                 let file_icon_size = (file_metrics.cell_size.height as usize + self.ui_px(6))
@@ -13473,6 +13613,11 @@ impl crate::TermWindow {
         muted_fg: LinearRgba,
         rect: RightSidebarRect,
     ) -> anyhow::Result<()> {
+        // Reuse the preview ground in the scroll masks and edge fades.
+        let chrome = UiPalette {
+            workspace_sidebar_bg: chrome.window_bg,
+            ..chrome
+        };
         let sidebar_bg = self.sidebar_surface(chrome.workspace_sidebar_bg);
         // See-through, the band above is the window border's alone.
         if rect.y > 0 && !self.chrome_see_through() {
@@ -13511,18 +13656,7 @@ impl crate::TermWindow {
             chrome.separator,
         )
         .context("right sidebar file preview left separator")?;
-        self.filled_rectangle(
-            layers,
-            1,
-            euclid::rect(
-                rect.x.saturating_add(rect.width).saturating_sub(1) as f32,
-                rect.y as f32,
-                1.0,
-                rect.height as f32,
-            ),
-            chrome.separator,
-        )
-        .context("right sidebar file preview right separator")?;
+        // The adjacent tree draws the shared divider at its left edge.
 
         let content_x = rect.x + self.ui_px(SIDEBAR_INSET) * 2;
         let content_width = rect.width.saturating_sub(self.ui_px(SIDEBAR_INSET) * 4);
@@ -14570,33 +14704,16 @@ impl crate::TermWindow {
         if visible_height == 0 {
             return Ok(());
         }
-        let hovered = self.is_pointer_over_ui_rect(x, visible_y, width, visible_height);
         let is_selected = selected == Some(&row.entry.path);
-        // A drag hovering here is about to drop into this directory; make that
-        // unmistakable, and let it outrank the ordinary selection tint.
         let is_drop_target =
             self.right_sidebar_remote_drop_target.as_ref() == Some(&row.entry.path);
-        if hovered || is_selected || is_drop_target {
-            self.fill_rounded_rectangle(
-                layers,
-                1,
-                euclid::rect(
-                    x as f32,
-                    visible_y as f32,
-                    width as f32,
-                    visible_height as f32,
-                ),
-                if is_drop_target {
-                    chrome.selected_bg
-                } else if is_selected {
-                    chrome.selected_bg.mul_alpha(0.46)
-                } else {
-                    chrome.sidebar_button_hover_bg
-                },
-                self.ui_f32(SIDEBAR_ROW_RADIUS),
-            )
-            .context("remote Files row hover")?;
-        }
+        let highlight = self.paint_file_row_background(
+            layers,
+            chrome,
+            [x, visible_y, width, visible_height],
+            is_selected,
+            is_drop_target,
+        )?;
         self.ui_items.push(UIItem {
             x,
             y: visible_y,
@@ -14605,26 +14722,19 @@ impl crate::TermWindow {
             item_type: UIItemType::RightSidebarRemoteFileRow(row.entry.path.clone()),
         });
 
-        let indent = row
-            .depth
-            .saturating_mul(row_metrics.indent_step)
-            .min(width.saturating_sub(24));
-        let chevron_x = x + self.ui_px(SIDEBAR_INSET) + indent;
+        let (row_metrics, inset, indent) =
+            row_metrics.in_column(width, row.depth, self.ui_px(SIDEBAR_INSET));
+        let chevron_x = x + inset + indent;
         let chevron_y = y + row_metrics
             .row_height
             .saturating_sub(row_metrics.chevron_size)
             / 2;
         if row.entry.is_directory() {
-            self.paint_sidebar_icon(
+            self.paint_file_chevron(
                 layers,
-                if row.expanded {
-                    SvgIcon::ChevronDown
-                } else {
-                    SvgIcon::ChevronRight
-                },
-                chevron_x,
-                chevron_y,
-                row_metrics.chevron_size,
+                &row.entry.path,
+                row.expanded,
+                (chevron_x, chevron_y, row_metrics.chevron_size),
                 muted_fg,
             )?;
         }
@@ -14657,9 +14767,7 @@ impl crate::TermWindow {
             }
         }
         let text_x = icon_x + row_metrics.icon_size + row_metrics.icon_gap;
-        let text_width = x
-            .saturating_add(width)
-            .saturating_sub(text_x + self.ui_px(SIDEBAR_INSET));
+        let text_width = x.saturating_add(width).saturating_sub(text_x + inset);
         if let Some(input) = self
             .sidebar_remote_file_rename_input(&row.entry.path)
             .cloned()
@@ -14685,10 +14793,12 @@ impl crate::TermWindow {
         } else {
             // Same rule as the local tree: only a name the ellipsis actually
             // cut earns the hover tag.
-            if matches!(
-                self.ellipsize_ui_text(ui_font, &row.entry.name, text_width)?,
-                Cow::Owned(_)
-            ) {
+            let label = if row.entry.is_directory() {
+                self.ellipsize_ui_text(ui_font, &row.entry.name, text_width)?
+            } else {
+                self.file_label(ui_font, &row.entry.name, text_width)?
+            };
+            if matches!(label, Cow::Owned(_)) {
                 self.right_sidebar_truncated_remote_file_rows
                     .insert(row.entry.path.clone());
             }
@@ -14696,17 +14806,17 @@ impl crate::TermWindow {
                 layers,
                 ui_font,
                 ui_metrics,
-                &row.entry.name,
+                &label,
                 text_x,
                 y + row_metrics
                     .row_height
                     .saturating_sub(ui_metrics.cell_size.height as usize)
                     / 2,
                 text_width,
-                if row.entry.is_directory() || is_selected {
+                if row.entry.is_directory() {
                     foreground
                 } else {
-                    muted_fg
+                    file_text_color(muted_fg, foreground, highlight)
                 },
             )
         }
@@ -17996,6 +18106,10 @@ impl crate::TermWindow {
                 // Selecting a folder is also how the Upload button learns
                 // where the next files should go; expanding it is unchanged.
                 self.right_sidebar_remote_files.selected = Some(path.clone());
+                if self.chrome_motion.prefs.folders {
+                    let was_open = self.right_sidebar_remote_files.expanded.contains(&path);
+                    self.chrome_motion.turn_folder(&path, was_open);
+                }
                 let effects = self
                     .right_sidebar_remote_files
                     .transition(RemoteFilesEvent::ToggleDirectory(path));
@@ -18008,15 +18122,7 @@ impl crate::TermWindow {
 
     /// Preview the remote file at `path`, known to be a file.
     pub(crate) fn open_right_sidebar_remote_file_preview(&mut self, path: RemotePath) {
-        if !self.right_sidebar_file_preview_active() {
-            let max_tree_for_preview = self
-                .right_sidebar_pane_total_max_width()
-                .saturating_sub(self.ui_px(FILE_PREVIEW_PANE_MIN_WIDTH))
-                .max(self.ui_px(RIGHT_SIDEBAR_MIN_WIDTH));
-            self.right_sidebar_file_tree_width = self
-                .right_sidebar_width
-                .clamp(self.ui_px(RIGHT_SIDEBAR_MIN_WIDTH), max_tree_for_preview);
-        }
+        self.prepare_file_preview_columns();
         if !self.leave_right_sidebar_file_preview() {
             return;
         }
@@ -19157,7 +19263,6 @@ impl crate::TermWindow {
         if visible_height == 0 {
             return Ok(());
         }
-        let hovered = self.is_pointer_over_ui_rect(x, visible_y, width, visible_height);
         // A directory the system refused still renders as a row -- hiding it
         // would repeat the "my work is gone" lie one level down -- but it must
         // not look like an ordinary empty folder, so it carries a warning
@@ -19168,30 +19273,14 @@ impl crate::TermWindow {
                 .failure(&row.path)
                 .is_some();
         let is_selected = selected.is_some_and(|path| path == &row.path);
-        // A drag hovering here is about to copy into this directory; say so
-        // unmistakably, outranking the ordinary selection tint.
         let is_drop_target = self.right_sidebar_local_drop_target.as_ref() == Some(&row.path);
-        if hovered || is_selected || is_drop_target {
-            self.fill_rounded_rectangle(
-                layers,
-                1,
-                euclid::rect(
-                    x as f32,
-                    visible_y as f32,
-                    width as f32,
-                    visible_height as f32,
-                ),
-                if is_drop_target {
-                    chrome.selected_bg
-                } else if is_selected {
-                    chrome.selected_bg.mul_alpha(0.46)
-                } else {
-                    chrome.sidebar_button_hover_bg
-                },
-                self.ui_f32(SIDEBAR_ROW_RADIUS),
-            )
-            .context("right sidebar file row hover")?;
-        }
+        let highlight = self.paint_file_row_background(
+            layers,
+            chrome,
+            [x, visible_y, width, visible_height],
+            is_selected,
+            is_drop_target,
+        )?;
         self.ui_items.push(UIItem {
             x,
             y: visible_y,
@@ -19203,26 +19292,19 @@ impl crate::TermWindow {
         let visible = |elem_y: usize, elem_height: usize| {
             sidebar_row_element_visible(elem_y, elem_height, mask_top, clip_top, panel_bottom)
         };
+        let (row_metrics, inset, indent) =
+            row_metrics.in_column(width, row.depth, self.ui_px(SIDEBAR_INSET));
         let row_icon_size = row_metrics.icon_size;
         let chevron_size = row_metrics.chevron_size;
-        let indent = row
-            .depth
-            .saturating_mul(row_metrics.indent_step)
-            .min(width.saturating_sub(24));
-        let chevron_x = x + self.ui_px(SIDEBAR_INSET) + indent;
+        let chevron_x = x + inset + indent;
         let icon_y = y + (row_metrics.row_height.saturating_sub(row_icon_size)) / 2;
         let chevron_y = y + (row_metrics.row_height.saturating_sub(chevron_size)) / 2;
         if row.is_dir && visible(chevron_y, chevron_size) {
-            self.paint_sidebar_icon(
+            self.paint_file_chevron(
                 layers,
-                if row.is_expanded {
-                    SvgIcon::ChevronDown
-                } else {
-                    SvgIcon::ChevronRight
-                },
-                chevron_x,
-                chevron_y,
-                chevron_size,
+                &row.path,
+                row.is_expanded,
+                (chevron_x, chevron_y, chevron_size),
                 muted_fg,
             )?;
         }
@@ -19252,13 +19334,11 @@ impl crate::TermWindow {
             }
         }
         let text_x = file_icon_x + row_icon_size + row_metrics.icon_gap;
-        let mut text_width = x
-            .saturating_add(width)
-            .saturating_sub(text_x + self.ui_px(SIDEBAR_INSET));
+        let mut text_width = x.saturating_add(width).saturating_sub(text_x + inset);
         if dir_refused {
             let marker_x = x
                 .saturating_add(width)
-                .saturating_sub(self.ui_px(SIDEBAR_INSET) + row_icon_size);
+                .saturating_sub(inset + row_icon_size);
             if visible(icon_y, row_icon_size) {
                 self.paint_sidebar_icon(
                     layers,
@@ -19301,10 +19381,12 @@ impl crate::TermWindow {
             // The hover tag exists to recover what the ellipsis ate; a name
             // that fits carries no tag. The shared shape cache makes this
             // re-measure a lookup, not a second shaping pass.
-            if matches!(
-                self.ellipsize_ui_text(ui_font, &row.name, text_width)?,
-                Cow::Owned(_)
-            ) {
+            let label = if row.is_dir {
+                self.ellipsize_ui_text(ui_font, &row.name, text_width)?
+            } else {
+                self.file_label(ui_font, &row.name, text_width)?
+            };
+            if matches!(label, Cow::Owned(_)) {
                 self.right_sidebar_truncated_file_rows
                     .insert(row.path.clone());
             }
@@ -19313,19 +19395,148 @@ impl crate::TermWindow {
                     layers,
                     ui_font,
                     ui_metrics,
-                    &row.name,
+                    &label,
                     text_x,
                     text_y,
                     text_width,
-                    if row.is_dir || is_selected {
+                    if row.is_dir {
                         foreground
                     } else {
-                        muted_fg
+                        file_text_color(muted_fg, foreground, highlight)
                     },
                 )?;
             }
             Ok(())
         }
+    }
+
+    /// Keep the entire row clickable. Only the painted surface is inset,
+    /// leaving air between the hovered row and the selected one.
+    fn paint_file_row_background(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator,
+        chrome: UiPalette,
+        rect: [usize; 4],
+        selected: bool,
+        drop_target: bool,
+    ) -> anyhow::Result<f32> {
+        let [x, y, width, height] = rect;
+        let hovered = self.file_pointer_over(rect);
+        let amount = self.file_hover_amount(rect, hovered);
+        if !selected && !drop_target && amount == 0. {
+            return Ok(0.);
+        }
+
+        let pressed = hovered && self.is_pointer_pressing_ui_rect(x, y, width, height);
+        let base = chrome.workspace_sidebar_bg;
+        let strong = self.glass_high_contrast();
+        let fill = if drop_target {
+            mix(base, chrome.accent, 0.38)
+        } else if selected {
+            let tint = if chrome.is_dark() { 0.21 } else { 0.14 };
+            mix(base, chrome.accent, tint + amount * 0.035)
+        } else {
+            let tint = if strong { 0.115 } else { 0.062 };
+            mix(base, chrome.text, tint).mul_alpha(amount)
+        };
+        let fill = if pressed {
+            mix(fill, chrome.text, 0.05)
+        } else {
+            fill
+        };
+        let inset = self.ui_px(3).min(height / 2);
+        let h = height.saturating_sub(2 * inset);
+        if h == 0 || width == 0 {
+            return Ok(0.);
+        }
+        let radius = self.ui_f32(16.).min(h as f32 / 2.);
+        self.fill_rounded_rectangle(
+            layers,
+            1,
+            euclid::rect(x as f32, (y + inset) as f32, width as f32, h as f32),
+            fill,
+            radius,
+        )?;
+
+        if selected || drop_target {
+            let rail = self.ui_px(if strong { 6 } else { 4 }).max(1);
+            let mark = (h * 3 / 5).max(1);
+            if width > self.ui_px(8) + rail && mark > rail {
+                self.fill_rounded_rectangle(
+                    layers,
+                    1,
+                    euclid::rect(
+                        (x + self.ui_px(8)) as f32,
+                        (y + (height - mark) / 2) as f32,
+                        rail as f32,
+                        mark as f32,
+                    ),
+                    chrome.accent,
+                    rail as f32 / 2.,
+                )?;
+            }
+            Ok(1.)
+        } else {
+            Ok(amount)
+        }
+    }
+
+    fn file_pointer_over(&self, [x, y, width, height]: [usize; 4]) -> bool {
+        self.context_menu.is_none()
+            && !self.native_context_menu_open
+            && !self.sidebar_slides.is_running()
+            && !self
+                .right_sidebar_file_drag
+                .as_ref()
+                .is_some_and(|drag| drag.active)
+            && self.is_pointer_over_ui_rect(x, y, width, height)
+    }
+
+    fn paint_file_chevron(
+        &self,
+        layers: &mut TripleLayerQuadAllocator,
+        path: &impl std::hash::Hash,
+        open: bool,
+        (x, y, size): (usize, usize, usize),
+        color: LinearRgba,
+    ) -> anyhow::Result<()> {
+        if self.chrome_motion.prefs.folders {
+            if let Some(angle) = self.chrome_motion.folder_angle(path, open) {
+                self.update_next_frame_time(Some(self.chrome_motion.now));
+                return self.paint_folder_chevron(layers, (x, y, size), 1., angle, color);
+            }
+        }
+        let icon = if open {
+            SvgIcon::ChevronDown
+        } else {
+            SvgIcon::ChevronRight
+        };
+        self.paint_sidebar_icon(layers, icon, x, y, size, color)
+    }
+
+    fn file_label<'a>(
+        &self,
+        font: &Rc<LoadedFont>,
+        name: &'a str,
+        width: usize,
+    ) -> anyhow::Result<Cow<'a, str>> {
+        if width == 0 || name.is_empty() {
+            return Ok(Cow::Borrowed(""));
+        }
+        let metrics = RenderMetrics::with_font_metrics(&font.metrics());
+        let (shaped, _) = self.cached_ui_shape(font, &metrics, name)?;
+        let advances = shaped
+            .iter()
+            .map(|info| (info.cluster, info.glyph.x_advance.get() as f32));
+        if advances.clone().map(|(_, advance)| advance).sum::<f32>() <= width as f32 {
+            return Ok(Cow::Borrowed(name));
+        }
+        if let Some(short) = compact_filename(name, width as f32, advances, |text| {
+            self.cached_ui_text_advance(font, &metrics, text)
+        })? {
+            return Ok(Cow::Owned(short));
+        }
+        self.ellipsize_ui_text(font, name, width)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19366,32 +19577,32 @@ impl crate::TermWindow {
             header_top,
             button_size,
         )?;
-        let available_after_back = content_width
-            .saturating_sub(button_size + self.ui_px(SIDEBAR_INSET))
-            .saturating_sub(toggle_width);
-        // The label is always shown in full. Size the button to fit it, limited
-        // only by the room left after the two icon buttons, the gaps and a small
-        // reserved minimum for the filename — no fixed cap, so a wide pane is
-        // actually used.
-        let app_label = self.right_sidebar_current_open_with_app_label(path);
-        let open_label = match &app_label {
-            Some(app) => right_sidebar_arg("right-open-with", "app", app.clone()),
-            None => crate::i18n::tr("right-open"),
-        };
-        let label_px = self
-            .sidebar_text_width(ui_font, &open_label)
-            .unwrap_or(0.0)
-            .ceil() as usize;
-        let desired_open_width = label_px + self.ui_px(PREVIEW_OPEN_LABEL_CHROME);
-        let max_open_width = available_after_back.saturating_sub(
-            (button_size * 2) + action_gap * 3 + self.ui_px(PREVIEW_HEADER_NAME_RESERVE),
-        );
-        let open_button_min = self.ui_px(PREVIEW_OPEN_BUTTON_MIN);
-        let open_button_width = if max_open_width >= open_button_min {
-            desired_open_width.min(max_open_width).max(open_button_min)
+        let title_inset = if content_width < self.ui_px(FILE_PREVIEW_PANE_DEFAULT_WIDTH) {
+            action_gap
         } else {
-            button_size
+            self.ui_px(SIDEBAR_INSET)
         };
+        let title_x = content_x + button_size + title_inset + toggle_width;
+        let title = file_name_for_path(path);
+        let short = crate::i18n::tr("right-open");
+        let full = self
+            .right_sidebar_current_open_with_app_label(path)
+            .map(|app| right_sidebar_arg("right-open-with", "app", app))
+            .unwrap_or_else(|| short.clone());
+        let measure = |label: &str| -> anyhow::Result<usize> {
+            Ok(self.sidebar_text_width(ui_font, label)?.ceil() as usize)
+        };
+        let space = (content_x + content_width)
+            .saturating_sub(title_x + title_inset + 2 * (button_size + action_gap));
+        let chrome_width = self.ui_px(PREVIEW_OPEN_LABEL_CHROME);
+        let full_width = measure(&full)? + chrome_width;
+        let short_width = measure(&short)? + chrome_width;
+        let (open_label, open_button_width) =
+            match preview_open_label(space, measure(&title)?, full_width, short_width) {
+                OpenLabel::Application => (Some(full.as_str()), full_width),
+                OpenLabel::Short => (Some(short.as_str()), short_width),
+                OpenLabel::Icon => (None, button_size + self.ui_px(PREVIEW_OPEN_ARROW_WIDTH)),
+            };
         let action_width = open_button_width
             .saturating_add(button_size * 2)
             .saturating_add(action_gap * 2);
@@ -19410,7 +19621,8 @@ impl crate::TermWindow {
             header_top,
             open_button_width,
             button_size,
-            &open_label,
+            open_label,
+            &full,
         )?;
         action_x += open_button_width + action_gap;
         for (icon, item_type) in [
@@ -19431,10 +19643,9 @@ impl crate::TermWindow {
             action_x += button_size + action_gap;
         }
 
-        let title_x = content_x + button_size + self.ui_px(SIDEBAR_INSET) + toggle_width;
-        let title_right = actions_x.saturating_sub(self.ui_px(SIDEBAR_INSET));
+        let title_right = actions_x.saturating_sub(title_inset);
         let title_width = title_right.saturating_sub(title_x);
-        let title = file_name_for_path(path);
+        let title = self.file_label(ui_font, &title, title_width)?;
         self.paint_sidebar_text(
             layers,
             ui_font,
@@ -19509,7 +19720,11 @@ impl crate::TermWindow {
             layers,
             ui_font,
             ui_metrics,
-            path.file_name(),
+            &self.file_label(
+                ui_font,
+                path.file_name(),
+                title_right.saturating_sub(title_x),
+            )?,
             title_x,
             header_top + button_size.saturating_sub(ui_metrics.cell_size.height as usize) / 2,
             title_right.saturating_sub(title_x),
@@ -19521,8 +19736,6 @@ impl crate::TermWindow {
     fn paint_current_files_preview_header(
         &mut self,
         layers: &mut TripleLayerQuadAllocator,
-        ui_font: &Rc<LoadedFont>,
-        ui_metrics: RenderMetrics,
         chrome: UiPalette,
         foreground: LinearRgba,
         muted_fg: LinearRgba,
@@ -19532,6 +19745,13 @@ impl crate::TermWindow {
         local_path: Option<&Path>,
         remote_path: Option<&RemotePath>,
     ) -> anyhow::Result<()> {
+        let settings = crate::native_settings::load_shared();
+        let header_size = crate::native_settings::right_sidebar_font_size(&settings);
+        let header = self
+            .fonts
+            .title_font_with_size_and_weight(header_size, 400)?;
+        let ui_font = &header;
+        let ui_metrics = RenderMetrics::with_font_metrics(&header.metrics());
         if let Some(path) = remote_path {
             self.paint_remote_files_preview_header(
                 layers,
@@ -19576,36 +19796,28 @@ impl crate::TermWindow {
         y: usize,
         width: usize,
         height: usize,
-        label: &str,
+        label: Option<&str>,
+        full_label: &str,
     ) -> anyhow::Result<()> {
-        // Only split off a dropdown arrow once the button is wide enough that
-        // the label still fits beside it.
-        let arrow_width = if width >= self.ui_px(PREVIEW_OPEN_SPLIT_MIN_WIDTH) {
-            self.ui_px(PREVIEW_OPEN_ARROW_WIDTH).min(width / 3)
-        } else {
-            0
-        };
+        let arrow_width = self.ui_px(PREVIEW_OPEN_ARROW_WIDTH).min(width / 2);
         let main_width = width.saturating_sub(arrow_width);
-        let main_hover = self.is_pointer_over_ui_rect(x, y, main_width, height);
-        let menu_hover =
-            arrow_width > 0 && self.is_pointer_over_ui_rect(x + main_width, y, arrow_width, height);
-        if main_hover || menu_hover {
-            self.fill_rounded_rectangle(
-                layers,
-                2,
-                euclid::rect(x as f32, y as f32, width as f32, height as f32),
-                chrome.control_hover_bg,
-                WINDOW_TAB_ADD_BUTTON_RADIUS,
-            )
-            .context("right sidebar file preview open with hover")?;
-        }
-
+        // Opening the file and choosing an application are distinct targets.
+        let main_hover =
+            self.paint_file_action_hover(layers, 2, chrome, [x, y, main_width, height])?;
+        let menu_hover = self.paint_file_action_hover(
+            layers,
+            2,
+            chrome,
+            [x + main_width, y, arrow_width, height],
+        )?;
         self.ui_items.push(UIItem {
             x,
             y,
             width: main_width.max(1),
             height,
-            item_type: UIItemType::RightSidebarFileOpen,
+            item_type: UIItemType::RightSidebarFileOpen {
+                hint: (label != Some(full_label)).then(|| full_label.to_owned()),
+            },
         });
         if arrow_width > 0 {
             self.ui_items.push(UIItem {
@@ -19617,7 +19829,7 @@ impl crate::TermWindow {
             });
         }
 
-        if main_width >= self.ui_px(28) {
+        if let Some(label) = label {
             let text_x = x + self.ui_px(12);
             let text_right = x + main_width.saturating_sub(self.ui_px(10));
             let text_width = text_right.saturating_sub(text_x);
@@ -19629,7 +19841,17 @@ impl crate::TermWindow {
                 text_x,
                 y + (height.saturating_sub(ui_metrics.cell_size.height as usize)) / 2,
                 text_width,
-                if main_hover { foreground } else { muted_fg },
+                file_text_color(muted_fg, foreground, main_hover),
+            )?;
+        } else {
+            let icon = (height * 58 / 100).min(main_width);
+            self.paint_sidebar_icon(
+                layers,
+                SvgIcon::ExternalLink,
+                x + (main_width - icon) / 2,
+                y + (height - icon) / 2,
+                icon,
+                file_text_color(muted_fg, foreground, main_hover),
             )?;
         }
 
@@ -19641,7 +19863,7 @@ impl crate::TermWindow {
                 x + main_width + (arrow_width.saturating_sub(chevron_size)) / 2,
                 y + (height.saturating_sub(chevron_size)) / 2,
                 chevron_size,
-                if menu_hover { foreground } else { muted_fg },
+                file_text_color(muted_fg, foreground, menu_hover),
             )?;
         }
 
@@ -19661,17 +19883,24 @@ impl crate::TermWindow {
         icon: SvgIcon,
         item_type: UIItemType,
     ) -> anyhow::Result<()> {
-        let hovered = self.is_pointer_over_ui_rect(x, y, size, size);
-        if hovered {
-            self.fill_rounded_rectangle(
-                layers,
-                2,
-                euclid::rect(x as f32, y as f32, size as f32, size as f32),
-                chrome.control_hover_bg,
-                WINDOW_TAB_ADD_BUTTON_RADIUS,
-            )
-            .context("right sidebar file preview header button hover")?;
-        }
+        let amount = if matches!(
+            item_type,
+            UIItemType::RightSidebarPluginExtendedClose | UIItemType::RightSidebarAgent(_)
+        ) {
+            let hovered = self.is_pointer_over_ui_rect(x, y, size, size);
+            if hovered {
+                self.fill_rounded_rectangle(
+                    layers,
+                    2,
+                    euclid::rect(x as f32, y as f32, size as f32, size as f32),
+                    chrome.control_hover_bg,
+                    WINDOW_TAB_ADD_BUTTON_RADIUS,
+                )?;
+            }
+            hovered as u8 as f32
+        } else {
+            self.paint_file_action_hover(layers, 2, chrome, [x, y, size, size])?
+        };
         self.ui_items.push(UIItem {
             x,
             y,
@@ -19686,13 +19915,35 @@ impl crate::TermWindow {
             x + (size.saturating_sub(icon_size)) / 2,
             y + (size.saturating_sub(icon_size)) / 2,
             icon_size,
-            if hovered { foreground } else { muted_fg },
+            file_text_color(muted_fg, foreground, amount),
         )
     }
 
-    /// A button beside the Files filter, Upload or Refresh: round, and glass
-    /// as the left sidebar's New Thread and notifications buttons are, so
-    /// the two sidebars' actions look alike.
+    fn paint_file_action_hover(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator,
+        layer: usize,
+        chrome: UiPalette,
+        rect: [usize; 4],
+    ) -> anyhow::Result<f32> {
+        let [x, y, width, height] = rect;
+        let hovered = self.file_pointer_over(rect);
+        let amount = self.file_hover_amount(rect, hovered);
+        if amount > 0. {
+            let pressed = self.is_pointer_pressing_ui_rect(x, y, width, height);
+            let tint = if pressed { 0.15 } else { 0.09 };
+            self.fill_rounded_rectangle(
+                layers,
+                layer,
+                euclid::rect(x as f32, y as f32, width as f32, height as f32),
+                mix(chrome.workspace_sidebar_bg, chrome.text, tint).mul_alpha(amount),
+                self.ui_f32(14.),
+            )?;
+        }
+        Ok(amount)
+    }
+
+    /// Filter actions keep their hit areas when the pointer leaves.
     #[allow(clippy::too_many_arguments)]
     fn paint_files_header_action_button(
         &mut self,
@@ -19706,15 +19957,7 @@ impl crate::TermWindow {
         icon: SvgIcon,
         item_type: UIItemType,
     ) -> anyhow::Result<()> {
-        let hovered = self.is_pointer_over_ui_rect(x, y, size, size);
-        self.paint_sidebar_glass_button(
-            layers,
-            1,
-            euclid::rect(x as f32, y as f32, size as f32, size as f32),
-            chrome,
-            hovered,
-        )
-        .context("right sidebar files header button")?;
+        let amount = self.paint_file_action_hover(layers, 1, chrome, [x, y, size, size])?;
         self.ui_items.push(UIItem {
             x,
             y,
@@ -19729,7 +19972,7 @@ impl crate::TermWindow {
             x + (size.saturating_sub(icon_size)) / 2,
             y + (size.saturating_sub(icon_size)) / 2,
             icon_size,
-            if hovered { foreground } else { muted_fg },
+            file_text_color(muted_fg, foreground, amount),
         )
     }
 
@@ -19839,8 +20082,6 @@ impl crate::TermWindow {
         let Some(metrics) = self.right_sidebar_file_preview_body_metrics(ui_metrics) else {
             self.paint_current_files_preview_header(
                 layers,
-                ui_font,
-                ui_metrics,
                 chrome,
                 foreground,
                 muted_fg,
@@ -20035,8 +20276,6 @@ impl crate::TermWindow {
         }
         self.paint_current_files_preview_header(
             layers,
-            ui_font,
-            ui_metrics,
             chrome,
             foreground,
             muted_fg,
@@ -21630,6 +21869,81 @@ impl crate::TermWindow {
 
 fn path_key(path: &Path) -> String {
     path.to_string_lossy().to_string()
+}
+
+/// Keep both ends of long filenames identifiable. Always leave room for
+/// part of the stem. Ordinary end truncation handles dotfiles and cases
+/// where the extension alone would dominate the label.
+fn compact_filename(
+    name: &str,
+    width: f32,
+    advances: impl Iterator<Item = (usize, f32)>,
+    measure: impl Fn(&str) -> anyhow::Result<f32>,
+) -> anyhow::Result<Option<String>> {
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return Ok(None);
+    };
+    if stem.is_empty() || extension.is_empty() {
+        return Ok(None);
+    }
+
+    let mut suffix = None;
+    for n in [5, 2] {
+        if let Some((start, _)) = stem.grapheme_indices(true).rev().nth(n - 1) {
+            let tail = &name[start..];
+            let advance = measure(tail)?;
+            if advance <= width * 0.42 {
+                suffix = Some((tail, start, advance));
+                break;
+            }
+        }
+    }
+    let (tail, mut cut, tail_width) = match suffix {
+        Some(found) => found,
+        None => (extension, stem.len(), measure(extension)?),
+    };
+    if tail_width > width * 0.5 {
+        return Ok(None);
+    }
+    // Use the cached full-name glyphs to locate the first cluster that
+    // will not fit. Avoid shaping a series of trial prefixes on each frame.
+    let mut remaining = width - tail_width - measure("…")?;
+    for (cluster, advance) in advances {
+        if cluster >= cut {
+            break;
+        }
+        remaining -= advance;
+        if remaining < 0. {
+            cut = cluster;
+            break;
+        }
+    }
+    // A fallback font can split an extended grapheme into several
+    // clusters. Keep the last two safe boundaries, without a position table.
+    let (mut previous, mut end) = (0, 0);
+    for (i, grapheme) in stem.grapheme_indices(true) {
+        if i + grapheme.len() > cut {
+            break;
+        }
+        previous = end;
+        end = i + grapheme.len();
+    }
+    // Validate the final run with kerning, allowing one shorter retry.
+    // If neither fits, the caller uses ordinary end truncation.
+    let mut label = String::with_capacity(end + '…'.len_utf8() + tail.len());
+    for at in [end, previous] {
+        if at == 0 {
+            break;
+        }
+        label.clear();
+        label.push_str(&stem[..at]);
+        label.push('…');
+        label.push_str(tail);
+        if measure(&label)? <= width {
+            return Ok(Some(label));
+        }
+    }
+    Ok(None)
 }
 
 fn file_name_for_path(path: &Path) -> String {
@@ -24382,11 +24696,22 @@ enum RightSidebarFileIcon {
     Svg(SvgIcon),
 }
 
+fn file_text_color(normal: LinearRgba, active: LinearRgba, amount: f32) -> LinearRgba {
+    if amount <= 0. {
+        normal
+    } else if amount >= 1. {
+        active
+    } else {
+        mix(normal, active, amount)
+    }
+}
+
 fn file_icon_for_row(row: &RightSidebarFileTreeRow) -> RightSidebarFileIcon {
     if row.is_dir {
-        let is_root = row.depth == 0;
-        if let Some(icon) = material_folder_icon_for_name(&row.name, row.is_expanded, is_root) {
-            return RightSidebarFileIcon::Material(icon);
+        if row.depth > 0 {
+            if let Some(icon) = material_folder_icon_for_name(&row.name, row.is_expanded, false) {
+                return RightSidebarFileIcon::Material(icon);
+            }
         }
 
         RightSidebarFileIcon::Svg(if row.is_expanded {
@@ -24426,10 +24751,11 @@ fn file_icon_for_row(row: &RightSidebarFileTreeRow) -> RightSidebarFileIcon {
 
 fn remote_file_icon(row: &RemoteFileRow) -> RightSidebarFileIcon {
     if row.entry.is_directory() {
-        if let Some(icon) =
-            material_folder_icon_for_name(&row.entry.name, row.expanded, row.depth == 0)
-        {
-            return RightSidebarFileIcon::Material(icon);
+        if row.depth > 0 {
+            if let Some(icon) = material_folder_icon_for_name(&row.entry.name, row.expanded, false)
+            {
+                return RightSidebarFileIcon::Material(icon);
+            }
         }
         return RightSidebarFileIcon::Svg(if row.expanded {
             SvgIcon::FolderOpen
@@ -26929,6 +27255,137 @@ mod tests {
             9..10
         );
         assert_eq!(visible_file_row_range(10, 0.0, 400, 0), 0..0);
+    }
+
+    #[test]
+    fn file_columns_share_the_existing_dock_and_respect_manual_widths() {
+        use super::{file_columns, FileColumns};
+        let columns = |tree, width, limit| file_columns(tree, width, 280, limit, 170, 180);
+        assert_eq!(
+            columns(400, 0, 865),
+            Some(FileColumns {
+                tree: 272,
+                preview: 408
+            })
+        );
+        assert_eq!(
+            columns(400, 360, 865),
+            Some(FileColumns {
+                tree: 400,
+                preview: 360
+            })
+        );
+        assert_eq!(
+            columns(353, 327, 865),
+            Some(FileColumns {
+                tree: 353,
+                preview: 327
+            })
+        );
+        assert_eq!(
+            columns(400, 0, 529),
+            Some(FileColumns {
+                tree: 170,
+                preview: 230
+            })
+        );
+        assert_eq!(columns(400, 0, 349), None);
+        for tree in [170, 220, 400, 618] {
+            for width in [0, 180, 200, 420, 1120] {
+                for limit in 0..1200 {
+                    if let Some(c) = columns(tree, width, limit) {
+                        assert!((170..=tree).contains(&c.tree));
+                        assert!(c.preview >= 180);
+                        assert!(c.tree + c.preview <= limit);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_a_file_keeps_the_name_ahead_of_the_application_label() {
+        use super::{preview_open_label, OpenLabel};
+        assert_eq!(preview_open_label(400, 92, 186, 68), OpenLabel::Application);
+        assert_eq!(preview_open_label(300, 90, 186, 68), OpenLabel::Short);
+        assert_eq!(preview_open_label(155, 90, 186, 68), OpenLabel::Icon);
+        assert_eq!(preview_open_label(80, 250, 186, 68), OpenLabel::Icon);
+    }
+
+    #[test]
+    fn file_labels_preserve_clusters_and_the_ends_that_distinguish_files() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let fit = |name, width| {
+            super::compact_filename(
+                name,
+                width,
+                name.grapheme_indices(true).map(|(i, _)| (i, 1.)),
+                |s| Ok(s.graphemes(true).count() as f32),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            fit("layout-accessibility-for-tests.py", 20.).as_deref(),
+            Some("layout-acce…tests.py")
+        );
+        assert_eq!(fit("README.md", 5.).as_deref(), Some("RE…md"));
+        assert_eq!(
+            fit("e\u{301}👩‍💻正文测试文件.py", 6.).as_deref(),
+            Some("e\u{301}👩‍💻正…py")
+        );
+        assert_eq!(fit("archive.tar.gz", 3.), None);
+        assert_eq!(fit(".gitignore", 6.), None);
+        assert_eq!(fit("README", 4.), None);
+    }
+
+    #[test]
+    fn long_filename_fitting_has_a_bounded_number_of_shape_queries() {
+        use std::cell::Cell;
+        let name = format!("{}.rs", "a".repeat(2048));
+        let queries = Cell::new(0);
+        let fitted = super::compact_filename(
+            &name,
+            32.,
+            name.char_indices().map(|(i, _)| (i, 1.)),
+            |text| {
+                queries.set(queries.get() + 1);
+                Ok(text.chars().count() as f32)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(queries.get() <= 4);
+        assert_eq!(fitted.chars().count(), 32);
+        assert!(fitted.ends_with("…aaaaa.rs"));
+    }
+
+    #[test]
+    fn deep_file_rows_leave_room_for_a_label_even_with_a_large_font() {
+        let m = right_sidebar_file_row_metrics(test_render_metrics(26, 13));
+        for width in [150, 252, 380, 756] {
+            let (row, inset, indent) = m.in_column(width, 200, 10);
+            let left = inset + indent + row.chevron_size + row.icon_size + 2 * row.icon_gap;
+            assert!(left + 2 * row.icon_size + inset <= width);
+            assert_eq!(row.row_height, m.row_height);
+        }
+    }
+
+    #[test]
+    fn mode_selector_hit_targets_fill_the_whole_strip_without_overlap() {
+        for width in [149, 252, 381, 567] {
+            for count in 1..=12 {
+                for active in 0..count {
+                    let mut edge = 0;
+                    for index in 0..count {
+                        let (x, span) = super::mode_segment(width, count, active, 86, index);
+                        assert_eq!(x, edge);
+                        assert!(span > 0);
+                        edge += span;
+                    }
+                    assert_eq!(edge, width);
+                }
+            }
+        }
     }
 
     #[test]

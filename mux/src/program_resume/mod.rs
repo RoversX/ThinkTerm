@@ -102,6 +102,17 @@ fn enabled_at(switch: &Path) -> bool {
     std::fs::read_to_string(switch).is_ok_and(|text| text.trim() == "on")
 }
 
+/// Typed error context added only after the off switch was persisted.
+/// A failed read of the switch cannot establish whether the write succeeded.
+#[derive(Debug)]
+pub struct CleanupFailed;
+
+impl std::fmt::Display for CleanupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("turned off, but")
+    }
+}
+
 /// Turn it on or off for this machine. On, panes opened from then on get a
 /// token; off removes every record kept here too, and panes started while
 /// it was on keep their token, and are ignored. Off and nothing removed is
@@ -111,15 +122,22 @@ pub fn set_enabled(on: bool) -> anyhow::Result<()> {
         !on || supported(),
         "resuming programs is not supported on this system"
     );
-    let switch = switch_path();
+    set_enabled_at(&switch_path(), on, forget_saved)
+}
+
+fn set_enabled_at(
+    switch: &Path,
+    on: bool,
+    cleanup: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     if let Some(dir) = switch.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let partial = switch.with_extension("partial");
     std::fs::write(&partial, if on { "on\n" } else { "off\n" })?;
-    std::fs::rename(&partial, &switch)?;
+    std::fs::rename(&partial, switch)?;
     if !on {
-        forget_saved().map_err(|err| err.context("turned off, but"))?;
+        cleanup().map_err(|err| err.context(CleanupFailed))?;
     }
     Ok(())
 }

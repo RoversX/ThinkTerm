@@ -815,7 +815,7 @@ impl crate::TermWindow {
         border: LinearRgba,
         strength: f32,
     ) -> anyhow::Result<()> {
-        if self.glass_high_contrast() {
+        if !self.main_window_glass || self.glass_high_contrast() {
             return self.fill_rounded_rectangle_with_border(
                 layers,
                 layer_num,
@@ -949,6 +949,10 @@ impl crate::TermWindow {
         ground: LinearRgba,
         strength: f32,
     ) -> anyhow::Result<()> {
+        // Settings draws its own edges directly on a different surface.
+        if !self.main_window_glass {
+            return Ok(());
+        }
         paint_glass_edge_on(
             self, layers, layer_num, rect, radius, edge, dark, over_line, fill, ground, strength,
         )
@@ -958,7 +962,7 @@ impl crate::TermWindow {
     /// see-through window through (`paint_through_glass`): over such a
     /// window, out of high contrast, which keeps its solid fill and frame.
     pub(crate) fn glass_lets_through(&self) -> bool {
-        self.chrome_see_through() && !self.glass_high_contrast()
+        self.main_window_glass && self.chrome_see_through() && !self.glass_high_contrast()
     }
 
     /// A glass capsule over a see-through window, as the Mac's Liquid Glass

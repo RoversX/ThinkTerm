@@ -1,8 +1,8 @@
 use crate::inputmap::KeyLookup;
 use crate::termwindow::InputMap;
 use ::window::{
-    Clipboard, DeadKeyStatus, KeyCode, KeyEvent, KeyboardLedStatus, Modifiers, RawKeyEvent,
-    WindowOps,
+    Clipboard, DeadKeyStatus, KeyCode, KeyEvent, KeyboardLedStatus, Modifiers, PhysKeyCode,
+    RawKeyEvent, WindowOps,
 };
 use anyhow::Context;
 use config::keyassignment::{
@@ -199,6 +199,101 @@ enum OnlyKeyBindings {
     No,
 }
 
+/// Track only hardware codes received through raw dispatch, never text.
+/// A menu owns its key until release even if the menu closes first.
+#[derive(Default)]
+pub(super) struct MenuKeys {
+    held: Vec<(u32, bool)>,
+}
+
+impl MenuKeys {
+    fn raw(&mut self, code: u32, down: bool, menu_open: bool) -> bool {
+        if !down {
+            return self.release(code);
+        }
+        if let Some((_, owned)) = self.held.iter().find(|(key, _)| *key == code) {
+            // Suppress repeats without taking over a key pressed in a pane.
+            return *owned || menu_open;
+        }
+        self.held.push((code, menu_open));
+        // Allow translation of the first press, including remapped Escape.
+        false
+    }
+
+    fn release(&mut self, code: u32) -> bool {
+        self.held
+            .iter()
+            .position(|&(key, _)| key == code)
+            .is_some_and(|i| self.held.swap_remove(i).1)
+    }
+
+    fn owns_event(&mut self, event: &KeyEvent, menu_open: bool) -> bool {
+        // X11 and Wayland can deliver only a cooked release. Conversely,
+        // WM_CHAR can carry a synthetic raw field with no hardware press.
+        if !event.key_is_down {
+            return event
+                .raw
+                .as_ref()
+                .is_some_and(|raw| self.release(raw.raw_code));
+        }
+        menu_open
+            || event.raw.as_ref().is_some_and(|raw| {
+                self.held
+                    .iter()
+                    .any(|&(code, owned)| owned && code == raw.raw_code)
+            })
+    }
+}
+
+/// Keep shortcut labels and the keys admitted through the menu in sync.
+/// Plain typing belongs to the open menu, never to a terminal behind it.
+pub(super) fn menu_chord_allowed(key: &KeyCode, mods: Modifiers) -> bool {
+    let logical;
+    let key = if let KeyCode::Physical(phys) = key {
+        logical = phys.to_key_code();
+        &logical
+    } else {
+        key
+    };
+    key.to_phys() != Some(PhysKeyCode::Escape)
+        && (mods.intersects(Modifiers::CTRL | Modifiers::SUPER | Modifiers::ALT)
+            || matches!(key, KeyCode::Function(_))
+            || (mods == Modifiers::SHIFT && *key == KeyCode::Insert))
+}
+
+/// Resolve only deliberate menu shortcuts. Check physical and raw
+/// bindings before the translated key, as the normal raw path does.
+/// Escape always dismisses, even if a layout remaps it.
+fn menu_shortcut(
+    event: &KeyEvent,
+    bound: impl Fn(&KeyCode, Modifiers) -> bool,
+) -> Option<(KeyCode, Modifiers)> {
+    let mods = event.modifiers.remove_positional_mods();
+    if !event.key_is_down || !menu_chord_allowed(&event.key, mods) {
+        return None;
+    }
+    if let Some(raw) = &event.raw {
+        let mods = raw.modifiers.remove_positional_mods();
+        if let Some(key) = raw.phys_code.map(KeyCode::Physical) {
+            if bound(&key, mods) {
+                return Some((key, mods));
+            }
+        }
+        let raw_code = KeyCode::RawCode(raw.raw_code);
+        if bound(&raw_code, mods) {
+            return Some((raw_code, mods));
+        }
+        if bound(&raw.key, mods) {
+            return Some((raw.key.clone(), mods));
+        }
+    }
+    if bound(&event.key, mods) {
+        return Some((event.key.clone(), mods));
+    }
+    let latin = crate::inputmap::latin_chord_key(event)?;
+    bound(&latin, mods).then_some((latin, mods))
+}
+
 fn content_view_consumes_unhandled_key(
     only_key_bindings: OnlyKeyBindings,
     content_view_foreground: bool,
@@ -209,6 +304,119 @@ fn content_view_consumes_unhandled_key(
 #[cfg(test)]
 mod content_view_key_routing_tests {
     use super::{content_view_consumes_unhandled_key, OnlyKeyBindings};
+
+    #[test]
+    fn menu_preserves_key_pairs_across_open_close_and_repeat() {
+        let mut keys = super::MenuKeys::default();
+        assert!(!keys.raw(11, true, false));
+        assert!(keys.raw(11, true, true));
+        assert!(!keys.raw(11, false, true));
+        assert!(!keys.raw(44, true, true));
+        assert!(keys.raw(44, true, false));
+        assert!(keys.raw(44, false, false));
+        assert!(keys.held.is_empty());
+        assert!(!keys.raw(44, true, false));
+        assert!(!keys.raw(44, false, false));
+    }
+
+    #[test]
+    fn menu_ime_commit_does_not_capture_the_next_physical_key() {
+        use super::*;
+        let mut keys = MenuKeys::default();
+        let commit = KeyEvent {
+            key: KeyCode::composed("a"),
+            modifiers: Modifiers::NONE,
+            leds: KeyboardLedStatus::default(),
+            repeat_count: 1,
+            key_is_down: true,
+            raw: None,
+            #[cfg(windows)]
+            win32_uni_char: None,
+        };
+        assert!(keys.owns_event(&commit, true));
+        assert!(!keys.owns_event(&commit, false));
+        assert!(keys.held.is_empty());
+        assert!(!keys.raw(65, true, false));
+        assert!(!keys.raw(65, false, false));
+        // An IME commit can follow a real key press (AppKit).
+        assert!(!keys.raw(12, true, true));
+        assert!(keys.owns_event(&commit, true));
+        assert!(keys.raw(12, false, false));
+        assert!(keys.held.is_empty());
+    }
+
+    #[test]
+    fn menu_shortcut_honors_physical_raw_and_layout_bindings_without_leaking_releases() {
+        use super::*;
+        let mut event = KeyEvent {
+            key: KeyCode::Char('л'),
+            modifiers: Modifiers::CTRL,
+            leds: KeyboardLedStatus::default(),
+            repeat_count: 1,
+            key_is_down: true,
+            raw: Some(RawKeyEvent {
+                key: KeyCode::Physical(PhysKeyCode::K),
+                modifiers: Modifiers::CTRL,
+                leds: KeyboardLedStatus::default(),
+                phys_code: Some(PhysKeyCode::K),
+                raw_code: 45,
+                #[cfg(windows)]
+                scan_code: 0,
+                repeat_count: 1,
+                key_is_down: true,
+                handled: window::Handled::new(),
+            }),
+            #[cfg(windows)]
+            win32_uni_char: None,
+        };
+        for key in [
+            KeyCode::Physical(PhysKeyCode::K),
+            KeyCode::RawCode(45),
+            KeyCode::Char('л'),
+            KeyCode::Char('k'),
+        ] {
+            assert_eq!(
+                menu_shortcut(&event, |code, mods| code == &key && mods == Modifiers::CTRL),
+                Some((key, Modifiers::CTRL))
+            );
+        }
+        let mut held = MenuKeys::default();
+        // A WM_CHAR-like event with raw metadata but no raw dispatch.
+        assert!(held.owns_event(&event, true));
+        assert!(held.held.is_empty());
+        assert!(!held.raw(45, true, true));
+        assert!(held.owns_event(&event, true));
+        event.key_is_down = false;
+        assert!(held.owns_event(&event, false));
+        assert!(held.held.is_empty());
+        let raw = event.raw.as_mut().unwrap();
+        raw.phys_code = None;
+        raw.key = KeyCode::RawCode(191);
+        raw.raw_code = 191;
+        event.key = KeyCode::Function(13);
+        event.key_is_down = true;
+        assert!(!held.raw(191, true, true));
+        assert!(held.owns_event(&event, true));
+        assert!(held.owns_event(&event, false));
+        event.key_is_down = false;
+        assert!(held.owns_event(&event, false));
+        assert!(held.held.is_empty());
+        event.key_is_down = true;
+        event.key = KeyCode::Char('\u{1b}');
+        assert!(menu_shortcut(&event, |_, _| true).is_none());
+        event.modifiers = Modifiers::NONE;
+        event.raw = None;
+        event.key = KeyCode::Function(5);
+        assert!(menu_shortcut(&event, |_, _| true).is_some());
+        event.key = KeyCode::Char('\r');
+        assert!(menu_shortcut(&event, |_, _| true).is_none());
+        event.key = KeyCode::Insert;
+        event.modifiers = Modifiers::SHIFT;
+        assert_eq!(
+            menu_shortcut(&event, |_, _| true),
+            Some((KeyCode::Insert, Modifiers::SHIFT))
+        );
+    }
 
     #[test]
     fn foreground_content_view_owns_unhandled_terminal_input() {
@@ -1035,6 +1243,14 @@ impl super::TermWindow {
         if self.security_key_card_up().is_some() {
             return;
         }
+        // Let the cooked event recognize remapped keys on the first press.
+        if self
+            .menu_keys
+            .raw(key.raw_code, key.key_is_down, self.context_menu.is_some())
+        {
+            key.set_handled();
+            return;
+        }
         if self.config.debug_key_events {
             log::info!(
                 "key_event {:?} {}",
@@ -1053,7 +1269,8 @@ impl super::TermWindow {
         // behind it. Placed after the modifier/LED bookkeeping so status-line
         // state stays current; not marking the event handled lets the cooked
         // KeyEvent still arrive, where the palette's dispatch consumes it.
-        if self.command_palette.is_some()
+        if self.context_menu.is_some()
+            || self.command_palette.is_some()
             || self.recording_overlay.owns_keyboard()
             || self.share_panel_open()
         {
@@ -1299,6 +1516,47 @@ impl super::TermWindow {
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
         // A security key waiting on the person takes the keyboard first.
         if self.security_key_card_key(&window_key, context) {
+            return;
+        }
+        let menu_open = self.context_menu.is_some();
+        if self.menu_keys.owns_event(&window_key, menu_open) {
+            if menu_open && window_key.key_is_down {
+                let escape = window_key.key.to_phys() == Some(PhysKeyCode::Escape);
+                let shortcut = menu_shortcut(&window_key, |key, mods| {
+                    self.input_map
+                        .lookup_key(key, mods, None)
+                        .is_some_and(|entry| !self.caps_lock_not_shift(&entry.action, key, mods))
+                });
+                if escape || shortcut.is_some() {
+                    self.dismiss_fallback_context_menu();
+                    context.invalidate();
+                }
+                if let Some((key, mods)) = shortcut {
+                    // A shortcut consumed by the menu owns its release.
+                    // Never send an unmatched chord through to a shell.
+                    if self.opens_command_palette(&key, mods) {
+                        self.toggle_command_palette();
+                        context.invalidate();
+                    } else if let Some(pane) = self.pane_for_key_bindings() {
+                        let leader = self.leader_is_active_mut();
+                        self.process_key(
+                            &pane,
+                            context,
+                            &key,
+                            mods,
+                            leader,
+                            if leader {
+                                Modifiers::LEADER
+                            } else {
+                                Modifiers::NONE
+                            },
+                            OnlyKeyBindings::Yes,
+                            true,
+                            None,
+                        );
+                    }
+                }
+            }
             return;
         }
         if self.recording_overlay_key(&window_key, context) {
