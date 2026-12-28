@@ -2586,6 +2586,11 @@ pub(crate) struct MotionPreferences {
     pub file_hover: bool,
     #[serde(deserialize_with = "motion_enabled_or_default")]
     pub context_menu: bool,
+    #[serde(
+        deserialize_with = "switch_or_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub e_ink: bool,
 }
 
 impl Default for MotionPreferences {
@@ -2597,6 +2602,7 @@ impl Default for MotionPreferences {
             folders: true,
             file_hover: true,
             context_menu: true,
+            e_ink: false,
         }
     }
 }
@@ -2609,6 +2615,7 @@ impl MotionPreferences {
         folders: false,
         file_hover: false,
         context_menu: false,
+        e_ink: false,
     };
 
     fn is_default(&self) -> bool {
@@ -2678,9 +2685,20 @@ impl Default for ThinkTermNativeSettings {
 }
 
 impl ThinkTermNativeSettings {
+    /// Apply the E Ink limits at paint time. The two selection indicators
+    /// still follow their own switches. Saved preferences stay intact.
     pub(crate) fn main_window_motion(&self, allowed: bool) -> (MotionPreferences, bool) {
         if !allowed {
             return (MotionPreferences::OFF, false);
+        }
+        if self.motion.e_ink {
+            let limited = MotionPreferences {
+                tabs: self.motion.tabs,
+                tools: self.motion.tools,
+                e_ink: true,
+                ..MotionPreferences::OFF
+            };
+            return (limited, false);
         }
         (self.motion, self.terminal.split_animation)
     }
@@ -4554,7 +4572,7 @@ mod tests {
     fn malformed_motion_and_glass_values_do_not_reset_other_preferences() {
         for (motion, tools) in [
             (
-                r#"{"tabs":"off","tools":false,"sidebars":null,"folders":42}"#,
+                r#"{"tabs":"off","tools":false,"sidebars":null,"folders":42,"e_ink":"true"}"#,
                 false,
             ),
             ("null", true),
@@ -4569,6 +4587,7 @@ mod tests {
             assert!(prefs.appearance.main_window_liquid_glass.0);
             assert!(prefs.motion.tabs && prefs.motion.sidebars && prefs.motion.folders);
             assert_eq!(prefs.motion.tools, tools);
+            assert!(!prefs.motion.e_ink);
             let saved = serde_json::to_value(&prefs).unwrap();
             assert_eq!(saved["appearance"]["window_opacity"], 82);
         }

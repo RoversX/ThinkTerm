@@ -9,7 +9,8 @@ struct ResultGroup {
     section: SettingsSection,
     group: Group,
     items: Rc<[Setting]>,
-    first_match: Setting,
+    // A dependency injected by a mode change is not a direct match.
+    first_match: Option<Setting>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,12 +129,39 @@ impl RowSearch {
             .map(|hit| hit.section)
     }
 
+    // Keep the override within reach when a search finds a paused control.
+    pub(super) fn sync_motion_mode(&mut self, enabled: bool) {
+        let Some(index) = self
+            .groups
+            .iter()
+            .rposition(|hit| hit.section == SettingsSection::Motion)
+        else {
+            return;
+        };
+        let group = Group::MotionMode;
+        if self.groups[index].group == group {
+            if !enabled && self.groups[index].first_match.is_none() {
+                self.groups.remove(index);
+            }
+        } else if enabled {
+            self.groups.insert(
+                index + 1,
+                ResultGroup {
+                    section: SettingsSection::Motion,
+                    group,
+                    items: group.rows().into(),
+                    first_match: None,
+                },
+            );
+        }
+    }
+
     fn first_match(&self) -> Option<(Group, Setting)> {
         let hit = self
             .groups
             .iter()
             .find(|hit| self.scope.is_none_or(|s| s == hit.section))?;
-        Some((hit.group, hit.first_match))
+        Some((hit.group, hit.first_match?))
     }
 
     pub(super) fn forget_origin(&mut self) {
@@ -141,7 +169,11 @@ impl RowSearch {
     }
 
     fn build(text: &str, sections: &[SettingsSection]) -> Self {
-        let query = normalize(text);
+        let mut query = normalize(text);
+        // Keep E Ink together. Separate "e" and "ink" match every ThinkTerm label.
+        if matches!(query.as_str(), "e ink" | "e paper") {
+            query.retain(|ch| ch != ' ');
+        }
         if query.is_empty() {
             return Self::default();
         }
@@ -222,7 +254,7 @@ impl RowSearch {
                         section,
                         group,
                         items: items.into(),
-                        first_match,
+                        first_match: Some(first_match),
                     });
                 }
             }
@@ -248,7 +280,7 @@ enum NavGroup {
 impl SettingsSection {
     fn nav_group(self) -> NavGroup {
         match self {
-            Self::General | Self::Appearance | Self::TabIcons | Self::Sidebar => {
+            Self::General | Self::Appearance | Self::TabIcons | Self::Sidebar | Self::Motion => {
                 NavGroup::Interface
             }
             Self::Terminal
@@ -389,6 +421,9 @@ impl SettingsWindow {
             visible.push(SettingsSection::Tailscale);
         }
         let mut next = RowSearch::build(self.ui.search.text(), &visible);
+        if self.native_settings.motion.e_ink {
+            next.sync_motion_mode(true);
+        }
         let previous = &self.ui.row_search;
         if !previous.active() && !next.active() {
             return;
@@ -810,6 +845,48 @@ mod tests {
     }
 
     #[test]
+    fn e_ink_is_searchable_and_follows_paused_results_once() {
+        let mode = Effect(MotionEffect::EInk);
+        for query in [
+            "eink",
+            "e-ink",
+            "E Ink",
+            "e-paper",
+            "epaper",
+            "高刷",
+            "高刷新率",
+            "高刷墨水屏模式",
+            "high refresh e-ink",
+            "墨水屏",
+            "电子纸",
+        ] {
+            assert_eq!(found(query), vec![mode]);
+        }
+        let mut search = RowSearch::build("split animation", &[SettingsSection::Motion]);
+        search.sync_motion_mode(true);
+        search.sync_motion_mode(true);
+        assert_eq!(
+            search.first_match(),
+            Some((Group::WindowMotion, SplitAnimation))
+        );
+        assert_eq!(search.groups.len(), 2);
+        assert_eq!(&*search.groups[1].items, &[mode]);
+        search.sync_motion_mode(false);
+        assert_eq!(search.groups.len(), 1);
+        let mut direct = RowSearch::build("eink", BASE_SECTIONS);
+        direct.sync_motion_mode(true);
+        direct.sync_motion_mode(false);
+        assert_eq!(direct.first_match(), Some((Group::MotionMode, mode)));
+    }
+
+    #[test]
+    fn split_search_has_no_obsolete_terminal_destination() {
+        let search = RowSearch::build("split animation", BASE_SECTIONS);
+        assert_eq!(search.sections, [SettingsSection::Motion]);
+        assert!(!search.links.contains(&SettingsSection::Terminal));
+    }
+
+    #[test]
     fn localized_titles_lead_back_to_their_own_rows() {
         for section in BASE_SECTIONS {
             for group in section.groups() {
@@ -908,7 +985,7 @@ mod tests {
                 .iter()
                 .find(|g| g.group == Group::Theme)
                 .unwrap();
-            assert_eq!(group.first_match, Theme);
+            assert_eq!(group.first_match, Some(Theme));
             assert_eq!(group.items.first(), Some(&Theme));
             assert!(group.items.contains(&Material));
             assert!(group.items.contains(&TerminalShade));

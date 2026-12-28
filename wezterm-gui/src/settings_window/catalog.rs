@@ -2,7 +2,7 @@
 //! Only names and aliases belong in the index. Values, files, host names
 //! and plugin data are deliberately never read while matching a query.
 
-use super::{ChromeFontArea, SettingsSection, TabRow, ThreadChoice, WorkPrompt};
+use super::{ChromeFontArea, MotionEffect, SettingsSection, TabRow, ThreadChoice, WorkPrompt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Setting {
@@ -41,6 +41,7 @@ pub(super) enum Setting {
     WheelLines,
     Scrollbar,
     SplitAnimation,
+    Effect(MotionEffect),
     Contrast,
     CursorShape,
     CursorBlink,
@@ -97,6 +98,9 @@ pub(super) enum Group {
     Notifications,
     Palette,
     Accessibility,
+    WindowMotion,
+    InteractionMotion,
+    MotionMode,
     Developer,
     Updates,
     Downloads,
@@ -118,6 +122,11 @@ impl SettingsSection {
             Self::Workspaces => &[Group::Files, Group::Notifications],
             Self::CommandPalette => &[Group::Palette],
             Self::Accessibility => &[Group::Accessibility],
+            Self::Motion => &[
+                Group::WindowMotion,
+                Group::InteractionMotion,
+                Group::MotionMode,
+            ],
             Self::Developer => &[Group::Developer],
             Self::Update => &[Group::Updates, Group::Downloads],
             _ => &[],
@@ -128,6 +137,8 @@ impl SettingsSection {
 impl Group {
     pub(super) fn heading(self) -> Option<&'static str> {
         match self {
+            Self::WindowMotion => Some("settings-motion-window"),
+            Self::InteractionMotion => Some("settings-motion-interactions"),
             Self::Sessions => Some("settings-general-session-heading"),
             Self::Application => Some("settings-general-app-heading"),
             Self::Theme => Some("settings-appearance-theme-heading"),
@@ -189,7 +200,6 @@ impl Group {
                 CursorShape,
                 CursorBlink,
                 ResizeMode,
-                SplitAnimation,
             ],
             Self::Mouse => &[
                 Selection,
@@ -214,6 +224,18 @@ impl Group {
             ],
             Self::Palette => &[PaletteShortcut, PaletteRows, PaletteSize, PaletteGroups],
             Self::Accessibility => &[ButtonShapes],
+            Self::WindowMotion => &[
+                Effect(MotionEffect::Tabs),
+                Effect(MotionEffect::Tools),
+                Effect(MotionEffect::Sidebars),
+                SplitAnimation,
+            ],
+            Self::InteractionMotion => &[
+                Effect(MotionEffect::FileHover),
+                Effect(MotionEffect::Folders),
+                Effect(MotionEffect::ContextMenu),
+            ],
+            Self::MotionMode => &[Effect(MotionEffect::EInk)],
             Self::Developer => &[DeveloperMode, FallbackMenu, DeveloperTabs, Onboarding],
             Self::Updates => &[CheckUpdates, AutoInstall, CheckFrequency],
             Self::Downloads => &[UpdateSource, KeepSessions],
@@ -286,6 +308,7 @@ impl Setting {
             PaletteSize => "settings-command-palette-font-size",
             PaletteGroups => "settings-command-palette-penetration",
             ButtonShapes => "settings-button-shapes",
+            Effect(effect) => effect.key(),
             DeveloperMode => "settings-developer-mode",
             FallbackMenu => "settings-fallback-menu",
             DeveloperTabs => "settings-developer-tabs",
@@ -386,7 +409,30 @@ impl Setting {
             PaletteShortcut => &["hotkey", "shortcut"],
             PaletteGroups => &["theme search", "search inside groups", "搜索组内条目"],
             ButtonShapes => &["button shapes", "显示按钮形状"],
-            SplitAnimation => &["animation", "motion", "动画", "动效"],
+            Effect(MotionEffect::Tabs | MotionEffect::Tools) => &[
+                "animation",
+                "spring",
+                "motion",
+                "动画",
+                "回弹",
+                "弹性",
+                "动效",
+            ],
+            Effect(MotionEffect::EInk) => &[
+                "e-ink",
+                "eink",
+                "e-paper",
+                "epaper",
+                "电子纸",
+                "墨水屏",
+                "高刷墨水屏模式",
+                "高刷新率",
+                "high refresh",
+                "encre électronique",
+                "animation",
+                "动效",
+            ],
+            Effect(_) | SplitAnimation => &["animation", "motion", "动画", "动效"],
             CheckUpdates => &["automatic updates", "自动检查更新"],
             CheckFrequency => &["update interval", "update frequency", "更新频率"],
             UpdateSource => &["update download source", "mirror", "更新源", "镜像"],
@@ -502,6 +548,10 @@ impl Setting {
                 crate::local_sessions::supported() && mux::program_resume::supported()
             }
             Glass | Notification(WorkPrompt::DockBadge) => cfg!(target_os = "macos"),
+            // AppKit owns highlighting in the system context menu.
+            Effect(MotionEffect::ContextMenu) => {
+                !cfg!(target_os = "macos") || crate::native_settings::force_fallback_context_menu()
+            }
             WheelLines => cfg!(all(unix, not(target_os = "macos"))),
             SystemFallback => {
                 cfg!(all(unix, not(target_os = "macos")))

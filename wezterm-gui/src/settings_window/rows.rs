@@ -93,6 +93,7 @@ impl Setting {
             ScrollMode | WheelLines => (Icon::Mouse, Color::Teal),
             Scrollbar => (Icon::MoveVertical, Color::Teal),
             SplitAnimation => (Icon::SplitHorizontal, Color::Indigo),
+            Effect(effect) => effect.tile(),
             Contrast => (Icon::Contrast, Color::Yellow),
             CursorShape => (Icon::Square, Color::Indigo),
             CursorBlink => (Icon::Eye, Color::Purple),
@@ -136,6 +137,7 @@ impl Setting {
             TabWidth(row) => row.description_key(),
             SystemFallback => "settings-system-font-fallback-description",
             Contrast => "settings-text-contrast-description",
+            Effect(MotionEffect::EInk) => "settings-motion-e-ink-description",
             CursorBlink => "settings-cursor-blink-description",
             ResizeMode => "settings-remote-pane-resize-mode-description",
             RemoteDrop => "settings-remote-drop-destination-description",
@@ -386,6 +388,10 @@ impl SettingsWindow {
             Scrollbar => {
                 Control::Switch(terminal.overlay_scrollbar, Action::ToggleOverlayScrollbar)
             }
+            Effect(effect) => Control::Switch(
+                effect.read(settings.motion),
+                Action::ToggleMotionEffect(effect),
+            ),
             SplitAnimation => {
                 Control::Switch(terminal.split_animation, Action::ToggleSplitAnimation)
             }
@@ -1047,7 +1053,12 @@ impl SettingsWindow {
         });
         let area = (x + padding, width - padding * 2.0);
         // A single switch or dropdown does not need a box of its own.
-        if self.ui.row_search.active() || matches!(group, Group::Shell | Group::Accessibility) {
+        if self.ui.row_search.active()
+            || matches!(
+                group,
+                Group::Shell | Group::Accessibility | Group::MotionMode
+            )
+        {
             let top = y + self.settings_card_top_padding();
             let end = self.paint_group_rows(layers, area, top, group, items)?;
             return Ok(end + self.settings_card_bottom_padding());
@@ -1065,12 +1076,28 @@ impl SettingsWindow {
     ) -> anyhow::Result<()> {
         let scroll = self.ui.content_scroll.offset;
         let mut bottom = self.ui_px(CONTENT_SECTION_Y) - scroll;
+        if self.selected == SettingsSection::Motion {
+            let config = configuration();
+            if config.animation_fps == 0 || config.max_fps <= 1 {
+                let notice = crate::i18n::tr("settings-motion-config-limit");
+                let lines = self.capped_lines(&self.body_font, &notice, width, usize::MAX);
+                bottom += self.draw_text_lines(
+                    layers,
+                    &self.body_font,
+                    x,
+                    bottom,
+                    &lines,
+                    self.palette().secondary_text,
+                    width,
+                )? + self.settings_section_card_gap();
+            }
+        }
         for (index, &group) in self.selected.groups().iter().enumerate() {
             if group == Group::Sessions && !crate::local_sessions::supported() {
                 continue;
             }
             let mut top = bottom;
-            if group == Group::Application {
+            if matches!(group, Group::Application | Group::MotionMode) {
                 // Separate the unlabelled final controls from the card above.
                 top += self.ui_px(32.0);
             } else if let Some(heading) = group.heading() {

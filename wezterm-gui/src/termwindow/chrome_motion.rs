@@ -149,6 +149,7 @@ impl Stop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndicatorMotion {
     Off,
+    Brief,
     Spring,
 }
 
@@ -156,15 +157,19 @@ impl MotionPreferences {
     pub(super) fn indicator(self, enabled: bool) -> IndicatorMotion {
         if !enabled {
             IndicatorMotion::Off
+        } else if self.e_ink {
+            IndicatorMotion::Brief
         } else {
             IndicatorMotion::Spring
         }
     }
 
     pub(super) fn animate_tab_layout(self) -> bool {
-        self.tabs
+        self.tabs && !self.e_ink
     }
 }
+
+const E_INK_SLIDE: Duration = Duration::from_millis(96);
 
 #[derive(Default, Debug)]
 pub(super) struct Selection {
@@ -173,7 +178,7 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    fn sample(&self, now: Instant) -> Option<Sample> {
+    fn sample(&self, now: Instant, motion: IndicatorMotion) -> Option<Sample> {
         let (start, from) = self.travel?;
         let stop = self.target?;
         let to = stop.pill.span();
@@ -181,6 +186,16 @@ impl Selection {
             return Some(from);
         }
         let elapsed = now.duration_since(start);
+        if motion == IndicatorMotion::Brief {
+            // A single pass with no overshoot or trailing frames. Sampling
+            // the same curve on interruption keeps the next slide continuous.
+            if elapsed >= E_INK_SLIDE {
+                return None;
+            }
+            let t = elapsed.as_secs_f32() / E_INK_SLIDE.as_secs_f32();
+            let position = from.position.towards(to, t * t * (3. - 2. * t));
+            return Some(Sample::still(position));
+        }
         let sample = match stop.tab_gap {
             Some(gap) => stop.sample_tab(from, elapsed, gap),
             None => Spring::for_travel(from.position, to).sample(from, to, elapsed),
@@ -233,20 +248,28 @@ impl Selection {
                 let distance = index.abs_diff(last.index);
                 if !same_strip
                     || distance == 0
+                    || (motion == IndicatorMotion::Brief && distance > 1)
                     || (distance > 2 && count > 4)
                     || !last.pill.fits(extent)
                 {
                     return None;
                 }
                 let from = self
-                    .sample(now)
+                    .sample(now, motion)
                     .unwrap_or_else(|| Sample::still(last.pill.span()))
                     .redirected(pill.span());
+                // A rapid second step can start more than a slot away even
+                // when the last two clicks were on adjacent items.
+                if motion == IndicatorMotion::Brief
+                    && (from.position.left - pill.left).abs() > (last.pill.left - pill.left).abs()
+                {
+                    return None;
+                }
                 (from != Sample::still(pill.span())).then_some((now, from))
             });
         }
         self.target = Some(next);
-        let result = self.sample(now);
+        let result = self.sample(now, motion);
         if result.is_none() {
             self.travel = None;
         }
@@ -561,14 +584,15 @@ impl ChromeMotion {
         if !prefs.folders {
             self.folder = None;
         }
-        if self.prefs.tabs != prefs.tabs {
+        let mode_changed = self.prefs.e_ink != prefs.e_ink;
+        if mode_changed || self.prefs.tabs != prefs.tabs {
             self.window_edits = Default::default();
             self.window.selection = Selection::default();
             for strip in self.panes.values_mut() {
                 strip.selection = Selection::default();
             }
         }
-        if self.prefs.tools != prefs.tools {
+        if mode_changed || self.prefs.tools != prefs.tools {
             self.tools = Selection::default();
         }
         self.prefs = prefs;
@@ -1016,6 +1040,91 @@ mod tests {
             width: 180,
             step: 189,
             viewport: 747,
+        }
+    }
+
+    #[test]
+    fn e_ink_moves_only_adjacent_indicators_without_overshoot() {
+        let prefs = MotionPreferences {
+            e_ink: true,
+            ..Default::default()
+        };
+        assert!(!prefs.animate_tab_layout());
+        assert_eq!(prefs.indicator(false), IndicatorMotion::Off);
+        let style = prefs.indicator(true);
+        let start = Instant::now();
+        let mut row = TabStrip::default();
+        assert!(row.movement(start, tab_strip(0), 0., style).is_none());
+        let mut last = 0.;
+        for ms in 0..96 {
+            let now = start + Duration::from_millis(ms);
+            let pill = row.movement(now, tab_strip(1), 0., style).unwrap();
+            assert!((last..=189.).contains(&pill.left));
+            assert_eq!(pill.width, 180.);
+            if ms == 48 {
+                assert!((94.0..=95.0).contains(&pill.left));
+            }
+            last = pill.left;
+        }
+        let end = start + E_INK_SLIDE;
+        assert!(row.movement(end, tab_strip(1), 0., style).is_none());
+        assert!(row.movement(end, tab_strip(3), 0., style).is_none());
+        assert!(row.movement(end, tab_strip(2), 0., style).is_some());
+        assert!(row
+            .movement(end + E_INK_SLIDE / 3, tab_strip(1), 0., style)
+            .is_none());
+        assert!(row.selection.travel.is_none());
+    }
+
+    #[test]
+    fn changing_e_ink_mode_stops_existing_springs_and_short_slides() {
+        let mut motion = ChromeMotion::default();
+        let start = motion.now;
+        for e_ink in [true, false] {
+            let style = motion.prefs.indicator(true);
+            for index in [0, 1] {
+                motion.window.movement(start, tab_strip(index), 0., style);
+                motion.tools.move_to(
+                    start,
+                    style,
+                    index,
+                    2,
+                    80,
+                    Pill {
+                        left: index as f32 * 40.,
+                        width: 40.,
+                    },
+                );
+            }
+            assert!(motion.window.selection.travel.is_some());
+            assert!(motion.tools.travel.is_some());
+            if !e_ink {
+                let mid = start + E_INK_SLIDE / 2;
+                let target = Pill {
+                    left: 40.,
+                    width: 40.,
+                };
+                let pill = motion.tools.move_to(mid, style, 1, 2, 80, target).unwrap();
+                assert_eq!(pill.left, 20.);
+                assert_eq!(pill.width, 40.);
+                let reverse = Pill {
+                    left: 0.,
+                    width: 40.,
+                };
+                assert_eq!(
+                    motion.tools.move_to(mid, style, 0, 2, 80, reverse),
+                    Some(pill)
+                );
+            }
+            motion.configure(
+                MotionPreferences {
+                    e_ink,
+                    ..motion.prefs
+                },
+                true,
+            );
+            assert!(motion.window.selection.travel.is_none());
+            assert!(motion.tools.travel.is_none());
         }
     }
 

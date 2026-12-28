@@ -73,6 +73,7 @@ mod search;
 mod sections;
 mod session_import;
 use catalog::{Group, Setting};
+use motion_options::MotionEffect;
 use help::Hint;
 pub(crate) use import::EDITORS_SOURCE;
 use import::{ImportButton, ImportSource, ImportStep};
@@ -1006,6 +1007,7 @@ enum SettingsSection {
     Appearance,
     TabIcons,
     Sidebar,
+    Motion,
     Terminal,
     Workspaces,
     Agents,
@@ -1038,6 +1040,7 @@ const BASE_SECTIONS: &[SettingsSection] = &[
     SettingsSection::Appearance,
     SettingsSection::TabIcons,
     SettingsSection::Sidebar,
+    SettingsSection::Motion,
     SettingsSection::Terminal,
     SettingsSection::Workspaces,
     SettingsSection::Agents,
@@ -1119,6 +1122,7 @@ fn initial_section() -> SettingsSection {
         "accessibility" => SettingsSection::Accessibility,
         "tabicons" | "tab-icons" | "tab_icons" => SettingsSection::TabIcons,
         "sidebar" => SettingsSection::Sidebar,
+        "motion" => SettingsSection::Motion,
         "terminal" => SettingsSection::Terminal,
         "workspaces" => SettingsSection::Workspaces,
         "agents" => SettingsSection::Agents,
@@ -1158,6 +1162,7 @@ impl SettingsSection {
             Self::Accessibility => crate::i18n::tr("settings-section-accessibility"),
             Self::TabIcons => crate::i18n::tr("settings-section-tab-icons"),
             Self::Sidebar => crate::i18n::tr("settings-section-sidebar"),
+            Self::Motion => crate::i18n::tr("settings-section-motion"),
             Self::Terminal => crate::i18n::tr("settings-section-terminal"),
             Self::Workspaces => crate::i18n::tr("settings-section-workspaces"),
             Self::Agents => crate::i18n::tr("settings-section-agents"),
@@ -1185,6 +1190,7 @@ impl SettingsSection {
             Self::Accessibility => SettingsIcon::Accessibility,
             Self::TabIcons => SettingsIcon::TabIcons,
             Self::Sidebar => SettingsIcon::Sidebar,
+            Self::Motion => SettingsIcon::Motion,
             Self::Terminal => SettingsIcon::Terminal,
             Self::Workspaces => SettingsIcon::Workspaces,
             Self::Agents => SettingsIcon::Agents,
@@ -1214,6 +1220,7 @@ impl SettingsSection {
             Self::Accessibility => TileColor::Blue,
             Self::TabIcons => TileColor::Pink,
             Self::Sidebar => TileColor::Blue,
+            Self::Motion => TileColor::Indigo,
             Self::Terminal => TileColor::Slate,
             Self::Workspaces => TileColor::Yellow,
             Self::Agents => TileColor::Orange,
@@ -1305,6 +1312,15 @@ impl SettingsSection {
                 "Agent",
             ],
             Self::Accessibility => &["Accessibility", "Button Shapes", "Buttons", "Hover"],
+            Self::Motion => &[
+                "Motion",
+                "Animations",
+                "Transitions",
+                "Spring",
+                "动效",
+                "动画",
+                "回弹",
+            ],
             Self::Appearance => &[
                 "Theme Mode",
                 "Color Mode",
@@ -2490,6 +2506,7 @@ enum SettingsAction {
     ToggleOverlayScrollbar,
     ToggleButtonShapes,
     ToggleMainWindowGlass,
+    ToggleMotionEffect(MotionEffect),
     ToggleSplitAnimation,
     SetBottomQuoteMode(NativeBottomQuoteMode),
     DecreaseBottomQuoteFontSize,
@@ -6797,6 +6814,10 @@ impl SettingsWindow {
     /// window picked arrives this way and the cache would otherwise be stale
     /// until the next appearance event.
     fn set_native_settings(&mut self, settings: ThinkTermNativeSettings) {
+        if self.native_settings.motion.e_ink != settings.motion.e_ink {
+            // Preserve the current query, scope and scroll position.
+            self.ui.row_search.sync_motion_mode(settings.motion.e_ink);
+        }
         let fallback_changed = self
             .native_settings
             .terminal
@@ -7173,6 +7194,9 @@ impl SettingsWindow {
     }
 
     fn perform_action(&mut self, action: SettingsAction, window: &Window) {
+        if action.paused_by_e_ink(self.native_settings.motion) {
+            return;
+        }
         if action != SettingsAction::StopSessionServer {
             self.ui.confirm_stop_server = false;
         }
@@ -7875,6 +7899,9 @@ impl SettingsWindow {
                     crate::i18n::tr("settings-status-quote-disabled")
                 };
                 self.save_and_apply_bottom_quote_settings(Setting::ShowQuote, status);
+            }
+            SettingsAction::ToggleMotionEffect(effect) => {
+                self.toggle_motion_effect(effect);
             }
             SettingsAction::ToggleMainWindowGlass => {
                 let on = !self.native_settings.appearance.main_window_liquid_glass.0;
@@ -9859,6 +9886,7 @@ impl SettingsWindow {
                 | SettingsSection::Terminal
                 | SettingsSection::Workspaces
                 | SettingsSection::Accessibility
+                | SettingsSection::Motion
                 | SettingsSection::CommandPalette
                 | SettingsSection::Developer => {
                     self.paint_preferences_page(layers, x, max_width)?
@@ -16148,8 +16176,11 @@ impl SettingsWindow {
         let control_y = y + ((band_height - control_height) / 2.0).max(0.0);
         let text_width = (control_x - x - self.ui_px(24.0)).max(0.0);
         let control_rect = rect(control_x, control_y, control_width, control_height);
-        self.ui_context
-            .push(control_rect, WidgetKind::Button, action);
+        let paused = action.paused_by_e_ink(self.native_settings.motion);
+        if !paused {
+            self.ui_context
+                .push(control_rect, WidgetKind::Button, action);
+        }
 
         let label_y = self.control_text_y(control_y, control_height);
         let extra = self.paint_wrapped_label(
@@ -16159,7 +16190,11 @@ impl SettingsWindow {
             text_width,
             label,
             hint_key,
-            self.palette().text,
+            if paused {
+                self.palette().muted_text
+            } else {
+                self.palette().text
+            },
         )?;
 
         self.paint_switch(

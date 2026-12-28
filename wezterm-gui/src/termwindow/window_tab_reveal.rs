@@ -584,7 +584,7 @@ impl TermWindow {
     /// From the frame loop, so a resting pointer still brings it down at
     /// dwell expiry and a departed one still sends it back at grace expiry.
     pub(crate) fn advance_window_tab_reveal(&mut self, now: Instant) {
-        let animated = self.chrome_motion_enabled();
+        let animated = self.chrome_motion_enabled() && !self.chrome_motion.prefs.e_ink;
         self.window_tab_reveal.hover.set_animated(animated);
         let input = self.window_tab_hover_input();
         let frame = self.window_tab_reveal.hover.step(input, now);

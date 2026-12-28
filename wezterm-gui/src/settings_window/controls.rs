@@ -389,8 +389,9 @@ impl SettingsWindow {
         action: SettingsAction,
     ) -> anyhow::Result<()> {
         use crate::ui::widgets::toggle_track_color;
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
+        let paused = action.paused_by_e_ink(self.native_settings.motion);
+        let hovered = !paused && self.ui.interaction.hovered == Some(action);
+        let pressed = !paused && self.ui.interaction.pressed == Some(action);
         let width = self.ui_px(SWITCH_WIDTH);
         let height = self.ui_px(SWITCH_HEIGHT);
         let inset = self.ui_px(SWITCH_KNOB_INSET);
@@ -402,6 +403,7 @@ impl SettingsWindow {
             toggle_track_color(palette, true, hovered, pressed),
             t,
         );
+        let track = if paused { track.mul_alpha(0.40) } else { track };
         self.draw_rounded_rect(layers, 0, x, y, width, height, track, height / 2.0)?;
         let edges = Span::new(x + inset + thumb.left, x + inset + thumb.right);
         self.paint_thumb(
