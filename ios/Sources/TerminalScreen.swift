@@ -85,14 +85,25 @@ struct TerminalScreen: View {
     /// The split of the tab on show is up as a map (`PaneMap`).
     @State private var showPanes = false
     /// A column beside the terminal when wide, a pull from its edge otherwise.
+    /// With its files on show either stays as the screen turns, what is open
+    /// or on its way with it: `turned`, a column that did, not put there to
+    /// be there every time.
     @State private var rightDrawer = false
+    @State private var turned = false
     private var showRight: Bool {
-        get { wide ? agentsPinned : rightDrawer }
+        get { wide ? agentsPinned || turned : rightDrawer }
         nonmutating set {
-            if wide { agentsPinned = newValue } else { rightDrawer = newValue }
+            if wide { (agentsPinned, turned) = (newValue, false) } else { rightDrawer = newValue }
         }
     }
     @State private var rightMotion = CoverMotion()
+    /// The motion of a column, which rests: with none for it, turning the
+    /// screen would make all that is in the panel anew.
+    private static let atRest: CoverMotion = {
+        let motion = CoverMotion()
+        motion.reset(open: true, chat: false)
+        return motion
+    }()
     /// Where the live card's picture is while the terminal is on its way
     /// into it; every card's is in `moves`.
     @State private var landingThumb: CGRect?
@@ -142,7 +153,8 @@ struct TerminalScreen: View {
             // once; the state follows a pass later, for the buttons.
             let wide = geo.size.width >= Self.wideWidth
             let both = geo.size.width >= CGFloat(sidebarWidth + 1 + agentsWidth) + Self.minimumTerminalWidth
-            let rightColumn = wide && agentsPinned
+            let stays = wide == self.wide ? turned : model.files.shown
+            let rightColumn = wide && (agentsPinned || stays)
             let leftColumn = wide && sidebarPinned && (!rightColumn || both)
             // Constrain the displayed widths, keeping the user's sizes for a wider window.
             let available = geo.size.width - Self.minimumTerminalWidth - (leftColumn ? 1 : 0)
@@ -157,7 +169,7 @@ struct TerminalScreen: View {
             let pull = fromChat ? chatPull : drawerPull
             let pulling = cover ? coverVisible : pull > 0
             let pulled = !cover && (drawerOpen || pull > 0)
-            let rightVisible = rightColumn || (!wide && (rightDrawer || rightMotion.phase != .closed))
+            let rightVisible = rightColumn || (!wide && (rightDrawer || stays || rightMotion.phase != .closed))
             let rightWidth: CGFloat? = wide ? agentsSize
                 : UIDevice.current.userInterfaceIdiom == .pad ? min(Self.rightColumnWidth, drawerWidth) : nil
             let rightEdge = geo.frame(in: .global).maxX
@@ -271,7 +283,7 @@ struct TerminalScreen: View {
                         RightPanel(model: model, onHost: switchHost, fullScreen: rightWidth == nil, docked: wide, selection: .init(model)) {
                             showRight = false
                         }
-                            .environment(\.coverMotion, wide ? nil : rightMotion)
+                            .environment(\.coverMotion, wide ? Self.atRest : rightMotion)
                             .frame(width: rightWidth)
                             .allowsHitTesting(showRight && (wide || rightMotion.phase == .open))
                     }
@@ -392,7 +404,7 @@ struct TerminalScreen: View {
             }
             .onChange(of: wide) { _, wide in
                 self.wide = wide
-                rightDrawer = false
+                (turned, rightDrawer) = (wide && model.files.shown, !wide && model.files.shown)
                 chatPull = 0
                 rightMotion.reset(open: !wide && showRight, chat: fromChat && rightWidth == nil)
                 if showRight && !wide { dropKeyboard() }

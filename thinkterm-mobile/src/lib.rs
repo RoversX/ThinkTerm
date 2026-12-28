@@ -31,6 +31,7 @@ mod qr;
 mod quic;
 mod repos;
 mod security_key;
+mod sftp;
 mod ssh;
 mod tailnet;
 
@@ -869,12 +870,20 @@ impl Core {
     /// be any size; it must stay where it is until the upload is done.
     /// Returns at once.
     pub fn upload_file(&self, id: u64, name: String, path: String) {
-        self.start_upload(id, name, path, false);
+        self.start_upload(id, &path.clone(), core::Cmd::Upload { id, name, path, draft: false });
     }
 
     /// Pre-upload an attachment while the user composes a message.
     pub fn upload_chat_file(&self, id: u64, name: String, path: String) {
-        self.start_upload(id, name, path, true);
+        self.start_upload(id, &path.clone(), core::Cmd::Upload { id, name, path, draft: true });
+    }
+
+    /// As `upload_file`, into `folder` of the host's, one the files page
+    /// shows (`path` of its `list`), which must be there still: another name
+    /// where that one is taken, as there. Its path is pasted nowhere. Why it
+    /// did not go is `missing` or `denied` where the folder is the reason.
+    pub fn upload_file_to(&self, id: u64, name: String, path: String, folder: String) {
+        self.start_upload(id, &path.clone(), core::Cmd::UploadTo { id, name, path, folder });
     }
 
     /// Discard only an explicitly removed, definitely unsent attachment.
@@ -933,6 +942,46 @@ impl Core {
     /// "monitor_processes" (`monitor::Processes`); or it is not.
     pub fn monitor_processes(&self, on: bool, query: String) {
         let _ = self.tx.send(core::Cmd::MonitorProcesses { on, query });
+    }
+
+    /// The files page is on show: what is in the folder it was in -- or,
+    /// where the terminal has gone to another folder since, in that one; or
+    /// in the login's home, where neither can be listed. Like every ask of
+    /// this page it is given a number, `request`, the app's own, and what
+    /// comes of it is published as "files" under that: `{"request"}` with
+    /// `list` (`ssh::files::Folder`); with `file` (`ChatView`'s) and, for a
+    /// picture, `saved`, where its own file is on this device; with `saved`
+    /// alone; with `here` and `size`, how much of a file is here, more of it
+    /// on its way; or with `error`: `missing`, `denied`, `off` (the host has
+    /// no SFTP), `lost` (its connection), `full` (this device), `failed`.
+    /// The page only looks: nothing on the host is changed.
+    pub fn files_open(&self, request: u32) {
+        let _ = self.tx.send(core::Cmd::FilesOpen(request));
+    }
+
+    /// What is in the folder `path` of the host's; "~" is the login's home,
+    /// and none the terminal's folder.
+    pub fn files_list(&self, request: u32, path: String) {
+        let _ = self.tx.send(core::Cmd::FilesList { request, path });
+    }
+
+    /// What is in the file at `path`; what is in it, should it be a link to
+    /// a folder. A picture's file goes into `into`, a folder of this
+    /// device's that the app makes for it and takes away again.
+    pub fn files_read(&self, request: u32, path: String, into: String) {
+        let _ = self.tx.send(core::Cmd::Files(ssh::files::Ask::Read { request, path, into }));
+    }
+
+    /// A copy of the file at `path`, of any size, into `into`, as
+    /// `files_read` has it. One that does not come whole leaves nothing.
+    pub fn files_download(&self, request: u32, path: String, into: String) {
+        let _ = self.tx.send(core::Cmd::Files(ssh::files::Ask::Download { request, path, into }));
+    }
+
+    /// `request` is not wanted any more: nothing more is said of it, and
+    /// what came of a file goes.
+    pub fn files_cancel(&self, request: u32) {
+        let _ = self.tx.send(core::Cmd::Files(ssh::files::Ask::Cancel(request)));
     }
 
     /// The host's key, pinned as `connect`'s `known_host`, was forgotten:
@@ -1114,8 +1163,8 @@ impl Core {
         let _ = self.tx.send(core::Cmd::ChatAction(binding, core::ChatCmd::Send { text, attachments }));
     }
 
-    /// The matching chat_submission event releases the draft once Codex's
-    /// local queue or Soul's host accepts it. A missing binding is valid
+    /// The matching chat_submission event releases the draft once the local
+    /// queue or Soul's host accepts it. A missing binding is valid
     /// only while the same subscription is still discovering its thread.
     pub fn chat_submit(
         &self,
@@ -1480,12 +1529,12 @@ impl Core {
 }
 
 impl Core {
-    fn start_upload(&self, id: u64, name: String, path: String, draft: bool) {
-        let total = std::fs::metadata(&path).map(|file| file.len()).unwrap_or(0);
+    fn start_upload(&self, id: u64, path: &str, upload: core::Cmd) {
+        let total = std::fs::metadata(path).map(|file| file.len()).unwrap_or(0);
         if let Ok(mut published) = self.published.lock() {
             published.uploads.insert(id, UploadStatus { total, ..Default::default() });
         }
-        if self.tx.send(core::Cmd::Upload { id, name, path, draft }).is_err() {
+        if self.tx.send(upload).is_err() {
             if let Ok(mut published) = self.published.lock() {
                 published.uploads.remove(&id);
             }

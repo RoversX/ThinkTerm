@@ -101,7 +101,7 @@ struct KeyBar: View {
         .onChange(of: photos) { _, picked in
             guard !picked.isEmpty else { return }
             photos = []
-            for item in picked { send(item) }
+            for item in picked { Self.send(item, to: model) }
         }
         .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
@@ -178,30 +178,27 @@ struct KeyBar: View {
     }
 
     /// Begun as it is chosen: its path goes into the pane focused now,
-    /// however long the photo takes to load.
-    private func send(_ item: PhotosPickerItem) {
+    /// however long the photo takes to load. `into` a folder of the host's,
+    /// on the files page.
+    static func send(_ item: PhotosPickerItem, to model: TerminalModel, into folder: String? = nil) {
         let begun = model.beginUpload()
         Task {
             guard let data = try? await item.loadTransferable(type: Data.self) else {
-                await MainActor.run {
-                    model.cancelUpload(begun)
-                    model.note(tr("upload.unread", tr("attach.photo")))
-                }
+                await MainActor.run { model.uploadUnread(begun, name: tr("attach.photo"), into: folder) }
                 return
             }
             let named = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-            let name = Self.stamped("Photo", Self.pictureExtension(data, else: named))
-            await MainActor.run { upload(name: name, data: data, begun: begun) }
+            let name = stamped("Photo", pictureExtension(data, else: named))
+            await MainActor.run {
+                model.upload(name: name, data: data, begun: begun, into: folder)
+                KeyCaps.tap()
+            }
         }
     }
 
     private func pasteImage() {
         guard let data = UIPasteboard.general.image?.pngData() else { return }
-        upload(name: Self.stamped("Pasted", "png"), data: data)
-    }
-
-    private func upload(name: String, data: Data, begun: UInt64? = nil) {
-        model.upload(name: name, data: data, begun: begun)
+        model.upload(name: Self.stamped("Pasted", "png"), data: data)
         KeyCaps.tap()
     }
 

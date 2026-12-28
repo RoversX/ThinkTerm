@@ -347,12 +347,32 @@ impl SshLink {
     /// `id`. The dial it went on, whose end is its end too; none when
     /// there is no connection to send it on.
     pub fn upload(&self, id: u64, name: String, path: String, draft: bool) -> Option<u64> {
-        let out = self.0.out.borrow();
-        let out = out.as_ref().filter(|_| self.0.open.get())?;
-        out.send(Out::Upload { id, name, path, draft }).ok()?;
+        self.start_upload(Out::Upload { id, name, path, draft })
+    }
+
+    /// The same into `folder` of the host's rather than its uploads folder.
+    pub fn upload_to(&self, id: u64, name: String, path: String, folder: String) -> Option<u64> {
+        self.start_upload(Out::UploadTo { id, name, path, folder })
+    }
+
+    fn start_upload(&self, upload: Out) -> Option<u64> {
+        let dial = self.send_beside(upload)?;
         if self.0.quic.borrow().is_none() {
             self.0.uploading.set(self.0.uploading.get() + 1);
         }
+        Some(dial)
+    }
+
+    /// Ask for the files page, on a channel beside the protocol's; what
+    /// comes of it is `Net::Files`, under the ask's own number. The dial it
+    /// went on, whose end is its end too; none when there is no connection
+    /// to ask on.
+    pub fn ask_files(&self, ask: ssh::files::Ask) -> Option<u64> {
+        self.send_beside(Out::Files(ask))
+    }
+
+    fn send_beside(&self, out: Out) -> Option<u64> {
+        self.0.out.borrow().as_ref().filter(|_| self.0.open.get())?.send(out).ok()?;
         Some(self.0.dial.get())
     }
 

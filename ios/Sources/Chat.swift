@@ -333,6 +333,24 @@ struct ChatShownFile {
     var note: String?
 }
 
+extension ChatShownFile: Decodable {
+    private enum Key: String, CodingKey { case path, name, size, kind, lines, blocks, picture, note }
+
+    /// As the core tells it ("chat_file", "files"): read off the main thread,
+    /// as its picture is decoded here.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        path = try c.decode(String.self, forKey: .path)
+        name = try c.decode(String.self, forKey: .name)
+        size = try c.decode(String.self, forKey: .size)
+        kind = try c.decode(String.self, forKey: .kind)
+        lines = try c.decodeIfPresent([[ChatCodeRun]].self, forKey: .lines) ?? []
+        blocks = try c.decodeIfPresent([MdBlock].self, forKey: .blocks) ?? []
+        image = try c.decodeIfPresent(String.self, forKey: .picture).flatMap { Data(base64Encoded: $0) }.flatMap { UIImage(data: $0) }
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+    }
+}
+
 /// A run of code in one colour; `k` what it is ("keyword", "string",
 /// "comment" ...), none for plain.
 struct ChatCodeRun: Decodable, Hashable {
@@ -829,7 +847,12 @@ struct ChatPage: View {
             .performancePage(.media)
         }
         .sheet(item: $feed.fileOpen) { open in
-            FileSheet(path: open.path, feed: feed).performancePage(.files)
+            FileSheet(
+                path: open.path,
+                file: feed.shown[open.path],
+                refused: feed.shownLate.contains(open.path) ? tr("chat.file.failed") : nil
+            )
+            .performancePage(.files)
         }
         .sheet(isPresented: $showSubtasks) {
             if let pane = chat?.pane {
@@ -3893,7 +3916,7 @@ private struct PictureView: View {
                             .containerRelativeFrame([.horizontal, .vertical])
                             .id(i)
                             .onAppear {
-                                if owns[i] == nil, let local = pages[i].local { owns[i] = chatPicture(thumb: nil, local: local, side: 2048) }
+                                if owns[i] == nil, pages[i].sharp == nil, let local = pages[i].local { owns[i] = chatPicture(thumb: nil, local: local, side: 2048) }
                             }
                     }
                 }
@@ -4074,31 +4097,42 @@ private struct ToolPictures: View {
     }
 }
 
-/// A file the chat named, risen from the bottom: its name, size and place
-/// over it, then what it holds -- code coloured, Markdown laid out, a
-/// picture (a tap shows it big) -- or why not. What came of it before
-/// shows while it is asked for again.
-private struct FileSheet: View {
+/// A file the chat named, or one of the files page's, risen from the bottom:
+/// its name, size and place over it, then what it holds -- code coloured,
+/// Markdown laid out, a picture (a tap shows it big) -- or why not
+/// (`refused`, while there is no `file`). What came of it before shows while
+/// it is asked for again.
+struct FileSheet: View {
     let path: String
-    @ObservedObject var feed: TerminalModel.ChatFeed
+    let file: ChatShownFile?
+    let refused: String?
+    /// How much of it is here, where that is known.
+    var progress: Double?
+    /// The file itself, on this device, which a picture shown big is shared
+    /// as; and that it is shown so.
+    var original: URL?
+    var onBig: (() -> Void)?
+    /// What can be done with it, under it.
+    var foot: AnyView?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var big = false
 
     var body: some View {
-        let file = feed.shown[path]
         NavigationStack {
             Group {
-                if let file {
+                if let file, let foot {
+                    shown(file).glassBar(edge: .bottom, spacing: 0, fading: Color(uiColor: .systemBackground)) { foot }
+                } else if let file {
                     shown(file)
-                } else if feed.shownLate.contains(path) {
-                    waiting(tr("chat.file.failed"), busy: false)
+                } else if let refused {
+                    waiting(refused, busy: false)
                 } else {
-                    waiting(tr("chat.file.loading"), busy: true)
+                    waiting(tr("chat.file.loading") + (progress.map { " \(Int($0 * 100))%" } ?? ""), busy: true)
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                Text([file.flatMap { $0.kind == "none" ? nil : $0.size }, path].compactMap { $0 }.joined(separator: " · "))
+                Text([file.flatMap { $0.kind == "none" ? nil : $0.size }, legible(path)].compactMap { $0 }.joined(separator: " · "))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -4108,7 +4142,7 @@ private struct FileSheet: View {
                     .frame(maxWidth: .infinity)
             }
             // One of a Windows computer's may have no slash.
-            .navigationTitle(file?.name ?? path.split(separator: path.contains("/") ? "/" : "\\").last.map(String.init) ?? path)
+            .navigationTitle(legible(file?.name ?? path.split(separator: path.contains("/") ? "/" : "\\").last.map(String.init) ?? path))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -4124,7 +4158,7 @@ private struct FileSheet: View {
         .presentationDragIndicator(.visible)
         .fullScreenCover(isPresented: $big) {
             if let file, let image = file.image {
-                PictureView(pages: [PicturePage(file: ChatSent(name: file.name, image: true, picture: nil, path: path), thumb: nil, local: nil, sharp: image)]) { big = false }
+                PictureView(pages: [PicturePage(file: ChatSent(name: file.name, image: true, picture: nil, path: path), thumb: nil, local: original, sharp: image)]) { big = false }
             }
         }
     }
@@ -4139,7 +4173,10 @@ private struct FileSheet: View {
                     .scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .padding(16)
-                    .onTapGesture { big = true }
+                    .onTapGesture {
+                        onBig?()
+                        big = true
+                    }
                     .accessibilityAddTraits(.isButton)
             }
         case "markdown":

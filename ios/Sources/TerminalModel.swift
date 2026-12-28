@@ -118,6 +118,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         let name: String
         /// The app's own copy, read as it is sent and removed after.
         let file: URL
+        /// The folder of the host's it goes into, one the files page showed;
+        /// none for the one that takes the rest, their paths pasted.
+        var into: String?
         var sent: UInt64 = 0
         var total: UInt64 = 0
         /// Where it is on the host, once it is.
@@ -511,6 +514,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         uploadTimer = nil
         chatFilesTimer?.invalidate()
         chatFilesTimer = nil
+        files.leave()
         for upload in uploads where upload.ended == nil {
             try? FileManager.default.removeItem(at: upload.file.deletingLastPathComponent())
         }
@@ -560,7 +564,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             || credentialsChanged
         let lost = reconnecting && !autoReconnect
         let redial = changed ? ((isConnected && !lost) || connectOnSave) : (connectOnSave && connectionDown)
-        if changed { disconnect() }
+        if changed {
+            files.hostChanged()
+            disconnect()
+        }
         host = saved
         if redial { connect() }
     }
@@ -695,12 +702,14 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// the next dial -- the core's own redial of this one too -- asks for
     /// the key the host has now.
     func forgetHostKey() {
+        files.hostChanged()
         host?.knownHost = nil
         core.forgetHostKey()
     }
 
     /// As `forgetHostKey`, for the jump host this one is reached through.
     func forgetJumpHostKey() {
+        files.hostChanged()
         requestedJump?.knownHost = nil
         core.forgetJumpHostKey()
     }
@@ -725,6 +734,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     func applyJumpHostEdit() {
         let lost = reconnecting && !autoReconnect
         let redial = isConnected && !lost
+        files.hostChanged()
         disconnect()
         if redial { connect() }
     }
@@ -1006,19 +1016,33 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     // MARK: uploads
 
+    /// The files face of the right side panel.
+    private(set) lazy var files = HostFiles(core: core) { [weak self] folder in
+        self?.uploads.contains { $0.into == folder && $0.ended == nil } == true
+    }
+
     /// Leave a picture in hand (a photo, the clipboard's) in the host's
     /// uploads folder and put its path on the focused pane's command
     /// line, as the desktop does with a file dropped on a remote terminal.
     /// `begun` is the upload as it was chosen (`beginUpload`), for one that
-    /// took a while to load; none, begun now.
-    func upload(name: String, data: Data, begun: UInt64? = nil) {
+    /// took a while to load; none, begun now. Given a folder of the host's
+    /// (`into`), it is left there and pasted nowhere.
+    func upload(name: String, data: Data, begun: UInt64? = nil, into folder: String? = nil) {
         guard !isShutDown else { return }
         let id = begun ?? beginUpload()
         guard let file = Self.uploadFile(named: name), (try? data.write(to: file)) != nil else {
-            core.cancelUpload(id: id)
-            return note(tr("upload.unread", name))
+            return uploadUnread(id, name: name, into: folder)
         }
-        startUpload(id: id, name: name, file: file)
+        startUpload(id: id, name: name, file: file, into: folder)
+    }
+
+    /// An upload whose file could not be read is off. The files page covers
+    /// where a note shows: there it is said where the upload would be.
+    func uploadUnread(_ id: UInt64, name: String, into folder: String?) {
+        core.cancelUpload(id: id)
+        guard let folder else { return note(tr("upload.unread", name)) }
+        let none = Self.uploadsFolder.appendingPathComponent(UUID().uuidString).appendingPathComponent(name)
+        show(Upload(id: id, name: name, file: none, into: folder, error: tr("chat.file.failed"), ended: Date()))
     }
 
     /// An upload begun as its file is chosen: its path goes into the pane
@@ -1032,13 +1056,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// its own pace. Off the main thread, as a large file takes a while;
     /// and as a coordinated read, which has one in iCloud and not on the
     /// phone yet fetched first.
-    func upload(copying url: URL) {
+    func upload(copying url: URL, into folder: String? = nil) {
         guard !isShutDown else { return }
         let name = url.lastPathComponent
         let id = beginUpload()
         guard let file = Self.uploadFile(named: name) else {
-            core.cancelUpload(id: id)
-            return note(tr("upload.unread", name))
+            return uploadUnread(id, name: name, into: folder)
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var copied = false
@@ -1053,13 +1076,10 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async {
                 guard let self, !self.isShutDown, copied else {
                     try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
-                    if let self, !self.isShutDown {
-                        self.core.cancelUpload(id: id)
-                        self.note(tr("upload.unread", name))
-                    }
+                    if let self, !self.isShutDown { self.uploadUnread(id, name: name, into: folder) }
                     return
                 }
-                self.startUpload(id: id, name: name, file: file)
+                self.startUpload(id: id, name: name, file: file, into: folder)
             }
         }
     }
@@ -1089,9 +1109,17 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         return folder.appendingPathComponent(name.isEmpty ? "file" : name)
     }
 
-    private func startUpload(id: UInt64, name: String, file: URL) {
-        core.uploadFile(id: id, name: name, path: file.path)
-        uploads.append(Upload(id: id, name: name, file: file))
+    private func startUpload(id: UInt64, name: String, file: URL, into folder: String?) {
+        if let folder {
+            core.uploadFileTo(id: id, name: name, path: file.path, folder: folder)
+        } else {
+            core.uploadFile(id: id, name: name, path: file.path)
+        }
+        show(Upload(id: id, name: name, file: file, into: folder))
+    }
+
+    private func show(_ upload: Upload) {
+        uploads.append(upload)
         guard uploadTimer == nil else { return }
         uploadTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.pollUploads() }
     }
@@ -1112,7 +1140,9 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             try? FileManager.default.removeItem(at: uploads[index].file.deletingLastPathComponent())
             if status.error.isEmpty {
                 uploads[index].path = status.path
-                if status.paste.isEmpty {
+                if let folder = uploads[index].into {
+                    files.landed(folder)
+                } else if status.paste.isEmpty {
                     // The file is there all the same.
                     core.uploadUnpasted(id: uploads[index].id)
                     note(tr("upload.untyped", status.path))
@@ -1123,7 +1153,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
                     core.pasteUpload(id: uploads[index].id, text: status.paste)
                 }
             } else {
-                uploads[index].error = status.error
+                uploads[index].error = uploads[index].into == nil ? status.error : whyNotThere(status.error)
             }
             onUploadEnded?(uploads[index])
         }
@@ -1252,35 +1282,18 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         case "chat_file":
             // Read, and its picture decoded, here, off the main thread.
             struct Shown: Decodable {
-                struct File: Decodable {
-                    let path: String
-                    let name: String
-                    let size: String
-                    let kind: String
-                    let lines: [[ChatCodeRun]]?
-                    let blocks: [MdBlock]?
-                    let picture: String?
-                    let note: String?
-                }
                 let pane: Int
                 let binding: String?
-                let file: File
+                let file: ChatShownFile
             }
             guard let shown = ViewJSON.decode(Shown.self, value) else { return }
-            let f = shown.file
-            let file = ChatShownFile(
-                path: f.path,
-                name: f.name,
-                size: f.size,
-                kind: f.kind,
-                lines: f.lines ?? [],
-                blocks: f.blocks ?? [],
-                image: f.picture.flatMap { Data(base64Encoded: $0) }.flatMap { UIImage(data: $0) },
-                note: f.note
-            )
             DispatchQueue.main.async {
-                if self.chatWith?.pane == shown.pane, self.chatFeed.chat?.binding == shown.binding { self.keepShown(file) }
+                if self.chatWith?.pane == shown.pane, self.chatFeed.chat?.binding == shown.binding { self.keepShown(shown.file) }
             }
+        case "files":
+            // Read here too; the page alone watches it.
+            guard let said = FilesSaid.read(value) else { return }
+            DispatchQueue.main.async { self.files.take(said) }
         case "draft_cleanup_failed":
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -2672,8 +2685,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     fileprivate func coreHostKeyRequired(_ requestID: String, _ fingerprint: String, _ jump: Bool, _ address: String) {
         DispatchQueue.main.async {
+            // The old connection stayed usable after its key was forgotten.
+            // Drop any folder or picker opened since, even if another session pinned the key.
             if jump {
                 guard let through = self.currentJump(requestID) else { return }
+                self.files.hostChanged()
                 // Its key was pinned since this dial, in another session --
                 // its own, or one through it: dialled again with it, rather
                 // than asked about twice or left unasked.
@@ -2691,6 +2707,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             if let host = self.host {
                 guard host.hostname == endpoint.hostname, host.port == endpoint.port,
                       host.knownHost == nil else { return }
+                self.files.hostChanged()
                 // Pinned since this dial, in a session reached through this
                 // host: dialled again with it.
                 if let pinned = self.store?.hosts.first(where: { $0.id == host.id })?.knownHost {

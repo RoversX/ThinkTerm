@@ -3047,6 +3047,11 @@ impl<P: Platform, L: Link> App<P, L> {
         self.inner.borrow().focused_pane
     }
 
+    /// The folder the terminal in focus is in, on the server's machine.
+    pub fn focused_folder(&self) -> Option<String> {
+        Self::focused_cwd(&self.inner.borrow())
+    }
+
     /// The running server attached to now (`Lease::server_id`): another
     /// one after a reconnect to a server that started anew.
     pub fn server_id(&self) -> Option<String> {

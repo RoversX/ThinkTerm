@@ -651,7 +651,7 @@ private class KeyOut(val pem: String, val passphrase: String?, val facts: KeyExp
 /// The picked file, opened to be written from its start. A file the picker
 /// hands back to be replaced keeps its old end past what "w" writes; "wt"
 /// empties it first. A provider that knows only "w" gets "w".
-private fun openEmptied(resolver: ContentResolver, uri: Uri) =
+internal fun openEmptied(resolver: ContentResolver, uri: Uri) =
     try {
         resolver.openOutputStream(uri, "wt")
     } catch (e: Exception) {

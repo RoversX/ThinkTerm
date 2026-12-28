@@ -45,6 +45,44 @@ On Windows the plugin requests access to `127.0.0.1` to reach the chat bridge
 on that computer. On macOS and Linux it uses a Unix socket and requests no
 network hosts.
 
+## Files on a phone or tablet
+
+The Files page lists the folders and opens the files that your account on
+the connected computer may read, hidden ones included. It reads them over
+SSH, and only while the page is open. ThinkTerm brings what it reads to
+your device and sends it nowhere else. The page cannot change, rename or
+delete what is already on the computer. The app's log says why a request
+failed, but not which folder or file it was for.
+
+Text stays in the app's memory. To show a picture, or to share or save a
+file, the app makes a copy in its own temporary storage, where other apps
+cannot look. It removes the copy when you close the file. A copy that you
+shared or added to Photos is kept for about an hour more, because the other
+app may still be reading it. On an iPhone or iPad, so is a picture that you
+opened full screen, as it can be shared from there. After that hour the app
+removes the copy, at the latest the next time you open the page and a file
+on it. A copy that was left because the app was ended goes then too.
+
+Before it adds a picture to Photos, the iPhone and iPad app asks for your
+permission. That permission lets it add pictures, not see the ones that are
+already there. On Android you choose the place in the system's file picker,
+and the app asks for no storage permission. ThinkTerm keeps no record of
+what you have saved or shared.
+
+The + button puts a photo, a file or the picture on your clipboard into the
+folder on show. The upload starts as soon as you pick it. The app takes
+nothing out of what you pick: a photo, for example, can hold where it was
+taken. If the name is taken, the new file gets a number, and the file that
+has the name stays as it is. The new file gets the access rights that your
+account gives new files. It stays on the computer until you remove it. The
+app's temporary copy goes when the upload ends or, if the app was ended
+before that, with the next upload. Cancel stops a transfer in progress.
+If the computer has already saved the file, it stays there. Uploading to
+a chosen folder requires hard links so another user's file cannot be
+overwritten. If the connection breaks off, an unfinished
+copy may stay in that folder under a hidden name that begins with
+`.thinkterm-upload.`. The page does not upload to Windows computers.
+
 ## macOS and Data permissions
 
 On macOS, when a GUI application that has a "bundle" launches child processes

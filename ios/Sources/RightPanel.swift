@@ -17,8 +17,9 @@ struct RightPanelShade: View {
     }
 }
 
-/// Agents from all connected hosts. Only a visible terminal offers snippets:
-/// its focused pane can change independently of the chat.
+/// Agents from all connected hosts, and the files of this one. Only a visible
+/// terminal offers snippets: its focused pane can change independently of
+/// the chat.
 struct RightPanel: View {
     let model: TerminalModel
     let onHost: ((UUID, Bool) -> Void)?
@@ -30,7 +31,8 @@ struct RightPanel: View {
     @ObservedObject private var snippets = SnippetStore.shared
     @Environment(\.accessibilityReduceTransparency) private var solid
     @Environment(\.colorScheme) private var scheme
-    @State private var face: Face = .agents
+    /// The face picked since the panel came up.
+    @State private var picked: Face?
     @State private var room = EdgeInsets()
 
     /// Capture just the selection in TerminalScreen, which already observes
@@ -39,21 +41,41 @@ struct RightPanel: View {
         let pane: Int?
         let chatAgent: String?
         let snippetsReady: Bool
+        let connected: Bool
 
         init(_ model: TerminalModel) {
             pane = model.chatWith?.pane ?? model.panes?.panes.first(where: { $0.focused })?.pane
             chatAgent = model.chatWith?.agent
             snippetsReady = model.canSendSnippet
+            connected = model.listReady && !model.reconnecting
         }
     }
 
-    private var agentsOnly: Bool { selection.chatAgent != nil }
+    private var faces: [Face] { selection.chatAgent == nil ? Face.allCases : [.agents, .files] }
+
+    /// The one on show: files again if the panel was put away there.
+    private var face: Face {
+        let face = picked ?? (model.files.kept ? .files : .agents)
+        return faces.contains(face) ? face : .agents
+    }
 
     enum Face: String, CaseIterable, Identifiable {
-        case agents, snippets
+        case agents, files, snippets
         var id: String { rawValue }
-        var label: String { tr(self == .agents ? "panel.agents" : "p.snippets") }
-        var symbol: String { self == .agents ? "eye" : "chevron.left.forwardslash.chevron.right" }
+        var label: String {
+            switch self {
+            case .agents: return tr("panel.agents")
+            case .files: return tr("panel.files")
+            case .snippets: return tr("p.snippets")
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .agents: return "eye"
+            case .files: return "folder"
+            case .snippets: return "chevron.left.forwardslash.chevron.right"
+            }
+        }
     }
 
     var body: some View {
@@ -61,27 +83,38 @@ struct RightPanel: View {
         // it repaints. Keep the smaller lines legible over that frame.
         let tint = scheme == .light ? 0.75 : SpaceList.coverGround
         let ground = Color.chromeBackdrop.opacity(fullScreen && !solid ? tint : 1)
-        let visibleFace: Face = agentsOnly ? .agents : face
-        ScrollView {
-            Group {
-                switch visibleFace {
-                case .agents:
-                    AgentList(current: model, selection: selection, onHost: onHost, compact: !fullScreen) {
-                        if !docked { done() }
+        Group {
+            if face == .files {
+                FilesFace(model: model, files: model.files, compact: !fullScreen, connected: selection.connected)
+                    .id(ObjectIdentifier(model))
+            } else {
+                ScrollView {
+                    Group {
+                        if face == .agents {
+                            AgentList(current: model, selection: selection, onHost: onHost, compact: !fullScreen) {
+                                if !docked { done() }
+                            }
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: 2) { snippetRows }
+                        }
                     }
-                case .snippets:
-                    LazyVStack(alignment: .leading, spacing: 2) { snippetRows }
+                    .padding(.horizontal, fullScreen ? 12 : 6)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: ThreadsHome.readableWidth)
+                    .frame(maxWidth: .infinity)
                 }
+                .id(face)
             }
-            .padding(.horizontal, fullScreen ? 12 : 6)
-            .padding(.bottom, 24)
-            .frame(maxWidth: ThreadsHome.readableWidth)
-            .frame(maxWidth: .infinity)
         }
-        .id(visibleFace)
         .foregroundColor(.primary)
         .floatingBar(edge: .top, fading: ground, scrim: solid) {
-            header.modifier(CoverBars())
+            VStack(spacing: 0) {
+                header
+                if face == .files {
+                    FilesBar(model: model, files: model.files, compact: !fullScreen, connected: selection.connected)
+                }
+            }
+            .modifier(CoverBars())
         }
         .barRoom(.top, height: fullScreen ? 60 : 52, $room)
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
@@ -95,15 +128,17 @@ struct RightPanel: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            if agentsOnly {
-                Label(Face.agents.label, systemImage: Face.agents.symbol)
-                    .font(fullScreen ? .headline : .subheadline.weight(.semibold))
-                    .padding(.leading, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-            } else {
-                faces
+            // All of them told apart the same way in the room there is: by
+            // icon and word, by word, by icon.
+            let font: Font = fullScreen ? .subheadline : .footnote
+            ViewThatFits(in: .horizontal) {
+                tabs(font) { Label($0.label, systemImage: $0.symbol).labelStyle(FaceLabel()) }
+                tabs(font) { Text($0.label) }
+                tabs(fullScreen ? .footnote : .caption) { Text($0.label) }
+                tabs(font) { Image(systemName: $0.symbol) }
             }
+            .padding(4)
+            .glassCapsule()
             Button(action: done) {
                 DesktopIcon(name: "chevron-right")
                     .frame(width: 44, height: 44)
@@ -121,34 +156,43 @@ struct RightPanel: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// Which panel: one piece of glass, the one on show lit.
-    private var faces: some View {
+    /// Which panel: one piece of glass, the one on show lit. Each is as wide
+    /// as the next, so each asks for the room of the widest.
+    private func tabs<Mark: View>(_ font: Font, @ViewBuilder _ mark: @escaping (Face) -> Mark) -> some View {
         HStack(spacing: 4) {
-            ForEach(Face.allCases) { item in
-                Button { face = item } label: {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            Image(systemName: item.symbol).imageScale(.small)
-                            Text(item.label)
-                        }
-                        .fixedSize()
-                        Text(item.label).minimumScaleFactor(0.8)
+            ForEach(faces) { item in
+                Button {
+                    picked = item
+                    model.files.kept = item == .files
+                } label: {
+                    ZStack {
+                        ForEach(faces) { mark($0).fontWeight(.semibold).hidden() }
+                        mark(item).fontWeight(face == item ? .semibold : .regular)
                     }
-                        .font((fullScreen ? Font.subheadline : .footnote).weight(face == item ? .semibold : .regular))
-                        .foregroundColor(face == item ? .primary : .secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: fullScreen ? 38 : 36)
-                        .background(face == item ? Color.primary.opacity(0.14) : Color.clear, in: Capsule())
-                        .contentShape(Capsule())
+                    .font(font)
+                    .foregroundColor(face == item ? .primary : .secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 4)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: fullScreen ? 38 : 36)
+                    .background(face == item ? Color.primary.opacity(0.14) : Color.clear, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(item == .snippets && !selection.snippetsReady)
+                .accessibilityLabel(item.label)
                 .accessibilityAddTraits(face == item ? .isSelected : [])
             }
         }
-        .padding(4)
-        .glassCapsule()
+    }
+
+    private struct FaceLabel: LabelStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            HStack(spacing: 6) {
+                configuration.icon.imageScale(.small)
+                configuration.title
+            }
+        }
     }
 
     /// The mark a state of an agent or a sub-task is drawn with.

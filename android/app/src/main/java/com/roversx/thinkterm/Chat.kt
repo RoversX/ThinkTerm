@@ -659,12 +659,16 @@ object ChatViews {
 
     fun file(json: String): FileReply? = runCatching {
         val o = JSONObject(json)
-        val f = o.getJSONObject("file")
+        FileReply(o.getInt("pane"), o.optStringOrNull("binding"), shown(o.getJSONObject("file")))
+    }.getOrNull()
+
+    /// The file itself, as the files page has it too (`FilesSaid`).
+    fun shown(f: JSONObject): ChatShownFile {
         val picture = f.optStringOrNull("picture")?.let { data ->
             val bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT)
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
         }
-        FileReply(o.getInt("pane"), o.optStringOrNull("binding"), ChatShownFile(
+        return ChatShownFile(
             path = f.optString("path"),
             name = f.optString("name"),
             size = f.optString("size"),
@@ -677,8 +681,8 @@ object ChatViews {
             blocks = blocks(f.optJSONArray("blocks")),
             picture = picture,
             note = f.optStringOrNull("note"),
-        ))
-    }.getOrNull()
+        )
+    }
 
     private fun body(b: JSONObject): FoldBody? = when (b.optString("t")) {
         "text" -> FoldBody.Blocks(blocks(b.optJSONArray("blocks")))
@@ -1293,7 +1297,7 @@ fun ChatPage(
         if (showTasks && chat != null) {
             TasksSheet(model, dark, secondary) { showTasks = false }
         }
-        model.chatFileOpen?.let { path -> FileSheet(path, model, dark) { model.chatFileOpen = null } }
+        model.chatFileOpen?.let { path -> ChatFileSheet(path, model, dark) { model.chatFileOpen = null } }
 
         val keyboardUp = WindowInsets.isImeVisible
         // What it asks, or what is wrong, over the field to answer in.
@@ -2811,17 +2815,35 @@ private fun ContextRing(context: ChatContext, backdrop: Backdrop, dark: Boolean,
     }
 }
 
-/// A file the chat named, risen from the bottom: its name, size and place
+/// A file the chat named. What came of it before shows while it is asked
+/// for again.
+@Composable
+private fun ChatFileSheet(path: String, model: TerminalModel, dark: Boolean, onDismiss: () -> Unit) {
+    val refused = if (model.chatShownLate[path] == true) tr("chat.file.failed") else null
+    FileSheet(path, model.chatShown[path], refused, model, dark, onDismiss = onDismiss)
+}
+
+/// A file of the host's, risen from the bottom: its name, size and place
 /// over it, then what it holds -- code coloured, Markdown laid out, a
-/// picture (a tap shows it big) -- or why not. What came of it before shows
-/// while it is asked for again.
+/// picture (a tap shows it big) -- or why not (`refused`, while there is no
+/// `file`). `progress`: how much of it is here, where that is known.
+/// `original`: the file itself, on this device, which a picture shown big is
+/// shared as. `foot`: what can be done with it, under it.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FileSheet(path: String, model: TerminalModel, dark: Boolean, onDismiss: () -> Unit) {
+internal fun FileSheet(
+    path: String,
+    file: ChatShownFile?,
+    refused: String?,
+    model: TerminalModel,
+    dark: Boolean,
+    progress: Float? = null,
+    original: File? = null,
+    foot: (@Composable () -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    val file = model.chatShown[path]
-    val late = model.chatShownLate[path] == true
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var big by remember(path) { mutableStateOf(false) }
     ModalBottomSheet(
@@ -2839,7 +2861,7 @@ private fun FileSheet(path: String, model: TerminalModel, dark: Boolean, onDismi
                 Column(Modifier.weight(1f)) {
                     Text(
                         // One of a Windows computer's may have no slash.
-                        file?.name ?: path.trimEnd('/').substringAfterLast(if ('/' in path) '/' else '\\'),
+                        legible(file?.name ?: path.trimEnd('/').substringAfterLast(if ('/' in path) '/' else '\\')),
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = ink,
@@ -2847,7 +2869,7 @@ private fun FileSheet(path: String, model: TerminalModel, dark: Boolean, onDismi
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        listOfNotNull(file?.size?.takeIf { file.kind != "none" }, path).joinToString(" · "),
+                        listOfNotNull(file?.size?.takeIf { file.kind != "none" }, legible(path)).joinToString(" · "),
                         fontSize = 12.5.sp,
                         color = secondary,
                         maxLines = 1,
@@ -2867,9 +2889,11 @@ private fun FileSheet(path: String, model: TerminalModel, dark: Boolean, onDismi
                 }
             }
             HorizontalDivider(color = secondary.copy(alpha = 0.15f))
+            // All the height its foot leaves.
+            val rest = Modifier.fillMaxWidth().weight(1f)
             val waiting = @Composable { words: String, busy: Boolean ->
                 Column(
-                    Modifier.fillMaxWidth().padding(top = 48.dp),
+                    rest.padding(top = 48.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -2878,9 +2902,9 @@ private fun FileSheet(path: String, model: TerminalModel, dark: Boolean, onDismi
                 }
             }
             when {
-                file == null -> waiting(tr(if (late) "chat.file.failed" else "chat.file.loading"), !late)
+                file == null -> waiting(refused ?: (tr("chat.file.loading") + progress?.let { " ${(it * 100).toInt()}%" }.orEmpty()), refused == null)
                 file.kind == "picture" && file.picture != null -> Box(
-                    Modifier.fillMaxSize().padding(16.dp),
+                    rest.padding(16.dp),
                     contentAlignment = Alignment.TopCenter,
                 ) {
                     Image(
@@ -2891,20 +2915,21 @@ private fun FileSheet(path: String, model: TerminalModel, dark: Boolean, onDismi
                     )
                 }
                 file.kind == "markdown" -> Column(
-                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp),
+                    rest.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     file.note?.let { FileNote(it, secondary) }
                     SelectionContainer { MdBlocks(file.blocks, ink, dark, onCopy = model::copyQuietly) }
                 }
-                file.kind == "code" -> CodeView(file, dark, secondary)
+                file.kind == "code" -> CodeView(file, dark, secondary, rest)
                 else -> waiting(file.note ?: tr("chat.file.failed"), false)
             }
+            foot?.invoke()
         }
     }
     if (big) {
         file?.picture?.let { picture ->
-            PictureView(1, 0, page = { PicturePage(ChatSent(file.name, true, null, path), null, null, sharp = picture) }) { big = false }
+            PictureView(1, 0, page = { PicturePage(ChatSent(file.name, true, null, path), null, original, sharp = picture) }) { big = false }
         }
     }
 }
@@ -2917,12 +2942,12 @@ private fun FileNote(text: String, color: Color) {
 /// A file's code, a line each, numbered in a gutter, long lines wrapped
 /// under their start, coloured as the host told.
 @Composable
-private fun CodeView(file: ChatShownFile, dark: Boolean, secondary: Color) {
+private fun CodeView(file: ChatShownFile, dark: Boolean, secondary: Color, modifier: Modifier) {
     val mono = monoFamily()
     val ink = LocalChrome.current.ink
     val lines = file.lines
     val gutter = with(LocalDensity.current) { (lines.size.toString().length * 8.5f).sp.toDp() + 14.dp }
-    SelectionContainer {
+    SelectionContainer(modifier) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 10.dp, bottom = 28.dp)) {
             file.note?.let { note -> item(key = "note") { Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) { FileNote(note, secondary) } } }
             items(lines.size) { n ->
@@ -4377,7 +4402,7 @@ private fun PictureView(count: Int, start: Int, page: (Int) -> PicturePage, onSh
 /// One finger on it at its size is left to the pages, to swipe on.
 @Composable
 private fun PicturePane(shown: PicturePage, onZoomed: (Boolean) -> Unit, onClose: () -> Unit) {
-    val picture = rememberPicture(shown.sharp ?: shown.thumb, shown.local, 2048)
+    val picture = rememberPicture(shown.sharp ?: shown.thumb, shown.local.takeIf { shown.sharp == null }, 2048)
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     LaunchedEffect(scale > 1f) { onZoomed(scale > 1f) }
@@ -4438,33 +4463,43 @@ private fun PicturePane(shown: PicturePage, onZoomed: (Boolean) -> Unit, onClose
 }
 
 /// The picture to another app, by the system's share sheet: the phone's own
-/// copy as it is, else the small one shown, as a JPEG. Each share is a
-/// file of its own (an app given one reads that one only), named after the
-/// picture but never put anywhere else by its name; those over an hour old
-/// go. The files are written off the main thread.
+/// copy as it is, else the small one shown, as a JPEG. Named after the
+/// picture but never put anywhere else by its name.
 private fun sharePicture(context: android.content.Context, name: String, local: File?, shown: ImageBitmap?) {
     val own = local?.takeIf { it.exists() }
     val bitmap = if (own == null) shown?.asAndroidBitmap() ?: return else null
-    val main = androidx.core.content.ContextCompat.getMainExecutor(context)
-    kotlin.concurrent.thread(name = "share-picture") {
-        runCatching {
-            val root = File(context.cacheDir, "shared")
-            val now = System.currentTimeMillis()
-            root.listFiles()?.filter { now - it.lastModified() > SHARED_KEPT_MS }?.forEach { it.deleteRecursively() }
-            val folder = File(root, java.util.UUID.randomUUID().toString()).apply { mkdirs() }
-            val base = File(name).name.substringBeforeLast('.').replace(Regex("[^\\w .-]"), "_").trim('.', ' ').take(60).ifEmpty { "picture" }
-            val file = if (own != null) {
-                val ext = own.extension.filter { it.isLetterOrDigit() }.take(5).ifEmpty { "jpg" }
-                own.copyTo(File(folder, "$base.$ext"))
-            } else {
-                File(folder, "$base.jpg").also { out ->
-                    out.outputStream().use { bitmap!!.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, it) }
-                }
+    share(context, "image/*") { folder ->
+        val base = File(name).name.substringBeforeLast('.').replace(Regex("[^\\w .-]"), "_").trim('.', ' ').take(60).ifEmpty { "picture" }
+        val file = if (own != null) {
+            val ext = own.extension.filter { it.isLetterOrDigit() }.take(5).ifEmpty { "jpg" }
+            own.copyTo(File(folder, "$base.$ext"))
+        } else {
+            File(folder, "$base.jpg").also { out ->
+                out.outputStream().use { bitmap!!.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, it) }
             }
-            check(file.canonicalPath.startsWith(folder.canonicalPath + File.separator))
+        }
+        check(file.canonicalPath.startsWith(folder.canonicalPath + File.separator))
+        file
+    }
+}
+
+/// A file to another app, by the system's share sheet: the one `make` leaves
+/// in the folder it is given, called an `otherwise` where its name does not
+/// say what it is. Each share is a file of its own (an app given one reads
+/// that one only); those over an hour old go. Made off the main thread.
+internal fun share(context: android.content.Context, otherwise: String = "*/*", make: (File) -> File) {
+    val main = androidx.core.content.ContextCompat.getMainExecutor(context)
+    kotlin.concurrent.thread(name = "share-file") {
+        runCatching {
+            val folder = File(context.cacheDir, "shared/" + java.util.UUID.randomUUID()).apply { mkdirs() }
+            val file = make(folder)
+            // Files may reuse a copy from an earlier share. Renew its lifetime
+            // before expiring the other copies, without invalidating its URI.
+            if (file.parentFile != folder) folder.delete()
+            clearShared(context.cacheDir, file.parentFile)
             val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", file)
             val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                type = context.contentResolver.getType(uri) ?: "image/*"
+                type = context.contentResolver.getType(uri) ?: otherwise
                 putExtra(android.content.Intent.EXTRA_STREAM, uri)
                 addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -4477,7 +4512,16 @@ private fun sharePicture(context: android.content.Context, name: String, local: 
     }
 }
 
-/// How long a shared picture's file is kept for the app it went to.
+/// What was shared over an hour ago goes.
+internal fun clearShared(cache: File, keep: File? = null) {
+    val now = System.currentTimeMillis()
+    File(cache, "shared").listFiles()?.forEach { folder ->
+        if (folder == keep) folder.setLastModified(now)
+        else if (now - folder.lastModified() > SHARED_KEPT_MS) folder.deleteRecursively()
+    }
+}
+
+/// How long a shared file is kept for the app it went to.
 private const val SHARED_KEPT_MS = 60 * 60 * 1000L
 
 /// A picture to show: the phone's own file when there is one (`side` its

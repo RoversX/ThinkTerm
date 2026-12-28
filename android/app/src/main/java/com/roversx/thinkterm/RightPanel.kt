@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,10 +24,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -40,13 +43,16 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -56,8 +62,16 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
-/// One list of the connected hosts' agents. Only a visible terminal
-/// offers snippets: its focused pane can differ from the chat's pane.
+/// What the panel shows, one at a time.
+private enum class Face(val icon: String, val label: String) {
+    AGENTS("eye", "panel.agents"),
+    FILES("folder", "panel.files"),
+    SNIPPETS("code-xml", "p.snippets"),
+}
+
+/// One list of the connected hosts' agents, and the files of this host. Only
+/// a visible terminal offers snippets: its focused pane can differ from the
+/// chat's pane.
 @Composable
 fun RightPanel(
     model: TerminalModel,
@@ -73,9 +87,12 @@ fun RightPanel(
     val cover = coveredPage != null
     val opacity = if (!cover) 1f else if (dark) COVER_GROUND else 0.75f
     val still = progress != null && rememberReducedMotion()
-    val agentsOnly = (progress != null && openedFromChat) || model.chatWith != null
+    val overChat = (progress != null && openedFromChat) || model.chatWith != null
     val incoming = if (progress == null) Modifier else sidebarIncoming(progress, still, cover && openedFromChat, fromRight = true)
-    var agentsFace by rememberSaveable { mutableStateOf(true) }
+    var picked by rememberSaveable { mutableStateOf(if (model.files.kept) Face.FILES else Face.AGENTS) }
+    LaunchedEffect(model, picked) { model.files.kept = picked == Face.FILES }
+    val faces = if (overChat) listOf(Face.AGENTS, Face.FILES) else Face.entries
+    val face = picked.takeIf { it in faces } ?: Face.AGENTS
     val listLayer = rememberLayerBackdrop()
     val groundLayer = rememberLayerBackdrop()
     val backdrop = if (coveredPage != null) {
@@ -84,50 +101,42 @@ fun RightPanel(
     val bars = WindowInsets.statusBars.asPaddingValues()
     val foot = WindowInsets.navigationBars.asPaddingValues()
     val inset = if (cover) 12.dp else 6.dp
+    val barFoot = bars.calculateTopPadding() + (if (cover) 60.dp else 52.dp)
+    // Files left in the folder on show go up over the foot of its list.
+    val goingUp by remember(model) { derivedStateOf { model.uploads.count { it.into != null } } }
     val padding = PaddingValues(
         start = inset,
         end = inset,
-        top = bars.calculateTopPadding() + (if (cover) 60.dp else 52.dp),
-        bottom = 24.dp + foot.calculateBottomPadding(),
+        top = if (face == Face.FILES) barFoot + FILES_BAR else barFoot,
+        bottom = 24.dp + foot.calculateBottomPadding() + if (face == Face.FILES) 60.dp * goingUp else 0.dp,
     )
 
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.matchParentSize().layerBackdrop(groundLayer).background(ground.copy(alpha = opacity)))
         val list = Modifier.fillMaxSize().then(incoming).layerBackdrop(listLayer)
             .background(if (cover) Color.Transparent else ground)
-        if (agentsOnly || agentsFace) {
-            Agents(model, store, onHost, dark, list, padding, compact = !cover) {
+        when (face) {
+            Face.AGENTS -> Agents(model, store, onHost, dark, list, padding, compact = !cover) {
                 if (progress != null) done()
             }
-        } else {
-            LazyColumn(list, contentPadding = padding) { item { SnippetRows(model, done) } }
+            Face.FILES -> FilesFace(model, list, padding, compact = !cover)
+            Face.SNIPPETS -> LazyColumn(list, contentPadding = padding) { item { SnippetRows(model, done) } }
         }
+        val barMotion = if (progress == null) Modifier else sidebarBarMotion(progress, still)
+        if (face == Face.FILES) FilesBar(model, compact = !cover, incoming.then(barMotion).padding(top = barFoot))
         Box(Modifier.fillMaxWidth().then(incoming)) {
             Box(Modifier.matchParentSize().progressiveBlur(listLayer, ground, top = true, cover = GlassLooks.EDGE_COVER * opacity))
             val margin = if (cover) 14.dp else 10.dp
             Row(
                 Modifier.fillMaxWidth()
-                    .then(if (progress == null) Modifier else sidebarBarMotion(progress, still))
+                    .then(barMotion)
                     .padding(start = margin, end = margin,
                         top = bars.calculateTopPadding() + (if (cover) 6.dp else 4.dp), bottom = if (cover) 8.dp else 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (agentsOnly) {
-                    Row(
-                        Modifier.weight(1f).padding(start = 6.dp).semantics(mergeDescendants = true) { heading() },
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        DesktopIcon("eye", size = 17.dp, tint = MaterialTheme.colorScheme.onSurface)
-                        Text(tr("panel.agents"), fontSize = if (cover) 17.sp else 15.sp,
-                            color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
-                    }
-                } else {
-                    Row(Modifier.weight(1f).glass(backdrop, dark, CircleShape).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Face("eye", tr("panel.agents"), agentsFace, !cover, Modifier.weight(1f)) { agentsFace = true }
-                        Face("code-xml", tr("p.snippets"), !agentsFace, !cover, Modifier.weight(1f), model.canSendSnippet) { agentsFace = false }
-                    }
-                }
+                Faces(faces, face, !cover, Modifier.weight(1f).glass(backdrop, dark, CircleShape).padding(4.dp),
+                    enabled = { it != Face.SNIPPETS || model.canSendSnippet }) { picked = it }
                 val close = tr("close")
                 Box(
                     Modifier.size(44.dp).glass(backdrop, dark, CircleShape)
@@ -139,24 +148,48 @@ fun RightPanel(
                 }
             }
         }
+        if (face == Face.FILES) {
+            Box(Modifier.align(Alignment.BottomCenter).then(incoming).padding(bottom = 10.dp + foot.calculateBottomPadding())) {
+                UploadStrip(model, backdrop, onFiles = true)
+            }
+        }
     }
 }
 
+/// The panel's faces side by side, each as wide as the next, all told apart
+/// the same way in the room there is: by icon and word, by word, by icon.
 @Composable
-private fun Face(icon: String, label: String, on: Boolean, compact: Boolean, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
-    val primary = MaterialTheme.colorScheme.onSurface
-    val ink = if (on) primary else MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
-        modifier.height(if (compact) 36.dp else 38.dp).clip(CircleShape)
-            .background(if (on) primary.copy(alpha = 0.14f) else Color.Transparent)
-            .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick).semantics { selected = on },
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        DesktopIcon(icon, size = 16.dp, tint = ink)
-        Text(label, fontSize = if (compact) 13.sp else 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-            color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun Faces(faces: List<Face>, on: Face, compact: Boolean, modifier: Modifier, enabled: (Face) -> Boolean, onPick: (Face) -> Unit) {
+    val labels = faces.map { tr(it.label) }
+    val style = LocalTextStyle.current.merge(TextStyle(fontSize = if (compact) 13.sp else 14.sp, fontWeight = FontWeight.SemiBold))
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(modifier) {
+        val room = (maxWidth - 4.dp * (faces.size - 1)) / faces.size
+        val word = with(LocalDensity.current) { labels.maxOf { measurer.measure(it, style, maxLines = 1).size.width }.toDp() }
+        val words = room >= word + 12.dp
+        val icons = !words || room >= word + 16.dp + 6.dp + 20.dp
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            faces.forEachIndexed { at, face ->
+                val primary = MaterialTheme.colorScheme.onSurface
+                val ink = if (face == on) primary else MaterialTheme.colorScheme.onSurfaceVariant
+                Row(
+                    Modifier.weight(1f).height(if (compact) 36.dp else 38.dp).clip(CircleShape)
+                        .background(if (face == on) primary.copy(alpha = 0.14f) else Color.Transparent)
+                        .alpha(if (enabled(face)) 1f else 0.45f)
+                        .clickable(enabled = enabled(face), role = Role.Button) { onPick(face) }
+                        .semantics {
+                            selected = face == on
+                            if (!words) contentDescription = labels[at]
+                        },
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (icons) DesktopIcon(face.icon, size = 16.dp, tint = ink)
+                    if (words) Text(labels[at], color = ink, maxLines = 1, style = style,
+                        fontWeight = if (face == on) FontWeight.SemiBold else FontWeight.Normal)
+                }
+            }
+        }
     }
 }
 

@@ -2,14 +2,20 @@ import SwiftUI
 
 /// The files on their way to the host (`TerminalModel.upload`), over the
 /// keys: each with its name, how far it has got and a way to give it up;
-/// once there it says so for a moment, and one that failed says why.
+/// once there it says so for a moment, and one that failed says why. Those
+/// that go into a folder of the files page show on that page (`onFiles`)
+/// while it is up.
 struct UploadStrip: View {
     @ObservedObject var model: TerminalModel
+    var onFiles = false
+    /// The panel is in the system's colours, the keys in the terminal's.
+    private var ink: Color { onFiles ? .primary : model.ink }
 
     var body: some View {
-        if !model.uploads.isEmpty {
+        let uploads = model.uploads.filter { ($0.into != nil && model.files.shown) == onFiles }
+        if !uploads.isEmpty {
             VStack(spacing: 6) {
-                ForEach(model.uploads) { upload in row(upload) }
+                ForEach(uploads) { upload in row(upload) }
             }
             .padding(.horizontal, 10)
             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -22,7 +28,7 @@ struct UploadStrip: View {
             HStack(spacing: 8) {
                 Image(systemName: symbol(upload))
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(upload.error != nil ? .red : upload.path != nil ? .green : model.ink)
+                    .foregroundColor(upload.error != nil ? .red : upload.path != nil ? .green : ink)
                 Text(upload.name)
                     .font(.subheadline)
                     .lineLimit(1)
@@ -33,7 +39,7 @@ struct UploadStrip: View {
                 } else if upload.path == nil {
                     Text(verbatim: "\(Int((fraction * 100).rounded(.down)))%")
                         .font(.footnote.monospacedDigit())
-                        .foregroundColor(model.ink.opacity(0.7))
+                        .foregroundColor(ink.opacity(0.7))
                     Button { model.cancelUpload(upload.id) } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 12, weight: .bold))
@@ -50,7 +56,7 @@ struct UploadStrip: View {
                     .tint(.accentColor)
             }
         }
-        .foregroundColor(model.ink)
+        .foregroundColor(ink)
         .padding(.leading, 14)
         .padding(.trailing, upload.ended == nil ? 6 : 14)
         .padding(.vertical, 8)

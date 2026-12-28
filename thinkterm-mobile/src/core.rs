@@ -13,6 +13,7 @@ use crate::icons;
 use crate::link::SshLink;
 use crate::painter::{GlyphPainter, GlyphSeams};
 use crate::platform::MobilePlatform;
+use crate::ssh::files::{Ask, Page, Said};
 use crate::ssh::{Net, SshParams};
 use crate::{Notify, Published, ViewSet};
 use anyhow::{anyhow, Context, Result};
@@ -215,7 +216,9 @@ impl AgentRuns {
 /// again in that time, it is there at once, with no bridge to start anew.
 /// Then the channel closes, and the host's bridge with it.
 const CHANNEL_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
-const CHANNELS_KEPT: usize = 4;
+// Leave space under the usual ten-session limit for the terminal, current
+// chat, background monitor and uploads. Files borrows from the idle chats.
+const CHANNELS_KEPT: usize = 10 - 3 - crate::ssh::UPLOADS_AT_ONCE;
 
 /// An install of ThinkTerm on the host (`Core::install_start`).
 struct Installing {
@@ -295,6 +298,13 @@ pub enum Cmd {
         path: String,
         draft: bool,
     },
+    /// `Core::upload_file_to`.
+    UploadTo {
+        id: u64,
+        name: String,
+        path: String,
+        folder: String,
+    },
     FinishChatUpload { id: u64, discard: bool },
     CancelUpload(u64),
     /// An upload whose path goes elsewhere (a chat) than into a pane.
@@ -309,6 +319,12 @@ pub enum Cmd {
     MonitorStop,
     /// `Core::monitor_processes`.
     MonitorProcesses { on: bool, query: String },
+    /// `Core::files_open`.
+    FilesOpen(u32),
+    /// `Core::files_list`.
+    FilesList { request: u32, path: String },
+    /// `Core::files_read`, `Core::files_download`, `Core::files_cancel`.
+    Files(Ask),
     /// `Core::forget_host_key`.
     ForgetHostKey,
     /// `Core::forget_jump_host_key`.
@@ -741,6 +757,12 @@ struct PendingSubmission {
     probed: bool,
 }
 
+struct UploadStart {
+    host: Option<(String, u16, String)>,
+    /// A folder picked in Files belongs to this particular connection.
+    connection: Option<(u64, u64)>,
+}
+
 /// Never use a pathname from the composer as authority to remove a file.
 /// The receipt comes from a chat upload on a pinned host and account.
 #[derive(PartialEq, Eq)]
@@ -814,7 +836,7 @@ struct State {
     /// The host each upload begun was begun on (`last_host` then): one
     /// whose host has changed by the time its file is ready -- edited and
     /// connected to again -- is not sent to the new one.
-    upload_hosts: std::collections::HashMap<u64, Option<(String, u16, String)>>,
+    upload_hosts: std::collections::HashMap<u64, UploadStart>,
     /// The link's dial each upload under way went on (`SshLink::upload`):
     /// it ends as that dial's connection does, not as one before or after
     /// it does. An entry goes when its upload ends.
@@ -939,6 +961,8 @@ struct State {
     views_made: Instant,
     /// The server status page's channels (`monitor`).
     monitor: crate::monitor::Monitor,
+    /// What the files page asked, and where it was.
+    files: Page,
 }
 
 /// The core is a Rust thread, so UIKit does not drain autoreleased Metal
@@ -1099,6 +1123,7 @@ impl State {
             screen_fresh: false,
             views_made: Instant::now(),
             monitor: Default::default(),
+            files: Default::default(),
         }
     }
 
@@ -2140,8 +2165,13 @@ impl State {
             let oldest = self.chats_kept.remove(0);
             self.evict_chat(oldest);
         }
-        // Only so many channels stay open: the oldest left closes first.
-        while self.chats_kept.iter().filter(|kept| kept.channel.is_some()).count() > CHANNELS_KEPT {
+        self.limit_idle_chats(false);
+    }
+
+    fn limit_idle_chats(&mut self, opening_file: bool) {
+        // The cached conversations themselves stay available.
+        let limit = CHANNELS_KEPT.saturating_sub(self.files.channels(opening_file));
+        while self.chats_kept.iter().filter(|kept| kept.channel.is_some()).count() > limit {
             if let Some(kept) = self.chats_kept.iter_mut().find(|kept| kept.channel.is_some()) {
                 if let (Some((generation, _)), Some(link)) = (kept.channel.take(), &self.link) {
                     link.chat_close(generation);
@@ -2555,7 +2585,8 @@ impl State {
                 if let Some(app) = &self.app {
                     self.upload_panes.insert(id, (app.focused_pane(), app.server_id()));
                 }
-                self.upload_hosts.insert(id, self.last_host.clone());
+                let start = UploadStart { host: self.last_host.clone(), connection: self.upload_connection() };
+                self.upload_hosts.insert(id, start);
             }
             Cmd::Upload { id, name, path, draft } => {
                 // The pane focused as it was begun; one begun with no App
@@ -2563,7 +2594,7 @@ impl State {
                 if let Some(app) = &self.app {
                     self.upload_panes.entry(id).or_insert_with(|| (app.focused_pane(), app.server_id()));
                 }
-                let moved = self.upload_hosts.remove(&id).is_some_and(|begun| begun != self.last_host);
+                let moved = self.upload_hosts.remove(&id).is_some_and(|begun| begun.host != self.last_host);
                 if moved {
                     self.upload_ended(id, Err("the host changed".into()));
                 } else {
@@ -2579,6 +2610,21 @@ impl State {
                         }
                         None => self.upload_ended(id, Err("not connected".into())),
                     }
+                }
+            }
+            Cmd::UploadTo { id, name, path, folder } => {
+                self.upload_panes.remove(&id);
+                // The same address can reach a different machine after a redial.
+                let same = self.upload_hosts.remove(&id).is_some_and(|begun| {
+                    begun.host.is_some() && begun.host == self.last_host
+                        && begun.connection.is_some() && begun.connection == self.upload_connection()
+                });
+                let link = self.link.as_ref().filter(|_| same);
+                match link.and_then(|link| link.upload_to(id, name, path, folder)) {
+                    Some(dial) => {
+                        self.upload_dials.insert(id, dial);
+                    }
+                    None => self.upload_ended(id, Err("not connected".into())),
                 }
             }
             Cmd::PasteUpload { id, text } => {
@@ -2597,6 +2643,7 @@ impl State {
             // for the key the host has now. What the host's server said for
             // QUIC under the old key goes with it.
             Cmd::ForgetHostKey => {
+                self.forget_file_destinations();
                 if let Some(ssh) = self.ssh.as_ref() {
                     crate::quic::forget(ssh);
                 } else if let Some((host, port, user)) = &self.last_host {
@@ -2611,6 +2658,7 @@ impl State {
                 }
             }
             Cmd::ForgetJumpHostKey => {
+                self.forget_file_destinations();
                 if let Some(link) = &self.link {
                     link.forget_jump_host_key();
                 }
@@ -2628,6 +2676,18 @@ impl State {
                 let link = self.link.clone();
                 self.monitor.processes(on, &query, link.as_ref(), &*self.notify);
             }
+            Cmd::FilesOpen(request) => {
+                let folders = self.files.opens(self.terminals_folder());
+                self.ask_files(Ask::List { request, folders });
+            }
+            Cmd::FilesList { request, path } => {
+                let folders = match path.is_empty() {
+                    true => Page::terminals(self.terminals_folder()),
+                    false => vec![path],
+                };
+                self.ask_files(Ask::List { request, folders });
+            }
+            Cmd::Files(ask) => self.ask_files(ask),
             Cmd::CheckConnection => {
                 // A dial that failed is made again now, its waits forgiven:
                 // the phone came back to the app, or to a network.
@@ -3122,6 +3182,47 @@ impl State {
         }
     }
 
+    fn terminals_folder(&self) -> Option<String> {
+        self.app.as_ref().and_then(|app| app.focused_folder())
+    }
+
+    /// Asks the host for the files page; with no connection to ask on, it is
+    /// lost at once.
+    fn ask_files(&mut self, ask: Ask) {
+        let request = ask.request();
+        let given_up = matches!(ask, Ask::Cancel(_));
+        if !given_up {
+            self.limit_idle_chats(true);
+        }
+        let went = self.link.as_ref().and_then(|link| link.ask_files(ask));
+        match went {
+            _ if given_up => self.files.forget(request),
+            Some(dial) => self.files.asked(request, dial),
+            None => self.say_of_files(Said::lost(request)),
+        }
+    }
+
+    fn say_of_files(&self, said: Said) {
+        self.notify.on_published("files".into(), said.json());
+    }
+
+    /// What the files page asked on `dial`, or on any, is not answered.
+    fn files_lost(&mut self, dial: Option<u64>) {
+        for lost in self.files.lost(dial) {
+            self.say_of_files(lost);
+        }
+    }
+
+    // Forgetting a key leaves the live connection up. A file still being
+    // prepared for a folder chosen under the old key must not start later.
+    fn forget_file_destinations(&mut self) {
+        self.files_lost(None);
+        self.files.forget_folder();
+        for start in self.upload_hosts.values_mut() {
+            start.connection = None;
+        }
+    }
+
     /// Upload `id` is over: where it is on the host, or why it is not,
     /// for the shell to read (`Core::upload_status`).
     fn upload_ended(&mut self, id: u64, result: Result<String, String>) {
@@ -3146,6 +3247,12 @@ impl State {
                 }
             }
         }
+    }
+
+    fn upload_connection(&self) -> Option<(u64, u64)> {
+        use thinkterm_session::host::PduLink;
+        let link = self.link.as_ref().filter(|link| link.is_open())?;
+        Some((self.link_serial, link.connection_generation()))
     }
 
     fn upload_owner(&self) -> Option<UploadOwner> {
@@ -3403,6 +3510,10 @@ impl State {
             link.shutdown();
         }
         self.monitor.disconnected(&*self.notify);
+        // The next connection may be to another host: nothing of where the
+        // page was on this one is kept.
+        self.files_lost(None);
+        self.files = Default::default();
         self.agent_runs.lost_sight();
         if let Some(app) = self.app.take() {
             self.observed_runs = app.take_observed_runs();
@@ -3623,12 +3734,18 @@ impl State {
             Net::MonitorOpened { generation, latency_ms } => self.monitor.opened(generation, latency_ms),
             Net::MonitorLines { generation, lines } => self.monitor.lines(generation, lines, &*self.notify),
             Net::MonitorEnded { generation, reason } => self.monitor.ended(generation, reason, &*self.notify),
+            Net::Files(said) => {
+                if self.files.takes(&said) {
+                    self.say_of_files(said);
+                }
+            }
             // Let go of before it ended by itself -- by the App, which gave
             // up on it and may be dialling again -- what went with it goes
             // now: its uploads, and the rest unless a dial since has come
             // up and said its own. That one's uploads are its own.
             Net::Closed(reason) if earlier => {
                 if link.is_open() {
+                    self.files_lost(Some(dial));
                     self.end_uploads_on(dial, &reason);
                 } else {
                     self.connection_gone(&reason, Some(dial));
@@ -3807,6 +3924,7 @@ impl State {
         self.set_via(None);
         self.set_quic(false);
         self.monitor.disconnected(&*self.notify);
+        self.files_lost(dial);
         match dial {
             Some(dial) => self.end_uploads_on(dial, reason),
             None => self.end_unfinished_uploads(reason),
@@ -7621,6 +7739,133 @@ mod tests {
         state.published.lock().unwrap().uploads.insert(id, status);
         state.handle(Cmd::Upload { draft: false, id, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() });
         assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Upload { id: sent, .. }) if sent == id));
+    }
+
+    /// Every ask of the files page is answered: by the host, or with its
+    /// connection's end.
+    #[test]
+    fn what_the_files_page_asks_is_lost_with_its_connection() {
+        use crate::ssh::Out;
+        let mut state = state();
+        let (notices, seen) = std::sync::mpsc::channel();
+        state.notify = Arc::new(QuietNotify { changes: Arc::default(), publications: Some(notices) });
+        let told = || seen.try_iter().filter(|(key, _)| key == "files").map(|(_, value)| value).collect::<Vec<_>>();
+        let lost = |request: u32| format!(r#"{{"request":{request},"error":"lost"}}"#);
+        // With no connection there is nobody to ask.
+        state.handle(Cmd::FilesOpen(1));
+        assert_eq!(told(), [lost(1)]);
+
+        let mut wire = chat_link(&mut state);
+        state.handle(Cmd::FilesOpen(2));
+        assert!(matches!(wire.try_recv(), Ok(Out::Files(Ask::List { request: 2, folders })) if folders == ["~"]));
+        state.handle(Cmd::FilesList { request: 3, path: "/src".into() });
+        assert!(matches!(wire.try_recv(), Ok(Out::Files(Ask::List { request: 3, folders })) if folders == ["/src"]));
+        state.handle(Cmd::Files(Ask::Cancel(3)));
+        assert!(matches!(wire.try_recv(), Ok(Out::Files(Ask::Cancel(3)))));
+        assert!(told().is_empty());
+        let dial = state.link.as_ref().unwrap().ask_files(Ask::Cancel(0)).unwrap();
+        state.connection_gone("gone", Some(dial + 1));
+        assert!(told().is_empty(), "another dial's end is not this one's");
+        state.connection_gone("gone", Some(dial));
+        assert_eq!(told(), [lost(2)]);
+        // A word that comes after all is no news.
+        state.on_net(state.link_serial, dial, Net::Files(Said::lost(2)));
+        assert!(told().is_empty());
+    }
+
+    #[test]
+    fn files_make_room_by_closing_only_the_oldest_idle_chat_channels() {
+        use crate::ssh::Out;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        for pane in 1..=5 {
+            state.chat_cmd(ChatCmd::Open { pane, agent: "pi".into(), subscription: None });
+            state.chat.as_mut().unwrap().model.apply(thinkterm_agent_chat::Ev::Hello {
+                agent: "pi".into(), protocol: 3, title: None, guessed: false,
+            });
+        }
+        while wire.try_recv().is_ok() {}
+        assert_eq!(state.chats_kept.iter().filter(|kept| kept.channel.is_some()).count(), 4);
+        for n in 1..=2 {
+            state.handle(Cmd::FilesOpen(n));
+            assert!(matches!(wire.try_recv(), Ok(Out::ChatClose(generation)) if generation == u64::from(n)));
+            assert!(matches!(wire.try_recv(), Ok(Out::Files(Ask::List { request, .. })) if request == n));
+        }
+        assert_eq!(state.chats_kept.len(), 4);
+        assert_eq!(state.chat.as_ref().unwrap().pane, 5);
+        assert!(wire.try_recv().is_err());
+    }
+
+    /// A folder is one of the host's it was chosen on, and of no other's.
+    #[test]
+    fn an_upload_into_a_folder_goes_to_the_host_it_was_chosen_on() {
+        use crate::ssh::Out;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let host = |name: &str| Some((name.to_string(), 22, "me".to_string()));
+        let upload = |id| Cmd::UploadTo { id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into() };
+        state.last_host = host("one");
+        state.handle(Cmd::UploadFor(1));
+        state.handle(upload(1));
+        assert!(matches!(wire.try_recv(), Ok(Out::UploadTo { id: 1, folder, .. }) if folder == "/src"));
+        state.published.lock().unwrap().uploads.insert(2, Default::default());
+        state.handle(Cmd::UploadFor(2));
+        state.last_host = host("two");
+        state.handle(upload(2));
+        assert!(wire.try_recv().is_err());
+        let upload = upload_now(&state, 2);
+        assert!(upload.done && !upload.error.is_empty());
+    }
+
+    #[test]
+    fn forgetting_either_key_invalidates_a_folder_upload_before_it_starts() {
+        use crate::ssh::Out;
+        for forget in [Cmd::ForgetHostKey, Cmd::ForgetJumpHostKey] {
+            let mut state = state();
+            let mut wire = chat_link(&mut state);
+            state.last_host = Some(("server".into(), 22, "me".into()));
+            state.handle(Cmd::FilesList { request: 7, path: "/old".into() });
+            assert!(matches!(wire.try_recv(), Ok(Out::Files(Ask::List { request: 7, .. }))));
+            state.published.lock().unwrap().uploads.insert(1, Default::default());
+            state.handle(Cmd::UploadFor(1));
+            state.handle(forget);
+            assert!(!state.files.takes(&Said::lost(7)));
+            state.handle(Cmd::UploadTo { id: 1, name: "a".into(), path: "/phone/a".into(), folder: "/old".into() });
+            let upload = upload_now(&state, 1);
+            assert!(upload.done && !upload.error.is_empty());
+            assert!(wire.try_recv().is_err());
+            assert!(state.upload_connection().is_some());
+        }
+    }
+
+    #[test]
+    fn folder_uploads_require_the_same_open_connection_through_preparation() {
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        state.last_host = Some(("server".into(), 22, "me".into()));
+        let send = |state: &mut State, id| {
+            state.published.lock().unwrap().uploads.insert(id, Default::default());
+            state.handle(Cmd::UploadTo { id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into() });
+            let upload = upload_now(state, id);
+            assert!(upload.done && !upload.error.is_empty());
+        };
+        send(&mut state, 1); // No uploadBegin.
+        state.handle(Cmd::UploadFor(2));
+        state.link_serial += 1; // New link at the same address.
+        send(&mut state, 2);
+        assert!(wire.try_recv().is_err());
+
+        state.handle(Cmd::UploadFor(3));
+        let link = state.link.clone().unwrap();
+        let (_, mut newer) = crate::link::test_dial(&link);
+        state.handle(Cmd::UploadFor(4)); // No open connection yet.
+        link.opened(None);
+        send(&mut state, 3);
+        send(&mut state, 4);
+        state.last_host = None;
+        state.handle(Cmd::UploadFor(5));
+        send(&mut state, 5);
+        assert!(newer.try_recv().is_err());
     }
 
     #[test]

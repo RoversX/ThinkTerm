@@ -651,7 +651,10 @@ class TerminalModel(
         val changed = !host.sameSshConnection(saved) || credentialsChanged
         val lost = reconnecting && !autoReconnect
         val redial = if (changed) (isConnected && !lost) || connectOnSave else connectOnSave && connectionDown
-        if (changed) disconnect()
+        if (changed) {
+            files.hostChanged()
+            disconnect()
+        }
         host = saved
         if (redial) connect()
     }
@@ -783,6 +786,7 @@ class TerminalModel(
     /// the next dial -- the core's own redial of this one too -- asks for
     /// the key the host has now.
     fun forgetHostKey() {
+        files.hostChanged()
         host = host.copy(knownHost = null)
         // That redial is still this request's, now without its pin: the
         // question it asks is this one's to put to the user.
@@ -792,6 +796,7 @@ class TerminalModel(
 
     /// As `forgetHostKey`, for the jump host this one is reached through.
     fun forgetJumpHostKey() {
+        files.hostChanged()
         requestedJump = requestedJump?.copy(knownHost = null)
         core.forgetJumpHostKey()
     }
@@ -816,6 +821,7 @@ class TerminalModel(
     fun applyJumpHostEdit() {
         val lost = reconnecting && !autoReconnect
         val redial = isConnected && !lost
+        files.hostChanged()
         disconnect()
         if (redial) connect()
     }
@@ -857,6 +863,7 @@ class TerminalModel(
     fun shutdown() {
         clearHostKeyRequest()
         main.removeCallbacks(pollUploads)
+        files.leave()
         // Their copies, which nothing reads once the core is down.
         for (upload in uploads) if (upload.ended == null) upload.file.parentFile?.deleteRecursively()
         copier.shutdown()
@@ -1251,6 +1258,9 @@ class TerminalModel(
     /// The Server Status page's numbers, apart from the model's own state:
     /// each sample redraws that page and nothing else.
     val serverMonitor = ServerMonitorFeed()
+
+    /// The files face of the right side panel.
+    val files = HostFiles(core, context.cacheDir) { folder -> uploads.any { it.into == folder && it.ended == null } }
 
     /// The Server Status page is on show: the host's numbers every
     /// `interval` seconds until `monitorStop`.
@@ -1841,6 +1851,9 @@ class TerminalModel(
         val name: String,
         /// The app's own copy, read as it is sent and removed after.
         val file: File,
+        /// The folder of the host's it goes into, one the files page showed;
+        /// none for the one that takes the rest, their paths pasted.
+        val into: String? = null,
         val sent: ULong = 0uL,
         val total: ULong = 0uL,
         /// Where it is on the host, once it is.
@@ -1857,8 +1870,9 @@ class TerminalModel(
     /// focused pane's command line, as the desktop does with a file dropped
     /// on a remote terminal. `write` fills the app's own copy, off the main
     /// thread, which the upload then reads at its own pace. The pane is the
-    /// one focused now, as it is chosen, however long the copy takes.
-    fun upload(name: String, write: (File) -> Unit) {
+    /// one focused now, as it is chosen, however long the copy takes. Given
+    /// a folder of the host's (`into`), it is left there and pasted nowhere.
+    fun upload(name: String, into: String? = null, write: (File) -> Unit) {
         val clean = name.ifEmpty { "file" }.replace('/', '_')
         val id = core.uploadBegin()
         copier.execute {
@@ -1874,9 +1888,11 @@ class TerminalModel(
                 if (!made) {
                     folder.deleteRecursively()
                     core.cancelUpload(id)
-                    note(tr("upload.unread", clean))
+                    // The files page covers where a note shows.
+                    if (into == null) note(tr("upload.unread", clean))
+                    else show(Upload(id, clean, file, into, error = tr("chat.file.failed"), ended = SystemClock.uptimeMillis()))
                 } else {
-                    startUpload(id, clean, file)
+                    startUpload(id, clean, file, into)
                 }
             }
         }
@@ -1885,9 +1901,13 @@ class TerminalModel(
     /// Give an upload up: the host keeps nothing of it.
     fun cancelUpload(id: ULong) = core.cancelUpload(id)
 
-    private fun startUpload(id: ULong, name: String, file: File) {
-        core.uploadFile(id, name, file.path)
-        uploads.add(Upload(id, name, file))
+    private fun startUpload(id: ULong, name: String, file: File, into: String?) {
+        if (into == null) core.uploadFile(id, name, file.path) else core.uploadFileTo(id, name, file.path, into)
+        show(Upload(id, name, file, into))
+    }
+
+    private fun show(upload: Upload) {
+        uploads.add(upload)
         main.removeCallbacks(pollUploads)
         main.postDelayed(pollUploads, 150)
     }
@@ -1912,7 +1932,9 @@ class TerminalModel(
                     upload.file.parentFile?.deleteRecursively()
                     if (status.error.isEmpty()) {
                         next = next.copy(path = status.path)
-                        if (status.paste.isEmpty()) {
+                        if (upload.into != null) {
+                            files.landed(upload.into)
+                        } else if (status.paste.isEmpty()) {
                             // The file is there all the same.
                             core.uploadUnpasted(upload.id)
                             note(tr("upload.untyped", status.path))
@@ -1923,7 +1945,7 @@ class TerminalModel(
                             core.pasteUpload(upload.id, status.paste)
                         }
                     } else {
-                        next = next.copy(error = status.error)
+                        next = next.copy(error = if (upload.into == null) status.error else whyNotThere(status.error))
                     }
                 }
                 if (next != upload) uploads[i] = next
@@ -2101,6 +2123,9 @@ class TerminalModel(
         override fun onHostKeyRequired(requestId: String, fingerprint: String, jump: Boolean, address: String) {
             main.post {
                 val endpoint = (if (jump) currentJumpEndpoint(requestId) else currentHostKeyEndpoint(requestId)) ?: return@post
+                // The old connection stayed usable after its key was forgotten.
+                // Drop any folder or picker opened since, even if another session pinned the key.
+                files.hostChanged()
                 if (endpoint.id != Host.PROBE_ID && pinnedSince(endpoint)) return@post
                 pendingHostKey = HostKeyChallenge(requestId, endpoint, fingerprint, jump, address)
             }
@@ -2120,6 +2145,7 @@ class TerminalModel(
                 // Read here, off the screen's thread; the page alone watches it.
                 "monitor" -> MonitorViews.snapshot(value)?.let { main.post { serverMonitor.take(it) } }
                 "monitor_processes" -> MonitorViews.processes(value)?.let { main.post { serverMonitor.take(it) } }
+                "files" -> FilesSaid.read(value)?.let { main.post { files.take(it) } }
                 "chat_picture" -> {
                     // Each small picture once, decoded here, off the screen's thread.
                     val picture = runCatching {

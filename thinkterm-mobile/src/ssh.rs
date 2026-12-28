@@ -33,6 +33,8 @@ use thinkterm_quic::diagnostics::failure_kind;
 use thinkterm_tab_icons::WireCatalog;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+pub(crate) mod files;
+
 #[derive(Clone)]
 pub enum Auth {
     /// An OpenSSH private key file on disk (the probe's throwaway key).
@@ -220,6 +222,13 @@ pub enum Out {
         path: String,
         draft: bool,
     },
+    /// The same into `folder` of the host's, one the files page shows.
+    UploadTo {
+        id: u64,
+        name: String,
+        path: String,
+        folder: String,
+    },
     DiscardDraft { id: u64, file: DraftFile },
     /// Give upload `id` up: what reached the host of it is removed there.
     CancelUpload(u64),
@@ -245,6 +254,8 @@ pub enum Out {
     },
     /// Close the server status channel `generation`.
     MonitorClose(u64),
+    /// For the files page: a folder, a file, a copy of one (`files`).
+    Files(files::Ask),
     Close,
     /// As `Close`, because the server did not answer on it in time
     /// (`Link::shutdown_unanswered`): over QUIC, that counts against QUIC
@@ -316,6 +327,8 @@ pub enum Net {
     /// A server status channel ended other than by itself, or never
     /// opened.
     MonitorEnded { generation: u64, reason: String },
+    /// What came of an ask for the files page.
+    Files(files::Said),
     Closed(String),
 }
 
@@ -1247,6 +1260,37 @@ fn upload_command(cli: Option<&Cli>, name: &str, size: u64, draft: bool) -> Stri
     )
 }
 
+/// The same into a folder of the person's choosing. Others may write there
+/// too, so nothing goes by a path one of them could turn elsewhere: the file
+/// is written in a folder of its own that the shell stays in, and let out
+/// under its own name by a hard link, which never takes the place of what is
+/// there. If linking fails for any reason other than a collision, stop.
+/// A placeholder followed by a rename could overwrite somebody else's file.
+fn upload_command_to(folder: &str, name: &str, size: u64) -> Option<String> {
+    if !folder.starts_with('/') || name.contains('/') || matches!(name, "" | "." | "..") {
+        return None;
+    }
+    let script = concat!(
+        r#"d=${3%/}; [ -d "$d/" ] || { echo missing >&2; exit 1; }; "#,
+        r#"cd "$d/" 2>/dev/null && [ -w . ] || { echo denied >&2; exit 1; }; "#,
+        r#"q=$(mktemp -d ./.thinkterm-upload.XXXXXXXX) && [ ! -L "$q" ] && cd -P "$q" || { echo "Could not enter a temporary upload folder" >&2; exit 1; }; "#,
+        r#"t=; clean() { [ -z "$t" ] || rm -f "$t"; [ .. -ef "$d/" ] && [ . -ef "../$q" ] && rmdir "../$q"; } 2>/dev/null; "#,
+        r#"trap clean 0; trap "exit 1" 1 2 15; "#,
+        r#"[ -O . ] && [ .. -ef "$d/" ] && [ . -ef "../$q" ] || { echo "Could not verify ownership of the temporary upload folder" >&2; exit 1; }; "#,
+        r#"n=$1; set -C; exec 3> "./$n" || exit 1; t=./$n; cat >&3 || exit 1; exec 3>&-; "#,
+        r#"[ "$(wc -c < "$t" | tr -d " ")" = "$2" ] || exit 1; "#,
+        r#"b=${n%.*}; e=${n##*.}; if [ "$b" = "$n" ]; then e=; else e=.$e; fi; i=1; "#,
+        r#"free() { [ ! -e "$1" ] && [ ! -L "$1" ]; }; "#,
+        r#"while :; do [ .. -ef "$d/" ] && [ . -ef "../$q" ] || exit 1; "#,
+        r#"ln "$t" ../ 2>/dev/null && break; "#,
+        r#"if free "../$n"; then echo "Could not create a hard link in this folder" >&2; exit 1; fi; "#,
+        r#"n="$b ($i)$e"; i=$((i+1)); free "./$n" && mv "$t" "./$n" || exit 1; t=./$n; done; "#,
+        r#"printf "\n%s%s/%s\n" "$4" "$d" "$n""#,
+    );
+    let folder = thinkterm_proto::host::quote(folder)?;
+    Some(format!("/bin/sh -c {} sh {} {size} {folder} {}", quote_line(script), quote_line(name), quote_line(UPLOADED)))
+}
+
 /// Takes away a file an upload left there.
 fn remove_command(cli: Option<&Cli>, path: &str) -> String {
     match cli {
@@ -1406,7 +1450,7 @@ pub(crate) const UPLOAD_STILL: Duration = Duration::from_secs(30);
 /// How many uploads go at once; the rest wait their turn. Each is a
 /// channel of the session's, and a host allows only so many (OpenSSH's
 /// `MaxSessions` is 10, the terminal's own among them).
-const UPLOADS_AT_ONCE: usize = 3;
+pub(crate) const UPLOADS_AT_ONCE: usize = 3;
 
 /// Resolves once `cancel` says the upload was given up; never, if nobody
 /// is left to say so.
@@ -1421,13 +1465,15 @@ async fn given_up(cancel: &tokio::sync::watch::Receiver<bool>) {
 /// own beside the protocol's, and say where it is. It is read as it goes;
 /// `progress` hears how much has gone, `took` each time the host says it
 /// took more in, and `cancel` set ends it -- at once, wherever the upload
-/// is, and tries to remove a file that already landed.
+/// is. A completed upload to a chosen folder is final. Only the default
+/// uploads folder supports cleanup after the host reports completion.
 async fn upload(
     session: &client::Handle<HostKeyCheck>,
     cli: Option<&Cli>,
     name: &str,
     path: &str,
     draft: bool,
+    folder: Option<&str>,
     cancel: &tokio::sync::watch::Receiver<bool>,
     progress: &dyn Fn(u64, u64),
     took: &dyn Fn(),
@@ -1441,8 +1487,12 @@ async fn upload(
     if draft {
         name = draft_name(&name, windows)?;
     }
+    let command = match folder {
+        None => upload_command(cli, &name, total, draft),
+        // A Windows computer's ThinkTerm knows only the uploads folder.
+        Some(folder) => upload_command_to(folder, &name, total).filter(|_| !windows).context("no way into that folder")?,
+    };
     let channel = bounded("opening a channel", session.channel_open_session()).await?;
-    let command = upload_command(cli, &name, total, draft);
     let mut hash = draft.then(|| ring::digest::Context::new(&ring::digest::SHA256));
     let send = async {
         bounded("exec", channel.exec(true, command)).await?;
@@ -1552,6 +1602,14 @@ async fn upload(
         };
         if cancelled() {
             let _ = writer.close().await;
+            if folder.is_some() {
+                // The host may have finished before Cancel arrived. We do
+                // not own whatever now occupies that path in a shared folder.
+                return match read {
+                    Ok(path) if sent == total => Ok((path, None)),
+                    _ => Err(anyhow!("cancelled")),
+                };
+            }
             // Given up after the last of it went: the host may have put
             // the file in its place already, and it is taken away again.
             if let Some(file) = receipt {
@@ -3101,11 +3159,17 @@ async fn carry<'a>(
     let monitors = run_monitor(&side, monitor_rx, deliver);
     tokio::pin!(monitors);
     let mut monitors_done = false;
+    // And the files page's.
+    let (files_tx, files_rx) = unbounded_channel::<files::Ask>();
+    let files = files::run_files(&side, files_rx, deliver);
+    tokio::pin!(files);
+    let mut files_done = false;
     let start =
         |id: u64,
          name: String,
          path: String,
          draft: bool,
+         folder: Option<String>,
          cancels: &mut std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>| {
             let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
             cancels.insert(id, cancel_tx);
@@ -3139,7 +3203,7 @@ async fn carry<'a>(
                                 () = given_up(&cancel) => Err(anyhow!("cancelled")),
                                 known = side.commands(&session) => known,
                             }?;
-                            upload(&session, cli, &name, &path, draft, &cancel, &progress, &took).await
+                            upload(&session, cli, &name, &path, draft, folder.as_deref(), &cancel, &progress, &took).await
                         };
                         // Its session lost beside QUIC, it ends with it: the
                         // host it was writing to may no longer answer.
@@ -3247,12 +3311,17 @@ async fn carry<'a>(
             }
             Some(asked) = upload_rx.recv() => match asked {
                 Out::DiscardDraft { id, file } => discards.push_back((id, file)),
-                Out::Upload { id, name, path, draft } => {
+                asked @ (Out::Upload { .. } | Out::UploadTo { .. }) => {
+                    let (id, name, path, draft, folder) = match asked {
+                        Out::Upload { id, name, path, draft } => (id, name, path, draft, None),
+                        Out::UploadTo { id, name, path, folder } => (id, name, path, false, Some(folder)),
+                        _ => unreachable!("one of the two"),
+                    };
                     if uploads.len() < UPLOADS_AT_ONCE {
-                        uploads.push(start(id, name, path, draft, &mut cancels));
+                        uploads.push(start(id, name, path, draft, folder, &mut cancels));
                         going.set(uploads.len());
                     } else {
-                        waiting.push_back((id, name, path, draft));
+                        waiting.push_back((id, name, path, draft, folder));
                     }
                 }
                 Out::Probe => {
@@ -3283,10 +3352,14 @@ async fn carry<'a>(
                 Out::MonitorClose(generation) => {
                     let _ = monitor_tx.send(MonitorAsk::Close(generation));
                 }
+                Out::Files(ask) => {
+                    let _ = files_tx.send(ask);
+                }
                 _ => {}
             },
             () = &mut chats, if !chats_done => chats_done = true,
             () = &mut monitors, if !monitors_done => monitors_done = true,
+            () = &mut files, if !files_done => files_done = true,
             // A channel on the session beside QUIC did not open in time, or
             // found it ended: it is looked at, if it is still the one. Over
             // SSH the session is the connection, which the core's own looks
@@ -3332,8 +3405,8 @@ async fn carry<'a>(
                     Err(error) => (Err(error), None),
                 };
                 deliver(Net::Uploaded { id, result, draft });
-                if let Some((id, name, path, draft)) = waiting.pop_front() {
-                    uploads.push(start(id, name, path, draft, &mut cancels));
+                if let Some((id, name, path, draft, folder)) = waiting.pop_front() {
+                    uploads.push(start(id, name, path, draft, folder, &mut cancels));
                 }
                 going.set(uploads.len());
             }
@@ -4485,6 +4558,211 @@ mod upload_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "nothing of it is kept");
     }
 
+    /// Into a folder the person chose: beside what is there, never over it,
+    /// and nowhere else.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_into_a_folder_is_left_beside_what_is_there() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        // A disk without hard links: what makes them fails.
+        let unlinked = home.path().join("unlinked");
+        std::fs::create_dir(&unlinked).unwrap();
+        std::fs::write(unlinked.join("ln"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(unlinked.join("ln"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let links = std::cell::Cell::new(true);
+        let send = |folder: &std::path::Path, name: &str, bytes: &[u8], size: u64| {
+            let command = upload_command_to(folder.to_str().unwrap(), name, size).unwrap();
+            let tools = if links.get() { String::new() } else { format!("{}:", unlinked.display()) };
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("umask 022; {command}"))
+                .env("HOME", home.path())
+                .env("PATH", format!("{tools}/usr/bin:/bin"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("running /bin/sh");
+            // One that turns the folder down may not read what it is sent.
+            let _ = child.stdin.take().unwrap().write_all(bytes);
+            let out = child.wait_with_output().unwrap();
+            uploaded_path(&out.stdout).ok_or_else(|| went_wrong(&String::from_utf8_lossy(&out.stderr)))
+        };
+        let run = |folder: &std::path::Path, name: &str, bytes: &[u8]| send(folder, name, bytes, bytes.len() as u64);
+        let names = |folder: &std::path::Path| {
+            let mut names: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for named in ["plain", "it's $HOME `id` \"a\" (1) !", "-rf", "caf\u{e9} \u{20ac}", "group", "no links", "no links, group"] {
+            links.set(!named.starts_with("no links"));
+            let folder = home.path().join(named);
+            std::fs::create_dir(&folder).unwrap();
+            if named.ends_with("group") {
+                // What is made in it goes to its group, folders so marked too.
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o2775)).unwrap();
+            }
+            std::fs::write(folder.join("a.txt"), b"theirs").unwrap();
+            std::os::unix::fs::symlink("nowhere", folder.join("a (1).txt")).unwrap();
+            if !links.get() {
+                assert!(run(&folder, "a.txt", b"mine").is_err());
+                assert_eq!(names(&folder), ["a (1).txt", "a.txt"]);
+                assert_eq!(std::fs::read(folder.join("a.txt")).unwrap(), b"theirs");
+                continue;
+            }
+            let landed = run(&folder, "a.txt", b"mine").unwrap();
+            assert_eq!(landed, folder.join("a (2).txt").to_string_lossy());
+            assert_eq!(std::fs::read(&landed).unwrap(), b"mine");
+            assert_eq!(std::fs::read(folder.join("a.txt")).unwrap(), b"theirs");
+            // What the login gives a new file, not what the way there needs.
+            let mode = std::fs::metadata(&landed).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+            // One that came short leaves nothing.
+            assert!(send(&folder, "half", b"12345", 10).is_err());
+            assert_eq!(names(&folder), ["a (1).txt", "a (2).txt", "a.txt"]);
+        }
+        // Not made where it is not there, nor taken for a folder where it is
+        // a file.
+        let gone = home.path().join("gone");
+        assert_eq!(run(&gone, "a", b"x"), Err(Some("missing".into())));
+        assert!(!gone.exists());
+        let file = home.path().join("file");
+        std::fs::write(&file, b"theirs").unwrap();
+        assert_eq!(run(&file, "a", b"x"), Err(Some("missing".into())));
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        // Nor where the login may not write -- which root may anywhere.
+        let shut = home.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(shut.join("probe"), b"").is_err() {
+            assert_eq!(run(&shut, "a", b"x"), Err(Some("denied".into())));
+        }
+        assert!(!home.path().join(UPLOADS).exists(), "and nothing goes among the uploads");
+        // What no shell can be given is not tried.
+        assert_eq!(upload_command_to("/a\nb", "a", 1), None);
+    }
+
+    /// In a folder others write in too, no name of theirs leads to what is
+    /// sent, or it to a file of the login's: it is written under one nobody
+    /// knows beforehand, and where there is none to be had, not at all.
+    #[cfg(unix)]
+    #[test]
+    fn what_comes_into_a_shared_folder_is_written_under_a_name_nobody_knows() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let command = upload_command_to(folder.to_str().unwrap(), "a.txt", 4).unwrap();
+        assert!(!command.contains("$$"), "{command}");
+        let tool = home.path().join("mktemp");
+        std::fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf mine | {command}"))
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unverifiable_upload_folder_is_reported_and_left_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = upload_command_to(dir.path().to_str().unwrap(), "not-sent", 4).unwrap();
+        // Simulate an ownership-mapping share without changing real file ownership.
+        assert!(command.contains("[ -O . ]"));
+        let command = command.replace("[ -O . ]", "false");
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf mine | {command}")])
+            .output().unwrap();
+        assert!(!out.status.success());
+        let names = std::fs::read_dir(dir.path()).unwrap().count();
+        let error = went_wrong(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!((names, error), (0, Some("Could not verify ownership of the temporary upload folder".into())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_staging_directory_cannot_redirect_the_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("shared");
+        std::fs::create_dir(&folder).unwrap();
+        let tool = home.path().join("cat");
+        // Replace the public name after the shell has opened its output.
+        std::fs::write(&tool, concat!(
+            "#!/bin/sh\nset -e\n",
+            "mv \"$PWD\" \"$HOME/moved\"\n",
+            "mkdir \"$PWD\"\n",
+            "printf unchanged > \"$PWD/a.txt\"\n",
+            "exec /bin/cat\n",
+        )).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let command = upload_command_to(folder.to_str().unwrap(), "a.txt", 4).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c").arg(format!("printf mine | {command}"))
+            .env("HOME", home.path()).env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .output().unwrap();
+        assert!(!out.status.success());
+        assert!(!folder.join("a.txt").exists());
+        let replacement = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(replacement.join("a.txt")).unwrap(), b"unchanged");
+    }
+
+    /// Whatever others who may write there put in its way, and whenever: it
+    /// reaches no other folder of the login's.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_put_in_the_way_of_an_upload_leads_it_elsewhere() {
+        use std::os::unix::fs::PermissionsExt;
+        // What is done just before a tool of the script's runs, or once it
+        // has made its folder, $q.
+        for (what, does) in [
+            ("the name, as it is let out", r#"ln) ln -sfn "$own" ../a.txt;;"#),
+            ("the same without hard links", r#"ln) exit 1;; mv) [ "$1" != -f ] || ln -sfn "$own" "../$2";;"#),
+            ("a link in place of its folder", r#"mktemp) rmdir "$q"; ln -s "$own" "$q";; rm) exit 1;;"#),
+            ("a link waiting in its folder", r#"mktemp) ln -s "$own/kept" "$q/a.txt";;"#),
+            ("links coming into it", r#"cat) for n in 1 2 3; do ln -s "$own" "a ($n).txt"; done;;"#),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let [shared, own, bin] = ["shared", "own", "bin"].map(|name| home.path().join(name));
+            for folder in [&shared, &own, &bin] {
+                std::fs::create_dir(folder).unwrap();
+            }
+            std::fs::write(shared.join("a.txt"), "theirs").unwrap();
+            std::fs::write(own.join("kept"), "kept").unwrap();
+            for tool in ["mktemp", "cat", "ln", "mv", "rm"] {
+                let script = format!(
+                    r#"PATH=/usr/bin:/bin; own=$HOME/own; [ {tool} != mktemp ] || q=$(mktemp "$@")
+                    case {tool} in {does} esac; [ {tool} = mktemp ] && echo "$q" || exec {tool} "$@""#
+                );
+                std::fs::write(bin.join(tool), format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let command = upload_command_to(shared.to_str().unwrap(), "a.txt", 4).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("printf mine | {command}"))
+                .env("HOME", home.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            assert_eq!(std::fs::read_dir(&own).unwrap().count(), 1, "{what}");
+            assert_eq!(std::fs::read(own.join("kept")).unwrap(), b"kept", "{what}");
+            if let Some(landed) = uploaded_path(&out.stdout) {
+                assert_eq!(std::fs::read(landed).unwrap(), b"mine", "{what}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn uploads_of_one_name_ending_together_each_keep_their_own() {
@@ -4819,6 +5097,27 @@ mod other_shell_tests {
                 "thinkterm host upload --name 6120622e706e67 --size 1",
             ]
         );
+    }
+
+    /// Its ThinkTerm knows only the uploads folder: a file for another is not
+    /// sent at all, and does not land among the uploads instead.
+    #[tokio::test]
+    async fn a_windows_computer_is_sent_nothing_for_a_folder() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "x").unwrap();
+        let ask = Out::UploadTo {
+            id: 1,
+            name: "a.png".into(),
+            path: file.path().display().to_string(),
+            folder: "C:/work".into(),
+        };
+        let met = meet(windows, 10, vec![ask], |told| {
+            told.iter().any(|net| matches!(net, Net::Uploaded { .. }))
+        })
+        .await;
+        assert_eq!(met.windows(), Some(true));
+        assert!(met.told.iter().any(|net| matches!(net, Net::Uploaded { id: 1, result: Err(_), .. })));
+        assert!(!met.ran.iter().any(|command| command.contains("upload")), "{:?}", met.ran);
     }
 
     #[tokio::test]
@@ -5592,13 +5891,14 @@ mod install_tests {
 
     /// A signed-in session to a test sshd of this user's, and the sshd.
     async fn reached(dir: &std::path::Path) -> Option<(Remote, TestSshd)> {
-        let (params, server) = sshd_of_this_user(dir)?;
+        let (params, server) = sshd_of_this_user(dir, "")?;
         let signed = signed_in(&params, &|_: Net| {}).await.expect("signed in");
         Some((Remote(signed), server))
     }
 
-    /// A test sshd of this user's, and what signs in to it.
-    fn sshd_of_this_user(dir: &std::path::Path) -> Option<(SshParams, TestSshd)> {
+    /// A test sshd of this user's, with `more` in its config, and what signs
+    /// in to it.
+    fn sshd_of_this_user(dir: &std::path::Path, more: &str) -> Option<(SshParams, TestSshd)> {
         let sshd = sshd_binary()?;
         let path = |name: &str| dir.join(name);
         for key in ["host_key", "user_key"] {
@@ -5613,7 +5913,7 @@ mod install_tests {
             path("sshd_config"),
             format!(
                 "ListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\n\
-                 AuthenticationMethods publickey\nUsePAM no\nStrictModes no\nPrintMotd no\n",
+                 AuthenticationMethods publickey\nUsePAM no\nStrictModes no\nPrintMotd no\n{more}",
                 path("host_key").display(),
                 path("authorized_keys").display(),
                 path("sshd.pid").display(),
@@ -5652,6 +5952,26 @@ mod install_tests {
         Some((params, server))
     }
 
+    #[tokio::test]
+    async fn cancelling_after_the_last_byte_leaves_a_completed_folder_upload_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((remote, _server)) = reached(dir.path()).await else { return };
+        let folder = dir.path().join("shared");
+        std::fs::create_dir(&folder).unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"sent").unwrap();
+        let (tx, cancel) = tokio::sync::watch::channel(false);
+        let progress = |sent, total| {
+            if sent == total { tx.send_replace(true); }
+        };
+        let (path, _) = upload(
+            &remote.0.session, None, "file", source.to_str().unwrap(), false,
+            folder.to_str(), &cancel, &progress, &|| {},
+        ).await.unwrap();
+        assert!(*cancel.borrow());
+        assert_eq!(std::fs::read(path).unwrap(), b"sent");
+    }
+
     /// Over SSH as over QUIC: let go of while its writes wait on a host
     /// that takes in nothing more -- the channel's window full, its command
     /// reading none of it -- the connection ends soon after all the same,
@@ -5659,7 +5979,7 @@ mod install_tests {
     #[tokio::test]
     async fn a_write_stuck_on_a_full_channel_does_not_keep_a_connection_let_go_of() {
         let dir = tempfile::tempdir().unwrap();
-        let Some((mut params, _server)) = sshd_of_this_user(dir.path()) else {
+        let Some((mut params, _server)) = sshd_of_this_user(dir.path(), "") else {
             return;
         };
         params.remote_command = "sleep 60".into();
@@ -5686,6 +6006,84 @@ mod install_tests {
         let ended = tokio::time::timeout(LET_GO_WRITE + Duration::from_secs(3), going).await;
         assert!(ended.is_ok(), "still held, its write waiting");
         assert!(let_go.elapsed() >= LET_GO_WRITE, "the write had its grace");
+    }
+
+    /// The files page over a whole connection, beside the protocol's channel:
+    /// a folder, a file in it, a copy of that, and one sent into the folder,
+    /// which keeps what it had under that name. A host without SFTP says so,
+    /// and takes a file all the same.
+    #[tokio::test]
+    async fn a_folder_is_looked_at_and_sent_to_over_a_whole_connection() {
+        use files::Ask;
+        use serde_json::{json, Value};
+        /// What comes of `ask`, less how much of it is here so far.
+        async fn answer(out: &UnboundedSender<Out>, said: &mut UnboundedReceiver<Net>, ask: Out) -> Value {
+            out.send(ask).unwrap();
+            loop {
+                match said.recv().await.expect("still connected") {
+                    Net::Files(files) => {
+                        let files: Value = serde_json::from_str(&files.json()).unwrap();
+                        if files.get("here").is_none() {
+                            return files;
+                        }
+                    }
+                    Net::Uploaded { result, .. } => return json!(result.expect("it lands")),
+                    _ => {}
+                }
+            }
+        }
+        for sftp in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let more = if sftp { "Subsystem sftp internal-sftp\n" } else { "" };
+            let Some((mut params, _server)) = sshd_of_this_user(dir.path(), more) else {
+                return;
+            };
+            params.remote_command = "cat".into();
+            let folder = dir.path().join("it's a folder");
+            let (copies, mine) = (dir.path().join("copies"), dir.path().join("mine"));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir(&copies).unwrap();
+            std::fs::write(folder.join("a.txt"), "theirs").unwrap();
+            std::fs::write(&mine, "mine").unwrap();
+            let text = |path: &std::path::Path| path.to_str().unwrap().to_string();
+
+            let (out, out_rx) = unbounded_channel();
+            let (tell, mut said) = unbounded_channel();
+            let deliver = |net| drop(tell.send(net));
+            let asking = async {
+                let list = Ask::List { request: 1, folders: vec![text(&folder)] };
+                let listed = answer(&out, &mut said, Out::Files(list)).await;
+                if sftp {
+                    assert_eq!(listed["list"]["path"], json!(text(&folder)));
+                    assert_eq!(listed["list"]["entries"], json!([{ "name": "a.txt", "kind": "file", "size": "6 B" }]));
+                    assert_eq!(listed["list"]["upload"], json!(true));
+                    let (path, into) = (text(&folder.join("a.txt")), text(&copies));
+                    let read = Ask::Read { request: 2, path: path.clone(), into: into.clone() };
+                    let read = answer(&out, &mut said, Out::Files(read)).await;
+                    assert!(read["file"].to_string().contains("theirs"), "{read}");
+                    let copy = answer(&out, &mut said, Out::Files(Ask::Download { request: 3, path, into })).await;
+                    assert_eq!(copy["saved"], json!(text(&copies.join("a.txt"))));
+                    assert_eq!(std::fs::read(copies.join("a.txt")).unwrap(), b"theirs");
+                } else {
+                    assert_eq!(listed["error"], json!("off"));
+                }
+                let upload = Out::UploadTo {
+                    id: 4,
+                    name: "a.txt".into(),
+                    path: text(&mine),
+                    folder: text(&folder),
+                };
+                let landed = answer(&out, &mut said, upload).await;
+                assert_eq!(landed, json!(text(&folder.join("a (1).txt"))));
+                assert_eq!(std::fs::read(folder.join("a (1).txt")).unwrap(), b"mine");
+                assert_eq!(std::fs::read(folder.join("a.txt")).unwrap(), b"theirs");
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "and nothing else is left there");
+            };
+            tokio::select! {
+                ended = run(params, out_rx, &deliver) => panic!("it ended: {ended:?}"),
+                asked = tokio::time::timeout(Duration::from_secs(30), asking) => asked.expect("answered in time"),
+            }
+        }
     }
 
     #[tokio::test]

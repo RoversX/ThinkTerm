@@ -218,8 +218,11 @@ fun TerminalScreen(
     // No room for a split's panes side by side: one at a time.
     val configuration = LocalConfiguration.current
     val wide = configuration.screenWidthDp >= 700
-    // The column follows the user between hosts. A drawer belongs to its screen.
-    var showRight by remember(wide) { mutableStateOf(wide && settings.agentsPinned) }
+    // The column follows the user between hosts. A drawer belongs to its
+    // screen. With its files on show either stays as the device is turned
+    // (`turned`), what is open or on its way with it.
+    var turned by remember(wide) { mutableStateOf(model.files.shown) }
+    var showRight by remember(wide) { mutableStateOf(turned || (wide && settings.agentsPinned)) }
     // A keyboard of the device's own, open (desktop mode, a tablet's case).
     val hardKeyboard = configuration.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY &&
         configuration.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO
@@ -263,7 +266,9 @@ fun TerminalScreen(
     LaunchedEffect(wide, showRight, rightTracking) {
         rightSlide.updateBounds(lowerBound = 0f)
         if (wide) {
-            settings.agentsPinned = showRight
+            // One that stayed was not put there to be there every time.
+            turned = turned && showRight
+            if (!turned) settings.agentsPinned = showRight
             rightSlide.snapTo(0f)
         } else if (rightTracking) {
             rightSlide.trackCover { rightTarget }

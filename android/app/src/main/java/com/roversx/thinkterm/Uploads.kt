@@ -105,12 +105,15 @@ fun AttachButton(model: TerminalModel, glass: Backdrop?, width: Dp, height: Dp, 
 
 /// Files on their way to the host, over the keys: a bar for how far each
 /// has gone and a way to give it up; what it came to, for a moment after.
+/// Those that go into a folder of the files page show on that page
+/// (`onFiles`) while it is up.
 @Composable
-fun UploadStrip(model: TerminalModel, glass: Backdrop?) {
-    if (model.uploads.isEmpty()) return
+fun UploadStrip(model: TerminalModel, glass: Backdrop?, onFiles: Boolean = false) {
+    val uploads = model.uploads.filter { (it.into != null && model.files.shown) == onFiles }
+    if (uploads.isEmpty()) return
     val chrome = LocalChrome.current
     Column(Modifier.padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        for (upload in model.uploads) {
+        for (upload in uploads) {
             val fraction = if (upload.total > 0uL) upload.sent.toFloat() / upload.total.toFloat() else 0f
             Column(
                 Modifier
@@ -183,17 +186,18 @@ internal fun extension(mime: String?, fallback: String): String = when (mime) {
 }
 
 /// A photo as anything reads it: the camera's HEIF made a JPEG, as iOS
-/// hands over the picker's "compatible" encoding; others as they are.
-private fun sendPhoto(context: Context, model: TerminalModel, uri: Uri) {
+/// hands over the picker's "compatible" encoding; others as they are. `into`
+/// a folder of the host's, on the files page.
+internal fun sendPhoto(context: Context, model: TerminalModel, uri: Uri, into: String? = null) {
     val mime = context.contentResolver.getType(uri)
     if (mime == "image/heic" || mime == "image/heif") {
-        model.upload(stamped("Photo", "jpg")) { file ->
+        model.upload(stamped("Photo", "jpg"), into) { file ->
             val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri))
             file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
             bitmap.recycle()
         }
     } else {
-        model.upload(stamped("Photo", extension(mime, "jpg"))) { copy(context, uri, it) }
+        model.upload(stamped("Photo", extension(mime, "jpg")), into) { copy(context, uri, it) }
     }
 }
 
