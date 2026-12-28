@@ -1278,7 +1278,7 @@ struct ChatPage: View {
                 Button(action: onAgents) {
                     Image(systemName: "sidebar.right")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(agentsOpen ? Color.accentColor : Color.primary)
+                        .foregroundStyle(.primary)
                         .frame(width: 40, height: 40)
                         .glassBackground(in: .circle, interactive: true, lifted: true)
                         .frame(width: 46, height: 46)

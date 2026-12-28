@@ -1240,7 +1240,7 @@ fun ChatPage(
                             .semantics { contentDescription = agents; selected = agentsOpen },
                         contentAlignment = Alignment.Center,
                     ) {
-                        DesktopIcon("panel-right", size = 19.dp, tint = if (agentsOpen) LeadBlue else chrome.ink)
+                        DesktopIcon("panel-right", size = 19.dp, tint = chrome.ink)
                     }
                 }
             }
