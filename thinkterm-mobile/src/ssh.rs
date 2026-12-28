@@ -6022,7 +6022,7 @@ mod install_tests {
             loop {
                 match said.recv().await.expect("still connected") {
                     Net::Files(files) => {
-                        let files: Value = serde_json::from_str(&files.json()).unwrap();
+                        let files: Value = serde_json::from_str(&files.json(Some("1:2".into()))).unwrap();
                         if files.get("here").is_none() {
                             return files;
                         }

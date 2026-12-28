@@ -1027,7 +1027,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// `begun` is the upload as it was chosen (`beginUpload`), for one that
     /// took a while to load; none, begun now. Given a folder of the host's
     /// (`into`), it is left there and pasted nowhere.
-    func upload(name: String, data: Data, begun: UInt64? = nil, into folder: String? = nil) {
+    func upload(name: String, data: Data, begun: UInt64? = nil, into folder: UploadFolder? = nil) {
         guard !isShutDown else { return }
         let id = begun ?? beginUpload()
         guard let file = Self.uploadFile(named: name), (try? data.write(to: file)) != nil else {
@@ -1038,11 +1038,11 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
 
     /// An upload whose file could not be read is off. The files page covers
     /// where a note shows: there it is said where the upload would be.
-    func uploadUnread(_ id: UInt64, name: String, into folder: String?) {
+    func uploadUnread(_ id: UInt64, name: String, into folder: UploadFolder?) {
         core.cancelUpload(id: id)
         guard let folder else { return note(tr("upload.unread", name)) }
         let none = Self.uploadsFolder.appendingPathComponent(UUID().uuidString).appendingPathComponent(name)
-        show(Upload(id: id, name: name, file: none, into: folder, error: tr("chat.file.failed"), ended: Date()))
+        show(Upload(id: id, name: name, file: none, into: folder.path, error: tr("chat.file.failed"), ended: Date()))
     }
 
     /// An upload begun as its file is chosen: its path goes into the pane
@@ -1056,7 +1056,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     /// its own pace. Off the main thread, as a large file takes a while;
     /// and as a coordinated read, which has one in iCloud and not on the
     /// phone yet fetched first.
-    func upload(copying url: URL, into folder: String? = nil) {
+    func upload(copying url: URL, into folder: UploadFolder? = nil) {
         guard !isShutDown else { return }
         let name = url.lastPathComponent
         let id = beginUpload()
@@ -1109,13 +1109,13 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         return folder.appendingPathComponent(name.isEmpty ? "file" : name)
     }
 
-    private func startUpload(id: UInt64, name: String, file: URL, into folder: String?) {
+    private func startUpload(id: UInt64, name: String, file: URL, into folder: UploadFolder?) {
         if let folder {
-            core.uploadFileTo(id: id, name: name, path: file.path, folder: folder)
+            core.uploadFileTo(id: id, name: name, path: file.path, folder: folder.path, connection: folder.connection)
         } else {
             core.uploadFile(id: id, name: name, path: file.path)
         }
-        show(Upload(id: id, name: name, file: file, into: folder))
+        show(Upload(id: id, name: name, file: file, into: folder?.path))
     }
 
     private func show(_ upload: Upload) {

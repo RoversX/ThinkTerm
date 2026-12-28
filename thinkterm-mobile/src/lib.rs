@@ -882,8 +882,9 @@ impl Core {
     /// shows (`path` of its `list`), which must be there still: another name
     /// where that one is taken, as there. Its path is pasted nowhere. Why it
     /// did not go is `missing` or `denied` where the folder is the reason.
-    pub fn upload_file_to(&self, id: u64, name: String, path: String, folder: String) {
-        self.start_upload(id, &path.clone(), core::Cmd::UploadTo { id, name, path, folder });
+    /// Pass the connection from the same listing as the folder path.
+    pub fn upload_file_to(&self, id: u64, name: String, path: String, folder: String, connection: String) {
+        self.start_upload(id, &path.clone(), core::Cmd::UploadTo { id, name, path, folder, connection });
     }
 
     /// Discard only an explicitly removed, definitely unsent attachment.

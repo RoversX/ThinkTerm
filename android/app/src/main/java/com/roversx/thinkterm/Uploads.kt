@@ -188,7 +188,7 @@ internal fun extension(mime: String?, fallback: String): String = when (mime) {
 /// A photo as anything reads it: the camera's HEIF made a JPEG, as iOS
 /// hands over the picker's "compatible" encoding; others as they are. `into`
 /// a folder of the host's, on the files page.
-internal fun sendPhoto(context: Context, model: TerminalModel, uri: Uri, into: String? = null) {
+internal fun sendPhoto(context: Context, model: TerminalModel, uri: Uri, into: UploadFolder? = null) {
     val mime = context.contentResolver.getType(uri)
     if (mime == "image/heic" || mime == "image/heif") {
         model.upload(stamped("Photo", "jpg"), into) { file ->

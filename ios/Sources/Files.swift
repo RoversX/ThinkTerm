@@ -37,10 +37,17 @@ struct HostEntry: Decodable {
     let size: String?
 }
 
+/// Captured together before the system picker opens.
+struct UploadFolder: Equatable {
+    let path: String
+    let connection: String
+}
+
 /// A folder of the host's, and what is in it.
 struct HostFolder: Decodable {
     let name: String
     let path: String
+    let connection: String
     let parents: [HostParent]
     /// Its path as a person at the host writes it.
     let written: String
@@ -51,6 +58,8 @@ struct HostFolder: Decodable {
     let cut: Bool
     /// Whether a file can be left in it.
     let upload: Bool
+
+    var destination: UploadFolder { UploadFolder(path: path, connection: connection) }
 
     var place: HostPlace { HostPlace(name: name, path: path, parents: parents) }
 
@@ -99,6 +108,7 @@ func whyNotThere(_ error: String) -> String {
     switch error {
     case "missing": return tr("files.no_folder")
     case "denied": return tr("files.read_only")
+    case "connection_changed": return tr("files.reselect")
     default: return error
     }
 }
@@ -158,7 +168,7 @@ func whyNotThere(_ error: String) -> String {
     /// Where a link's picture goes, should it lead to one.
     @ObservationIgnored private var into: URL?
     // A picker can outlive the connection that supplied its destination.
-    @ObservationIgnored var uploadFolder: String?
+    @ObservationIgnored var uploadFolder: UploadFolder?
     /// The list was pulled for the folder on its way: its spinner waits.
     @ObservationIgnored private var pull: CheckedContinuation<Void, Never>?
     var pulled: Bool { pull != nil }
@@ -226,9 +236,9 @@ func whyNotThere(_ error: String) -> String {
         await withCheckedContinuation { pull = $0 }
     }
 
-    /// The connection is back: what went with it is asked for again.
+    /// Refresh the destination for future picks. An open picker keeps its original connection.
     func reconnected() {
-        if lost { refresh() }
+        if !waiting && (lost || (refused == nil && folder?.upload == true)) { refresh() }
     }
 
     /// A file was left in `path`: it shows, if that folder does or is to.
@@ -539,7 +549,7 @@ struct FilesBar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let folder = files.folder, folder.upload, files.refused == nil {
-                leaveHere(folder.path)
+                leaveHere(folder.destination)
             }
         }
         .frame(height: 44)
@@ -622,23 +632,23 @@ struct FilesBar: View {
 
     /// The +: a photo, a file or the clipboard's picture, left in `folder` of
     /// the host's, as the paperclip leaves one for the command line.
-    private func leaveHere(_ folder: String) -> some View {
+    private func leaveHere(_ folder: UploadFolder) -> some View {
         Menu {
             Section(tr("files.upload")) {
                 Button {
-                    guard files.folder?.path == folder else { return }
+                    guard files.folder?.destination == folder else { return }
                     files.uploadFolder = folder
                     pickingPhotos = true
                 } label: { Label(tr("attach.photo"), systemImage: "photo.on.rectangle") }
                 Button {
-                    guard files.folder?.path == folder else { return }
+                    guard files.folder?.destination == folder else { return }
                     files.uploadFolder = folder
                     pickingFiles = true
                 } label: { Label(tr("attach.file"), systemImage: "folder") }
                 // Asked whether, not what: looking at it is the user's to allow.
                 if UIPasteboard.general.hasImages {
                     Button {
-                        guard files.folder?.path == folder, let image = UIPasteboard.general.image else { return }
+                        guard files.folder?.destination == folder, let image = UIPasteboard.general.image else { return }
                         let (name, begun) = (KeyBar.stamped("Pasted", "png"), model.beginUpload())
                         KeyCaps.tap()
                         // A large one takes a while to make a file of.
@@ -660,7 +670,7 @@ struct FilesBar: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .disabled(!connected)
+        .disabled(!connected || files.waiting)
         .accessibilityLabel(tr("files.upload"))
     }
 }

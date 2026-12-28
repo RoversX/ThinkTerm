@@ -107,9 +107,13 @@ data class HostPlace(val name: String, val path: String, val parents: List<HostP
 
 data class HostParent(val name: String, val path: String)
 
+/// Captured together before the system picker opens.
+data class UploadFolder(val path: String, val connection: String)
+
 /// A folder of the host's, and what is in it.
 data class HostFolder(
     val place: HostPlace,
+    val connection: String,
     /// Its path as a person at the host writes it.
     val written: String,
     /// What the name of something in it is put after, for that one's path.
@@ -120,6 +124,8 @@ data class HostFolder(
     /// Whether a file can be left in it.
     val upload: Boolean,
 ) {
+    val destination get() = UploadFolder(place.path, connection)
+
     fun place(of: HostEntry) =
         HostPlace(of.name, within + of.name, listOf(HostParent(place.name, place.path)) + place.parents)
 }
@@ -163,6 +169,7 @@ class FilesSaid(
                 HostParent(it.getString("name"), it.getString("path"))
             }),
             written = o.getString("written"),
+            connection = o.getString("connection"),
             within = o.getString("within"),
             entries = o.optJSONArray("entries").each {
                 HostEntry(it.getString("name"), it.getString("kind"), it.optString("size").ifEmpty { null })
@@ -194,6 +201,7 @@ private val UNSEEN = Regex("[\\p{Cc}\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-
 internal fun whyNotThere(error: String): String = when (error) {
     "missing" -> tr("files.no_folder")
     "denied" -> tr("files.read_only")
+    "connection_changed" -> tr("files.reselect")
     else -> error
 }
 
@@ -262,7 +270,7 @@ class HostFiles(
     /// Where a link's picture goes, should it lead to one.
     private var into: File? = null
     // A picker can outlive the connection that supplied its destination.
-    var uploadFolder: String? = null
+    var uploadFolder: UploadFolder? = null
 
     fun hostChanged() {
         giveUp()
@@ -317,9 +325,9 @@ class HostFiles(
         ask(if (shown == null) want else Want(shown.place.path, shown.place), byPull)
     }
 
-    /// The connection is back: what went with it is asked for again.
+    /// Refresh the destination for future picks. An open picker keeps its original connection.
     fun reconnected() {
-        if (lost) refresh()
+        if (!waiting && (lost || (refused == null && folder?.upload == true))) refresh()
     }
 
     /// A file was left in `path`: it shows, if that folder does or is to.
@@ -618,7 +626,7 @@ fun FilesBar(model: TerminalModel, compact: Boolean, modifier: Modifier = Modifi
             }
             PlacesMenu(model, here, menu) { menu = false }
         }
-        LeaveHere(model, files.folder?.takeIf { it.upload && files.refused == null }?.place?.path)
+        LeaveHere(model, files.folder?.takeIf { it.upload && files.refused == null }?.destination)
     }
 }
 
@@ -654,7 +662,7 @@ private fun PlacesMenu(model: TerminalModel, here: HostPlace, expanded: Boolean,
 /// the host's, as the paperclip leaves one for the command line; none where
 /// nothing can be left.
 @Composable
-private fun LeaveHere(model: TerminalModel, folder: String?) {
+private fun LeaveHere(model: TerminalModel, folder: UploadFolder?) {
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     val files = model.files
@@ -681,7 +689,7 @@ private fun LeaveHere(model: TerminalModel, folder: String?) {
         }
     }
     if (folder == null) return
-    val enabled = model.listReady() && !model.reconnecting
+    val enabled = model.listReady() && !model.reconnecting && !files.waiting
     val label = tr("files.upload")
     val primary = MaterialTheme.colorScheme.onSurface
     Box {

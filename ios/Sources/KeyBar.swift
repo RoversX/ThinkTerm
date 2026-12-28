@@ -180,7 +180,7 @@ struct KeyBar: View {
     /// Begun as it is chosen: its path goes into the pane focused now,
     /// however long the photo takes to load. `into` a folder of the host's,
     /// on the files page.
-    static func send(_ item: PhotosPickerItem, to model: TerminalModel, into folder: String? = nil) {
+    static func send(_ item: PhotosPickerItem, to model: TerminalModel, into folder: UploadFolder? = nil) {
         let begun = model.beginUpload()
         Task {
             guard let data = try? await item.loadTransferable(type: Data.self) else {

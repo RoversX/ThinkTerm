@@ -729,7 +729,8 @@
     "files.full": "Auf diesem Gerät ist nicht genug Speicherplatz",
     "files.failed": "Ordner kann nicht geöffnet werden",
     "files.no_folder": "Ordner fehlt",
-    "files.read_only": "Keine Schreibberechtigung"
+    "files.read_only": "Keine Schreibberechtigung",
+    "files.reselect": "Aktualisieren und neu wählen"
   },
   "en-US": {
     "about.build": "Build",
@@ -1461,7 +1462,8 @@
     "files.full": "There isn’t enough space on this device",
     "files.failed": "Couldn’t open this folder",
     "files.no_folder": "Folder is gone",
-    "files.read_only": "Not allowed here"
+    "files.read_only": "Not allowed here",
+    "files.reselect": "Refresh and choose again"
   },
   "fr-FR": {
     "about.build": "Compilation",
@@ -2193,7 +2195,8 @@
     "files.full": "Il n’y a pas assez d’espace sur cet appareil",
     "files.failed": "Impossible d’ouvrir ce dossier",
     "files.no_folder": "Dossier introuvable",
-    "files.read_only": "Écriture non autorisée"
+    "files.read_only": "Écriture non autorisée",
+    "files.reselect": "Actualisez et resélectionnez"
   },
   "ja-JP": {
     "about.build": "ビルド",
@@ -2925,7 +2928,8 @@
     "files.full": "このデバイスの空き容量が足りません",
     "files.failed": "このフォルダを開けません",
     "files.no_folder": "フォルダがありません",
-    "files.read_only": "書き込み権限がありません"
+    "files.read_only": "書き込み権限がありません",
+    "files.reselect": "更新して再選択してください"
   },
   "zh-CN": {
     "about.build": "构建",
@@ -3657,6 +3661,7 @@
     "files.full": "这台设备的空间不够了",
     "files.failed": "打不开这个文件夹",
     "files.no_folder": "文件夹不在了",
-    "files.read_only": "这里没有写入权限"
+    "files.read_only": "这里没有写入权限",
+    "files.reselect": "请刷新目录后重新选择"
   }
 }

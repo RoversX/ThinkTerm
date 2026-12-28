@@ -304,6 +304,7 @@ pub enum Cmd {
         name: String,
         path: String,
         folder: String,
+        connection: String,
     },
     FinishChatUpload { id: u64, discard: bool },
     CancelUpload(u64),
@@ -760,7 +761,7 @@ struct PendingSubmission {
 struct UploadStart {
     host: Option<(String, u16, String)>,
     /// A folder picked in Files belongs to this particular connection.
-    connection: Option<(u64, u64)>,
+    connection: Option<String>,
 }
 
 /// Never use a pathname from the composer as authority to remove a file.
@@ -2612,15 +2613,20 @@ impl State {
                     }
                 }
             }
-            Cmd::UploadTo { id, name, path, folder } => {
+            Cmd::UploadTo { id, name, path, folder, connection } => {
                 self.upload_panes.remove(&id);
-                // The same address can reach a different machine after a redial.
+                // The picker can outlive the listing's connection. UploadFor
+                // only runs once it returns, before the local file is copied.
                 let same = self.upload_hosts.remove(&id).is_some_and(|begun| {
                     begun.host.is_some() && begun.host == self.last_host
-                        && begun.connection.is_some() && begun.connection == self.upload_connection()
+                        && begun.connection.as_ref() == Some(&connection)
+                        && begun.connection == self.upload_connection()
                 });
-                let link = self.link.as_ref().filter(|_| same);
-                match link.and_then(|link| link.upload_to(id, name, path, folder)) {
+                if !same {
+                    self.upload_ended(id, Err("connection_changed".into()));
+                    return;
+                }
+                match self.link.as_ref().and_then(|link| link.upload_to(id, name, path, folder)) {
                     Some(dial) => {
                         self.upload_dials.insert(id, dial);
                     }
@@ -3203,7 +3209,7 @@ impl State {
     }
 
     fn say_of_files(&self, said: Said) {
-        self.notify.on_published("files".into(), said.json());
+        self.notify.on_published("files".into(), said.json(self.upload_connection()));
     }
 
     /// What the files page asked on `dial`, or on any, is not answered.
@@ -3249,10 +3255,10 @@ impl State {
         }
     }
 
-    fn upload_connection(&self) -> Option<(u64, u64)> {
+    fn upload_connection(&self) -> Option<String> {
         use thinkterm_session::host::PduLink;
         let link = self.link.as_ref().filter(|link| link.is_open())?;
-        Some((self.link_serial, link.connection_generation()))
+        Some(format!("{}:{}", self.link_serial, link.connection_generation()))
     }
 
     fn upload_owner(&self) -> Option<UploadOwner> {
@@ -3734,6 +3740,8 @@ impl State {
             Net::MonitorOpened { generation, latency_ms } => self.monitor.opened(generation, latency_ms),
             Net::MonitorLines { generation, lines } => self.monitor.lines(generation, lines, &*self.notify),
             Net::MonitorEnded { generation, reason } => self.monitor.ended(generation, reason, &*self.notify),
+            // A late listing must not be stamped with the new connection.
+            Net::Files(_) if earlier => self.files_lost(Some(dial)),
             Net::Files(said) => {
                 if self.files.takes(&said) {
                     self.say_of_files(said);
@@ -7803,7 +7811,10 @@ mod tests {
         let mut state = state();
         let mut wire = chat_link(&mut state);
         let host = |name: &str| Some((name.to_string(), 22, "me".to_string()));
-        let upload = |id| Cmd::UploadTo { id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into() };
+        let connection = state.upload_connection().unwrap();
+        let upload = |id| Cmd::UploadTo {
+            id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into(), connection: connection.clone(),
+        };
         state.last_host = host("one");
         state.handle(Cmd::UploadFor(1));
         state.handle(upload(1));
@@ -7826,16 +7837,47 @@ mod tests {
             state.last_host = Some(("server".into(), 22, "me".into()));
             state.handle(Cmd::FilesList { request: 7, path: "/old".into() });
             assert!(matches!(wire.try_recv(), Ok(Out::Files(Ask::List { request: 7, .. }))));
+            let connection = state.upload_connection().unwrap();
             state.published.lock().unwrap().uploads.insert(1, Default::default());
             state.handle(Cmd::UploadFor(1));
             state.handle(forget);
             assert!(!state.files.takes(&Said::lost(7)));
-            state.handle(Cmd::UploadTo { id: 1, name: "a".into(), path: "/phone/a".into(), folder: "/old".into() });
+            state.handle(Cmd::UploadTo { id: 1, name: "a".into(), path: "/phone/a".into(), folder: "/old".into(), connection });
             let upload = upload_now(&state, 1);
             assert!(upload.done && !upload.error.is_empty());
             assert!(wire.try_recv().is_err());
             assert!(state.upload_connection().is_some());
         }
+    }
+
+    #[test]
+    fn a_folder_chosen_before_the_picker_cannot_follow_a_redial() {
+        let mut state = state();
+        let _wire = chat_link(&mut state);
+        state.last_host = Some(("server".into(), 22, "me".into()));
+        let folder = "/chosen".to_string();
+        let picked_on = state.upload_connection().unwrap();
+        let link = state.link.clone().unwrap();
+        let (_, mut newer) = crate::link::test_dial(&link);
+        link.opened(None);
+        let current = state.upload_connection().unwrap();
+        assert_ne!(picked_on, current);
+        // The picker returns only now. Both preparation and upload start
+        // on the new connection, but the folder came from the old one.
+        state.published.lock().unwrap().uploads.insert(1, Default::default());
+        state.handle(Cmd::UploadFor(1));
+        let upload = |id, connection| Cmd::UploadTo {
+            id, name: "a".into(), path: "/phone/a".into(), folder: folder.clone(), connection,
+        };
+        state.handle(upload(1, picked_on));
+        assert!(newer.try_recv().is_err());
+        let status = upload_now(&state, 1);
+        assert!(status.done);
+        assert_eq!(status.error, "connection_changed");
+        // Selecting the very same path on the new connection works.
+        state.handle(Cmd::UploadFor(2));
+        state.handle(upload(2, current));
+        assert!(matches!(newer.try_recv(), Ok(crate::ssh::Out::UploadTo { id: 2, .. })));
     }
 
     #[test]
@@ -7845,7 +7887,10 @@ mod tests {
         state.last_host = Some(("server".into(), 22, "me".into()));
         let send = |state: &mut State, id| {
             state.published.lock().unwrap().uploads.insert(id, Default::default());
-            state.handle(Cmd::UploadTo { id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into() });
+            state.handle(Cmd::UploadTo {
+                id, name: "a".into(), path: "/phone/a".into(), folder: "/src".into(),
+                connection: state.upload_connection().unwrap(),
+            });
             let upload = upload_now(state, id);
             assert!(upload.done && !upload.error.is_empty());
         };

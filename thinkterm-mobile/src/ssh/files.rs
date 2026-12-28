@@ -629,6 +629,8 @@ struct Answer<'a> {
 struct Folder<'a> {
     /// Its path, to ask for it by.
     path: &'a str,
+    /// Local to this app. Keep it with the path while the picker is open.
+    connection: String,
     /// The same as a person at the host writes it.
     written: String,
     name: String,
@@ -678,11 +680,14 @@ impl<'a> Row<'a> {
 impl Said {
     /// As the apps read it (`Notify::on_published`, "files"). Made on the
     /// core's thread, a file laid out as the ones a chat shows.
-    pub(crate) fn json(self) -> String {
+    pub(crate) fn json(self, connection: Option<String>) -> String {
         let answer = Answer { request: self.request, ..Default::default() };
         let json = |answer: Answer| serde_json::to_string(&answer).unwrap_or_default();
         match self.what {
-            What::Listed(listing) => json(Answer { list: Some(listing.folder()), ..answer }),
+            What::Listed(listing) => match connection {
+                Some(connection) => json(Answer { list: Some(listing.folder(connection)), ..answer }),
+                None => json(Answer { error: Some("lost"), ..answer }),
+            },
             What::Shown { file, saved } => {
                 let mut layout = Chat::new(0, "");
                 layout.apply(Ev::File { file });
@@ -701,7 +706,7 @@ impl Said {
 }
 
 impl Listing {
-    fn folder(&self) -> Folder<'_> {
+    fn folder(&self, connection: String) -> Folder<'_> {
         let name = |path: &str| last_part(path).unwrap_or("/").to_string();
         let mut parents = Vec::new();
         let mut remaining = PARENT_BYTES;
@@ -716,6 +721,7 @@ impl Listing {
         }
         Folder {
             path: &self.path,
+            connection,
             written: written(&self.path, self.windows),
             name: name(&self.path),
             within: within(&self.path, ""),
@@ -843,7 +849,7 @@ mod tests {
     fn listing(path: &str, windows: Option<bool>, entries: Vec<Entry>) -> serde_json::Value {
         let listing = Listing { path: path.into(), entries, cut: false, windows };
         let said = Said { request: 7, what: What::Listed(listing) };
-        serde_json::from_str(&said.json()).unwrap()
+        serde_json::from_str(&said.json(Some("1:2".into()))).unwrap()
     }
 
     fn entry(name: &str, kind: Kind, size: u64) -> Entry {
@@ -918,6 +924,7 @@ mod tests {
         let told = listing("/home/me/src", Some(false), entries);
         assert_eq!(told["request"], 7);
         let list = &told["list"];
+        assert_eq!(list["connection"], "1:2");
         assert_eq!(
             (&list["path"], &list["written"], &list["name"], &list["within"], &list["upload"], &list["cut"]),
             (
@@ -976,7 +983,7 @@ mod tests {
         for size in [0, 1, 1023, 1024, 1536, 1_048_575, 1 << 20, 3 << 20, (1 << 30) - 1, 5 << 30, 1 << 42] {
             let file = FileShown { size, text: Some(String::new()), ..Default::default() };
             let said = Said { request: 1, what: What::Shown { file, saved: None } };
-            let told: serde_json::Value = serde_json::from_str(&said.json()).unwrap();
+            let told: serde_json::Value = serde_json::from_str(&said.json(Some("1:2".into()))).unwrap();
             assert_eq!(told["file"]["size"], size_words(size), "{size}");
         }
     }
@@ -1238,7 +1245,7 @@ mod host_tests {
 
         async fn hear(&mut self) {
             match self.hears.recv().await.expect("the connection is up") {
-                Net::Files(said) => self.kept.push(serde_json::from_str(&said.json()).unwrap()),
+                Net::Files(said) => self.kept.push(serde_json::from_str(&said.json(Some("1:2".into()))).unwrap()),
                 Net::Data(data) => self.terminal.extend(data),
                 _ => {}
             }

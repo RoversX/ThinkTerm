@@ -470,6 +470,7 @@ EXTRA = {
     "files.failed": ["Couldn’t open this folder", "打不开这个文件夹", "このフォルダを開けません", "Impossible d’ouvrir ce dossier", "Ordner kann nicht geöffnet werden"],
     "files.no_folder": ["Folder is gone", "文件夹不在了", "フォルダがありません", "Dossier introuvable", "Ordner fehlt"],
     "files.read_only": ["Not allowed here", "这里没有写入权限", "書き込み権限がありません", "Écriture non autorisée", "Keine Schreibberechtigung"],
+    "files.reselect": ["Refresh and choose again", "请刷新目录后重新选择", "更新して再選択してください", "Actualisez et resélectionnez", "Aktualisieren und neu wählen"],
     # the app's own device in a tailnet
     "tn.join": ["Join a Tailnet", "加入 Tailnet", "Tailnet に参加", "Rejoindre un tailnet", "Einem Tailnet beitreten"],
     "tn.join.foot": ["ThinkTerm joins as a device of its own: the Tailscale app is not needed. Experimental.", "ThinkTerm 以独立设备加入，不需要另装 Tailscale。实验功能。", "ThinkTerm は独立したデバイスとして参加します。Tailscale アプリは不要です。試験的な機能です。", "ThinkTerm rejoint le tailnet comme un appareil à part : l’app Tailscale n’est pas nécessaire. Expérimental.", "ThinkTerm tritt als eigenes Gerät bei: Die Tailscale-App wird nicht benötigt. Experimentell."],

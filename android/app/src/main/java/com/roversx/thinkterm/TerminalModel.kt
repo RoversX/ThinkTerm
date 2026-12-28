@@ -1873,7 +1873,7 @@ class TerminalModel(
     /// thread, which the upload then reads at its own pace. The pane is the
     /// one focused now, as it is chosen, however long the copy takes. Given
     /// a folder of the host's (`into`), it is left there and pasted nowhere.
-    fun upload(name: String, into: String? = null, write: (File) -> Unit) {
+    fun upload(name: String, into: UploadFolder? = null, write: (File) -> Unit) {
         val clean = name.ifEmpty { "file" }.replace('/', '_')
         val id = core.uploadBegin()
         copier.execute {
@@ -1891,7 +1891,7 @@ class TerminalModel(
                     core.cancelUpload(id)
                     // The files page covers where a note shows.
                     if (into == null) note(tr("upload.unread", clean))
-                    else show(Upload(id, clean, file, into, error = tr("chat.file.failed"), ended = SystemClock.uptimeMillis()))
+                    else show(Upload(id, clean, file, into.path, error = tr("chat.file.failed"), ended = SystemClock.uptimeMillis()))
                 } else {
                     startUpload(id, clean, file, into)
                 }
@@ -1902,9 +1902,10 @@ class TerminalModel(
     /// Give an upload up: the host keeps nothing of it.
     fun cancelUpload(id: ULong) = core.cancelUpload(id)
 
-    private fun startUpload(id: ULong, name: String, file: File, into: String?) {
-        if (into == null) core.uploadFile(id, name, file.path) else core.uploadFileTo(id, name, file.path, into)
-        show(Upload(id, name, file, into))
+    private fun startUpload(id: ULong, name: String, file: File, into: UploadFolder?) {
+        if (into == null) core.uploadFile(id, name, file.path)
+        else core.uploadFileTo(id, name, file.path, into.path, into.connection)
+        show(Upload(id, name, file, into?.path))
     }
 
     private fun show(upload: Upload) {
