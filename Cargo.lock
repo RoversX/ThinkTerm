@@ -1434,6 +1434,7 @@ dependencies = [
  "wezterm-ssh",
  "wezterm-term",
  "winapi",
+ "winapi-util",
 ]
 
 [[package]]

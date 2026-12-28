@@ -629,6 +629,32 @@ pub fn load_config_file_for_import(path: &Path) -> anyhow::Result<ConfigImportRe
     Config::load_file_for_import(path)
 }
 
+// Windows watches a directory handle, even for an individual file. A
+// replacement directory at the same path needs a new handle on reload.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchDirectory {
+    volume: u64,
+    index: u64,
+}
+
+#[cfg(windows)]
+impl WatchDirectory {
+    fn for_path(path: &Path) -> Option<Self> {
+        let dir = if path.metadata().ok()?.is_dir() {
+            path
+        } else {
+            path.parent()?
+        };
+        let handle = winapi_util::Handle::from_path_any(dir).ok()?;
+        let info = winapi_util::file::information(handle).ok()?;
+        Some(Self {
+            volume: info.volume_serial_number(),
+            index: info.file_index(),
+        })
+    }
+}
+
 struct ConfigInner {
     config: Arc<Config>,
     config_file: Option<PathBuf>,
@@ -636,6 +662,8 @@ struct ConfigInner {
     warnings: Vec<String>,
     generation: usize,
     watcher: Option<notify::RecommendedWatcher>,
+    #[cfg(windows)]
+    watched_paths: HashMap<PathBuf, Option<WatchDirectory>>,
     subscribers: HashMap<usize, Box<dyn Fn(&Config) -> bool + Send>>,
 }
 
@@ -648,6 +676,8 @@ impl ConfigInner {
             warnings: vec![],
             generation: 0,
             watcher: None,
+            #[cfg(windows)]
+            watched_paths: Default::default(),
             subscribers: HashMap::new(),
         }
     }
@@ -671,7 +701,7 @@ impl ConfigInner {
         self.subscribers.retain(|_, notify| notify(config));
     }
 
-    fn watch_path(&mut self, path: PathBuf) {
+    fn watch_path(&mut self, path: &Path) -> bool {
         if self.watcher.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             const DELAY: Duration = Duration::from_millis(200);
@@ -720,11 +750,65 @@ impl ConfigInner {
             });
             self.watcher.replace(watcher);
         }
-        if let Some(watcher) = self.watcher.as_mut() {
-            use notify::Watcher;
-            watcher
-                .watch(&path, notify::RecursiveMode::NonRecursive)
-                .ok();
+        use notify::Watcher;
+        self.watcher
+            .as_mut()
+            .unwrap()
+            .watch(path, notify::RecursiveMode::NonRecursive)
+            .is_ok()
+    }
+
+    #[cfg(windows)]
+    fn update_watch_paths(&mut self, paths: Vec<PathBuf>) {
+        use notify::Watcher;
+
+        if !self.config.automatically_reload_config {
+            self.watcher = None;
+            self.watched_paths.clear();
+            return;
+        }
+
+        // Registering an existing path again with the Windows backend
+        // replaces its entry without cancelling the previous directory read.
+        // Match the backend's absolute keys without resolving symlinks.
+        let mut wanted = std::collections::HashSet::new();
+        for path in paths {
+            let path = if path.is_absolute() {
+                path
+            } else if let Ok(dir) = std::env::current_dir() {
+                dir.join(path)
+            } else {
+                continue;
+            };
+            if !wanted.insert(path.clone()) {
+                continue;
+            }
+
+            let directory = WatchDirectory::for_path(&path);
+            if let Some(previous) = self.watched_paths.get(&path) {
+                // A missing file can still be recreated in the watched directory.
+                if directory.is_none() || directory == *previous {
+                    continue;
+                }
+                if let Some(watcher) = self.watcher.as_mut() {
+                    if watcher.unwatch(&path).is_err() {
+                        continue;
+                    }
+                }
+                self.watched_paths.remove(&path);
+            }
+            if self.watch_path(&path) {
+                self.watched_paths.insert(path, directory);
+            }
+        }
+
+        // An invalid or temporarily missing config may have an incomplete
+        // dependency list. Keep the last working watches so edits can fix it.
+        if self.error.is_none() && self.config_file.is_some() {
+            if let Some(watcher) = self.watcher.as_mut() {
+                self.watched_paths
+                    .retain(|path, _| wanted.contains(path) || watcher.unwatch(path).is_err());
+            }
         }
     }
 
@@ -803,9 +887,12 @@ impl ConfigInner {
         }
 
         self.notify();
+        #[cfg(windows)]
+        self.update_watch_paths(watch_paths);
+        #[cfg(not(windows))]
         if self.config.automatically_reload_config {
             for path in watch_paths {
-                self.watch_path(path);
+                self.watch_path(&path);
             }
         }
     }
@@ -1073,6 +1160,77 @@ mod runtime_file_name_tests {
             assert_ne!(debug, scoped_runtime_file_name(base, false));
             assert_eq!(debug, format!("{base}-debug"));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_watch_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_a_directory_rebinds_the_file_watch() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("current");
+        let file = root.join("config.lua");
+        std::fs::create_dir(&root)?;
+        std::fs::write(&file, "")?;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = ConfigInner::new();
+        state.watcher = Some(notify::recommended_watcher(tx)?);
+        state.config_file = Some(file.clone());
+        state.update_watch_paths(vec![file.clone()]);
+        let original = state.watched_paths[&file].unwrap();
+
+        std::fs::rename(&root, dir.path().join("previous"))?;
+        std::fs::create_dir(&root)?;
+        std::fs::write(&file, "")?;
+        state.update_watch_paths(vec![file.clone()]);
+        assert!(state.watched_paths[&file].unwrap() != original);
+        // Only count an event from the next write.
+        while rx.try_recv().is_ok() {}
+        std::fs::write(&file, "return {}")?;
+        let event = rx.recv_timeout(Duration::from_secs(3))??;
+        assert!(event.paths.contains(&file));
+        Ok(())
+    }
+
+    #[test]
+    fn watches_follow_successful_reloads_and_retry_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.lua");
+        let module = dir.path().join("module.lua");
+        std::fs::write(&file, "").unwrap();
+
+        let mut state = ConfigInner::new();
+        // Keep this test independent of the process-wide reload callback.
+        state.watcher = Some(notify::recommended_watcher(|_| {}).unwrap());
+        state.config_file = Some(file.clone());
+        let paths = vec![file.clone(), file.clone(), module.clone()];
+        state.update_watch_paths(paths.clone());
+        assert_eq!(state.watched_paths.len(), 1);
+        assert!(state.watched_paths.contains_key(&file));
+
+        std::fs::write(&module, "").unwrap();
+        state.update_watch_paths(paths.clone());
+        state.update_watch_paths(paths);
+        assert_eq!(state.watched_paths.len(), 2);
+
+        state.error = Some("invalid configuration".into());
+        state.update_watch_paths(vec![file.clone()]);
+        assert!(state.watched_paths.contains_key(&module));
+        state.error = None;
+        state.config_file = None;
+        state.update_watch_paths(vec![]);
+        assert_eq!(state.watched_paths.len(), 2);
+
+        state.config_file = Some(file.clone());
+        state.update_watch_paths(vec![file.clone()]);
+        assert!(!state.watched_paths.contains_key(&module));
+        Arc::make_mut(&mut state.config).automatically_reload_config = false;
+        state.update_watch_paths(vec![file]);
+        assert!(state.watched_paths.is_empty());
+        assert!(state.watcher.is_none());
     }
 }
 
