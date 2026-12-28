@@ -21,6 +21,9 @@ pub type SendFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// A boxed future for a link whose futures are not (a browser).
 pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
 
+/// A client of this mirror needs the terminal owner's answer to its paste.
+pub type PasteReply = Box<dyn FnOnce(anyhow::Result<()>) + Send>;
+
 /// One thing the user gave a remote pane.
 ///
 /// Keys, pastes and mouse reports travel as their own requests; the pty
@@ -38,6 +41,7 @@ pub enum PaneInput {
         input_serial: InputSerial,
     },
     Paste(String),
+    ForwardedPaste(String, PasteReply),
     Mouse(MouseEvent),
     EraseScrollback(ScrollbackEraseMode),
 }
@@ -50,7 +54,9 @@ impl PaneInput {
     pub fn weight(&self) -> usize {
         match self {
             PaneInput::Bytes(data) => data.len().max(INPUT_ITEM_FLOOR),
-            PaneInput::Paste(text) => text.len().max(INPUT_ITEM_FLOOR),
+            PaneInput::Paste(text) | PaneInput::ForwardedPaste(text, _) => {
+                text.len().max(INPUT_ITEM_FLOOR)
+            }
             PaneInput::Key { .. } | PaneInput::Mouse(_) | PaneInput::EraseScrollback(_) => {
                 INPUT_ITEM_FLOOR
             }
@@ -61,7 +67,9 @@ impl PaneInput {
         match self {
             PaneInput::Bytes(data) => format!("{} bytes", data.len()),
             PaneInput::Key { .. } => "a key".to_string(),
-            PaneInput::Paste(text) => format!("a paste of {} bytes", text.len()),
+            PaneInput::Paste(text) | PaneInput::ForwardedPaste(text, _) => {
+                format!("a paste of {} bytes", text.len())
+            }
             PaneInput::Mouse(_) => "a mouse report".to_string(),
             PaneInput::EraseScrollback(_) => "a scrollback erase".to_string(),
         }
@@ -85,8 +93,9 @@ impl PaneInput {
         }
     }
 
-    pub fn into_pdu(self, pane_id: PaneId) -> Pdu {
-        match self {
+    fn into_request(self, pane_id: PaneId) -> (Pdu, Option<PasteReply>) {
+        let mut reply = None;
+        let pdu = match self {
             PaneInput::Bytes(data) => Pdu::WriteToPane(WriteToPane { pane_id, data }),
             PaneInput::Key {
                 event,
@@ -97,6 +106,10 @@ impl PaneInput {
                 input_serial,
             }),
             PaneInput::Paste(data) => Pdu::SendPaste(SendPaste { pane_id, data }),
+            PaneInput::ForwardedPaste(data, done) => {
+                reply = Some(done);
+                Pdu::SendPaste(SendPaste { pane_id, data })
+            }
             PaneInput::Mouse(event) => Pdu::SendMouseEvent(SendMouseEvent { pane_id, event }),
             PaneInput::EraseScrollback(erase_mode) => {
                 Pdu::EraseScrollbackRequest(EraseScrollbackRequest {
@@ -104,7 +117,8 @@ impl PaneInput {
                     erase_mode,
                 })
             }
-        }
+        };
+        (pdu, reply)
     }
 }
 
@@ -242,9 +256,8 @@ pub trait PaneLink: PduLink {
 /// one before it is on the wire, then waits for the answers. No request
 /// waits for an answer before the next is sent: the wire keeps the order,
 /// and the server applies one connection's input to a pane in the order
-/// it arrives. The answers only settle what counts against
-/// `INPUT_QUEUE_LIMIT`, so a stalled link ends in refused input, not in
-/// input sent out of order.
+/// it arrives. Answers settle what counts against `INPUT_QUEUE_LIMIT`
+/// and complete any paste forwarded on another client's behalf.
 pub async fn drain_pane_inputs<L: PaneLink>(
     link: &L,
     remote_pane_id: PaneId,
@@ -267,24 +280,34 @@ pub async fn drain_pane_inputs<L: PaneLink>(
             weight: input.weight(),
         };
         let remote_tab_id = remote_tab_id.load(Ordering::Relaxed);
+        let (request, reply) = input.into_request(remote_pane_id);
         match link.prepare(remote_tab_id).await {
             Ok(true) => {}
             Ok(false) => {
-                log::warn!(
-                    "dropping {what} for remote pane {remote_pane_id}: this client may \
-                     not drive the tab right now"
-                );
+                let why = "this client may not drive the tab right now";
+                if let Some(reply) = reply {
+                    reply(Err(anyhow::anyhow!(why)));
+                } else {
+                    log::warn!("dropping {what} for remote pane {remote_pane_id}: {why}");
+                }
                 continue;
             }
             Err(err) => {
-                log::error!("dropping {what} for remote pane {remote_pane_id}: {err:#}");
+                if let Some(reply) = reply {
+                    reply(Err(err));
+                } else {
+                    log::error!("dropping {what} for remote pane {remote_pane_id}: {err:#}");
+                }
                 continue;
             }
         }
-        let answer = link.request(input.into_pdu(remote_pane_id));
+        let answer = link.request(request);
         answers.push(async move {
             let _settling = settling;
-            if let Err(err) = answered(answer.await) {
+            let result = answered(answer.await);
+            if let Some(reply) = reply {
+                reply(result);
+            } else if let Err(err) = result {
                 log::error!("sending {what} to remote pane {remote_pane_id}: {err:#}");
             }
         });
@@ -344,7 +367,7 @@ mod input_queue_tests {
         match input {
             PaneInput::Bytes(data) => format!("bytes:{}", String::from_utf8_lossy(data)),
             PaneInput::Key { .. } => "key".to_string(),
-            PaneInput::Paste(text) => format!("paste:{text}"),
+            PaneInput::Paste(text) | PaneInput::ForwardedPaste(text, _) => format!("paste:{text}"),
             PaneInput::EraseScrollback(_) => "erase".to_string(),
             PaneInput::Mouse(event) => match (&event.kind, &event.button) {
                 (MouseEventKind::Move, _) => format!("mouse:move@{}", event.x),
@@ -469,6 +492,50 @@ mod input_queue_tests {
             second.await;
         }));
         assert_eq!(queue.lock().in_flight, 0, "every answer settled its input");
+    }
+
+    #[test]
+    fn forwarded_paste_requires_the_owners_answer() {
+        for case in ["accepted", "refused", "disconnected", "blocked"] {
+            let link = RecordingLink::default();
+            link.refuse.store(case == "blocked", Ordering::SeqCst);
+            let queue: Arc<Lock<InputQueue>> = Default::default();
+            let (tx, rx) = async_channel::bounded(1);
+            let reply = Box::new(move |answer| tx.try_send(answer).unwrap());
+            let paste = PaneInput::ForwardedPaste("cmd".into(), reply);
+            assert!(queue.lock().push(paste).unwrap());
+            let ex = async_executor::LocalExecutor::new();
+            let drain = ex.spawn(drain_pane_inputs(
+                &link,
+                7,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&queue),
+            ));
+            while ex.try_tick() {}
+            if case == "blocked" {
+                assert!(link.wire.lock().is_empty());
+            } else {
+                assert_eq!(*link.wire.lock(), ["paste:cmd"]);
+                assert!(
+                    rx.is_empty(),
+                    "the local queue cannot acknowledge the paste"
+                );
+                match case {
+                    "accepted" => link.answer_everything(),
+                    "refused" => {
+                        let error = codec::ErrorResponse {
+                            reason: "refused".into(),
+                        };
+                        let reply = link.answers.lock().pop().unwrap();
+                        reply.try_send(Ok(Pdu::ErrorResponse(error))).unwrap();
+                    }
+                    _ => link.answers.lock().clear(),
+                }
+            }
+            futures_lite::future::block_on(ex.run(drain));
+            assert_eq!(rx.try_recv().unwrap().is_ok(), case == "accepted");
+            assert_eq!(queue.lock().in_flight, 0);
+        }
     }
 
     #[test]

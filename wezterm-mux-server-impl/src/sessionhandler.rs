@@ -1138,7 +1138,22 @@ async fn drain_pane_inputs(
         // The turn, if this had one, ends with the input applied: the
         // output goes on while the rest of the main thread has its turn.
         drop(pane);
-        (item.respond)(result);
+        let respond = item.respond;
+        match result {
+            Ok(Some(reply)) => {
+                // Only this reply waits for the owning mux. The mirror can
+                // still forward other input, including an interrupt.
+                spawn_into_main_thread(async move {
+                    let result = reply
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow!("remote paste was not confirmed")));
+                    respond(result.map(|()| Pdu::UnitResponse(UnitResponse {})));
+                })
+                .detach();
+            }
+            Ok(None) => respond(Ok(Pdu::UnitResponse(UnitResponse {}))),
+            Err(err) => respond(Err(err)),
+        }
         // A burst typed while the pane was busy is applied a piece per
         // turn of the main thread, not all in one.
         smol::future::yield_now().await;
@@ -1192,17 +1207,20 @@ impl Drop for InputDrain {
     }
 }
 
+type PasteConfirmation = futures::channel::oneshot::Receiver<anyhow::Result<()>>;
+
 /// One piece of input, applied the way its arm applied it inline: under
 /// the client's identity, after the viewport claim and the palette check
 /// the arms made, followed by the push the arms sent. The main thread,
-/// with the pane known to be free a moment ago.
+/// with the pane known to be free a moment ago. A forwarded paste can
+/// only be acknowledged when the terminal owner answers it.
 fn apply_pane_input(
     pane: &Arc<dyn Pane>,
     sender: &PduSender,
     per_pane: &Arc<Mutex<PerPane>>,
     source: &InputSource,
     input: PaneInput,
-) -> anyhow::Result<Pdu> {
+) -> anyhow::Result<Option<PasteConfirmation>> {
     let mux = Mux::get();
     let _identity = mux.with_identity(source.client_id.clone());
     if let PaneInput::EraseScrollback(erase_mode) = input {
@@ -1211,7 +1229,7 @@ fn apply_pane_input(
         // to change hands.
         require_registered_frontend_access(&mux, source.client_id.as_ref(), source.registration)?;
         pane.erase_scrollback(erase_mode);
-        return Ok(Pdu::UnitResponse(UnitResponse {}));
+        return Ok(None);
     }
     // Before anything is done for it: refused input claims no viewport and
     // switches no palette.
@@ -1235,6 +1253,7 @@ fn apply_pane_input(
             activate_client_palette(&mux, pane, source.palette_session_id)?;
         }
     }
+    let mut forwarded = None;
     let input_serial = match input {
         PaneInput::Key {
             event,
@@ -1246,7 +1265,11 @@ fn apply_pane_input(
             Some(input_serial)
         }
         PaneInput::Paste(text) => {
-            pane.send_paste(&text)?;
+            if let Some(mirror) = pane.downcast_ref::<wezterm_client::pane::ClientPane>() {
+                forwarded = Some(mirror.forward_paste(&text)?);
+            } else {
+                pane.send_paste(&text)?;
+            }
             None
         }
         PaneInput::Mouse(event) => {
@@ -1267,12 +1290,12 @@ fn apply_pane_input(
                 ))
                 .detach();
             }
-            return Ok(Pdu::UnitResponse(UnitResponse {}));
+            return Ok(None);
         }
         PaneInput::EraseScrollback(_) => unreachable!("answered above"),
     };
     maybe_push_pane_changes(pane, sender.clone(), Arc::clone(per_pane), input_serial)?;
-    Ok(Pdu::UnitResponse(UnitResponse {}))
+    Ok(forwarded)
 }
 
 /// Input for a pane mirrored here from another server's goes there only

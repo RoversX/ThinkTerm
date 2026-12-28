@@ -28,7 +28,7 @@ use thinkterm_session::decide::{
     next_requested_size, remote_server_identity_matches, PaletteDelivery,
 };
 use thinkterm_session::host::{SessionEvents, SessionHost};
-use thinkterm_session::input::PaneInput;
+use thinkterm_session::input::{PaneInput, PasteReply};
 use thinkterm_session::lines::FrontendPreviewPolicy;
 use thinkterm_session::mouse;
 use thinkterm_session::pane::PaneSession;
@@ -493,6 +493,44 @@ impl ClientPane {
     /// shows why does.
     pub fn input_refusal(&self) -> Option<String> {
         self.client.remote_tab_input_refusal(self.remote_tab_id())
+    }
+
+    /// A caller may send Enter as soon as we answer. Keep the paste in
+    /// the pane's ordered queue and wait for the owner to accept it.
+    pub fn forward_paste(
+        &self,
+        text: &str,
+    ) -> anyhow::Result<futures::channel::oneshot::Receiver<anyhow::Result<()>>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let reply = Box::new(move |answer| {
+            let _ = tx.send(answer);
+        });
+        self.queue_paste(text, Some(reply))?;
+        Ok(rx)
+    }
+
+    fn queue_paste(&self, text: &str, reply: Option<PasteReply>) -> anyhow::Result<()> {
+        if self.page.lock().is_some() {
+            bail!("{}", self.no_terminal.lock().0);
+        }
+        if self.client.remote_tab_input_is_blocked() {
+            if reply.is_some() {
+                bail!("input to the remote tab is blocked");
+            }
+            return Ok(());
+        }
+        self.host.events().input_recorded();
+        let input = match reply {
+            Some(done) => PaneInput::ForwardedPaste(text.to_owned(), done),
+            None => PaneInput::Paste(text.to_owned()),
+        };
+        let start = self.session.queue_input(input)?;
+        self.session.predict_from_paste(text);
+        if start {
+            start_input_drain(&self.session);
+        }
+        self.session.update_last_send();
+        Ok(())
     }
 
     pub fn remote_tab_id(&self) -> TabId {
@@ -983,19 +1021,7 @@ impl Pane for ClientPane {
     }
 
     fn send_paste(&self, text: &str) -> anyhow::Result<()> {
-        // Text meant for a terminal is not taken for delivered to a page.
-        if self.page.lock().is_some() {
-            anyhow::bail!("{}", self.no_terminal.lock().0);
-        }
-        if self.client.remote_tab_input_is_blocked() {
-            return Ok(());
-        }
-        self.host.events().input_recorded();
-        if self.session.paste(text)? {
-            start_input_drain(&self.session);
-        }
-        self.session.update_last_send();
-        Ok(())
+        self.queue_paste(text, None)
     }
 
     fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
