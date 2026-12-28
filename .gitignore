@@ -1,5 +1,6 @@
 /.tag
 .DS_Store
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache
 dhat-heap.json
 /docs/_site
 /docs/favicon.png
