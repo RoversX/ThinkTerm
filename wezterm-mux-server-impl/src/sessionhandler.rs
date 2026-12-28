@@ -2239,6 +2239,7 @@ impl SessionHandler {
 
         match decoded.pdu {
             Pdu::Ping(Ping {}) => send_response(Ok(Pdu::Pong(Pong {}))),
+            Pdu::CheckScriptRelay(_) => send_response(Ok(Pdu::UnitResponse(UnitResponse {}))),
             Pdu::SetWindowWorkspace(SetWindowWorkspace {
                 window_id,
                 workspace,

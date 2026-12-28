@@ -252,6 +252,12 @@ enum SubCommand {
     )]
     Cli(cli::CliCommand),
 
+    #[command(
+        name = "run",
+        about = "Run a Lua script that works with your panes: opens them, types in them, runs commands"
+    )]
+    Run(cli::ScriptCommand),
+
     #[command(name = "imgcat", about = "Output an image to the terminal")]
     ImageCat(ImgCatCommand),
 
@@ -1282,6 +1288,11 @@ fn run() -> anyhow::Result<()> {
         SubCommand::SetCwd(cmd) => cmd.run(),
         SubCommand::Config(cmd) => cmd.run(&opts),
         SubCommand::Cli(cli) => cli::run_cli(&opts, cli),
+        SubCommand::Run(script) => {
+            // What the script makes gets the access its user gives a file.
+            drop(saver);
+            cli::run_cli(&opts, cli::CliCommand::for_script(script))
+        }
         SubCommand::Record(cmd) => cmd.run(init_config(&opts)?),
         SubCommand::Replay(cmd) => cmd.run(),
         SubCommand::Update(cmd) => cmd.run(),

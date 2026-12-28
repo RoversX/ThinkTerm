@@ -186,14 +186,14 @@ fn program_status(pane_id: PaneId, exit: &thinkterm_proto::PaneExit) -> i32 {
 
 /// Waits between asks: quick at first, for the short commands, and no
 /// slower than a few times a second after that.
-struct Pacing(Duration);
+pub struct Pacing(Duration);
 
 impl Pacing {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self(Duration::from_millis(25))
     }
 
-    async fn pause(&mut self) {
+    pub async fn pause(&mut self) {
         smol::Timer::after(self.0).await;
         self.0 = (self.0 * 2).min(Duration::from_millis(250));
     }
@@ -240,7 +240,7 @@ pub async fn wait_for_program(
 }
 
 /// How long a closed pane's status may still take to arrive.
-const LATE_STATUS: Duration = Duration::from_secs(1);
+pub const LATE_STATUS: Duration = Duration::from_secs(1);
 
 /// What to exit with for a finished command's reported status.
 fn command_status(pane_id: PaneId, status: Option<i32>) -> i32 {

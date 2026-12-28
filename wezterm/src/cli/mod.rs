@@ -27,6 +27,7 @@ mod rename_workspace;
 mod restore_output;
 mod resume_programs;
 mod reverse;
+mod script;
 mod send_key;
 mod send_text;
 mod set_pane_label;
@@ -45,6 +46,8 @@ mod web_token;
 mod share;
 mod share_watch;
 mod zoom_pane;
+
+pub use script::ScriptCommand;
 
 #[derive(Debug, Parser, Clone, Copy)]
 enum CliOutputFormatKind {
@@ -204,6 +207,19 @@ pub struct CliCommand {
 
     #[command(subcommand)]
     sub: CliSubCommand,
+}
+
+impl CliCommand {
+    /// `thinkterm run`, which reaches the panes as `thinkterm cli` does, and
+    /// starts no server to do it.
+    pub fn for_script(script: ScriptCommand) -> Self {
+        Self {
+            no_auto_start: true,
+            prefer_mux: false,
+            class: None,
+            sub: CliSubCommand::Script(script),
+        }
+    }
 }
 
 #[derive(Debug, Parser, Clone)]
@@ -390,6 +406,10 @@ Outputs the pane-id for the newly created pane on success"
     /// they come back after a restart, and the commands it keeps for that
     #[command(name = "resume-programs")]
     ResumePrograms(resume_programs::ResumeProgramsCommand),
+
+    /// `thinkterm run`, which is no command of `thinkterm cli`'s own
+    #[command(skip)]
+    Script(ScriptCommand),
 }
 
 /// The window class `thinkterm cli` was asked to find, for reaching the
@@ -603,6 +623,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         CliSubCommand::RenameWorkspace(cmd) => cmd.run(client).await,
         CliSubCommand::ZoomPane(cmd) => cmd.run(client).await,
         CliSubCommand::Agent(cmd) => cmd.run(client).await,
+        CliSubCommand::Script(cmd) => cmd.run(client).await,
         CliSubCommand::ColorSchemes(_)
         | CliSubCommand::StopServer(_)
         | CliSubCommand::RestoreOutput(_)

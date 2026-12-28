@@ -1088,7 +1088,15 @@ pdu! {
     ReadPaneFileResponse: 152,
     GetQuicCreds: 153,
     GetQuicCredsResponse: 154,
+    CheckScriptRelay: 155,
 }
+
+/// An optional, side-effect-free check made by `thinkterm run`. A
+/// UnitResponse means this relay waits for the terminal owner's paste
+/// acknowledgement and targets the next host's environment on spawn.
+/// Older peers reject the unknown request without executing anything.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct CheckScriptRelay {}
 
 /// A folder to open and a program to run, as `thinkterm start` names them,
 /// handed to the window already running so that it opens them in its
