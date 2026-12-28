@@ -16,6 +16,17 @@ pub mod ffiextra {
     include!(concat!(env!("OUT_DIR"), "/wgl_extra_bindings.rs"));
 }
 
+/// Owns the temporary window used to load WGL extensions.
+struct ProbeWindow(HWND);
+
+impl Drop for ProbeWindow {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
+        }
+    }
+}
+
 struct WglWrapper {
     lib: libloading::Library,
     wgl: ffi::Wgl,
@@ -31,8 +42,8 @@ impl Drop for WglWrapper {
     }
 }
 
-impl WglWrapper {
-    fn load() -> anyhow::Result<Self> {
+impl ProbeWindow {
+    fn new() -> anyhow::Result<Self> {
         let class_name = wide_string("wezterm wgl extension probing window");
         let h_inst = unsafe { GetModuleHandleW(null()) };
         let class = WNDCLASSW {
@@ -78,15 +89,22 @@ impl WglWrapper {
             anyhow::bail!("CreateWindowExW: {}", err);
         }
 
-        let mut state = GlState::create_basic(WglWrapper::create()?, hwnd)?;
+        Ok(Self(hwnd))
+    }
+}
+
+impl WglWrapper {
+    fn load() -> anyhow::Result<Self> {
+        // Declare the window first so the context is released before its
+        // private device context on both success and early return.
+        let probe = ProbeWindow::new()?;
+        let mut state = GlState::create_basic(WglWrapper::create()?, probe.0)?;
 
         unsafe {
             state.make_current();
         }
 
         let _ = state.wgl.as_mut().unwrap().load_ext();
-
-        state.make_not_current();
 
         Ok(state.into_wrapper())
     }
@@ -377,18 +395,22 @@ impl GlState {
         })
     }
 
-    fn make_not_current(&self) {
-        if let Some(wgl) = self.wgl.as_ref() {
-            unsafe {
-                wgl.wgl.MakeCurrent(self.hdc as *mut _, std::ptr::null());
-            }
+    pub(super) fn prepare_for_destroy(&self) {
+        // Glium makes its context current on drop. Switching to the closing
+        // window during WM_NCDESTROY can retain driver allocations. Bind
+        // before teardown instead, and allow even a lost context to close.
+        if !self.rc.is_null() && !self.is_current() {
+            unsafe { self.make_current() };
         }
     }
 
     fn delete(&mut self) {
-        self.make_not_current();
         if let Some(wgl) = self.wgl.as_ref() {
             unsafe {
+                // A different window may be drawing on this thread.
+                if wgl.wgl.GetCurrentContext() == self.rc {
+                    wgl.wgl.MakeCurrent(null_mut(), null());
+                }
                 wgl.wgl.DeleteContext(self.rc);
             }
         }
@@ -398,6 +420,21 @@ impl GlState {
 impl Drop for GlState {
     fn drop(&mut self) {
         self.delete();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_probe_destroys_its_hidden_window() -> anyhow::Result<()> {
+        let probe = ProbeWindow::new()?;
+        let hwnd = probe.0;
+        assert_ne!(unsafe { IsWindow(hwnd) }, 0);
+        drop(probe);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        Ok(())
     }
 }
 

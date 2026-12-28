@@ -217,12 +217,12 @@ impl Connection {
         let mut prom = promise::Promise::new();
         let future = prom.get_future().unwrap();
         promise::spawn::spawn_into_main_thread(async move {
-            if let Some(handle) = Connection::get()
-                .expect("Connection::init has not been called")
-                .get_window(window)
-            {
+            if let Some(handle) = Connection::get().and_then(|conn| conn.get_window(window)) {
                 let mut inner = handle.borrow_mut();
                 prom.result(f(&mut inner));
+            } else {
+                // The window can close while the operation is queued.
+                prom.err(anyhow::anyhow!("window is no longer available"));
             }
         })
         .detach();

@@ -125,6 +125,7 @@ pub(crate) struct WindowInner {
     hwnd: HWindow,
     events: WindowEventSender,
     gl_state: Option<Rc<glium::backend::Context>>,
+    wgl_backend: std::rc::Weak<super::wgl::GlState>,
     /// Fraction of mouse scroll
     hscroll_remainder: i16,
     vscroll_remainder: i16,
@@ -504,34 +505,18 @@ fn adjust_client_to_window_dimensions(
     (rect_width(&rect), rect_height(&rect))
 }
 
-fn rc_to_pointer(arc: &Rc<RefCell<WindowInner>>) -> *const RefCell<WindowInner> {
-    let cloned = Rc::clone(arc);
-    Rc::into_raw(cloned)
-}
-
-fn rc_from_pointer(lparam: LPVOID) -> Rc<RefCell<WindowInner>> {
-    // Turn it into an Rc
-    let arc = unsafe { Rc::from_raw(std::mem::transmute(lparam)) };
-    // Add a ref for the caller
-    let cloned = Rc::clone(&arc);
-
-    // We must not drop this ref though; turn it back into a raw pointer!
-    let _ = Rc::into_raw(arc);
-
-    cloned
-}
-
 fn rc_from_hwnd(hwnd: HWND) -> Option<Rc<RefCell<WindowInner>>> {
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as LPVOID };
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowInner> };
     if raw.is_null() {
-        None
-    } else {
-        Some(rc_from_pointer(raw))
+        return None;
     }
-}
 
-fn take_rc_from_pointer(lparam: LPVOID) -> Rc<RefCell<WindowInner>> {
-    unsafe { Rc::from_raw(std::mem::transmute(lparam)) }
+    // WM_NCCREATE owns one strong reference until WM_NCDESTROY clears
+    // the slot. Take a separate reference for this message handler.
+    unsafe {
+        Rc::increment_strong_count(raw);
+        Some(Rc::from_raw(raw))
+    }
 }
 
 fn callback_behavior() -> glium::debug::DebugCallbackBehavior {
@@ -585,6 +570,7 @@ impl WindowInner {
             return Ok(gl_state);
         }
 
+        let mut wgl_backend = std::rc::Weak::new();
         let gl_state = if self.config.prefer_egl {
             match conn.gl_connection.borrow().as_ref() {
                 None => crate::egl::GlState::create(None, self.hwnd.0),
@@ -610,14 +596,17 @@ impl WindowInner {
         .or_else(|err| {
             log::trace!("EGL init failed {:?}, fall back to WGL", err);
             super::wgl::GlState::create(self.hwnd.0).and_then(|state| unsafe {
+                let backend = Rc::new(state);
+                wgl_backend = Rc::downgrade(&backend);
                 Ok(glium::backend::Context::new(
-                    Rc::new(state),
+                    backend,
                     true,
                     callback_behavior(),
                 )?)
             })
         })?;
 
+        self.wgl_backend = wgl_backend;
         self.gl_state.replace(gl_state.clone());
 
         Ok(gl_state)
@@ -894,8 +883,11 @@ impl Window {
         geometry: ResolvedGeometry,
         frame_rect: Option<ScreenRect>,
         ex_style: u32,
-        lparam: *const RefCell<WindowInner>,
+        inner: &Rc<RefCell<WindowInner>>,
     ) -> anyhow::Result<HWND> {
+        // CreateWindowExW delivers WM_NCCREATE synchronously. A failed
+        // creation can return before or after the window took ownership.
+        let lparam = std::ptr::from_ref(inner).cast_mut().cast();
         let class_name = wide_string(class_name);
         let h_inst = unsafe { GetModuleHandleW(null()) };
         let class = WNDCLASSW {
@@ -947,7 +939,7 @@ impl Window {
                     null_mut(),
                     null_mut(),
                     null_mut(),
-                    std::mem::transmute(lparam),
+                    lparam,
                 )
             };
 
@@ -1016,7 +1008,7 @@ impl Window {
                 null_mut(),
                 null_mut(),
                 null_mut(),
-                std::mem::transmute(lparam),
+                lparam,
             )
         };
 
@@ -1056,6 +1048,7 @@ impl Window {
             appearance,
             events,
             gl_state: None,
+            wgl_backend: std::rc::Weak::new(),
             vscroll_remainder: 0,
             hscroll_remainder: 0,
             keyboard_info: KeyboardLayoutInfo::new(),
@@ -1073,9 +1066,6 @@ impl Window {
             last_frame_event: None,
             composition: None,
         }));
-
-        // Careful: `raw` owns a ref to inner, but there is no Drop impl
-        let raw = rc_to_pointer(&inner);
 
         let conn = Connection::get().expect("Connection::init was not called");
 
@@ -1100,22 +1090,15 @@ impl Window {
         };
         inner.borrow_mut().composition = composition;
 
-        let hwnd = match Self::create_window(
+        let hwnd = HWindow(Self::create_window(
             config.clone(),
             class_name,
             name,
             geometry.clone(),
             frame_rect,
             ex_style,
-            raw,
-        ) {
-            Ok(hwnd) => HWindow(hwnd),
-            Err(err) => {
-                // Ensure that we drop the extra ref to raw before we return
-                drop(unsafe { Rc::from_raw(raw) });
-                return Err(err);
-            }
-        };
+            &inner,
+        )?);
         let window_handle = Window(hwnd);
         inner
             .borrow_mut()
@@ -1194,16 +1177,6 @@ fn schedule_show_window(hwnd: HWindow, show: ShowWindowCommand) {
 }
 
 impl WindowInner {
-    fn close(&mut self) {
-        let hwnd = self.hwnd;
-        promise::spawn::spawn(async move {
-            unsafe {
-                DestroyWindow(hwnd.0);
-            }
-        })
-        .detach();
-    }
-
     fn set_cursor(&mut self, cursor: Option<MouseCursor>) {
         apply_mouse_cursor(cursor);
     }
@@ -1327,7 +1300,7 @@ impl HasDisplayHandle for Window {
 impl HasWindowHandle for Window {
     fn window_handle(&self) -> Result<WindowHandle, HandleError> {
         let conn = Connection::get().expect("raw_window_handle only callable on main thread");
-        let handle = conn.get_window(self.0).expect("window handle invalid!?");
+        let handle = conn.get_window(self.0).ok_or(HandleError::Unavailable)?;
 
         let inner = handle.borrow();
         let handle = inner.window_handle()?;
@@ -1697,10 +1670,21 @@ impl WindowOps for Window {
     }
 
     fn close(&self) {
-        Connection::with_window_inner(self.0, |inner| {
-            inner.close();
-            Ok(())
-        });
+        let window = self.0;
+        promise::spawn::spawn_into_main_thread(async move {
+            let Some(inner) = Connection::get().and_then(|conn| conn.get_window(window)) else {
+                return;
+            };
+            // DestroyWindow dispatches messages synchronously. Release the
+            // borrow and our references before it can call back into us.
+            let wgl = inner.borrow().wgl_backend.upgrade();
+            drop(inner);
+            if let Some(wgl) = wgl {
+                wgl.prepare_for_destroy();
+            }
+            unsafe { DestroyWindow(window.0) };
+        })
+        .detach();
     }
 
     fn show(&self) {
@@ -2093,8 +2077,13 @@ impl WindowOps for Window {
 /// WindowInner.hwnd -> hwnd
 unsafe fn wm_nccreate(hwnd: HWND, _msg: UINT, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let create: &CREATESTRUCTW = &*(lparam as *const CREATESTRUCTW);
-    let inner = rc_from_pointer(create.lpCreateParams);
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as _);
+    let inner = &*create.lpCreateParams.cast::<Rc<RefCell<WindowInner>>>();
+    let raw = Rc::into_raw(Rc::clone(inner));
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as _);
+    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowInner> != raw {
+        drop(Rc::from_raw(raw));
+        return Some(0);
+    }
     inner.borrow_mut().hwnd = HWindow(hwnd);
 
     None
@@ -2109,13 +2098,17 @@ unsafe fn wm_ncdestroy(
     _wparam: WPARAM,
     _lparam: LPARAM,
 ) -> Option<LRESULT> {
-    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as LPVOID;
+    // Detach both lookup paths before calling application code. The local
+    // Rc keeps the handler and graphics context alive through Destroyed.
+    let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const RefCell<WindowInner>;
     if !raw.is_null() {
-        let inner = take_rc_from_pointer(raw);
+        let inner = Rc::from_raw(raw);
+        if let Some(conn) = Connection::get() {
+            conn.windows.borrow_mut().remove(&HWindow(hwnd));
+        }
         let mut inner = inner.borrow_mut();
-        inner.events.dispatch(WindowEvent::Destroyed);
         inner.hwnd = HWindow(null_mut());
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        inner.events.dispatch(WindowEvent::Destroyed);
     }
 
     None
@@ -4457,6 +4450,60 @@ unsafe extern "system" fn wnd_proc(
             log::error!("caught {:?}", e);
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_lifetime_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::future::Future as _;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn closing_a_window_releases_its_handler_and_rejects_queued_work() -> anyhow::Result<()> {
+        let conn = Connection::init()?;
+        let config = ConfigHandle::default_config().adjusted(|c| {
+            c.win32_backdrop_trial = Win32BackdropTrial::Off;
+        });
+        let fonts = Rc::new(FontConfiguration::new(Some(config.clone()), 96)?);
+        let destroyed = Rc::new(Cell::new(0));
+        let events = Rc::clone(&destroyed);
+        let window = promise::spawn::block_on(Window::new_window(
+            "WindowLifetimeTest",
+            "Window lifetime test",
+            RequestedWindowGeometry {
+                width: config::Dimension::Pixels(320.0),
+                height: config::Dimension::Pixels(240.0),
+                ..Default::default()
+            },
+            Some(&config),
+            fonts,
+            move |event, _| {
+                if matches!(event, WindowEvent::Destroyed) {
+                    events.set(events.get() + 1);
+                }
+            },
+        ))?;
+        let hwnd = window.0;
+        let inner = Rc::downgrade(&conn.get_window(hwnd).unwrap());
+        window.close();
+        window.close();
+        let mut queued = Connection::with_window_inner(hwnd, |_| Ok(()));
+        crate::spawn::SPAWN_QUEUE.run();
+
+        assert_eq!(destroyed.get(), 1);
+        assert_eq!(Rc::strong_count(&destroyed), 1);
+        assert!(inner.upgrade().is_none());
+        assert!(window.window_handle().is_err());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut queued).poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        crate::shutdown();
+        Ok(())
     }
 }
 

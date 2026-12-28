@@ -6,8 +6,7 @@
 //! to compile our shaders is as unusable as one that cannot create a context.
 //!
 //! A backend that failed once goes last for every later window of the
-//! process, so a broken one is not paid for again on each window -- a failed
-//! WGL attempt also leaves its probe window behind.
+//! process to avoid repeating the same failed attempt for every window.
 
 use crate::native_settings::NativeRendererBackend;
 use std::cell::Cell;
