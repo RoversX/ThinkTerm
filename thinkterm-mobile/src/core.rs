@@ -1196,8 +1196,8 @@ impl State {
         }
     }
 
-    /// Layout pushes are handled as they arrive. Poll for titles whose changes
-    /// the server does not push, less often when only the thread list is shown.
+    /// Poll for titles whose changes the server does not push, less often
+    /// when only the thread list is shown.
     fn next_layout_poll(&self) -> Option<Instant> {
         if self.conn != Conn::Ready || self.link_down {
             return None;
@@ -7477,6 +7477,128 @@ mod tests {
         let mut bytes = vec![];
         pdu.encode(&mut bytes, serial).unwrap();
         link.feed(&bytes).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_listing_sent_before_hiding_does_not_replace_the_refresh_on_return() {
+        let listing = || one_pane_listed(wezterm_term::TerminalSize {
+            cols: 80, rows: 24, ..Default::default()
+        });
+        let (mut state, link, mut wire) = attached_on(
+            crate::link::test_link_open(),
+            15_000.0,
+            |asked| match asked {
+                Pdu::ListPanes(_) => Some(listing()),
+                _ => threads_answer(asked),
+            },
+        );
+        state.refresh_layout();
+        state.pool.run_until_stalled();
+        let (serial, request) = asked_on(&mut wire);
+        assert!(matches!(request, Pdu::ListPanes(_)));
+        state.handle(Cmd::SetShown(false));
+        state.handle(Cmd::ListViews(false, None));
+        told(&link, 0, Pdu::TabTitleChanged(codec::TabTitleChanged { tab_id: 2, title: "example".into() }));
+        state.handle(Cmd::ListViews(true, None));
+        state.pool.run_until_stalled();
+        assert!(wire.try_recv().is_err(), "only one listing in flight");
+        told(&link, serial, listing());
+        state.pool.run_until_stalled();
+        let (next, request) = asked_on(&mut wire);
+        assert!(matches!(request, Pdu::ListPanes(_)));
+        assert_ne!(serial, next);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_hidden_host_forgets_the_removed_panes_program_without_a_listing() {
+        use thinkterm_proto::layout::{PaneNode, PaneStackEntry};
+        let (mut state, link, _wire) = attached_on(
+            crate::link::test_link_open(),
+            15_000.0,
+            |asked| match asked {
+                Pdu::ListPanes(_) => {
+                    let size = wezterm_term::TerminalSize { cols: 80, rows: 24, ..Default::default() };
+                    let Pdu::ListPanesResponse(mut list) = one_pane_listed(size) else { unreachable!() };
+                    let PaneNode::Leaf(first) = list.tabs.pop().unwrap() else { unreachable!() };
+                    let mut other = first.clone();
+                    other.pane_id = 9;
+                    other.is_active_pane = false;
+                    list.tabs.push(PaneNode::Stack(PaneStackEntry {
+                        active: 0, panes: vec![first, other], pane_stack_id: Some(5),
+                    }));
+                    Some(Pdu::ListPanesResponse(list))
+                }
+                _ => threads_answer(asked),
+            },
+        );
+        state.handle(Cmd::SetShown(false));
+        state.handle(Cmd::ListViews(false, None));
+        let app = state.app.as_ref().unwrap();
+        app.set_tab_icons(&serde_json::json!({
+            "terminal": "terminal",
+            "cards": [
+                { "id": "terminal", "circle": "#333333", "glyph": "#ffffff", "svg": "<svg/>", "programs": [], "agents": [] },
+                { "id": "editor", "circle": "#22aa44", "glyph": "#ffffff", "svg": "<svg/>", "programs": ["vim"], "agents": [] }
+            ]
+        }).to_string()).unwrap();
+        for pane_id in [1, 9] {
+            told(&link, 0, Pdu::ForegroundProgramChanged(codec::ForegroundProgramChanged {
+                pane_id,
+                program: Some(thinkterm_proto::ForegroundProgram {
+                    executable: "vim".into(), runs: None, task: None,
+                }),
+            }));
+        }
+        let icons = || app.panes_view().panes[0].members.iter()
+            .map(|pane| pane.icon.clone().unwrap()).collect::<Vec<_>>();
+        assert_eq!(icons(), ["editor", "editor"]);
+        told(&link, 0, Pdu::PaneRemoved(codec::PaneRemoved { pane_id: 9 }));
+        // The layout is still the old one until the host is shown again.
+        assert_eq!(icons(), ["editor", "terminal"]);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_hidden_title_push_keeps_notifications_current_but_waits_to_list_panes() {
+        for show in [Cmd::SetShown(true), Cmd::ListViews(true, None)] {
+            let (mut state, link, mut wire) = attached_on(
+                crate::link::test_link_open(),
+                15_000.0,
+                |asked| match asked {
+                    Pdu::ListPanes(_) => Some(one_pane_listed(wezterm_term::TerminalSize {
+                        cols: 80, rows: 24, ..Default::default()
+                    })),
+                    _ => threads_answer(asked),
+                },
+            );
+            let push = || told(&link, 0, Pdu::TabTitleChanged(codec::TabTitleChanged {
+                tab_id: 2, title: "example".into(),
+            }));
+            // Both a timer already scheduled and pushes received later.
+            push();
+            state.handle(Cmd::SetShown(false));
+            state.handle(Cmd::ListViews(false, None));
+            push();
+            fire_after(&mut state, Duration::from_millis(180));
+            let mut counts = || {
+                let mut layouts = 0;
+                let mut sessions = 0;
+                while let Ok(crate::ssh::Out::Bytes(bytes, _)) = wire.try_recv() {
+                    match Pdu::decode(bytes.as_slice()).unwrap().pdu {
+                        Pdu::ListPanes(_) => layouts += 1,
+                        Pdu::GetThinkTermSessionState(_) => sessions += 1,
+                        _ => {}
+                    }
+                }
+                (layouts, sessions)
+            };
+            assert_eq!(counts(), (0, 1));
+            state.handle(show);
+            state.pool.run_until_stalled();
+            assert_eq!(counts(), (1, 0));
+        }
     }
 
     /// A program that writes nothing as its pane is resized brings no push

@@ -802,6 +802,7 @@ pub struct Inner<P: Platform, L: Link> {
     /// showing either the terminal or its list. A web page always observes.
     views_observed: bool,
     layout_refresh_pending: bool,
+    layout_on_return: bool,
     /// A switch is under way; a second request waits for the next push
     /// or click rather than racing it.
     switching: bool,
@@ -1191,6 +1192,7 @@ impl<P: Platform, L: Link> App<P, L> {
             closing_tab: None,
             views_observed: true,
             layout_refresh_pending: false,
+            layout_on_return: false,
             switching: false,
             closing_since: None,
             after_take_over: Vec::new(),
@@ -1315,6 +1317,8 @@ impl<P: Platform, L: Link> App<P, L> {
         }
     }
 
+    /// The shell refreshes the layout on return. If the old listing is
+    /// still on its way, it may predate a push received while away.
     pub fn set_views_observed(self: &Rc<Self>, observed: bool) {
         let mut inner = self.inner.borrow_mut();
         if inner.views_observed == observed {
@@ -1324,6 +1328,7 @@ impl<P: Platform, L: Link> App<P, L> {
         if !observed {
             return;
         }
+        inner.layout_on_return = inner.layout_refresh_pending;
         if inner.reconnect_delay > RECONNECT_MAX_MS {
             inner.reconnect_delay = RECONNECT_MAX_MS;
             if inner.reconnect_pending && inner.settings.auto_reconnect {
@@ -2298,6 +2303,11 @@ impl<P: Platform, L: Link> App<P, L> {
 
     /// The server pushed something for us.
     pub fn on_push(self: &Rc<Self>, pdu: Pdu) {
+        // A hidden host can go indefinitely without another layout listing.
+        // PaneRemoved is the last program update for every kind of pane.
+        if let Pdu::PaneRemoved(removed) = &pdu {
+            self.inner.borrow_mut().programs.remove(&removed.pane_id);
+        }
         let inner = self.inner.borrow();
         match pdu {
             Pdu::KittyFrameSelections(state) => {
@@ -5271,12 +5281,17 @@ impl<P: Platform, L: Link> App<P, L> {
         let app = Rc::clone(self);
         self.spawn(async move {
             let listed = app.list_panes().await;
-            app.inner.borrow_mut().layout_refresh_pending = false;
-            let Some(list) = listed else {
-                return;
+            let again = {
+                let mut inner = app.inner.borrow_mut();
+                inner.layout_refresh_pending = false;
+                std::mem::take(&mut inner.layout_on_return) && inner.views_observed
             };
-            let want = app.inner.borrow().focused_pane;
-            app.show(list, want).await;
+            if again {
+                app.refresh_layout();
+            } else if let Some(list) = listed {
+                let want = app.inner.borrow().focused_pane;
+                app.show(list, want).await;
+            }
         });
     }
 
@@ -5687,11 +5702,14 @@ impl<P: Platform, L: Link> App<P, L> {
     /// `refresh_layout`, a moment from now, so a burst of pushes is one
     /// listing.
     fn refresh_layout_soon(self: &Rc<Self>) {
+        if !self.inner.borrow().views_observed {
+            return;
+        }
         let weak = Rc::downgrade(self);
         self.platform.set_timeout(
             150.0,
             Box::new(move || {
-                if let Some(app) = weak.upgrade() {
+                if let Some(app) = weak.upgrade().filter(|app| app.inner.borrow().views_observed) {
                     app.refresh_layout();
                 }
             }),
