@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
@@ -46,6 +47,29 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
     private var surface: Surface? = null
     private var window: Long = 0
     private var lastSize = Triple(0, 0, 0.0)
+    private var nextColumnResize = 0L
+    private var resizeQueued = false
+    private val resizeLatest = Runnable {
+        resizeQueued = false
+        if (lends()) attachOrResize(texture.width, texture.height)
+    }
+
+    var resizingColumns = false
+        set(value) {
+            if (value == field) return
+            field = value
+            nextColumnResize = 0L
+            if (!value && resizeQueued) {
+                // Flush after this layout even if lifting didn't move the grip.
+                removeCallbacks(resizeLatest)
+                post(resizeLatest)
+            }
+        }
+
+    private fun cancelResize() {
+        if (resizeQueued) removeCallbacks(resizeLatest)
+        resizeQueued = false
+    }
 
     /// The frame on show is not the view's size (it was just resized): it
     /// is shown at its own scale, from the top left, as iOS's layer shows
@@ -78,6 +102,7 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
             }
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                cancelResize()
                 // The handshake: detach must return before the surface is
                 // released, or the core would draw into freed memory. One
                 // another view took since was given back when it did.
@@ -137,6 +162,7 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
         if (!lends()) {
             // A view out of sight does not take it from one in sight.
             if (windowVisibility != View.VISIBLE) return
+            cancelResize()
             // The core takes one surface at a time: another view's, if it
             // still has one, is given back first.
             if (model.generation != 0uL) {
@@ -153,9 +179,20 @@ class TerminalHostView(context: Context, private val model: TerminalModel) : Fra
             // Keys go to the terminal from the start; the keyboard waits
             // for a tap.
             if (model.chatWith == null) input.requestFocus()
-        } else if (lastSize != Triple(width, height, density)) {
-            lastSize = Triple(width, height, density)
-            model.core.resize(model.generation, width.toUInt(), height.toUInt(), density)
+        } else {
+            val size = Triple(width, height, density)
+            if (lastSize != size) {
+                val now = SystemClock.uptimeMillis()
+                if (resizingColumns && now < nextColumnResize) {
+                    if (!resizeQueued) resizeQueued = postDelayed(resizeLatest, nextColumnResize - now)
+                } else {
+                    cancelResize()
+                    lastSize = size
+                    if (resizingColumns) nextColumnResize = now + 50L
+                    model.core.resize(model.generation, width.toUInt(), height.toUInt(), density)
+                }
+            }
+            // Keep the previous frame at native scale between terminal updates.
             fitFrame()
         }
     }

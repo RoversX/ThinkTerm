@@ -77,6 +77,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -507,8 +508,11 @@ fun TerminalScreen(
             val roomForBoth = maxWidth >= settings.sidebarWidth.dp + 1.dp + settings.agentsWidth.dp + MIN_TERMINAL
             val pinned = wide && settings.sidebarPinned && (!rightColumn || roomForBoth)
             val available = maxWidth - MIN_TERMINAL - (if (pinned) 1.dp else 0.dp)
-            val leftWidth = if (pinned) minOf(settings.sidebarWidth.dp, available - (if (rightColumn) 240.dp else 0.dp)) else 0.dp
-            val agentsSize = if (rightColumn) minOf(settings.agentsWidth.dp, available - leftWidth) else 0.dp
+            val leftDrag = remember(model, maxWidth, pinned, rightColumn) { mutableStateOf<Dp?>(null) }
+            val rightDrag = remember(model, maxWidth, pinned, rightColumn) { mutableStateOf<Dp?>(null) }
+            val leftWidth = if (pinned) minOf(leftDrag.value ?: settings.sidebarWidth.dp, available - (if (rightColumn) 240.dp else 0.dp)) else 0.dp
+            val agentsSize = if (rightColumn) minOf(rightDrag.value ?: settings.agentsWidth.dp, available - leftWidth) else 0.dp
+            val resizingColumns = leftDrag.value != null || rightDrag.value != null
             val keyColumns = if (wide) KeyBarLayout.columns((maxWidth - leftWidth - agentsSize - (if (pinned) 1.dp else 0.dp)).value.toInt()) else 7
             val rightWidth = if (rightColumn) agentsSize else minOf(RIGHT_COLUMN, drawerWidth)
             val fromChat = model.chatWith != null
@@ -865,6 +869,7 @@ fun TerminalScreen(
                                 AndroidView(
                                     factory = { TerminalHostView(it, model).also { v -> hostView = v } },
                                     update = { view ->
+                                        view.resizingColumns = resizingColumns
                                         // A hardware keyboard must not find the terminal through a chat.
                                         if (view.input.isFocusable == fromChat) {
                                             view.input.isFocusableInTouchMode = !fromChat
@@ -1022,8 +1027,8 @@ fun TerminalScreen(
                     )
                 }
             }
-            if (pinned) ColumnGrip(leftWidth, available - agentsSize, trailing = false) { settings.sidebarWidth = it }
-            if (rightColumn) ColumnGrip(agentsSize, available - leftWidth, trailing = true) { settings.agentsWidth = it }
+            if (pinned) ColumnGrip(settings.sidebarWidth.dp, leftDrag, available - agentsSize, trailing = false) { settings.sidebarWidth = it }
+            if (rightColumn) ColumnGrip(settings.agentsWidth.dp, rightDrag, available - leftWidth, trailing = true) { settings.agentsWidth = it }
             // Over the whole display, not the screen that slides off the
             // sidebar: the settings pushed in from the right, the host's
             // editor up from the bottom as a sheet.
@@ -1181,9 +1186,9 @@ private fun Modifier.keysPadding(keyboard: WindowInsets): Modifier = layout { me
     layout(keys.width, height) { keys.place(0, top) }
 }
 
-/// Only the guide moves during the drag. Resize the terminal once on release.
+/// The live width moves the column and grip together. Only release saves it.
 @Composable
-private fun BoxScope.ColumnGrip(width: Dp, limit: Dp, trailing: Boolean, save: (Int) -> Unit) {
+private fun BoxScope.ColumnGrip(saved: Dp, preview: MutableState<Dp?>, limit: Dp, trailing: Boolean, save: (Int) -> Unit) {
     val sign = if (trailing) -1f else 1f
     // offset is layout-relative, but pointer deltas are physical.
     val dragSign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -sign else sign
@@ -1191,7 +1196,9 @@ private fun BoxScope.ColumnGrip(width: Dp, limit: Dp, trailing: Boolean, save: (
     val low = if (trailing) 240.dp else 220.dp
     val high = minOf(480.dp, limit).coerceAtLeast(low)
     val label = tr(if (trailing) "panel.agents" else "sidebar")
-    var drag by remember(width, limit) { mutableStateOf<Dp?>(null) }
+    val start = saved.coerceIn(low, high)
+    var drag by preview
+    val width = drag ?: start
     val ink = MaterialTheme.colorScheme.onSurface
     Box(
         Modifier.align(anchor).zIndex(2.8f).offset(x = (width - 13.dp) * sign).width(26.dp).height(96.dp)
@@ -1205,20 +1212,23 @@ private fun BoxScope.ColumnGrip(width: Dp, limit: Dp, trailing: Boolean, save: (
                     next != width.value.toInt()
                 }
             }
-            .pointerInput(width, high, dragSign) {
-                detectHorizontalDragGestures(
-                    onDragStart = { drag = width },
-                    onDragEnd = { drag?.let { save(it.value.toInt()) }; drag = null },
-                    onDragCancel = { drag = null },
-                ) { change, dx ->
-                    change.consume()
-                    drag = ((drag ?: width) + dx.toDp() * dragSign).coerceIn(low, high)
+            .pointerInput(preview, start, high, dragSign) {
+                try {
+                    detectHorizontalDragGestures(
+                        onDragStart = { drag = start },
+                        onDragEnd = { drag?.let { save(it.value.toInt()) }; drag = null },
+                        onDragCancel = { drag = null },
+                    ) { change, dx ->
+                        change.consume()
+                        drag = ((drag ?: start) + dx.toDp() * dragSign).coerceIn(low, high)
+                    }
+                } finally {
+                    drag = null
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.offset(x = ((drag ?: width) - width) * sign)
-            .width(4.dp).height(if (drag == null) 36.dp else 88.dp)
+        Box(Modifier.width(4.dp).height(if (drag == null) 36.dp else 88.dp)
             .background(if (drag == null) ink.copy(alpha = 0.52f) else LeadBlue, CircleShape))
     }
 }

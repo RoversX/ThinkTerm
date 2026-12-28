@@ -30,6 +30,8 @@ struct TerminalScreen: View {
     @AppStorage("sidebar.agents.pinned") private var agentsPinned = false
     @AppStorage("sidebar.width") private var sidebarWidth = 280
     @AppStorage("sidebar.agents.width") private var agentsWidth = 300
+    @GestureState private var sidebarDrag: CGFloat?
+    @GestureState private var agentsDrag: CGFloat?
     @State private var showLog = false
     /// Going back to Threads with a chat over the terminal: the chat
     /// closes once the screen is gone (kept a while by the core, it comes
@@ -158,8 +160,8 @@ struct TerminalScreen: View {
             let leftColumn = wide && sidebarPinned && (!rightColumn || both)
             // Constrain the displayed widths, keeping the user's sizes for a wider window.
             let available = geo.size.width - Self.minimumTerminalWidth - (leftColumn ? 1 : 0)
-            let leftWidth = leftColumn ? min(CGFloat(sidebarWidth), available - (rightColumn ? 240 : 0)) : 0
-            let agentsSize = rightColumn ? min(CGFloat(agentsWidth), available - leftWidth) : 0
+            let leftWidth = leftColumn ? min(sidebarDrag ?? CGFloat(sidebarWidth), available - (rightColumn ? 240 : 0)) : 0
+            let agentsSize = rightColumn ? min(agentsDrag ?? CGFloat(agentsWidth), available - leftWidth) : 0
             let drawerOpen = showTree && !wide
             let drawerWidth = min(Self.columnWidth + 40, geo.size.width * 0.84)
             let cover = !wide && covers
@@ -294,11 +296,11 @@ struct TerminalScreen: View {
                     .zIndex(21)
                 }
                 if leftColumn {
-                    ColumnGrip(width: leftWidth, limit: available - agentsSize, trailing: false, saved: $sidebarWidth)
+                    columnGrip($sidebarWidth, drag: $sidebarDrag, limit: available - agentsSize, trailing: false)
                         .position(x: leftWidth, y: geo.size.height / 2).zIndex(22)
                 }
                 if rightColumn {
-                    ColumnGrip(width: agentsSize, limit: available - leftWidth, trailing: true, saved: $agentsWidth)
+                    columnGrip($agentsWidth, drag: $agentsDrag, limit: available - leftWidth, trailing: true)
                         .position(x: geo.size.width - agentsSize, y: geo.size.height / 2).zIndex(22)
                 }
             }
@@ -340,8 +342,7 @@ struct TerminalScreen: View {
                     let move = drag.translation
                     guard abs(move.width) > abs(move.height) else { return }
                     if wide {
-                        // Commit a column change once, without resizing the
-                        // terminal on every frame of the swipe.
+                        // Keep the resize grip out of the panel's close swipe.
                         if showRight && drag.startLocation.x > rightEdge - agentsSize + 14 && move.width > 60 {
                             showRight = false
                         } else if !showRight && move.width < -60 && pullsRight(drag.startLocation, right: rightEdge) {
@@ -1720,7 +1721,7 @@ struct TerminalScreen: View {
 
     private var terminal: some View {
         ZStack(alignment: .topLeading) {
-            MetalView()
+            MetalView(resizingColumns: sidebarDrag != nil || agentsDrag != nil)
             TerminalInput()
             if wide {
                 paneChrome
@@ -2074,34 +2075,30 @@ private struct PaneSplitHandle: View {
     }
 }
 
-/// Move only the guide during a drag. Resize the remote terminal once on release.
-private struct ColumnGrip: View {
-    let width: CGFloat
-    let limit: CGFloat
-    let trailing: Bool
-    @Binding var saved: Int
-    @GestureState private var drag: CGFloat?
-
-    private func bounded(_ value: CGFloat) -> CGFloat {
-        min(limit, 480, max(trailing ? 240 : 220, value))
-    }
-
-    var body: some View {
+extension TerminalScreen {
+    /// Use the width at touch-down as the origin even as the grip moves.
+    /// Gesture state rolls back a cancelled drag without writing preferences.
+    private func columnGrip(_ saved: Binding<Int>, drag: GestureState<CGFloat?>,
+                            limit: CGFloat, trailing: Bool) -> some View {
+        func bounded(_ value: CGFloat) -> CGFloat {
+            min(limit, 480, max(trailing ? 240 : 220, value))
+        }
+        let start = bounded(CGFloat(saved.wrappedValue))
+        let width = drag.wrappedValue ?? start
         let sign: CGFloat = trailing ? -1 : 1
-        let offset = (bounded(width + sign * (drag ?? 0)) - width) * sign
-        Capsule()
-            .fill(drag == nil ? Color.secondary.opacity(0.52) : Color.accentColor)
-            .frame(width: 4, height: drag == nil ? 36 : 88)
-            .offset(x: offset)
+        let held = drag.wrappedValue != nil
+        return Capsule()
+            .fill(held ? Color.accentColor : Color.secondary.opacity(0.52))
+            .frame(width: 4, height: held ? 88 : 36)
             .frame(width: 26, height: 96)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
-                .updating($drag) { value, state, _ in state = value.translation.width }
-                .onEnded { value in saved = Int(bounded(width + sign * value.translation.width).rounded(.down)) })
+                .updating(drag) { value, state, _ in state = bounded(start + sign * value.translation.width) }
+                .onEnded { value in saved.wrappedValue = Int(bounded(start + sign * value.translation.width)) })
             .accessibilityLabel(tr(trailing ? "panel.agents" : "sidebar"))
             .accessibilityValue(String(Int(width)))
             .accessibilityAdjustableAction { direction in
-                saved = Int(bounded(width + (direction == .increment ? 20 : -20)))
+                saved.wrappedValue = Int(bounded(width + (direction == .increment ? 20 : -20)))
             }
     }
 }

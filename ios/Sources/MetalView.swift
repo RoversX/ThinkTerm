@@ -13,6 +13,19 @@ final class MetalLayerView: UIView {
     private var viewportBeforeKeyboard: (pixels: CGSize, windowSize: CGSize, scale: CGFloat)?
     private var requestedSize = CGSize.zero
     private var requestedScale: CGFloat = 0
+    private var nextColumnResize: CFTimeInterval = 0
+    private var flushColumnResize = false
+
+    var resizingColumns = false {
+        didSet {
+            guard resizingColumns != oldValue else { return }
+            // Use the bounds after layout, including the last movement on lift.
+            pendingResize?.cancel()
+            pendingResize = nil
+            flushColumnResize = true
+            setNeedsLayout()
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -87,14 +100,15 @@ final class MetalLayerView: UIView {
             return
         }
 
-        if size == requestedSize, scale == requestedScale {
+        if !flushColumnResize, size == requestedSize, scale == requestedScale {
             if pendingResize == nil, model?.shouldRetrySurface(metalLayer) == true { applySize() }
             return
         }
         let first = requestedSize == .zero
         requestedSize = size
         requestedScale = scale
-        if first {
+        if first || flushColumnResize {
+            flushColumnResize = false
             applySize()
         } else {
             scheduleResize()
@@ -102,9 +116,19 @@ final class MetalLayerView: UIView {
     }
 
     private func scheduleResize() {
-        pendingResize?.cancel()
-        // UIKit can pause between its first safe-area update and the keyboard slide.
-        let delay = max(0.08, keyboardResizeAfter - CACurrentMediaTime())
+        let now = CACurrentMediaTime()
+        let delay: CFTimeInterval
+        if resizingColumns {
+            // One timer reads the latest requestedSize. Further moves don't
+            // postpone it, even if the finger never stops moving.
+            guard pendingResize == nil else { return }
+            delay = nextColumnResize - now
+            if delay <= 0 { applySize(); return }
+        } else {
+            pendingResize?.cancel()
+            // UIKit can pause between its first safe-area update and the keyboard slide.
+            delay = max(0.08, keyboardResizeAfter - now)
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, model?.layer === metalLayer else { return }
             applySize()
@@ -116,6 +140,7 @@ final class MetalLayerView: UIView {
     private func applySize() {
         pendingResize = nil
         guard let window, let model else { return }
+        if resizingColumns { nextColumnResize = CACurrentMediaTime() + 0.05 }
         if !terminalKeyboardDocked, !model.panelOpen {
             viewportBeforeKeyboard = (requestedSize, window.bounds.size, requestedScale)
         }
@@ -125,6 +150,7 @@ final class MetalLayerView: UIView {
     func removeSurface() {
         pendingResize?.cancel()
         pendingResize = nil
+        flushColumnResize = false
         requestedSize = .zero
         keyboardResizeAfter = 0
         terminalKeyboardDocked = false
@@ -135,6 +161,7 @@ final class MetalLayerView: UIView {
 
 struct MetalView: UIViewRepresentable {
     @EnvironmentObject var model: TerminalModel
+    let resizingColumns: Bool
 
     func makeUIView(context: Context) -> MetalLayerView {
         let view = MetalLayerView()
@@ -143,6 +170,7 @@ struct MetalView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: MetalLayerView, context: Context) {
+        uiView.resizingColumns = resizingColumns
         let background = UIColor(model.background)
         if uiView.backgroundColor != background { uiView.backgroundColor = background }
     }
