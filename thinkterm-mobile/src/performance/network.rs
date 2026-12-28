@@ -220,6 +220,13 @@ impl State {
         }
     }
 
+    pub(crate) fn quic_retired(&mut self) {
+        self.event("quic_retired", "no_stream", self.began);
+        // The core will see the same close. Don't report a second,
+        // failed attach for a connection on which none was sent.
+        self.clear_link();
+    }
+
     pub(crate) fn ssh_failed(&mut self, why: &str) {
         self.ssh_path(None);
         if RECORDING.load(Relaxed) {
@@ -498,6 +505,20 @@ mod tests {
         let kinds: Vec<_> = events.iter().map(|event| event.kind).collect();
         assert_eq!(kinds, ["chat_open", "chat_exec_queued", "chat_first_event", "chat_ready"]);
         assert!(events[1..].iter().all(|e| e.duration_ms.is_some()));
+    }
+
+    #[test]
+    fn retiring_a_streamless_connection_is_not_a_failed_attach() {
+        let _recording = recording_session();
+        let mut state = State::default();
+        state.begin();
+        state.transport = Some("quic");
+        state.quic_retired();
+        state.ended("closed", false);
+        assert!(state.transport.is_none());
+        assert_eq!(state.interval.timeouts, 0);
+        let kinds: Vec<_> = state.interval.events.iter().map(|event| event.kind).collect();
+        assert_eq!(kinds, ["dial", "quic_retired"]);
     }
 
     #[test]

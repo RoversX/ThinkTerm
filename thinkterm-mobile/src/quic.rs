@@ -990,14 +990,25 @@ pub(crate) fn ended(target: &Target, dialed: &Dialed, started: Began, answered: 
         how => how,
     };
     let closed_with = dialed.close_reason().as_ref().and_then(thinkterm_quic::closed_by_peer_with);
+    let lasted = started.lasted(SHORT_SESSION);
+    // Until a surface or a list supplies a viewport, attach can be waiting
+    // on us. The server retires connections on which it sees no streams.
+    // A normal goodbye then says nothing about its ability to answer.
+    let retired_unused = how == Ended::Lost
+        && lasted
+        && !answered
+        && closed_with == Some(thinkterm_quic::CLOSE_DONE)
+        && dialed.stream_progress().0 == 0;
+    if retired_unused {
+        crate::performance::network::note(|s| s.quic_retired());
+    }
     let (heard, rtt) = (dialed.last_heard(), dialed.rtt());
     dialed.close();
-    let lasted = started.lasted(SHORT_SESSION);
     let failed = match how {
         Ended::LetGo => !answered && lasted,
         Ended::Unanswered => true,
         Ended::Probed => !answered,
-        Ended::Lost => !answered || !lasted,
+        Ended::Lost => !retired_unused && (!answered || !lasted),
     };
     let mut kept = kept();
     // How QUIC did counts whatever changed since the connection began;

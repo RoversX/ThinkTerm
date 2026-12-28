@@ -7845,6 +7845,29 @@ mod quic_tests {
     }
 
     #[tokio::test]
+    async fn a_server_retiring_an_unused_stream_does_not_count_against_quic() {
+        let _one = one_at_a_time();
+        let server = MuxServer::new(false);
+        for used in [false, true] {
+            let mut session = carried(&server, server.at, 1).await;
+            session.began = session.began.earlier(Duration::from_secs(60));
+            if used {
+                futures::AsyncWriteExt::write_all(&mut session.stream, b"hello").await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while server.open() == 0 || (used && session.dialed.stream_progress().0 == 0) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                server.close_all(thinkterm_quic::CLOSE_DONE);
+                session.dialed.closed().await;
+            }).await.unwrap();
+            crate::quic::ended(&session.target, &session.dialed, session.began, false, crate::quic::Ended::Lost);
+            assert_eq!(session.target.may_try(), !used);
+            assert_eq!(crate::quic::redial(&session.target).is_some(), !used);
+        }
+    }
+
+    #[tokio::test]
     async fn a_connection_let_go_of_soon_keeps_what_the_server_said() {
         let _one = one_at_a_time();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
