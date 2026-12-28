@@ -35,7 +35,6 @@ use thinkterm_web::attach::{answered_within, attach, Attached, ProtocolMismatch,
 use thinkterm_web::glyphs::GlyphCache;
 use thinkterm_web::gpu::Gpu;
 use thinkterm_web::host::AppHost;
-#[cfg(any(target_os = "ios", test))]
 use crate::performance::network;
 use thinkterm_web::keymap::{map_key, DomKey};
 use thinkterm_web::platform::{Link, Platform, PointerInput, WheelDelta, WheelInput};
@@ -717,7 +716,6 @@ struct ConnectionCheck {
     since: Option<Instant>,
     next: Option<Instant>,
     ready: bool,
-    #[cfg(any(target_os = "ios", test))]
     reported: (&'static str, bool),
 }
 
@@ -1186,6 +1184,7 @@ impl State {
     /// A terminal, its list or its monitor coming back should never have
     /// to wait out the longer retry delay for an unattended host.
     fn observation_changed(&mut self) {
+        network::note(|s| s.views_hidden(!self.platform.shown() && !self.views_listed));
         let observed = self.observed();
         if let Some(app) = &self.app {
             app.set_views_observed(observed);
@@ -1285,7 +1284,6 @@ impl State {
     /// A reattach can reuse the same App and link serial. The next listing
     /// may be a while coming, particularly for a host off screen.
     fn begin_view_connection(&mut self) {
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| s.attached());
         if let Ok(mut published) = self.published.lock() {
             published.views = ViewSet {
@@ -1337,7 +1335,6 @@ impl State {
                 ready = false;
             }
         }
-        #[cfg(any(target_os = "ios", test))]
         {
             let reason = if ready {
                 "ready"
@@ -1794,7 +1791,6 @@ impl State {
         if matches!(cmd, ChatCmd::Open { .. } | ChatCmd::Close) { self.end_submission_unanswered(); }
         match cmd {
             ChatCmd::Open { pane, agent, subscription } => {
-                #[cfg(any(target_os = "ios", test))]
                 {
                     self.check.reported.1 = false;
                     network::note(|s| {
@@ -1852,7 +1848,6 @@ impl State {
                 }
             }
             ChatCmd::Close => {
-                #[cfg(any(target_os = "ios", test))]
                 network::note(|s| s.chat_end(None));
                 if let Some(app) = &self.app { app.set_chat_pane(None); }
                 self.views_dirty.set(true);
@@ -2007,7 +2002,6 @@ impl State {
         self.chat_openings += 1;
         chat.generation = self.chat_openings;
         chat.since = Instant::now();
-        #[cfg(any(target_os = "ios", test))]
         {
             self.check.reported.1 = false;
             network::note(|s| s.chat_open(Some(chat.generation)));
@@ -2060,7 +2054,6 @@ impl State {
     /// reconnecting meanwhile -- unless its bridge said what is wrong,
     /// which a new channel would only say again, or it was tried enough.
     fn chat_ended(&mut self, missing: bool, reason: &str) {
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| s.chat_end(Some(reason)));
         self.end_submission_unanswered();
         let Some(chat) = self.chat.as_mut() else {
@@ -2087,7 +2080,6 @@ impl State {
     /// reconnecting while the connection comes back by itself; the chat
     /// opens after the mux handshake confirms its server.
     fn chat_cut(&mut self, reason: &str) {
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| s.chat_end(Some(reason)));
         self.end_submission_unanswered();
         self.chat_redial_at = None;
@@ -2106,7 +2098,6 @@ impl State {
     /// failed for good, or was tried enough): a chat said as reconnecting
     /// says it was cut off, and a tap tries again.
     fn chat_off(&mut self, reason: &str) {
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| s.chat_end(Some(reason)));
         self.end_submission_unanswered();
         self.chat_redial_at = None;
@@ -3537,7 +3528,6 @@ impl State {
     /// surface, if lent, is dropped: the shell re-attaches it by calling
     /// `attach_surface` again, which is what it does on any change anyway.
     fn disconnect(&mut self) {
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| {
             s.chat_end(None);
             s.disconnected();
@@ -4134,7 +4124,6 @@ impl State {
     }
 
     fn attach_failed(&mut self, error: String) {
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| s.ended(&error, false));
         self.fail(format!("attach: {error}"));
         // A link lost during the handshake may already have a more specific reason.
@@ -4577,7 +4566,6 @@ impl State {
         if self.app.is_some() {
             if self.platform.run_frame() && !self.terminal_covered {
                 self.stats.frames += 1;
-                #[cfg(target_os = "ios")]
                 crate::performance::record(&crate::performance::FRAMES, 1);
                 self.stats.last_frame_us = started.elapsed().as_micros();
                 // Output changes the rows without changing a view.
@@ -4599,7 +4587,6 @@ impl State {
         }
         self.note_drawn();
         self.stats.frames += 1;
-        #[cfg(target_os = "ios")]
         crate::performance::record(&crate::performance::FRAMES, 1);
         self.stats.last_frame_us = started.elapsed().as_micros();
     }
@@ -5971,6 +5958,33 @@ mod tests {
         assert!(state.chats_kept.iter().any(|kept| kept.channel.is_some()));
         state.forget_kept_channels();
         assert!(state.chats_kept.iter().all(|kept| kept.channel.is_none()));
+    }
+
+    #[test]
+    fn hidden_queries_are_counted_at_send_even_if_visibility_changes_before_sampling() {
+        use thinkterm_session::host::PduLink;
+        let _recording = crate::performance::tests::recording_session();
+        let history = Arc::new(network::Network::default());
+        network::bind_core(history.clone());
+        let mut state = state();
+        let (link, _wire) = crate::link::test_link_open();
+        let ask = || {
+            drop(link.request(Pdu::ListPanes(codec::ListPanes {})));
+            drop(link.request(Pdu::GetThinkTermSessionState(codec::GetThinkTermSessionState {})));
+            drop(link.request(Pdu::GetAgentStatuses(codec::GetAgentStatuses {})));
+        };
+        ask();
+        state.handle(Cmd::SetShown(false));
+        ask();
+        state.handle(Cmd::ListViews(true, None));
+        ask();
+        state.handle(Cmd::SetShown(true));
+        let row: serde_json::Value = serde_json::from_str(&history.take(false)).unwrap();
+        assert_eq!(row["hidden_layout_requests"], 1);
+        assert_eq!(row["hidden_session_requests"], 1);
+        let empty: serde_json::Value = serde_json::from_str(&history.take(false)).unwrap();
+        assert_eq!(empty["hidden_layout_requests"], 0);
+        assert_eq!(empty["hidden_session_requests"], 0);
     }
 
     #[test]

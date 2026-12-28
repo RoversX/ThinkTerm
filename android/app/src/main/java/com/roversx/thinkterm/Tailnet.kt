@@ -410,6 +410,7 @@ private fun distroMark(id: String): String? = when (id.trim().lowercase()) {
 /// company's or one's own control server) on a page of their own.
 @Composable
 fun TailnetSettingsScreen(onBack: () -> Unit) {
+    RecordPage { PerformancePage.TAILSCALE }
     var advanced by remember { mutableStateOf(false) }
     BackHandler(enabled = advanced) { advanced = false }
     AnimatedContent(

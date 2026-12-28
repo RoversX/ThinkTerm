@@ -24,7 +24,6 @@ mod key_export;
 mod link;
 mod monitor;
 pub mod painter;
-#[cfg(any(target_os = "ios", test))]
 mod performance;
 mod platform;
 mod qr;
@@ -546,7 +545,6 @@ pub fn ssh_public_line(pem: String, passphrase: Option<String>, comment: String)
 #[derive(uniffi::Object)]
 pub struct Core {
     tx: Sender<core::Cmd>,
-    #[cfg(any(target_os = "ios", test))]
     network: std::sync::Arc<performance::network::Network>,
     thread: Mutex<Option<JoinHandle<()>>>,
     /// What the core thread last published.
@@ -583,7 +581,6 @@ impl Core {
         let views_read = std::sync::Arc::new(AtomicBool::new(false));
         let icons = std::sync::Arc::new(icons::Shown::new(icons::catalog()));
         let drawn = std::sync::Arc::new(AtomicU64::new(0));
-        #[cfg(any(target_os = "ios", test))]
         let network = std::sync::Arc::new(performance::network::Network::default());
         let thread = std::thread::Builder::new()
             .name("thinkterm-core".into())
@@ -593,10 +590,8 @@ impl Core {
                 let views_read = std::sync::Arc::clone(&views_read);
                 let icons = std::sync::Arc::clone(&icons);
                 let drawn = std::sync::Arc::clone(&drawn);
-                #[cfg(any(target_os = "ios", test))]
                 let network = network.clone();
                 move || {
-                    #[cfg(any(target_os = "ios", test))]
                     performance::network::bind_core(network);
                     core::with_autorelease_pool(|| core::run(tx, rx, notify, published, views_read, icons, drawn))
                 }
@@ -604,7 +599,6 @@ impl Core {
             .expect("spawning the core thread");
         std::sync::Arc::new(Self {
             tx,
-            #[cfg(any(target_os = "ios", test))]
             network,
             thread: Mutex::new(Some(thread)),
             published,
@@ -1062,7 +1056,6 @@ impl Core {
     /// does not wait.
     pub fn view(&self, name: String) -> String {
         // Performance sampling must not queue behind a busy core.
-        #[cfg(any(target_os = "ios", test))]
         if matches!(name.as_str(), "network_interval" | "network_reset") {
             return self.network.take(name == "network_reset");
         }

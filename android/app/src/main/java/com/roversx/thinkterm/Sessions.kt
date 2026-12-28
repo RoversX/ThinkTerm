@@ -155,8 +155,14 @@ object Sessions {
         @Suppress("DEPRECATION")
         application.registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onConfigurationChanged(config: Configuration) {}
-            override fun onLowMemory() = trim()
+            override fun onLowMemory() {
+                PerformanceHistory.memoryWarning()
+                trim()
+            }
             override fun onTrimMemory(level: Int) {
+                if (level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                    PerformanceHistory.memoryWarning()
+                }
                 if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trim()
             }
             private fun trim() = all.forEach { it.core.memoryWarning() }
@@ -181,6 +187,7 @@ object Sessions {
         val before = network
         network = next
         networkSeen = true
+        if (next != before) PerformanceHistory.networkChanged()
         if (!seen || next == before) return
         // Another change before the last one settled starts the wait again;
         // with no network at all there is nothing to make anew on.

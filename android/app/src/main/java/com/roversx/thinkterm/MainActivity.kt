@@ -82,6 +82,7 @@ class MainActivity : ComponentActivity() {
         // is dialled.
         TailnetStore.init(this, store)
         Sessions.watchSystem(this)
+        PerformanceHistory.init(this)
         if (debuggable && intent.getBooleanExtra("tailnet_test", false)) TailnetStore.debugJoin() else TailnetStore.apply()
         // A fresh start opens on the starry sky; a screen made again does
         // not. A first run with no host kept has its pages on it, and so
@@ -91,6 +92,7 @@ class MainActivity : ComponentActivity() {
         val replay = debuggable && intent.getBooleanExtra("replay_onboarding", false)
         val firstRun = sky && (replay || !settings.onboarded && store.hosts.isEmpty())
         setContent {
+            PerformanceObservers()
             // The app follows the system's light or dark; the terminal's
             // screen follows its scheme instead (TerminalChrome).
             MaterialTheme(colorScheme = appColors(isSystemInDarkTheme()), shapes = appShapes) {
@@ -110,10 +112,12 @@ class MainActivity : ComponentActivity() {
     // A key held to the phone is read while the app is in front.
     override fun onResume() {
         super.onResume()
+        PerformanceHistory.resume()
         SecurityKeys.attach(this)
     }
 
     override fun onPause() {
+        PerformanceHistory.pause()
         SecurityKeys.detach(this)
         super.onPause()
     }

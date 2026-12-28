@@ -146,7 +146,6 @@ impl Path {
 
     /// What the performance report calls it, as it does SSH's way
     /// (`ssh::Way::label`).
-    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::System => "system",
@@ -472,7 +471,6 @@ impl Target {
     /// dial began -- QUIC failed all the same -- but what was said goes only
     /// where nothing did: a ticket kept since is a later sign-in's.
     pub(crate) fn failed(&self, why: &'static str) {
-        #[cfg(any(target_os = "ios", test))]
         crate::performance::network::note(|s| s.quic_failed(why));
         let mut kept = kept();
         if kept.current(self) {
@@ -489,7 +487,6 @@ impl Target {
     /// at once, as SSH goes through it.
     pub(crate) fn not_connected(&self, why: &'static str) {
         if self.node_went() {
-            #[cfg(any(target_os = "ios", test))]
             crate::performance::network::note(|s| s.quic_failed("the tailnet's node stopped"));
             log::info!("{}: {why}, as the tailnet's node went; QUIC may be tried again", self.log);
             return;
@@ -798,7 +795,6 @@ impl Redial {
                 if !connected(&target, &dialed) {
                     dialed.close();
                     let reason = "what the host had said was forgotten meanwhile";
-                    #[cfg(any(target_os = "ios", test))]
                     crate::performance::network::note(|s| s.quic_failed(reason));
                     log::info!("{}: {reason}; trying SSH", target.log);
                     return Err(anyhow!(reason));
@@ -814,7 +810,6 @@ impl Redial {
             }
             Err(err) => {
                 let reason = failure_kind(&err);
-                #[cfg(any(target_os = "ios", test))]
                 crate::performance::network::note(|s| s.quic_failed(reason));
                 log::info!("{}: reconnect failed: {reason}; trying SSH", target.log);
                 if thinkterm_quic::refused(&err) {

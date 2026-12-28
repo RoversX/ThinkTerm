@@ -16,6 +16,10 @@ pub(crate) struct Network {
     traffic: Traffic,
     push_rx: AtomicU64,
     lines_rx: AtomicU64,
+    layout_rx: AtomicU64,
+    layout_replies: AtomicU64,
+    session_rx: AtomicU64,
+    session_replies: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -60,6 +64,14 @@ pub(crate) fn frame(serial: u64, pdu: &codec::Pdu, bytes: usize) {
             codec::Pdu::Ping(_) | codec::Pdu::Pong(_) => return,
             _ if serial == 0 => &binding.network.push_rx,
             codec::Pdu::GetLinesResponse(_) => &binding.network.lines_rx,
+            codec::Pdu::ListPanesResponse(_) => {
+                binding.network.layout_replies.fetch_add(1, Relaxed);
+                &binding.network.layout_rx
+            }
+            codec::Pdu::ThinkTermSessionState(_) => {
+                binding.network.session_replies.fetch_add(1, Relaxed);
+                &binding.network.session_rx
+            }
             _ => return,
         };
         counter.fetch_add(bytes as u64, Relaxed);
@@ -95,6 +107,8 @@ struct Interval {
     reply_us: u64,
     max_reply_us: u64,
     timeouts: u32,
+    hidden_layout_requests: u64,
+    hidden_session_requests: u64,
     omitted: u32,
     events: Vec<Event>,
 }
@@ -117,6 +131,7 @@ pub(crate) struct State {
     live: bool,
     began: Option<Instant>,
     attached: bool,
+    views_hidden: bool,
     transport: Option<&'static str>,
     route: Option<&'static str>,
     ssh_route: Option<&'static str>,
@@ -134,6 +149,22 @@ fn ms(duration: Duration) -> u64 {
 }
 
 impl State {
+    pub(crate) fn views_hidden(&mut self, hidden: bool) {
+        self.views_hidden = hidden;
+    }
+
+    /// Visibility when the request went out, even if its answer is
+    /// decoded in another interval or after the user switches hosts.
+    pub(crate) fn metadata_request(&mut self, layout: bool) {
+        if self.views_hidden {
+            if layout {
+                self.interval.hidden_layout_requests += 1;
+            } else {
+                self.interval.hidden_session_requests += 1;
+            }
+        }
+    }
+
     fn event(&mut self, kind: &'static str, detail: &'static str, start: Option<Instant>) {
         if !RECORDING.load(Relaxed) {
             return;
@@ -362,6 +393,10 @@ struct Snapshot {
     mux_tx: u64,
     push_rx: u64,
     lines_rx: u64,
+    layout_rx: u64,
+    layout_replies: u64,
+    session_rx: u64,
+    session_replies: u64,
     chat_rx: u64,
     chat_tx: u64,
     upload_tx: u64,
@@ -394,6 +429,10 @@ impl Network {
             mux_tx: t.mux_tx.swap(0, Relaxed),
             push_rx: self.push_rx.swap(0, Relaxed),
             lines_rx: self.lines_rx.swap(0, Relaxed),
+            layout_rx: self.layout_rx.swap(0, Relaxed),
+            layout_replies: self.layout_replies.swap(0, Relaxed),
+            session_rx: self.session_rx.swap(0, Relaxed),
+            session_replies: self.session_replies.swap(0, Relaxed),
             chat_rx: t.chat_rx.swap(0, Relaxed),
             chat_tx: t.chat_tx.swap(0, Relaxed),
             upload_tx: t.upload_tx.swap(0, Relaxed),
@@ -486,9 +525,28 @@ mod tests {
         assert_eq!(reading["lines_rx"], rest.len() - 1);
         assert_eq!(sample(&network)["lines_rx"], 0);
         assert_eq!(sample(&Network::default())["push_rx"], 0);
+        let session = Pdu::ThinkTermSessionState(Default::default());
+        frame(0, &session, 90);
+        frame(7, &session, 110);
+        let layout = Pdu::ListPanesResponse(codec::ListPanesResponse {
+            tabs: vec![], tab_titles: vec![], window_titles: Default::default(),
+            pane_labels: Default::default(), pane_machines: Default::default(), pane_pages: Default::default(),
+        });
+        frame(8, &layout, 120);
+        frame(9, &layout, 125);
+        let reading = sample(&network);
+        assert_eq!(reading["push_rx"], 90);
+        assert_eq!(reading["session_rx"], 110);
+        assert_eq!(reading["session_replies"], 1);
+        assert_eq!(reading["layout_rx"], 245);
+        assert_eq!(reading["layout_replies"], 2);
+        frame(10, &layout, 125);
         link.feed(&bytes).unwrap();
         network.take(true);
-        assert_eq!(sample(&network)["push_rx"], 0);
+        let reset = sample(&network);
+        for key in ["push_rx", "layout_rx", "layout_replies", "session_rx", "session_replies"] {
+            assert_eq!(reset[key], 0);
+        }
     }
 
     #[test]

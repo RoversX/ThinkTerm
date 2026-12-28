@@ -106,6 +106,7 @@ fun HostsScreen(
     }
     // A page for a host since removed is no page.
     val paged = hostPage?.let { id -> store.hosts.firstOrNull { it.id == id } }
+    RecordPage { if (paged == null) PerformancePage.HOSTS else PerformancePage.HOST_DETAILS }
     val pushed = when {
         paged != null -> "host:" + paged.id
         tailnetOpen -> "tailnet"

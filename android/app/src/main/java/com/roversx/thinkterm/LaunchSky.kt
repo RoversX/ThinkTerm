@@ -120,6 +120,13 @@ fun LaunchSkyHost(
     var t by remember(again) { mutableFloatStateOf(0f) }
     var rushAt by remember(again) { mutableStateOf(if (withPages) null else LaunchSky.RUSH) }
     var running by remember(again) { mutableStateOf(play || replay) }
+    RecordPage {
+        when {
+            !running || LaunchSky.paged -> null
+            withPages && rushAt == null -> PerformancePage.ONBOARDING
+            else -> PerformancePage.LAUNCH
+        }
+    }
     LaunchedEffect(running) { LaunchSky.covering = running }
     // The pages' glass shows the sky under it.
     val sky = rememberLayerBackdrop()

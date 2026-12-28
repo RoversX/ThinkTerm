@@ -131,6 +131,7 @@ fun HostEditScreen(
     onCancel: () -> Unit,
     page: HostPageActions? = null,
 ) {
+    RecordPage { if (page == null) PerformancePage.HOST_EDITOR else PerformancePage.HOST_DETAILS }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf(host) }

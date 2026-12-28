@@ -503,6 +503,7 @@ private fun windowOf(interval: Int) = min(300.0, max(interval, 1) * 90.0)
 /// searched, is a page of its own over it.
 @Composable
 fun ServerStatusScreen(host: Host, onBack: () -> Unit) {
+    RecordPage { PerformancePage.SERVER_STATUS }
     val settings = AppSettings.get(LocalContext.current)
     AppLanguage.tag
     val model = Sessions.existing(host.id)

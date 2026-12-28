@@ -837,6 +837,9 @@ fun ChatPage(
     // A new subscription may have the same number of rows and the same
     // last message. Its initial scroll must still run for this list.
     val list = key(model.chatSubscription, chat?.binding) { rememberLazyListState() }
+    DisposableEffect(list) {
+        onDispose { PerformanceHistory.scroll(list, false) }
+    }
     val scope = rememberCoroutineScope()
     // The context's sheet, risen from the bottom.
     var showContext by remember(target.pane) { mutableStateOf(false) }
@@ -923,6 +926,7 @@ fun ChatPage(
     LaunchedEffect(list) {
         // The first layout, before the initial scroll, is not a user scroll.
         snapshotFlow { list.isScrollInProgress }.drop(1).collect { scrolling ->
+            PerformanceHistory.scroll(list, scrolling)
             if (!scrolling && !jumping) reading = !list.canScrollForward
         }
     }
@@ -2435,6 +2439,7 @@ private fun SubtasksLine(summary: String, secondary: Color, open: () -> Unit) {
 /// rather than come back by itself with the next ones.
 @Composable
 private fun SubtasksSheet(model: TerminalModel, pane: Int, summary: String, dark: Boolean, secondary: Color, onDismiss: () -> Unit) {
+    RecordPage { PerformancePage.SUBTASKS }
     val ink = LocalChrome.current.ink
     val sheet = rememberGlassSheetState()
     val card = sheetCard(dark)
@@ -2842,6 +2847,7 @@ internal fun FileSheet(
     foot: (@Composable () -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
+    RecordPage { PerformancePage.FILES }
     val ink = LocalChrome.current.ink
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -4342,6 +4348,7 @@ private class PicturePage(
 /// hears of each the first time it is on show.
 @Composable
 private fun PictureView(count: Int, start: Int, page: (Int) -> PicturePage, onShown: (Int) -> Unit = {}, onClose: () -> Unit) {
+    RecordPage { PerformancePage.MEDIA }
     val context = LocalContext.current
     val pager = rememberPagerState(initialPage = start.coerceIn(0, (count - 1).coerceAtLeast(0))) { count }
     // A zoomed picture's drag moves it about, not to the next one.

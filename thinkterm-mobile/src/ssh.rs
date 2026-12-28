@@ -14,7 +14,6 @@
 
 use crate::cli::{self, by_name, Cli, Said};
 use crate::{addresses, icons};
-#[cfg(any(target_os = "ios", test))]
 use crate::performance::network;
 use crate::monitor::{SampleKind, Watch, MAX_PROCESS_ROWS};
 use anyhow::{anyhow, Context, Result};
@@ -472,7 +471,6 @@ impl Chat {
     async fn open(session: &client::Handle<HostKeyCheck>, command: String, generation: u64) -> Result<Self> {
         let channel = bounded("opening the chat's channel", session.channel_open_session()).await?;
         bounded("starting the chat", channel.exec(true, command)).await?;
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| s.chat_progress(generation, "chat_exec_queued"));
         let (reader, writer) = channel.split();
         Ok(Self {
@@ -491,7 +489,6 @@ impl Chat {
         let mut bytes = line.as_bytes().to_vec();
         bytes.push(b'\n');
         self.writer.data(&bytes[..]).await.context("writing to the chat")?;
-        #[cfg(any(target_os = "ios", test))]
         crate::performance::bytes(|t| &t.chat_tx, bytes.len() as u64);
         Ok(())
     }
@@ -519,12 +516,10 @@ impl Chat {
     fn take(&mut self, msg: Option<ChannelMsg>, deliver: &dyn Fn(Net)) -> Option<Net> {
         match msg {
             Some(ChannelMsg::Data { data }) => {
-                #[cfg(any(target_os = "ios", test))]
                 crate::performance::bytes(|t| &t.chat_rx, data.len() as u64);
                 self.lines.feed(&data, |line| {
                     if self.first_event.is_some() && serde_json::from_str::<thinkterm_agent_chat::Ev>(&line).is_ok() {
                         self.first_event = None;
-                        #[cfg(any(target_os = "ios", test))]
                         network::note(|s| s.chat_progress(self.generation, "chat_first_event"));
                     }
                     deliver(Net::ChatLine { generation: self.generation, line });
@@ -1532,7 +1527,6 @@ async fn upload(
                     () = given_up(cancel) => anyhow::bail!("cancelled"),
                     written = writer.data(&chunk[..read]) => written.context("writing the file")?,
                 }
-                #[cfg(any(target_os = "ios", test))]
                 crate::performance::bytes(|t| &t.upload_tx, read as u64);
                 if let Some(hash) = &mut hash {
                     hash.update(&chunk[..read]);
@@ -1689,12 +1683,10 @@ async fn tab_icons(
 /// to write; dropping it (or sending `Out::Close`) ends the session.
 pub fn spawn(params: SshParams, deliver: Box<dyn Fn(Net) + Send>) -> UnboundedSender<Out> {
     let (out_tx, out_rx) = unbounded_channel();
-    #[cfg(any(target_os = "ios", test))]
     let binding = network::begin_dial();
     std::thread::Builder::new()
         .name("thinkterm-net".into())
         .spawn(move || {
-            #[cfg(any(target_os = "ios", test))]
             if let Some(binding) = binding { network::bind(binding); }
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2223,7 +2215,6 @@ enum Way {
     Jump,
 }
 
-#[cfg(any(target_os = "ios", test))]
 impl Way {
     fn label(self) -> &'static str {
         match self {
@@ -2643,7 +2634,6 @@ async fn run(
         };
         if let Some(carried) = carried {
             let via = signed.as_ref().and_then(|done| done.as_ref().ok()).and_then(|done| done.via.clone());
-            #[cfg(any(target_os = "ios", test))]
             let _path = {
                 let path = Arc::new(carried.dialed.clone());
                 network::note(|s| {
@@ -2718,7 +2708,6 @@ async fn run(
         Carrier::Quic(carried) => Some(carried.target.path().clone()),
         Carrier::Ssh(..) => None,
     };
-    #[cfg(any(target_os = "ios", test))]
     let _path = {
         let path = match &carrier {
             Carrier::Quic(carried) => Some(Arc::new(carried.dialed.clone())),
@@ -2796,7 +2785,6 @@ async fn over_ssh(
         Ok(asked) => asked,
         Err(err) => {
             if crate::quic::no_mux_server(&err) {
-                #[cfg(any(target_os = "ios", test))]
                 network::note(|s| s.quic_failed("mux server unavailable"));
                 log::info!("{}: mux server unavailable; staying on SSH", target.log);
             } else if timed_out(&err) {
@@ -2995,7 +2983,6 @@ async fn carry<'a>(
             } else {
                 failure_kind(err)
             };
-            #[cfg(any(target_os = "ios", test))]
             network::note(|s| s.ssh_failed(reason));
             log::info!("{log}: parallel SSH sign-in failed: {reason}");
         }
@@ -3077,7 +3064,6 @@ async fn carry<'a>(
                                 break;
                             };
                             wrote?;
-                            #[cfg(any(target_os = "ios", test))]
                             crate::performance::bytes(|t| &t.mux_tx, bytes.len() as u64);
                         }
                         Out::Close => break,
@@ -3132,7 +3118,6 @@ async fn carry<'a>(
                                 wrote = write => Some(wrote),
                                 () = let_go_of(&out_rx) => None,
                             };
-                            #[cfg(any(target_os = "ios", test))]
                             if matches!(wrote, Some(Ok(()))) {
                                 crate::performance::bytes(|t| &t.mux_tx, bytes.len() as u64);
                             }
@@ -3321,7 +3306,6 @@ async fn carry<'a>(
                          up_at: Option<tokio::time::Instant>,
                          signing: &mut Option<SigningIn<'a>>,
                          signed_in_at: &mut tokio::time::Instant| {
-        #[cfg(any(target_os = "ios", test))]
         network::note(|s| s.ssh_failed(why));
         if let Some(log) = quic_log {
             log::info!("{log}: {why}");
@@ -3487,7 +3471,6 @@ async fn carry<'a>(
                             }
                         }
                         side_up_at = Some(tokio::time::Instant::now());
-                        #[cfg(any(target_os = "ios", test))]
                         network::note(|s| s.ssh_path(Some(done.way.label())));
                         side_check.as_mut().reset(tokio::time::Instant::now() + SIDE_CHECK);
                         side_tx.send_replace(Beside::Up(Rc::new(done.session)));
@@ -3553,7 +3536,6 @@ async fn carry<'a>(
             read = quic_read(&mut quic_in, &mut buf) => match read {
                 Ok(n) if n > 0 => {
                     answered = true;
-                    #[cfg(any(target_os = "ios", test))]
                     crate::performance::bytes(|t| &t.mux_rx, n as u64);
                     deliver(Net::Data(buf[..n].to_vec()));
                 }
@@ -3578,7 +3560,6 @@ async fn carry<'a>(
             msg = ssh_read(&mut ssh_in, &mut ssh_first) => match msg {
                 Some(ChannelMsg::WindowAdjusted { .. }) => deliver(Net::Window { upload: false }),
                 Some(ChannelMsg::Data { data }) => {
-                    #[cfg(any(target_os = "ios", test))]
                     crate::performance::bytes(|t| &t.mux_rx, data.len() as u64);
                     deliver(Net::Data(data.to_vec()));
                 }

@@ -1,4 +1,4 @@
-//! Process totals sampled by the iOS diagnostics page without waking any core.
+//! Process totals sampled by the mobile diagnostics pages without waking any core.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 pub(crate) mod network;

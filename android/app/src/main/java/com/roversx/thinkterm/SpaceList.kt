@@ -245,6 +245,14 @@ fun SpaceList(
     // Threads home's view of every computer's projects by repository, in
     // place of a Space; a sidebar shows its Space, as ever.
     val reposView = place == ListPlace.HOME && byRepo && settings.homeView == "repos"
+    RecordPage {
+        when {
+            place != ListPlace.HOME -> null
+            searching -> PerformancePage.SEARCH
+            reposView -> PerformancePage.REPOSITORIES
+            else -> PerformancePage.THREADS
+        }
+    }
     // Folded projects, by id, the list over.
     val folded = remember { mutableStateListOf<String>() }
     val tree = inFront?.tree
@@ -820,6 +828,7 @@ private fun HomeViewSheet(
 ) {
     val ink = MaterialTheme.colorScheme.onSurface
     val serverStatus = AppSettings.get(LocalContext.current).serverStatus
+    RecordPage { PerformancePage.SPACE_PICKER }
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val card = sheetCard(dark)
     val sheet = rememberGlassSheetState()
@@ -1175,14 +1184,27 @@ private fun ListCircle(
     }
 }
 
-/// A session being checked or waiting for key approval is shown in orange.
-@Composable
-private fun hostDot(model: TerminalModel?): Color = when {
-    model == null -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
-    model.pendingHostKey != null -> Color(0xFFFF9F0A)
-    model.connection.startsWith("failed") -> Color(0xFFFF453A)
-    else -> SessionState.of(model).dot ?: MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
+/// The same fixed categories appear in the sidebar and the performance history.
+internal enum class HostDot(val wire: String, val color: Color?) {
+    UP("green", SessionState.CONNECTED.dot),
+    WAITING("orange", SessionState.CONNECTING.dot),
+    FAILED("red", Color(0xFFFF453A)),
+    OFF("off", null),
 }
+
+internal fun TerminalModel.hostDotState(): HostDot = when {
+    pendingHostKey != null -> HostDot.WAITING
+    connection.startsWith("failed") -> HostDot.FAILED
+    else -> when (SessionState.of(this)) {
+        SessionState.CONNECTED -> HostDot.UP
+        SessionState.CONNECTING -> HostDot.WAITING
+        else -> HostDot.OFF
+    }
+}
+
+@Composable
+private fun hostDot(model: TerminalModel?): Color =
+    model?.hostDotState()?.color ?: MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
 
 /// On its way: dialling, redialling, or up and not ready yet.
 private fun TerminalModel.onItsWay(): Boolean {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Expand a copied iOS performance report from stdin to its full tables on stdout."""
+"""Expand a copied mobile performance report from stdin to its full tables on stdout."""
 
 import sys
 

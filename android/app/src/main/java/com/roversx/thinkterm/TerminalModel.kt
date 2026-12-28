@@ -605,6 +605,7 @@ class TerminalModel(
         terminalEntry = null
         onScreen = false
         updateShown()
+        PerformanceHistory.hostChanged(this)
         updateRunning()
         if (listed) queueListRefresh()
     }
@@ -612,6 +613,7 @@ class TerminalModel(
     fun enterScreen() {
         onScreen = true
         updateShown()
+        PerformanceHistory.hostChanged(this)
         updateRunning()
         resumeEntryIfReady()
         // Changed from another screen while this one was away.
@@ -759,6 +761,7 @@ class TerminalModel(
         requestedHost = null
         requestedJump = null
         pendingHostKey = null
+        PerformanceHistory.hostChanged(this)
     }
 
     private fun currentHostKeyEndpoint(requestId: String): Host? =
@@ -866,6 +869,7 @@ class TerminalModel(
 
     /// Leaving the screen for good: the frame loop stops, then the core.
     fun shutdown() {
+        PerformanceHistory.hostClosed(this)
         clearHostKeyRequest()
         main.removeCallbacks(pollUploads)
         files.leave()
@@ -1373,6 +1377,7 @@ class TerminalModel(
         chatRevision = 0
         snapshotRequested = false
         chatWith = ChatTarget(pane, agent, place.ifEmpty { agent }, thread)
+        PerformanceHistory.contextChanged()
         onSightChanged?.invoke()
         chatDraft = chatDrafts.getOrPut(draftKey(null)) { ChatDraft() }
         core.chatSubscribe(pane.toUInt(), agent, chatSubscription.toULong())
@@ -1401,6 +1406,7 @@ class TerminalModel(
         if (chatWith == null) return
         parkChatFiles(chat)
         chatWith = null
+        PerformanceHistory.contextChanged()
         onSightChanged?.invoke()
         chat = null
         core.chatClose()
@@ -1757,6 +1763,7 @@ class TerminalModel(
         if (last != null && core.viewsRevision() == last.revision) return
         val views = core.views()
         if (views.revision == last?.revision) return
+        PerformanceHistory.refreshed()
         lastViews = views
         if (views.tabs != last?.tabs) {
             val tabs = Views.tabs(views.tabs)
@@ -1831,6 +1838,7 @@ class TerminalModel(
         if (reconnecting == down) return
         log(if (down) "link: down" else "link: up")
         reconnecting = down
+        PerformanceHistory.hostChanged(this)
         if (!down) resumeEntryIfReady()
         main.removeCallbacks(redialSpoken)
         redialQuiet = down && autoReconnect
@@ -2076,6 +2084,7 @@ class TerminalModel(
         override fun onStatus(status: String) {
             main.post {
                 connection = status
+                PerformanceHistory.hostChanged(this@TerminalModel)
                 resumeEntryIfReady()
                 Sessions.connectionsChanged()
                 log("status: $status")
@@ -2151,6 +2160,7 @@ class TerminalModel(
                 files.hostChanged()
                 if (endpoint.id != Host.PROBE_ID && pinnedSince(endpoint)) return@post
                 pendingHostKey = HostKeyChallenge(requestId, endpoint, fingerprint, jump, address)
+                PerformanceHistory.hostChanged(this@TerminalModel)
             }
         }
 
@@ -2161,7 +2171,10 @@ class TerminalModel(
                     main.post { if (background != color) background = color }
                 }
                 "link" -> main.post { linkIs(down = value == "down") }
-                "ready" -> main.post { sessionReady = value == "true" }
+                "ready" -> main.post {
+                    sessionReady = value == "true"
+                    PerformanceHistory.hostChanged(this@TerminalModel)
+                }
                 "chat_closed" -> main.post { if (chatSubscription == value.toLongOrNull()) closeChat() }
                 "via" -> main.post { reachedVia = value.ifEmpty { null } }
                 "transport" -> main.post { reachedQuic = value == "quic" }
@@ -2231,6 +2244,7 @@ class TerminalModel(
                         updateDraft(parsed)
                         chat = parsed
                         chatRevision = snapshot.revision
+                        PerformanceHistory.applied(this@TerminalModel, reply = false)
                     }
                 }
                 "chat_tasks" -> {
@@ -2254,6 +2268,7 @@ class TerminalModel(
                         } else {
                             chat = next
                             chatRevision = reply.revision
+                            PerformanceHistory.applied(this@TerminalModel, reply = true)
                         }
                     }
                 }

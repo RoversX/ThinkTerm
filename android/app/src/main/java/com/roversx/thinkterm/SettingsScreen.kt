@@ -110,6 +110,13 @@ fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, keyCo
     // The pages gone into, from Settings' list: a section's page, and a
     // choice's screen over it.
     var pushed by remember { mutableStateOf(listOf<String>()) }
+    RecordPage {
+        when (pushed.lastOrNull()) {
+            "diagnostics" -> PerformancePage.DIAGNOSTICS
+            "timeline" -> PerformancePage.TIMELINE
+            else -> PerformancePage.SETTINGS
+        }
+    }
     val push: (String) -> Unit = { pushed = pushed + it }
     val back: () -> Unit = { pushed = pushed.dropLast(1) }
     BackHandler(enabled = pushed.isNotEmpty(), onBack = back)
@@ -121,7 +128,8 @@ fun SettingsScreen(model: TerminalModel?, showLog: MutableState<Boolean>?, keyCo
         label = "settings",
     ) { shown ->
         when (val top = shown.lastOrNull()) {
-            null -> SettingsHome(showLog != null, onDone, push)
+            null -> SettingsHome(onDone, push)
+            "timeline" -> PerformanceTimeline(back)
             "language" -> OptionScreen(tr("language"), languages(), settings.language, back) { settings.language = it }
             "theme" -> ThemeScreen(settings, back)
             "lock.after" -> OptionScreen(tr("lock.after"), lockAfters(), AppLock.lockAfterSeconds.toString(), back) {
@@ -172,7 +180,7 @@ private fun settingsPage(key: String) = SETTINGS_PAGES.first { it.key == key }
 /// Settings' list: what there is to set, each with its icon on a tile of
 /// its own, in iOS's groups.
 @Composable
-private fun SettingsHome(diagnostics: Boolean, onDone: (() -> Unit)?, push: (String) -> Unit) {
+private fun SettingsHome(onDone: (() -> Unit)?, push: (String) -> Unit) {
     GroupedPage(tr("settings"), onBack = null, onDone = onDone) {
         Group(inset = TILE_ROW_INSET) {
             for (key in listOf("general", "security", "appearance", "terminal", "interface", "agents")) SettingsHomeRow(settingsPage(key), push)
@@ -181,7 +189,7 @@ private fun SettingsHome(diagnostics: Boolean, onDone: (() -> Unit)?, push: (Str
             for (key in listOf("keyboard", "gestures", "connection", "tailscale")) SettingsHomeRow(settingsPage(key), push)
         }
         Group(inset = TILE_ROW_INSET) {
-            if (diagnostics) SettingsHomeRow(settingsPage("diagnostics"), push)
+            SettingsHomeRow(settingsPage("diagnostics"), push)
             SettingsHomeRow(settingsPage("about"), push)
         }
     }
@@ -532,8 +540,9 @@ private fun SettingsSection(
                     SwitchRow(tr("monitor.setting"), settings.serverStatus) { settings.serverStatus = it }
                 }
             }
-            "diagnostics" -> if (showLog != null) {
-                Group(footer = tr("showlog.foot")) {
+            "diagnostics" -> {
+                PerformanceSection { onPush("timeline") }
+                if (showLog != null) Group(footer = tr("showlog.foot")) {
                     SwitchRow(tr("showlog"), showLog.value) {
                         showLog.value = it
                         model?.wantsStats = it || settings.devMode

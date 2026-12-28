@@ -312,7 +312,6 @@ impl SshLink {
     /// The transport went away, and why. A dial still waiting learns it
     /// failed; an open connection's close handler is told.
     pub fn closed(&self, reason: String) {
-        #[cfg(any(target_os = "ios", test))]
         crate::performance::network::note(|s| s.ended(&reason, false));
         let was_open = self.0.open.get();
         self.0.open.set(false);
@@ -517,11 +516,9 @@ impl SshLink {
         loop {
             let decoded = {
                 let mut inbound = self.0.inbound.borrow_mut();
-                #[cfg(any(target_os = "ios", test))]
                 let before = inbound.len();
                 match Pdu::stream_decode(&mut inbound) {
                     Ok(Some(decoded)) => {
-                        #[cfg(any(target_os = "ios", test))]
                         crate::performance::network::frame(decoded.serial, &decoded.pdu, before - inbound.len());
                         decoded
                     }
@@ -573,7 +570,6 @@ impl SshLink {
                     }) {
                         let now = Instant::now();
                         self.0.terminal_answer.set(Some((now, ok)));
-                        #[cfg(any(target_os = "ios", test))]
                         if ok && crate::performance::recording() {
                             crate::performance::network::note(|s| s.response(_sent, now));
                         }
@@ -651,6 +647,13 @@ impl PduLink for SshLink {
         let written = terminal.as_ref().map(|r| r.written.clone());
         let serial = self.0.serials.borrow_mut().register(Reply { tx, terminal });
         let sent = self.send(&pdu, serial, written);
+        if sent.is_ok() && crate::performance::recording() {
+            match pdu {
+                Pdu::ListPanes(_) => crate::performance::network::note(|s| s.metadata_request(true)),
+                Pdu::GetThinkTermSessionState(_) => crate::performance::network::note(|s| s.metadata_request(false)),
+                _ => {}
+            }
+        }
         if sent.is_err() {
             self.0
                 .serials
@@ -699,13 +702,11 @@ impl Link for SshLink {
     }
 
     fn shutdown(&self) {
-        #[cfg(any(target_os = "ios", test))]
         crate::performance::network::note(|s| s.ended("closed", false));
         self.let_go(Out::Close);
     }
 
     fn shutdown_unanswered(&self) {
-        #[cfg(any(target_os = "ios", test))]
         crate::performance::network::note(|s| s.ended("", true));
         // Counted against QUIC now: the network thread counts it as it
         // ends the connection, maybe after a dial made since has picked

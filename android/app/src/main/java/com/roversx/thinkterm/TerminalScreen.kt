@@ -487,6 +487,21 @@ fun TerminalScreen(
     // app's, in the system's lightness; the rest takes the terminal's.
     val appScheme = MaterialTheme.colorScheme
     val pageOpen = showSettings || showHosts || editingHost != null || serverHost != null
+    RecordPage {
+        when {
+            showSettings && editingKeys -> PerformancePage.SETTINGS
+            pageOpen -> null
+            model.pendingHostKey != null -> PerformancePage.HOST_APPROVAL
+            !wide && showTree -> PerformancePage.SIDEBAR
+            !wide && showRight -> PerformancePage.RIGHT_PANEL
+            model.chatWith != null -> PerformancePage.CHAT
+            overview.shown -> PerformancePage.OVERVIEW
+            showPanes -> PerformancePage.PANE_MAP
+            connectionCovers(model) -> PerformancePage.CONNECTION
+            model.panelOpen -> PerformancePage.KEYBOARD_PANEL
+            else -> PerformancePage.TERMINAL
+        }
+    }
     SystemBars(
         dark = when {
             pageOpen -> isSystemInDarkTheme()

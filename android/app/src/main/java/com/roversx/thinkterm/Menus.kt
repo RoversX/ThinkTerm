@@ -102,6 +102,7 @@ fun AppMenu(
     val state = remember { MutableTransitionState(false) }
     state.targetState = expanded
     if (state.currentState || state.targetState) {
+        RecordPage { PerformancePage.MENU }
         val density = LocalDensity.current
         val host = LocalView.current
         val origin = remember { mutableStateOf(TransformOrigin.Center) }
