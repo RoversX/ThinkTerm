@@ -587,7 +587,7 @@ fn remote_import_stays_on_the_owner_and_web_tokens_cannot_invoke_it() {
     let result = Arc::new(Mutex::new(None));
     let completed = result.clone();
     promise::spawn::spawn(async move {
-        let outcome = smol::future::or(scenario(local_id), async {
+        let outcome = smol::future::or(Box::pin(scenario(local_id)), async {
             smol::Timer::after(Duration::from_secs(20)).await;
             anyhow::bail!("import RPC test timed out")
         })
