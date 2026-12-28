@@ -277,7 +277,7 @@ pub struct SshKeyPair {
 /// Every view the shell draws from, as JSON, made on the core thread
 /// after a change ("null" while there is no App). `revision` grows with
 /// each publication; the same number means nothing new.
-#[derive(uniffi::Record, Clone)]
+#[derive(uniffi::Record, Clone, PartialEq)]
 pub struct ViewSet {
     pub revision: u64,
     /// The connection they are from: each `connect` starts a later one, so
@@ -461,6 +461,8 @@ pub struct ChatAttachment {
 /// is held only to copy in or out, never while anything is made.
 pub(crate) struct Published {
     pub views: ViewSet,
+    /// Icons are read separately when the shell sees a new revision.
+    pub view_icons: Option<u64>,
     /// The focused pane's visible rows (`App::screen_text`), kept current
     /// only while the shell wants them (`Core::set_screen_wanted`), with
     /// a count of their own: output changes them and no view.
@@ -475,6 +477,7 @@ impl Default for Published {
     fn default() -> Self {
         Self {
             views: ViewSet::default(),
+            view_icons: None,
             screen: "null".into(),
             screen_revision: 0,
             uploads: Default::default(),

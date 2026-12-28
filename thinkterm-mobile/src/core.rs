@@ -1258,11 +1258,23 @@ impl State {
         let rows = (self.screen_wanted && self.platform.shown()).then(|| self.screen_json());
         let fresh = std::mem::take(&mut self.screen_fresh);
         let mut screen_changed = false;
+        let mut views_changed = views_dirty;
         if let Ok(mut published) = self.published.lock() {
             if let Some(mut views) = views {
-                views.revision = published.views.revision + 1;
+                views.revision = published.views.revision;
                 views.connection = published.views.connection;
-                published.views = views;
+                // Under chat, a timer or layout push can mark the same
+                // views dirty again. Keep the display link asleep and
+                // skip another copy of all nine strings across the FFI.
+                let icons = self.icons.revision();
+                if self.terminal_covered && !self.screen_wanted
+                    && published.view_icons == Some(icons) && published.views == views {
+                    views_changed = false;
+                } else {
+                    views.revision += 1;
+                    published.views = views;
+                    published.view_icons = Some(icons);
+                }
             }
             if let Some(rows) = rows {
                 if fresh || rows != published.screen {
@@ -1273,7 +1285,7 @@ impl State {
             }
         }
         // Either notification wakes the reader. Rows alone need no view reload.
-        if views_dirty {
+        if views_changed {
             self.notify.on_change();
         } else if screen_changed {
             self.notify.on_published("screen_changed".into(), String::new());
@@ -1286,6 +1298,7 @@ impl State {
     fn begin_view_connection(&mut self) {
         network::note(|s| s.attached());
         if let Ok(mut published) = self.published.lock() {
+            published.view_icons = None;
             published.views = ViewSet {
                 revision: published.views.revision + 1,
                 connection: published.views.connection + 1,
@@ -4928,6 +4941,32 @@ mod tests {
         let err: anyhow::Error = mismatch(90).into();
         let err = err.context("attach");
         assert!(err.downcast_ref::<ProtocolMismatch>().is_some());
+    }
+
+    #[test]
+    fn a_chat_does_not_wake_for_identical_views_on_the_same_connection() {
+        let changes = Arc::default();
+        let mut state = state_with(&changes, true);
+        state.handle(Cmd::SetTerminalCovered(true));
+        let publish = |state: &mut State| {
+            state.views_made = Instant::now() - VIEWS_EVERY;
+            state.views_dirty.set(true);
+            state.publish_views();
+            state.published.lock().unwrap().views.revision
+        };
+        assert_eq!(publish(&mut state), 1);
+        for _ in 0..30 {
+            assert_eq!(publish(&mut state), 1);
+        }
+        assert_eq!(changes.load(Ordering::Relaxed), 1);
+        state.published.lock().unwrap().views.status = "old".into();
+        assert_eq!(publish(&mut state), 2);
+        state.published.lock().unwrap().view_icons = Some(u64::MAX);
+        assert_eq!(publish(&mut state), 3);
+        state.begin_view_connection();
+        assert_eq!(publish(&mut state), 5, "a new connection always publishes");
+        state.handle(Cmd::SetTerminalCovered(false));
+        assert_eq!(publish(&mut state), 6, "a visible terminal still follows its selection");
     }
 
     #[test]

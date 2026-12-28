@@ -438,7 +438,9 @@ class TerminalModel(
                 busy = true
             }
             idleFrames = if (busy) 0 else idleFrames + 1
-            if (idleFrames < IDLE_FRAMES_BEFORE_REST) {
+            // While covered, heldFrame handles rendering and the next
+            // published change wakes the loop. One idle tick suffices.
+            if (busy || (!drawingHeld.get() && idleFrames < IDLE_FRAMES_BEFORE_REST)) {
                 postTick()
                 return
             }

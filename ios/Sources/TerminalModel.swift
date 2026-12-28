@@ -1881,13 +1881,21 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
             heldFrames = nil
             return
         }
-        if heldFrames == nil {
-            heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                guard let self, self.drawingHeld.get(), self.onScreen, self.frameNeeded.take() else { return }
-                self.core.render()
-                // As `tick`: unwanted rows are not kept current.
-                if !self.screenWanted { self.inputView?.dropScreen() }
-            }
+        queueHeldFrame()
+    }
+
+    /// A quiet chat has no maintenance timer. Requests during the wait
+    /// share this tick. A request after the take queues the next one.
+    private func queueHeldFrame() {
+        guard heldFrames == nil, drawingHeld.get(), frameNeeded.get(),
+              onScreen, inFront, !isShutDown else { return }
+        heldFrames = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.heldFrames = nil
+            guard self.drawingHeld.get(), self.onScreen, self.inFront, self.frameNeeded.take() else { return }
+            self.core.render()
+            // As `tick`: unwanted rows are not kept current.
+            if !self.screenWanted { self.inputView?.dropScreen() }
         }
     }
 
@@ -2651,8 +2659,12 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     }
 
     func requestOneFrame() {
-        frameNeeded.set()
-        wakeLink()
+        let fresh = frameNeeded.set()
+        if !drawingHeld.get() {
+            wakeLink()
+        } else if fresh {
+            DispatchQueue.main.async { [weak self] in self?.queueHeldFrame() }
+        }
     }
 
     func toggleAnimating() {
@@ -2677,9 +2689,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     // MARK: notify (core thread)
 
     fileprivate func coreWantsFrame() {
-        frameNeeded.set()
-        // Under a chat it waits for the chat to go.
-        if !drawingHeld.get() { wakeLink() }
+        requestOneFrame()
     }
 
     fileprivate func coreStatus(_ status: String) {
@@ -3358,7 +3368,13 @@ final class CoreTextPainter: GlyphPainter, @unchecked Sendable {
 final class AtomicFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
-    func set() { lock.lock(); value = true; lock.unlock() }
+    @discardableResult func set() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let fresh = !value
+        value = true
+        return fresh
+    }
     func take() -> Bool { lock.lock(); defer { lock.unlock() }; let v = value; value = false; return v }
     func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
 }
