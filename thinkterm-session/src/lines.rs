@@ -215,10 +215,8 @@ pub fn resize_stale_line_entries(lines: &mut LruCache<StableRowIndex, LineEntry>
             | LineEntry::LineAndFetching(line, _) => line,
             LineEntry::Fetching(_) => continue,
         };
-        let seqno = line.current_seqno();
         let mut line = line;
-        line.resize(cols, seqno);
-        line.set_last_cell_was_wrapped(false, seqno);
+        line.resize_for_preview(cols);
         stale.put(stable_row, LineEntry::Stale(line));
     }
     *lines = stale;
@@ -474,6 +472,24 @@ mod test {
         invalidate_line_entries(&mut lines, false);
 
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn preview_keeps_compact_rows_across_repeated_width_changes() {
+        let mut lines = LruCache::new(NonZeroUsize::new(4).unwrap());
+        let mut line = text_line("example text");
+        line.compress_for_scrollback();
+        lines.put(1, LineEntry::LineAndFetching(line, FetchToken::new(1, Timestamp::ZERO)));
+        for width in [120, 80, 10, 7, 7, 100, 8, 120] {
+            resize_stale_line_entries(&mut lines, width);
+            let Some(LineEntry::Stale(line)) = lines.peek(&1) else {
+                panic!("the old fetch must no longer own the preview");
+            };
+            assert!(line.is_compressed_for_scrollback());
+            assert_eq!(line.len(), width);
+            assert!(line.as_str().starts_with("example"));
+            assert!(!line.last_cell_was_wrapped());
+        }
     }
 
     #[test]
