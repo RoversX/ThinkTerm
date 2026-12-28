@@ -9292,7 +9292,7 @@ impl super::TermWindow {
         context.invalidate();
     }
 
-    fn spawn_pane_nav_tab(&mut self, pane_id: mux::pane::PaneId, pane_index: usize) {
+    pub(super) fn spawn_pane_nav_tab(&mut self, pane_id: mux::pane::PaneId, pane_index: usize) {
         if self.redirect_failed_remote_tab_spawn_to_thread_view(pane_id) {
             return;
         }
@@ -9322,17 +9322,37 @@ impl super::TermWindow {
         let window = GuiWin::new(self);
 
         promise::spawn::spawn(async move {
-            if let Err(err) = Mux::get()
+            let opened = match Mux::get()
                 .spawn_pane_in_stack(pane_id, SpawnTabDomain::CurrentPaneDomain, None, None, size)
                 .await
             {
-                log::error!("pane nav new terminal failed: {err:#}");
-                return;
-            }
+                Ok(pane) => pane.pane_id(),
+                Err(err) => {
+                    log::error!("pane nav new terminal failed: {err:#}");
+                    return;
+                }
+            };
             window
                 .window
                 .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                     term_window.sync_active_tab_geometry_now();
+                    // Reveal the appended tab only for a foreground open,
+                    // and only if the user hasn't switched away meanwhile.
+                    if let Some(stack_id) = Mux::get()
+                        .get_active_tab_for_window(term_window.mux_window_id)
+                        .filter(|tab| tab.get_active_pane().is_some_and(|p| p.pane_id() == opened))
+                        .and_then(|tab| tab.pane_stack_id(opened))
+                    {
+                        let end = term_window.max_pane_nav_tab_scroll_offset_for_stack(stack_id);
+                        if end > 0.0 {
+                            term_window
+                                .pane_nav_tab_scroll_targets
+                                .insert(stack_id, end);
+                            term_window
+                                .pane_nav_tab_scroll_offsets
+                                .insert(stack_id, end);
+                        }
+                    }
                     term_window.update_title();
                     if let Some(window) = term_window.window.as_ref() {
                         window.invalidate();

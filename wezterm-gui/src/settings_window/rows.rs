@@ -82,6 +82,7 @@ impl Setting {
             InterfaceFont => (Icon::Type, Color::Indigo),
             TextSize(_) | TerminalSize => (Icon::ALargeSmall, Color::Indigo),
             TabWidth(_) | WindowTabs => (Icon::AppWindow, Color::Blue),
+            PaneTabButton => (Icon::Plus, Color::Green),
             FontWeight => (Icon::Bold, Color::Indigo),
             ServerPlacement => (Icon::Server, Color::Teal),
             ThreadStyle(ThreadChoice::Icons) => (Icon::Layers, Color::Orange),
@@ -135,6 +136,7 @@ impl Setting {
             Opacity => "settings-window-opacity-linux",
             ServerPlacement => "settings-server-placement-description",
             TabWidth(row) => row.description_key(),
+            PaneTabButton => "settings-pane-tab-button-description",
             SystemFallback => "settings-system-font-fallback-description",
             Contrast => "settings-text-contrast-description",
             Effect(MotionEffect::EInk) => "settings-motion-e-ink-description",
@@ -319,6 +321,12 @@ impl SettingsWindow {
                 appearance.window_tabs,
                 localized_window_tabs_label,
                 Action::SetWindowTabs,
+            ),
+            PaneTabButton => choices(
+                &crate::native_settings::NativePaneTabButtonPosition::ALL,
+                appearance.pane_tab_button_position,
+                localized_pane_tab_button_label,
+                Action::SetPaneTabButtonPosition,
             ),
             ServerPlacement => choices(
                 &NativeServerPlacement::ALL,

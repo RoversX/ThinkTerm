@@ -269,6 +269,7 @@ pub(crate) fn needs_a_terminal(assignment: &KeyAssignment) -> bool {
         assignment,
         SpawnTab(_)
             | SpawnTabToRight(_)
+            | SpawnPaneInStack
             | SpawnCommandInNewTab(_)
             | SplitHorizontal(_)
             | SplitVertical(_)
@@ -1766,5 +1767,6 @@ mod tests {
         assert!(!needs_a_terminal(&KeyAssignment::ToggleWorkspaceSidebar));
         // Every launcher, the pane search among them.
         assert!(needs_a_terminal(&KeyAssignment::ShowPaneNavigator));
+        assert!(needs_a_terminal(&KeyAssignment::SpawnPaneInStack));
     }
 }

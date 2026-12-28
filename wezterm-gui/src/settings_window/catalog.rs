@@ -30,6 +30,7 @@ pub(super) enum Setting {
     TabWidth(TabRow),
     FontWeight,
     WindowTabs,
+    PaneTabButton,
     ServerPlacement,
     ThreadStyle(ThreadChoice),
     RememberSidebar,
@@ -183,6 +184,7 @@ impl Group {
             ],
             Self::Layout => &[
                 WindowTabs,
+                PaneTabButton,
                 ServerPlacement,
                 ThreadStyle(ThreadChoice::Icons),
                 ThreadStyle(ThreadChoice::SidebarStatus),
@@ -270,6 +272,7 @@ impl Setting {
             TabWidth(row) => row.label_key(),
             FontWeight => "settings-font-weight",
             WindowTabs => "settings-window-tabs",
+            PaneTabButton => "settings-pane-tab-button",
             ServerPlacement => "settings-server-placement",
             ThreadStyle(ThreadChoice::Icons) => "settings-thread-icons",
             ThreadStyle(ThreadChoice::SidebarStatus) => "settings-thread-status",
@@ -353,6 +356,7 @@ impl Setting {
             Glass => &["frosted", "liquid glass"],
             MainWindowGlass => &["liquid glass", "glass controls", "主界面", "液态玻璃"],
             WindowTabs => &["auto-hide", "window tabs", "标签栏"],
+            PaneTabButton => &["new pane tab", "plus button", "+", "pane_tab_button_position"],
             ThreadStyle(ThreadChoice::Icons) => &["sidebar icons", "侧栏图标"],
             ThreadStyle(ThreadChoice::SidebarStatus) => &["thread status", "status style"],
             ThreadStyle(ThreadChoice::AgentStatus) => &["agent status style"],
@@ -466,6 +470,11 @@ impl Setting {
                 "settings-mac-glass-clear",
             ],
             WindowTabs => &["settings-window-tabs-auto-hide"],
+            PaneTabButton => &[
+                "settings-pane-tab-button-description",
+                "settings-pane-tab-button-right",
+                "settings-pane-tab-button-after",
+            ],
             ServerPlacement => &[
                 "settings-server-placement-expanded",
                 "settings-server-placement-one-row",

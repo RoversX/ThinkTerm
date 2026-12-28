@@ -486,6 +486,7 @@ fn default_message() -> String {
 pub enum KeyAssignment {
     SpawnTab(SpawnTabDomain),
     SpawnTabToRight(SpawnTabDomain),
+    SpawnPaneInStack,
     SpawnWindow,
     ToggleFullScreen,
     ToggleAlwaysOnTop,

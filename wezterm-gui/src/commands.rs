@@ -1525,6 +1525,14 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &[],
             icon: Some("md_tab_plus"),
         },
+        SpawnPaneInStack => CommandDef {
+            brief: tr("command-new-pane-tab").into(),
+            doc: "Open a terminal in the focused pane's stack and switch to it".into(),
+            keys: vec![],
+            args: &[ArgType::ActivePane],
+            menubar: &[],
+            icon: Some("md_tab_plus"),
+        },
         SpawnTab(SpawnTabDomain::CurrentPaneDomain) => CommandDef {
             brief: tr("command-new-tab").into(),
             doc: "Create a new tab in the same domain as the current pane".into(),
@@ -2735,6 +2743,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         ArchiveActiveProject,
         ToggleShowArchivedProjects,
         SpawnTab(SpawnTabDomain::CurrentPaneDomain),
+        SpawnPaneInStack,
         SpawnWindow,
         SplitVertical(SpawnCommand {
             domain: SpawnTabDomain::CurrentPaneDomain,
@@ -2875,6 +2884,20 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_pane_tab_is_bindable_without_taking_a_default_shortcut() {
+        use super::{CommandDef, KeyAssignment::SpawnPaneInStack};
+        let config = config::configuration();
+        crate::i18n::in_english(|| {
+            assert!(crate::inputmap::default_chords(&SpawnPaneInStack).is_empty());
+            assert!(CommandDef::keymap_commands(&config)
+                .iter()
+                .any(|(name, action)| name == "New Pane Tab" && *action == SpawnPaneInStack));
+            let commands = CommandDef::actions_for_palette_and_menubar(&config);
+            assert!(commands.iter().any(|cmd| cmd.action == SpawnPaneInStack));
+        });
+    }
+
     #[test]
     fn pane_navigation_has_default_shortcuts_and_palette_entries() {
         use super::KeyAssignment::*;

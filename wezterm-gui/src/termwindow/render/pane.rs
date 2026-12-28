@@ -1,3 +1,4 @@
+use crate::native_settings::NativePaneTabButtonPosition;
 use crate::tab_icons::RgbExt as _;
 use crate::quad::{
     HeapQuadAllocator, QuadClipRect, QuadTrait, TripleLayerQuadAllocator,
@@ -61,6 +62,44 @@ const SHARE_PILL_PAD: usize = 12;
 /// The dot on a share button while someone asks to type.
 const SHARE_ASKING_DOT: usize = 12;
 
+/// Both positions reserve the same space, so switching keeps the scroll
+/// range. On a split too narrow for tabs, + keeps its first place from
+/// the right, ahead of the buttons that may no longer fit.
+#[derive(Clone, Copy)]
+struct PaneTabStrip {
+    start: usize,
+    width: usize,
+    after_tabs: bool,
+}
+
+impl PaneTabStrip {
+    fn new(start: usize, limit: usize, position: NativePaneTabButtonPosition) -> Self {
+        let width = limit.saturating_sub(start);
+        Self {
+            start,
+            width,
+            after_tabs: width > 0 && position == NativePaneTabButtonPosition::AfterLastTab,
+        }
+    }
+
+    /// Once the strip scrolls, + stays just outside the visible tabs.
+    fn plus_x(self, tabs_width: usize, inset: usize) -> usize {
+        self.start + tabs_width.min(self.width) + inset
+    }
+
+    /// During a move the old stack's tabs can still be fading out past
+    /// the new ones. Clear their visible ends as well.
+    fn moving_tabs_width(self, pane_x: f32, places: &[TabPlace], tab_width: usize) -> usize {
+        places
+            .iter()
+            .filter(|place| place.opacity > 0.)
+            .map(|place| (pane_x + place.x + tab_width as f32).ceil() as usize)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(self.start)
+    }
+}
+
 fn clamp_pane_horizontal_span(
     pane_left: f32,
     candidate_right: f32,
@@ -95,7 +134,47 @@ fn visible_render_columns(
 
 #[cfg(test)]
 mod pane_geometry_tests {
-    use super::{clamp_pane_horizontal_span, visible_render_columns};
+    use super::{clamp_pane_horizontal_span, visible_render_columns, PaneTabStrip, TabPlace};
+    use crate::native_settings::NativePaneTabButtonPosition::{AfterLastTab, RightEdge};
+
+    #[test]
+    fn pane_tab_button_follows_the_last_tab_until_the_strip_scrolls() {
+        // A split starting partway across the window, with room for two tabs.
+        let fixed = PaneTabStrip::new(410, 1210, RightEdge);
+        let beside = PaneTabStrip::new(410, 1210, AfterLastTab);
+        assert!(!fixed.after_tabs);
+        assert!(beside.after_tabs);
+        assert_eq!(fixed.width, beside.width);
+        assert_eq!(beside.plus_x(360, 10), 780);
+        assert_eq!(beside.plus_x(360 * 2 + 18, 10), 1158);
+        assert_eq!(beside.plus_x(800, 10), 1220);
+        assert_eq!(beside.plus_x(360 * 3 + 36, 10), 1220);
+    }
+
+    #[test]
+    fn pane_tab_button_keeps_its_slot_on_narrow_splits() {
+        for limit in [0, 76, 80] {
+            let strip = PaneTabStrip::new(80, limit, AfterLastTab);
+            assert!(!strip.after_tabs);
+            assert_eq!(strip.width, 0);
+        }
+        let strip = PaneTabStrip::new(80, 81, AfterLastTab);
+        assert_eq!(strip.plus_x(360, 10), 91);
+    }
+
+    #[test]
+    fn pane_tab_button_clears_the_tabs_of_a_stack_in_motion() {
+        let strip = PaneTabStrip::new(210, 900, AfterLastTab);
+        let place = |x, opacity| TabPlace {
+            pane_id: 1,
+            x,
+            opacity,
+            kept: false,
+        };
+        let places = [place(-30., 1.), place(228.5, 0.5), place(480., 0.)];
+        let extent = strip.moving_tabs_width(200., &places, 240);
+        assert_eq!(strip.plus_x(extent, 10), 679);
+    }
 
     #[test]
     fn stale_pane_geometry_stops_at_the_sidebar_edge() {
@@ -203,16 +282,14 @@ impl crate::TermWindow {
         (icon_size, action_icon_size, button_size)
     }
 
-    /// Width the trailing action buttons claim from the nav bar's right edge:
-    /// new tab, split down, split right and zoom, plus collapse wherever the
-    /// split shape allows it, and the room kept for the window's buttons.
+    /// Room kept clear of tabs, including + wherever it is drawn.
     fn pane_nav_action_reserved_width(&self, pos: &PositionedPane, nav_height: usize) -> usize {
         let (_, _, button_size) = self.pane_nav_button_metrics(nav_height);
         self.pane_nav_actions_width(pos, button_size)
             .saturating_add(self.pane_bar_window_chrome_room(pos, button_size))
     }
 
-    /// The trailing action buttons alone.
+    /// The pane's own controls, including + in either position.
     fn pane_nav_actions_width(&self, pos: &PositionedPane, button_size: usize) -> usize {
         let action_count = 3
             + usize::from(self.pane_bar_shows_zoom(pos))
@@ -392,8 +469,15 @@ impl crate::TermWindow {
         }
         let (_, pane_y) = self.pane_content_origin(pos)?;
         let (pane_x, pane_width) = self.pane_chrome_span(pos)?;
-        let buttons = pane_x + pane_width
-            - self.pane_nav_action_reserved_width(pos, nav_height) as f32;
+        let mut buttons =
+            pane_x + pane_width - self.pane_nav_action_reserved_width(pos, nav_height) as f32;
+        let strip = self.pane_tab_strip(pos, pane_x, buttons as usize);
+        if strip.after_tabs {
+            // While a split or sidebar moves, replay + with the tabs.
+            // Cut the recording in the gap before the fixed controls.
+            let (_, _, size) = self.pane_nav_button_metrics(nav_height);
+            buttons = (strip.plus_x(strip.width, self.ui_px(PANE_NAV_INSET)) + size) as f32;
+        }
         Ok(Some((
             euclid::rect(
                 pane_x,
@@ -434,6 +518,16 @@ impl crate::TermWindow {
         max_tab_right.saturating_sub(tab_start) as f32
     }
 
+    fn pane_tab_strip(&self, pos: &PositionedPane, pane_x: f32, limit: usize) -> PaneTabStrip {
+        PaneTabStrip::new(
+            pane_x as usize + self.pane_nav_tab_left_inset(pos),
+            limit,
+            crate::native_settings::load_shared()
+                .appearance
+                .pane_tab_button_position,
+        )
+    }
+
     /// Horizontal room the nav bar leaves for its tab strip. Tab width is
     /// derived from this, so the painter and the wheel-scroll clamp have to read
     /// it from the same place or the last tab drifts out of reach.
@@ -445,10 +539,9 @@ impl crate::TermWindow {
         let Ok((pane_x, pane_width)) = self.pane_chrome_span(pos) else {
             return 0.0;
         };
-        let tab_start = pane_x.max(0.0) as usize + self.pane_nav_tab_left_inset(pos);
         let max_tab_right = ((pane_x + pane_width).max(0.0) as usize)
             .saturating_sub(self.pane_nav_action_reserved_width(pos, nav_height));
-        max_tab_right.saturating_sub(tab_start) as f32
+        self.pane_tab_strip(pos, pane_x, max_tab_right).width as f32
     }
 
     pub(crate) fn terminal_viewport_right(&self) -> f32 {
@@ -1486,6 +1579,10 @@ impl crate::TermWindow {
         if self.pane_bars_stand_in() {
             self.ui_items.extend(window_items);
         }
+        let limit = button_x
+            .saturating_sub(self.pane_nav_actions_width(pos, button_size))
+            .saturating_add_signed(dock_offset.min(0));
+        let strip = self.pane_tab_strip(pos, pane_x, limit);
         let paint_actions = |this: &mut Self, layers: &mut TripleLayerQuadAllocator| {
             this.paint_pane_nav_actions(
                 layers,
@@ -1495,6 +1592,7 @@ impl crate::TermWindow {
                 button_y,
                 button_size,
                 action_icon_size,
+                strip.after_tabs,
             )
         };
         if dock_offset == 0 {
@@ -1515,10 +1613,9 @@ impl crate::TermWindow {
         }
 
         let tabs = self.pane_nav_tabs(pos);
-        let tab_start = pane_x as usize + self.pane_nav_tab_left_inset(pos);
+        let tab_start = strip.start;
         let tab_gap = self.ui_px(PANE_NAV_TAB_GAP);
-        let viewport_width = (self.pane_nav_tab_viewport_width(pos) as usize)
-            .saturating_add_signed(dock_offset.min(0));
+        let viewport_width = strip.width;
         let max_tab_right = tab_start.saturating_add(viewport_width);
         let tab_width = self
             .adaptive_tab_width(tabs.len(), viewport_width as f32, tab_gap as f32)
@@ -1585,6 +1682,25 @@ impl crate::TermWindow {
                 .collect(),
             None => vec![],
         };
+        if strip.after_tabs {
+            let extent = if morph.is_some() {
+                strip.moving_tabs_width(pane_x, &places, tab_width)
+            } else {
+                total_tab_width
+            };
+            self.paint_pane_nav_icon_button(
+                layers,
+                SvgIcon::Plus,
+                strip.plus_x(extent, self.ui_px(PANE_NAV_INSET)),
+                button_y,
+                button_size,
+                action_icon_size,
+                muted_fg,
+                foreground,
+                pos,
+                PaneNavAction::NewTab,
+            )?;
+        }
         // The tabs are recorded, so that where the strip runs on past its
         // viewport it can fade out in their own alpha: over a see-through
         // bar a fade of its ground would show as a band.
@@ -1879,6 +1995,7 @@ impl crate::TermWindow {
         button_y: usize,
         button_size: usize,
         action_icon_size: usize,
+        plus_after_tabs: bool,
     ) -> anyhow::Result<()> {
         let chrome = self.chrome();
         let foreground = chrome.text;
@@ -1911,6 +2028,9 @@ impl crate::TermWindow {
         }
         let accent = chrome.accent;
         for (icon, action) in actions {
+            if plus_after_tabs && action == PaneNavAction::NewTab {
+                continue;
+            }
             if action == PaneNavAction::Share {
                 if let Some(pill) = &watch_pill {
                     let width = self

@@ -13193,6 +13193,20 @@ impl TermWindow {
             SpawnTabToRight(spawn_where) => {
                 self.spawn_tab_to_right(spawn_where);
             }
+            SpawnPaneInStack => {
+                if self.content_view_foreground() || self.frontend_stack_locked() {
+                    return Ok(PerformAssignmentResult::Handled);
+                }
+                if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
+                    if self.tab_state(tab.tab_id()).overlay.is_none()
+                        && tab
+                            .get_active_pane()
+                            .is_some_and(|p| p.pane_id() == pane.pane_id())
+                    {
+                        self.spawn_pane_nav_tab(pane.pane_id(), tab.get_active_idx());
+                    }
+                }
+            }
             SpawnWindow => {
                 self.spawn_command(&SpawnCommand::default(), SpawnWhere::NewWindow);
             }

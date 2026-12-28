@@ -1347,6 +1347,8 @@ impl SettingsSection {
                 "Tab Width",
                 "Pane Header Font Size",
                 "Pane Header Tab Width",
+                "New Pane Tab",
+                "Plus Button",
                 "Settings UI Font Weight",
                 "Typography",
                 "Theme",
@@ -1588,6 +1590,17 @@ mod settings_search_tests {
         assert!(SettingsSection::General.matches_search("language"));
         let localized_label = crate::i18n::tr("settings-language").to_lowercase();
         assert!(SettingsSection::General.matches_search(&localized_label));
+    }
+
+    #[test]
+    fn pane_tab_button_position_is_searchable_in_appearance() {
+        for key in ["settings-pane-tab-button", "settings-pane-tab-button-after"] {
+            let label = crate::i18n::tr(key).to_lowercase();
+            assert_ne!(label, key);
+            assert!(SettingsSection::Appearance.matches_search(&label));
+        }
+        assert!(SettingsSection::Appearance.matches_search("plus button"));
+        assert!(SettingsSection::Appearance.matches_search("+"));
     }
 
     #[test]
@@ -1950,6 +1963,16 @@ fn localized_window_tabs_label(mode: crate::native_settings::NativeWindowTabs) -
     crate::i18n::tr(match mode {
         NativeWindowTabs::Show => "settings-window-tabs-show",
         NativeWindowTabs::AutoHide => "settings-window-tabs-auto-hide",
+    })
+}
+
+fn localized_pane_tab_button_label(
+    position: crate::native_settings::NativePaneTabButtonPosition,
+) -> String {
+    use crate::native_settings::NativePaneTabButtonPosition;
+    crate::i18n::tr(match position {
+        NativePaneTabButtonPosition::RightEdge => "settings-pane-tab-button-right",
+        NativePaneTabButtonPosition::AfterLastTab => "settings-pane-tab-button-after",
     })
 }
 
@@ -2439,6 +2462,7 @@ enum SettingsAction {
     /// Show or hide the text sizes and the weight under the interface font.
     ToggleTypographySizes,
     SetWindowTabs(crate::native_settings::NativeWindowTabs),
+    SetPaneTabButtonPosition(crate::native_settings::NativePaneTabButtonPosition),
     SetServerPlacement(crate::native_settings::NativeServerPlacement),
     SetLinkedFileAction(crate::native_settings::NativeLinkedFileAction),
     SetServerTerminals(crate::native_settings::NativeServerTerminals),
@@ -6137,12 +6161,20 @@ impl SettingsWindow {
     /// window's copy can be older than what another window saved. `None`
     /// hands the width back to the configuration.
     fn save_tab_width(&mut self, row: TabRow, width: Option<usize>) {
-        let setting = crate::i18n::tr(row.label_key());
-        let result = crate::native_settings::update(|settings| match row {
+        self.save_tab_setting(Setting::TabWidth(row), |settings| match row {
             TabRow::Window => settings.chrome.tab_width = width,
             TabRow::Pane => settings.chrome.pane_tab_width = width,
         });
-        match self.preference_result(Setting::TabWidth(row), result) {
+    }
+
+    fn save_tab_setting(
+        &mut self,
+        item: Setting,
+        edit: impl FnOnce(&mut ThinkTermNativeSettings),
+    ) {
+        let setting = crate::i18n::tr(item.key());
+        let result = crate::native_settings::update(edit);
+        match self.preference_result(item, result) {
             Ok(saved) => {
                 self.set_native_settings((*saved).clone());
                 if let Some(front_end) = crate::frontend::try_front_end() {
@@ -7623,6 +7655,12 @@ impl SettingsWindow {
                 self.ui.help.opening(action, self.ui.typography_open);
             }
             SettingsAction::SetWindowTabs(mode) => self.apply_window_tabs(mode),
+            SettingsAction::SetPaneTabButtonPosition(position) => {
+                self.ui.open_dropdown = None;
+                self.save_tab_setting(Setting::PaneTabButton, |settings| {
+                    settings.appearance.pane_tab_button_position = position;
+                });
+            }
             SettingsAction::SetServerPlacement(placement) => self.apply_server_placement(placement),
             SettingsAction::SetLinkedFileAction(action) => self.apply_linked_file_action(action),
             SettingsAction::SetServerTerminals(reach) => self.apply_server_terminals(reach),

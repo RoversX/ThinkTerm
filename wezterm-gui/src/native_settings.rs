@@ -602,6 +602,19 @@ impl NativeWindowTabs {
     pub(crate) const ALL: [Self; 2] = [Self::Show, Self::AutoHide];
 }
 
+/// Where the + in a pane's header goes, independently of the window tab row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NativePaneTabButtonPosition {
+    #[default]
+    RightEdge,
+    AfterLastTab,
+}
+
+impl NativePaneTabButtonPosition {
+    pub(crate) const ALL: [Self; 2] = [Self::RightEdge, Self::AfterLastTab];
+}
+
 /// Where a connected server's threads show, and how the Space menu lists
 /// servers.
 ///
@@ -703,6 +716,8 @@ pub(crate) struct NativeAppearanceSettings {
     /// Under `AutoHide`, the row's pin is in: it stays out and takes its
     /// height in the layout, as under `Show`. In unless the file says not.
     pub(crate) window_tabs_pinned: OnByDefault,
+    #[serde(deserialize_with = "choice_or_default")]
+    pub(crate) pane_tab_button_position: NativePaneTabButtonPosition,
     /// See [`NativeServerPlacement`].
     #[serde(deserialize_with = "choice_or_default")]
     pub(crate) server_placement: NativeServerPlacement,
@@ -5068,6 +5083,34 @@ mod tests {
             serde_json::from_str(json).expect("the file has to survive");
         assert_eq!(settings.terminal.cursor_blink, NativeCursorBlink::Off);
         assert_eq!(settings.terminal.cursor_shape, NativeCursorShape::Block);
+    }
+
+    #[test]
+    fn pane_tab_button_position_defaults_to_the_right_and_round_trips() {
+        use NativePaneTabButtonPosition::{AfterLastTab, RightEdge};
+        let fresh = ThinkTermNativeSettings::for_new_install();
+        assert_eq!(fresh.appearance.pane_tab_button_position, RightEdge);
+        assert_eq!(
+            serde_json::from_str::<NativeAppearanceSettings>("{}")
+                .unwrap()
+                .pane_tab_button_position,
+            RightEdge
+        );
+        for (value, expected) in [
+            ("right_edge", RightEdge),
+            ("after_last_tab", AfterLastTab),
+            ("other", RightEdge),
+        ] {
+            let settings: ThinkTermNativeSettings = serde_json::from_value(serde_json::json!({
+                "appearance": {"window_tabs": "show", "pane_tab_button_position": value}
+            }))
+            .unwrap();
+            assert_eq!(settings.appearance.pane_tab_button_position, expected);
+            let saved = serde_json::to_string(&settings).unwrap();
+            let again: ThinkTermNativeSettings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(again.appearance.pane_tab_button_position, expected);
+            assert_eq!(again.appearance.window_tabs, NativeWindowTabs::Show);
+        }
     }
 
     /// A file without a choice, or no file, has the row auto-hide with its

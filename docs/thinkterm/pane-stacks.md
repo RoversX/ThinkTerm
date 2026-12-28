@@ -6,6 +6,16 @@ These shortcuts apply to the native desktop client:
 | --- | --- |
 | Ctrl+Alt+PageUp | Previous pane in the focused stack |
 | Ctrl+Alt+PageDown | Next pane in the focused stack |
+| Unbound | New Pane Tab |
+
+Choose **New Pane Tab** from the command palette or bind a shortcut in
+Settings > Keymap. Like the pane's `+` button, the command opens a terminal
+in the focused pane and selects it. The new terminal uses the pane's domain
+and working directory. When the pane is zoomed, the new tab stays zoomed.
+
+To move the `+` button, open
+Settings > Appearance > Window and sidebar > New pane tab button
+and choose **Right edge** (the default) or **After last tab**.
 
 For a background job in the same local pane, use
 [`thinkterm cli spawn --stack`](../cli/cli/spawn.md#background-pane-tabs).
@@ -36,6 +46,8 @@ config.keys = config.keys or {}
 for _, binding in ipairs {
   { key = 'PageUp', mods = 'CTRL|ALT', action = act.ActivatePaneInStackRelative(-1) },
   { key = 'PageDown', mods = 'CTRL|ALT', action = act.ActivatePaneInStackRelative(1) },
+  -- Optional. This takes Ctrl+T away from the shell and terminal programs.
+  { key = 't', mods = 'CTRL', action = act.SpawnPaneInStack },
   -- Searching has no default; this gives it one.
   { key = 'p', mods = 'CTRL|ALT', action = act.ShowPaneNavigator },
 } do
