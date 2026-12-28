@@ -2907,6 +2907,11 @@ impl ClientDomain {
     /// user chose in the GUI is not known: a spawn that asks for the
     /// default program names that shell explicitly.
     fn command_spec_for(&self, command: Option<&CommandBuilder>) -> Option<CommandSpec> {
+        // A local script can reach a remote pane through the GUI. Check
+        // the actual destination on every hop, including proxy commands.
+        if self.unix_socket_path().is_none() {
+            return command.map(CommandSpec::with_host_env);
+        }
         let wants_default_prog = command.map_or(true, CommandBuilder::is_default_prog);
         let chosen = if self.is_local_session_host() && wants_default_prog {
             mux::default_prog::preferred_argv()
@@ -5326,6 +5331,51 @@ mod tests {
             }),
             now,
         );
+    }
+
+    #[test]
+    fn remote_panes_receive_only_explicit_environment_settings() {
+        use super::{ClientDomain, ClientDomainConfig};
+        use mux::command_spec::CommandSpecExt;
+        use portable_pty::CommandBuilder;
+
+        let _ = promise::spawn::SimpleExecutor::new();
+        mux::Mux::set_mux(&std::sync::Arc::new(mux::Mux::new(None)));
+        let mut cmd = CommandBuilder::new("prog");
+        cmd.base_env("PATH", "only-on-the-sender");
+        cmd.base_env("THINKTERM_TEST_SENDER_ONLY", "private");
+        cmd.env("EXPLICIT", "chosen");
+        cmd.env(mux::program_resume::TOKEN_ENV, "not-for-the-child");
+        cmd.set_require_cwd(true);
+        let local = ClientDomain::new(ClientDomainConfig::Unix(Default::default()));
+        let local = local
+            .command_spec_for(Some(&cmd))
+            .unwrap()
+            .into_command_builder();
+        assert_eq!(local.get_env("THINKTERM_TEST_SENDER_ONLY").unwrap(), "private");
+
+        let proxy = config::UnixDomain {
+            proxy_command: Some(vec!["proxy".into()]),
+            ..Default::default()
+        };
+        for config in [
+            ClientDomainConfig::Ssh(Default::default()),
+            ClientDomainConfig::Tls(Default::default()),
+            ClientDomainConfig::Unix(proxy),
+        ] {
+            let domain = ClientDomain::new(config);
+            assert!(domain.command_spec_for(None).is_none());
+            let sent = domain.command_spec_for(Some(&local)).unwrap();
+            assert_eq!(sent.env.len(), 2);
+            assert_eq!(sent.env[0], thinkterm_proto::EnvVar::HOST_BASE);
+            assert_eq!(sent.env[1].key, b"EXPLICIT");
+            let child = sent.into_command_builder();
+            assert!(child.get_env("THINKTERM_TEST_SENDER_ONLY").is_none());
+            assert!(child.get_env(mux::program_resume::TOKEN_ENV).is_none());
+            assert!(child.get_env("PATH") == CommandBuilder::new("prog").get_env("PATH"));
+            assert_eq!(child.get_env("EXPLICIT").unwrap(), "chosen");
+            assert!(child.get_require_cwd());
+        }
     }
 
     #[test]

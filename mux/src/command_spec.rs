@@ -9,6 +9,7 @@ pub use thinkterm_proto::{CommandSpec, EnvVar};
 /// lowest crate that already depends on both.
 pub trait CommandSpecExt: Sized {
     fn from_command_builder(cmd: &CommandBuilder) -> Self;
+    fn with_host_env(cmd: &CommandBuilder) -> Self;
     fn into_command_builder(self) -> CommandBuilder;
 }
 
@@ -17,38 +18,35 @@ impl CommandSpecExt for CommandSpec {
     /// resume token, which a command run in the pane carries, goes nowhere.
     /// The pane a spawn makes gets one of its own.
     fn from_command_builder(cmd: &CommandBuilder) -> Self {
-        Self {
-            args: cmd.get_argv().iter().map(|a| os_to_bytes(a)).collect(),
-            env: cmd
-                .iter_env_entries()
-                .filter(|(key, _, _)| *key != OsStr::new(crate::program_resume::TOKEN_ENV))
-                .map(|(key, value, is_from_base_env)| EnvVar {
-                    key: os_to_bytes(key),
-                    value: os_to_bytes(value),
-                    is_from_base_env,
-                })
-                .collect(),
-            cwd: cmd.get_cwd().map(|d| os_to_bytes(d)),
-            umask: umask_of(cmd),
-            controlling_tty: cmd.get_controlling_tty(),
-            require_cwd: cmd.get_require_cwd(),
-        }
+        command_spec(cmd, false)
+    }
+
+    /// Let the machine that starts the program supply its own environment.
+    fn with_host_env(cmd: &CommandBuilder) -> Self {
+        command_spec(cmd, true)
     }
 
     fn into_command_builder(self) -> CommandBuilder {
-        // `from_argv` seeds the environment from *this* process; the spec
-        // carries the full environment the child is to get, so clear it.
         // An empty argv is the default-prog builder, which `from_argv`
         // reproduces exactly (`arg()` would panic on it; we never call it).
         let mut cmd =
             CommandBuilder::from_argv(self.args.iter().map(|a| bytes_to_os(a)).collect());
-        cmd.env_clear();
+        let host_base = self.env.first() == Some(&EnvVar::HOST_BASE);
+        if host_base {
+            cmd.env_remove(crate::program_resume::TOKEN_ENV);
+        } else {
+            cmd.env_clear();
+        }
         for EnvVar {
             key,
             value,
             is_from_base_env,
         } in &self.env
         {
+            // Skip the marker and any fallback PATH for old servers.
+            if host_base && *is_from_base_env {
+                continue;
+            }
             let (k, v) = (bytes_to_os(key), bytes_to_os(value));
             if *is_from_base_env {
                 cmd.base_env(k, v);
@@ -63,6 +61,31 @@ impl CommandSpecExt for CommandSpec {
         cmd.set_controlling_tty(self.controlling_tty);
         cmd.set_require_cwd(self.require_cwd);
         cmd
+    }
+}
+
+fn command_spec(cmd: &CommandBuilder, use_host_env: bool) -> CommandSpec {
+    let mut env = Vec::new();
+    if use_host_env && cmd.iter_env_entries().any(|(_, _, inherited)| inherited) {
+        env.push(EnvVar::HOST_BASE);
+    }
+    for (key, value, is_from_base_env) in cmd.iter_env_entries() {
+        if (use_host_env && is_from_base_env) || key == OsStr::new(crate::program_resume::TOKEN_ENV) {
+            continue;
+        }
+        env.push(EnvVar {
+            key: os_to_bytes(key),
+            value: os_to_bytes(value),
+            is_from_base_env,
+        });
+    }
+    CommandSpec {
+        args: cmd.get_argv().iter().map(|a| os_to_bytes(a)).collect(),
+        env,
+        cwd: cmd.get_cwd().map(|d| os_to_bytes(d)),
+        umask: umask_of(cmd),
+        controlling_tty: cmd.get_controlling_tty(),
+        require_cwd: cmd.get_require_cwd(),
     }
 }
 
@@ -136,6 +159,22 @@ mod tests {
         // The inherited environment is still visible under its own key,
         // proving the receiver-side map_key re-derivation is a no-op here.
         assert_eq!(back.get_env("PATH"), cmd.get_env("PATH"));
+    }
+
+    #[test]
+    fn an_explicitly_cleared_environment_stays_empty_on_either_machine() {
+        for with_override in [false, true] {
+            let mut cmd = CommandBuilder::new("prog");
+            cmd.env_clear();
+            if with_override {
+                cmd.env("ONLY", "this");
+            }
+            let local = CommandSpec::from_command_builder(&cmd);
+            let remote = CommandSpec::with_host_env(&cmd);
+            assert_eq!(local.env, remote.env);
+            let back = remote.into_command_builder();
+            assert!(back.iter_env_entries().eq(cmd.iter_env_entries()));
+        }
     }
 
     /// A command run in a pane carries the pane's resume token: the spec,

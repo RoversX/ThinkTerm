@@ -24,11 +24,11 @@ pub struct CommandSpec {
     /// i.e. a login shell -- `CommandBuilder::is_default_prog()`.
     pub args: Vec<Vec<u8>>,
 
-    /// The *complete* environment for the child, including what the sender
-    /// inherited from its own process. The receiver replaces the child's
-    /// environment with this wholesale (`as_command` does `env_clear()`
-    /// first), so trimming it here would strip a remote shell down to the
-    /// explicit overrides and nothing else -- no PATH, no HOME.
+    /// The complete environment unless the first entry is
+    /// `EnvVar::HOST_BASE`. In that case the host supplies its own base
+    /// environment and applies only explicit overrides. Inherited entries
+    /// after the marker are defaults for older hosts.
+    /// An empty list still means an intentionally empty environment.
     pub env: Vec<EnvVar>,
 
     /// Working directory, if the sender chose one.
@@ -63,6 +63,17 @@ pub struct EnvVar {
     /// spawn. Not cosmetic: it decides which variables get forwarded to an
     /// ssh host or passed through `flatpak-spawn --env=`.
     pub is_from_base_env: bool,
+}
+
+impl EnvVar {
+    /// An unnamed base entry stands for the receiving machine's environment.
+    /// It occupies the existing base entries' place on the wire and never
+    /// becomes a variable in the child.
+    pub const HOST_BASE: Self = Self {
+        key: Vec::new(),
+        value: Vec::new(),
+        is_from_base_env: true,
+    };
 }
 
 // Derived Debug would print the environment as thousands of integers into

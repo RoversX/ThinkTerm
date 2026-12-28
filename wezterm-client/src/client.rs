@@ -1238,6 +1238,39 @@ async fn client_thread_with_registration_timeout(
     .await
 }
 
+// A 0.7.3 server clears the environment and uses every entry literally.
+// Provide a system search path for it, never the sender's PATH. Newer
+// servers replace the whole inherited part with their own environment.
+fn supply_legacy_path(pdu: &mut Pdu, windows: bool) {
+    let command = match pdu {
+        Pdu::SplitPane(request) => &mut request.command,
+        Pdu::SpawnV2(request) => &mut request.command,
+        Pdu::SpawnPaneInStack(request) => &mut request.command,
+        _ => return,
+    };
+    let Some(command) = command else {
+        return;
+    };
+    let env = &mut command.env;
+    if env.first() != Some(&thinkterm_proto::EnvVar::HOST_BASE)
+        || env.iter().any(|var| {
+            var.key == b"PATH" || (windows && var.key.eq_ignore_ascii_case(b"PATH"))
+        })
+    {
+        return;
+    }
+    let path = if windows {
+        r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0"
+    } else {
+        "/usr/bin:/bin:/usr/sbin:/sbin"
+    };
+    env.push(thinkterm_proto::EnvVar {
+        key: b"PATH".to_vec(),
+        value: path.as_bytes().to_vec(),
+        is_from_base_env: true,
+    });
+}
+
 async fn client_thread_registered(
     reconnectable: &mut Reconnectable,
     local_domain_id: Option<DomainId>,
@@ -1247,6 +1280,7 @@ async fn client_thread_registered(
 ) -> anyhow::Result<()> {
     let mut next_serial = 1u64;
     let mut registration = PduRegistrationBarrier::new();
+    let mut windows = false;
     let mut deferred_unilateral = VecDeque::<DeferredPdu>::new();
     let mut deferred_bytes = 0usize;
     let kitty_frames = codec::kitty_queue::KittyFrameMailbox::default();
@@ -1321,7 +1355,7 @@ async fn client_thread_registered(
                 promise,
                 registration_required,
             }) => {
-                let Some((pdu, promise)) =
+                let Some((mut pdu, promise)) =
                     registration.submit((pdu, promise), registration_required)
                 else {
                     continue;
@@ -1329,6 +1363,7 @@ async fn client_thread_registered(
                 let serial = next_serial;
                 next_serial += 1;
                 promises.map.insert(serial, promise);
+                supply_legacy_path(&mut pdu, windows);
                 write_pdu(&mut *stream, &pdu, serial).await?;
             }
             Ok(ReaderMessage::RegistrationComplete {
@@ -1358,7 +1393,9 @@ async fn client_thread_registered(
                     let serial = next_serial;
                     next_serial += 1;
                     promises.map.insert(serial, promise);
-                    write_pdu(&mut *stream, &deferred.decode()?.pdu, serial).await?;
+                    let mut pdu = deferred.decode()?.pdu;
+                    supply_legacy_path(&mut pdu, windows);
+                    write_pdu(&mut *stream, &pdu, serial).await?;
                 }
             }
             Ok(ReaderMessage::KeepaliveTick) => {
@@ -1472,6 +1509,13 @@ async fn client_thread_registered(
                                 })?;
                             }
                         } else if let Some(promise) = promises.map.remove(&decoded.serial) {
+                            if let Pdu::GetCodecVersionResponse(info) = &decoded.pdu {
+                                // The server reports its own executable on every handshake.
+                                windows = thinkterm_proto::host::windows_path(
+                                    &info.executable_path.to_string_lossy(),
+                                )
+                                .is_some();
+                            }
                             if promise.try_send(Ok(decoded.pdu)).is_err() {
                                 // The requester stopped waiting — e.g. a
                                 // bootstrap RPC timed out and dropped its
@@ -4205,6 +4249,56 @@ mod tests {
     };
     use crate::domain::ClientDomainConfig;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_remote_spawn_provides_a_search_path_only_as_a_fallback() {
+        use codec::{Pdu, SplitPane};
+        use mux::command_spec::{CommandSpec, CommandSpecExt, EnvVar};
+        use portable_pty::CommandBuilder;
+
+        let sent = |spec: CommandSpec, windows| {
+            let mut request = Pdu::SplitPane(SplitPane {
+                pane_id: 1,
+                split_request: Default::default(),
+                domain: thinkterm_proto::SpawnTabDomain::CurrentPaneDomain,
+                command: Some(spec),
+                command_dir: None,
+                move_pane_id: None,
+            });
+            super::supply_legacy_path(&mut request, windows);
+            let Pdu::SplitPane(split) = request else { unreachable!() };
+            split.command.unwrap()
+        };
+        let mut cmd = CommandBuilder::new("tool");
+        cmd.base_env("PATH", "private-path");
+        cmd.base_env("THINKTERM_TEST_SENDER_ONLY", "private");
+        let remote = CommandSpec::with_host_env(&cmd);
+        for windows in [false, true] {
+            let spec = sent(remote.clone(), windows);
+            assert_eq!(spec.env.len(), 2);
+            assert_eq!(spec.env[0], EnvVar::HOST_BASE);
+            let path = &spec.env[1];
+            assert!(path.is_from_base_env && path.key == b"PATH");
+            let dirs = std::str::from_utf8(&path.value).unwrap();
+            assert!(if windows {
+                dirs.split(';').all(|d| d.starts_with(r"C:\Windows"))
+            } else {
+                dirs.split(':').all(|d| d.starts_with('/'))
+            });
+            // A current host uses its own PATH even with a fallback on the wire.
+            let child = spec.into_command_builder();
+            assert!(child.get_env("PATH") == CommandBuilder::new("tool").get_env("PATH"));
+        }
+        for (windows, key, value) in [(false, "PATH", ""), (true, "Path", r"D:\tools")] {
+            let mut chosen = cmd.clone();
+            chosen.env(key, value);
+            let spec = CommandSpec::with_host_env(&chosen);
+            assert!(sent(spec.clone(), windows) == spec);
+        }
+        cmd.env_clear();
+        let empty = CommandSpec::with_host_env(&cmd);
+        assert!(sent(empty, false).env.is_empty());
+    }
 
     #[test]
     fn a_reverse_channel_timeout_interrupts_the_ssh_worker_kept_beside_quic() {
