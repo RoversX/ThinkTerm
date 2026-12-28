@@ -54,13 +54,30 @@ use crate::native_settings::{
 };
 use fluent_bundle::FluentArgs;
 
-mod session_import;
+mod agents;
+mod appearance;
+mod catalog;
+mod connect_access;
+mod controls;
+mod dropdown;
 mod editor_import;
+mod general;
+mod help;
 mod import;
 mod keymap;
-mod connect_access;
+mod motion;
+mod motion_options;
+mod preferences;
+mod rows;
+mod search;
+mod sections;
+mod session_import;
+use catalog::{Group, Setting};
+use help::Hint;
 pub(crate) use import::EDITORS_SOURCE;
 use import::{ImportButton, ImportSource, ImportStep};
+use rows::Reveal;
+use search::RowSearch;
 
 // All chrome geometry below is authored in 2x macOS backing pixels.
 // settings_ui_scale_for_dpi maps it onto other platforms by treating the
@@ -106,7 +123,7 @@ const NAV_ROW_MIN_HEIGHT: f32 = 72.0;
 // as pills; Settings keeps its rounded rectangles.
 const NAV_ROW_RADIUS: f32 = 20.0;
 const NAV_ROW_INSET: f32 = 10.0;
-const NAV_ROW_GAP: f32 = 10.0;
+const NAV_ROW_GAP: f32 = 4.0;
 const HEADER_HEIGHT: f32 = 132.0;
 const SIDEBAR_TITLE_Y: f32 = 78.0;
 const SIDEBAR_BRAND_FONT_SIZE_WITH_CUSTOM_CHROME: f64 = if cfg!(target_os = "macos") {
@@ -150,21 +167,20 @@ const ROW_TILE_GLYPH: f32 = 0.58;
 const ROW_BADGE_SIDE: f32 = 44.0;
 const DIAGRAM_BADGE_SIDE: f32 = 38.0;
 /// The ⓘ after a label whose explanation shows on hover, and its gap.
-const HINT_ICON_SIDE: f32 = 24.0;
+const HINT_ICON_SIDE: f32 = 28.0;
 // A dropdown's card, shaped as the right-click menu Windows and Linux show
 // (termwindow::ui::context_menu), on the top layer so the icons of the rows
 // it covers do not show through.
 const DROPDOWN_LAYER: usize = 2;
 const DROPDOWN_RADIUS: f32 = 28.0;
 const DROPDOWN_PADDING_X: f32 = 22.0;
-const DROPDOWN_PADDING_Y: f32 = 12.0;
 const DROPDOWN_ROW_EXTRA_HEIGHT: f32 = 24.0;
 const DROPDOWN_ROW_RADIUS: f32 = 24.0;
 const DROPDOWN_HOVER_INSET_X: f32 = 10.0;
 const DROPDOWN_HOVER_INSET_Y: f32 = 4.0;
 const DROPDOWN_CHECK_SLOT: f32 = 40.0;
 const DROPDOWN_CHECK_SIZE: f32 = 28.0;
-const HINT_ICON_GAP: f32 = 8.0;
+const HINT_ICON_GAP: f32 = 12.0;
 /// How a row's square is lit: more gently than a tab icon, with a faint
 /// light rim and a plain dark shadow, as System Settings draws its own.
 pub(crate) const ROW_TILE: crate::ui::tile::TileStyle = crate::ui::tile::TileStyle {
@@ -407,6 +423,10 @@ thread_local! {
 
 fn update_install() -> Option<UpdateInstall> {
     UPDATE_INSTALL.with(|install| install.borrow().clone())
+}
+
+fn installing_update() -> bool {
+    UPDATE_INSTALL.with(|state| matches!(&*state.borrow(), Some(UpdateInstall::Running { .. })))
 }
 
 fn set_update_install(install: Option<UpdateInstall>) {
@@ -1352,8 +1372,6 @@ impl SettingsSection {
                 "Copy",
                 "Copy Effect",
                 "Selection",
-                "Split Animation",
-                "Animation",
                 "Cursor",
                 "Cursor Shape",
                 "Cursor Blink",
@@ -1520,73 +1538,6 @@ impl SettingsSection {
     /// is set up instead.
     fn leads_elsewhere(self) -> bool {
         self == Self::Tailscale
-    }
-
-    fn matches_search(self, query: &str) -> bool {
-        self.label().to_lowercase().contains(query)
-            || self
-                .search_terms()
-                .iter()
-                .any(|term| term.to_lowercase().contains(query))
-            || (self == Self::General
-                && [
-                    "settings-language",
-                    "settings-restore-pane-output",
-                    "settings-resume-programs",
-                ]
-                    .iter()
-                    .any(|key| crate::i18n::tr(key).to_lowercase().contains(query)))
-            || (self == Self::Accessibility
-                && crate::i18n::tr("settings-button-shapes")
-                    .to_lowercase()
-                    .contains(query))
-            || (self == Self::Privacy
-                && [
-                    "settings-privacy-heading",
-                    "settings-privacy-full-disk",
-                    "settings-privacy-screen",
-                    "settings-privacy-microphone",
-                    "settings-privacy-camera",
-                ]
-                .iter()
-                .any(|key| crate::i18n::tr(key).to_lowercase().contains(query)))
-            || (self == Self::Appearance
-                && [
-                    "settings-window-opacity",
-                    "settings-window-tabs",
-                    "settings-tab-width",
-                    "settings-pane-tab-width",
-                    "settings-thread-icons",
-                    "settings-thread-status",
-                    "settings-agents-status",
-                    "settings-appearance-sidebar-heading",
-                ]
-                .iter()
-                .any(|key| crate::i18n::tr(key).to_lowercase().contains(query)))
-            || (self == Self::ShareSync
-                && crate::i18n::tr("settings-sharing")
-                    .to_lowercase()
-                    .contains(query))
-            || (self == Self::Sidebar
-                && crate::i18n::tr("settings-remember-right-sidebar")
-                    .to_lowercase()
-                    .contains(query))
-            || (self == Self::Terminal
-                && [
-                    "settings-terminal-mouse-heading",
-                    "settings-selection-style",
-                    "settings-copy-on-select",
-                    "settings-right-click",
-                    "settings-right-click-paste",
-                    "settings-paste-confirmation",
-                    "settings-copy-effect",
-                    "settings-focus-follows-mouse",
-                    "settings-split-animation",
-                    "settings-cursor-shape",
-                    "settings-cursor-blink",
-                ]
-                .iter()
-                .any(|id| crate::i18n::tr(id).to_lowercase().contains(query)))
     }
 }
 
@@ -2034,22 +1985,6 @@ fn localized_cursor_blink_label(mode: crate::native_settings::NativeCursorBlink)
     })
 }
 
-/// The groove and the selected segment of a segmented control, which have to
-/// be told apart.
-///
-/// The dark palette does it by making the selection lighter than the groove.
-/// The light one cannot: its `control_bg` is already white, and its selected
-/// fill is white at 78% -- white on white, which is what the four choices in
-/// the Terminal pane looked like. So on the light side the groove is the grey
-/// and the selection is the white, which is also how the platform draws it.
-fn segmented_track_and_fill(palette: &SettingsPalette) -> (LinearRgba, LinearRgba) {
-    if palette.is_dark {
-        (palette.control_bg, palette.nav_selected_bg)
-    } else {
-        (palette.track_off, palette.control_bg)
-    }
-}
-
 /// The configuration this window's fonts are built from: the terminal
 /// windows' own, without the notice about characters no font has. The
 /// font samples here are none of the user's text, and a machine without
@@ -2377,6 +2312,8 @@ enum SettingsAction {
     WindowMaximize,
     WindowClose,
     Select(SettingsSection),
+    SearchScope(Option<SettingsSection>),
+    OpenSearchGroup(Group, Option<Setting>),
     OpenThinkTermConfigFile,
     OpenWezTermConfigFile,
     LoadWezTermSource,
@@ -2412,8 +2349,8 @@ enum SettingsAction {
     ToggleRestorePaneOutput,
     ToggleResumePrograms,
     StopSessionServer,
-    /// The ⓘ after a label; hovering it shows the text under this i18n key.
-    Hint(&'static str),
+    /// An info icon or an expandable explanation beside a setting.
+    Hint(Hint),
     /// Turn one right-sidebar panel on or off.
     ToggleRightSidebarPanel(crate::termwindow::RightSidebarMode),
     /// Whether new windows open the right sidebar the way it was left.
@@ -3151,14 +3088,18 @@ impl TabRow {
 
 impl ChromeFontArea {
     fn localized_label(self) -> String {
-        crate::i18n::tr(match self {
+        crate::i18n::tr(self.label_key())
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
             Self::Settings => "settings-font-size-settings",
             Self::Home => "settings-font-size-home",
             Self::RightSidebar => "settings-font-size-right-sidebar",
             Self::Sidebar => "settings-font-size-workspace-sidebar",
             Self::TabBar => "settings-font-size-tab-bar",
             Self::PaneHeader => "settings-font-size-pane-header",
-        })
+        }
     }
 
     fn description_key(self) -> &'static str {
@@ -3199,6 +3140,7 @@ struct SettingsUiState {
     sidebar: ResizablePaneState,
     sidebar_scroll: ScrollState,
     content_scroll: ScrollState,
+    motion: motion::Motion,
     search: TextInputState,
     font_size_input: TextInputState,
     font_family_input: TextInputState,
@@ -3221,9 +3163,12 @@ struct SettingsUiState {
     /// When a drag of that slider last showed its value in the windows.
     window_opacity_previewed: Option<Instant>,
     open_dropdown: Option<SettingsDropdown>,
-    /// The ⓘ under the pointer this frame: its i18n key and where the icon
-    /// was painted, for the bubble the overlay pass draws.
-    hint: Option<(&'static str, f32, f32, f32)>,
+    help: help::Help,
+    row_search: RowSearch,
+    preference_error: Option<(Setting, &'static str)>,
+    control_error: Option<SettingsAction>,
+    reveal: Option<Reveal>,
+    reveal_sidebar: bool,
     memory_monitoring: bool,
     memory_monitor_generation: u64,
     memory_snapshot: Option<MemorySnapshot>,
@@ -3246,9 +3191,6 @@ struct SettingsUiState {
         String,
         thinkterm_plugin_channel::registry::Background,
     )>,
-    /// The pill of the plugin whose background menu is open, as last
-    /// painted: the menu opens under it.
-    plugin_background_pill: Option<(u64, window::RectF)>,
     /// The shells found on this machine. Refreshed when the Terminal
     /// section is entered, never while painting: discovery touches the
     /// filesystem, and the paint path must not.
@@ -3258,6 +3200,7 @@ struct SettingsUiState {
     confirm_delete_archived: Option<String>,
     /// The stop-server row was pressed once; the next press stops it.
     confirm_stop_server: bool,
+    server_probe: Option<(Instant, bool)>,
     input_diagnostics_copied_until: Option<Instant>,
     /// The Update page's view of the on-disk check cache. Read when the
     /// section is entered and when a check from the page finishes, never
@@ -3283,13 +3226,10 @@ struct SettingsUiState {
     /// the card being painted says (`paint_card_as`); rows placed at fixed
     /// steps outside one keep to one, or they would overlap.
     row_description_lines: usize,
-    /// Where each dropdown's closed face was painted this frame, as the
-    /// `(x, y, width)` its open menu hangs from. Recorded by the rows, so a
-    /// menu follows its row wherever the page put it.
-    dropdown_anchors: Vec<(SettingsDropdown, (f32, f32, f32))>,
+    menu: dropdown::MenuState,
     /// What each choice of the system menu a dropdown opened as does, by
     /// its place: the menu answers with the place.
-    native_menu: Vec<SettingsAction>,
+    native_menu: Vec<Option<SettingsAction>>,
     /// The fonts the Terminal page previews in, at most one of each kind,
     /// and let go when another page is shown. `None` remembers a face that
     /// would not load, so it is not retried every frame.
@@ -3357,6 +3297,7 @@ impl SettingsUiState {
             tokens,
             sidebar_scroll: ScrollState::new(),
             content_scroll: ScrollState::new(),
+            motion: motion::Motion::default(),
             search: TextInputState::new(),
             font_size_input: TextInputState::new(),
             font_family_input: TextInputState::new(),
@@ -3374,7 +3315,12 @@ impl SettingsUiState {
             window_opacity_track: None,
             window_opacity_previewed: None,
             open_dropdown: None,
-            hint: None,
+            help: help::Help::default(),
+            row_search: RowSearch::default(),
+            preference_error: None,
+            control_error: None,
+            reveal: None,
+            reveal_sidebar: true,
             memory_monitoring: false,
             memory_monitor_generation: 0,
             memory_snapshot: None,
@@ -3384,10 +3330,10 @@ impl SettingsUiState {
             web_tokens: Vec::new(),
             plugin_switches: Vec::new(),
             plugin_backgrounds: Vec::new(),
-            plugin_background_pill: None,
             shell_catalog: Vec::new(),
             confirm_delete_archived: None,
             confirm_stop_server: false,
+            server_probe: None,
             input_diagnostics_copied_until: None,
             update_status: None,
             update_checked_until: None,
@@ -3398,7 +3344,7 @@ impl SettingsUiState {
             glass_opacity: None,
             typography_open: false,
             row_description_lines: 1,
-            dropdown_anchors: Vec::new(),
+            menu: dropdown::MenuState::new(),
             native_menu: Vec::new(),
             preview_fonts: Vec::new(),
             stale_glyphs: false,
@@ -3480,60 +3426,6 @@ struct CardLayout {
     top: f32,
     bottom: f32,
     description_lines: usize,
-}
-
-/// The widest an appearance tile gets, and the least it may be for all six
-/// to stand in one row, in design pixels.
-const APPEARANCE_TILE_MOST: f32 = 200.0;
-const APPEARANCE_TILE_LEAST: f32 = 104.0;
-/// The tiles' corners, in the tile's design pixels: the window's own and
-/// the desktop round it, so the two curves run together.
-const APPEARANCE_TILE_CORNER: f32 = crate::termwindow::ui::icons::SETTINGS_TILE_WINDOW.4
-    + crate::termwindow::ui::icons::SETTINGS_TILE_WINDOW.0;
-
-/// The appearance page's tiles: each `width` by `height` with corners of
-/// `radius`, `gap` apart in a group and the two groups `group_gap` apart
-/// when `side_by_side`; the chosen one's ring `ring` wide, `ring_gap` off
-/// it; its name `label_gap` under the ring.
-struct AppearanceTiles {
-    width: f32,
-    height: f32,
-    gap: f32,
-    group_gap: f32,
-    side_by_side: bool,
-    radius: f32,
-    ring: f32,
-    ring_gap: f32,
-    label_gap: f32,
-}
-
-impl AppearanceTiles {
-    /// Where tile `index` of a row starting at `x` is.
-    fn tile_x(&self, x: f32, index: usize) -> f32 {
-        (x + (self.width + self.gap) * index as f32).round()
-    }
-
-    /// How wide a row of `count` tiles is.
-    fn group_width(&self, count: usize) -> f32 {
-        self.width * count as f32 + self.gap * count.saturating_sub(1) as f32
-    }
-
-    /// The window drawn in the tile at `x`, `y`: where the tile's picture
-    /// has its material drawn in (`settings_preview_window`).
-    fn window(&self, x: f32, y: f32) -> (f32, f32, f32, f32, f32) {
-        let (left, top, width, height, radius) =
-            crate::termwindow::ui::icons::settings_preview_window(
-                self.width as usize,
-                self.height as usize,
-            );
-        (
-            x + left as f32,
-            y + top as f32,
-            width as f32,
-            height as f32,
-            radius as f32,
-        )
-    }
 }
 
 /// The settings window draws glass's edge, as its menus have it, with
@@ -4197,9 +4089,6 @@ struct SettingsPalette {
     nav_selected_bg: LinearRgba,
     nav_selected_border: LinearRgba,
     control_bg: LinearRgba,
-    /// The groove a segmented control's segments sit in, and whether this
-    /// palette is a dark one -- the two together decide which way a selected
-    /// segment has to go to be seen. See `segmented_track_and_fill`.
     track_off: LinearRgba,
     is_dark: bool,
     control_hover_bg: LinearRgba,
@@ -4897,6 +4786,7 @@ impl SettingsWindow {
                 window_state,
                 ..
             } => {
+                self.ui.help.dismiss();
                 let dpi_changed = self.dimensions.dpi != dimensions.dpi;
                 self.dimensions = dimensions;
                 self.window_state = window_state;
@@ -4922,12 +4812,13 @@ impl SettingsWindow {
                     webgpu.resize(dimensions);
                 }
                 self.clamp_sidebar_to_window();
+                self.ui.reveal_sidebar = true;
                 window.invalidate();
                 Ok(true)
             }
             WindowEvent::NeedRepaint => Ok(self.do_paint(window)),
             WindowEvent::PerformContextMenuAction(index) => {
-                let picked = self.ui.native_menu.get(index as usize).copied();
+                let picked = self.ui.native_menu.get(index as usize).copied().flatten();
                 self.ui.native_menu.clear();
                 if let Some(action) = picked {
                     self.perform_action(action, window);
@@ -4953,7 +4844,11 @@ impl SettingsWindow {
                 use config::keyassignment::{
                     ClipboardCopyDestination, ClipboardPasteSource, KeyAssignment,
                 };
-                if let Some(focused) = self.ui.interaction.focused {
+                if matches!(action, KeyAssignment::Search(_)) {
+                    if self.focus_settings_search() {
+                        window.invalidate();
+                    }
+                } else if let Some(focused) = self.ui.interaction.focused {
                     match action {
                         KeyAssignment::CopyTo(ClipboardCopyDestination::Clipboard) => {
                             self.copy_focused_input(focused, window);
@@ -4982,6 +4877,7 @@ impl SettingsWindow {
                 Ok(true)
             }
             WindowEvent::MouseLeave => {
+                self.ui.help.dismiss();
                 self.ui.interaction.hovered = None;
                 self.ui.interaction.pressed = None;
                 if matches!(self.ui.drag, Some(SettingsDrag::WindowOpacity)) {
@@ -4993,6 +4889,8 @@ impl SettingsWindow {
                 Ok(true)
             }
             WindowEvent::FocusChanged(false) => {
+                self.close_dropdown();
+                self.ui.help.dismiss();
                 // Recording keeps every window's shortcuts from the menus on
                 // macOS, so it ends when Settings is left.
                 if self.ui.keymap.is_recording() {
@@ -5061,6 +4959,9 @@ impl SettingsWindow {
         let y = event.coords.y as f32;
         let hit = self.action_at(x, y);
         let action = hit.map(|target| target.action);
+        if self.dropdown_mouse(&event, window, action) || self.help_mouse(&event, window, action) {
+            return;
+        }
 
         match event.kind {
             MouseEventKind::Move => {
@@ -5086,6 +4987,7 @@ impl SettingsWindow {
                 }) = self.ui.drag
                 {
                     self.ui.sidebar.set_width(start_width + x - start_x);
+                    self.ui.reveal_sidebar = true;
                     window.invalidate();
                     return;
                 }
@@ -5451,8 +5353,14 @@ impl SettingsWindow {
             return false;
         }
 
+        if self.dropdown_key(&event, window) || self.help_key(&event, window) {
+            return true;
+        }
         if self.ui.font_picker.is_some() && event.key == KeyCode::Char('\u{1b}') {
             self.close_font_picker();
+            return true;
+        }
+        if self.search_key(&event) {
             return true;
         }
         let Some(focused) = self.ui.interaction.focused else {
@@ -5608,9 +5516,11 @@ impl SettingsWindow {
     ) -> bool {
         match focused {
             SettingsAction::SearchInput => {
+                let before = self.ui.search.text().to_owned();
                 f(&mut self.ui.search);
-                self.ui.sidebar_scroll.reset();
-                self.sync_selected_section_with_search();
+                if before != self.ui.search.text() {
+                    self.sync_selected_section_with_search();
+                }
                 true
             }
             SettingsAction::FontPickerSearch => {
@@ -5760,7 +5670,7 @@ impl SettingsWindow {
     fn commit_focused_input(&mut self) {
         if self.ui.interaction.focused == Some(SettingsAction::FontFamilyInput) {
             if let Some(family) = self.commit_native_terminal_inputs_from_ui() {
-                self.save_and_apply_native_terminal_settings(|terminal| {
+                self.save_and_apply_native_terminal_settings(Setting::TerminalFont, |terminal| {
                     terminal.font_family = family;
                 });
             }
@@ -5779,8 +5689,9 @@ impl SettingsWindow {
         }
         self.ui.remote_drop_input_dirty = false;
         let value = self.ui.remote_drop_input.text().to_string();
-        if let Err(err) = crate::native_settings::set_remote_drop_destination(&value) {
-            log::error!("failed to save the remote drop destination: {err:#}");
+        let saved = crate::native_settings::set_remote_drop_destination(&value);
+        if self.preference_result(Setting::RemoteDrop, saved).is_ok() {
+            self.set_native_settings(crate::native_settings::load());
         }
         // Re-read so the field shows what will actually happen — an emptied
         // field snaps back to the default it now means.
@@ -5806,24 +5717,6 @@ impl SettingsWindow {
         (self.native_settings.terminal.font_family != next).then_some(next)
     }
 
-    fn sync_selected_section_with_search(&mut self) {
-        // A result that leads elsewhere is no page to show in the meantime.
-        let sections: Vec<SettingsSection> = self
-            .filtered_sections()
-            .into_iter()
-            .filter(|section| !section.leads_elsewhere())
-            .collect();
-        if !sections.is_empty() && !sections.contains(&self.selected) {
-            self.selected = sections[0];
-            if self.selected == SettingsSection::Terminal {
-                // Reached without a Select action, so the catalog would
-                // otherwise still be whatever the window opened with.
-                self.refresh_shell_catalog();
-            }
-            self.ui.content_scroll.reset();
-        }
-    }
-
     fn current_terminal_font_size_value(&self) -> f64 {
         self.ui
             .font_size_input
@@ -5838,7 +5731,9 @@ impl SettingsWindow {
     fn step_terminal_font_size(&mut self, delta: f64) {
         let value = (self.current_terminal_font_size_value() + delta).clamp(8.0, 48.0);
         self.ui.font_size_input.set_text_end(format!("{value:.1}"));
-        self.save_and_apply_native_terminal_settings(|terminal| terminal.font_size = Some(value));
+        self.save_and_apply_native_terminal_settings(Setting::TerminalSize, |terminal| {
+            terminal.font_size = Some(value)
+        });
     }
 
     fn reset_terminal_font_size(&mut self) {
@@ -5846,7 +5741,9 @@ impl SettingsWindow {
         self.ui
             .font_size_input
             .set_text_end(format!("{:.1}", config.font_size));
-        self.save_and_apply_native_terminal_settings(|terminal| terminal.font_size = None);
+        self.save_and_apply_native_terminal_settings(Setting::TerminalSize, |terminal| {
+            terminal.font_size = None
+        });
     }
 
     fn current_bottom_quote_interval_minutes(&self) -> u32 {
@@ -5861,29 +5758,35 @@ impl SettingsWindow {
         let current = self.current_bottom_quote_interval_minutes() as i32;
         let value = (current + delta).clamp(1, 24 * 60) as u32;
         self.native_settings.terminal.bottom_quote_interval_minutes = Some(value);
-        self.save_and_apply_bottom_quote_settings(settings_tr(
-            "settings-status-value-now",
-            &[
-                ("setting", crate::i18n::tr("settings-quote-interval")),
-                ("value", Self::format_bottom_quote_interval(value)),
-            ],
-        ));
+        self.save_and_apply_bottom_quote_settings(
+            Setting::QuoteInterval,
+            settings_tr(
+                "settings-status-value-now",
+                &[
+                    ("setting", crate::i18n::tr("settings-quote-interval")),
+                    ("value", Self::format_bottom_quote_interval(value)),
+                ],
+            ),
+        );
     }
 
     fn reset_bottom_quote_interval(&mut self) {
         self.native_settings.terminal.bottom_quote_interval_minutes = None;
-        self.save_and_apply_bottom_quote_settings(settings_tr(
-            "settings-status-value-reset",
-            &[
-                ("setting", crate::i18n::tr("settings-quote-interval")),
-                (
-                    "value",
-                    Self::format_bottom_quote_interval(
-                        crate::native_settings::DEFAULT_BOTTOM_QUOTE_INTERVAL_MINUTES,
+        self.save_and_apply_bottom_quote_settings(
+            Setting::QuoteInterval,
+            settings_tr(
+                "settings-status-value-reset",
+                &[
+                    ("setting", crate::i18n::tr("settings-quote-interval")),
+                    (
+                        "value",
+                        Self::format_bottom_quote_interval(
+                            crate::native_settings::DEFAULT_BOTTOM_QUOTE_INTERVAL_MINUTES,
+                        ),
                     ),
-                ),
-            ],
-        ));
+                ],
+            ),
+        );
     }
 
     fn current_remote_sftp_idle_minutes(&self) -> u32 {
@@ -5906,7 +5809,7 @@ impl SettingsWindow {
     }
 
     fn save_remote_sftp_idle(&mut self, value: u32) {
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::SftpIdle) {
             Ok(()) => {
                 crate::termwindow::remote_files::update_remote_connection_idle_timeout(value);
                 self.status =
@@ -6061,7 +5964,10 @@ impl SettingsWindow {
 
     fn set_remote_download_directory(&mut self, path: Option<PathBuf>) {
         self.ui.open_dropdown = None;
-        match crate::native_settings::set_remote_download_directory(path) {
+        match self.preference_result(
+            Setting::Downloads,
+            crate::native_settings::set_remote_download_directory(path),
+        ) {
             Ok(()) => {
                 self.set_native_settings(crate::native_settings::load());
                 self.status = settings_tr(
@@ -6104,37 +6010,44 @@ impl SettingsWindow {
     fn step_bottom_quote_font_size(&mut self, delta: f64) {
         let value = (self.current_bottom_quote_font_size() + delta).clamp(6.0, 20.0);
         self.native_settings.terminal.bottom_quote_font_size = Some(value);
-        self.save_and_apply_bottom_quote_settings(settings_tr(
-            "settings-status-value-now",
-            &[
-                ("setting", crate::i18n::tr("settings-quote-font-size")),
-                ("value", Self::format_bottom_quote_font_size(value)),
-            ],
-        ));
+        self.save_and_apply_bottom_quote_settings(
+            Setting::QuoteSize,
+            settings_tr(
+                "settings-status-value-now",
+                &[
+                    ("setting", crate::i18n::tr("settings-quote-font-size")),
+                    ("value", Self::format_bottom_quote_font_size(value)),
+                ],
+            ),
+        );
     }
 
     fn reset_bottom_quote_font_size(&mut self) {
         self.native_settings.terminal.bottom_quote_font_size = None;
-        self.save_and_apply_bottom_quote_settings(settings_tr(
-            "settings-status-value-reset",
-            &[
-                ("setting", crate::i18n::tr("settings-quote-font-size")),
-                (
-                    "value",
-                    Self::format_bottom_quote_font_size(
-                        crate::native_settings::DEFAULT_BOTTOM_QUOTE_FONT_SIZE,
+        self.save_and_apply_bottom_quote_settings(
+            Setting::QuoteSize,
+            settings_tr(
+                "settings-status-value-reset",
+                &[
+                    ("setting", crate::i18n::tr("settings-quote-font-size")),
+                    (
+                        "value",
+                        Self::format_bottom_quote_font_size(
+                            crate::native_settings::DEFAULT_BOTTOM_QUOTE_FONT_SIZE,
+                        ),
                     ),
-                ),
-            ],
-        ));
+                ],
+            ),
+        );
     }
 
     fn format_bottom_quote_font_size(size: f64) -> String {
-        if (size.round() - size).abs() < f64::EPSILON {
-            format!("{size:.0} pt")
+        let value = if (size.round() - size).abs() < f64::EPSILON {
+            format!("{size:.0}")
         } else {
-            format!("{size:.1} pt")
-        }
+            format!("{size:.1}")
+        };
+        settings_tr("common-points", &[("value", value)])
     }
 
     fn current_chrome_font_size_value(&self, area: ChromeFontArea) -> f64 {
@@ -6173,12 +6086,12 @@ impl SettingsWindow {
     fn step_chrome_font_size(&mut self, area: ChromeFontArea, delta: f64) {
         let value = (self.current_chrome_font_size_value(area) + delta).clamp(10.0, 28.0);
         self.set_chrome_font_size_value(area, Some(value));
-        self.save_native_chrome_settings(area);
+        self.save_native_chrome_settings(Setting::TextSize(area), area);
     }
 
     fn reset_chrome_font_size(&mut self, area: ChromeFontArea) {
         self.set_chrome_font_size_value(area, None);
-        self.save_native_chrome_settings(area);
+        self.save_native_chrome_settings(Setting::TextSize(area), area);
     }
 
     /// The width `row`'s tabs are drawn at: this window's setting, else the
@@ -6207,10 +6120,11 @@ impl SettingsWindow {
     /// hands the width back to the configuration.
     fn save_tab_width(&mut self, row: TabRow, width: Option<usize>) {
         let setting = crate::i18n::tr(row.label_key());
-        match crate::native_settings::update(|settings| match row {
+        let result = crate::native_settings::update(|settings| match row {
             TabRow::Window => settings.chrome.tab_width = width,
             TabRow::Pane => settings.chrome.pane_tab_width = width,
-        }) {
+        });
+        match self.preference_result(Setting::TabWidth(row), result) {
             Ok(saved) => {
                 self.set_native_settings((*saved).clone());
                 if let Some(front_end) = crate::frontend::try_front_end() {
@@ -6235,12 +6149,12 @@ impl SettingsWindow {
         let current = crate::native_settings::settings_font_weight(&self.native_settings);
         let value = next_settings_font_weight(current, delta > 0);
         self.native_settings.chrome.settings_font_weight = Some(value);
-        self.save_native_chrome_settings(ChromeFontArea::Settings);
+        self.save_native_chrome_settings(Setting::FontWeight, ChromeFontArea::Settings);
     }
 
     fn reset_settings_font_weight(&mut self) {
         self.native_settings.chrome.settings_font_weight = None;
-        self.save_native_chrome_settings(ChromeFontArea::Settings);
+        self.save_native_chrome_settings(Setting::FontWeight, ChromeFontArea::Settings);
     }
 
     fn current_main_renderer(&self) -> NativeRendererBackend {
@@ -6254,8 +6168,8 @@ impl SettingsWindow {
         self.current_main_renderer() != self.active_main_renderer
     }
 
-    fn save_native_chrome_settings(&mut self, area: ChromeFontArea) {
-        match crate::native_settings::save(&self.native_settings) {
+    fn save_native_chrome_settings(&mut self, item: Setting, area: ChromeFontArea) {
+        match self.save_preference(item) {
             Ok(()) => {
                 if area == ChromeFontArea::Settings {
                     if let Err(err) = self.reload_settings_fonts() {
@@ -6290,6 +6204,7 @@ impl SettingsWindow {
     }
 
     fn reload_settings_fonts(&mut self) -> anyhow::Result<()> {
+        self.ui.reveal_sidebar = true;
         let settings_font_size = crate::native_settings::settings_font_size(&self.native_settings);
         let settings_font_weight =
             crate::native_settings::settings_font_weight(&self.native_settings);
@@ -6359,14 +6274,16 @@ impl SettingsWindow {
     /// -- here, and again on the configuration reload the save is owed.
     fn save_and_apply_native_terminal_settings(
         &mut self,
+        item: Setting,
         edit: impl FnOnce(&mut crate::native_settings::NativeTerminalSettings),
     ) {
         let mut family_changed = false;
-        match crate::native_settings::update(|settings| {
+        let result = crate::native_settings::update(|settings| {
             let before = crate::native_settings::terminal_font_stack(settings);
             edit(&mut settings.terminal);
             family_changed = crate::native_settings::terminal_font_stack(settings) != before;
-        }) {
+        });
+        match self.preference_result(item, result) {
             Ok(saved) => {
                 self.set_native_settings((*saved).clone());
                 if family_changed {
@@ -6421,7 +6338,7 @@ impl SettingsWindow {
             crate::native_settings::preview_window_opacity(None);
             return;
         }
-        self.apply_window_opacity(opacity);
+        self.apply_window_opacity(Setting::Opacity, opacity);
     }
 
     /// Whether the window is see-through now: the opacity Settings set, or
@@ -6464,7 +6381,7 @@ impl SettingsWindow {
                 .ui
                 .glass_opacity
                 .unwrap_or(crate::native_settings::NEW_INSTALL_WINDOW_OPACITY);
-            self.apply_window_opacity(Some(percent));
+            self.apply_window_opacity(Setting::Material, Some(percent));
         } else {
             let percent = self
                 .native_settings
@@ -6478,11 +6395,11 @@ impl SettingsWindow {
                 self.ui.glass_opacity =
                     Some(percent.max(crate::native_settings::WINDOW_OPACITY_LEAST));
             }
-            self.apply_window_opacity(Some(100));
+            self.apply_window_opacity(Setting::Material, Some(100));
         }
     }
 
-    fn apply_window_opacity(&mut self, opacity: Option<u8>) {
+    fn apply_window_opacity(&mut self, source: Setting, opacity: Option<u8>) {
         self.ui.open_dropdown = None;
         // Merged into the freshest settings, as `apply_text_contrast` does:
         // this window's copy can be older than what other windows saved.
@@ -6495,7 +6412,7 @@ impl SettingsWindow {
         merged.appearance.window_opacity = opacity;
         self.set_native_settings(merged);
         let setting = crate::i18n::tr("settings-window-opacity");
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(source) {
             Ok(()) => {
                 crate::native_settings::apply_window_opacity_to_app(&self.native_settings);
                 self.status = settings_tr(
@@ -6511,9 +6428,6 @@ impl SettingsWindow {
                 );
             }
             Err(err) => {
-                // Not kept: the slider and the windows go back to the
-                // opacity that is.
-                self.set_native_settings(crate::native_settings::load());
                 crate::native_settings::preview_window_opacity(None);
                 self.status = settings_tr(
                     "settings-status-save-error",
@@ -6526,7 +6440,7 @@ impl SettingsWindow {
     fn apply_scroll_mode(&mut self, mode: crate::native_settings::NativeScrollMode) {
         self.ui.open_dropdown = None;
         self.native_settings.terminal.scroll_mode = mode;
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::ScrollMode) {
             Ok(()) => {
                 self.status = settings_tr(
                     "settings-status-value-now",
@@ -6562,7 +6476,7 @@ impl SettingsWindow {
             settings.terminal.wheel_lines = lines;
         });
         let setting = crate::i18n::tr("settings-wheel-lines");
-        match saved {
+        match self.preference_result(Setting::WheelLines, saved) {
             Ok(saved) => {
                 self.set_native_settings((*saved).clone());
                 self.status = settings_tr(
@@ -6584,21 +6498,21 @@ impl SettingsWindow {
     /// where it is used, so nothing needs telling.
     fn apply_terminal_choice(
         &mut self,
-        setting: &str,
+        item: Setting,
         value: String,
         write: impl FnOnce(&mut crate::native_settings::NativeTerminalSettings),
     ) {
         let done = settings_tr(
             "settings-status-value-now",
-            &[("setting", crate::i18n::tr(setting)), ("value", value)],
+            &[("setting", crate::i18n::tr(item.key())), ("value", value)],
         );
-        self.apply_terminal_change(setting, done, write);
+        self.apply_terminal_change(item, done, write);
     }
 
     /// `apply_terminal_choice` with the line to show once it is saved.
     fn apply_terminal_change(
         &mut self,
-        setting: &str,
+        item: Setting,
         done: String,
         write: impl FnOnce(&mut crate::native_settings::NativeTerminalSettings),
     ) {
@@ -6606,16 +6520,17 @@ impl SettingsWindow {
         let mut merged = crate::native_settings::load();
         write(&mut merged.terminal);
         self.set_native_settings(merged);
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(item) {
             Ok(()) => {
                 self.status = done;
             }
             Err(err) => {
-                // Not kept: the choice shown goes back to the one in force.
-                self.set_native_settings(crate::native_settings::load());
                 self.status = settings_tr(
                     "settings-status-save-error",
-                    &[("setting", crate::i18n::tr(setting)), ("error", format!("{err:#}"))],
+                    &[
+                        ("setting", crate::i18n::tr(item.key())),
+                        ("error", format!("{err:#}")),
+                    ],
                 );
             }
         }
@@ -6633,7 +6548,7 @@ impl SettingsWindow {
         let mut merged = crate::native_settings::load();
         merged.terminal.text_contrast = mode;
         self.set_native_settings(merged);
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::Contrast) {
             Ok(()) => {
                 // Every open window resolves the floor for itself and retires
                 // the quads that were built under the old one; a plain repaint
@@ -6667,7 +6582,11 @@ impl SettingsWindow {
     fn apply_cursor_blink(&mut self, mode: crate::native_settings::NativeCursorBlink) {
         let mut merged = crate::native_settings::load();
         merged.terminal.cursor_blink = mode;
-        self.save_cursor_style(merged, "settings-cursor-blink", localized_cursor_blink_label(mode));
+        self.save_cursor_style(
+            merged,
+            Setting::CursorBlink,
+            localized_cursor_blink_label(mode),
+        );
     }
 
     fn apply_cursor_shape(&mut self, shape: crate::native_settings::NativeCursorShape) {
@@ -6675,7 +6594,7 @@ impl SettingsWindow {
         merged.terminal.cursor_shape = shape;
         self.save_cursor_style(
             merged,
-            "settings-cursor-shape",
+            Setting::CursorShape,
             localized_cursor_shape_label(shape),
         );
     }
@@ -6686,12 +6605,12 @@ impl SettingsWindow {
     fn save_cursor_style(
         &mut self,
         merged: crate::native_settings::ThinkTermNativeSettings,
-        setting: &str,
+        item: Setting,
         value: String,
     ) {
         self.ui.open_dropdown = None;
         self.set_native_settings(merged);
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(item) {
             Ok(()) => {
                 // The blink state carries the easing pair, so each window has
                 // to rebuild it rather than just repaint.
@@ -6706,7 +6625,7 @@ impl SettingsWindow {
                 }
                 self.status = settings_tr(
                     "settings-status-value-now",
-                    &[("setting", crate::i18n::tr(setting)), ("value", value)],
+                    &[("setting", crate::i18n::tr(item.key())), ("value", value)],
                 );
             }
             Err(err) => {
@@ -6721,7 +6640,7 @@ impl SettingsWindow {
     fn apply_remote_pane_resize_mode(&mut self, mode: NativeRemotePaneResizeMode) {
         self.ui.open_dropdown = None;
         self.native_settings.terminal.remote_pane_resize_mode = mode;
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::ResizeMode) {
             Ok(()) => {
                 if let Some(front_end) = crate::frontend::try_front_end() {
                     front_end.invalidate_all_windows();
@@ -6749,17 +6668,20 @@ impl SettingsWindow {
     fn apply_bottom_quote_mode(&mut self, mode: NativeBottomQuoteMode) {
         self.ui.open_dropdown = None;
         self.native_settings.terminal.bottom_quote_mode = mode;
-        self.save_and_apply_bottom_quote_settings(settings_tr(
-            "settings-status-value-now",
-            &[
-                ("setting", crate::i18n::tr("settings-quote-rotation")),
-                ("value", localized_quote_mode_label(mode)),
-            ],
-        ));
+        self.save_and_apply_bottom_quote_settings(
+            Setting::QuoteRotation,
+            settings_tr(
+                "settings-status-value-now",
+                &[
+                    ("setting", crate::i18n::tr("settings-quote-rotation")),
+                    ("value", localized_quote_mode_label(mode)),
+                ],
+            ),
+        );
     }
 
-    fn save_and_apply_bottom_quote_settings(&mut self, status: String) {
-        match crate::native_settings::save(&self.native_settings) {
+    fn save_and_apply_bottom_quote_settings(&mut self, item: Setting, status: String) {
+        match self.save_preference(item) {
             Ok(()) => {
                 if let Some(front_end) = crate::frontend::try_front_end() {
                     front_end.invalidate_all_windows();
@@ -6964,6 +6886,15 @@ impl SettingsWindow {
                 log::warn!("settings window fonts after an outside change: {err:#}");
             }
         }
+        if before.developer.developer_mode != after.developer.developer_mode {
+            self.refresh_developer_sections();
+        } else if cfg!(target_os = "macos")
+            && before.developer.force_fallback_context_menu
+                != after.developer.force_fallback_context_menu
+            && self.ui.row_search.active()
+        {
+            self.sync_selected_section_with_search();
+        }
         if before.localization.language != after.localization.language
             || before.onboarding.language != after.onboarding.language
         {
@@ -6980,13 +6911,17 @@ impl SettingsWindow {
         }
     }
 
+    fn frame_palette(&self) -> &crate::ui::UiPalette {
+        self.ui.motion.palette().unwrap_or(&self.chrome_palette)
+    }
+
     /// Every field reads a `UiPalette` token, so Settings tracks the main
     /// window by construction. It stopped doing that once: two arms that
     /// differed only in a hand-written `card_bg`, which was the token's value
     /// copied out by hand and would have gone stale the first time the token
     /// moved.
     fn palette(&self) -> SettingsPalette {
-        let ui = self.chrome_palette;
+        let ui = self.frame_palette();
         SettingsPalette {
             window_bg: ui.window_bg,
             sidebar_bg: ui.workspace_sidebar_bg,
@@ -7086,14 +7021,6 @@ impl SettingsWindow {
         .max(self.ui_px(NAV_ROW_MIN_HEIGHT))
     }
 
-    fn sidebar_list_top(&self) -> f32 {
-        self.ui_px(SIDEBAR_LIST_TOP)
-    }
-
-    fn nav_row_step(&self) -> f32 {
-        self.nav_row_height() + self.ui_px(NAV_ROW_GAP)
-    }
-
     /// Width of the control column shared by every settings row kind, so a
     /// value pill, a toggle and a link button all line up on the same right
     /// edge no matter which rows a card mixes.
@@ -7116,10 +7043,6 @@ impl SettingsWindow {
         self.native_settings.developer.developer_mode
     }
 
-    /// Everything a section needs done when it becomes the visible page.
-    /// Shared by the sidebar click and by an external request to open a
-    /// particular page, so a page reached from the app menu arrives in the
-    /// same state as one clicked into.
     /// Where the listener binds: every address when the page is to be
     /// reachable from other devices, else the configured or default one.
     fn web_bind_address(&self) -> String {
@@ -7129,12 +7052,19 @@ impl SettingsWindow {
         )
     }
 
-    fn enter_section(&mut self, section: SettingsSection) {
+    /// Cleanup also applies when filtering changes the visible page.
+    fn select_settings_page(&mut self, section: SettingsSection) {
+        self.ui.confirm_stop_server = false;
+        self.ui.server_probe = None;
+        self.ui.help.reset();
+        self.ui.interaction.hovered = None;
         self.close_font_picker();
         if section != SettingsSection::Agents {
             self.leave_reverse_editor();
         }
         self.selected = section;
+        self.ui.reveal = None;
+        self.ui.reveal_sidebar = true;
         self.ui.content_scroll.reset();
         self.ui.open_dropdown = None;
         // A code on screen carries a live token; it does not outlast the
@@ -7150,16 +7080,34 @@ impl SettingsWindow {
                 self.ui.import_step = ImportStep::Source;
             }
         }
-        if section == SettingsSection::Agents {
-            // Probe PATH on entry so painting never touches the filesystem.
-            crate::agent_status::refresh_path_probe();
-        }
         if section == SettingsSection::Terminal {
-            // Same rule: shell discovery stats candidate paths, and finding
-            // the quote reads a file, so both happen on entry and the rows
-            // paint from what they found.
             self.refresh_shell_catalog();
             self.ui.quote_preview = quote_preview_text(&self.native_settings);
+        }
+    }
+
+    fn select_destination(&mut self, section: SettingsSection) {
+        if section.leads_elsewhere() && crate::tailnet::available() {
+            self.set_focused_input(None);
+            self.open_tailscale_in_remote_hosts();
+        } else if self.section_is_visible(section) {
+            self.enter_section(section);
+        }
+    }
+
+    fn enter_section(&mut self, section: SettingsSection) {
+        self.set_focused_input(None);
+        // A destination explicitly opened by the application must not be
+        // hidden behind a previous search.
+        if self.ui.row_search.active() {
+            self.ui.search.clear();
+            self.ui.row_search = RowSearch::default();
+            self.ui.sidebar_scroll.reset();
+        }
+        self.select_settings_page(section);
+        // Explicit visits only. Do not probe PATH or refresh plugins as the user types.
+        if section == SettingsSection::Agents {
+            crate::agent_status::refresh_path_probe();
         }
         if section == SettingsSection::Sidebar {
             // Plugins installed or removed since are found on entry.
@@ -7198,6 +7146,18 @@ impl SettingsWindow {
         sections
     }
 
+    fn refresh_developer_sections(&mut self) {
+        if !self.section_is_visible(self.selected) {
+            self.selected = SettingsSection::Developer;
+            self.ui.content_scroll.reset();
+            self.ui.reveal_sidebar = true;
+            self.ui.row_search.forget_origin();
+        }
+        if self.ui.row_search.active() {
+            self.sync_selected_section_with_search();
+        }
+    }
+
     fn section_is_visible(&self, section: SettingsSection) -> bool {
         self.visible_sections().contains(&section)
     }
@@ -7212,6 +7172,9 @@ impl SettingsWindow {
     }
 
     fn perform_action(&mut self, action: SettingsAction, window: &Window) {
+        if action != SettingsAction::StopSessionServer {
+            self.ui.confirm_stop_server = false;
+        }
         match action {
             SettingsAction::OpenFontPicker(target) => self.open_font_picker(target, FontSlot::Main),
             SettingsAction::AddFontFallback(target) => self.open_font_picker(target, FontSlot::Add),
@@ -7287,14 +7250,11 @@ impl SettingsWindow {
                 self.cleanup();
                 window.close();
             }
-            SettingsAction::Select(section) if section.leads_elsewhere() => {
-                self.commit_focused_input();
-                self.open_tailscale_in_remote_hosts();
+            SettingsAction::SearchScope(scope) => self.set_search_scope(scope),
+            SettingsAction::OpenSearchGroup(group, item) => {
+                self.open_search_group(group, item);
             }
-            SettingsAction::Select(section) => {
-                self.commit_focused_input();
-                self.enter_section(section);
-            }
+            SettingsAction::Select(section) => self.select_destination(section),
             SettingsAction::OpenThinkTermConfigFile => {
                 self.ui.open_dropdown = None;
                 let path = Self::thinkterm_compatible_config_path();
@@ -7378,28 +7338,20 @@ impl SettingsWindow {
             }
             SettingsAction::ToggleSharing => {
                 self.ui.open_dropdown = None;
-                self.native_settings.sharing.enabled = !self.native_settings.sharing.enabled;
-                match crate::native_settings::save(&self.native_settings) {
-                    Ok(()) => {
-                        self.status = if self.native_settings.sharing.enabled {
-                            crate::i18n::tr("settings-status-sharing-on")
-                        } else {
-                            crate::i18n::tr("settings-status-sharing-off")
-                        };
-                    }
-                    Err(err) => {
-                        self.status = settings_tr(
-                            "settings-status-sharing-error",
-                            &[("error", format!("{err:#}"))],
-                        );
-                    }
+                let enabled = !self.native_settings.sharing.enabled;
+                if self.edit_control(action, |s| s.sharing.enabled = enabled) {
+                    self.status = crate::i18n::tr(if enabled {
+                        "settings-status-sharing-on"
+                    } else {
+                        "settings-status-sharing-off"
+                    });
                 }
             }
             SettingsAction::ToggleMainWindowFrameRestore => {
                 self.ui.open_dropdown = None;
                 self.native_settings.window.restore_main_window_frame =
                     !self.native_settings.window.restore_main_window_frame;
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::WindowFrame) {
                     Ok(()) => {
                         self.status = if self.native_settings.window.restore_main_window_frame {
                             crate::i18n::tr("settings-status-window-restore-on")
@@ -7477,9 +7429,14 @@ impl SettingsWindow {
             }
             SettingsAction::ToggleDynamicStatus => {
                 self.ui.open_dropdown = None;
-                let chrome = &mut self.native_settings.chrome;
-                chrome.dynamic_status_enabled = Some(!chrome.dynamic_status_enabled.unwrap_or(true));
-                self.save_dynamic_status(crate::i18n::tr("settings-dynamic-status-show"));
+                let enabled = !self
+                    .native_settings
+                    .chrome
+                    .dynamic_status_enabled
+                    .unwrap_or(true);
+                if self.edit_control(action, |s| s.chrome.dynamic_status_enabled = Some(enabled)) {
+                    self.dynamic_status_changed(crate::i18n::tr("settings-dynamic-status-show"));
+                }
             }
             SettingsAction::ToggleTaskTool(key) => {
                 self.ui.open_dropdown = None;
@@ -7491,14 +7448,16 @@ impl SettingsWindow {
                 if let Some(tool) = tool.filter(|_| {
                     self.native_settings.chrome.dynamic_status_enabled.unwrap_or(true)
                 }) {
-                    let off = &mut self.native_settings.chrome.task_tools_off;
-                    match off.iter().position(|id| *id == tool.id) {
-                        Some(index) => {
+                    if self.edit_control(action, |s| {
+                        let off = &mut s.chrome.task_tools_off;
+                        if let Some(index) = off.iter().position(|id| *id == tool.id) {
                             off.remove(index);
+                        } else {
+                            off.push(tool.id.clone());
                         }
-                        None => off.push(tool.id.clone()),
+                    }) {
+                        self.dynamic_status_changed(task_tool_display_name(&tool));
                     }
-                    self.save_dynamic_status(task_tool_display_name(&tool));
                 }
             }
             SettingsAction::ToggleTaskToolDetails(key) => {
@@ -7508,6 +7467,9 @@ impl SettingsWindow {
                 } else {
                     Some(key)
                 };
+                self.ui
+                    .help
+                    .opening(action, self.task_tool_expanded.is_some());
             }
             SettingsAction::OpenTaskRulesFolder => {
                 self.ui.open_dropdown = None;
@@ -7519,14 +7481,15 @@ impl SettingsWindow {
                     Self::open_path(dir);
                 }
             }
-            SettingsAction::Hint(_) => {}
+            SettingsAction::Hint(Hint::Tip(_)) => {}
+            SettingsAction::Hint(Hint::Details(item)) => self.ui.help.toggle(item),
             SettingsAction::ToggleRemoteUpdateKeepsSessions => {
                 self.ui.open_dropdown = None;
                 let enabled = !self.native_settings.workspaces.remote_update_keeps_sessions;
                 self.native_settings.workspaces.remote_update_keeps_sessions = enabled;
-                wezterm_client::remote_update::set_keep_sessions_on_update(enabled);
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::KeepSessions) {
                     Ok(()) => {
+                        wezterm_client::remote_update::set_keep_sessions_on_update(enabled);
                         self.status = crate::i18n::tr(if enabled {
                             "settings-status-remote-update-keep-sessions-on"
                         } else {
@@ -7545,7 +7508,7 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 let enabled = !self.native_settings.workspaces.local_sessions_via_mux;
                 self.native_settings.workspaces.local_sessions_via_mux = enabled;
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::SessionServer) {
                     Ok(()) => {
                         self.status = crate::i18n::tr(if enabled {
                             "settings-status-local-sessions-via-mux-on"
@@ -7565,7 +7528,10 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 let enabled = !self.ui.restore_pane_output;
                 // Turning it off removes what was kept, too.
-                match mux::kept_output::set_enabled(enabled) {
+                match self.preference_result(
+                    Setting::RestoreOutput,
+                    mux::kept_output::set_enabled(enabled),
+                ) {
                     Ok(()) => {
                         self.ui.restore_pane_output = enabled;
                         self.status = crate::i18n::tr(if enabled {
@@ -7586,7 +7552,10 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 let enabled = !self.ui.resume_programs;
                 // Turning it off removes what was kept, too.
-                match mux::program_resume::set_enabled(enabled) {
+                match self.preference_result(
+                    Setting::ResumePrograms,
+                    mux::program_resume::set_enabled(enabled),
+                ) {
                     Ok(()) => {
                         self.ui.resume_programs = enabled;
                         self.status = crate::i18n::tr(if enabled {
@@ -7596,13 +7565,15 @@ impl SettingsWindow {
                         });
                     }
                     Err(err) => {
-                        // Off with something left undeleted is off all the
-                        // same: the switch shows what it is.
-                        self.ui.resume_programs = mux::program_resume::enabled();
-                        self.status = settings_tr(
-                            "settings-status-resume-programs-error",
-                            &[("error", format!("{err:#}"))],
-                        );
+                        let message = if err.is::<mux::program_resume::CleanupFailed>() {
+                            self.ui.resume_programs = false;
+                            "settings-resume-cleanup-failed"
+                        } else {
+                            // Preserve the last confirmed choice on a failed write.
+                            "settings-change-not-saved"
+                        };
+                        self.ui.preference_error = Some((Setting::ResumePrograms, message));
+                        self.status = crate::i18n::tr(message);
                     }
                 }
             }
@@ -7616,7 +7587,7 @@ impl SettingsWindow {
             }
             SettingsAction::SetMacGlass(glass) => self.apply_mac_glass(glass),
             SettingsAction::SetSidebarShade(shade, light) => self.apply_window_areas(
-                "settings-sidebar-shade",
+                Setting::SidebarShade,
                 localized_shade_label(shade),
                 |appearance| appearance.set_sidebar_shade_in(light, shade),
             ),
@@ -7624,6 +7595,7 @@ impl SettingsWindow {
             SettingsAction::ToggleTypographySizes => {
                 self.ui.open_dropdown = None;
                 self.ui.typography_open = !self.ui.typography_open;
+                self.ui.help.opening(action, self.ui.typography_open);
             }
             SettingsAction::SetWindowTabs(mode) => self.apply_window_tabs(mode),
             SettingsAction::SetServerPlacement(placement) => self.apply_server_placement(placement),
@@ -7644,22 +7616,22 @@ impl SettingsWindow {
             | SettingsAction::ReverseRenew(..)
             | SettingsAction::ReverseMinutes(_)) => self.apply_reverse_action(action),
             SettingsAction::SetTerminalShade(shade, light) => self.apply_window_areas(
-                "settings-terminal-shade",
+                Setting::TerminalShade,
                 localized_shade_label(shade),
                 |appearance| appearance.set_terminal_shade_in(light, shade),
             ),
             SettingsAction::SetThreadIcons(layout) => self.apply_window_areas(
-                "settings-thread-icons",
+                Setting::ThreadStyle(ThreadChoice::Icons),
                 localized_thread_icons_label(layout),
                 |appearance| appearance.sidebar_thread_icons = layout,
             ),
             SettingsAction::SetThreadStatus(status) => self.apply_window_areas(
-                "settings-thread-status",
+                Setting::ThreadStyle(ThreadChoice::SidebarStatus),
                 localized_thread_status_label(status),
                 |appearance| appearance.sidebar_thread_status = status,
             ),
             SettingsAction::SetAgentStatus(status) => self.apply_window_areas(
-                "settings-agents-status",
+                Setting::ThreadStyle(ThreadChoice::AgentStatus),
                 localized_thread_status_label(status),
                 |appearance| appearance.agents_status = status,
             ),
@@ -7674,7 +7646,7 @@ impl SettingsWindow {
             SettingsAction::SetMainRenderer(renderer) => {
                 self.native_settings.window.main_renderer = Some(renderer);
                 self.ui.open_dropdown = None;
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::Renderer) {
                     Ok(()) => {
                         self.status = settings_tr(
                             "settings-status-renderer",
@@ -7700,13 +7672,18 @@ impl SettingsWindow {
             SettingsAction::SetDownloadSource(source) => {
                 self.ui.open_dropdown = None;
                 self.native_settings.workspaces.update_download_source = source.name().to_string();
-                thinkterm_update::set_download_source(source);
                 let setting = crate::i18n::tr("settings-update-download-source");
-                self.status = match crate::native_settings::save(&self.native_settings) {
-                    Ok(()) => settings_tr(
-                        "settings-status-value-now",
-                        &[("setting", setting), ("value", download_source_label(source))],
-                    ),
+                self.status = match self.save_preference(Setting::UpdateSource) {
+                    Ok(()) => {
+                        thinkterm_update::set_download_source(source);
+                        settings_tr(
+                            "settings-status-value-now",
+                            &[
+                                ("setting", setting),
+                                ("value", download_source_label(source)),
+                            ],
+                        )
+                    }
                     Err(err) => settings_tr(
                         "settings-status-save-error",
                         &[("setting", setting), ("error", format!("{err:#}"))],
@@ -7715,21 +7692,21 @@ impl SettingsWindow {
             }
             SettingsAction::ToggleCheckForUpdates | SettingsAction::ToggleAutomaticInstall => {
                 self.ui.open_dropdown = None;
-                let (enabled, label) = if matches!(action, SettingsAction::ToggleAutomaticInstall) {
+                let (enabled, item) = if matches!(action, SettingsAction::ToggleAutomaticInstall) {
                     let value = &mut self
                         .native_settings
                         .workspaces
                         .install_updates_automatically;
                     *value = !*value;
-                    (*value, "settings-update-auto-install")
+                    (*value, Setting::AutoInstall)
                 } else {
                     let enabled =
                         !crate::native_settings::checks_for_updates(&self.native_settings);
                     self.native_settings.workspaces.check_for_updates = Some(enabled);
-                    (enabled, "settings-update-automatic")
+                    (enabled, Setting::CheckUpdates)
                 };
-                let setting = crate::i18n::tr(label);
-                self.status = match crate::native_settings::save(&self.native_settings) {
+                let setting = crate::i18n::tr(item.key());
+                self.status = match self.save_preference(item) {
                     Ok(()) => settings_tr(
                         "settings-status-value-now",
                         &[
@@ -7758,7 +7735,7 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 self.native_settings.workspaces.update_check_interval_seconds = Some(seconds);
                 let setting = crate::i18n::tr("settings-update-frequency");
-                self.status = match crate::native_settings::save(&self.native_settings) {
+                self.status = match self.save_preference(Setting::CheckFrequency) {
                     Ok(()) => settings_tr(
                         "settings-status-value-now",
                         &[("setting", setting), ("value", format_check_interval(seconds))],
@@ -7810,7 +7787,8 @@ impl SettingsWindow {
                 // Nothing to repaint or reload: `save` refreshes the shared
                 // settings handle, and the spawn path reads it per pane, so
                 // the next terminal opened uses the new shell.
-                match crate::native_settings::save(&pending) {
+                match self.preference_result(Setting::Shell, crate::native_settings::save(&pending))
+                {
                     Ok(()) => {
                         self.set_native_settings(pending);
                         self.status = settings_tr(
@@ -7829,13 +7807,16 @@ impl SettingsWindow {
                     }
                 }
             }
+            // An installation can start between painting and mouse-up.
+            // Neither exit route should interrupt the installer.
+            SettingsAction::RestartApplication | SettingsAction::QuitApplication
+                if installing_update() =>
+            {
+                self.ui.open_dropdown = None;
+                self.status = crate::i18n::tr("settings-exit-after-update");
+            }
             SettingsAction::RestartApplication => {
                 self.ui.open_dropdown = None;
-                // Not while an install from the Update page runs: quitting
-                // would cut the installer off half way through its work.
-                if matches!(update_install(), Some(UpdateInstall::Running { .. })) {
-                    return;
-                }
                 match Self::restart_application() {
                     Ok(()) => {
                         self.status = crate::i18n::tr("settings-status-restarting");
@@ -7857,8 +7838,12 @@ impl SettingsWindow {
             }
             SettingsAction::StopSessionServer => {
                 self.ui.open_dropdown = None;
+                // Only the status display is cached. The stop operation
+                // checks the server again before signalling it.
+                self.ui.server_probe = None;
                 if !self.ui.confirm_stop_server {
                     self.ui.confirm_stop_server = true;
+                    self.ui.reveal = Some(Reveal::StopConfirmation);
                     self.status = crate::i18n::tr("settings-status-stop-session-server-confirm");
                 } else {
                     self.ui.confirm_stop_server = false;
@@ -7888,14 +7873,14 @@ impl SettingsWindow {
                 } else {
                     crate::i18n::tr("settings-status-quote-disabled")
                 };
-                self.save_and_apply_bottom_quote_settings(status);
+                self.save_and_apply_bottom_quote_settings(Setting::ShowQuote, status);
             }
             SettingsAction::ToggleButtonShapes => {
                 self.ui.open_dropdown = None;
                 let shapes = !self.native_settings.accessibility.show_button_shapes;
                 self.native_settings.accessibility.show_button_shapes = shapes;
                 let setting = crate::i18n::tr("settings-button-shapes");
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::ButtonShapes) {
                     Ok(()) => {
                         if let Some(front_end) = crate::frontend::try_front_end() {
                             front_end.invalidate_all_windows();
@@ -7918,7 +7903,7 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 self.native_settings.terminal.overlay_scrollbar =
                     !self.native_settings.terminal.overlay_scrollbar;
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::Scrollbar) {
                     Ok(()) => {
                         if let Some(front_end) = crate::frontend::try_front_end() {
                             front_end.invalidate_all_windows();
@@ -7959,14 +7944,15 @@ impl SettingsWindow {
                     .fontconfig_prefer_system_fallback
                     .unwrap_or_else(|| configuration().fontconfig_prefer_system_fallback);
                 let mut changed = false;
-                match crate::native_settings::update(|settings| {
+                let result = crate::native_settings::update(|settings| {
                     let option = &mut settings.terminal.fontconfig_prefer_system_fallback;
                     // Against the latest settings, not this window's copy:
                     // another process may have set `on` already, and the
                     // windows have it then.
                     changed = *option != Some(on);
                     *option = Some(on);
-                }) {
+                });
+                match self.preference_result(Setting::SystemFallback, result) {
                     Ok(settings) => {
                         self.set_native_settings((*settings).clone());
                         crate::native_settings::apply_to_app_with_font_changes(
@@ -7997,16 +7983,10 @@ impl SettingsWindow {
             }
             SettingsAction::ToggleSplitAnimation => {
                 let on = !self.native_settings.terminal.split_animation;
-                let done = settings_tr(
-                    "settings-status-value-now",
-                    &[
-                        ("setting", crate::i18n::tr("settings-split-animation")),
-                        ("value", crate::i18n::tr(if on { "common-on" } else { "common-off" })),
-                    ],
-                );
-                self.apply_terminal_change("settings-split-animation", done, |terminal| {
-                    terminal.split_animation = on
-                })
+                let value = crate::i18n::tr(if on { "common-on" } else { "common-off" });
+                self.save_visual_preference(Setting::SplitAnimation, value, |settings| {
+                    settings.terminal.split_animation = on;
+                });
             }
             SettingsAction::ToggleCopyOnSelect => {
                 let on = !self.native_settings.terminal.copy_on_select;
@@ -8015,7 +7995,7 @@ impl SettingsWindow {
                 } else {
                     "settings-status-copy-on-select-off"
                 });
-                self.apply_terminal_change("settings-copy-on-select", done, |terminal| {
+                self.apply_terminal_change(Setting::CopyOnSelect, done, |terminal| {
                     terminal.copy_on_select = on
                 })
             }
@@ -8028,7 +8008,7 @@ impl SettingsWindow {
                         ("value", crate::i18n::tr(if on { "common-on" } else { "common-off" })),
                     ],
                 );
-                self.apply_terminal_change("settings-paste-confirmation", done, |terminal| {
+                self.apply_terminal_change(Setting::ConfirmPaste, done, |terminal| {
                     terminal.paste_confirmation = on
                 })
             }
@@ -8041,26 +8021,28 @@ impl SettingsWindow {
                         ("value", crate::i18n::tr(if on { "common-on" } else { "common-off" })),
                     ],
                 );
-                self.apply_terminal_change("settings-focus-follows-mouse", done, |terminal| {
+                self.apply_terminal_change(Setting::MouseFocus, done, |terminal| {
                     terminal.focus_follows_mouse = on
                 })
             }
             SettingsAction::SetSelectionStyle(style) => self.apply_terminal_choice(
-                "settings-selection-style",
+                Setting::Selection,
                 localized_selection_style_label(style),
                 |terminal| terminal.selection_style = style,
             ),
-            SettingsAction::SetRightClick(mode) => {
-                self.apply_terminal_choice("settings-right-click", localized_right_click_label(mode), |terminal| {
-                    terminal.right_click = mode
-                })
-            }
+            SettingsAction::SetRightClick(mode) => self.apply_terminal_choice(
+                Setting::RightClick,
+                localized_right_click_label(mode),
+                |terminal| terminal.right_click = mode,
+            ),
             SettingsAction::SetCopyEffect(effect) => self.apply_terminal_choice(
-                "settings-copy-effect",
+                Setting::CopyEffect,
                 localized_copy_effect_label(effect),
                 |terminal| terminal.copy_effect = effect,
             ),
-            SettingsAction::SetWindowOpacity(opacity) => self.apply_window_opacity(opacity),
+            SettingsAction::SetWindowOpacity(opacity) => {
+                self.apply_window_opacity(Setting::Opacity, opacity)
+            }
             // Handled as a drag, on press and release.
             SettingsAction::WindowOpacitySlider => {}
             SettingsAction::SetTextContrast(mode) => self.apply_text_contrast(mode),
@@ -8150,9 +8132,10 @@ impl SettingsWindow {
                 };
             }
             SettingsAction::SetWebLinkTtl(ttl) => {
-                self.native_settings.web.link_ttl_secs = ttl;
                 self.ui.open_dropdown = None;
-                self.save_web_settings();
+                self.edit_control(SettingsAction::ToggleWebLinkTtlMenu, |s| {
+                    s.web.link_ttl_secs = ttl
+                });
             }
             SettingsAction::CopyWebLink => {
                 self.ui.open_dropdown = None;
@@ -8161,8 +8144,10 @@ impl SettingsWindow {
             }
             SettingsAction::ToggleWebReachable => {
                 self.ui.open_dropdown = None;
-                self.native_settings.web.reachable = !self.native_settings.web.reachable;
-                self.save_web_settings();
+                let reachable = !self.native_settings.web.reachable;
+                if !self.edit_control(action, |s| s.web.reachable = reachable) {
+                    return;
+                }
                 let state = crate::web_settings::state();
                 let on = state.status.as_ref().is_some_and(|status| !status.listening.is_empty());
                 if on {
@@ -8171,8 +8156,8 @@ impl SettingsWindow {
             }
             SettingsAction::ToggleWebRelay => {
                 self.ui.open_dropdown = None;
-                self.native_settings.web.relay = !self.native_settings.web.relay;
-                self.save_web_settings();
+                let relay = !self.native_settings.web.relay;
+                self.edit_control(action, |s| s.web.relay = relay);
             }
             SettingsAction::ToggleWebQr => {
                 self.ui.open_dropdown = None;
@@ -8201,12 +8186,9 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 self.native_settings.developer.developer_mode =
                     !self.native_settings.developer.developer_mode;
-                if !self.developer_mode_enabled() && !self.section_is_visible(self.selected) {
-                    self.selected = SettingsSection::Developer;
-                    self.ui.content_scroll.reset();
-                }
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::DeveloperMode) {
                     Ok(()) => {
+                        self.refresh_developer_sections();
                         self.status = if self.developer_mode_enabled() {
                             "Developer mode enabled. Extra diagnostics tabs are now visible."
                                 .to_string()
@@ -8223,8 +8205,11 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 self.native_settings.developer.force_fallback_context_menu =
                     !self.native_settings.developer.force_fallback_context_menu;
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::FallbackMenu) {
                     Ok(()) => {
+                        if cfg!(target_os = "macos") && self.ui.row_search.active() {
+                            self.sync_selected_section_with_search();
+                        }
                         self.status = if self.native_settings.developer.force_fallback_context_menu
                         {
                             "macOS fallback menus enabled for future right-click menus and dropdowns."
@@ -8286,25 +8271,36 @@ impl SettingsWindow {
                 }
                 window.invalidate();
             }
-            SettingsAction::ToggleRightSidebarPanel(
-                crate::termwindow::RightSidebarMode::Snippets,
-            ) => {
-                // Snippets is a built-in plugin, and its panel's switch is
-                // the plugin's, which every client follows. What was chosen
-                // is kept here too, so this desktop's panel follows at once.
+            SettingsAction::ToggleRightSidebarPanel(panel) => {
+                use crate::termwindow::RightSidebarMode as Panel;
                 self.ui.open_dropdown = None;
-                let enabled = !self
-                    .right_sidebar_panel_enabled(crate::termwindow::RightSidebarMode::Snippets);
-                let chrome = &mut self.native_settings.chrome;
-                chrome.right_sidebar_snippets_enabled = None;
-                chrome.snippets_plugin_enabled = Some(enabled);
-                match crate::native_settings::save(&self.native_settings) {
-                    Ok(()) => right_sidebar_panels_changed(),
-                    Err(err) => {
-                        self.status = format!("Unable to save sidebar panel setting: {err:#}");
-                    }
+                if Self::panel_is_locked(panel) {
+                    return;
                 }
-                crate::plugins::set_enabled(thinkterm_snippets::wire::PLUGIN, enabled);
+                let enabled = !self.right_sidebar_panel_enabled(panel);
+                if !self.edit_control(action, |s| {
+                    let chrome = &mut s.chrome;
+                    match panel {
+                        Panel::Chat => chrome.right_sidebar_files_enabled = Some(enabled),
+                        Panel::Tasks => chrome.right_sidebar_notes_enabled = Some(enabled),
+                        Panel::Snippets => {
+                            chrome.right_sidebar_snippets_enabled = None;
+                            chrome.snippets_plugin_enabled = Some(enabled);
+                        }
+                        Panel::Agents => chrome.agent_panel_enabled = Some(enabled),
+                        Panel::Plugin(_) => unreachable!("plugin panels use the plugin switch"),
+                    }
+                }) {
+                    return;
+                }
+                // Only notify other windows and the plugin host once the
+                // change is durable. They read the shared settings too.
+                if panel == Panel::Snippets {
+                    crate::plugins::set_enabled(thinkterm_snippets::wire::PLUGIN, enabled);
+                } else {
+                    mux::agent_status::refresh_enabled();
+                }
+                right_sidebar_panels_changed();
             }
             SettingsAction::TogglePlugin(key) => {
                 self.ui.open_dropdown = None;
@@ -8369,23 +8365,6 @@ impl SettingsWindow {
                     Self::open_path(dir);
                 }
             }
-            SettingsAction::ToggleRightSidebarPanel(panel) => {
-                self.ui.open_dropdown = None;
-                let slot = self.right_sidebar_panel_slot(panel);
-                *slot = Some(!slot.unwrap_or(true));
-                match crate::native_settings::save(&self.native_settings) {
-                    Ok(()) => {
-                        // After the save so the agent detector's preference
-                        // closure reads the new shared value; without this the
-                        // gate waits for the next safety tick.
-                        mux::agent_status::refresh_enabled();
-                        right_sidebar_panels_changed();
-                    }
-                    Err(err) => {
-                        self.status = format!("Unable to save sidebar panel setting: {err:#}");
-                    }
-                }
-            }
             SettingsAction::ToggleRememberRightSidebar => {
                 self.ui.open_dropdown = None;
                 let chrome = &mut self.native_settings.chrome;
@@ -8393,9 +8372,10 @@ impl SettingsWindow {
                 chrome.remember_right_sidebar = Some(remember);
                 // Read only as a window opens, so saved without the
                 // configuration reload a whole-copy save sets off.
-                if let Err(err) = crate::native_settings::update_ui_state(|settings| {
+                let saved = crate::native_settings::update_ui_state(|settings| {
                     settings.chrome.remember_right_sidebar = Some(remember)
-                }) {
+                });
+                if let Err(err) = self.preference_result(Setting::RememberSidebar, saved) {
                     self.status = format!("Unable to save sidebar setting: {err:#}");
                 }
             }
@@ -8490,6 +8470,7 @@ impl SettingsWindow {
                 } else {
                     Some(agent_id)
                 };
+                self.ui.help.opening(action, self.agents_expanded.is_some());
             }
             SettingsAction::ShowOnboardingNow => {
                 self.ui.open_dropdown = None;
@@ -8725,7 +8706,10 @@ impl SettingsWindow {
                 self.ui.open_dropdown = None;
                 // The pick is a shortcut of the Keymap layer, saved and
                 // applied with it.
-                match crate::native_settings::set_palette_hotkey(hotkey) {
+                match self.preference_result(
+                    Setting::PaletteShortcut,
+                    crate::native_settings::set_palette_hotkey(hotkey),
+                ) {
                     Ok(()) => {
                         self.set_native_settings(crate::native_settings::load());
                         self.ui.keymap.refresh();
@@ -8743,7 +8727,7 @@ impl SettingsWindow {
             SettingsAction::IncreaseCommandPaletteRows => self.step_command_palette_rows(1),
             SettingsAction::ResetCommandPaletteRows => {
                 self.native_settings.command_palette.rows = 0;
-                self.save_command_palette_settings();
+                self.save_command_palette_settings(Setting::PaletteRows);
             }
             SettingsAction::DecreaseCommandPaletteFontSize => {
                 self.step_command_palette_font_size(-1.0)
@@ -8753,13 +8737,13 @@ impl SettingsWindow {
             }
             SettingsAction::ResetCommandPaletteFontSize => {
                 self.native_settings.command_palette.font_size = None;
-                self.save_command_palette_settings();
+                self.save_command_palette_settings(Setting::PaletteSize);
             }
             SettingsAction::ToggleCommandPaletteSearchPenetration => {
                 self.ui.open_dropdown = None;
                 self.native_settings.command_palette.search_penetrates_groups =
                     !self.native_settings.command_palette.search_penetrates_groups;
-                self.save_command_palette_settings();
+                self.save_command_palette_settings(Setting::PaletteGroups);
             }
             SettingsAction::ToggleLanguageMenu => {
                 self.ui.open_dropdown = if self.ui.open_dropdown == Some(SettingsDropdown::Language)
@@ -8771,9 +8755,8 @@ impl SettingsWindow {
             }
             SettingsAction::SetLanguage(preference) => {
                 self.ui.open_dropdown = None;
-                let previous_language = self.native_settings.localization.language.clone();
                 self.native_settings.localization.language = Some(preference.to_string());
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::Language) {
                     Ok(()) => {
                         let locale = crate::i18n::activate_preference(preference);
                         self.status.clear();
@@ -8798,7 +8781,6 @@ impl SettingsWindow {
                         window.invalidate();
                     }
                     Err(err) => {
-                        self.native_settings.localization.language = previous_language;
                         let mut args = FluentArgs::new();
                         args.set("error", format!("{err:#}"));
                         self.status = crate::i18n::tr_args("settings-language-save-error", &args);
@@ -8806,14 +8788,13 @@ impl SettingsWindow {
                 }
             }
             SettingsAction::SetThemeMode(mode) => {
-                let previous_mode = self.native_settings.appearance.theme_mode;
                 self.native_settings.appearance.theme_mode = mode;
                 // The pick previews from this window's own copy, so the cached
                 // chrome has to follow it here rather than waiting for an
                 // appearance event that only a system theme change sends.
                 self.refresh_chrome();
                 self.ui.open_dropdown = None;
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::Theme) {
                     Ok(()) => {
                         crate::native_settings::apply_to_app(&self.native_settings);
                         if let Some(front_end) = crate::frontend::try_front_end() {
@@ -8824,11 +8805,6 @@ impl SettingsWindow {
                         self.status = crate::i18n::tr_args("settings-theme-changed", &args);
                     }
                     Err(err) => {
-                        // Put it back: nothing else in the process took the
-                        // new mode, so leaving it here would have this window
-                        // previewing a theme that was never saved.
-                        self.native_settings.appearance.theme_mode = previous_mode;
-                        self.refresh_chrome();
                         let mut args = FluentArgs::new();
                         args.set("error", format!("{err:#}"));
                         self.status = crate::i18n::tr_args("settings-theme-save-error", &args);
@@ -8838,7 +8814,7 @@ impl SettingsWindow {
             SettingsAction::SetAppIcon(icon) => {
                 self.native_settings.appearance.app_icon = icon;
                 self.ui.open_dropdown = None;
-                match crate::native_settings::save(&self.native_settings) {
+                match self.save_preference(Setting::AppIcon) {
                     Ok(()) => {
                         crate::native_settings::apply_to_app(&self.native_settings);
                         self.status = settings_tr(
@@ -8876,10 +8852,7 @@ impl SettingsWindow {
                 self.set_focused_input(Some(SettingsAction::RemoteDropDestinationInput));
             }
             SettingsAction::ClearSearch => {
-                self.ui.search.clear();
-                self.ui.sidebar_scroll.reset();
-                self.sync_selected_section_with_search();
-                self.set_focused_input(Some(SettingsAction::SearchInput));
+                self.clear_settings_search();
             }
             SettingsAction::SidebarResize
             | SettingsAction::SidebarScrollArea
@@ -8893,16 +8866,32 @@ impl SettingsWindow {
         }
 
         let paint_start = crate::perf::now();
-        let animating = self.advance_scroll_animations(Instant::now());
+        let now = Instant::now();
+        let config = configuration();
+        self.ui.motion.begin(
+            now,
+            config.animation_fps != 0 && config.max_fps > 1,
+            (!self.ui.row_search.active()).then_some(self.selected),
+        );
+        self.ui.motion.prepare_palette(self.chrome_palette);
+        let animating = self.advance_scroll_animations(now);
+        if animating && matches!(self.ui.interaction.hovered, Some(SettingsAction::Hint(_))) {
+            self.ui.help.dismiss();
+            self.ui.interaction.hovered = None;
+        }
         let result = if self.webgpu.is_some() {
             self.do_paint_webgpu()
         } else {
             self.do_paint_opengl(window)
         };
+        let moving = self.ui.motion.finish();
         match result {
             Ok(ok) => {
+                if ok && moving {
+                    self.ui.motion.presented(Instant::now());
+                }
                 crate::perf::log_duration("settings_paint", paint_start);
-                if animating || std::mem::take(&mut self.repaint_after_growth) {
+                if std::mem::take(&mut self.repaint_after_growth) || animating || moving {
                     window.invalidate();
                 }
                 ok
@@ -8918,6 +8907,7 @@ impl SettingsWindow {
     fn advance_scroll_animations(&mut self, now: Instant) -> bool {
         self.ui.sidebar_scroll.advance_animation(now)
             | self.ui.content_scroll.advance_animation(now)
+            | self.ui.menu.advance(now)
     }
 
     fn do_paint_webgpu(&mut self) -> anyhow::Result<bool> {
@@ -9158,6 +9148,7 @@ impl SettingsWindow {
     }
 
     fn paint_pass(&mut self) -> anyhow::Result<()> {
+        self.ui.motion.begin_pass();
         self.pending_glyph_error.borrow_mut().take();
         if let Some(render_state) = self.render_state.as_ref() {
             for layer in render_state.layers.borrow().iter() {
@@ -9176,6 +9167,21 @@ impl SettingsWindow {
         self.paint_background(&mut layers)?;
         self.paint_sidebar(&mut layers)?;
         self.paint_content(&mut layers)?;
+        let progress = self.ui.motion.page_progress();
+        if progress < 1.0 && self.ui.open_dropdown.is_none() {
+            let left = self.ui.sidebar.width + 1.0;
+            self.draw_rect(
+                &mut layers,
+                2,
+                left,
+                0.0,
+                self.dimensions.pixel_width as f32 - left,
+                self.dimensions.pixel_height as f32,
+                self.chrome_palette
+                    .window_bg
+                    .mul_alpha(0.30 * (1.0 - progress)),
+            )?;
+        }
         self.paint_content_chrome_mask(&mut layers)?;
         self.paint_window_chrome(&mut layers)?;
 
@@ -9408,7 +9414,7 @@ impl SettingsWindow {
 
     fn paint_sidebar(&mut self, layers: &mut TripleLayerQuadAllocator<'_>) -> anyhow::Result<()> {
         let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
+
         let sidebar_title_font = Rc::clone(&self.sidebar_title_font);
         let nav_font = Rc::clone(&self.ui_font);
         let tokens = self.ui.tokens;
@@ -9430,7 +9436,9 @@ impl SettingsWindow {
             tokens.sidebar_padding,
             self.ui_px(SIDEBAR_SEARCH_Y),
             sidebar_width - tokens.sidebar_padding * 2.0,
-            tokens.control_height,
+            tokens
+                .control_height
+                .max(self.metrics.cell_size.height as f32 + self.ui_px(14.0)),
         );
         // Painted below, after the nav list and on the top layer: the mask
         // that hides the list's overhang reaches up into this field, so the
@@ -9463,19 +9471,46 @@ impl SettingsWindow {
             handle_color,
         )?;
 
-        let sections = self.filtered_sections();
         // A square a little larger than the old glyph, as System Settings
         // sizes its own, never crowding the row.
         let tile_side = (sidebar_icon_size + self.ui_px(12.0))
             .min(self.nav_row_height() - self.ui_px(14.0))
             .round();
-        let list_top = self.sidebar_list_top();
+        let row_x = tokens.sidebar_padding;
+        let row_width = sidebar_width - tokens.sidebar_padding * 2.0;
+        let text_x = row_x + self.ui_px(12.0) + tile_side + self.ui_px(16.0);
+        let entries = self.navigation(row_x + row_width - text_x);
+        let list_top = self.ui_px(SIDEBAR_LIST_TOP) + search_rect.height() - tokens.control_height;
         let list_bottom = (self.dimensions.pixel_height as f32 - self.ui_px(16.0)).max(list_top);
         let list_height = list_bottom - list_top;
-        let content_extent = sections.len() as f32 * self.nav_row_step() + 8.0;
+        let selected_row = entries.iter().find(|entry| entry.selected);
+        let rows_end = entries
+            .last()
+            .map_or(0.0, |entry| entry.offset + entry.height);
+        let content_extent = rows_end + self.ui_px(12.0);
         self.ui
             .sidebar_scroll
             .set_extents(list_height, content_extent.max(list_height));
+        if std::mem::take(&mut self.ui.reveal_sidebar) {
+            if let Some(entry) = selected_row {
+                let top = entry.offset - self.ui.sidebar_scroll.offset;
+                let delta = rows::reveal_delta(top, top + entry.height, 0.0, list_height);
+                // A page jump can land between two rows. Start at the next
+                // intact row when scrolling down. Wheel scrolling stays free.
+                let before = self.ui.sidebar_scroll.offset;
+                let target = before + delta;
+                let offset = if delta > 0.0 {
+                    entries
+                        .iter()
+                        .map(|row| row.offset)
+                        .find(|&offset| offset >= target)
+                        .unwrap_or(target)
+                } else {
+                    target
+                };
+                self.ui.sidebar_scroll.scroll_by(offset - before);
+            }
+        }
         let list_area = rect(0.0, list_top, sidebar_width, list_height);
         self.ui_context.push(
             list_area,
@@ -9483,62 +9518,59 @@ impl SettingsWindow {
             SettingsAction::SidebarScrollArea,
         );
 
-        let mut y = list_top - self.ui.sidebar_scroll.offset;
-        if sections.is_empty() {
-            self.draw_text(
-                layers,
-                &body_font,
-                tokens.sidebar_padding + 12.0,
-                list_top + self.ui_px(18.0),
-                &crate::i18n::tr("settings-search-no-results"),
-                palette.muted_text,
-                sidebar_width - tokens.sidebar_padding * 2.0 - 24.0,
-            )?;
-        }
-
-        for section in sections {
-            if y + self.nav_row_height() < list_top || y > list_bottom {
-                y += self.nav_row_step();
+        let origin = list_top - self.ui.sidebar_scroll.offset;
+        let mut mask_height = self.nav_row_height();
+        let row_radius = self.ui_px(NAV_ROW_RADIUS);
+        for entry in &entries {
+            let row_y = origin + entry.offset;
+            let row_height = entry.height;
+            if row_y + row_height < list_top {
                 continue;
             }
-            let action = SettingsAction::Select(section);
-            let selected = section == self.selected;
+            if row_y < list_top {
+                mask_height = mask_height.max(row_height);
+            }
+            if entry.divider {
+                let line_y = row_y - (self.navigation_break() + self.ui_px(NAV_ROW_GAP)) / 2.0;
+                if line_y >= list_top && line_y <= list_bottom {
+                    let margin = tokens.sidebar_padding + self.ui_px(12.0);
+                    self.paint_separator(
+                        layers,
+                        margin,
+                        line_y,
+                        (sidebar_width - 2.0 * margin).max(0.0),
+                    )?;
+                }
+            }
+            if row_y > list_bottom {
+                break;
+            }
+            let action = entry.action;
+            let selected = entry.selected;
+            let highlight = self.ui.motion.highlight(action, selected);
             let hovered = self.ui.interaction.hovered == Some(action);
             let pressed = self.ui.interaction.pressed == Some(action);
-            let row_y = y;
-            let row_x = tokens.sidebar_padding;
-            let row_width = sidebar_width - tokens.sidebar_padding * 2.0;
-            let row_bg = if selected {
-                Some(palette.nav_selected_bg)
-            } else if pressed {
+            let row_bg = if pressed {
                 Some(palette.nav_pressed_bg)
             } else if hovered {
                 Some(palette.nav_hover_bg)
             } else {
                 None
             };
-            let row_height = self.nav_row_height();
-            let row_radius = self.ui_px(NAV_ROW_RADIUS);
-            if selected {
-                // Shadow, fill, then hairline border -- the same three passes
-                // the main window's sidebar gives its active row.
-                self.paint_active_row_shadow(
-                    layers, row_x, row_y, row_width, row_height, row_radius,
-                )?;
-                self.draw_rounded_frame(
+            let hover = self
+                .ui
+                .motion
+                .hover(action, (hovered || pressed) && !selected);
+            if !selected && hover > 0.0 {
+                self.draw_rounded_rect(
                     layers,
                     0,
                     row_x,
                     row_y,
                     row_width,
                     row_height,
-                    palette.nav_selected_bg,
-                    palette.nav_selected_border,
+                    row_bg.unwrap_or(palette.nav_hover_bg).mul_alpha(hover),
                     row_radius,
-                )?;
-            } else if let Some(row_bg) = row_bg {
-                self.draw_rounded_rect(
-                    layers, 0, row_x, row_y, row_width, row_height, row_bg, row_radius,
                 )?;
             }
 
@@ -9546,7 +9578,7 @@ impl SettingsWindow {
             // part of a half-scrolled row that sits above the list is hidden,
             // and a hidden row must not be clickable.
             let hit_top = row_y.max(list_top);
-            let hit_bottom = (row_y + self.nav_row_height()).min(list_bottom);
+            let hit_bottom = (row_y + row_height).min(list_bottom);
             if hit_bottom > hit_top {
                 self.ui_context.push(
                     rect(row_x, hit_top, row_width, hit_bottom - hit_top),
@@ -9554,34 +9586,79 @@ impl SettingsWindow {
                     action,
                 );
             }
-            let text_color = if selected {
-                palette.selected_text
-            } else {
-                palette.secondary_text
+            let text_color =
+                crate::ui::color::mix(palette.secondary_text, palette.selected_text, highlight);
+            let (icon, color) = match entry.section {
+                Some(section) => (section.icon(), section.tile_color()),
+                None => (SettingsIcon::Search, TileColor::Blue),
             };
             self.paint_tile(
                 layers,
                 row_x + self.ui_px(12.0),
                 row_y + ((row_height - tile_side) / 2.0).round(),
                 tile_side,
-                section.icon().svg(),
-                section.tile_color(),
+                icon.svg(),
+                color,
             )?;
-            let text_x = row_x + self.ui_px(12.0) + tile_side + self.ui_px(16.0);
-            let section_label = section.label();
-            self.draw_text(
-                layers,
-                &nav_font,
-                text_x,
-                self.control_text_y(row_y, self.nav_row_height()),
-                &section_label,
-                text_color,
-                row_x + row_width - text_x - self.ui_px(20.0),
-            )?;
-            y += self.nav_row_step();
+            let step = self.metrics.cell_size.height as f32;
+            let extra = entry.lines.len().saturating_sub(1) as f32 * step;
+            let label_y = self.control_text_y(row_y, row_height - extra);
+            for (line, text) in entry.lines.iter().enumerate() {
+                self.draw_text(
+                    layers,
+                    &nav_font,
+                    text_x,
+                    label_y + step * line as f32,
+                    text,
+                    text_color,
+                    entry.label_width,
+                )?;
+            }
+            if entry.link {
+                let side = self.ui_px(26.0);
+                self.draw_svg_icon(
+                    layers,
+                    SvgIcon::ChevronRight,
+                    row_x + row_width - side - self.ui_px(12.0),
+                    row_y + (row_height - side) / 2.0,
+                    side,
+                    palette.muted_text,
+                )?;
+            }
         }
 
-        self.paint_sidebar_top_mask(layers, list_area)?;
+        // Paint one moving surface above the rules and hover fills on
+        // layer 0, underneath the fixed icons and labels on layers 1–2.
+        // When the selection scrolls out, drop its track so returning to
+        // the viewport cannot replay a slide from an invisible row.
+        if let Some(row) = selected_row.filter(|row| {
+            let y = origin + row.offset;
+            y < list_bottom && y + row.height > list_top
+        }) {
+            let (offset, height) =
+                self.ui
+                    .motion
+                    .navigation(row.section, row.offset, row.height, rows_end);
+            let y = origin + offset;
+            if y < list_bottom && y + height > list_top {
+                if y < list_top {
+                    mask_height = mask_height.max(height);
+                }
+                self.paint_active_row_shadow(layers, row_x, y, row_width, height, row_radius)?;
+                self.draw_rounded_frame(
+                    layers,
+                    0,
+                    row_x,
+                    y,
+                    row_width,
+                    height,
+                    palette.nav_selected_bg,
+                    palette.nav_selected_border,
+                    row_radius,
+                )?;
+            }
+        }
+        self.paint_sidebar_top_mask(layers, list_area, mask_height)?;
         let search_text = self.ui.search.text().to_string();
         self.paint_text_input(
             layers,
@@ -9663,6 +9740,7 @@ impl SettingsWindow {
         &self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         list_area: window::RectF,
+        mask_height: f32,
     ) -> anyhow::Result<()> {
         if list_area.size.width <= 0.0 || list_area.size.height <= 0.0 {
             return Ok(());
@@ -9677,7 +9755,7 @@ impl SettingsWindow {
         // band to the tallest element is the rule from
         // `right_sidebar::sidebar_row_element_visible`; a shorter band silently
         // goes back to withholding rows near the edge instead of sliding them.
-        let gap_top = list_area.origin.y - self.nav_row_height();
+        let gap_top = list_area.origin.y - mask_height;
         let gap_height = list_area.origin.y - gap_top;
         if gap_height > 0.0 {
             self.draw_rect(
@@ -9717,10 +9795,11 @@ impl SettingsWindow {
     }
 
     fn paint_content(&mut self, layers: &mut TripleLayerQuadAllocator<'_>) -> anyhow::Result<()> {
-        self.ui.dropdown_anchors.clear();
+        self.ui.menu.begin_frame();
+        self.ui.help.begin_frame();
         // One line outside a card; a card says how many inside it.
         self.ui.row_description_lines = 1;
-        if self.selected != SettingsSection::Terminal {
+        if self.selected != SettingsSection::Terminal && !self.ui.row_search.active() {
             if !self.ui.preview_fonts.is_empty() {
                 self.ui.preview_fonts.clear();
                 // Their glyphs stay in the atlas, which cannot free them
@@ -9751,46 +9830,57 @@ impl SettingsWindow {
             SettingsAction::ContentScrollArea,
         );
 
-        let scroll = self.ui.content_scroll.offset;
-        let selected_label = self.selected.label();
-        if self.selected != SettingsSection::Import {
-            self.draw_text(
-                layers,
-                &title_font,
-                x,
-                self.ui_px(CONTENT_TITLE_Y) - scroll,
-                &selected_label,
-                palette.title,
-                max_width,
-            )?;
-        }
-
-        match self.selected {
-            SettingsSection::Appearance => self.paint_appearance(layers, x, max_width)?,
-            SettingsSection::TabIcons => self.paint_tab_icons(layers, x, max_width)?,
-            SettingsSection::Import => self.paint_import(layers, x, max_width)?,
-            SettingsSection::General => self.paint_general(layers, x, max_width)?,
-            SettingsSection::Terminal => self.paint_terminal(layers, x, max_width)?,
-            SettingsSection::Workspaces => self.paint_workspaces(layers, x, max_width)?,
-            SettingsSection::Agents => self.paint_agents(layers, x, max_width)?,
-            SettingsSection::Web => self.paint_web(layers, x, max_width)?,
-            SettingsSection::ShareSync => self.paint_share_sync(layers, x, max_width)?,
-            SettingsSection::Privacy => self.paint_privacy(layers, x, max_width)?,
-            SettingsSection::Accessibility => self.paint_accessibility(layers, x, max_width)?,
-            // Never selected: picking it opens Remote Hosts instead.
-            SettingsSection::Tailscale => {}
-            SettingsSection::Archived => self.paint_archived(layers, x, max_width)?,
-            SettingsSection::Keymap => self.paint_keymap(layers, x, max_width)?,
-            SettingsSection::CommandPalette => {
-                self.paint_command_palette_section(layers, x, max_width)?
+        let content_widgets = self.ui_context.len();
+        if self.ui.row_search.active() {
+            self.paint_search_results(layers, x, max_width, content_area)?;
+        } else {
+            if self.selected != SettingsSection::Import {
+                self.draw_text(
+                    layers,
+                    &title_font,
+                    x,
+                    self.ui_px(CONTENT_TITLE_Y) - self.ui.content_scroll.offset,
+                    &self.selected.label(),
+                    palette.title,
+                    max_width,
+                )?;
             }
-            SettingsSection::Developer => self.paint_developer(layers, x, max_width)?,
-            SettingsSection::UiKit => self.paint_ui_kit(layers, x, max_width)?,
-            SettingsSection::Memory => self.paint_memory_diagnostics(layers, x, max_width)?,
-            SettingsSection::Sidebar => self.paint_sidebar_settings(layers, x, max_width)?,
-            SettingsSection::Backup => self.paint_backup(layers, x, max_width)?,
-            SettingsSection::Update => self.paint_update(layers, x, max_width)?,
-            SettingsSection::About => self.paint_about(layers, x, max_width)?,
+            match self.selected {
+                SettingsSection::General
+                | SettingsSection::Appearance
+                | SettingsSection::Terminal
+                | SettingsSection::Workspaces
+                | SettingsSection::Accessibility
+                | SettingsSection::CommandPalette
+                | SettingsSection::Developer => {
+                    self.paint_preferences_page(layers, x, max_width)?
+                }
+                SettingsSection::TabIcons => self.paint_tab_icons(layers, x, max_width)?,
+                SettingsSection::Import => self.paint_import(layers, x, max_width)?,
+                SettingsSection::Agents => self.paint_agents(layers, x, max_width)?,
+                SettingsSection::Web => self.paint_web(layers, x, max_width)?,
+                SettingsSection::ShareSync => self.paint_share_sync(layers, x, max_width)?,
+                SettingsSection::Privacy => self.paint_privacy(layers, x, max_width)?,
+                // Never selected: picking it opens Remote Hosts instead.
+                SettingsSection::Tailscale => {}
+                SettingsSection::Archived => self.paint_archived(layers, x, max_width)?,
+                SettingsSection::Keymap => self.paint_keymap(layers, x, max_width)?,
+                SettingsSection::UiKit => self.paint_ui_kit(layers, x, max_width)?,
+                SettingsSection::Memory => self.paint_memory_diagnostics(layers, x, max_width)?,
+                SettingsSection::Sidebar => self.paint_sidebar_settings(layers, x, max_width)?,
+                SettingsSection::Backup => self.paint_backup(layers, x, max_width)?,
+                SettingsSection::Update => self.paint_update(layers, x, max_width)?,
+                SettingsSection::About => self.paint_about(layers, x, max_width)?,
+            }
+        }
+        // Row heights depend on wrapping and on expanded controls. Resolve
+        // jumps only once the new scroll extent is known.
+        if let Some(Reveal::Scroll(position)) = self.ui.reveal.take() {
+            let delta = position - self.ui.content_scroll.offset;
+            self.ui.content_scroll.scroll_by(delta);
+            if let Some(window) = &self.window {
+                window.invalidate();
+            }
         }
         self.paint_scrollbar(
             layers,
@@ -9798,85 +9888,12 @@ impl SettingsWindow {
             self.ui.content_scroll,
             self.content_scrollbar_visible(),
         )?;
+        // A row behind the opaque title bar must not intercept a window drag.
+        // A floating menu may extend over the sidebar and owns its full bounds.
+        self.ui_context.clip_since(content_widgets, content_area);
         self.paint_open_dropdown_overlay(layers)?;
         self.paint_hint_overlay(layers, x, max_width)?;
 
-        Ok(())
-    }
-
-    /// The bubble for the ⓘ under the pointer, painted after everything
-    /// else so it sits on top; nothing when no ⓘ is hovered.
-    /// The ⓘ's text, set as the main window's hover tags are
-    /// (`termwindow::render::hover`): regular weight, as wide as the text
-    /// needs up to a limit, in the menu card's colours with a hairline and
-    /// the soft shadow.
-    fn paint_hint_overlay(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        content_x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let Some((key, icon_x, icon_y, icon_size)) = self.ui.hint.take() else {
-            return Ok(());
-        };
-        let card = self.floating_card_palette();
-        let font = self.fonts.command_palette_font_with_size_and_weight(
-            crate::native_settings::settings_font_size(&self.native_settings),
-            400,
-        )?;
-        let text = crate::i18n::tr(key);
-        let (pad_x, pad_y) = (self.ui_px(18.0), self.ui_px(10.0));
-        let widest = self.ui_px(560.0).min(max_width);
-        let lines = self.wrap_settings_text(&font, &text, widest - pad_x * 2.0);
-        let text_width = lines
-            .iter()
-            .map(|line| self.measure_text_width(&font, line))
-            .fold(0.0f32, f32::max);
-        let bubble_width = (text_width.ceil() + pad_x * 2.0).min(widest);
-        let line_height = self.metrics.cell_size.height as f32;
-        let spacing = self.ui_px(2.0);
-        let count = lines.len().max(1) as f32;
-        let height = pad_y * 2.0 + line_height * count + spacing * (count - 1.0);
-        // Left-aligned with the icon and above it; below when the top of
-        // the content is too close.
-        let bubble_x = (icon_x - pad_x)
-            .min(content_x + max_width - bubble_width)
-            .max(content_x);
-        let gap = self.ui_px(8.0);
-        let bubble_y = if icon_y - gap - height >= self.ui_px(8.0) {
-            icon_y - gap - height
-        } else {
-            icon_y + icon_size + gap
-        };
-        let ctx = crate::ui::draw::DrawContext::new(
-            self.render_state
-                .as_ref()
-                .context("settings render state")?,
-            self.dimensions,
-            &self.metrics,
-        );
-        let shadow = if card.is_dark() { 0.58 } else { 0.43 };
-        ctx.draw_elevated_surface(
-            layers,
-            2,
-            euclid::rect(bubble_x, bubble_y, bubble_width, height),
-            card.control_bg,
-            card.control_border,
-            LinearRgba::with_components(0.0, 0.0, 0.0, shadow),
-            self.ui_px(16.0),
-        )?;
-        for (index, line) in lines.iter().enumerate() {
-            self.draw_text_on_layer(
-                layers,
-                2,
-                &font,
-                bubble_x + pad_x,
-                bubble_y + pad_y + (line_height + spacing) * index as f32,
-                line,
-                card.text,
-                bubble_width - pad_x * 2.0,
-            )?;
-        }
         Ok(())
     }
 
@@ -10004,627 +10021,6 @@ impl SettingsWindow {
         Ok((x + indent, (width - indent).max(0.0)))
     }
 
-    fn paint_general(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-        let (card_y, _) = self.settings_card_geometry(section_y, 0);
-
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Globe,
-                TileColor::Blue,
-            )?;
-            rows.add(this.paint_language_row(layers, tx, rows.y, tw, rows.rule())?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Cpu,
-                TileColor::Teal,
-            )?;
-            rows.add(this.paint_main_renderer_row(layers, tx, rows.y, tw, rows.rule())?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::AppWindow,
-                TileColor::Orange,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-restore-window-frame"),
-                &crate::i18n::tr("settings-restore-window-frame-description"),
-                this.native_settings.window.restore_main_window_frame,
-                SettingsAction::ToggleMainWindowFrameRestore,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })?;
-
-        // The files the settings come from.
-        let source = Self::config_source_summary();
-        let config_source_kind = if config::configuration_file().is_some() {
-            crate::i18n::tr("common-file")
-        } else {
-            crate::i18n::tr("common-defaults")
-        };
-        let native_path = Self::native_settings_path();
-        let native_status = if native_path.exists() {
-            home_relative(&native_path)
-        } else {
-            let mut args = FluentArgs::new();
-            args.set("path", home_relative(&native_path));
-            crate::i18n::tr_args("settings-native-settings-default", &args)
-        };
-        let native_version = format!("v{}", self.native_settings.version);
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-general-heading"),
-        )?;
-        let mut bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::FileCode,
-                TileColor::Gray,
-            )?;
-            rows.add(this.paint_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-config-source"),
-                &source,
-                &config_source_kind,
-                rows.rule(),
-            )?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::FileCog,
-                TileColor::Gray,
-            )?;
-            rows.add(this.paint_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-native-settings"),
-                &native_status,
-                &native_version,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })?;
-
-        // Where the platform can keep local sessions in a server.
-        if crate::local_sessions::supported() {
-            let server_running = crate::local_sessions::server_running(&config::configuration());
-            let card_y = self.paint_card_heading(
-                layers,
-                x,
-                bottom,
-                max_width,
-                &crate::i18n::tr("settings-general-session-heading"),
-            )?;
-            // The bands carry their own air, so the card adds little.
-            let layout = CardLayout {
-                top: self.ui_px(12.0),
-                bottom: self.ui_px(12.0),
-                ..self.card_layout()
-            };
-            bottom =
-                self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
-                    let band = this.compact_row_step();
-                    let y = top;
-                    let (tx, tw) = this.paint_band_tile(
-                        layers,
-                        row_x,
-                        y,
-                        band,
-                        row_width,
-                        SvgIcon::Server,
-                        TileColor::Slate,
-                    )?;
-                    this.paint_toggle_setting_row_with_hint(
-                        layers,
-                        tx,
-                        y,
-                        tw,
-                        band,
-                        &crate::i18n::tr("settings-local-sessions-via-mux"),
-                        "settings-local-sessions-via-mux-description",
-                        this.native_settings.workspaces.local_sessions_via_mux,
-                        SettingsAction::ToggleLocalSessionsViaMux,
-                    )?;
-                    let mut end = y + band;
-                    let (tx, tw) = this.paint_band_tile(
-                        layers,
-                        row_x,
-                        end,
-                        band,
-                        row_width,
-                        SvgIcon::ArchiveRestore,
-                        TileColor::Slate,
-                    )?;
-                    this.paint_separator(layers, tx, end, tw)?;
-                    this.paint_toggle_setting_row_with_hint(
-                        layers,
-                        tx,
-                        end,
-                        tw,
-                        band,
-                        &crate::i18n::tr("settings-restore-pane-output"),
-                        "settings-restore-pane-output-description",
-                        this.ui.restore_pane_output,
-                        SettingsAction::ToggleRestorePaneOutput,
-                    )?;
-                    end += band;
-                    // Resuming programs is for where it can be done.
-                    if mux::program_resume::supported() {
-                        let (tx, tw) = this.paint_band_tile(
-                            layers,
-                            row_x,
-                            end,
-                            band,
-                            row_width,
-                            SvgIcon::RotateCcw,
-                            TileColor::Slate,
-                        )?;
-                        this.paint_separator(layers, tx, end, tw)?;
-                        this.paint_toggle_setting_row_with_hint(
-                            layers,
-                            tx,
-                            end,
-                            tw,
-                            band,
-                            &crate::i18n::tr("settings-resume-programs"),
-                            "settings-resume-programs-description",
-                            this.ui.resume_programs,
-                            SettingsAction::ToggleResumePrograms,
-                        )?;
-                        end += band;
-                    }
-                    if server_running {
-                        let button = crate::i18n::tr(if this.ui.confirm_stop_server {
-                            "settings-stop-session-server-confirm"
-                        } else {
-                            "settings-stop-session-server-now"
-                        });
-                        let (tx, tw) = this.paint_band_tile(
-                            layers,
-                            row_x,
-                            end,
-                            band,
-                            row_width,
-                            SvgIcon::CircleStop,
-                            TileColor::Slate,
-                        )?;
-                        this.paint_button_setting_row_with_hint(
-                            layers,
-                            tx,
-                            end,
-                            tw,
-                            band,
-                            &crate::i18n::tr("settings-stop-session-server"),
-                            "settings-stop-session-server-description",
-                            &button,
-                            SettingsAction::StopSessionServer,
-                            true,
-                        )?;
-                        end += band;
-                    }
-                    Ok(end)
-                })?;
-        }
-
-
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-general-app-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::RotateCw,
-                TileColor::Green,
-            )?;
-            rows.add(this.paint_restart_row(layers, tx, rows.y, tw, rows.rule())?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Power,
-                TileColor::Red,
-            )?;
-            rows.add(this.paint_action_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-quit"),
-                &crate::i18n::tr("settings-quit-description"),
-                &crate::i18n::tr("settings-quit-app"),
-                SettingsAction::QuitApplication,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })?;
-
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
-        Ok(())
-    }
-
-    fn paint_appearance(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-appearance-theme-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-        let (card_y, _) = self.settings_card_geometry(section_y, 0);
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let end = this.paint_appearance_choices(layers, row_x, rows.y, row_width)?;
-            rows.add(end - (rows.y + rows.visual));
-            // What glass is made of: shown while it is picked, and while
-            // the slider is held, which can take it to opaque.
-            let dragging = matches!(this.ui.drag, Some(SettingsDrag::WindowOpacity));
-            if this.window_is_glass() || dragging {
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Contrast,
-                    TileColor::Blue,
-                )?;
-                rows.add(this.paint_window_opacity_row(layers, tx, rows.y, tw, rows.rule())?);
-                if cfg!(target_os = "macos") {
-                    let (tx, tw) = this.paint_row_tile(
-                        layers,
-                        row_x,
-                        rows.y,
-                        row_width,
-                        SvgIcon::Contrast,
-                        TileColor::Indigo,
-                    )?;
-                    let current =
-                        localized_mac_glass_label(this.native_settings.appearance.mac_glass);
-                    rows.add(this.paint_choice_dropdown_row(
-                        layers,
-                        tx,
-                        rows.y,
-                        tw,
-                        rows.rule(),
-                        SettingsDropdown::MacGlass,
-                        SettingsAction::ToggleMacGlassMenu,
-                        "settings-mac-glass",
-                        current,
-                    )?);
-                }
-                // How dark each area is, for the appearance in force: the
-                // one the window shows. The other keeps its own, set while
-                // it is the one in force.
-                let light = !this.palette().is_dark;
-                let appearance = this.native_settings.appearance.clone();
-                for sidebar in [true, false] {
-                    let (tx, tw) = this.paint_row_tile(
-                        layers,
-                        row_x,
-                        rows.y,
-                        row_width,
-                        if sidebar {
-                            SvgIcon::PanelLeft
-                        } else {
-                            SvgIcon::SquareTerminal
-                        },
-                        TileColor::Teal,
-                    )?;
-                    let current = if sidebar {
-                        appearance.sidebar_shade_in(light)
-                    } else {
-                        appearance.terminal_shade_in(light)
-                    };
-                    let options: Vec<(String, SettingsAction)> =
-                        crate::native_settings::NativeShade::ALL
-                            .iter()
-                            .map(|shade| {
-                                (
-                                    localized_shade_label(*shade),
-                                    if sidebar {
-                                        SettingsAction::SetSidebarShade(*shade, light)
-                                    } else {
-                                        SettingsAction::SetTerminalShade(*shade, light)
-                                    },
-                                )
-                            })
-                            .collect();
-                    let selected = crate::native_settings::NativeShade::ALL
-                        .iter()
-                        .position(|shade| *shade == current)
-                        .unwrap_or(0);
-                    let description = crate::i18n::tr(match (sidebar, light) {
-                        (true, true) => "settings-sidebar-shade-description-light",
-                        (true, false) => "settings-sidebar-shade-description-dark",
-                        (false, true) => "settings-terminal-shade-description-light",
-                        (false, false) => "settings-terminal-shade-description-dark",
-                    });
-                    rows.add(this.paint_segmented_setting_row(
-                        layers,
-                        tx,
-                        rows.y,
-                        tw,
-                        &crate::i18n::tr(if sidebar {
-                            "settings-sidebar-shade"
-                        } else {
-                            "settings-terminal-shade"
-                        }),
-                        &description,
-                        &options,
-                        selected,
-                        rows.rule(),
-                    )?);
-                }
-            }
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Palette,
-                TileColor::Purple,
-            )?;
-            rows.add(this.paint_color_scheme_row(layers, tx, rows.y, tw, rows.rule())?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::AppWindow,
-                TileColor::Pink,
-            )?;
-            rows.add(this.paint_app_icon_choice_row(layers, tx, rows.y, tw, rows.rule())?);
-            Ok(rows.bottom)
-        })?;
-
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-typography-heading"),
-        )?;
-        // Its rows are bands, which carry their own air below.
-        let layout = CardLayout {
-            bottom: self.ui_px(12.0),
-            ..self.card_layout()
-        };
-        let bottom =
-            self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
-                this.paint_typography_rows(layers, row_x, top, row_width)
-            })?;
-
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-appearance-window-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            {
-                use crate::native_settings::NativeWindowTabs;
-                let options: Vec<(String, SettingsAction)> = NativeWindowTabs::ALL
-                    .iter()
-                    .map(|mode| {
-                        (
-                            localized_window_tabs_label(*mode),
-                            SettingsAction::SetWindowTabs(*mode),
-                        )
-                    })
-                    .collect();
-                let selected = NativeWindowTabs::ALL
-                    .iter()
-                    .position(|mode| *mode == this.native_settings.appearance.window_tabs)
-                    .unwrap_or(0);
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::AppWindow,
-                    TileColor::Blue,
-                )?;
-                rows.add(this.paint_segmented_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-window-tabs"),
-                    &crate::i18n::tr("settings-window-tabs-description"),
-                    &options,
-                    selected,
-                    rows.rule(),
-                )?);
-            }
-            Ok(rows.bottom)
-        })?;
-
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-appearance-sidebar-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Layers,
-                TileColor::Orange,
-            )?;
-            rows.add(this.paint_thread_choice_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                rows.rule(),
-                ThreadChoice::Icons,
-            )?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Grid2x2,
-                TileColor::Green,
-            )?;
-            rows.add(this.paint_thread_choice_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                rows.rule(),
-                ThreadChoice::SidebarStatus,
-            )?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Bot,
-                TileColor::Blue,
-            )?;
-            rows.add(this.paint_thread_choice_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                rows.rule(),
-                ThreadChoice::AgentStatus,
-            )?);
-            Ok(rows.bottom)
-        })?;
-
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-appearance-servers-heading"),
-        )?;
-        // Three lines: where servers go takes a sentence more than most.
-        let layout = CardLayout {
-            description_lines: 3,
-            ..self.card_layout()
-        };
-        let bottom =
-            self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
-                use crate::native_settings::NativeServerPlacement;
-                let mut rows = RowCursor::new(top, this);
-                let options: Vec<(String, SettingsAction)> = NativeServerPlacement::ALL
-                    .iter()
-                    .map(|placement| {
-                        (
-                            localized_server_placement_label(*placement),
-                            SettingsAction::SetServerPlacement(*placement),
-                        )
-                    })
-                    .collect();
-                let selected = NativeServerPlacement::ALL
-                    .iter()
-                    .position(|placement| {
-                        *placement == this.native_settings.appearance.server_placement
-                    })
-                    .unwrap_or(0);
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Server,
-                    TileColor::Teal,
-                )?;
-                rows.add(this.paint_segmented_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-server-placement"),
-                    &crate::i18n::tr("settings-server-placement-description"),
-                    &options,
-                    selected,
-                    rows.rule(),
-                )?);
-                Ok(rows.bottom)
-            })?;
-
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
-        Ok(())
-    }
-
     /// The terminal's colours as they are under theme `mode` -- the one in
     /// force, or one a thumbnail shows -- kept until what they depend on
     /// changes.
@@ -10707,149 +10103,7 @@ impl SettingsWindow {
         previews
     }
 
-    /// The theme modes as pictures of a window in each, side by side: what a
-    /// mode looks like says more than its name. Each is drawn from the
-    /// colours that mode really resolves to. Returns where the block ends.
-    /// The colour modes and what the window is made of: two groups of
-    /// tiles, side by side with a rule between them, or -- where that would
-    /// make the tiles too small -- one under the other. Returns where they
-    /// end.
-    fn paint_appearance_choices(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-    ) -> anyhow::Result<f32> {
-        let Some(tiles) = self.appearance_tiles(width) else {
-            return Ok(y);
-        };
-        let x = x.round();
-        let y = y.round();
-        let modes_end = self.paint_theme_choices(layers, &tiles, x, y)?;
-        let modes_width = tiles.group_width(NativeThemeMode::ALL.len());
-        let (materials_x, materials_y) = if tiles.side_by_side {
-            (x + modes_width + tiles.group_gap, y)
-        } else {
-            (x, (modes_end + self.ui_px(24.0)).round())
-        };
-        let materials_end = self.paint_window_materials(
-            layers,
-            &tiles,
-            materials_x,
-            materials_y,
-            (x + width - materials_x).max(0.0),
-        )?;
-        if tiles.side_by_side {
-            let palette = self.palette();
-            let rule = self.ui_px(2.0).max(1.0).round();
-            self.draw_rect(
-                layers,
-                0,
-                (x + modes_width + (tiles.group_gap - rule) / 2.0).round(),
-                y + self.ui_px(6.0),
-                rule,
-                (modes_end.max(materials_end) - y - self.ui_px(12.0)).max(0.0),
-                palette.separator,
-            )?;
-        }
-        Ok(modes_end.max(materials_end) + self.ui_px(10.0))
-    }
-
-    /// The colour modes, under their caption at `x`, `y`: each a window,
-    /// solid, on the picture. Returns where they end.
-    fn paint_theme_choices(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        tiles: &AppearanceTiles,
-        x: f32,
-        y: f32,
-    ) -> anyhow::Result<f32> {
-        let y = self.paint_tile_caption(
-            layers,
-            x,
-            y,
-            tiles.group_width(NativeThemeMode::ALL.len()),
-            &crate::i18n::tr("settings-appearance-color-mode"),
-        )?;
-        let chosen = self.native_settings.appearance.theme_mode;
-        let ThemePreviews {
-            light,
-            dark,
-            follow,
-            follow_ink,
-        } = self.theme_previews();
-        let plain = crate::termwindow::ui::icons::PreviewGlass::None;
-
-        let mut end = y + tiles.height;
-        for (index, mode) in NativeThemeMode::ALL.iter().copied().enumerate() {
-            let tile_x = tiles.tile_x(x, index);
-            let action = SettingsAction::SetThemeMode(mode);
-            self.paint_appearance_tile_ground(
-                layers,
-                tiles,
-                tile_x,
-                y,
-                chosen == mode,
-                action,
-                true,
-                plain,
-                false,
-            )?;
-            let window = tiles.window(tile_x, y);
-            match mode {
-                // Half of each, split down the middle.
-                NativeThemeMode::System => {
-                    let middle = (window.0 + window.2 / 2.0).round();
-                    for (colors, left, right) in [
-                        (&light, window.0 - 1.0, middle),
-                        (&dark, middle, window.0 + window.2 + 1.0),
-                    ] {
-                        let mut half = HeapQuadAllocator::default();
-                        self.paint_mini_window(
-                            &mut TripleLayerQuadAllocator::Heap(&mut half),
-                            window,
-                            colors,
-                            None,
-                            false,
-                        )?;
-                        let clip = crate::quad::QuadClipRect::from_top_left_pixels(
-                            left,
-                            y - 1.0,
-                            right,
-                            y + tiles.height + 1.0,
-                            &self.dimensions,
-                        );
-                        half.apply_to_clipped(layers, clip, 1.0)?;
-                    }
-                }
-                NativeThemeMode::Light => {
-                    self.paint_mini_window(layers, window, &light, None, false)?
-                }
-                NativeThemeMode::Dark => {
-                    self.paint_mini_window(layers, window, &dark, None, false)?
-                }
-                NativeThemeMode::FollowTerminal => {
-                    self.paint_mini_window(layers, window, &follow, Some(follow_ink), false)?
-                }
-            }
-            let label = localized_theme_mode_label(mode);
-            let bottom = self.paint_appearance_tile_label(
-                layers,
-                tiles,
-                tile_x,
-                y,
-                &label,
-                chosen == mode,
-                true,
-            )?;
-            end = end.max(bottom);
-            self.push_appearance_tile(tiles, tile_x, y, bottom, action);
-        }
-        Ok(end)
-    }
-
-    /// The material a see-through window has here, to show it in its tile:
+    /// The sample next to the see-through option uses the active material:
     /// on macOS the one picked; Windows lays acrylic behind, which is
     /// frosted; a Linux desktop at most blurs.
     fn see_through_preview(&self) -> crate::termwindow::ui::icons::PreviewGlass {
@@ -10867,792 +10121,6 @@ impl SettingsWindow {
         } else {
             PreviewGlass::Blur
         }
-    }
-
-    /// What the window is made of: solid or see-through, each this window
-    /// in this interface over the picture, the see-through one in the
-    /// material it has here (`see_through_preview`). Where the window cannot
-    /// be see-through, that one is greyed out and a note under the two says
-    /// why, in `width`. Returns where they end.
-    fn paint_window_materials(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        tiles: &AppearanceTiles,
-        x: f32,
-        y: f32,
-        width: f32,
-    ) -> anyhow::Result<f32> {
-        let materials = [WindowMaterial::Opaque, WindowMaterial::SeeThrough];
-        use crate::termwindow::ui::icons::PreviewGlass;
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let y = self.paint_tile_caption(
-            layers,
-            x,
-            y,
-            width,
-            &crate::i18n::tr("settings-window-material"),
-        )?;
-        let supported = crate::native_settings::window_opacity_supported();
-        let chosen = self.window_material();
-        let colors = self.chrome_palette;
-        let dark = palette.is_dark;
-        let ground = self.appearance_tile_surround();
-        let mut end = y + tiles.height;
-        for (index, material) in materials.iter().copied().enumerate() {
-            let tile_x = tiles.tile_x(x, index);
-            let action = SettingsAction::SetWindowMaterial(material);
-            let enabled = supported || material == WindowMaterial::Opaque;
-            let (glass, label) = match material {
-                WindowMaterial::Opaque => (
-                    PreviewGlass::None,
-                    crate::i18n::tr("settings-window-material-opaque"),
-                ),
-                // On macOS named after the material picked under it (frosted
-                // unless another is); elsewhere there is only the one.
-                WindowMaterial::SeeThrough => (
-                    self.see_through_preview(),
-                    if cfg!(target_os = "macos") {
-                        localized_mac_glass_label(self.native_settings.appearance.mac_glass)
-                    } else {
-                        crate::i18n::tr("settings-window-material-see-through")
-                    },
-                ),
-            };
-            self.paint_appearance_tile_ground(
-                layers,
-                tiles,
-                tile_x,
-                y,
-                material == chosen,
-                action,
-                enabled,
-                glass,
-                dark,
-            )?;
-            self.paint_mini_window(
-                layers,
-                tiles.window(tile_x, y),
-                &colors,
-                None,
-                glass != PreviewGlass::None,
-            )?;
-            if !enabled {
-                // Greyed out: what is round the tile laid over it.
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    tile_x,
-                    y,
-                    tiles.width,
-                    tiles.height,
-                    ground.mul_alpha(0.6),
-                    tiles.radius,
-                )?;
-            }
-            let bottom = self.paint_appearance_tile_label(
-                layers,
-                tiles,
-                tile_x,
-                y,
-                &label,
-                material == chosen,
-                enabled,
-            )?;
-            end = end.max(bottom);
-            if enabled {
-                self.push_appearance_tile(tiles, tile_x, y, bottom, action);
-            }
-        }
-        if !supported {
-            let note_y = end + self.ui_px(10.0);
-            let lines = self.capped_lines(
-                &body_font,
-                &crate::i18n::tr("settings-window-material-unsupported"),
-                width,
-                3,
-            );
-            let line_step = self.description_line_step();
-            for (index, line) in lines.iter().enumerate() {
-                self.draw_text(
-                    layers,
-                    &body_font,
-                    x,
-                    note_y + line_step * index as f32,
-                    line,
-                    palette.muted_text,
-                    width,
-                )?;
-            }
-            end = note_y
-                + line_step * lines.len().saturating_sub(1) as f32
-                + self.metrics.cell_size.height as f32;
-        }
-        Ok(end)
-    }
-
-    /// How the appearance tiles sit in `width`: all six in one row where
-    /// each can be at least `APPEARANCE_TILE_LEAST` wide, else the colour
-    /// modes across and the two materials under them.
-    fn appearance_tiles(&self, width: f32) -> Option<AppearanceTiles> {
-        let gap = self.ui_px(24.0).round();
-        let group_gap = self.ui_px(56.0).round();
-        let most = self.ui_px(APPEARANCE_TILE_MOST);
-        let modes = NativeThemeMode::ALL.len() as f32;
-        // Four colour modes and two materials: four gaps inside the groups.
-        let in_row = ((width - gap * modes - group_gap) / (modes + 2.0)).floor();
-        let (tile_width, side_by_side) = if in_row >= self.ui_px(APPEARANCE_TILE_LEAST) {
-            (in_row.min(most), true)
-        } else {
-            (
-                ((width - gap * (modes - 1.0)) / modes).min(most).floor(),
-                false,
-            )
-        };
-        if tile_width <= 0.0 {
-            return None;
-        }
-        let shape = crate::termwindow::ui::icons::SETTINGS_TILE;
-        let height = (tile_width * shape.1 / shape.0).round();
-        Some(AppearanceTiles {
-            width: tile_width,
-            height,
-            gap,
-            group_gap,
-            side_by_side,
-            radius: (height * APPEARANCE_TILE_CORNER / shape.1).round(),
-            ring: self.ui_px(4.0).max(2.0).round(),
-            ring_gap: self.ui_px(4.0).max(2.0).round(),
-            label_gap: self.ui_px(14.0),
-        })
-    }
-
-    /// A group of tiles' caption; returns where the tiles start.
-    fn paint_tile_caption(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        caption: &str,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            caption,
-            palette.secondary_text,
-            width,
-        )?;
-        Ok((y + self.metrics.cell_size.height as f32 + self.ui_px(18.0)).round())
-    }
-
-    /// What is round the tiles, opaque: the card over the page. The gap
-    /// between a tile and its ring is filled with it.
-    fn appearance_tile_surround(&self) -> LinearRgba {
-        let palette = self.palette();
-        opaque(crate::termwindow::ui::sidebar::over(
-            palette.card_bg,
-            palette.window_bg,
-        ))
-    }
-
-    /// A tile's ring, when it is the one chosen or under the pointer, kept
-    /// off it by a gap, and the desktop its window stands on, `glass` in the
-    /// window's part in the light interface's tint or, `dark`, the dark
-    /// one's.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_appearance_tile_ground(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        tiles: &AppearanceTiles,
-        x: f32,
-        y: f32,
-        selected: bool,
-        action: SettingsAction,
-        enabled: bool,
-        glass: crate::termwindow::ui::icons::PreviewGlass,
-        dark: bool,
-    ) -> anyhow::Result<()> {
-        let accent = self.chrome_palette.accent;
-        let hovered = enabled
-            && (self.ui.interaction.hovered == Some(action)
-                || self.ui.interaction.pressed == Some(action));
-        if selected || hovered {
-            let outset = tiles.ring + tiles.ring_gap;
-            self.draw_rounded_rect(
-                layers,
-                0,
-                x - outset,
-                y - outset,
-                tiles.width + outset * 2.0,
-                tiles.height + outset * 2.0,
-                if selected {
-                    accent
-                } else {
-                    accent.mul_alpha(0.4)
-                },
-                tiles.radius + outset,
-            )?;
-            self.draw_rounded_rect(
-                layers,
-                0,
-                x - tiles.ring_gap,
-                y - tiles.ring_gap,
-                tiles.width + tiles.ring_gap * 2.0,
-                tiles.height + tiles.ring_gap * 2.0,
-                self.appearance_tile_surround(),
-                tiles.radius + tiles.ring_gap,
-            )?;
-        }
-        let render_state = self
-            .render_state
-            .as_ref()
-            .context("settings render state")?;
-        let desktop = render_state
-            .glyph_cache
-            .borrow_mut()
-            .cached_settings_backdrop(
-                tiles.width as usize,
-                tiles.height as usize,
-                tiles.radius as usize,
-                glass,
-                dark,
-            )?
-            .texture_coords();
-        self.draw_picture_rect(layers, 0, desktop, x, y, tiles.width, tiles.height)
-    }
-
-    /// A tile's name under it, in up to two lines; returns where it ends.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_appearance_tile_label(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        tiles: &AppearanceTiles,
-        x: f32,
-        y: f32,
-        label: &str,
-        selected: bool,
-        enabled: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let font = Rc::clone(if selected {
-            &self.ui_font
-        } else {
-            &self.body_font
-        });
-        let label_y = y + tiles.height + tiles.ring + tiles.ring_gap + tiles.label_gap;
-        let room = tiles.width + tiles.gap * 0.75;
-        let line_step = self.description_line_step();
-        let lines = self.capped_lines(&font, label, room, 2);
-        let color = if !enabled {
-            palette.muted_text
-        } else if selected {
-            palette.text
-        } else {
-            palette.secondary_text
-        };
-        for (index, line) in lines.iter().enumerate() {
-            let line_width = self.measure_text_width(&font, line).min(room);
-            self.draw_text(
-                layers,
-                &font,
-                x + (tiles.width - line_width) / 2.0,
-                label_y + line_step * index as f32,
-                line,
-                color,
-                room,
-            )?;
-        }
-        Ok(label_y
-            + line_step * lines.len().saturating_sub(1) as f32
-            + self.metrics.cell_size.height as f32)
-    }
-
-    /// A tile, its ring and its name, as one thing to click.
-    fn push_appearance_tile(
-        &mut self,
-        tiles: &AppearanceTiles,
-        x: f32,
-        y: f32,
-        bottom: f32,
-        action: SettingsAction,
-    ) {
-        let outset = tiles.ring + tiles.ring_gap;
-        self.ui_context.push(
-            rect(
-                x - outset,
-                y - outset,
-                tiles.width + outset * 2.0,
-                bottom - y + outset,
-            ),
-            WidgetKind::Button,
-            action,
-        );
-    }
-
-    /// A ThinkTerm window drawn small in `colors`, kept plain: a sidebar of
-    /// three threads, the one on show brighter; and a terminal with a command
-    /// after its prompt, a line it printed, and the cursor. `ink` recolours
-    /// the command and what it printed. Solid, unless `glass`: then its
-    /// ground is the picture under it, where the material is drawn in, and
-    /// what is on it lets a little of that through. `window` is x, y,
-    /// width, height and corner radius.
-    fn paint_mini_window(
-        &self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        window: (f32, f32, f32, f32, f32),
-        colors: &crate::ui::UiPalette,
-        ink: Option<[LinearRgba; 2]>,
-        glass: bool,
-    ) -> anyhow::Result<()> {
-        let (x, y, width, height, radius) = window;
-        let sidebar = (width * 0.3).round();
-        let pad = (width * 0.05).round();
-        // In proportion to the window, however small the tile draws it.
-        let bar = (height * 0.05).max(self.ui_px(2.0)).round().max(1.0);
-        // Glass has its ground in the picture under it, as the material
-        // shows what is behind; a solid window is drawn whole.
-        if !glass {
-            self.paint_window_shape(
-                layers,
-                window,
-                sidebar,
-                opaque(colors.window_bg),
-                opaque(colors.workspace_sidebar_bg),
-            )?;
-        }
-        let accent = opaque(colors.accent);
-        // The bars are a few pixels high: drawn as capsules, their ends
-        // stay round.
-        let ctx = crate::ui::draw::DrawContext::new(
-            self.render_state.as_ref().unwrap(),
-            self.dimensions,
-            &self.metrics,
-        );
-        let [command_ink, output_ink] =
-            ink.unwrap_or([colors.text.mul_alpha(0.7), colors.muted_text.mul_alpha(0.6)]);
-
-        // The threads, the first on show a little brighter.
-        let row_height = (bar * 3.0).round();
-        let rows_y = y + (height * 0.16).round();
-        for (index, length) in [0.62, 0.48, 0.55].iter().copied().enumerate() {
-            let row_y = rows_y + (row_height * 1.1 * index as f32).round();
-            ctx.draw_capsule(
-                layers,
-                0,
-                x + pad * 1.1,
-                row_y + ((row_height - bar) / 2.0).round(),
-                ((sidebar - pad * 2.2) * length).max(bar),
-                bar,
-                if index == 0 {
-                    colors.text.mul_alpha(0.6)
-                } else {
-                    colors.muted_text.mul_alpha(0.55)
-                },
-            )?;
-        }
-
-        // A command after its prompt, a line it printed, and the cursor,
-        // in the middle of the terminal.
-        let content_x = x + sidebar + pad;
-        let content_width = width - sidebar - pad * 2.0;
-        let step = (bar * 2.8).round();
-        let lines_y = (y + (height - step * 2.0 - bar) / 2.0).round();
-        let prompt = (bar * 2.0).round();
-        let text_x = content_x + prompt + (pad * 0.3).round();
-        self.draw_svg_icon(
-            layers,
-            SvgIcon::ChevronRight,
-            content_x - (prompt * 0.2).round(),
-            lines_y + ((bar - prompt) / 2.0).round(),
-            prompt,
-            accent,
-        )?;
-        ctx.draw_capsule(
-            layers,
-            0,
-            text_x,
-            lines_y,
-            (content_width * 0.5).round(),
-            bar,
-            command_ink,
-        )?;
-        ctx.draw_capsule(
-            layers,
-            0,
-            content_x,
-            lines_y + step,
-            (content_width * 0.72).round(),
-            bar,
-            output_ink,
-        )?;
-        let cursor_y = lines_y + step * 2.0;
-        self.draw_rect(
-            layers,
-            0,
-            content_x,
-            cursor_y - (bar * 0.35).round(),
-            (bar * 1.1).round(),
-            (bar * 1.7).round(),
-            accent,
-        )?;
-
-        // A faint light edge: the window stands on the picture, where a
-        // dark one would otherwise run into it.
-        self.draw_rounded_frame(
-            layers,
-            0,
-            x,
-            y,
-            width,
-            height,
-            LinearRgba::TRANSPARENT,
-            LinearRgba::with_srgba(255, 255, 255, 46),
-            radius,
-        )
-    }
-
-    /// The terminal's colour scheme shown as what it paints -- its ground,
-    /// its text and eight of its colours -- beside its name. The whole face
-    /// is one button into the command palette's scheme list.
-    fn paint_color_scheme_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-        let name = self.effective_color_scheme_label(&configuration());
-        let terminal = self.terminal_colors(self.native_settings.appearance.theme_mode);
-
-        let control_height = self.ui_px(CONTROL_HEIGHT);
-        let control_y = y + self.ui_px(4.0);
-        let dot = self.ui_px(14.0).round();
-        let dot_gap = self.ui_px(6.0).round();
-        let inner_pad = self.ui_px(12.0);
-        let sample = "Aa";
-        let sample_width = self.measure_text_width(&ui_font, sample);
-        // Red to cyan, white, and bright black: black itself vanishes into
-        // most grounds.
-        let slots = [1, 2, 3, 4, 5, 6, 7, 8];
-        let swatch_width = inner_pad * 2.0
-            + dot * slots.len() as f32
-            + dot_gap * (slots.len() - 1) as f32
-            + self.ui_px(12.0)
-            + sample_width;
-        let lead = self.ui_px(8.0);
-        let name_gap = self.ui_px(16.0);
-        let chevron = self.ui_px(20.0);
-        let chevron_gap = self.ui_px(10.0);
-        let trail = self.ui_px(14.0);
-        let fixed = lead + swatch_width + name_gap + chevron_gap + chevron + trail;
-        let name_room = (width * 0.62 - fixed).max(self.ui_px(60.0));
-        let name_width = self.measure_text_width(&ui_font, &name).min(name_room);
-        let control_width = fixed + name_width;
-        let control_x = x + width - control_width;
-
-        let action = SettingsAction::OpenColorSchemePicker;
-        self.ui_context.push(
-            rect(control_x, control_y, control_width, control_height),
-            WidgetKind::Button,
-            action,
-        );
-        let fill = if self.ui.interaction.pressed == Some(action) {
-            palette.control_pressed_bg
-        } else if self.ui.interaction.hovered == Some(action) {
-            palette.control_hover_bg
-        } else {
-            palette.control_bg
-        };
-        self.draw_rounded_frame(
-            layers,
-            0,
-            control_x,
-            control_y,
-            control_width,
-            control_height,
-            fill,
-            palette.control_border,
-            self.ui_px(CONTROL_RADIUS),
-        )?;
-
-        let swatch_x = control_x + lead;
-        let swatch_y = control_y + self.ui_px(8.0);
-        let swatch_height = control_height - self.ui_px(16.0);
-        let ground = terminal.background;
-        self.draw_rounded_frame(
-            layers,
-            0,
-            swatch_x,
-            swatch_y,
-            swatch_width,
-            swatch_height,
-            opaque(ground),
-            palette.control_border,
-            self.ui_px(CONTROL_RADIUS - 5.0),
-        )?;
-        let dot_y = (swatch_y + (swatch_height - dot) / 2.0).round();
-        for (index, slot) in slots.iter().copied().enumerate() {
-            self.draw_rounded_rect(
-                layers,
-                0,
-                swatch_x + inner_pad + (dot + dot_gap) * index as f32,
-                dot_y,
-                dot,
-                dot,
-                terminal.ansi[slot],
-                dot / 2.0,
-            )?;
-        }
-        self.draw_text(
-            layers,
-            &ui_font,
-            swatch_x + swatch_width - inner_pad - sample_width,
-            self.control_text_y(swatch_y, swatch_height),
-            sample,
-            terminal.foreground,
-            sample_width + 1.0,
-        )?;
-
-        let name_x = swatch_x + swatch_width + name_gap;
-        self.draw_text(
-            layers,
-            &ui_font,
-            name_x,
-            self.control_text_y(control_y, control_height),
-            &name,
-            palette.text,
-            name_width + 1.0,
-        )?;
-        self.draw_svg_icon(
-            layers,
-            SvgIcon::ChevronRight,
-            name_x + name_width + chevron_gap,
-            control_y + (control_height - chevron) / 2.0,
-            chevron,
-            palette.muted_text,
-        )?;
-
-        let text_width = (control_x - x - self.ui_px(24.0)).max(0.0);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-effective-color-scheme"),
-            palette.text,
-            text_width,
-        )?;
-        self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-effective-color-scheme-description"),
-            text_width,
-        )
-    }
-
-    /// How the sidebar's thread rows draw their programs (`icons`) or
-    /// their status: the title and description, and under them a tile per
-    /// choice showing it as the sidebar draws it -- still, so an open page
-    /// costs nothing.
-    fn paint_thread_choice_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-        choice: ThreadChoice,
-    ) -> anyhow::Result<f32> {
-        use crate::native_settings::{NativeThreadIcons, NativeThreadStatus};
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-        let appearance = &self.native_settings.appearance;
-        let title = match choice {
-            ThreadChoice::Icons => "settings-thread-icons",
-            ThreadChoice::SidebarStatus => "settings-thread-status",
-            ThreadChoice::AgentStatus => "settings-agents-status",
-        };
-        let (status_action, current_status): (fn(NativeThreadStatus) -> SettingsAction, _) =
-            match choice {
-                ThreadChoice::AgentStatus => {
-                    (SettingsAction::SetAgentStatus, appearance.agents_status)
-                }
-                _ => (
-                    SettingsAction::SetThreadStatus,
-                    appearance.sidebar_thread_status,
-                ),
-            };
-        let choices: Vec<(String, SettingsAction, bool)> = if choice == ThreadChoice::Icons {
-            NativeThreadIcons::ALL
-                .iter()
-                .map(|layout| {
-                    (
-                        localized_thread_icons_label(*layout),
-                        SettingsAction::SetThreadIcons(*layout),
-                        *layout == appearance.sidebar_thread_icons,
-                    )
-                })
-                .collect()
-        } else {
-            NativeThreadStatus::ALL
-                .iter()
-                .map(|status| {
-                    (
-                        localized_thread_status_label(*status),
-                        status_action(*status),
-                        *status == current_status,
-                    )
-                })
-                .collect()
-        };
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr(title),
-            palette.text,
-            width,
-        )?;
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr(&format!("{title}-description")),
-            width,
-        )?;
-        let tiles_y = self.settings_row_description_y(y)
-            + self.description_line_step()
-            + extra
-            + self.ui_px(14.0);
-        let count = choices.len() as f32;
-        let gap = self.ui_px(16.0);
-        let tile_width = ((width - gap * (count - 1.0)) / count)
-            .min(self.ui_px(220.0))
-            .floor();
-        let tile_height = (tile_width * 0.44).round();
-        let ring = self.ui_px(4.0).max(2.0).round();
-        let ring_gap = self.ui_px(4.0).max(2.0).round();
-        let edge = self.ui_px(2.0).max(1.0).round();
-        let radius = self.ui_px(20.0);
-        let accent = self.chrome_palette.accent;
-        let tile_bg = self.chrome_palette.workspace_sidebar_bg;
-        let surround = self.appearance_tile_surround();
-        let cell_height = self.metrics.cell_size.height as f32;
-        let label_y = tiles_y + tile_height + ring + ring_gap + self.ui_px(10.0);
-        for (index, (label, action, selected)) in choices.iter().enumerate() {
-            let tile_x = x + (tile_width + gap) * index as f32;
-            let hovered = self.ui.interaction.hovered == Some(*action)
-                || self.ui.interaction.pressed == Some(*action);
-            // As the theme's tiles: the chosen one's ring kept off it by a
-            // gap; the others edged with a hairline.
-            if *selected || hovered {
-                let outset = ring + ring_gap;
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    tile_x - outset,
-                    tiles_y - outset,
-                    tile_width + outset * 2.0,
-                    tile_height + outset * 2.0,
-                    if *selected {
-                        accent
-                    } else {
-                        accent.mul_alpha(0.4)
-                    },
-                    radius + outset,
-                )?;
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    tile_x - ring_gap,
-                    tiles_y - ring_gap,
-                    tile_width + ring_gap * 2.0,
-                    tile_height + ring_gap * 2.0,
-                    surround,
-                    radius + ring_gap,
-                )?;
-            }
-            self.draw_rounded_rect(
-                layers,
-                0,
-                tile_x - edge,
-                tiles_y - edge,
-                tile_width + edge * 2.0,
-                tile_height + edge * 2.0,
-                palette.rule,
-                radius + edge,
-            )?;
-            self.draw_rounded_rect(
-                layers,
-                0,
-                tile_x,
-                tiles_y,
-                tile_width,
-                tile_height,
-                tile_bg,
-                radius,
-            )?;
-            match action {
-                SettingsAction::SetThreadIcons(layout) => self.draw_thread_icons_preview(
-                    layers,
-                    *layout,
-                    tile_x,
-                    tiles_y,
-                    tile_width,
-                    tile_height,
-                )?,
-                SettingsAction::SetThreadStatus(status)
-                | SettingsAction::SetAgentStatus(status) => self.draw_thread_status_preview(
-                    layers,
-                    *status,
-                    tile_x,
-                    tiles_y,
-                    tile_width,
-                    tile_height,
-                )?,
-                _ => {}
-            }
-            let font = if *selected { &ui_font } else { &body_font };
-            let label_width = self.measure_text_width(font, label).min(tile_width);
-            self.draw_text(
-                layers,
-                font,
-                tile_x + (tile_width - label_width) / 2.0,
-                label_y,
-                label,
-                if *selected {
-                    palette.text
-                } else {
-                    palette.secondary_text
-                },
-                tile_width,
-            )?;
-            let top = tiles_y - ring - ring_gap;
-            self.ui_context.push(
-                rect(tile_x, top, tile_width, label_y + cell_height - top),
-                WidgetKind::Button,
-                *action,
-            );
-        }
-        let bottom = label_y + cell_height + self.ui_px(6.0);
-        Ok((bottom - (y + self.settings_row_visual_height())).max(0.0))
     }
 
     /// Two sidebar rows in little, their programs drawn in `layout`: one
@@ -11808,239 +10276,6 @@ impl SettingsWindow {
         Ok(())
     }
 
-    /// The app icons to switch between, shown as themselves.
-    fn paint_app_icon_choice_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-        let side = self.ui_px(88.0).round();
-        let labels = NativeAppIcon::CHOICES.map(localized_app_icon_label);
-        let widest = labels
-            .iter()
-            .map(|label| self.measure_text_width(&body_font, label))
-            .fold(0.0, f32::max);
-        let count = NativeAppIcon::CHOICES.len() as f32;
-        let spacing = self.ui_px(12.0);
-        // Every name gets the room of the widest, so none is cut off --
-        // unless the names would then take over half the row: in a narrow
-        // window they end in an ellipsis rather than crowd out the title.
-        let label_room = widest.min(((width * 0.5 - spacing * (count - 1.0)) / count).max(side));
-        // Names a little apart; wide ones spread the icons.
-        let gap = self.ui_px(20.0).max(label_room + spacing - side).ceil();
-        // How far a name wider than its icon hangs past it, on each side.
-        let overhang = ((label_room - side) / 2.0).max(0.0).ceil();
-        // The artwork keeps the macOS icon grid's margin: 13 of every 128
-        // pixels on each side are clear, and the ring hugs what is drawn.
-        let inset = (side * 13.0 / 128.0).round();
-        let face = side - inset * 2.0;
-        let ring = self.ui_px(3.0).max(2.0).round();
-        let cell_height = self.metrics.cell_size.height as f32;
-        let chosen = self.native_settings.appearance.app_icon;
-        let accent = self.chrome_palette.accent;
-        let block_x = x + width - overhang - side * count - gap * (count - 1.0);
-        // The drawn face's top lines up with the label's.
-        let icon_y = y - inset;
-        let label_y = icon_y + side - inset + self.ui_px(10.0);
-
-        for (index, icon) in NativeAppIcon::CHOICES.iter().copied().enumerate() {
-            let icon_x = block_x + (side + gap) * index as f32;
-            let action = SettingsAction::SetAppIcon(icon);
-            let selected = chosen == icon;
-            let hovered = self.ui.interaction.hovered == Some(action)
-                || self.ui.interaction.pressed == Some(action);
-            if selected || hovered {
-                // As the theme's tiles: the ring kept off the icon by a gap.
-                let ring_gap = self.ui_px(3.0).max(2.0).round();
-                let outset = ring + ring_gap;
-                let corner = (face * 0.2237).round();
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    icon_x + inset - outset,
-                    icon_y + inset - outset,
-                    face + outset * 2.0,
-                    face + outset * 2.0,
-                    if selected {
-                        accent
-                    } else {
-                        accent.mul_alpha(0.4)
-                    },
-                    corner + outset,
-                )?;
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    icon_x + inset - ring_gap,
-                    icon_y + inset - ring_gap,
-                    face + ring_gap * 2.0,
-                    face + ring_gap * 2.0,
-                    self.appearance_tile_surround(),
-                    corner + ring_gap,
-                )?;
-            }
-            self.draw_app_icon_choice(layers, icon, icon_x, icon_y, side)?;
-            let label = &labels[index];
-            let label_width = self.measure_text_width(&body_font, &label).min(label_room);
-            self.draw_text(
-                layers,
-                &body_font,
-                icon_x + (side - label_width) / 2.0,
-                label_y,
-                &label,
-                if selected {
-                    palette.text
-                } else {
-                    palette.secondary_text
-                },
-                label_room,
-            )?;
-            let top = icon_y + inset - ring;
-            self.ui_context.push(
-                rect(icon_x, top, side, label_y + cell_height - top),
-                WidgetKind::Button,
-                action,
-            );
-        }
-
-        let text_width = (block_x - overhang - x - self.ui_px(24.0)).max(0.0);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-app-icon"),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-app-icon-description"),
-            text_width,
-        )?;
-        let note_y = self.settings_row_description_y(y) + self.description_line_step() + extra;
-        let last_note_y = note_y
-            + self.draw_row_note(
-                layers,
-                x,
-                note_y,
-                &crate::i18n::tr("settings-app-icon-note"),
-                text_width,
-            )?;
-        let bottom = (last_note_y + cell_height).max(label_y + cell_height) + self.ui_px(6.0);
-        Ok((bottom - (y + self.settings_row_visual_height())).max(0.0))
-    }
-
-    /// Where each text size applies, as a picture with the parts numbered,
-    /// then a row per size carrying the same number, then the weight.
-    /// Returns where the last row ends.
-    fn paint_typography_rows(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        top: f32,
-        width: f32,
-    ) -> anyhow::Result<f32> {
-        let extra = self.paint_font_choice(layers, x, top, width, FontTarget::Interface, false)?;
-        let top = top + self.settings_row_visual_height() + extra + self.ui_px(28.0);
-        let band = self.compact_row_step();
-        // The sizes and the weight fold away under one row until asked for;
-        // a search opens them, as it may be looking for one.
-        let fold_y = top - self.ui_px(14.0);
-        let open = self.ui.typography_open || !self.ui.search.text().is_empty();
-        self.paint_typography_fold(layers, x, fold_y, width, band, open)?;
-        if !open {
-            return Ok(fold_y + band);
-        }
-        let top = fold_y + band + self.ui_px(20.0);
-        let diagram_bottom = self.paint_typography_diagram(layers, x, top, width)?;
-        let slot = self.ui_px(ROW_TILE_SIDE);
-        let indent = slot + self.ui_px(ROW_TILE_GAP);
-        let badge = self.ui_px(ROW_BADGE_SIDE).round();
-        let mut band_y = diagram_bottom + self.ui_px(24.0);
-        for (index, area) in TYPOGRAPHY_FONT_AREAS.iter().copied().enumerate() {
-            // The first rule closes off the picture, across the card.
-            let rule_x = if index == 0 { x } else { x + indent };
-            self.paint_separator(layers, rule_x, band_y, x + width - rule_x)?;
-            self.paint_number_badge(
-                layers,
-                x + ((slot - badge) / 2.0).round(),
-                band_y + ((band - badge) / 2.0).round(),
-                badge,
-                index + 1,
-            )?;
-            self.paint_compact_stepper_row(
-                layers,
-                x + indent,
-                band_y,
-                width - indent,
-                band,
-                &area.localized_label(),
-                area.description_key(),
-                self.current_chrome_font_size_value(area),
-                SettingsAction::ResetChromeFontSize(area),
-                SettingsAction::DecreaseChromeFontSize(area),
-                SettingsAction::IncreaseChromeFontSize(area),
-            )?;
-            band_y += band;
-            if let Some(row) = TabRow::under(area) {
-                // How wide the row's tabs are, under their text size and
-                // its number: together the two decide how much of a title
-                // a tab shows.
-                self.paint_compact_stepper_row(
-                    layers,
-                    x + indent,
-                    band_y,
-                    width - indent,
-                    band,
-                    &crate::i18n::tr(row.label_key()),
-                    row.description_key(),
-                    self.current_tab_width(row) as f64,
-                    SettingsAction::ResetTabWidth(row),
-                    SettingsAction::DecreaseTabWidth(row),
-                    SettingsAction::IncreaseTabWidth(row),
-                )?;
-                band_y += band;
-            }
-        }
-        self.paint_separator(layers, x + indent, band_y, width - indent)?;
-        let (tx, tw) = self.paint_band_tile(
-            layers,
-            x,
-            band_y,
-            band,
-            width,
-            SvgIcon::Bold,
-            TileColor::Indigo,
-        )?;
-        self.paint_compact_stepper_row(
-            layers,
-            tx,
-            band_y,
-            tw,
-            band,
-            &crate::i18n::tr("settings-font-weight"),
-            "settings-font-weight-description",
-            self.current_settings_font_weight_value(),
-            SettingsAction::ResetSettingsFontWeight,
-            SettingsAction::DecreaseSettingsFontWeight,
-            SettingsAction::IncreaseSettingsFontWeight,
-        )?;
-        band_y += band;
-        Ok(band_y)
-    }
-
     /// The row the text sizes and the weight fold under: a band across the
     /// card, its tile, its name, and a chevron saying which way it goes.
     fn paint_typography_fold(
@@ -12050,15 +10285,20 @@ impl SettingsWindow {
         y: f32,
         width: f32,
         band: f32,
-        open: bool,
+        amount: f32,
     ) -> anyhow::Result<()> {
         let palette = self.palette();
         let ui_font = Rc::clone(&self.ui_font);
         let action = SettingsAction::ToggleTypographySizes;
         self.paint_separator(layers, x, y, width)?;
-        if self.ui.interaction.hovered == Some(action)
-            || self.ui.interaction.pressed == Some(action)
-        {
+        let focused = self.ui.help.button_focused(action);
+        let over = self.ui.motion.hover(
+            action,
+            self.ui.interaction.hovered == Some(action)
+                || self.ui.interaction.pressed == Some(action)
+                || focused,
+        );
+        if over > 0.0 {
             self.draw_rounded_rect(
                 layers,
                 0,
@@ -12066,7 +10306,7 @@ impl SettingsWindow {
                 y + self.ui_px(4.0),
                 width + self.ui_px(16.0),
                 band - self.ui_px(8.0),
-                palette.control_hover_bg,
+                palette.control_hover_bg.mul_alpha(over),
                 self.ui_px(CONTROL_RADIUS),
             )?;
         }
@@ -12091,20 +10331,24 @@ impl SettingsWindow {
             palette.text,
             (tw - chevron - self.ui_px(16.0)).max(0.0),
         )?;
-        self.draw_svg_icon(
+        self.paint_chevron(
             layers,
-            if open {
-                SvgIcon::ChevronDown
+            rect(
+                x + width - chevron,
+                y + (band - chevron) / 2.0,
+                chevron,
+                chevron,
+            ),
+            amount,
+            if focused {
+                self.chrome_palette.accent
             } else {
-                SvgIcon::ChevronRight
+                palette.secondary_text
             },
-            x + width - chevron,
-            y + (band - chevron) / 2.0,
-            chevron,
-            palette.secondary_text,
         )?;
-        self.ui_context
-            .push(rect(x, y, width, band), WidgetKind::Button, action);
+        let bounds = rect(x, y, width, band);
+        self.ui_context.push(bounds, WidgetKind::Button, action);
+        self.ui.help.record_button(action, bounds);
         Ok(())
     }
 
@@ -12300,12 +10544,7 @@ impl SettingsWindow {
             max_width,
             &crate::i18n::tr("settings-server-terminals-heading"),
         )?;
-        // What turning it on lets a program do, as whom, takes its lines.
-        let layout = CardLayout {
-            description_lines: 4,
-            ..self.card_layout()
-        };
-        self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
+        self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
             let mut rows = RowCursor::new(top, this);
             let options: Vec<(String, SettingsAction)> = NativeServerTerminals::ALL
                 .iter()
@@ -12343,237 +10582,16 @@ impl SettingsWindow {
         })
     }
 
-    /// Save a Dynamic Status switch, `setting` naming it, and have every
-    /// window show what it now allows.
-    fn save_dynamic_status(&mut self, setting: String) {
-        self.status = match crate::native_settings::save(&self.native_settings) {
-            Ok(()) => {
-                mux::foreground_program::refresh_task_readings();
-                if let Some(front_end) = crate::frontend::try_front_end() {
-                    front_end.invalidate_all_windows();
-                }
-                settings_tr("settings-status-saved", &[("setting", setting)])
-            }
-            Err(err) => settings_tr(
-                "settings-status-save-error",
-                &[("setting", setting), ("error", format!("{err:#}"))],
-            ),
-        };
-    }
-
-    /// Dynamic Status: what the corner of the terminal area shows, its
-    /// switch, and the tools whose screens are read for it, each with its
-    /// own; then where rules for other tools go. Returns where it ends.
-    fn paint_dynamic_status_card(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        card_y: f32,
-        max_width: f32,
-    ) -> anyhow::Result<f32> {
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-        let tools = mux::task_status::tools();
-        // The switch's explanation says what stays when it is off.
-        let layout = CardLayout {
-            description_lines: 3,
-            ..self.card_layout()
-        };
-        self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
-            let diagram_bottom =
-                this.paint_dynamic_status_diagram(layers, row_x, top, row_width, &tools)?;
-            let mut rows = RowCursor::new(diagram_bottom + this.ui_px(52.0), this);
-            // The first rule closes off the picture, across the card.
-            this.paint_separator(layers, row_x, rows.y - this.ui_px(28.0), row_width)?;
-            let enabled = this.native_settings.chrome.dynamic_status_enabled.unwrap_or(true);
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                &crate::i18n::tr("settings-dynamic-status-show"),
-                &crate::i18n::tr("settings-dynamic-status-show-description"),
-                enabled,
-                SettingsAction::ToggleDynamicStatus,
-                rows.rule(),
-            )?);
-            for tool in &tools {
-                let extra =
-                    this.paint_task_tool_row(layers, row_x, rows.y, row_width, tool, enabled, rows.rule())?;
-                rows.add(extra);
-            }
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Plus,
-                TileColor::Gray,
-            )?;
-            rows.add(this.paint_action_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-task-tools-other"),
-                &settings_tr(
-                    "settings-task-tools-other-description",
-                    &[("folder", home_relative(&mux::task_status::rules_dir()))],
-                ),
-                &crate::i18n::tr("settings-plugins-open-folder"),
-                SettingsAction::OpenTaskRulesFolder,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })
-    }
-
-    /// One tool's row on the Dynamic Status card: its tab icon, whether it
-    /// is installed here, and its switch; a click on its text opens what
-    /// its rules read and where they are. While Dynamic Status is off the
-    /// row is greyed and its switch does nothing. Returns what it took
-    /// beyond one line of description, as the setting rows do.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_task_tool_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        row_x: f32,
-        y: f32,
-        row_width: f32,
-        tool: &mux::task_status::Tool,
-        active: bool,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let key = plugin_key(&tool.id);
-        let expanded = self.task_tool_expanded == Some(key);
-        let cell_height = self.metrics.cell_size.height as f32;
-        let side = self.ui_px(ROW_TILE_SIDE);
-        let block_bottom = self.settings_row_description_y(y) + cell_height;
-        // Its tab icon, as its tab wears it.
-        let icon = task_tool_icon(tool);
-        self.draw_tab_icon(
-            layers,
-            icon.circle,
-            &icon.glyph,
-            icon.glyph_color.linear(),
-            row_x,
-            ((y + block_bottom - side) / 2.0).round(),
-            side,
-        )?;
-        let indent = side + self.ui_px(ROW_TILE_GAP);
-        let text_x = row_x + indent;
-        let text_width = (row_width - indent).max(0.0);
-        let arrow = if expanded { "\u{25be}" } else { "\u{25b8}" };
-        let label = format!("{arrow}  {}", task_tool_display_name(tool));
-        let description = crate::i18n::tr(if crate::agent_status::tool_on_path(&tool.id) {
-            "settings-task-tool-found"
-        } else {
-            "settings-task-tool-missing"
-        });
-        let on = !self.native_settings.chrome.task_tools_off.iter().any(|id| *id == tool.id);
-        let extra = self.paint_toggle_setting_row(
-            layers,
-            text_x,
-            y,
-            text_width,
-            &label,
-            &description,
-            on,
-            SettingsAction::ToggleTaskTool(key),
-            draw_top_rule,
-        )?;
-        // The text opens the row; the switch keeps its own column.
-        let control_width = self.settings_control_width(text_width);
-        self.ui_context.push(
-            rect(
-                row_x,
-                y - self.ui_px(6.0),
-                (indent + text_width - control_width - self.ui_px(24.0)).max(0.0),
-                block_bottom + extra - y + self.ui_px(12.0),
-            ),
-            WidgetKind::Button,
-            SettingsAction::ToggleTaskToolDetails(key),
-        );
-        let mut taken = extra;
-        let mut end = block_bottom + extra;
-        if expanded {
-            let inset = self.ui_px(16.0);
-            let line_step = (cell_height + self.ui_px(8.0)).max(self.ui_px(24.0));
-            let bundled = tool.file.is_none();
-            let reads = crate::i18n::tr(match tool.id.as_str() {
-                "brew" if bundled => "settings-task-tool-reads-brew",
-                "apt" if bundled => "settings-task-tool-reads-apt",
-                _ => "settings-task-tool-reads-own",
-            });
-            // Rules are known by the id inside them, whatever their file
-            // is called.
-            let rules = match &tool.file {
-                Some(file) => settings_tr("settings-task-tool-rules-own", &[("file", home_relative(file))]),
-                None => settings_tr(
-                    "settings-task-tool-rules-bundled",
-                    &[
-                        ("folder", home_relative(&mux::task_status::rules_dir())),
-                        ("id", tool.id.clone()),
-                    ],
-                ),
-            };
-            let lines: Vec<String> = [reads, rules]
-                .iter()
-                .flat_map(|text| self.wrap_settings_text(&body_font, text, text_width - inset * 2.0))
-                .collect();
-            let block_y = end + self.ui_px(18.0);
-            let block_height = lines.len() as f32 * line_step + self.ui_px(22.0);
-            self.draw_rounded_frame(
-                layers,
-                0,
-                text_x,
-                block_y,
-                text_width,
-                block_height,
-                palette.control_bg,
-                palette.rule,
-                self.ui_px(10.0),
-            )?;
-            let mut line_y = block_y + self.ui_px(12.0);
-            for line in &lines {
-                self.draw_text(
-                    layers,
-                    &body_font,
-                    text_x + inset,
-                    line_y,
-                    line,
-                    palette.secondary_text,
-                    text_width - inset * 2.0,
-                )?;
-                line_y += line_step;
-            }
-            end = block_y + block_height;
-            // The next row's rule goes below the block.
-            taken = (end + self.ui_px(46.0) - y - self.settings_row_step()).max(extra);
+    fn dynamic_status_changed(&mut self, setting: String) {
+        mux::foreground_program::refresh_task_readings();
+        if let Some(front_end) = crate::frontend::try_front_end() {
+            front_end.invalidate_all_windows();
         }
-        if !active {
-            let top = y - self.ui_px(14.0);
-            self.draw_rounded_rect(
-                layers,
-                2,
-                row_x - self.ui_px(4.0),
-                top,
-                row_width + self.ui_px(8.0),
-                end + self.ui_px(14.0) - top,
-                palette.card_bg.mul_alpha(0.6),
-                0.0,
-            )?;
-        }
-        Ok(taken)
+        self.status = settings_tr("settings-status-saved", &[("setting", setting)]);
     }
 
-    /// The terminal area drawn small with what Dynamic Status shows in its
-    /// bottom-right corner: a command that finished out of sight, with its
-    /// tick, and a tool's progress under it. What is switched off is left
-    /// out. Returns where the picture ends.
+    /// A miniature terminal with the status of a completed command
+    /// and a running tool. Omit any indicator the user has turned off.
     fn paint_dynamic_status_diagram(
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
@@ -12790,10 +10808,12 @@ impl SettingsWindow {
             SettingsAction::ResetTabWidth(row)
             | SettingsAction::DecreaseTabWidth(row)
             | SettingsAction::IncreaseTabWidth(row) => Some(row.area()),
-            SettingsAction::Hint(key) => TYPOGRAPHY_FONT_AREAS.iter().copied().find(|area| {
-                area.description_key() == key
-                    || TabRow::under(*area).is_some_and(|row| row.description_key() == key)
-            }),
+            SettingsAction::Hint(Hint::Tip(key)) => {
+                TYPOGRAPHY_FONT_AREAS.iter().copied().find(|area| {
+                    area.description_key() == key
+                        || TabRow::under(*area).is_some_and(|row| row.description_key() == key)
+                })
+            }
             _ => None,
         }
     }
@@ -12833,41 +10853,6 @@ impl SettingsWindow {
         )
     }
 
-    /// A one-line stepper row in a band `band` tall: the label with its
-    /// explanation behind an ⓘ, then reset and − value + on the right.
-    fn paint_compact_stepper_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        band: f32,
-        label: &str,
-        hint_key: &'static str,
-        value: f64,
-        reset_action: SettingsAction,
-        decrease_action: SettingsAction,
-        increase_action: SettingsAction,
-    ) -> anyhow::Result<()> {
-        let control_height = self.ui_px(CONTROL_HEIGHT);
-        let control_y = y + ((band - control_height) / 2.0).max(0.0);
-        let reset_x = self.paint_font_size_stepper(
-            layers,
-            x,
-            control_y,
-            width,
-            value,
-            None,
-            reset_action,
-            decrease_action,
-            increase_action,
-        )?;
-        let label_y = self.control_text_y(control_y, control_height);
-        let text_width =
-            (reset_x - x - self.ui_px(24.0) - self.ui_px(HINT_ICON_SIDE + HINT_ICON_GAP)).max(0.0);
-        self.paint_hinted_label(layers, x, label_y, text_width, label, hint_key)
-    }
-
     /// Browser access: whether the mux server is accepting browser clients,
     /// and the links that let one in.
     ///
@@ -12885,8 +10870,6 @@ impl SettingsWindow {
         x: f32,
         max_width: f32,
     ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
         let scroll = self.ui.content_scroll.offset;
         let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
 
@@ -12920,16 +10903,6 @@ impl SettingsWindow {
         let row_x = x + card_padding;
         let row_width = max_width - card_padding * 2.0;
 
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-web-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-
         // Every address the listener answers on, as the server lists them
         // (the ones another device can use first).
         let urls = state
@@ -12943,9 +10916,7 @@ impl SettingsWindow {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        // The error takes the description slot rather than a line of its
-        // own: it is always about the thing the toggle just tried to do,
-        // and a row that appears and disappears moves everything below it.
+        // Keep an error beside the switch that caused it.
         // Everything in this section is the server's. Where this platform
         // runs no local session host, that server is whichever domain is
         // attached -- so the text names it rather than saying "this
@@ -12983,7 +10954,7 @@ impl SettingsWindow {
                         );
                         crate::i18n::tr_args("settings-web-on-at", &args)
                     }
-                    (None, None) => crate::i18n::tr("settings-web-enable-description"),
+                    (None, None) => String::new(),
                 }
             }
         };
@@ -12994,11 +10965,10 @@ impl SettingsWindow {
             "settings-web-copy"
         });
 
-        let (card_y, _) = self.settings_card_geometry(section_y, 0);
-        // What "reachable from other devices" warns about is in the third
-        // line of its explanation.
+        let card_y = section_y;
+        // Certificate and shell access warnings must not end in an ellipsis.
         let layout = CardLayout {
-            description_lines: 3,
+            description_lines: usize::MAX,
             ..self.card_layout()
         };
         let bottom =
@@ -13016,72 +10986,13 @@ impl SettingsWindow {
                 this.paint_separator(layers, row_x, rule_y, row_width)?;
                 let mut rows = RowCursor::new(rule_y + this.ui_px(28.0), this);
 
-                let (tx, tw) = this.paint_row_tile(
+                this.paint_web_switches(
                     layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Globe,
-                    TileColor::Blue,
-                )?;
-                rows.add(this.paint_toggle_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-web-enable"),
-                    &description,
+                    &mut rows,
+                    (row_x, row_width),
                     listening,
-                    SettingsAction::ToggleWebServer,
-                    rows.rule(),
-                )?);
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Wifi,
-                    TileColor::Teal,
+                    &description,
                 )?;
-                rows.add(this.paint_toggle_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-web-reachable"),
-                    &crate::i18n::tr("settings-web-reachable-description"),
-                    this.native_settings.web.reachable,
-                    SettingsAction::ToggleWebReachable,
-                    rows.rule(),
-                )?);
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Server,
-                    TileColor::Purple,
-                )?;
-                rows.add(this.paint_toggle_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-web-relay"),
-                    &crate::i18n::tr("settings-web-relay-description"),
-                    this.native_settings.web.relay,
-                    SettingsAction::ToggleWebRelay,
-                    rows.rule(),
-                )?);
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Timer,
-                    TileColor::Orange,
-                )?;
-                rows.add(this.paint_web_link_ttl_row(layers, tx, rows.y, tw, rows.rule())?);
                 let (tx, tw) = this.paint_row_tile(
                     layers,
                     row_x,
@@ -13158,10 +11069,7 @@ impl SettingsWindow {
             Ok(rows.bottom)
         })?;
 
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
+        self.finish_preferences_layout(bottom, scroll);
         Ok(())
     }
 
@@ -13703,205 +11611,6 @@ impl SettingsWindow {
         Ok(())
     }
 
-    fn paint_workspaces(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-workspaces-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-        let minutes = self.current_remote_sftp_idle_minutes();
-        let mut minutes_args = FluentArgs::new();
-        minutes_args.set("count", minutes);
-        let minutes_label = crate::i18n::tr_args("common-minutes", &minutes_args);
-        let download_folder = self.remote_download_directory_label();
-        let remote_drop_value = self.ui.remote_drop_input.text().to_string();
-        let (card_y, _) = self.settings_card_geometry(section_y, 0);
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Timer,
-                TileColor::Teal,
-            )?;
-            rows.add(this.paint_font_size_stepper_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-sftp-idle"),
-                &crate::i18n::tr("settings-sftp-idle-description"),
-                minutes as f64,
-                Some(&minutes_label),
-                SettingsAction::ResetRemoteSftpIdle,
-                SettingsAction::DecreaseRemoteSftpIdle,
-                SettingsAction::IncreaseRemoteSftpIdle,
-                rows.rule(),
-            )?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Download,
-                TileColor::Blue,
-            )?;
-            rows.add(this.paint_download_folder_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &download_folder,
-                rows.rule(),
-            )?);
-            {
-                use crate::native_settings::NativeLinkedFileAction;
-                let options: Vec<(String, SettingsAction)> = NativeLinkedFileAction::ALL
-                    .iter()
-                    .map(|action| {
-                        (
-                            localized_linked_file_action_label(*action),
-                            SettingsAction::SetLinkedFileAction(*action),
-                        )
-                    })
-                    .collect();
-                let selected = NativeLinkedFileAction::ALL
-                    .iter()
-                    .position(|action| {
-                        *action == this.native_settings.workspaces.linked_file_action
-                    })
-                    .unwrap_or(0);
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::ExternalLink,
-                    TileColor::Teal,
-                )?;
-                rows.add(this.paint_segmented_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-linked-file-action"),
-                    &crate::i18n::tr("settings-linked-file-action-description"),
-                    &options,
-                    selected,
-                    rows.rule(),
-                )?);
-            }
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Upload,
-                TileColor::Indigo,
-            )?;
-            rows.add(this.paint_text_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-remote-drop-destination"),
-                &crate::i18n::tr("settings-remote-drop-destination-description"),
-                &remote_drop_value,
-                crate::native_settings::DEFAULT_REMOTE_DROP_DESTINATION,
-                SettingsAction::RemoteDropDestinationInput,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })?;
-
-        // Notification sounds are not a remote-files concern, so they get
-        // their own card rather than being filed under that heading.
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-notifications-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let mut prompts = vec![
-                (
-                    WorkPrompt::Sound,
-                    SvgIcon::Bell,
-                    "settings-notification-sounds-description",
-                    SettingsAction::ToggleNotificationSounds,
-                ),
-                (
-                    WorkPrompt::SystemNotification,
-                    SvgIcon::BellRing,
-                    "settings-system-notifications-description",
-                    SettingsAction::ToggleSystemNotifications,
-                ),
-            ];
-            // Only the Dock has a count to show on an application's icon.
-            if cfg!(target_os = "macos") {
-                prompts.push((
-                    WorkPrompt::DockBadge,
-                    SvgIcon::AppWindow,
-                    "settings-dock-badge-description",
-                    SettingsAction::ToggleDockBadge,
-                ));
-            }
-            for (prompt, icon, description, action) in prompts {
-                let enabled = prompt.enabled(&this.native_settings.workspaces);
-                let moments = prompt.moments(&this.native_settings.workspaces);
-                let (tx, tw) =
-                    this.paint_row_tile(layers, row_x, rows.y, row_width, icon, TileColor::Red)?;
-                let extra = this.paint_toggle_setting_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr(prompt.label_key()),
-                    &crate::i18n::tr(description),
-                    enabled,
-                    action,
-                    rows.rule(),
-                )?;
-                // Under the description, whatever its length.
-                let description_bottom = this.settings_row_description_y(rows.y)
-                    + this.metrics.cell_size.height as f32
-                    + extra;
-                let chips_top = description_bottom + this.ui_px(WORK_MOMENT_CHIP_GAP);
-                let chips_height =
-                    this.paint_work_moment_chips(layers, tx, chips_top, prompt, moments, enabled)?;
-                rows.add(chips_top + chips_height - description_bottom + extra);
-            }
-            Ok(rows.bottom)
-        })?;
-
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
-        Ok(())
-    }
-
     /// Where files downloaded from a remote session land, with a button to
     /// pick another folder and, once one was picked, one to go back to the
     /// system's.
@@ -13915,7 +11624,7 @@ impl SettingsWindow {
         draw_top_rule: bool,
     ) -> anyhow::Result<f32> {
         let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
+
         if draw_top_rule {
             self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
         }
@@ -13953,106 +11662,16 @@ impl SettingsWindow {
             SettingsAction::ChooseRemoteDownloadDirectory,
         )?;
         let text_width = (left - x - self.ui_px(24.0)).max(0.0);
-        self.draw_text(
+        self.paint_preference_label(
             layers,
-            &ui_font,
             x,
             y,
-            &crate::i18n::tr("settings-download-folder"),
-            palette.text,
             text_width,
+            &crate::i18n::tr("settings-download-folder"),
+            None,
+            palette.text,
         )?;
         self.draw_row_description(layers, x, y, folder, text_width)
-    }
-
-    fn paint_command_palette_section(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        // Hotkey, rows, font size, group search.
-        let row_count = 4;
-        let (card_y, first_row_y) = self.settings_card_geometry(section_y, row_count);
-        let card_height = self.settings_card_height(row_count);
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(card_y + scroll + card_height),
-        );
-
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-command-palette-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-        let padding = 36.0;
-        let row_x = x + padding;
-        let row_width = max_width - padding * 2.0;
-        self.paint_group_card(layers, x, card_y, max_width, card_height)?;
-        let row_step = self.settings_row_step();
-
-        self.paint_command_palette_hotkey_row(layers, row_x, first_row_y, row_width, false)?;
-
-        let rows = self.native_settings.command_palette.rows;
-        let rows_label = if rows == 0 {
-            crate::i18n::tr("settings-command-palette-rows-auto")
-        } else {
-            rows.to_string()
-        };
-        self.paint_font_size_stepper_row(
-            layers,
-            row_x,
-            first_row_y + row_step,
-            row_width,
-            &crate::i18n::tr("settings-command-palette-rows"),
-            &crate::i18n::tr("settings-command-palette-rows-description"),
-            rows as f64,
-            Some(&rows_label),
-            SettingsAction::ResetCommandPaletteRows,
-            SettingsAction::DecreaseCommandPaletteRows,
-            SettingsAction::IncreaseCommandPaletteRows,
-            true,
-        )?;
-
-        let font_size = self.current_command_palette_font_size();
-        let mut size_args = FluentArgs::new();
-        size_args.set("value", format!("{font_size:.1}"));
-        let size_label = crate::i18n::tr_args("common-points", &size_args);
-        self.paint_font_size_stepper_row(
-            layers,
-            row_x,
-            first_row_y + row_step * 2.0,
-            row_width,
-            &crate::i18n::tr("settings-command-palette-font-size"),
-            &crate::i18n::tr("settings-command-palette-font-size-description"),
-            font_size,
-            Some(&size_label),
-            SettingsAction::ResetCommandPaletteFontSize,
-            SettingsAction::DecreaseCommandPaletteFontSize,
-            SettingsAction::IncreaseCommandPaletteFontSize,
-            true,
-        )?;
-
-        self.paint_toggle_setting_row(
-            layers,
-            row_x,
-            first_row_y + row_step * 3.0,
-            row_width,
-            &crate::i18n::tr("settings-command-palette-penetration"),
-            &crate::i18n::tr("settings-command-palette-penetration-description"),
-            self.native_settings.command_palette.search_penetrates_groups,
-            SettingsAction::ToggleCommandPaletteSearchPenetration,
-            true,
-        )?;
-        Ok(())
     }
 
     fn current_command_palette_font_size(&self) -> f64 {
@@ -14065,27 +11684,16 @@ impl SettingsWindow {
     fn step_command_palette_rows(&mut self, delta: i32) {
         let rows = (self.native_settings.command_palette.rows as i32 + delta).clamp(0, 30) as u32;
         self.native_settings.command_palette.rows = rows;
-        self.save_command_palette_settings();
+        self.save_command_palette_settings(Setting::PaletteRows);
     }
 
     fn step_command_palette_font_size(&mut self, delta: f64) {
         let value = (self.current_command_palette_font_size() + delta).clamp(8.0, 32.0);
         self.native_settings.command_palette.font_size = Some(value);
-        self.save_command_palette_settings();
+        self.save_command_palette_settings(Setting::PaletteSize);
     }
 
-    /// The same merge-then-write dance as the palette's: another window
-    /// may have written a different group while Settings was open.
-    fn save_web_settings(&mut self) {
-        let mut merged = crate::native_settings::load();
-        merged.web = self.native_settings.web.clone();
-        self.set_native_settings(merged);
-        if let Err(err) = crate::native_settings::save(&self.native_settings) {
-            log::error!("failed to save the browser link expiry: {err:#}");
-        }
-    }
-
-    fn save_command_palette_settings(&mut self) {
+    fn save_command_palette_settings(&mut self, item: Setting) {
         // Merge into the freshest cached settings instead of writing this
         // window's whole clone: the palette writes appearance.color_scheme
         // through its own path while Settings is open, and a stale full
@@ -14093,7 +11701,7 @@ impl SettingsWindow {
         let mut merged = crate::native_settings::load();
         merged.command_palette = self.native_settings.command_palette.clone();
         self.set_native_settings(merged);
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(item) {
             Ok(()) => {
                 // The palette re-reads its settings on every paint; a repaint
                 // is all the open windows need.
@@ -14109,255 +11717,6 @@ impl SettingsWindow {
                 );
             }
         }
-    }
-
-    fn paint_agents(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-
-        // One row per supported agent. Clicking a row expands an inset card
-        // explaining how that agent is covered; the outer card grows by the
-        // detail block's height. Whether the panel is shown at all is a
-        // sidebar question and lives in Settings > Sidebar.
-        let integrations_row_count = crate::agent_status::SUPPORTED_AGENTS.len();
-        let padding = 36.0;
-        let row_x = x + padding;
-        let row_width = max_width - padding * 2.0;
-        let cell_height = self.metrics.cell_size.height as f32;
-        let row_step = self.settings_row_step();
-        let detail_line_step = (cell_height + self.ui_px(8.0)).max(self.ui_px(24.0));
-        let detail_text_inset = self.ui_px(16.0);
-        // Wrapped detail lines for the expanded row, computed up front so
-        // the card height is known before anything paints.
-        let expanded_detail: Option<Vec<String>> = self.agents_expanded.and_then(|expanded| {
-            crate::agent_status::SUPPORTED_AGENTS
-                .iter()
-                .find(|(id, _, _)| *id == expanded)
-                .map(|(id, _, kind)| {
-                    agent_detail_lines(id, *kind)
-                        .iter()
-                        .flat_map(|text| {
-                            self.wrap_settings_text(
-                                &ui_font,
-                                text,
-                                row_width - detail_text_inset * 2.0,
-                            )
-                        })
-                        .collect()
-                })
-        });
-        // Where the inset card sits relative to its row's top, and how much
-        // taller the row becomes.
-        let desc_offset = (cell_height + self.ui_px(8.0)).max(self.ui_px(34.0));
-        let detail_block_rel_y = desc_offset + cell_height + self.ui_px(12.0);
-        let detail_block_height = expanded_detail
-            .as_ref()
-            .map(|lines| lines.len() as f32 * detail_line_step + self.ui_px(22.0))
-            .unwrap_or(0.0);
-        let expanded_extra = expanded_detail
-            .as_ref()
-            .map(|_| {
-                (detail_block_rel_y + detail_block_height + self.ui_px(18.0) - row_step).max(0.0)
-            })
-            .unwrap_or(0.0);
-        // Dynamic Status comes first; how much of a program's own report
-        // shows is the Status panel's, in its view menu. The integrations
-        // follow under their own heading.
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-dynamic-status-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-        let (status_card_y, _) = self.settings_card_geometry(section_y, 0);
-        let status_bottom = self.paint_dynamic_status_card(layers, x, status_card_y, max_width)?;
-        let status_bottom =
-            self.paint_server_terminals_card(layers, x, status_bottom, max_width)?;
-        let status_bottom = self.paint_reverse_access_card(layers, x, status_bottom, max_width)?;
-        let integrations_title_y = status_bottom + self.settings_section_card_gap();
-        let integrations_card_y = integrations_title_y + self.settings_section_card_gap();
-        let integrations_first_row_y = integrations_card_y + self.settings_card_top_padding();
-        let mut integrations_card_height =
-            self.settings_card_height(integrations_row_count) + expanded_extra;
-        // The card budgets less than a full row_step for its final row, so
-        // an expansion of the *last* row would overhang the card's bottom
-        // border; grow the card to contain the block plus breathing room.
-        let last_agent_expanded = self.agents_expanded.is_some()
-            && self.agents_expanded
-                == crate::agent_status::SUPPORTED_AGENTS
-                    .last()
-                    .map(|(id, _, _)| *id);
-        if last_agent_expanded && expanded_detail.is_some() {
-            let block_bottom = self.settings_card_top_padding()
-                + integrations_row_count.saturating_sub(1) as f32 * row_step
-                + detail_block_rel_y
-                + detail_block_height;
-            integrations_card_height =
-                integrations_card_height.max(block_bottom + self.ui_px(18.0));
-        }
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(integrations_card_y + scroll + integrations_card_height),
-        );
-
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            integrations_title_y,
-            &crate::i18n::tr("settings-agents-integrations-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-        self.paint_group_card(
-            layers,
-            x,
-            integrations_card_y,
-            max_width,
-            integrations_card_height,
-        )?;
-
-        // One row per supported agent; every row expands on click with an
-        // explanation of how that agent is covered. Nothing here is
-        // installable: detection is screen-rule driven for everyone.
-        use crate::agent_status::IntegrationKind;
-        let mut row_y = integrations_first_row_y;
-        let mut draw_top_rule = false;
-        let mut prev_expanded = false;
-        for (agent_id, _names, kind) in crate::agent_status::SUPPORTED_AGENTS {
-            let expanded = self.agents_expanded == Some(*agent_id);
-            let arrow = if expanded { "\u{25be}" } else { "\u{25b8}" };
-            let label = format!("{arrow}  {}", crate::agent_status::display_name(agent_id));
-            let on_path = crate::agent_status::agent_on_path(agent_id);
-            let description = match kind {
-                IntegrationKind::Native => crate::i18n::tr("settings-integration-native"),
-                IntegrationKind::Pending => crate::i18n::tr("settings-integration-pending"),
-                IntegrationKind::ScreenRules if on_path => {
-                    crate::i18n::tr("settings-integration-screen-active")
-                }
-                IntegrationKind::ScreenRules => {
-                    crate::i18n::tr("settings-integration-screen-missing")
-                }
-            };
-            // No separator right after an expanded row: `row_y` includes
-            // the detail block, so the rule would cut across its card; the
-            // frame itself already separates.
-            if draw_top_rule && !prev_expanded {
-                self.paint_separator(layers, row_x, row_y - self.ui_px(28.0), row_width)?;
-            }
-            // The brand mark leads the row; agents without a logo (and the
-            // expand arrow) still line up because the text column starts
-            // past a fixed icon slot either way. The mark spans the
-            // two-line row block, centered over both lines — sized to one
-            // text line it read as a speck beside these tall rows.
-            // The mark sits in a rounded tile spanning the two-line row
-            // block, macOS-settings style. The tile is what makes the set
-            // read as one family: full-bleed marks get breathing room
-            // inside it, and white glyphs sit on a defined surface
-            // instead of floating on the page background. Sizes derive
-            // from the text metrics so every display scale agrees.
-            let tile = self.settings_row_description_y(row_y) - row_y
-                + self.metrics.cell_size.height as f32;
-            let brand_gap = self.ui_px(12.0);
-            let text_x = row_x + tile + brand_gap;
-            let text_width = row_width - (tile + brand_gap);
-            self.draw_rounded_frame(
-                layers,
-                0,
-                row_x,
-                row_y,
-                tile,
-                tile,
-                palette.control_bg,
-                palette.rule,
-                self.ui_px(8.0),
-            )?;
-            let mark = tile * 0.62;
-            let mark_x = row_x + (tile - mark) / 2.0;
-            let mark_y = row_y + (tile - mark) / 2.0;
-            // effective_appearance, not the raw OS appearance: the theme
-            // override decides which Kimi mark is legible here.
-            match crate::agent_status::brand_icon(agent_id, self.effective_appearance()) {
-                Some(crate::agent_status::AgentIcon::Color(brand)) => {
-                    self.draw_brand_icon(layers, brand, mark_x, mark_y, mark)?
-                }
-                Some(crate::agent_status::AgentIcon::Mono(icon)) => {
-                    self.draw_svg_icon(layers, icon, mark_x, mark_y, mark, palette.text)?
-                }
-                None => {
-                    self.draw_svg_icon(layers, SvgIcon::Bot, mark_x, mark_y, mark, palette.text)?
-                }
-            }
-            self.draw_text(
-                layers,
-                &ui_font,
-                text_x,
-                row_y,
-                &label,
-                palette.text,
-                text_width,
-            )?;
-            self.draw_text(
-                layers,
-                &body_font,
-                text_x,
-                self.settings_row_description_y(row_y),
-                &description,
-                palette.secondary_text,
-                text_width,
-            )?;
-            self.ui_context.push(
-                rect(row_x, row_y - self.ui_px(6.0), row_width, self.ui_px(56.0)),
-                crate::ui::WidgetKind::Button,
-                SettingsAction::ToggleAgentDetails(agent_id),
-            );
-            let row_top = row_y;
-            row_y += row_step;
-            if expanded {
-                if let Some(lines) = &expanded_detail {
-                    let block_y = row_top + detail_block_rel_y;
-                    self.draw_rounded_frame(
-                        layers,
-                        0,
-                        row_x,
-                        block_y,
-                        row_width,
-                        detail_block_height,
-                        palette.control_bg,
-                        palette.rule,
-                        self.ui_px(10.0),
-                    )?;
-                    let mut detail_y = block_y + self.ui_px(12.0);
-                    for line in lines {
-                        self.draw_text(
-                            layers,
-                            &body_font,
-                            row_x + detail_text_inset,
-                            detail_y,
-                            line,
-                            palette.secondary_text,
-                            row_width - detail_text_inset * 2.0,
-                        )?;
-                        detail_y += detail_line_step;
-                    }
-                }
-                row_y += expanded_extra;
-            }
-            draw_top_rule = true;
-            prev_expanded = expanded;
-        }
-        Ok(())
     }
 
     /// Tab icons: a card for every look a pane tab can take but
@@ -15515,7 +12874,10 @@ impl SettingsWindow {
     /// The drop target under a point, on the tab icons page only.
     fn tab_icon_drop_target_at(&self, x: f32, y: f32) -> Option<TabIconDropTarget> {
         // Cards scrolled up under the window's chrome are out of view.
-        if self.selected != SettingsSection::TabIcons || y < self.content_scroll_area_top() {
+        if self.ui.row_search.active()
+            || self.selected != SettingsSection::TabIcons
+            || y < self.content_scroll_area_top()
+        {
             return None;
         }
         self.ui
@@ -15622,738 +12984,6 @@ impl SettingsWindow {
                 .detach();
             }),
         );
-    }
-
-    fn paint_accessibility(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-accessibility-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-        let (card_y, _) = self.settings_card_geometry(section_y, 0);
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::CirclePlus,
-                TileColor::Blue,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-button-shapes"),
-                &crate::i18n::tr("settings-button-shapes-description"),
-                this.native_settings.accessibility.show_button_shapes,
-                SettingsAction::ToggleButtonShapes,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })?;
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
-        Ok(())
-    }
-
-    fn paint_terminal(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let config = configuration();
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-terminal-heading"),
-            palette.muted_text,
-            max_width,
-        )?;
-        let (card_y, _) = self.settings_card_geometry(section_y, 0);
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::SquareTerminal,
-                TileColor::Gray,
-            )?;
-            rows.add(this.paint_default_shell_row(layers, tx, rows.y, tw, rows.rule())?);
-            Ok(rows.bottom)
-        })?;
-
-        // The face: what it looks like, then what it is and how big.
-        let mut lua_size = FluentArgs::new();
-        lua_size.set("value", {
-            let mut args = FluentArgs::new();
-            args.set("value", format!("{:.1}", config.font_size));
-            crate::i18n::tr_args("common-points", &args)
-        });
-        let size_description =
-            crate::i18n::tr_args("settings-terminal-font-size-from-lua", &lua_size);
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-terminal-font-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let preview_bottom = this.paint_terminal_font_preview(layers, row_x, top, row_width)?;
-            let rule_y = preview_bottom + this.ui_px(24.0);
-            this.paint_separator(layers, row_x, rule_y, row_width)?;
-            let mut rows = RowCursor::new(rule_y + this.ui_px(28.0), this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Type,
-                TileColor::Indigo,
-            )?;
-            rows.add(this.paint_font_choice(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                FontTarget::Terminal,
-                rows.rule(),
-            )?);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::ALargeSmall,
-                TileColor::Indigo,
-            )?;
-            rows.add(this.paint_font_size_stepper_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-terminal-font-size"),
-                &size_description,
-                this.current_terminal_font_size_value(),
-                None,
-                SettingsAction::ResetFontSize,
-                SettingsAction::DecreaseFontSize,
-                SettingsAction::IncreaseFontSize,
-                rows.rule(),
-            )?);
-            if cfg!(all(unix, not(target_os = "macos")))
-                && config.font_locator == config::FontLocatorSelection::FontConfig
-            {
-                this.draw_button(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    &crate::i18n::tr("settings-font-advanced"),
-                    SettingsAction::ToggleFontAdvanced,
-                )?;
-                rows.add(this.ui_px(8.0));
-                if this.ui.font_advanced_expanded {
-                    let (tx, tw) = this.paint_row_tile(
-                        layers,
-                        row_x,
-                        rows.y,
-                        row_width,
-                        SvgIcon::Type,
-                        TileColor::Indigo,
-                    )?;
-                    rows.add(
-                        this.paint_toggle_setting_row(
-                            layers,
-                            tx,
-                            rows.y,
-                            tw,
-                            &crate::i18n::tr("settings-system-font-fallback"),
-                            &crate::i18n::tr("settings-system-font-fallback-description"),
-                            this.native_settings
-                                .terminal
-                                .fontconfig_prefer_system_fallback
-                                .unwrap_or(config.fontconfig_prefer_system_fallback),
-                            SettingsAction::ToggleSystemFontFallback,
-                            rows.rule(),
-                        )?,
-                    );
-                }
-            }
-            Ok(rows.bottom)
-        })?;
-
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-terminal-display-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            use crate::native_settings::{
-                NativeCursorBlink, NativeCursorShape, NativeScrollMode, NativeTextContrast,
-            };
-            let mut rows = RowCursor::new(top, this);
-
-            let options: Vec<(String, SettingsAction)> = NativeScrollMode::ALL
-                .iter()
-                .map(|mode| {
-                    (
-                        localized_scroll_mode_label(*mode),
-                        SettingsAction::SetScrollMode(*mode),
-                    )
-                })
-                .collect();
-            let selected = NativeScrollMode::ALL
-                .iter()
-                .position(|mode| *mode == this.native_settings.terminal.scroll_mode)
-                .unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Mouse,
-                TileColor::Teal,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-scroll-mode"),
-                &crate::i18n::tr("settings-scroll-mode-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            // Windows and macOS have the system's own setting for this.
-            if cfg!(all(unix, not(target_os = "macos"))) {
-                let lines = this.native_settings.terminal.wheel_lines;
-                let (tx, tw) = this.paint_row_tile(
-                    layers,
-                    row_x,
-                    rows.y,
-                    row_width,
-                    SvgIcon::Mouse,
-                    TileColor::Teal,
-                )?;
-                rows.add(this.paint_font_size_stepper_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    &crate::i18n::tr("settings-wheel-lines"),
-                    &crate::i18n::tr("settings-wheel-lines-description"),
-                    f64::from(lines),
-                    Some(&lines.to_string()),
-                    SettingsAction::ResetWheelLines,
-                    SettingsAction::DecreaseWheelLines,
-                    SettingsAction::IncreaseWheelLines,
-                    rows.rule(),
-                )?);
-            }
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::MoveVertical,
-                TileColor::Teal,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-overlay-scrollbar"),
-                &crate::i18n::tr("settings-overlay-scrollbar-description"),
-                this.native_settings.terminal.overlay_scrollbar,
-                SettingsAction::ToggleOverlayScrollbar,
-                rows.rule(),
-            )?);
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::SplitHorizontal,
-                TileColor::Indigo,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-split-animation"),
-                &crate::i18n::tr("settings-split-animation-description"),
-                this.native_settings.terminal.split_animation,
-                SettingsAction::ToggleSplitAnimation,
-                rows.rule(),
-            )?);
-
-            let options: Vec<(String, SettingsAction)> = NativeTextContrast::ALL
-                .iter()
-                .map(|mode| {
-                    (
-                        localized_text_contrast_label(*mode),
-                        SettingsAction::SetTextContrast(*mode),
-                    )
-                })
-                .collect();
-            let selected = NativeTextContrast::ALL
-                .iter()
-                .position(|mode| *mode == this.native_settings.terminal.text_contrast)
-                .unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Contrast,
-                TileColor::Yellow,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-text-contrast"),
-                &crate::i18n::tr("settings-text-contrast-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            let options: Vec<(String, SettingsAction)> = NativeCursorShape::ALL
-                .iter()
-                .map(|shape| {
-                    (
-                        localized_cursor_shape_label(*shape),
-                        SettingsAction::SetCursorShape(*shape),
-                    )
-                })
-                .collect();
-            let selected = NativeCursorShape::ALL
-                .iter()
-                .position(|shape| *shape == this.native_settings.terminal.cursor_shape)
-                .unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Square,
-                TileColor::Indigo,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-cursor-shape"),
-                &crate::i18n::tr("settings-cursor-shape-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            let options: Vec<(String, SettingsAction)> = NativeCursorBlink::ALL
-                .iter()
-                .map(|mode| {
-                    (
-                        localized_cursor_blink_label(*mode),
-                        SettingsAction::SetCursorBlink(*mode),
-                    )
-                })
-                .collect();
-            let selected = NativeCursorBlink::ALL
-                .iter()
-                .position(|mode| *mode == this.native_settings.terminal.cursor_blink)
-                .unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Eye,
-                TileColor::Purple,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-cursor-blink"),
-                &crate::i18n::tr("settings-cursor-blink-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            let options: Vec<(String, SettingsAction)> = NativeRemotePaneResizeMode::ALL
-                .iter()
-                .map(|mode| {
-                    (
-                        localized_remote_pane_resize_mode_label(*mode),
-                        SettingsAction::SetRemotePaneResizeMode(*mode),
-                    )
-                })
-                .collect();
-            let selected = NativeRemotePaneResizeMode::ALL
-                .iter()
-                .position(|mode| *mode == this.native_settings.terminal.remote_pane_resize_mode)
-                .unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Columns2,
-                TileColor::Blue,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-remote-pane-resize-mode"),
-                &crate::i18n::tr("settings-remote-pane-resize-mode-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-            Ok(rows.bottom)
-        })?;
-
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-terminal-mouse-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            use crate::native_settings::{NativeCopyEffect, NativeRightClick, NativeSelectionStyle};
-            let mut rows = RowCursor::new(top, this);
-            let terminal = &this.native_settings.terminal;
-            let (style, right_click, effect) =
-                (terminal.selection_style, terminal.right_click, terminal.copy_effect);
-
-            let options: Vec<(String, SettingsAction)> = NativeSelectionStyle::ALL
-                .iter()
-                .map(|s| (localized_selection_style_label(*s), SettingsAction::SetSelectionStyle(*s)))
-                .collect();
-            let selected = NativeSelectionStyle::ALL.iter().position(|s| *s == style).unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::SquareRoundCorner,
-                TileColor::Indigo,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-selection-style"),
-                &crate::i18n::tr("settings-selection-style-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            let copy_on_select = this.native_settings.terminal.copy_on_select;
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::ClipboardCopy,
-                TileColor::Teal,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-copy-on-select"),
-                &crate::i18n::tr("settings-copy-on-select-description"),
-                copy_on_select,
-                SettingsAction::ToggleCopyOnSelect,
-                rows.rule(),
-            )?);
-
-            let options: Vec<(String, SettingsAction)> = NativeRightClick::ALL
-                .iter()
-                .map(|mode| (localized_right_click_label(*mode), SettingsAction::SetRightClick(*mode)))
-                .collect();
-            let selected = NativeRightClick::ALL.iter().position(|mode| *mode == right_click).unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::ClipboardPaste,
-                TileColor::Teal,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-right-click"),
-                // The key is Control on a Mac, Ctrl (or Strg) elsewhere.
-                &crate::i18n::tr(if cfg!(target_os = "macos") {
-                    "settings-right-click-description-macos"
-                } else {
-                    "settings-right-click-description"
-                }),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Shield,
-                TileColor::Orange,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-paste-confirmation"),
-                &crate::i18n::tr("settings-paste-confirmation-description"),
-                this.native_settings.terminal.paste_confirmation,
-                SettingsAction::TogglePasteConfirmation,
-                rows.rule(),
-            )?);
-
-            let options: Vec<(String, SettingsAction)> = NativeCopyEffect::ALL
-                .iter()
-                .map(|effect| (localized_copy_effect_label(*effect), SettingsAction::SetCopyEffect(*effect)))
-                .collect();
-            let selected = NativeCopyEffect::ALL.iter().position(|e| *e == effect).unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Copy,
-                TileColor::Blue,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-copy-effect"),
-                &crate::i18n::tr("settings-copy-effect-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Mouse,
-                TileColor::Indigo,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-focus-follows-mouse"),
-                &crate::i18n::tr("settings-focus-follows-mouse-description"),
-                this.native_settings.terminal.focus_follows_mouse,
-                SettingsAction::ToggleFocusFollowsMouse,
-                rows.rule(),
-            )?);
-
-            Ok(rows.bottom)
-        })?;
-
-        let quote_font_size_label = self.bottom_quote_font_size_label();
-        let quote_interval_label = self.bottom_quote_interval_label();
-        let card_y = self.paint_card_heading(
-            layers,
-            x,
-            bottom,
-            max_width,
-            &crate::i18n::tr("settings-terminal-quote-heading"),
-        )?;
-        let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
-            let preview_bottom = this.paint_quote_preview(layers, row_x, top, row_width)?;
-            let rule_y = preview_bottom + this.ui_px(24.0);
-            this.paint_separator(layers, row_x, rule_y, row_width)?;
-            let mut rows = RowCursor::new(rule_y + this.ui_px(28.0), this);
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::MessageSquareQuote,
-                TileColor::Orange,
-            )?;
-            rows.add(this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-bottom-quote"),
-                &crate::i18n::tr("settings-bottom-quote-description"),
-                this.native_settings.terminal.bottom_quote_enabled,
-                SettingsAction::ToggleBottomQuote,
-                rows.rule(),
-            )?);
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::ALargeSmall,
-                TileColor::Orange,
-            )?;
-            rows.add(this.paint_font_size_stepper_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-quote-font-size"),
-                &crate::i18n::tr("settings-quote-font-size-description"),
-                this.current_bottom_quote_font_size(),
-                Some(&quote_font_size_label),
-                SettingsAction::ResetBottomQuoteFontSize,
-                SettingsAction::DecreaseBottomQuoteFontSize,
-                SettingsAction::IncreaseBottomQuoteFontSize,
-                rows.rule(),
-            )?);
-
-            let options: Vec<(String, SettingsAction)> = NativeBottomQuoteMode::ALL
-                .iter()
-                .map(|mode| {
-                    (
-                        localized_quote_mode_label(*mode),
-                        SettingsAction::SetBottomQuoteMode(*mode),
-                    )
-                })
-                .collect();
-            let selected = NativeBottomQuoteMode::ALL
-                .iter()
-                .position(|mode| *mode == this.native_settings.terminal.bottom_quote_mode)
-                .unwrap_or(0);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Shuffle,
-                TileColor::Orange,
-            )?;
-            rows.add(this.paint_segmented_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-quote-rotation"),
-                &crate::i18n::tr("settings-quote-rotation-description"),
-                &options,
-                selected,
-                rows.rule(),
-            )?);
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Timer,
-                TileColor::Orange,
-            )?;
-            rows.add(this.paint_font_size_stepper_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &crate::i18n::tr("settings-quote-interval"),
-                &crate::i18n::tr("settings-quote-interval-description"),
-                this.current_bottom_quote_interval_minutes() as f64,
-                Some(&quote_interval_label),
-                SettingsAction::ResetBottomQuoteInterval,
-                SettingsAction::DecreaseBottomQuoteInterval,
-                SettingsAction::IncreaseBottomQuoteInterval,
-                rows.rule(),
-            )?);
-
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::FileCode,
-                TileColor::Gray,
-            )?;
-            rows.add(this.paint_quotes_file_row(layers, tx, rows.y, tw, rows.rule())?);
-            Ok(rows.bottom)
-        })?;
-
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
-        Ok(())
     }
 
     /// A few lines of a terminal in the terminal's own face, size and
@@ -16606,105 +13236,6 @@ impl SettingsWindow {
         };
         self.ui.preview_fonts.push((key, font.clone()));
         font.unwrap_or_else(|| Rc::clone(&self.body_font))
-    }
-
-    fn paint_developer(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let row_step = self.settings_row_step();
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-developer-description"),
-            palette.secondary_text,
-            max_width,
-        )?;
-
-        let (card_y, first_row_y) = self.settings_card_geometry(section_y, 4);
-        let card_height = self.settings_card_height(4);
-        let button_y = card_y + card_height + self.settings_section_card_gap();
-
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-        let developer_tabs_value = if self.developer_mode_enabled() {
-            crate::i18n::tr("settings-developer-tabs-value")
-        } else {
-            crate::i18n::tr("common-hidden")
-        };
-        self.paint_group_card(layers, x, card_y, max_width, card_height)?;
-        self.paint_toggle_setting_row(
-            layers,
-            row_x,
-            first_row_y,
-            row_width,
-            &crate::i18n::tr("settings-developer-mode"),
-            &crate::i18n::tr("settings-developer-mode-description"),
-            self.developer_mode_enabled(),
-            SettingsAction::ToggleDeveloperMode,
-            false,
-        )?;
-        self.paint_toggle_setting_row(
-            layers,
-            row_x,
-            first_row_y + row_step,
-            row_width,
-            &crate::i18n::tr("settings-fallback-menu"),
-            &crate::i18n::tr("settings-fallback-menu-description"),
-            self.native_settings.developer.force_fallback_context_menu,
-            SettingsAction::ToggleFallbackContextMenu,
-            true,
-        )?;
-        self.paint_setting_row(
-            layers,
-            row_x,
-            first_row_y + row_step * 2.0,
-            row_width,
-            &crate::i18n::tr("settings-developer-tabs"),
-            &crate::i18n::tr("settings-developer-tabs-description"),
-            &developer_tabs_value,
-            false,
-        )?;
-        self.paint_setting_row(
-            layers,
-            row_x,
-            first_row_y + row_step * 3.0,
-            row_width,
-            &crate::i18n::tr("settings-onboarding-launcher"),
-            &crate::i18n::tr("settings-onboarding-launcher-description"),
-            &crate::i18n::tr("settings-onboarding-launcher-value"),
-            true,
-        )?;
-        let show_onboarding_label = crate::i18n::tr("settings-show-onboarding");
-        self.draw_button(
-            layers,
-            x,
-            button_y,
-            self.button_width_for_label(&show_onboarding_label, 300.0),
-            &show_onboarding_label,
-            SettingsAction::ShowOnboardingNow,
-        )?;
-
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(button_y + scroll + self.ui_px(CONTROL_HEIGHT)),
-        );
-        if self.ui.content_scroll.offset != scroll {
-            if let Some(window) = &self.window {
-                window.invalidate();
-            }
-        }
-
-        Ok(())
     }
 
     fn paint_ui_kit(
@@ -17575,189 +14106,7 @@ impl SettingsWindow {
     }
 
     /// Share & Sync: whether this ThinkTerm shares terminals at all.
-    fn paint_share_sync(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-share-sync-description"),
-            palette.secondary_text,
-            max_width,
-        )?;
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-        let (card_y, _) = self.settings_card_geometry(section_y, 1);
-        // What turning it off does, and where it works on Windows, are in
-        // the explanation's last lines: it is given room for them.
-        let layout = CardLayout {
-            description_lines: 4,
-            ..self.card_layout()
-        };
-        let bottom = self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
-            let mut rows = RowCursor::new(top, this);
-            let (tx, tw) = this.paint_row_tile(
-                layers,
-                row_x,
-                rows.y,
-                row_width,
-                SvgIcon::Share,
-                TileColor::Green,
-            )?;
-            // The share socket and the accounts it admits are unix's: on
-            // Windows this turns on sharing the panes of the Linux and Mac
-            // servers a window is connected to.
-            let description = if cfg!(windows) {
-                "settings-sharing-description-windows"
-            } else {
-                "settings-sharing-description"
-            };
-            let title = crate::i18n::tr("settings-sharing");
-            let title_y = rows.y;
-            let extra = this.paint_toggle_setting_row(
-                layers,
-                tx,
-                rows.y,
-                tw,
-                &title,
-                &crate::i18n::tr(description),
-                this.native_settings.sharing.enabled,
-                SettingsAction::ToggleSharing,
-                rows.rule(),
-            )?;
-            let control_x = tx + tw - this.settings_control_width(tw);
-            let text_width = (control_x - tx - this.ui_px(24.0)).max(tw * 0.45);
-            // That it is still being tried, on a line of its own: after
-            // the description it would be cut off with it.
-            let note_y =
-                this.settings_row_description_y(title_y) + this.description_line_step() + extra;
-            let last_note_y = note_y
-                + this.draw_row_note(
-                    layers,
-                    tx,
-                    note_y,
-                    &crate::i18n::tr("settings-sharing-experimental"),
-                    text_width,
-                )?;
-            let cell_height = this.metrics.cell_size.height as f32;
-            let bottom = last_note_y + cell_height + this.ui_px(6.0);
-            rows.add((bottom - (title_y + this.settings_row_visual_height())).max(0.0));
-            // New, and said so after its title, as window opacity is.
-            let ui_font = Rc::clone(&this.ui_font);
-            let title_width = this.measure_text_width(&ui_font, &title).min(text_width);
-            this.paint_beta_badge(
-                layers,
-                tx + title_width + this.ui_px(14.0),
-                title_y,
-                tx + text_width,
-            )?;
-            Ok(rows.bottom)
-        })?;
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
-        Ok(())
-    }
-
-    fn paint_backup(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let row_step = self.settings_row_step();
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-        let staged = crate::state_backup::import_staged();
-        let failed = crate::state_backup::last_import_error();
-        let row_count = 2 + usize::from(staged) + usize::from(failed.is_some());
-        let (card_y, first_row_y) = self.settings_card_geometry(section_y, row_count);
-        let card_height = self.settings_card_height(row_count);
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(card_y + scroll + card_height),
-        );
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-backup-description"),
-            palette.secondary_text,
-            max_width,
-        )?;
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-        self.paint_group_card(layers, x, card_y, max_width, card_height)?;
-        self.paint_action_setting_row(
-            layers,
-            row_x,
-            first_row_y,
-            row_width,
-            &crate::i18n::tr("settings-backup-export"),
-            &crate::i18n::tr("settings-backup-export-description"),
-            &crate::i18n::tr("settings-backup-export-button"),
-            SettingsAction::ExportBackup,
-            false,
-        )?;
-        self.paint_action_setting_row(
-            layers,
-            row_x,
-            first_row_y + row_step,
-            row_width,
-            &crate::i18n::tr("settings-backup-import"),
-            &crate::i18n::tr("settings-backup-import-description"),
-            &crate::i18n::tr("settings-backup-import-button"),
-            SettingsAction::ImportBackup,
-            true,
-        )?;
-        let mut next_row_y = first_row_y + row_step * 2.0;
-        if staged {
-            self.paint_action_setting_row(
-                layers,
-                row_x,
-                next_row_y,
-                row_width,
-                &crate::i18n::tr("settings-backup-import-ready"),
-                &crate::i18n::tr("settings-backup-import-ready-description"),
-                &crate::i18n::tr("settings-backup-quit-button"),
-                SettingsAction::QuitApplication,
-                true,
-            )?;
-            next_row_y += row_step;
-        }
-        if let Some(error) = failed {
-            self.paint_setting_row(
-                layers,
-                row_x,
-                next_row_y,
-                row_width,
-                &crate::i18n::tr("settings-backup-import-failed"),
-                &error,
-                "",
-                true,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Row geometry for the two app-level pages. Unlike `settings_row_step`
-    /// these rows carry no explanation line, so they are a single line tall
-    /// -- the shape macOS System Settings uses for a list of plain facts.
+    /// Single-line setting bands include their own vertical padding.
     fn compact_row_step(&self) -> f32 {
         let cell_height = self.metrics.cell_size.height as f32;
         (cell_height + self.ui_px(48.0))
@@ -18167,23 +14516,6 @@ impl SettingsWindow {
         crate::termwindow::RightSidebarMode::Agents,
     ];
 
-    /// The stored flag for a panel. `None` means the user never chose, which
-    /// every panel reads as on.
-    fn right_sidebar_panel_slot(
-        &mut self,
-        panel: crate::termwindow::RightSidebarMode,
-    ) -> &mut Option<bool> {
-        use crate::termwindow::RightSidebarMode as Panel;
-        let chrome = &mut self.native_settings.chrome;
-        match panel {
-            Panel::Chat => &mut chrome.right_sidebar_files_enabled,
-            Panel::Tasks => &mut chrome.right_sidebar_notes_enabled,
-            Panel::Snippets => &mut chrome.right_sidebar_snippets_enabled,
-            Panel::Agents => &mut chrome.agent_panel_enabled,
-            Panel::Plugin(_) => unreachable!("a plugin's panel is switched with its plugin"),
-        }
-    }
-
     /// Whether the switch shows as on. Deliberately the same predicate the
     /// sidebar itself uses rather than the stored flag: Agents is also gated
     /// by the Lua `agent_status_detection` option, and a switch reading on
@@ -18199,214 +14531,12 @@ impl SettingsWindow {
             Panel::Chat => "right-mode-files",
             Panel::Tasks => "right-mode-notes",
             Panel::Snippets => "right-mode-snippets",
-            Panel::Agents => "right-mode-agents",
+            Panel::Agents => "settings-sidebar-agent-status",
             Panel::Plugin(_) => unreachable!("a plugin's panel is listed with its plugin"),
         })
     }
 
-    fn right_sidebar_panel_description(panel: crate::termwindow::RightSidebarMode) -> String {
-        use crate::termwindow::RightSidebarMode as Panel;
-        crate::i18n::tr(match panel {
-            Panel::Chat => "settings-sidebar-files-description",
-            Panel::Tasks => "settings-sidebar-notes-description",
-            Panel::Snippets => "settings-sidebar-snippets-description",
-            Panel::Agents => "settings-agent-panel-description",
-            Panel::Plugin(_) => unreachable!("a plugin's panel is listed with its plugin"),
-        })
-    }
-
-    fn paint_sidebar_settings(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        max_width: f32,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let body_font = Rc::clone(&self.body_font);
-        let scroll = self.ui.content_scroll.offset;
-        let section_y = self.ui_px(CONTENT_SECTION_Y) - scroll;
-
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            section_y,
-            &crate::i18n::tr("settings-sidebar-description"),
-            palette.secondary_text,
-            max_width,
-        )?;
-        let (card_y, _) = self.settings_card_geometry(section_y, 0);
-        let card_padding = self.ui_px(36.0);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
-        // The band carries its own air, so the card adds little.
-        let layout = CardLayout {
-            top: self.ui_px(12.0),
-            bottom: self.ui_px(12.0),
-            ..self.card_layout()
-        };
-        let card_bottom =
-            self.paint_card_as(layers, x, card_y, max_width, layout, |this, layers, top| {
-                let band = this.compact_row_step();
-                let (tx, tw) = this.paint_band_tile(
-                    layers,
-                    row_x,
-                    top,
-                    band,
-                    row_width,
-                    SvgIcon::PanelRightOpen,
-                    TileColor::Blue,
-                )?;
-                this.paint_toggle_setting_row_with_hint(
-                    layers,
-                    tx,
-                    top,
-                    tw,
-                    band,
-                    &crate::i18n::tr("settings-remember-right-sidebar"),
-                    "settings-remember-right-sidebar-description",
-                    this.native_settings
-                        .chrome
-                        .remember_right_sidebar
-                        .unwrap_or(true),
-                    SettingsAction::ToggleRememberRightSidebar,
-                )?;
-                Ok(top + band)
-            })?;
-        let grid_y = card_bottom + self.settings_section_card_gap();
-        let grid_bottom = self.paint_panel_cards(layers, x, grid_y, max_width)?;
-        // The plugins below the panels: whatever a plugin shows, it shows in
-        // the sidebar.
-        let plugins_title_y = grid_bottom + self.settings_section_card_gap();
-        self.paint_plugins(layers, x, max_width, plugins_title_y)
-    }
-
-    /// The right sidebar's panels as cards, two across where there is room:
-    /// each with its square, its switch, its name and what it is for. A
-    /// panel that is off greys its square. Returns where the cards end.
-    fn paint_panel_cards(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        let panels = Self::RIGHT_SIDEBAR_PANELS;
-        let columns = if width < self.ui_px(900.0) { 1 } else { 2 };
-        let gap = self.ui_px(24.0);
-        let card_width = ((width - gap * (columns - 1) as f32) / columns as f32).floor();
-        let pad = self.ui_px(30.0);
-        let tile = self.ui_px(64.0).round();
-        let cell_height = self.metrics.cell_size.height as f32;
-        let line_step = self.description_line_step();
-        let text_width = (card_width - pad * 2.0).max(0.0);
-        let switch_width = self.ui_px(SWITCH_WIDTH);
-        let switch_height = self.ui_px(SWITCH_HEIGHT);
-        let title_gap = self.ui_px(20.0);
-        let description_gap = self.ui_px(8.0);
-        // Every card as tall as the tallest, so the grid stays a grid.
-        let descriptions: Vec<Vec<String>> = panels
-            .iter()
-            .map(|panel| {
-                self.capped_lines(
-                    &body_font,
-                    &Self::right_sidebar_panel_description(*panel),
-                    text_width,
-                    2,
-                )
-            })
-            .collect();
-        let most_lines = descriptions.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        let card_height = (pad * 2.0
-            + tile
-            + title_gap
-            + cell_height
-            + description_gap
-            + line_step * (most_lines - 1) as f32
-            + cell_height)
-            .round();
-
-        for (index, panel) in panels.iter().copied().enumerate() {
-            let card_x = x + (card_width + gap) * (index % columns) as f32;
-            let card_y = y + (card_height + gap) * (index / columns) as f32;
-            let enabled = self.right_sidebar_panel_enabled(panel);
-            self.draw_rounded_frame(
-                layers,
-                0,
-                card_x,
-                card_y,
-                card_width,
-                card_height,
-                palette.card_bg,
-                palette.separator,
-                self.ui_px(28.0),
-            )?;
-            let (icon, color) = Self::right_sidebar_panel_tile(panel);
-            self.paint_tile(
-                layers,
-                card_x + pad,
-                card_y + pad,
-                tile,
-                icon,
-                if enabled { color } else { TileColor::Gray },
-            )?;
-
-            let action = SettingsAction::ToggleRightSidebarPanel(panel);
-            let switch_x = card_x + card_width - pad - switch_width;
-            let switch_y = card_y + pad + ((tile - switch_height) / 2.0).round();
-            let reach = self.ui_px(10.0);
-            self.ui_context.push(
-                rect(
-                    switch_x - reach,
-                    switch_y - reach,
-                    switch_width + reach * 2.0,
-                    switch_height + reach * 2.0,
-                ),
-                WidgetKind::Button,
-                action,
-            );
-            let hovered = self.ui.interaction.hovered == Some(action);
-            let pressed = self.ui.interaction.pressed == Some(action);
-            self.paint_switch(layers, switch_x, switch_y, enabled, hovered, pressed)?;
-
-            let title_y = card_y + pad + tile + title_gap;
-            self.draw_text(
-                layers,
-                &ui_font,
-                card_x + pad,
-                title_y,
-                &Self::right_sidebar_panel_label(panel),
-                if enabled {
-                    palette.text
-                } else {
-                    palette.secondary_text
-                },
-                text_width,
-            )?;
-            for (line_index, line) in descriptions[index].iter().enumerate() {
-                self.draw_text(
-                    layers,
-                    &body_font,
-                    card_x + pad,
-                    title_y + cell_height + description_gap + line_step * line_index as f32,
-                    line,
-                    if enabled {
-                        palette.secondary_text
-                    } else {
-                        palette.muted_text
-                    },
-                    text_width,
-                )?;
-            }
-        }
-        let rows = (panels.len() + columns - 1) / columns;
-        Ok(y + (card_height + gap) * rows as f32 - gap)
-    }
-
-    /// The square a panel's card carries.
+    /// The coloured tile beside a panel switch.
     fn right_sidebar_panel_tile(
         panel: crate::termwindow::RightSidebarMode,
     ) -> (SvgIcon, TileColor) {
@@ -18440,34 +14570,31 @@ impl SettingsWindow {
         let row_x = x + card_padding;
         let row_width = max_width - card_padding * 2.0;
 
-        // In the primary colour when it is news: a change refused, or the
-        // host gone, which makes the list below only what was last heard.
-        let (description, description_color) =
-            match (crate::plugins::refused(), crate::plugins::trouble()) {
-                (Some(why), _) => (
-                    settings_tr("settings-plugins-refused", &[("reason", why)]),
-                    palette.text,
-                ),
-                (None, Some(why)) => (
-                    settings_tr("settings-plugins-unavailable", &[("reason", why)]),
-                    palette.text,
-                ),
-                (None, None) => (
-                    crate::i18n::tr("settings-plugins-description"),
-                    palette.secondary_text,
-                ),
-            };
-        self.draw_text(
+        // Show a failure once, in full, even when the host has never
+        // returned a list. A cached list below it may be out of date.
+        let trouble = crate::plugins::trouble();
+        let failure = match (crate::plugins::refused(), trouble.as_ref()) {
+            (Some(why), _) => Some(settings_tr("settings-plugins-refused", &[("reason", why)])),
+            (None, Some(why)) => Some(settings_tr(
+                "settings-plugins-unavailable",
+                &[("reason", why.clone())],
+            )),
+            (None, None) => None,
+        };
+        let card_y = self.paint_section_note(
             layers,
-            &body_font,
             x,
             title_y,
-            &description,
-            description_color,
             max_width,
+            failure
+                .as_deref()
+                .unwrap_or(&crate::i18n::tr("settings-section-plugins")),
+            if failure.is_some() {
+                palette.text
+            } else {
+                palette.muted_text
+            },
         )?;
-
-        let card_y = title_y + self.settings_section_card_gap().min(self.ui_px(54.0));
         let bottom = self.paint_card(layers, x, card_y, max_width, |this, layers, top| {
             let mut rows = RowCursor::new(top, this);
             let (tx, tw) = this.paint_row_tile(
@@ -18513,105 +14640,108 @@ impl SettingsWindow {
 
         self.ui.plugin_switches.clear();
         self.ui.plugin_backgrounds.clear();
-        self.ui.plugin_background_pill = None;
         let plugins = crate::plugins::plugins().filter(|plugins| !plugins.is_empty());
+        if plugins.is_none() && trouble.is_some() {
+            self.finish_preferences_layout(bottom, scroll);
+            return Ok(());
+        }
         let list_y = bottom + self.settings_section_card_gap();
-        let bottom = self.paint_card(layers, x, list_y, max_width, |this, layers, top| {
-            let Some(plugins) = plugins else {
-                let label = match crate::plugins::trouble() {
-                    Some(why) => settings_tr("settings-plugins-unavailable", &[("reason", why)]),
-                    None => crate::i18n::tr("settings-plugins-loading"),
+        let layout = CardLayout {
+            description_lines: usize::MAX,
+            ..self.card_layout()
+        };
+        let bottom =
+            self.paint_card_as(layers, x, list_y, max_width, layout, |this, layers, top| {
+                let Some(plugins) = plugins else {
+                    let label = crate::i18n::tr("settings-plugins-loading");
+                    this.draw_text(
+                        layers,
+                        &body_font,
+                        row_x,
+                        top,
+                        &label,
+                        palette.secondary_text,
+                        row_width,
+                    )?;
+                    return Ok(top + this.metrics.cell_size.height as f32);
                 };
-                this.draw_text(
-                    layers,
-                    &body_font,
-                    row_x,
-                    top,
-                    &label,
-                    palette.secondary_text,
-                    row_width,
-                )?;
-                return Ok(top + this.metrics.cell_size.height as f32);
-            };
-            let mut rows = RowCursor::new(top, this);
-            for plugin in plugins.iter() {
-                let description = plugin_row_description(plugin);
-                let (icon, color) = plugin_tile(plugin);
-                let (tx, tw) =
-                    this.paint_row_tile(layers, row_x, rows.y, row_width, icon, color)?;
-                if plugin.builtin {
-                    // Its switch is its panel's, among the panels above.
-                    rows.add(this.paint_label_row(
-                        layers,
-                        tx,
-                        rows.y,
-                        tw,
-                        &plugin.name,
-                        &description,
-                        rows.rule(),
-                    )?);
-                    continue;
-                }
-                if matches!(
-                    plugin.state,
-                    State::Invalid { .. } | State::Unsupported { .. }
-                ) {
-                    // Nothing a switch could do for it.
-                    rows.add(this.paint_setting_row(
-                        layers,
-                        tx,
-                        rows.y,
-                        tw,
-                        &plugin.name,
-                        &description,
-                        &crate::i18n::tr("settings-plugins-unusable"),
-                        rows.rule(),
-                    )?);
-                    continue;
-                }
-                let key = plugin_key(&plugin.id);
-                if plugin.state == State::New && crate::plugins::switching(&plugin.id).is_none() {
-                    // Never let run: a button, not a switch, so that it
-                    // takes a press made for it.
+                let mut rows = RowCursor::new(top, this);
+                for plugin in plugins.iter() {
+                    let description = plugin_row_description(plugin);
+                    let (icon, color) = plugin_tile(plugin);
+                    let (tx, tw) =
+                        this.paint_row_tile(layers, row_x, rows.y, row_width, icon, color)?;
+                    if plugin.builtin {
+                        // Its switch is its panel's, among the panels above.
+                        rows.add(this.paint_label_row(
+                            layers,
+                            tx,
+                            rows.y,
+                            tw,
+                            &plugin.name,
+                            &description,
+                            rows.rule(),
+                        )?);
+                        continue;
+                    }
+                    if matches!(
+                        plugin.state,
+                        State::Invalid { .. } | State::Unsupported { .. }
+                    ) {
+                        // Nothing a switch could do for it.
+                        rows.add(this.paint_setting_row(
+                            layers,
+                            tx,
+                            rows.y,
+                            tw,
+                            &plugin.name,
+                            &description,
+                            &crate::i18n::tr("settings-plugins-unusable"),
+                            rows.rule(),
+                        )?);
+                        continue;
+                    }
+                    let key = plugin_key(&plugin.id);
+                    if plugin.state == State::New && crate::plugins::switching(&plugin.id).is_none()
+                    {
+                        // Never let run: a button, not a switch, so that it
+                        // takes a press made for it.
+                        this.ui
+                            .plugin_switches
+                            .push((key, plugin.id.clone(), false));
+                        rows.add(this.paint_action_setting_row(
+                            layers,
+                            tx,
+                            rows.y,
+                            tw,
+                            &plugin.name,
+                            &description,
+                            &crate::i18n::tr("settings-plugins-allow"),
+                            SettingsAction::AllowPlugin(key),
+                            rows.rule(),
+                        )?);
+                        continue;
+                    }
+                    let enabled = crate::plugins::switching(&plugin.id).unwrap_or(plugin.enabled);
                     this.ui
                         .plugin_switches
-                        .push((key, plugin.id.clone(), false));
-                    rows.add(this.paint_action_setting_row(
+                        .push((key, plugin.id.clone(), enabled));
+                    rows.add(this.paint_plugin_row(
                         layers,
                         tx,
                         rows.y,
                         tw,
-                        &plugin.name,
+                        key,
+                        plugin,
                         &description,
-                        &crate::i18n::tr("settings-plugins-allow"),
-                        SettingsAction::AllowPlugin(key),
+                        enabled,
                         rows.rule(),
                     )?);
-                    continue;
                 }
-                let enabled = crate::plugins::switching(&plugin.id).unwrap_or(plugin.enabled);
-                this.ui
-                    .plugin_switches
-                    .push((key, plugin.id.clone(), enabled));
-                rows.add(this.paint_plugin_row(
-                    layers,
-                    tx,
-                    rows.y,
-                    tw,
-                    key,
-                    plugin,
-                    &description,
-                    enabled,
-                    rows.rule(),
-                )?);
-            }
-            Ok(rows.bottom)
-        })?;
+                Ok(rows.bottom)
+            })?;
 
-        self.ui.content_scroll.set_extents(
-            self.content_viewport_extent(),
-            self.settings_content_extent(bottom + scroll),
-        );
+        self.finish_preferences_layout(bottom, scroll);
         Ok(())
     }
 
@@ -18653,71 +14783,59 @@ impl SettingsWindow {
             toggle,
         );
         let mut text_right = switch_x - self.ui_px(24.0);
-
+        let mut below = None;
         if enabled {
             self.ui
                 .plugin_backgrounds
                 .push((key, plugin.id.clone(), plugin.background_default));
             let chosen = crate::plugins::choosing(&plugin.id).unwrap_or(plugin.background);
             let label = crate::i18n::tr(background_label(chosen));
-            // As `dropdown_pill_rect` sizes the others.
-            let pill_width = (self.measure_text_width(&self.control_font, &label)
-                + self.ui_px(88.0))
-            .max(self.ui_px(120.0));
-            let pill = rect(
-                switch_x - self.ui_px(16.0) - pill_width,
-                control_y,
-                pill_width,
-                control_height,
-            );
-            let menu = SettingsAction::TogglePluginBackgroundMenu(key);
-            self.ui_context.push(pill, WidgetKind::Button, menu);
-            let open = self.ui.open_dropdown == Some(SettingsDropdown::PluginBackground(key));
-            let hovered = self.ui.interaction.hovered == Some(menu);
-            let pressed = self.ui.interaction.pressed == Some(menu);
-            let bg = if pressed || hovered {
-                palette.control_hover_bg
+            let width_to_switch = (switch_x - self.ui_px(16.0) - x).max(0.0);
+            let pill = self.menu_button_rect(x, control_y, width_to_switch, &label);
+            let remaining = pill.min_x() - x - self.ui_px(24.0);
+            if remaining >= width * 0.35 {
+                self.paint_menu_button(
+                    layers,
+                    pill,
+                    &label,
+                    SettingsDropdown::PluginBackground(key),
+                    SettingsAction::TogglePluginBackgroundMenu(key),
+                    true,
+                )?;
+                text_right = pill.min_x() - self.ui_px(24.0);
             } else {
-                palette.control_bg
-            };
-            let border = if open {
-                palette.nav_selected_bg
-            } else if hovered || pressed {
-                palette.separator
-            } else {
-                palette.control_border
-            };
-            self.paint_dropdown_pill(layers, pill, &label, bg, border)?;
-            if open {
-                self.ui.plugin_background_pill = Some((key, pill));
+                below = Some(label);
             }
-            text_right = pill.origin.x - self.ui_px(24.0);
         }
 
-        let text_width = (text_right - x).max(width * 0.35);
+        let text_width = (text_right - x).max(1.0);
         self.draw_text(layers, &ui_font, x, y, &plugin.name, palette.text, text_width)?;
-        let extra = self.draw_row_description(layers, x, y, description, text_width)?;
-        let hovered = self.ui.interaction.hovered == Some(toggle);
-        let pressed = self.ui.interaction.pressed == Some(toggle);
+        let mut extra = self.draw_row_description(layers, x, y, description, text_width)?;
+        if let Some(label) = below {
+            let top = y + self.settings_row_visual_height() + extra + self.ui_px(10.0);
+            let pill = self.menu_button_rect(x, top, width, &label);
+            self.paint_menu_button(
+                layers,
+                pill,
+                &label,
+                SettingsDropdown::PluginBackground(key),
+                SettingsAction::TogglePluginBackgroundMenu(key),
+                true,
+            )?;
+            extra += pill.height() + self.ui_px(10.0);
+        }
         self.paint_switch(
             layers,
             switch_x,
             control_y + (control_height - self.ui_px(SWITCH_HEIGHT)) / 2.0,
             enabled,
-            hovered,
-            pressed,
+            toggle,
         )?;
         Ok(extra)
     }
 
-    /// The menu of how long plugin `key` runs unused, under its `pill`: each
-    /// choice by its name and what it means, the manifest's said to be so.
-    fn paint_plugin_background_menu(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        key: u64,
-        pill: window::RectF,
-    ) -> anyhow::Result<()> {
+    /// Include the manifest default in the background choices.
+    fn plugin_background_options(&self, key: u64) -> Vec<(String, String, SettingsAction, bool)> {
         use thinkterm_plugin_channel::registry::Background;
         let Some((_, id, default)) = self
             .ui
@@ -18726,7 +14844,7 @@ impl SettingsWindow {
             .find(|(shown, _, _)| *shown == key)
             .cloned()
         else {
-            return Ok(());
+            return Vec::new();
         };
         let chosen = crate::plugins::plugins()
             .and_then(|plugins| plugins.into_iter().find(|plugin| plugin.id == id))
@@ -18752,78 +14870,7 @@ impl SettingsWindow {
                     )
                 })
                 .collect();
-        self.paint_described_dropdown_menu(layers, pill, &options)
-    }
-
-    /// [`paint_dropdown_menu`], with a line under each choice saying what it
-    /// means: under `pill`, as wide as its longest line and flush with the
-    /// pill's right edge -- over it, where there is no room below. Painted on
-    /// the top layer, so the icons of the rows it covers do not show through.
-    fn paint_described_dropdown_menu(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        pill: window::RectF,
-        options: &[(String, String, SettingsAction, bool)],
-    ) -> anyhow::Result<()> {
-        let control_font = Rc::clone(&self.control_font);
-        let line = self.metrics.cell_size.height as f32;
-        let row_height = line * 2.0 + self.ui_px(DROPDOWN_ROW_EXTRA_HEIGHT);
-        let menu_height = self.dropdown_menu_height(options.len(), row_height);
-        let widest = options
-            .iter()
-            .map(|(label, meaning, _, _)| {
-                self.measure_text_width(&control_font, label)
-                    .max(self.measure_text_width(&control_font, meaning))
-            })
-            .fold(0.0, f32::max);
-        let right = pill.origin.x + pill.size.width;
-        let width = (widest + self.dropdown_label_inset() + self.ui_px(DROPDOWN_PADDING_X))
-            .max(pill.size.width)
-            .min(right - self.ui_px(8.0));
-        let x = right - width;
-        let below = pill.origin.y + pill.size.height + self.ui_px(8.0);
-        let y = if below + menu_height <= self.content_bottom() - self.ui_px(8.0) {
-            below
-        } else {
-            (pill.origin.y - self.ui_px(8.0) - menu_height).max(self.content_scroll_area_top())
-        };
-        let card = self.paint_dropdown_card(layers, rect(x, y, width, menu_height))?;
-        let text_x = x + self.dropdown_label_inset();
-        let text_width = x + width - self.ui_px(DROPDOWN_PADDING_X) - text_x;
-        let mut row_y = y + self.ui_px(DROPDOWN_PADDING_Y);
-        for (label, meaning, action, selected) in options {
-            let top = row_y + self.ui_px(DROPDOWN_ROW_EXTRA_HEIGHT) / 2.0;
-            self.paint_dropdown_row(
-                layers,
-                &card,
-                rect(x, row_y, width, row_height),
-                top,
-                *action,
-                *selected,
-            )?;
-            self.draw_text_on_layer(
-                layers,
-                DROPDOWN_LAYER,
-                &control_font,
-                text_x,
-                top,
-                label,
-                card.text,
-                text_width,
-            )?;
-            self.draw_text_on_layer(
-                layers,
-                DROPDOWN_LAYER,
-                &control_font,
-                text_x,
-                top + line,
-                meaning,
-                card.secondary_text,
-                text_width,
-            )?;
-            row_y += row_height;
-        }
-        Ok(())
+        options
     }
 
     fn paint_update(
@@ -18835,9 +14882,6 @@ impl SettingsWindow {
         let palette = self.palette();
         let body_font = Rc::clone(&self.body_font);
         let scroll = self.ui.content_scroll.offset;
-        let card_padding = self.ui_px(HERO_PADDING);
-        let row_x = x + card_padding;
-        let row_width = max_width - card_padding * 2.0;
         let gap = self.settings_section_card_gap();
 
         let hero = self.update_hero();
@@ -19014,151 +15058,27 @@ impl SettingsWindow {
             hero_buttons,
         )?;
 
-        // One line each: whether and how often the app looks by itself,
-        // then when it last did.
-        let card_y = hero_y + hero_height + gap;
-        let card_height = self.compact_card_height(4);
-        let row_step = self.compact_row_step();
-        let first_row_y = card_y + self.ui_px(12.0);
-        self.paint_group_card(layers, x, card_y, max_width, card_height)?;
-        let (tx, tw) = self.paint_band_tile(
+        let checked_bottom = self.paint_preferences_group(
             layers,
-            row_x,
-            first_row_y,
-            row_step,
-            row_width,
-            SvgIcon::RefreshCw,
-            TileColor::Green,
+            x,
+            hero_y + hero_height + gap,
+            max_width,
+            Group::Updates,
+            Group::Updates.rows(),
         )?;
-        self.paint_toggle_setting_row_with_hint(
+        let downloads_bottom = self.paint_preferences_group(
             layers,
-            tx,
-            first_row_y,
-            tw,
-            row_step,
-            &crate::i18n::tr("settings-update-automatic"),
-            "settings-update-automatic-description",
-            crate::native_settings::checks_for_updates(&self.native_settings),
-            SettingsAction::ToggleCheckForUpdates,
-        )?;
-        let install_row_y = first_row_y + row_step;
-        self.paint_separator(layers, tx, install_row_y, tw)?;
-        let (tx, tw) = self.paint_band_tile(
-            layers,
-            row_x,
-            install_row_y,
-            row_step,
-            row_width,
-            SvgIcon::Download,
-            TileColor::Blue,
-        )?;
-        self.paint_toggle_setting_row_with_hint(
-            layers,
-            tx,
-            install_row_y,
-            tw,
-            row_step,
-            &crate::i18n::tr("settings-update-auto-install"),
-            "settings-update-auto-install-description",
-            self.native_settings
-                .workspaces
-                .install_updates_automatically,
-            SettingsAction::ToggleAutomaticInstall,
-        )?;
-        let frequency_row_y = install_row_y + row_step;
-        self.paint_separator(layers, tx, frequency_row_y, tw)?;
-        let (tx, tw) = self.paint_band_tile(
-            layers,
-            row_x,
-            frequency_row_y,
-            row_step,
-            row_width,
-            SvgIcon::Calendar,
-            TileColor::Orange,
-        )?;
-        let frequency = format_check_interval(
-            crate::native_settings::update_check_interval_seconds(&self.native_settings),
-        );
-        self.paint_band_dropdown_row(
-            layers,
-            (tx, frequency_row_y, tw, row_step),
-            SettingsDropdown::UpdateFrequency,
-            SettingsAction::ToggleUpdateFrequencyMenu,
-            &crate::i18n::tr("settings-update-frequency"),
-            "settings-update-frequency-description",
-            &frequency,
-            crate::native_settings::checks_for_updates(&self.native_settings),
-        )?;
-        let checked_row_y = frequency_row_y + row_step;
-        let (tx, tw) = self.paint_band_tile(
-            layers,
-            row_x,
-            checked_row_y,
-            row_step,
-            row_width,
-            SvgIcon::Timer,
-            TileColor::Blue,
-        )?;
-        let last_checked = self
-            .ui
-            .update_status
-            .as_ref()
-            .and_then(|status| status.last_checked)
-            .map(format_last_checked)
-            .unwrap_or_else(|| crate::i18n::tr("settings-update-never"));
-        self.paint_compact_row(
-            layers,
-            tx,
-            checked_row_y,
-            tw,
-            &crate::i18n::tr("settings-update-last-checked"),
-            &last_checked,
-            true,
-        )?;
-
-        // Two choices: where updates download from, and what updating a
-        // remote server does to its sessions.
-        let toggle_card_y = card_y + card_height + gap;
-        let toggle_card_height = self.compact_card_height(2);
-        self.paint_group_card(layers, x, toggle_card_y, max_width, toggle_card_height)?;
-        let source_row_y = toggle_card_y + self.ui_px(12.0);
-        let (tx, tw) = self.paint_band_tile(
-            layers,
-            row_x,
-            source_row_y,
-            row_step,
-            row_width,
-            SvgIcon::Download,
-            TileColor::Teal,
-        )?;
-        self.paint_download_source_row(layers, tx, source_row_y, tw, row_step)?;
-        let toggle_row_y = source_row_y + row_step;
-        self.paint_separator(layers, tx, toggle_row_y, tw)?;
-        let (tx, tw) = self.paint_band_tile(
-            layers,
-            row_x,
-            toggle_row_y,
-            row_step,
-            row_width,
-            SvgIcon::Server,
-            TileColor::Slate,
-        )?;
-        self.paint_toggle_setting_row_with_hint(
-            layers,
-            tx,
-            toggle_row_y,
-            tw,
-            self.compact_row_step(),
-            &crate::i18n::tr("settings-remote-update-keep-sessions"),
-            "settings-remote-update-keep-sessions-description",
-            self.native_settings.workspaces.remote_update_keeps_sessions,
-            SettingsAction::ToggleRemoteUpdateKeepsSessions,
+            x,
+            checked_bottom + gap,
+            max_width,
+            Group::Downloads,
+            Group::Downloads.rows(),
         )?;
 
         // Under the facts: what went wrong, if something did -- the card
         // above only has room to say that it did -- then what an install
         // would do here, or why this page cannot do one.
-        let note_y = toggle_card_y + toggle_card_height + gap;
+        let note_y = downloads_bottom + gap;
         let line_step = self.metrics.cell_size.height as f32 + self.ui_px(6.0);
         let mut notes: Vec<(String, LinearRgba)> = Vec::new();
         let failure = match (&install, &check) {
@@ -19427,20 +15347,7 @@ impl SettingsWindow {
         )
     }
 
-    /// A row's note under its description, wrapped as the description is:
-    /// one line in English is often two in French or German.
-    fn draw_row_note(
-        &self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        note: &str,
-        width: f32,
-    ) -> anyhow::Result<f32> {
-        self.draw_row_note_in_lines(layers, x, y, note, width, self.ui.row_description_lines)
-    }
-
-    /// `draw_row_note` in at most `most` lines.
+    /// A row note, wrapped to the requested number of lines.
     fn draw_row_note_in_lines(
         &self,
         layers: &mut TripleLayerQuadAllocator<'_>,
@@ -19582,8 +15489,7 @@ impl SettingsWindow {
         Ok((x + indent, (width - indent).max(0.0)))
     }
 
-    /// A coloured square `side` pixels across with `icon` on it in white,
-    /// lit like the tab icons (`ui::tile`).
+    /// Settings keeps the colour on the ground by day and on the symbol at night.
     fn paint_tile(
         &self,
         layers: &mut TripleLayerQuadAllocator<'_>,
@@ -19598,6 +15504,15 @@ impl SettingsWindow {
             self.dimensions,
             &self.metrics,
         );
+        let dark = self.ui.motion.tile_darkness();
+        let (ground, ink) = color.tile_colours(dark);
+        let style = crate::ui::tile::TileStyle {
+            fill_top_lighten: ROW_TILE.fill_top_lighten - 0.06 * dark,
+            fill_bottom_darken: ROW_TILE.fill_bottom_darken + 0.90 * dark,
+            rim_top_lighten: ROW_TILE.rim_top_lighten - 0.08 * dark,
+            shadow_alpha_dark: ROW_TILE.shadow_alpha_light,
+            ..ROW_TILE
+        };
         crate::ui::tile::draw_tile(
             &ctx,
             layers,
@@ -19606,28 +15521,19 @@ impl SettingsWindow {
             y,
             side,
             (side * ROW_TILE_RADIUS).round(),
-            color.linear(),
+            ground,
             self.chrome_palette.is_dark(),
-            &ROW_TILE,
+            &style,
         )?;
-        let glyph = (side * ROW_TILE_GLYPH).round();
+        let glyph = (side * (ROW_TILE_GLYPH + dark * 0.07)).round();
         self.draw_svg_icon(
             layers,
             icon,
             x + (side - glyph) / 2.0,
             y + (side - glyph) / 2.0,
             glyph,
-            LinearRgba::with_srgba(0xFF, 0xFF, 0xFF, 0xFF),
+            ink,
         )
-    }
-
-    /// Remember where a dropdown's closed face was painted this frame, as
-    /// the `(x, y, width)` its open menu hangs from.
-    fn note_dropdown_anchor(&mut self, dropdown: SettingsDropdown, geometry: (f32, f32, f32)) {
-        self.ui
-            .dropdown_anchors
-            .retain(|(noted, _)| *noted != dropdown);
-        self.ui.dropdown_anchors.push((dropdown, geometry));
     }
 
     fn paint_label_row(
@@ -19650,7 +15556,7 @@ impl SettingsWindow {
     }
 
     fn paint_setting_row(
-        &self,
+        &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         x: f32,
         y: f32,
@@ -19669,7 +15575,7 @@ impl SettingsWindow {
         let control_x = x + width - control_width;
         let control_y = y + self.ui_px(4.0);
         let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
+        self.paint_preference_label(layers, x, y, text_width, label, None, palette.text)?;
         let extra = self.draw_row_description(layers, x, y, description, text_width)?;
         self.draw_rounded_frame(
             layers,
@@ -19692,54 +15598,6 @@ impl SettingsWindow {
             control_width - self.ui_px(26.0),
         )?;
         Ok(extra)
-    }
-
-    /// An iOS-style switch: a pill track with a circular knob. Replaces the
-    /// On/Off word pill, which read as a value to be inspected rather than a
-    /// control to be flipped.
-    fn paint_switch(
-        &self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        enabled: bool,
-        hovered: bool,
-        pressed: bool,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let width = self.ui_px(SWITCH_WIDTH);
-        let height = self.ui_px(SWITCH_HEIGHT);
-        let inset = self.ui_px(SWITCH_KNOB_INSET);
-        let knob = height - inset * 2.0;
-
-        // Shared with the in-window switch, which this cannot call: that one
-        // draws through a DrawContext and this window has its own primitives.
-        let track = crate::ui::widgets::toggle_track_color(
-            self.chrome_palette,
-            enabled,
-            hovered,
-            pressed,
-        );
-        // Passing the fill as the border makes draw_rounded_frame skip the
-        // ring: a stroke the same colour only hardens the pill's edge.
-        let border = track;
-        self.draw_rounded_frame(layers, 0, x, y, width, height, track, border, height / 2.0)?;
-
-        let knob_x = if enabled {
-            x + width - inset - knob
-        } else {
-            x + inset
-        };
-        self.draw_rounded_rect(
-            layers,
-            0,
-            knob_x,
-            y + inset,
-            knob,
-            knob,
-            palette.on_accent,
-            knob / 2.0,
-        )
     }
 
     fn paint_toggle_setting_row(
@@ -19772,8 +15630,6 @@ impl SettingsWindow {
         self.ui_context
             .push(control_rect, WidgetKind::Button, action);
 
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
         self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
         let extra = self.draw_row_description(layers, x, y, description, text_width)?;
         // The switch sits at the right edge of the control column; the
@@ -19783,8 +15639,7 @@ impl SettingsWindow {
             control_x + control_width - self.ui_px(SWITCH_WIDTH),
             control_y + (self.ui_px(CONTROL_HEIGHT) - self.ui_px(SWITCH_HEIGHT)) / 2.0,
             enabled,
-            hovered,
-            pressed,
+            action,
         )?;
         Ok(extra)
     }
@@ -19798,21 +15653,30 @@ impl SettingsWindow {
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         x: f32,
-        y: f32,
+        top: f32,
+        available: f32,
         prompt: WorkPrompt,
         moments: WorkMoments,
         active: bool,
     ) -> anyhow::Result<f32> {
         let palette = self.palette();
         let font = Rc::clone(&self.ui_font);
-        let height = self.ui_px(WORK_MOMENT_CHIP_HEIGHT);
+        let height = self
+            .ui_px(WORK_MOMENT_CHIP_HEIGHT)
+            .max(self.description_line_step());
+        let mut y = top;
         let check = self.ui_px(WORK_MOMENT_CHECK_SIDE);
         let pad = self.ui_px(12.0);
         let mut chip_x = x;
         for moment in WorkMoment::ALL {
             let label = crate::i18n::tr(work_moment_label_key(moment));
             let label_width = self.measure_text_width(&font, &label);
-            let width = pad + check + self.ui_px(10.0) + label_width + pad + self.ui_px(4.0);
+            let width = (pad + check + self.ui_px(10.0) + label_width + pad + self.ui_px(4.0))
+                .min(available);
+            if chip_x > x && chip_x + width > x + available {
+                chip_x = x;
+                y += height + self.ui_px(10.0);
+            }
             let action = SettingsAction::ToggleWorkMoment(prompt, moment);
             let state = if !active {
                 ControlState::Disabled
@@ -19842,23 +15706,24 @@ impl SettingsWindow {
 
             let check_x = chip_x + pad;
             let check_y = y + (height - check) / 2.0;
-            let ticked = moments.includes(moment);
-            if ticked {
-                let fill = if active {
-                    self.chrome_palette.accent
-                } else {
-                    palette.muted_text
-                };
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    check_x,
-                    check_y,
-                    check,
-                    check,
-                    fill,
-                    self.ui_px(6.0),
-                )?;
+            let amount = self.ui.motion.highlight(action, moments.includes(moment));
+            let checked = if active {
+                self.chrome_palette.accent
+            } else {
+                palette.muted_text
+            };
+            self.draw_rounded_frame(
+                layers,
+                0,
+                check_x,
+                check_y,
+                check,
+                check,
+                crate::ui::color::mix(palette.control_bg, checked, amount),
+                crate::ui::color::mix(palette.control_border, checked, amount),
+                self.ui_px(6.0),
+            )?;
+            if amount > 0.0 {
                 let glyph = (check * 0.75).round();
                 self.draw_svg_icon(
                     layers,
@@ -19866,19 +15731,7 @@ impl SettingsWindow {
                     check_x + (check - glyph) / 2.0,
                     check_y + (check - glyph) / 2.0,
                     glyph,
-                    palette.on_accent,
-                )?;
-            } else {
-                self.draw_rounded_frame(
-                    layers,
-                    0,
-                    check_x,
-                    check_y,
-                    check,
-                    check,
-                    palette.control_bg,
-                    palette.control_border,
-                    self.ui_px(6.0),
+                    palette.on_accent.mul_alpha(amount),
                 )?;
             }
             let text_x = check_x + check + self.ui_px(10.0);
@@ -19893,11 +15746,11 @@ impl SettingsWindow {
                 } else {
                     palette.muted_text
                 },
-                label_width + self.ui_px(4.0),
+                (chip_x + width - pad - text_x).max(0.0),
             )?;
             chip_x += width + self.ui_px(10.0);
         }
-        Ok(height)
+        Ok(y + height - top)
     }
 
     fn persist_work_prompt(&mut self, prompt: WorkPrompt) -> anyhow::Result<()> {
@@ -19905,11 +15758,9 @@ impl SettingsWindow {
         let saved = crate::native_settings::update(|settings| {
             prompt.merge(&workspaces, &mut settings.workspaces);
         });
-        self.set_native_settings(match &saved {
-            Ok(settings) => settings.as_ref().clone(),
-            Err(_) => crate::native_settings::load(),
-        });
-        saved.map(drop)
+        let saved = self.preference_result(Setting::Notification(prompt), saved)?;
+        self.set_native_settings(saved.as_ref().clone());
+        Ok(())
     }
 
     /// Save a change to one of the Notifications card's prompts, and show
@@ -20227,10 +16078,8 @@ impl SettingsWindow {
         Ok(extra)
     }
 
-    /// A single-line band like `paint_toggle_setting_row_with_hint`, with a
-    /// button on the right instead of a switch: the label and its hint
-    /// icon on the left, the button centred in the band.
-    fn paint_button_setting_row_with_hint(
+    /// A compact action row. A translated title can wrap beside its button.
+    fn paint_button_band(
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         x: f32,
@@ -20238,102 +16087,34 @@ impl SettingsWindow {
         width: f32,
         band_height: f32,
         label: &str,
-        hint_key: &'static str,
+        hint: Option<Hint>,
         button: &str,
         action: SettingsAction,
         draw_top_rule: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<f32> {
         if draw_top_rule {
             self.paint_separator(layers, x, y, width)?;
         }
         let control_height = self.ui_px(CONTROL_HEIGHT);
         let control_y = y + ((band_height - control_height) / 2.0).max(0.0);
-        let button_width = self.button_width_for_label(button, 120.0);
+        let button_width = self.button_width_for_label(button, 120.0).min(width * 0.62);
         let button_x = x + width - button_width;
-        let cell_height = self.metrics.cell_size.height as f32;
-        let icon_size = self.ui_px(HINT_ICON_SIDE);
-        let icon_gap = self.ui_px(HINT_ICON_GAP);
-        let text_width = (button_x - x - icon_size - icon_gap - 24.0).max(width * 0.45);
-
-        let label_y = control_y + (control_height - cell_height) / 2.0;
-        self.paint_hinted_label(layers, x, label_y, text_width, label, hint_key)?;
-
-        self.draw_button(layers, button_x, control_y, button_width, button, action)
-    }
-
-    /// A row's label with an ⓘ after it; hovering the icon shows
-    /// `hint_key`'s text in a bubble (`paint_hint_overlay`). The label gets
-    /// `text_width` and the icon follows whatever of it the label used.
-    fn paint_hinted_label(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        label_y: f32,
-        text_width: f32,
-        label: &str,
-        hint_key: &'static str,
-    ) -> anyhow::Result<()> {
-        let text = self.palette().text;
-        self.paint_hinted_label_in(layers, x, label_y, text_width, label, hint_key, text)
-    }
-
-    /// `paint_hinted_label` with the label in `color`.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_hinted_label_in(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        label_y: f32,
-        text_width: f32,
-        label: &str,
-        hint_key: &'static str,
-        color: LinearRgba,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let icon_size = self.ui_px(HINT_ICON_SIDE);
-        let icon_gap = self.ui_px(HINT_ICON_GAP);
-        self.draw_text(layers, &ui_font, x, label_y, label, color, text_width)?;
-        let shown = self.text_with_ellipsis(&ui_font, label, text_width);
-        let label_width = self.measure_text_width(&ui_font, &shown);
-
-        let icon_x = x + label_width + icon_gap;
-        let icon_y = self.ui_text_center_y(label_y) - icon_size / 2.0;
-        let hint = SettingsAction::Hint(hint_key);
-        let reach = self.ui_px(6.0);
-        self.ui_context.push(
-            rect(
-                icon_x - reach,
-                icon_y - reach,
-                icon_size + reach * 2.0,
-                icon_size + reach * 2.0,
-            ),
-            WidgetKind::Hint,
-            hint,
-        );
-        let icon_hovered = self.ui.interaction.hovered == Some(hint);
-        self.draw_svg_icon(
+        let extra = self.paint_wrapped_label(
             layers,
-            SvgIcon::Info,
-            icon_x,
-            icon_y,
-            icon_size,
-            if icon_hovered {
-                palette.text
-            } else {
-                palette.muted_text
-            },
+            x,
+            self.control_text_y(control_y, control_height),
+            button_x - x - self.ui_px(24.0),
+            label,
+            hint,
+            self.palette().text,
         )?;
-        if icon_hovered {
-            self.ui.hint = Some((hint_key, icon_x, icon_y, icon_size));
-        }
-        Ok(())
+        self.draw_button(layers, button_x, control_y, button_width, button, action)?;
+        Ok(extra)
     }
 
-    /// A toggle row whose explanation lives behind an ⓘ after the label:
-    /// hovering the icon shows it in a bubble (`paint_hint_overlay`), so a
-    /// long one is neither cut short nor given a line of its own.
-    fn paint_toggle_setting_row_with_hint(
+    /// A switch at the trailing edge. The whole control column takes clicks.
+    /// Returns the extra height of a wrapped title in a flexible card.
+    fn paint_switch_band(
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         x: f32,
@@ -20341,39 +16122,46 @@ impl SettingsWindow {
         width: f32,
         band_height: f32,
         label: &str,
-        hint_key: &'static str,
+        hint_key: Option<Hint>,
         enabled: bool,
         action: SettingsAction,
-    ) -> anyhow::Result<()> {
-        let control_width = self.settings_control_width(width);
+    ) -> anyhow::Result<f32> {
+        let label_room = self.measure_text_width(&self.ui_font, label)
+            + self.ui_px(24.0)
+            + self.help_width(hint_key);
+        let control_width = self
+            .settings_control_width(width)
+            .min(width - label_room)
+            .max(self.ui_px(SWITCH_WIDTH));
         let control_x = x + width - control_width;
         let control_height = self.ui_px(CONTROL_HEIGHT);
         // `y` is the top of a single-line band; the switch and the label
         // sit in its middle.
         let control_y = y + ((band_height - control_height) / 2.0).max(0.0);
-        let cell_height = self.metrics.cell_size.height as f32;
-        let icon_size = self.ui_px(HINT_ICON_SIDE);
-        let icon_gap = self.ui_px(HINT_ICON_GAP);
-        let text_width = (control_x - x - icon_size - icon_gap - 24.0).max(width * 0.45);
+        let text_width = (control_x - x - self.ui_px(24.0)).max(0.0);
         let control_rect = rect(control_x, control_y, control_width, control_height);
         self.ui_context
             .push(control_rect, WidgetKind::Button, action);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
 
-        // One line, centred on the switch.
-        let label_y = control_y + (control_height - cell_height) / 2.0;
-        self.paint_hinted_label(layers, x, label_y, text_width, label, hint_key)?;
+        let label_y = self.control_text_y(control_y, control_height);
+        let extra = self.paint_wrapped_label(
+            layers,
+            x,
+            label_y,
+            text_width,
+            label,
+            hint_key,
+            self.palette().text,
+        )?;
 
         self.paint_switch(
             layers,
             control_x + control_width - self.ui_px(SWITCH_WIDTH),
             control_y + (control_height - self.ui_px(SWITCH_HEIGHT)) / 2.0,
             enabled,
-            hovered,
-            pressed,
+            action,
         )?;
-        Ok(())
+        Ok(extra)
     }
 
     fn paint_action_setting_row(
@@ -20389,7 +16177,7 @@ impl SettingsWindow {
         draw_top_rule: bool,
     ) -> anyhow::Result<f32> {
         let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
+
         if draw_top_rule {
             self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
         }
@@ -20407,9 +16195,53 @@ impl SettingsWindow {
         let control_y = y + self.ui_px(4.0);
         let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
 
-        self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
-        let extra = self.draw_row_description(layers, x, y, description, text_width)?;
-        self.draw_button(layers, control_x, control_y, control_width, value, action)?;
+        let extra = if matches!(
+            action,
+            SettingsAction::ExportBackup
+                | SettingsAction::ImportBackup
+                | SettingsAction::QuitApplication
+                | SettingsAction::OpenPluginsFolder
+                | SettingsAction::ReloadPlugins
+        ) && (self.measure_text_width(&self.body_font, description) > text_width
+            || self.measure_text_width(&self.ui_font, label) > text_width)
+        {
+            // Long paths and backup constraints can use the full width
+            // below the button instead of wrapping down a narrow column.
+            let height = self.ui_px(CONTROL_HEIGHT);
+            let title_extra = self.paint_wrapped_label(
+                layers,
+                x,
+                self.control_text_y(control_y, height),
+                text_width,
+                label,
+                None,
+                palette.text,
+            )?;
+            let top = control_y + height + title_extra + self.ui_px(10.0);
+            let lines = self.capped_lines(&self.body_font, description, width, usize::MAX);
+            top - self.settings_row_description_y(y)
+                + self.draw_text_lines(
+                    layers,
+                    &self.body_font,
+                    x,
+                    top,
+                    &lines,
+                    palette.secondary_text,
+                    width,
+                )?
+        } else {
+            self.paint_preference_label(layers, x, y, text_width, label, None, palette.text)?;
+            self.draw_row_description(layers, x, y, description, text_width)?
+        };
+        self.draw_button_enabled(
+            layers,
+            control_x,
+            control_y,
+            control_width,
+            value,
+            action,
+            action != SettingsAction::QuitApplication || !installing_update(),
+        )?;
         Ok(extra)
     }
 
@@ -20429,363 +16261,58 @@ impl SettingsWindow {
         selected: usize,
         draw_top_rule: bool,
     ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
         if draw_top_rule {
             self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
         }
-        let column_width = self.settings_control_width(width);
-        let control_y = y + self.ui_px(4.0);
-        // The column is the target width, but three labels can need more
-        // than it offers (fonts scale with the point size, the column with
-        // the UI scale, and the two diverge at 96 dpi). Let the control
-        // borrow from the label side before ellipsising its options.
-        let max_width = column_width.max(width * 0.45);
-        let control_width = self.segmented_control_natural_width(options).min(max_width);
-        let control_x = x + width - control_width;
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-
-        self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
-        let extra = self.draw_row_description(layers, x, y, description, text_width)?;
-        self.paint_segmented_control(
-            layers,
-            control_x,
-            control_y,
-            control_width,
-            options,
-            selected,
-        )?;
-        Ok(extra)
-    }
-
-    /// How wide a segmented control is when every segment fits its label.
-    fn segmented_control_natural_width(&self, options: &[(String, SettingsAction)]) -> f32 {
-        let inset = self.ui_px(3.0);
-        let segments: f32 = options
-            .iter()
-            .map(|(text, _)| self.segment_natural_width(text))
-            .sum();
-        // Neighbouring segments keep the edge's margin between them.
-        segments + inset * options.len().saturating_sub(1) as f32 + inset * 2.0
-    }
-
-    fn segment_natural_width(&self, text: &str) -> f32 {
-        (self.measure_text_width(&self.ui_font, text) + self.ui_px(28.0)).max(self.ui_px(72.0))
-    }
-
-    /// A segmented control `control_width` wide at `control_x`,
-    /// `control_y`, `options[selected]` lit. Narrower than its natural
-    /// width, the segments shrink evenly and their labels are ellipsised.
-    fn paint_segmented_control(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        control_x: f32,
-        control_y: f32,
-        control_width: f32,
-        options: &[(String, SettingsAction)],
-        selected: usize,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let (track_bg, segment_fill) = segmented_track_and_fill(&palette);
-        let control_height = self.ui_px(CONTROL_HEIGHT);
-        let inset = self.ui_px(3.0);
-        let natural: Vec<f32> = options
-            .iter()
-            .map(|(text, _)| self.segment_natural_width(text))
-            .collect();
-        // Neighbouring segments keep the edge's margin between them, so a
-        // hovered segment next to the selected one does not run into it.
-        let gap = inset;
-        let gaps = gap * options.len().saturating_sub(1) as f32;
-        let natural_segments: f32 = natural.iter().sum();
-        let shrink = if natural_segments > 0.0 {
-            ((control_width - inset * 2.0 - gaps) / natural_segments).max(0.0)
+        let gap = self.ui_px(24.0);
+        let height = self.ui_px(CONTROL_HEIGHT);
+        let natural = self.segmented_control_natural_width(options);
+        let stacked = self.measure_text_width(&self.ui_font, label) + gap + natural > width;
+        let room = if stacked {
+            width
         } else {
-            1.0
+            width - natural - gap
         };
-        self.draw_rounded_frame(
+        let top = y + self.ui_px(4.0);
+        let title_extra = self.paint_wrapped_label(
             layers,
-            0,
-            control_x,
-            control_y,
-            control_width,
-            control_height,
-            track_bg,
-            palette.control_border,
-            self.ui_px(CONTROL_RADIUS),
+            x,
+            self.control_text_y(top, height),
+            room,
+            label,
+            None,
+            self.palette().text,
         )?;
-        let mut segment_x = control_x + inset;
-        let segment_y = control_y + inset;
-        let segment_height = control_height - inset * 2.0;
-        let segment_radius = (self.ui_px(CONTROL_RADIUS) - inset).max(self.ui_px(4.0));
-        for (index, ((text, action), natural_width)) in
-            options.iter().zip(natural.iter()).enumerate()
-        {
-            let segment_width = natural_width * shrink;
-            // Clicks in a gap go to the nearer segment.
-            let reach_left = if index > 0 { gap / 2.0 } else { 0.0 };
-            let reach_right = if index + 1 < options.len() {
-                gap / 2.0
+        let control_y = top
+            + if stacked {
+                height + title_extra + self.ui_px(8.0)
             } else {
                 0.0
             };
-            let segment_rect = rect(
-                segment_x - reach_left,
-                segment_y,
-                segment_width + reach_left + reach_right,
-                segment_height,
-            );
-            self.ui_context
-                .push(segment_rect, WidgetKind::Button, *action);
-            let is_selected = index == selected;
-            let hovered = self.ui.interaction.hovered == Some(*action);
-            let pressed = self.ui.interaction.pressed == Some(*action);
-            let fill = if is_selected {
-                Some(segment_fill)
-            } else if pressed {
-                Some(palette.control_pressed_bg)
-            } else if hovered {
-                Some(palette.control_hover_bg)
-            } else {
-                None
-            };
-            if let Some(fill) = fill {
-                self.draw_rounded_rect(
-                    layers,
-                    0,
-                    segment_x,
-                    segment_y,
-                    segment_width,
-                    segment_height,
-                    fill,
-                    segment_radius,
-                )?;
-            }
-            let available = (segment_width - self.ui_px(12.0)).max(0.0);
-            let shown = self.text_with_ellipsis(&ui_font, text, available);
-            let shown_width = self.measure_text_width(&ui_font, &shown);
-            let text_x = segment_x + ((segment_width - shown_width) / 2.0).max(self.ui_px(6.0));
-            self.draw_text(
+        let size = natural.min(width);
+        let extra = self.paint_segmented_control(
+            layers,
+            x + width - size,
+            control_y,
+            size,
+            options,
+            selected,
+        )?;
+        // The permission scope must remain visible at every text size.
+        let note_y = control_y + height + extra + self.ui_px(10.0);
+        let lines = self.capped_lines(&self.body_font, description, width, usize::MAX);
+        let end = note_y
+            + self.draw_text_lines(
                 layers,
-                &ui_font,
-                text_x,
-                self.control_text_y(segment_y, segment_height),
-                &shown,
-                if is_selected || hovered || pressed {
-                    palette.text
-                } else {
-                    palette.secondary_text
-                },
-                available,
-            )?;
-            segment_x += segment_width + gap;
-        }
-        Ok(())
-    }
-
-    /// The window's opacity: a slider from `WINDOW_OPACITY_LEAST` to opaque
-    /// and its value -- "Default" while the configuration decides, the knob
-    /// then showing what that decided -- with a note on where it works.
-    fn paint_window_opacity_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        use crate::native_settings::WINDOW_OPACITY_LEAST;
-        let palette = self.palette();
-        let accent = self.chrome_palette.accent;
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-        let supported = crate::native_settings::window_opacity_supported();
-        let chosen = self
-            .native_settings
-            .appearance
-            .window_opacity
-            .filter(|_| supported)
-            .map(|percent| percent.clamp(WINDOW_OPACITY_LEAST, 100));
-        let percent = chosen
-            .unwrap_or_else(|| {
-                (configuration().window_background_opacity.clamp(0.0, 1.0) * 100.0).round() as u8
-            })
-            .clamp(WINDOW_OPACITY_LEAST, 100);
-
-        let column_width = self.settings_control_width(width);
-        let control_x = x + width - column_width;
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let title = crate::i18n::tr("settings-window-opacity");
-        self.draw_text(layers, &ui_font, x, y, &title, palette.text, text_width)?;
-        let title_width = self.measure_text_width(&ui_font, &title).min(text_width);
-        self.paint_beta_badge(
-            layers,
-            x + title_width + self.ui_px(14.0),
-            y,
-            x + text_width,
-        )?;
-        let description_extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-window-opacity-description"),
-            text_width,
-        )?;
-
-        // A groove, the part of it up to the knob, the knob, and the value.
-        let control_y = y + self.ui_px(4.0);
-        let control_height = self.ui_px(CONTROL_HEIGHT);
-        let center_y = control_y + control_height / 2.0;
-        let knob = self.ui_px(22.0);
-        let groove = self.ui_px(4.0);
-        // The value beside the track is as wide as the widest it can show --
-        // a fixed width cut "Default" short in English, and more in French --
-        // with a gap from the knob, but never takes the track below its
-        // least, where the knob at opaque would run into it; then it is cut.
-        let value_gap = self.ui_px(12.0);
-        let track_least = self.ui_px(48.0);
-        let widest_value = [window_opacity_label(None), window_opacity_label(Some(100))]
-            .iter()
-            .map(|label| self.measure_text_width(&ui_font, label))
-            .fold(self.ui_px(60.0), f32::max);
-        let value_width =
-            (widest_value + value_gap).min((column_width - knob - track_least).max(0.0));
-        let value_room = (value_width - value_gap).max(0.0);
-        let track_left = control_x + knob / 2.0;
-        // Never past the column either, however narrow it gets.
-        let track_width = (column_width - value_width - knob)
-            .max(track_least.min((column_width - knob).max(0.0)));
-        let along =
-            f32::from(percent - WINDOW_OPACITY_LEAST) / f32::from(100 - WINDOW_OPACITY_LEAST);
-        let knob_x = track_left + track_width * along;
-        let set = chosen.is_some();
-        self.draw_rounded_rect(
-            layers,
-            0,
-            track_left,
-            center_y - groove / 2.0,
-            track_width,
-            groove,
-            palette.track_off,
-            groove / 2.0,
-        )?;
-        self.draw_rounded_rect(
-            layers,
-            0,
-            track_left,
-            center_y - groove / 2.0,
-            knob_x - track_left,
-            groove,
-            if set { accent } else { palette.muted_text },
-            groove / 2.0,
-        )?;
-        let knob_fill = if supported {
-            LinearRgba::with_components(1.0, 1.0, 1.0, 1.0)
-        } else {
-            palette.control_hover_bg
-        };
-        self.draw_rounded_frame(
-            layers,
-            0,
-            knob_x - knob / 2.0,
-            center_y - knob / 2.0,
-            knob,
-            knob,
-            knob_fill,
-            palette.control_border,
-            knob / 2.0,
-        )?;
-        // Cut first and then measured, so a value that had to be cut still
-        // sits flush right with the others.
-        let value = self.text_with_ellipsis(&ui_font, &window_opacity_label(chosen), value_room);
-        let value_text_width = self.measure_text_width(&ui_font, &value);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x + width - value_text_width,
-            self.control_text_y(control_y, control_height),
-            &value,
-            if set {
-                palette.text
-            } else {
-                palette.secondary_text
-            },
-            value_room,
-        )?;
-        if supported {
-            self.ui.window_opacity_track = Some((track_left, track_width));
-            self.ui_context.push(
-                rect(control_x, control_y, track_width + knob, control_height),
-                WidgetKind::Button,
-                SettingsAction::WindowOpacitySlider,
-            );
-        } else {
-            self.ui.window_opacity_track = None;
-        }
-        let step = self.description_line_step();
-        let mut control_bottom = control_y + control_height;
-        // Back to the configuration's, once Settings has one of its own.
-        if set {
-            let reset = crate::i18n::tr("settings-window-opacity-reset");
-            let reset_width = self.measure_text_width(&body_font, &reset);
-            let reset_x = x + width - reset_width;
-            let reset_y = control_bottom + self.ui_px(6.0);
-            let action = SettingsAction::SetWindowOpacity(None);
-            let hovered = self.ui.interaction.hovered == Some(action);
-            self.draw_text(
-                layers,
-                &body_font,
-                reset_x,
-                reset_y,
-                &reset,
-                if hovered { palette.text } else { accent },
-                reset_width,
-            )?;
-            self.ui_context.push(
-                rect(reset_x, reset_y, reset_width, step),
-                WidgetKind::Button,
-                action,
-            );
-            control_bottom = reset_y + step;
-        }
-
-        // What this platform should know, said plainly, as the app icon's
-        // row says where it works: Windows' is not yet reliable; on Linux
-        // the desktop blurs what is behind, or -- an X11 server without a
-        // compositing manager -- the slider is not offered.
-        let note = if cfg!(windows) {
-            Some("settings-window-opacity-windows")
-        } else if cfg!(target_os = "macos") {
-            None
-        } else if supported {
-            Some("settings-window-opacity-linux")
-        } else {
-            Some("settings-window-opacity-no-compositor")
-        };
-        let last_text_y = match note {
-            Some(note) => {
-                let note_y = self.settings_row_description_y(y) + step + description_extra;
-                // Three lines, where a card's descriptions get two: who
-                // blurs what on Linux takes a sentence more.
-                note_y
-                    + self.draw_row_note_in_lines(
-                        layers,
-                        x,
-                        note_y,
-                        &crate::i18n::tr(note),
-                        text_width,
-                        3,
-                    )?
-            }
-            None => self.settings_row_description_y(y) + description_extra,
-        };
-        let cell_height = self.metrics.cell_size.height as f32;
-        let bottom = (last_text_y + cell_height).max(control_bottom) + self.ui_px(6.0);
-        Ok((bottom - (y + self.settings_row_visual_height())).max(0.0))
+                &self.body_font,
+                x,
+                note_y,
+                &lines,
+                self.palette().secondary_text,
+                width,
+            )?
+            + self.description_line_step();
+        Ok((end - (y + self.settings_row_visual_height())).max(0.0))
     }
 
     /// A small "Beta" capsule starting at `x` after a title drawn at
@@ -21200,15 +16727,40 @@ impl SettingsWindow {
         increase_action: SettingsAction,
         draw_top_rule: bool,
     ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
         if draw_top_rule {
             self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
         }
-        let reset_x = self.paint_font_size_stepper(
+        let reserved = self.stepper_width(
+            width,
+            self.measure_text_width(&self.ui_font, value_label.unwrap_or_default()),
+        ) + self.ui_px(CONTROL_HEIGHT + 14.0 + 24.0);
+        let stack = width - reserved
+            < self
+                .measure_text_width(&self.ui_font, label)
+                .max(self.ui_px(280.0));
+        let text_width = if stack { width } else { width - reserved };
+        let title =
+            self.paint_wrapped_label(layers, x, y, text_width, label, None, self.palette().text)?;
+        let notes = self.capped_lines(&self.body_font, description, text_width, usize::MAX);
+        let extra = title
+            + self.draw_text_lines(
+                layers,
+                &self.body_font,
+                x,
+                self.settings_row_description_y(y + title),
+                &notes,
+                self.palette().secondary_text,
+                text_width,
+            )?;
+        let shift = if stack {
+            self.settings_row_visual_height() + extra + self.ui_px(8.0)
+        } else {
+            self.ui_px(4.0)
+        };
+        self.paint_font_size_stepper(
             layers,
             x,
-            y + self.ui_px(4.0),
+            y + shift,
             width,
             value,
             value_label,
@@ -21216,9 +16768,11 @@ impl SettingsWindow {
             decrease_action,
             increase_action,
         )?;
-        let text_width = (reset_x - x - self.ui_px(24.0)).max(width * 0.40);
-        self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
-        self.draw_row_description(layers, x, y, description, text_width)
+        Ok(if stack {
+            extra + self.ui_px(CONTROL_HEIGHT + 8.0)
+        } else {
+            extra
+        })
     }
 
     /// A size's reset button and its − value + stepper, at the right of
@@ -21247,18 +16801,14 @@ impl SettingsWindow {
         });
         // Wide enough for the value between the buttons: "15 min" does not
         // fit the width a bare size does.
-        let wanted =
-            self.measure_text_width(&ui_font, &value_label) + self.ui_px(62.0 * 2.0 + 28.0);
-        let control_width = self
-            .ui_px(200.0)
-            .max(wanted)
-            .min(self.settings_control_width(width));
+        let label_width = self.measure_text_width(&ui_font, &value_label).ceil();
+        let control_width = self.stepper_width(width, label_width);
         let control_x = x + width - control_width;
         let dynamic_icon_size =
             (self.metrics.cell_size.height as f32 + 4.0).clamp(self.ui_px(24.0), self.ui_px(34.0));
         let reset_size = self.ui_px(CONTROL_HEIGHT);
         let reset_gap = self.ui_px(14.0);
-        let reset_x = (control_x - reset_gap - reset_size).max(x + width * 0.62);
+        let reset_x = (control_x - reset_gap - reset_size).max(x);
 
         self.paint_icon_button(
             layers,
@@ -21281,7 +16831,11 @@ impl SettingsWindow {
             self.ui_px(CONTROL_RADIUS),
         )?;
 
-        let button_width = self.ui_px(62.0).min(control_width * 0.28);
+        let button_width = self.ui_px(62.0).min(control_width * 0.28).min(
+            ((control_width - label_width - self.ui_px(6.0)) / 2.0)
+                .floor()
+                .max(self.ui_px(40.0)),
+        );
         let minus_rect = rect(
             control_x,
             control_y,
@@ -21329,8 +16883,15 @@ impl SettingsWindow {
 
         let value_width = control_width - button_width * 2.0;
         let value_x = control_x + button_width;
-        let value_room = (value_width - self.ui_px(16.0)).max(0.0);
-        let shown = self.text_with_ellipsis(&ui_font, &value_label, value_room);
+        let value_room = value_width.max(0.);
+        let shown = if value_room < label_width
+            && matches!(reset_action, SettingsAction::ReverseMinutes(_))
+        {
+            // The explanation directly above includes the unit.
+            format!("{value:.0}")
+        } else {
+            self.text_with_ellipsis(&ui_font, &value_label, value_room)
+        };
         let shown_width = self.measure_text_width(&ui_font, &shown).min(value_room);
         self.draw_text(
             layers,
@@ -21343,44 +16904,6 @@ impl SettingsWindow {
         )?;
 
         Ok(reset_x)
-    }
-
-    fn paint_text_setting_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        label: &str,
-        description: &str,
-        value: &str,
-        placeholder: &str,
-        action: SettingsAction,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-
-        // Wider than the other controls: what goes in it is a path, and a
-        // path cut short in its own field hides the part that differs.
-        let control_width = (width * 0.42).max(self.settings_control_width(width));
-        let control_x = x + width - control_width;
-        let control_y = y + self.ui_px(4.0);
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let control_rect = rect(
-            control_x,
-            control_y,
-            control_width,
-            self.ui_px(CONTROL_HEIGHT),
-        );
-
-        self.draw_text(layers, &ui_font, x, y, label, palette.text, text_width)?;
-        let extra = self.draw_row_description(layers, x, y, description, text_width)?;
-        self.paint_value_input_box(layers, control_rect, action, value, placeholder)?;
-        Ok(extra)
     }
 
     /// A one-line value field: frame, text or placeholder, selection and
@@ -21450,71 +16973,6 @@ impl SettingsWindow {
         )
     }
 
-    /// How long the next link lasts. A dropdown rather than a fixed value
-    /// because both ends are legitimate: an afternoon on a borrowed phone,
-    /// and a link in a password manager for a machine reached every day.
-    fn paint_web_link_ttl_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-
-        let (control_x, control_y, control_width) = self.dropdown_control_geometry(x, y, width);
-        self.note_dropdown_anchor(
-            SettingsDropdown::WebLinkTtl,
-            (control_x, control_y, control_width),
-        );
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let action = SettingsAction::ToggleWebLinkTtlMenu;
-        let dropdown_label = (&web_link_ttl_label(self.native_settings.web.link_ttl_secs)).to_string();
-        let control_rect =
-            self.dropdown_pill_rect(control_x, control_y, control_width, &dropdown_label);
-        let open = self.ui.open_dropdown == Some(SettingsDropdown::WebLinkTtl);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
-        } else {
-            palette.control_bg
-        };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-
-        self.ui_context
-            .push(control_rect, WidgetKind::Button, action);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-web-ttl"),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-web-ttl-description"),
-            text_width,
-        )?;
-        self.paint_dropdown_pill(layers, control_rect, &dropdown_label, bg, border)?;
-        Ok(extra)
-    }
-
     fn web_link_ttl_menu_options(&self) -> Vec<(String, SettingsAction, bool)> {
         let current = self.native_settings.web.link_ttl_secs;
         let options: Vec<(String, SettingsAction, bool)> = WEB_LINK_TTL_CHOICES
@@ -21529,76 +16987,6 @@ impl SettingsWindow {
             })
             .collect();
         options
-    }
-
-    fn paint_command_palette_hotkey_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<()> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        let body_font = Rc::clone(&self.body_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-
-        let (control_x, control_y, control_width) = self.dropdown_control_geometry(x, y, width);
-        self.note_dropdown_anchor(
-            SettingsDropdown::CommandPaletteHotkey,
-            (control_x, control_y, control_width),
-        );
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let action = SettingsAction::ToggleCommandPaletteHotkeyMenu;
-        let dropdown_label =
-            match crate::native_settings::palette_hotkey_choice(&self.native_settings) {
-                Some(hotkey) => hotkey.label().to_string(),
-                None => crate::i18n::tr("settings-command-palette-hotkey-keymap"),
-            };
-        let control_rect =
-            self.dropdown_pill_rect(control_x, control_y, control_width, &dropdown_label);
-        let open = self.ui.open_dropdown == Some(SettingsDropdown::CommandPaletteHotkey);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
-        } else {
-            palette.control_bg
-        };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-
-        self.ui_context
-            .push(control_rect, WidgetKind::Button, action);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-command-palette-hotkey"),
-            palette.text,
-            text_width,
-        )?;
-        self.draw_text(
-            layers,
-            &body_font,
-            x,
-            self.settings_row_description_y(y),
-            &crate::i18n::tr("settings-command-palette-hotkey-description"),
-            palette.secondary_text,
-            text_width,
-        )?;
-        self.paint_dropdown_pill(layers, control_rect, &dropdown_label, bg, border)?;
-
-        Ok(())
     }
 
     fn command_palette_hotkey_menu_options(&self) -> Vec<(String, SettingsAction, bool)> {
@@ -21621,94 +17009,6 @@ impl SettingsWindow {
         })
         .collect();
         options
-    }
-
-    fn paint_language_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-
-        let (control_x, control_y, control_width) = self.dropdown_control_geometry(x, y, width);
-        self.note_dropdown_anchor(
-            SettingsDropdown::Language,
-            (control_x, control_y, control_width),
-        );
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let action = SettingsAction::ToggleLanguageMenu;
-        // "Follow System" alone: which language that comes to is said in
-        // the menu, where there is room for it, rather than cut short here.
-        let configured = crate::i18n::configured_preference(&self.native_settings);
-        let dropdown_label = if configured.eq_ignore_ascii_case(thinkterm_i18n::SYSTEM_PREFERENCE) {
-            crate::i18n::tr("language-system")
-        } else {
-            crate::i18n::configured_language_label(&self.native_settings)
-        };
-        let control_rect =
-            self.dropdown_pill_rect(control_x, control_y, control_width, &dropdown_label);
-        let open = self.ui.open_dropdown == Some(SettingsDropdown::Language);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
-        } else {
-            palette.control_bg
-        };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-
-        self.ui_context
-            .push(control_rect, WidgetKind::Button, action);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-language"),
-            palette.text,
-            text_width,
-        )?;
-        let mut extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-language-description"),
-            text_width,
-        )?;
-        // Chinese drawn in Hiragino Sans GB for want of PingFang: where to
-        // get it, under the row that chooses the language.
-        if wezterm_font::simplified_chinese_font_missing() {
-            let note_y =
-                self.settings_row_description_y(y) + self.description_line_step() + extra;
-            // Three lines, where a card's descriptions get two: it says
-            // what is wrong and what to do about it.
-            let last_note_y = note_y
-                + self.draw_row_note_in_lines(
-                    layers,
-                    x,
-                    note_y,
-                    &crate::i18n::tr("settings-language-font-missing"),
-                    text_width,
-                    3,
-                )?;
-            let bottom = last_note_y + self.metrics.cell_size.height as f32 + self.ui_px(6.0);
-            extra = extra.max(bottom - (y + self.settings_row_visual_height()));
-        }
-        self.paint_dropdown_pill(layers, control_rect, &dropdown_label, bg, border)?;
-        Ok(extra)
     }
 
     fn refresh_shell_catalog(&mut self) {
@@ -21749,72 +17049,6 @@ impl SettingsWindow {
             .unwrap_or_else(|| program.clone())
     }
 
-    fn paint_default_shell_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-
-        let (control_x, control_y, control_width) = self.dropdown_control_geometry(x, y, width);
-        self.note_dropdown_anchor(
-            SettingsDropdown::DefaultShell,
-            (control_x, control_y, control_width),
-        );
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let action = SettingsAction::ToggleDefaultShellMenu;
-        let dropdown_label = (&self.current_default_shell_label()).to_string();
-        let control_rect =
-            self.dropdown_pill_rect(control_x, control_y, control_width, &dropdown_label);
-        let open = self.ui.open_dropdown == Some(SettingsDropdown::DefaultShell);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
-        } else {
-            palette.control_bg
-        };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-
-        // A Lua `default_prog` still exists in many configs; say plainly
-        // that this row now decides, instead of leaving the user to wonder
-        // why their config line stopped mattering.
-        let description = if config::configuration().default_prog.is_some() {
-            crate::i18n::tr("settings-default-shell-overrides-lua")
-        } else {
-            crate::i18n::tr("settings-default-shell-description")
-        };
-
-        self.ui_context
-            .push(control_rect, WidgetKind::Button, action);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-default-shell"),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(layers, x, y, &description, text_width)?;
-        self.paint_dropdown_pill(layers, control_rect, &dropdown_label, bg, border)?;
-
-        Ok(extra)
-    }
-
     fn default_shell_menu_options(&self) -> Vec<(String, SettingsAction, bool)> {
         let chosen = self.native_settings.terminal.default_shell.clone();
         let mut options = vec![(
@@ -21852,75 +17086,29 @@ impl SettingsWindow {
             self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
         }
 
-        let (control_x, control_y, control_width) = self.dropdown_control_geometry(x, y, width);
-        self.note_dropdown_anchor(dropdown, (control_x, control_y, control_width));
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let control_rect = self.dropdown_pill_rect(control_x, control_y, control_width, &current);
-        let open = self.ui.open_dropdown == Some(dropdown);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
+        let title = crate::i18n::tr(title_key);
+        let mut pill = self.menu_button_rect(x, y + self.ui_px(4.0), width, &current);
+        let room = pill.min_x() - x - self.ui_px(24.0);
+        let stacked = self.measure_text_width(&ui_font, &title) > room || room < width * 0.45;
+        let text_width = if stacked { width } else { room };
+        let extra =
+            self.paint_wrapped_label(layers, x, y, text_width, &title, None, palette.text)?;
+        let extra = extra
+            + self.draw_row_description(
+                layers,
+                x,
+                y + extra,
+                &crate::i18n::tr(&format!("{title_key}-description")),
+                text_width,
+            )?;
+        let extra = if stacked {
+            pill.origin.y = y + self.settings_row_visual_height() + extra + self.ui_px(10.0);
+            extra + pill.height() + self.ui_px(10.0)
         } else {
-            palette.control_bg
+            extra
         };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-
-        self.ui_context
-            .push(control_rect, WidgetKind::Button, action);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr(title_key),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr(&format!("{title_key}-description")),
-            text_width,
-        )?;
-        self.paint_dropdown_pill(layers, control_rect, &current, bg, border)?;
-
+        self.paint_menu_button(layers, pill, &current, dropdown, action, true)?;
         Ok(extra)
-    }
-
-    /// `options` as the menu of the pill at `control`: as wide as its
-    /// longest name and right-aligned with the pill, under it or -- where
-    /// there is no room, as on the last row of a page -- over it.
-    fn paint_fitted_dropdown_menu(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        (control_x, control_y, control_width): (f32, f32, f32),
-        options: &[(String, SettingsAction, bool)],
-    ) -> anyhow::Result<()> {
-        let menu_height = self.dropdown_menu_height(options.len(), self.dropdown_row_height());
-        let below = control_y + self.ui_px(CONTROL_HEIGHT) + self.ui_px(8.0);
-        let y = if below + menu_height <= self.content_bottom() - self.ui_px(8.0) {
-            below
-        } else {
-            (control_y - self.ui_px(8.0) - menu_height).max(self.content_scroll_area_top())
-        };
-        let control_font = Rc::clone(&self.control_font);
-        let widest = options
-            .iter()
-            .map(|(label, ..)| self.measure_text_width(&control_font, label))
-            .fold(0.0, f32::max);
-        let right = control_x + control_width;
-        let width = (widest + self.dropdown_label_inset() + self.ui_px(DROPDOWN_PADDING_X))
-            .max(control_width)
-            .min(right - self.ui_px(8.0));
-        self.paint_dropdown_menu(layers, right - width, y, width, options)
     }
 
     fn mac_glass_menu_options(&self) -> Vec<(String, SettingsAction, bool)> {
@@ -21942,7 +17130,7 @@ impl SettingsWindow {
     /// `change` makes it, `value` names it.
     fn apply_window_areas(
         &mut self,
-        setting_key: &str,
+        item: Setting,
         value: String,
         change: impl FnOnce(&mut crate::native_settings::NativeAppearanceSettings),
     ) {
@@ -21951,8 +17139,8 @@ impl SettingsWindow {
         let mut merged = crate::native_settings::load();
         change(&mut merged.appearance);
         self.set_native_settings(merged);
-        let setting = crate::i18n::tr(setting_key);
-        match crate::native_settings::save(&self.native_settings) {
+        let setting = crate::i18n::tr(item.key());
+        match self.save_preference(item) {
             Ok(()) => {
                 crate::native_settings::apply_to_app(&self.native_settings);
                 self.status = settings_tr(
@@ -21961,7 +17149,6 @@ impl SettingsWindow {
                 );
             }
             Err(err) => {
-                self.set_native_settings(crate::native_settings::load());
                 self.status = settings_tr(
                     "settings-status-save-error",
                     &[("setting", setting), ("error", format!("{err:#}"))],
@@ -21983,7 +17170,7 @@ impl SettingsWindow {
         merged.appearance.window_tabs_pinned = crate::native_settings::OnByDefault(false);
         self.set_native_settings(merged);
         let setting = crate::i18n::tr("settings-window-tabs");
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::WindowTabs) {
             Ok(()) => {
                 if let Some(front_end) = crate::frontend::try_front_end() {
                     for gui_window in front_end.gui_windows() {
@@ -22000,7 +17187,6 @@ impl SettingsWindow {
                 );
             }
             Err(err) => {
-                self.set_native_settings(crate::native_settings::load());
                 self.status = settings_tr(
                     "settings-status-save-error",
                     &[("setting", setting), ("error", format!("{err:#}"))],
@@ -22024,7 +17210,7 @@ impl SettingsWindow {
         merged.workspaces.linked_file_action = action;
         self.set_native_settings(merged);
         let setting = crate::i18n::tr("settings-linked-file-action");
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::LinkedFiles) {
             Ok(()) => {
                 self.status = settings_tr(
                     "settings-status-value-now",
@@ -22035,7 +17221,6 @@ impl SettingsWindow {
                 );
             }
             Err(err) => {
-                self.set_native_settings(crate::native_settings::load());
                 self.status = settings_tr(
                     "settings-status-save-error",
                     &[("setting", setting), ("error", format!("{err:#}"))],
@@ -22060,7 +17245,7 @@ impl SettingsWindow {
         merged.appearance.server_placement = placement;
         self.set_native_settings(merged);
         let setting = crate::i18n::tr("settings-server-placement");
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::ServerPlacement) {
             Ok(()) => {
                 // A server thread on screen through a folder that is gone
                 // now is let go of.
@@ -22081,7 +17266,6 @@ impl SettingsWindow {
                 );
             }
             Err(err) => {
-                self.set_native_settings(crate::native_settings::load());
                 self.status = settings_tr(
                     "settings-status-save-error",
                     &[("setting", setting), ("error", format!("{err:#}"))],
@@ -22131,7 +17315,7 @@ impl SettingsWindow {
         merged.appearance.mac_glass = glass;
         self.set_native_settings(merged);
         let setting = crate::i18n::tr("settings-mac-glass");
-        match crate::native_settings::save(&self.native_settings) {
+        match self.save_preference(Setting::Glass) {
             Ok(()) => {
                 crate::native_settings::apply_window_opacity_to_app(&self.native_settings);
                 self.status = settings_tr(
@@ -22140,173 +17324,12 @@ impl SettingsWindow {
                 );
             }
             Err(err) => {
-                self.set_native_settings(crate::native_settings::load());
                 self.status = settings_tr(
                     "settings-status-save-error",
                     &[("setting", setting), ("error", format!("{err:#}"))],
                 );
             }
         }
-    }
-
-    fn paint_main_renderer_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-
-        let (control_x, control_y, control_width) = self.dropdown_control_geometry(x, y, width);
-        self.note_dropdown_anchor(
-            SettingsDropdown::MainRenderer,
-            (control_x, control_y, control_width),
-        );
-        let text_width = (control_x - x - self.ui_px(24.0)).max(width * 0.45);
-        let action = SettingsAction::ToggleMainRendererMenu;
-        let dropdown_label = (self.current_main_renderer().label()).to_string();
-        let control_rect =
-            self.dropdown_pill_rect(control_x, control_y, control_width, &dropdown_label);
-        let open = self.ui.open_dropdown == Some(SettingsDropdown::MainRenderer);
-        let hovered = self.ui.interaction.hovered == Some(action);
-        let pressed = self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
-        } else {
-            palette.control_bg
-        };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-
-        self.ui_context
-            .push(control_rect, WidgetKind::Button, action);
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-main-renderer"),
-            palette.text,
-            text_width,
-        )?;
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr("settings-main-renderer-description"),
-            text_width,
-        )?;
-        self.paint_dropdown_pill(layers, control_rect, &dropdown_label, bg, border)?;
-
-        Ok(extra)
-    }
-
-    fn paint_restart_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        draw_top_rule: bool,
-    ) -> anyhow::Result<f32> {
-        let palette = self.palette();
-        let ui_font = Rc::clone(&self.ui_font);
-        if draw_top_rule {
-            self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
-        }
-
-        let button_label = crate::i18n::tr("settings-restart-app");
-        let button_width = self
-            .button_width_for_label(&button_label, 0.0)
-            .max(self.ui_px(220.0));
-        let button_x = x + width - button_width;
-        let text_width = (button_x - x - 24.0).max(width * 0.45);
-        let value = if self.main_renderer_restart_required() {
-            crate::i18n::tr("common-required")
-        } else {
-            crate::i18n::tr("common-not-required")
-        };
-        self.draw_text(
-            layers,
-            &ui_font,
-            x,
-            y,
-            &crate::i18n::tr("settings-restart"),
-            palette.text,
-            text_width,
-        )?;
-        let mut status_args = FluentArgs::new();
-        status_args.set("status", value);
-        let extra = self.draw_row_description(
-            layers,
-            x,
-            y,
-            &crate::i18n::tr_args("settings-restart-status", &status_args),
-            text_width,
-        )?;
-        self.draw_button(
-            layers,
-            button_x,
-            y + self.ui_px(4.0),
-            button_width,
-            &button_label,
-            SettingsAction::RestartApplication,
-        )?;
-
-        Ok(extra)
-    }
-
-    fn dropdown_control_geometry(&self, x: f32, y: f32, width: f32) -> (f32, f32, f32) {
-        let control_width = self.settings_control_width(width);
-        (
-            x + width - control_width,
-            y + self.ui_px(4.0),
-            control_width,
-        )
-    }
-
-    fn paint_open_dropdown_overlay(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-    ) -> anyhow::Result<()> {
-        let Some(dropdown) = self.ui.open_dropdown else {
-            return Ok(());
-        };
-        // Under its pill, wherever the plugin list put it.
-        if let SettingsDropdown::PluginBackground(key) = dropdown {
-            return match self.ui.plugin_background_pill {
-                Some((shown, pill)) if shown == key => {
-                    self.paint_plugin_background_menu(layers, key, pill)
-                }
-                _ => Ok(()),
-            };
-        }
-
-        // Under its row's control, where the row said it painted it this
-        // frame. A row that was not painted -- its page is not up -- has no
-        // menu to show.
-        let Some((control_x, control_y, control_width)) = self
-            .ui
-            .dropdown_anchors
-            .iter()
-            .find(|(noted, _)| *noted == dropdown)
-            .map(|(_, geometry)| *geometry)
-        else {
-            return Ok(());
-        };
-        let options = self.dropdown_menu_options(dropdown);
-        self.paint_fitted_dropdown_menu(layers, (control_x, control_y, control_width), &options)
     }
 
     /// On macOS the dropdown just opened shows as the system's own menu,
@@ -22342,7 +17365,10 @@ impl SettingsWindow {
                     .checked(*selected)
             })
             .collect();
-        self.ui.native_menu = options.into_iter().map(|(_, action, _)| action).collect();
+        self.ui.native_menu = options
+            .into_iter()
+            .map(|(_, action, current)| (!current).then_some(action))
+            .collect();
         let below = button.max_y() + self.ui_px(8.0);
         window.show_context_menu(
             window::Point::new(button.min_x().round() as isize, below.round() as isize),
@@ -22365,8 +17391,7 @@ impl SettingsWindow {
             SettingsDropdown::CommandPaletteHotkey => self.command_palette_hotkey_menu_options(),
             SettingsDropdown::WebLinkTtl => self.web_link_ttl_menu_options(),
             SettingsDropdown::EditorImportSpace => self.editor_space_menu_options(),
-            // Each choice comes with what it means: its own menu, under its
-            // pill (`paint_plugin_background_menu`).
+            // Plugin choices include descriptions and always use the custom menu.
             SettingsDropdown::PluginBackground(_) => vec![],
         }
     }
@@ -22404,31 +17429,6 @@ impl SettingsWindow {
         options
     }
 
-    /// The Updates page's download source: a hinted label and a dropdown,
-    /// both centred in a single-line band like the toggle under it.
-    fn paint_download_source_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        band_height: f32,
-    ) -> anyhow::Result<()> {
-        let value = download_source_label(crate::native_settings::update_download_source(
-            &self.native_settings,
-        ));
-        self.paint_band_dropdown_row(
-            layers,
-            (x, y, width, band_height),
-            SettingsDropdown::DownloadSource,
-            SettingsAction::ToggleDownloadSourceMenu,
-            &crate::i18n::tr("settings-update-download-source"),
-            "settings-update-download-source-description",
-            &value,
-            true,
-        )
-    }
-
     fn update_frequency_menu_options(&self) -> Vec<(String, SettingsAction, bool)> {
         let current = crate::native_settings::update_check_interval_seconds(&self.native_settings);
         let options: Vec<(String, SettingsAction, bool)> = UPDATE_FREQUENCY_CHOICES
@@ -22444,8 +17444,8 @@ impl SettingsWindow {
         options
     }
 
-    /// A hinted label and a dropdown showing `value`, both centred in a
-    /// single-line band `(x, y, width, band_height)`.
+    /// On narrow surfaces keep the complete label and move its button
+    /// below it. Hover and focus never enter the width calculation.
     fn paint_band_dropdown_row(
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
@@ -22453,52 +17453,41 @@ impl SettingsWindow {
         dropdown: SettingsDropdown,
         action: SettingsAction,
         label: &str,
-        hint_key: &'static str,
+        hint_key: Option<Hint>,
         value: &str,
         enabled: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<f32> {
         let palette = self.palette();
-        let control_width = self.settings_control_width(width);
-        let control_x = x + width - control_width;
-        let control_height = self.ui_px(CONTROL_HEIGHT);
-        let control_y = y + ((band_height - control_height) / 2.0).max(0.0);
-        self.note_dropdown_anchor(dropdown, (control_x, control_y, control_width));
-        let control_rect = self.dropdown_pill_rect(control_x, control_y, control_width, value);
-        let open = enabled && self.ui.open_dropdown == Some(dropdown);
-        let hovered = enabled && self.ui.interaction.hovered == Some(action);
-        let pressed = enabled && self.ui.interaction.pressed == Some(action);
-        let bg = if pressed || hovered {
-            palette.control_hover_bg
+        let height = self.ui_px(CONTROL_HEIGHT);
+        let top = y + ((band_height - height) / 2.0).max(0.0);
+        let mut pill = self.menu_button_rect(x, top, width, value);
+        let gap = self.ui_px(24.0);
+        let room = pill.min_x() - gap - x;
+        let stacked =
+            self.measure_text_width(&self.ui_font, label) + self.help_width(hint_key) > room;
+        let extra = self.paint_wrapped_label(
+            layers,
+            x,
+            self.control_text_y(top, height),
+            if stacked { width } else { room },
+            label,
+            hint_key,
+            if enabled {
+                palette.text
+            } else {
+                palette.muted_text
+            },
+        )?;
+        let offset = if stacked {
+            extra + height + self.ui_px(8.0)
         } else {
-            palette.control_bg
+            extra
         };
-        let border = if open {
-            palette.nav_selected_bg
-        } else if hovered || pressed {
-            palette.separator
-        } else {
-            palette.control_border
-        };
-        // Greyed out, a row takes no clicks: what it sets does nothing now.
-        if enabled {
-            self.ui_context
-                .push(control_rect, WidgetKind::Button, action);
+        if stacked {
+            pill.origin.y += offset;
         }
-        let text = if enabled {
-            palette.text
-        } else {
-            palette.muted_text
-        };
-
-        let cell_height = self.metrics.cell_size.height as f32;
-        let icon_size = self.ui_px(HINT_ICON_SIDE);
-        let icon_gap = self.ui_px(HINT_ICON_GAP);
-        let text_width =
-            (control_rect.min_x() - x - icon_size - icon_gap - 24.0).max(width * 0.3);
-        let label_y = control_y + (control_height - cell_height) / 2.0;
-        self.paint_hinted_label_in(layers, x, label_y, text_width, label, hint_key, text)?;
-        self.paint_dropdown_pill_in(layers, control_rect, value, bg, border, text)?;
-        Ok(())
+        self.paint_menu_button(layers, pill, value, dropdown, action, enabled)?;
+        Ok(offset)
     }
 
     fn main_renderer_menu_options(&self) -> Vec<(String, SettingsAction, bool)> {
@@ -22518,57 +17507,9 @@ impl SettingsWindow {
         options.to_vec()
     }
 
-    /// A dropdown's choices, floating under its control in the card
-    /// Windows and Linux show a right-click menu in: rows that light up
-    /// under the pointer, a tick before the current one.
-    fn paint_dropdown_menu(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        options: &[(String, SettingsAction, bool)],
-    ) -> anyhow::Result<()> {
-        let control_font = Rc::clone(&self.control_font);
-        let row_height = self.dropdown_row_height();
-        let menu_height = self.dropdown_menu_height(options.len(), row_height);
-        let card = self.paint_dropdown_card(layers, rect(x, y, width, menu_height))?;
-        let label_x = x + self.dropdown_label_inset();
-        let label_width = x + width - self.ui_px(DROPDOWN_PADDING_X) - label_x;
-        let mut row_y = y + self.ui_px(DROPDOWN_PADDING_Y);
-        for (label, action, selected) in options {
-            let label_y = self.control_text_y(row_y, row_height);
-            let color = self.paint_dropdown_row(
-                layers,
-                &card,
-                rect(x, row_y, width, row_height),
-                label_y,
-                *action,
-                *selected,
-            )?;
-            self.draw_text_on_layer(
-                layers,
-                DROPDOWN_LAYER,
-                &control_font,
-                label_x,
-                label_y,
-                label,
-                color,
-                label_width,
-            )?;
-            row_y += row_height;
-        }
-        Ok(())
-    }
-
     /// How tall a dropdown's row of one line is.
     fn dropdown_row_height(&self) -> f32 {
         self.metrics.cell_size.height as f32 + self.ui_px(DROPDOWN_ROW_EXTRA_HEIGHT)
-    }
-
-    /// How tall a dropdown of `rows` rows `row_height` tall is.
-    fn dropdown_menu_height(&self, rows: usize, row_height: f32) -> f32 {
-        self.ui_px(DROPDOWN_PADDING_Y) * 2.0 + row_height * rows as f32
     }
 
     /// How far into a dropdown its labels start: past the tick's slot.
@@ -22597,6 +17538,7 @@ impl SettingsWindow {
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
         bounds: window::RectF,
+        radius: f32,
     ) -> anyhow::Result<crate::ui::UiPalette> {
         let card = self.floating_card_palette();
         self.ui_context.push(
@@ -22619,17 +17561,28 @@ impl SettingsWindow {
             card.control_bg,
             card.control_border,
             LinearRgba::with_components(0.0, 0.0, 0.0, shadow),
-            self.ui_px(DROPDOWN_RADIUS),
+            radius,
         )?;
-        // Glass as the main window's menus have it: its rim, over the
-        // hairline the card keeps.
+        // A soft wash inside the rim lifts the card off the page. Start
+        // from an opaque base so text underneath can never show through.
         let ground = card.control_bg;
+        if !self.menu_high_contrast() {
+            let tint = if card.is_dark() { 0.04 } else { 0.018 };
+            ctx.draw_rounded_rect_vertical_gradient(
+                layers,
+                DROPDOWN_LAYER,
+                bounds.inflate(-1.0, -1.0),
+                (radius - 1.0).max(0.0),
+                crate::ui::color::mix(ground, card.text, tint),
+                ground,
+            )?;
+        }
         crate::termwindow::ui::glass::paint_glass_edge_on(
             self,
             layers,
             DROPDOWN_LAYER,
             bounds,
-            self.ui_px(DROPDOWN_RADIUS),
+            radius,
             crate::termwindow::ui::glass::GlassEdge::over(ground),
             false,
             true,
@@ -22640,31 +17593,8 @@ impl SettingsWindow {
         Ok(card)
     }
 
-    /// One choice's row in a dropdown card, `row` being all of it, whose
-    /// label is drawn at `label_y`: the highlight under the pointer, inset
-    /// from the card's edges, and the tick before the current choice.
-    /// Returns the colour its label goes in.
+    /// The inline font list uses the picker's own content layer.
     #[allow(clippy::too_many_arguments)]
-    fn paint_dropdown_row(
-        &mut self,
-        layers: &mut TripleLayerQuadAllocator<'_>,
-        card: &crate::ui::UiPalette,
-        row: window::RectF,
-        label_y: f32,
-        action: SettingsAction,
-        selected: bool,
-    ) -> anyhow::Result<LinearRgba> {
-        self.paint_dropdown_row_on_layer(
-            layers,
-            card,
-            row,
-            label_y,
-            action,
-            selected,
-            DROPDOWN_LAYER,
-        )
-    }
-
     fn paint_dropdown_row_on_layer(
         &mut self,
         layers: &mut TripleLayerQuadAllocator<'_>,
@@ -22804,24 +17734,6 @@ impl SettingsWindow {
         self.ui
             .content_scrollbar_visible_until
             .is_some_and(|until| until > Instant::now())
-    }
-
-    fn filtered_sections(&self) -> Vec<SettingsSection> {
-        let query = self.ui.search.text().trim().to_lowercase();
-        let sections = self.visible_sections();
-        if query.is_empty() {
-            return sections;
-        }
-        let mut found: Vec<SettingsSection> = sections
-            .into_iter()
-            .filter(|section| section.matches_search(&query))
-            .collect();
-        // Listed nowhere, found by a search: its settings moved to Remote
-        // Hosts, and someone looking here is shown the way.
-        if crate::tailnet::available() && SettingsSection::Tailscale.matches_search(&query) {
-            found.push(SettingsSection::Tailscale);
-        }
-        found
     }
 
     /// `layer_num` is the layer the whole field paints on -- frame, selection,
@@ -23364,6 +18276,18 @@ impl SettingsWindow {
             .borrow_mut()
             .cached_svg_icon(icon, size.round() as usize)?
             .texture_coords();
+        self.draw_icon_mask(layers, sprite, x, y, size, color)
+    }
+
+    fn draw_icon_mask(
+        &self,
+        layers: &mut TripleLayerQuadAllocator<'_>,
+        sprite: window::bitmaps::TextureRect,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: LinearRgba,
+    ) -> anyhow::Result<()> {
         let mut quad = layers.allocate(2)?;
         let left_offset = self.dimensions.pixel_width as f32 / 2.0;
         let top_offset = self.dimensions.pixel_height as f32 / 2.0;

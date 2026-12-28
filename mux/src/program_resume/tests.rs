@@ -17,6 +17,24 @@ fn pane(dir: &Path) -> PaneResume {
     )
 }
 
+#[test]
+fn cleanup_failure_requires_a_committed_off_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let switch = dir.path().join("resume-programs");
+    set_enabled_at(&switch, true, || panic!("unexpected cleanup")).unwrap();
+    let partial = switch.with_extension("partial");
+    std::fs::create_dir(&partial).unwrap();
+    let failed_write = set_enabled_at(&switch, false, || panic!("unexpected cleanup")).unwrap_err();
+    assert!(!failed_write.is::<CleanupFailed>());
+    assert!(enabled_at(&switch));
+
+    std::fs::remove_dir(&partial).unwrap();
+    let failed_cleanup =
+        set_enabled_at(&switch, false, || anyhow::bail!("cleanup failed")).unwrap_err();
+    assert!(failed_cleanup.is::<CleanupFailed>());
+    assert!(!enabled_at(&switch));
+}
+
 fn body(sequence: &str) -> Vec<u8> {
     sequence
         .strip_prefix("\x1b]7577;")

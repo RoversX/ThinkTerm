@@ -73,6 +73,15 @@ pub(super) enum FontTarget {
     Terminal,
 }
 
+impl FontTarget {
+    fn setting(self) -> Setting {
+        match self {
+            Self::Interface => Setting::InterfaceFont,
+            Self::Terminal => Setting::TerminalFont,
+        }
+    }
+}
+
 /// Which place in a font list the picker chooses for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FontSlot {
@@ -586,6 +595,7 @@ impl SettingsWindow {
         let mut picker = FontPicker::new(target, slot, stack, default_main);
         picker.default_main_generation = Some(config.generation());
         self.ui.font_picker = Some(picker);
+        self.ui.reveal = Some(Reveal::FontPicker);
         // The sets have no search field to type in, nor does anything
         // under them: a field focused before would take the keys.
         self.set_focused_input(
@@ -836,7 +846,7 @@ impl SettingsWindow {
             FontTarget::Interface => crate::native_settings::update_ui_state(store),
             FontTarget::Terminal => crate::native_settings::update(store).map(drop),
         };
-        match result {
+        match self.preference_result(target.setting(), result) {
             Ok(()) if !fits => {
                 self.status = settings_tr(
                     "settings-font-fallbacks-full",
@@ -933,14 +943,8 @@ impl SettingsWindow {
         target: FontTarget,
         rule: bool,
     ) -> anyhow::Result<f32> {
-        let title = crate::i18n::tr(match target {
-            FontTarget::Interface => "settings-interface-font",
-            FontTarget::Terminal => "settings-terminal-font-family",
-        });
-        let description = crate::i18n::tr(match target {
-            FontTarget::Interface => "settings-interface-font-description",
-            FontTarget::Terminal => "settings-font-choice-description",
-        });
+        let title = crate::i18n::tr(target.setting().key());
+        let hint = target.setting().hint();
         let current = match target {
             FontTarget::Interface => self.native_settings.chrome.ui_font_family.as_deref(),
             FontTarget::Terminal => self.native_settings.terminal.font_family.as_deref(),
@@ -950,8 +954,29 @@ impl SettingsWindow {
         if rule {
             self.paint_separator(layers, x, y - self.ui_px(28.0), width)?;
         }
-        let (cx, cy, cw) = self.dropdown_control_geometry(x, y, width);
-        let control = self.dropdown_pill_rect(cx, cy, cw, &current);
+        let stacked = width < self.ui_px(420.0)
+            && self.measure_text_width(&self.ui_font, &title)
+                + self.ui_px(24.0)
+                + self.dropdown_pill_rect(0.0, 0.0, width, &current).width()
+                > width;
+        let mut cy = y + self.ui_px(4.0);
+        let cw = if stacked {
+            let height = self.ui_px(CONTROL_HEIGHT);
+            let extra = self.paint_wrapped_label(
+                layers,
+                x,
+                self.control_text_y(cy, height),
+                width,
+                &title,
+                hint,
+                self.palette().text,
+            )?;
+            cy += height + extra;
+            width
+        } else {
+            self.preference_dropdown_width(width, &title, hint, &current)
+        };
+        let control = self.dropdown_pill_rect(x + width - cw, cy, cw, &current);
         let action = SettingsAction::OpenFontPicker(target);
         let palette = self.palette();
         let open = self
@@ -976,15 +1001,31 @@ impl SettingsWindow {
                 palette.control_border
             },
         )?;
-        let font = Rc::clone(&self.ui_font);
-        let text_width = (cx - x - self.ui_px(24.0)).max(width * 0.45);
-        self.draw_text(layers, &font, x, y, &title, palette.text, text_width)?;
-        let extra = self.draw_row_description(layers, x, y, &description, text_width)?;
+        let title_extra = if stacked {
+            0.0
+        } else {
+            self.paint_wrapped_label(
+                layers,
+                x,
+                self.control_text_y(cy, control.height()),
+                control.min_x() - x - self.ui_px(24.0),
+                &title,
+                hint,
+                palette.text,
+            )?
+        };
+        // Below the heading, the icon column is available to the picker.
+        let inset = if width < self.ui_px(440.0) {
+            self.ui_px(ROW_TILE_SIDE + ROW_TILE_GAP)
+        } else {
+            0.0
+        };
+        let (x, width) = (x - inset, width + inset);
         let row_bottom = y + self.settings_row_visual_height();
         let mut bottom = self.paint_font_fallbacks(
             layers,
             x,
-            row_bottom + extra + self.ui_px(20.0),
+            control.max_y() + title_extra + self.ui_px(18.0),
             width,
             target,
         )?;
@@ -994,8 +1035,13 @@ impl SettingsWindow {
             .as_ref()
             .is_some_and(|picker| picker.target == target)
         {
-            bottom = self.paint_font_picker(layers, x, bottom + self.ui_px(24.0), width)?
-                + self.ui_px(8.0);
+            let picker_y = bottom + self.ui_px(24.0);
+            bottom = self.paint_font_picker(layers, x, picker_y, width)? + self.ui_px(8.0);
+            if self.ui.reveal == Some(Reveal::FontPicker) {
+                // Bring the search field and Apply button into view once,
+                // even when the fallback list above them spans a full page.
+                self.reveal_block(picker_y, bottom);
+            }
         } else {
             bottom += self.ui_px(28.0);
         }
@@ -1017,7 +1063,7 @@ impl SettingsWindow {
     ) -> anyhow::Result<f32> {
         let palette = self.palette();
         let accent = self.chrome_palette.accent;
-        let fill = self.chrome_palette.group_bg;
+        let fill = self.frame_palette().group_bg;
         let stack = self.font_stack(target);
         let count = stack.fallbacks.len();
         // While the picker is open on this list, the sample shows the list
@@ -1070,7 +1116,32 @@ impl SettingsWindow {
             )?;
             y += self.description_line_step() + self.ui_px(8.0);
         }
-        let group_height = pad_y * 2.0 + row_height * (count + 1) as f32;
+        let full = count >= MAX_FONT_FALLBACKS;
+        let label = if full {
+            settings_tr(
+                "settings-font-fallbacks-full",
+                &[("count", MAX_FONT_FALLBACKS.to_string())],
+            )
+        } else {
+            crate::i18n::tr("settings-font-fallbacks-add")
+        };
+        let recommend_label = crate::i18n::tr("settings-font-recommended");
+        let recommend_glyph = self.ui_px(26.0);
+        let recommend_gap = self.ui_px(10.0);
+        let natural = self.measure_text_width(&ui_font, &recommend_label).ceil()
+            + recommend_glyph
+            + recommend_gap
+            + lead * 2.0;
+        let add_width = self.measure_text_width(&ui_font, &label).ceil() + label_x - x + lead;
+        let stacked = natural + add_width > width;
+        let recommend_width = if stacked { width } else { natural };
+        let add_width = if stacked {
+            width
+        } else {
+            width - recommend_width
+        };
+        let actions = if stacked { 2 } else { 1 };
+        let group_height = pad_y * 2.0 + row_height * (count + actions) as f32;
         self.draw_rounded_rect(
             layers,
             0,
@@ -1203,19 +1274,15 @@ impl SettingsWindow {
         if count > 0 {
             self.paint_separator(layers, label_x, row_y, x + width - label_x - lead)?;
         }
-        // The recommended sets, at the end of the row to add a font: the
-        // list full or not, a set takes its place.
-        let recommend_label = crate::i18n::tr("settings-font-recommended");
-        let recommend_glyph = self.ui_px(26.0);
-        let recommend_gap = self.ui_px(10.0);
-        let recommend_width = (self.measure_text_width(&ui_font, &recommend_label)
-            + recommend_glyph
-            + recommend_gap
-            + lead * 2.0)
-            .min(width * 0.5);
+        // Keep both actions fully clickable when a longer translation
+        // pushes the second one below the first.
+        let recommend_y = if stacked { row_y + row_height } else { row_y };
+        if stacked {
+            self.paint_separator(layers, label_x, recommend_y, x + width - label_x - lead)?;
+        }
         let recommend = rect(
             x + width - recommend_width,
-            row_y,
+            recommend_y,
             recommend_width,
             row_height,
         );
@@ -1229,34 +1296,37 @@ impl SettingsWindow {
             recommend_action,
             editing == Some(FontSlot::Recommended),
         )?;
+        let glyph_x = if stacked {
+            x + lead + (badge - recommend_glyph) / 2.0
+        } else {
+            recommend.min_x() + lead
+        };
         self.draw_svg_icon(
             layers,
             SvgIcon::Globe,
-            recommend.min_x() + lead,
-            row_y + (row_height - recommend_glyph) / 2.0,
+            glyph_x,
+            recommend_y + (row_height - recommend_glyph) / 2.0,
             recommend_glyph,
             accent,
         )?;
-        let recommend_text_x = recommend.min_x() + lead + recommend_glyph + recommend_gap;
+        let recommend_text_x = if stacked {
+            label_x
+        } else {
+            glyph_x + recommend_glyph + recommend_gap
+        };
         self.draw_text(
             layers,
             &ui_font,
             recommend_text_x,
-            self.control_text_y(row_y, row_height),
+            self.control_text_y(recommend_y, row_height),
             &recommend_label,
             accent,
             (recommend.max_x() - lead - recommend_text_x).max(0.0),
         )?;
-        let (label, color) = if count >= MAX_FONT_FALLBACKS {
-            (
-                settings_tr(
-                    "settings-font-fallbacks-full",
-                    &[("count", MAX_FONT_FALLBACKS.to_string())],
-                ),
-                palette.muted_text,
-            )
+        let color = if full {
+            palette.muted_text
         } else {
-            let row = rect(x, row_y, width - recommend_width, row_height);
+            let row = rect(x, row_y, add_width, row_height);
             let action = SettingsAction::AddFontFallback(target);
             self.ui_context.push(row, WidgetKind::Button, action);
             self.paint_font_list_row_ground(
@@ -1266,7 +1336,7 @@ impl SettingsWindow {
                 action,
                 editing == Some(FontSlot::Add),
             )?;
-            (crate::i18n::tr("settings-font-fallbacks-add"), accent)
+            accent
         };
         let glyph = self.ui_px(28.0);
         self.draw_svg_icon(
@@ -1284,7 +1354,7 @@ impl SettingsWindow {
             self.control_text_y(row_y, row_height),
             &label,
             color,
-            (recommend.min_x() - label_x - lead).max(0.0),
+            (x + add_width - label_x - lead).max(0.0),
         )?;
         y += group_height;
 
@@ -1306,12 +1376,13 @@ impl SettingsWindow {
                 &[("fonts", extras.join(", "))],
             ));
         }
-        if count > 0 {
+        // The ordering example is only relevant when comparing fallbacks.
+        if count > 1 && editing.is_some() {
             notes.push(crate::i18n::tr("settings-font-fallbacks-note"));
         }
         for note in notes {
             y += self.ui_px(12.0);
-            y += self.draw_row_note_in_lines(layers, x, y, &note, width, 2)?
+            y += self.draw_row_note_in_lines(layers, x, y, &note, width, usize::MAX)?
                 + self.description_line_step();
         }
         if !shaped {
@@ -1456,7 +1527,7 @@ impl SettingsWindow {
     ) -> anyhow::Result<f32> {
         let (chips, height) = self.layout_font_sample(font, faces, width);
         let palette = self.palette();
-        let fill = self.chrome_palette.group_bg;
+        let fill = self.frame_palette().group_bg;
         let body_font = Rc::clone(&self.body_font);
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
         let part_height = metrics.cell_size.height as f32;
