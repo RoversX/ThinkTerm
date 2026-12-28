@@ -5079,8 +5079,8 @@ mod tests {
             assert_ne!(phone.binding(), Some(observed.as_str()));
             assert!(phone.take_held().is_empty());
             if change["t"] == "reset" {
-                assert!(phone.resend(&id).is_none());
-                assert!(!serde_json::to_string(&phone.view()).unwrap().contains("a.txt"));
+                // Not sent, and still on show with its file.
+                assert!(serde_json::to_string(&phone.view()).unwrap().contains("a.txt"));
                 bridge.event("c", &json!({"t":"reset","session":"one"}), &target).unwrap();
                 bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &target).unwrap();
                 deliver(&mut phone);
@@ -5094,7 +5094,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "view")]
-    fn a_late_refusal_leaves_the_prompt_only_in_its_original_session() {
+    fn a_prompt_the_session_left_behind_stays_on_show_to_send_again() {
         let (mut bridge, buffer, _) = chat();
         let mut phone = crate::view::Chat::new(1, "claude");
         let t = target(1, None);
@@ -5127,7 +5127,9 @@ mod tests {
         assert!(phone.view().notice.is_none());
         assert!(!serde_json::to_string(&phone.view()).unwrap().contains("private"));
         assert!(phone.take_held().is_empty());
-        assert!(phone.resend(&id).is_none());
+        // The other session's own "continue" is not this one.
+        assert!(phone.view().rows.iter().any(|row| matches!(row,
+            crate::view::Row::User { id: row, sending: Some("failed"), .. } if row == &id)));
         bridge.event("c", &json!({"t":"reset","session":"one"}), &t).unwrap();
         bridge.event("c", &json!({"t":"rows","asked":400,"rows":[kept("prior", "already sent")]}), &t).unwrap();
         deliver(&mut phone);

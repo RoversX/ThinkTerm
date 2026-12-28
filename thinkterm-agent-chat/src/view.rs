@@ -179,6 +179,9 @@ struct Outgoing {
     /// Said while the chat was not connected: it goes once it is
     /// (`take_held`), as nothing of it left the phone.
     held: bool,
+    /// The Claude session it was said in, when another is on show, and that
+    /// one's older messages: only a newer one there shows it arrived.
+    said_in: Option<(String, HashSet<String>)>,
 }
 
 /// The user's unresolved sends after the reopenable transcript has been evicted.
@@ -806,7 +809,14 @@ impl Chat {
     fn switch_claude_session(&mut self, old: String, next: &str) {
         let returning = self.parked.iter().position(|(key, _)| key == next)
             .map(|at| self.parked.remove(at).1);
-        let leaving = self.take_pending_rows();
+        let mut leaving = self.take_pending_rows();
+        // What was said stays on show, for the person to send again. Only a
+        // command under way goes: its answer may still come (`/clear`).
+        let (commands, said): (Vec<_>, Vec<_>) = leaving.rows.into_iter().partition(|(out, ..)| {
+            !out.retry_only && out.attachments.is_empty() && crate::claude_command(&out.text).is_some()
+        });
+        leaving.rows = commands;
+        let said_in = (old.clone(), leaving.previous_user_ids.clone());
         if !leaving.rows.is_empty() {
             if self.parked.len() == CLAUDE_SESSIONS_KEPT {
                 self.parked.remove(0);
@@ -829,6 +839,11 @@ impl Chat {
         self.history_loaded = false;
         if let Some(rows) = returning {
             rows.restore(self);
+        }
+        for (mut out, time, _) in said {
+            out.said_in.get_or_insert_with(|| said_in.clone());
+            if let Some(time) = time { self.times.insert(out.id.clone(), time); }
+            self.outgoing.push(out);
         }
     }
 
@@ -1700,6 +1715,7 @@ impl Chat {
             failed: None,
             retry_only: false,
             held: !self.connected(),
+            said_in: None,
         });
         Some(id)
     }
@@ -1782,6 +1798,7 @@ impl Chat {
         }
         out.failed = None;
         out.retry_only = false;
+        out.said_in = None;
         out.held = !ready;
         let again = ready.then(|| (out.text.clone(), out.attachments.clone()));
         // Said again: into the turn under way now, if any.
@@ -1832,6 +1849,9 @@ impl Chat {
                     return out.id == *id;
                 }
                 out.failed.is_some()
+                    && out.said_in.as_ref().map_or(true, |(session, before)| {
+                        self.session_key.as_ref() == Some(session) && !before.contains(id)
+                    })
                     && out.text.trim() == text.trim()
                     && out.attachments.iter().map(|a| &a.path).eq(attachments.iter().map(|a| &a.path))
             })
@@ -4558,14 +4578,23 @@ mod tests {
     }
 
     #[test]
-    fn claude_retries_stay_in_their_session_across_reconnect_and_eviction() {
+    fn what_claude_did_not_get_stays_on_show_across_sessions_reconnect_and_eviction() {
         let open = |chat: &mut Chat, key: &str, items| {
             chat.apply(Ev::ClaudeState { binding: format!("claude:{key}:"), session_key: format!("claude:{key}") });
             chat.apply(Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false });
             chat.apply(Ev::History { items, more: false, reset: true });
         };
+        let user = |id: &str, text: &str| Item::User { id: id.into(), text: text.into(), attachments: vec![] };
+        // What is on show as said here, and whether a tap sends it again.
+        let shown = |chat: &Chat| -> Vec<(String, bool)> {
+            chat.view().rows.iter().filter_map(|row| match row {
+                Row::User { text, sending: Some(how), .. } => Some((text.clone(), *how == "failed")),
+                _ => None,
+            }).collect()
+        };
+        let all = ["private", "accepted later", "offline"].map(|text| (text.to_string(), true));
         let mut chat = Chat::new(1, "claude");
-        open(&mut chat, "one", vec![]);
+        open(&mut chat, "one", vec![user("older", "accepted later")]);
         let file = Attachment { name: "a.png".into(), image: true, path: Some("/h/a.png".into()), thumb: None };
         let refused = chat.sending("private", std::slice::from_ref(&file)).unwrap();
         chat.not_sent(&refused, "denied");
@@ -4574,19 +4603,21 @@ mod tests {
         chat.lost();
         let held = chat.sending("offline", &[]).unwrap();
 
-        open(&mut chat, "two", vec![]);
-        assert!(chat.view().rows.is_empty());
+        // Another session shows them as not sent, and nothing goes by itself.
+        // The same words said there before do not pass for one of them.
+        open(&mut chat, "two", vec![user("other", "accepted later")]);
+        assert_eq!(shown(&chat), all);
         assert!(chat.take_held().is_empty());
-        for id in [&held, &refused, &uncertain, &command] {
-            assert!(chat.resend(id).is_none());
-        }
+        assert!(chat.resend(&command).is_none(), "a command under way is not shown");
         chat.apply(Ev::RemoveItems { ids: vec![command.clone()] });
         let mut chat = chat.into_pending_sends().unwrap().into_chat(1);
-        open(&mut chat, "two", vec![]);
-        assert!(chat.view().rows.is_empty());
-        open(&mut chat, "one", vec![Item::User {
-            id: "new".into(), text: "accepted later".into(), attachments: vec![],
-        }]);
+        open(&mut chat, "two", vec![user("other", "accepted later")]);
+        assert_eq!(shown(&chat), all);
+        // Its own session tells an older message from the one that arrived.
+        open(&mut chat, "one", vec![user("older", "accepted later")]);
+        assert_eq!(shown(&chat), all);
+        open(&mut chat, "one", vec![user("older", "accepted later"), user("new", "accepted later")]);
+        assert_eq!(shown(&chat), [all[0].clone(), all[2].clone()]);
         assert!(chat.take_held().is_empty());
         assert!(chat.resend(&uncertain).is_none());
         assert!(chat.resend(&command).is_none());
