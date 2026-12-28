@@ -2353,6 +2353,7 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
         guard core.viewsRevision() != lastViews?.revision else { return }
         let views = core.views()
         guard views.revision != lastViews?.revision else { return }
+        MainActor.assumeIsolated { PerformanceHistory.shared.viewsRefreshed() }
         let last = lastViews
         lastViews = views
         // A change of cards marks the views stale, so it is seen here.

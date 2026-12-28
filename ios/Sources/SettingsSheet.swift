@@ -977,6 +977,7 @@ private struct PerformanceTimeline: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(row.time.formatted(date: .abbreviated, time: .standard))
                         .font(.headline)
+                    if row.intervalLabel == "mixed" { Text(tr("perf.mixed")) }
                     Text(verbatim: String(format: "%.1f%% CPU · %.1f s", row.cpu, row.seconds)
                         + (row.footprintMiB.map { " · \($0) MiB" } ?? ""))
                     if let main = row.mainCPUSeconds {
@@ -990,6 +991,9 @@ private struct PerformanceTimeline: View {
                         if let n = row.omittedChanges, n > 0 { Text(tr("perf.omitted", String(n))) }
                         if let replies = row.replyUpdates, let snapshots = row.snapshots {
                             Text(tr("perf.updates", String(snapshots), String(replies)))
+                        }
+                        if let ms = row.chatScrollMS, let reads = row.viewRefreshes {
+                            Text(tr("perf.activity", String(format: "%.1f", Double(ms) / 1000), String(reads)))
                         }
                     } else {
                         Text(verbatim: row.scene)
@@ -1108,6 +1112,10 @@ private struct PerformanceHostRow: View {
                     Text(verbatim: tr("chat.open") + " · " + term(data.chat == "opening" ? "dial" : data.chat))
                 }
                 Text(tr("perf.net.counts", String(data.reconnects), String(data.timeouts)))
+                if let layouts = data.hidden_layout_requests, let sessions = data.hidden_session_requests,
+                   !host.visible || layouts > 0 || sessions > 0 {
+                    Text(tr("perf.net.hidden", String(layouts), String(sessions)))
+                }
                 if let age = data.last_reply_ms { Text(tr("perf.net.lastReply", String(age))) }
                 if let avg = data.meanMS, let max = data.maxMS {
                     Text(tr("perf.net.latency", String(format: "%.1f", avg), String(format: "%.1f", max)))

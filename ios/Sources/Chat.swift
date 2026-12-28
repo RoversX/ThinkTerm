@@ -1048,8 +1048,10 @@ struct ChatPage: View {
             if let top = sample.top { historyGeometry.top = max(0, top) }
         }
         .onScrollPhaseChange { _, phase, context in
+            PerformanceHistory.shared.chatScroll(phase.isScrolling, owner: chatGestures)
             scrollPhase(phase, geometry: context.geometry)
         }
+        .onDisappear { PerformanceHistory.shared.chatScroll(false, owner: chatGestures) }
         .contentShape(Rectangle())
         .gesture(ChatSidebarPan(chatGestures: chatGestures, leftHalf: fullScreenSidebar,
                                 rightQuarter: fullScreenRight, sidebar: onSwipeIn))

@@ -471,6 +471,7 @@ struct ServerStatusPage: View {
         .sheet(isPresented: $processesOpen, onDismiss: { query = "" }) {
             ProcessListSheet(feed: model.serverProcesses, query: $query, sort: $sort, memoryTotal: snapshot?.now?.memory?.total)
         }
+        .performancePage(.serverStatus)
         // The programs are read while their table is open or their list
         // is on show, and not otherwise.
         .onChange(of: wantsProcesses) { _, _ in

@@ -43,6 +43,8 @@ import UIKit
         let reply_us, max_reply_us: UInt64
         let mux_rx, mux_tx, chat_rx, chat_tx, upload_tx: UInt64
         let push_rx, lines_rx: UInt64?
+        let layout_rx, layout_replies, session_rx, session_replies: UInt64?
+        let hidden_layout_requests, hidden_session_requests: UInt64?
         let rtt_us, sent, lost: UInt64?
         var omitted: Int
         var events: [NetworkEvent]
@@ -139,6 +141,8 @@ import UIKit
         var hostsOmitted: Int?
         var workerGroups: [String: PerformanceThreads.Interval]?
         var quicSocketStops: UInt64?
+        var chatScrollMS: Int?
+        var viewRefreshes: Int?
 
         var intervalLabel: String {
             guard let timeline, let first = timeline.first else { return "legacy/" + scene }
@@ -192,6 +196,10 @@ import UIKit
     private var snapshots = 0
     private var replies = 0
     private var warnings = 0
+    private var viewRefreshes = 0
+    private var scrollOwner: ObjectIdentifier?
+    private var scrollingSince: ContinuousClock.Instant?
+    private var scrolled: Duration = .zero
     private var traces: [ObjectIdentifier: Trace] = [:]
     private var nextHost = 0
     private var closed: [HostSample] = []
@@ -290,6 +298,24 @@ import UIKit
         if timer != nil { warnings += 1 }
     }
 
+    func viewsRefreshed() {
+        if timer != nil { viewRefreshes += 1 }
+    }
+
+    /// Count a scroll that crosses a sample boundary in both intervals.
+    /// A departing transcript cannot stop a newer one's scroll.
+    func chatScroll(_ active: Bool, owner: AnyObject) {
+        guard timer != nil else { return }
+        if active {
+            scrollOwner = ObjectIdentifier(owner)
+            if scrollingSince == nil { scrollingSince = .now }
+        } else if scrollOwner == ObjectIdentifier(owner), let since = scrollingSince {
+            scrolled += ContinuousClock.now - since
+            scrollingSince = nil
+            scrollOwner = nil
+        }
+    }
+
     private func startNetwork(_ sessions: Sessions) {
         closed.removeAll()
         hostsOmitted = 0
@@ -382,6 +408,9 @@ import UIKit
         snapshots = 0
         replies = 0
         warnings = 0
+        viewRefreshes = 0
+        scrolled = .zero
+        if scrollOwner != nil { scrollingSince = baseline?.clock }
     }
 
     init(file: URL = URL.cachesDirectory.appendingPathComponent("performance-history-v1.json"), defaults: UserDefaults = .standard) {
@@ -478,6 +507,8 @@ import UIKit
         timer.invalidate()
         sample(sessions, end: reason)
         self.timer = nil
+        scrollOwner = nil
+        scrollingSince = nil
         stopObservingPower()
         moments.removeAll()
         setPerformanceRecording(enabled: false)
@@ -514,6 +545,9 @@ import UIKit
                          uploadTx: next.counters.uploadTx &- previous.counters.uploadTx,
                          lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, memoryWarnings: warnings)
         row.quicSocketStops = next.counters.quicSocketStops &- previous.counters.quicSocketStops
+        row.viewRefreshes = viewRefreshes
+        let scroll = (scrolled + (scrollingSince.map { next.clock - $0 } ?? .zero)).components
+        row.chatScrollMS = Int(scroll.seconds * 1000 + scroll.attoseconds / 1_000_000_000_000_000)
         if let before = previous.mainCPU, let after = next.mainCPU, after >= before {
             row.mainCPUSeconds = after - before
         }
@@ -616,6 +650,7 @@ import UIKit
             "CPU (100% = one core): mean \(number(averageCPU))%, peak interval \(number(peak.cpu))% at \(stamp.string(from: peak.time)) (\(peak.intervalLabel))",
             "Peak footprint: \(memory) MiB | Highest sampled system thermal state: \(worst)",
             "UTC times mark interval ends. Timeline offsets are seconds from interval start. Mixed intervals have no per-page CPU attribution.",
+            "Chat scroll time includes animated scrolling. View refreshes count new core view revisions read by the UI across all sessions.",
             "Mux bytes include payloads over SSH or QUIC. Chat and upload bytes are SSH channel payloads. All byte counts exclude transport overhead.",
             "QUIC socket stops count system UDP sockets stopped after two consecutive invalid reads or empty batches, including during handshakes.",
             "Reconnecting covers any session. Current rows count connected sessions after mux attach and exclude lost links. Older rows without a reconnecting-session count could include a session still dialing.",
@@ -644,7 +679,7 @@ import UIKit
         let ids = compact ? samples.indices.map { "#\($0 + 1)" } : times
         let key = compact ? "#" : "interval_end_UTC"
         if compact { lines.append(legend) }
-        var intervals = PerformanceTable((compact ? "#," : "") + "time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end,reconnecting_sessions_at_end,visible_session_reconnecting_at_end,ready_sessions_at_end,visible_session_ready_at_end,network_hosts_omitted,quic_socket_stops")
+        var intervals = PerformanceTable((compact ? "#," : "") + "time,seconds,cpu_percent,footprint_MiB,thermal,page_at_end,reconnecting,tailnet_enabled,terminal_frames,mux_rx_B,mux_tx_B,app_build,chat_rx_B,chat_tx_B,upload_tx_B,chat_snapshots,reply_updates,chat_rows,low_power,memory_warnings,interval,main_thread_cpu_percent,foreground_segment_start,interval_end_reason,connected_sessions_at_end,reconnecting_sessions_at_end,visible_session_reconnecting_at_end,ready_sessions_at_end,visible_session_ready_at_end,network_hosts_omitted,quic_socket_stops,chat_scroll_ms,view_refreshes")
         for (index, row) in samples.enumerated() {
             let measured = [times[index], number(row.seconds), number(row.cpu),
                             row.footprintMiB.map(String.init) ?? "NA", Self.thermalName(row.thermal), row.scene,
@@ -663,7 +698,8 @@ import UIKit
                                     row.visibleSessionReady.map { String($0) } ?? "NA",
                                     row.hostsOmitted.map { String($0) } ?? "NA",
                                     row.quicSocketStops.map { String($0) } ?? "NA"]
-            intervals.rows.append((compact ? [ids[index]] : []) + measured + transfers + counts + status)
+            let activity = [row.chatScrollMS, row.viewRefreshes].map { $0.map(String.init) ?? "NA" }
+            intervals.rows.append((compact ? [ids[index]] : []) + measured + transfers + counts + status + activity)
         }
         intervals.write(to: &lines, keep: ["time", "seconds", "cpu_percent", "footprint_MiB", "page_at_end", "interval", "main_thread_cpu_percent"])
         var timeline = PerformanceTable(key + ",+seconds,page,agent_state,network,reconnecting,tailnet_enabled,thermal,low_power,charging,tailnet_state,keyboard_visible")
@@ -722,8 +758,9 @@ import UIKit
             "Network by anonymous host. Letters identify sessions within a run. Ready counts use the green sidebar dot. Unobserved hosts have no active readiness check. Older samples have no host rows.",
             "Transport and route describe the mux at capture. System may include a system VPN. The SSH route can differ for chat and uploads. QUIC RTT describes the current path. Packet counts and loss are cumulative for this connection across network changes. Payloads and successful terminal replies cover the interval across dials. Last reply age is for the current connection in this foreground segment. Timeouts count mux connections abandoned for no reply."
         ]
-        rows.append("Push and GetLines bytes count whole encoded mux frames in the interval they finish decoding. Push excludes pings and pongs. Other replies are excluded from both counts.")
-        var hosts = PerformanceTable(key + ",host,captured_at_s,visible,dot,core_readiness,unready_ms,transport,route,ssh_route,redials,mux_rx_B,mux_tx_B,chat_rx_B,chat_tx_B,upload_tx_B,terminal_replies,terminal_mean_ms,terminal_max_ms,last_terminal_reply_age_ms,mux_timeouts,chat,chat_opening_ms,quic_rtt_ms,quic_sent_packets,quic_lost_packets,quic_loss_percent,events_omitted,push_rx_B,get_lines_rx_B")
+        rows.append("Push, GetLines, ListPanes and session state bytes count whole mux frames when decoded. Push excludes pings and pongs. Reply columns exclude pushes.")
+        rows.append("Hidden requests count ListPanes and session state queries queued while neither the terminal nor its list was visible.")
+        var hosts = PerformanceTable(key + ",host,captured_at_s,visible,dot,core_readiness,unready_ms,transport,route,ssh_route,redials,mux_rx_B,mux_tx_B,chat_rx_B,chat_tx_B,upload_tx_B,terminal_replies,terminal_mean_ms,terminal_max_ms,last_terminal_reply_age_ms,mux_timeouts,chat,chat_opening_ms,quic_rtt_ms,quic_sent_packets,quic_lost_packets,quic_loss_percent,events_omitted,push_rx_B,get_lines_rx_B,list_panes_rx_B,list_panes_replies,session_state_rx_B,session_state_replies,hidden_list_panes_requests,hidden_session_state_requests")
         var events = [
             "Network events use seconds from interval start. Transport and attach timings start at dial. Chat timings start at opening and mark the queued SSH command, first valid event, history, failure or close. Readiness durations cover observed waits. A missing start is NA.",
             key + ",+seconds,host,event,detail,duration_ms"
@@ -741,7 +778,9 @@ import UIKit
                               n.chat.isEmpty ? "none" : n.chat, n.opening_ms.map(String.init) ?? "NA"]
                 let quic = [decimal(n.rttMS), n.sent.map(String.init) ?? "NA", n.lost.map(String.init) ?? "NA",
                             decimal(n.loss), String(n.omitted)]
-                let frames = [n.push_rx, n.lines_rx].map { $0.map(String.init) ?? "NA" }
+                let frames = [n.push_rx, n.lines_rx, n.layout_rx, n.layout_replies, n.session_rx, n.session_replies,
+                              n.hidden_layout_requests, n.hidden_session_requests]
+                    .map { $0.map(String.init) ?? "NA" }
                 hosts.rows.append(state + bytes + timing + quic + frames)
                 for event in n.events {
                     events.append([id, "+" + decimal(host.offset(event)), host.label, event.kind,

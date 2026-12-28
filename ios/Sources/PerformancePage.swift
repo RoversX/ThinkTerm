@@ -3,7 +3,7 @@ import SwiftUI
 /// Fixed categories only. Names shown by a host, agent, or file never enter a report.
 enum PerformancePage: String {
     case launch, repositories, threads, search, spacePicker, hosts, hostDetails, hostEditor, terminal, chat, sidebar, rightPanel, overview, paneMap
-    case hostApproval, connection, keyboardPanel, settings, diagnostics, timeline, tailscale, onboarding, lock, menu, media, files, subtasks
+    case hostApproval, connection, keyboardPanel, settings, diagnostics, timeline, tailscale, onboarding, lock, menu, media, files, subtasks, serverStatus
 
     var title: String {
         switch self {
@@ -34,6 +34,7 @@ enum PerformancePage: String {
         case .media: return tr("perf.media")
         case .files: return tr("perf.files")
         case .subtasks: return tr("perf.subtasks")
+        case .serverStatus: return tr("monitor.title")
         }
     }
 
@@ -43,7 +44,7 @@ enum PerformancePage: String {
         case .hosts: return 1
         case .hostDetails: return 2
         case .terminal, .chat, .sidebar, .rightPanel, .overview, .paneMap, .connection, .keyboardPanel: return 3
-        case .onboarding, .launch: return 4
+        case .onboarding, .launch, .serverStatus: return 4
         case .spacePicker, .hostApproval, .menu, .media, .files, .subtasks: return 5
         case .settings: return 6
         case .diagnostics, .tailscale, .hostEditor: return 7
