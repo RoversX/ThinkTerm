@@ -6833,25 +6833,41 @@ mod quic_tests {
             let data: Vec<_> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
             let mut received = 0;
             let mut window_moved = false;
-            tokio::time::timeout(Duration::from_secs(15), async {
-                while let Some(net) = receive.recv().await {
-                    match net {
-                        Net::Connected { quic: actual, .. } => {
-                            assert_eq!(actual.is_some(), quic);
-                            out.send(Out::Bytes(data.clone(), writes.mark(Some(sent.clone())))).unwrap();
-                        }
-                        Net::Window { upload: false } => window_moved = true,
-                        Net::Data(chunk) => {
-                            let end = received + chunk.len();
-                            assert_eq!(chunk, &data[received..end]);
-                            received = end;
-                            if received == data.len() { out.send(Out::Close).unwrap(); }
-                        }
-                        Net::Closed(_) => break,
-                        _ => {}
+            // This checks delivery, not throughput on a debug builder.
+            // Window notifications alone must never keep a stuck echo alive.
+            let carrier = if quic { "QUIC" } else { "SSH" };
+            let idle = Duration::from_secs(15);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            let mut until = tokio::time::Instant::now() + idle;
+            let mut stage = "connecting";
+            loop {
+                let net = tokio::time::timeout_at(until.min(deadline), receive.recv()).await
+                    .unwrap_or_else(|_| panic!("{carrier} timed out {stage} after {received} bytes"))
+                    .expect("the carrier reports its close");
+                match net {
+                    Net::Connected { quic: actual, .. } => {
+                        assert_eq!(actual.is_some(), quic);
+                        out.send(Out::Bytes(data.clone(), writes.mark(Some(sent.clone())))).unwrap();
+                        stage = "receiving the echo";
                     }
+                    Net::Window { upload: false } => {
+                        window_moved = true;
+                        continue;
+                    }
+                    Net::Data(chunk) if !chunk.is_empty() => {
+                        let end = received + chunk.len();
+                        assert_eq!(chunk, &data[received..end]);
+                        received = end;
+                        if received == data.len() {
+                            out.send(Out::Close).unwrap();
+                            stage = "closing";
+                        }
+                    }
+                    Net::Closed(_) => break,
+                    _ => continue,
                 }
-            }).await.unwrap();
+                until = tokio::time::Instant::now() + idle;
+            }
             assert_eq!(received, data.len());
             assert_eq!(window_moved, !quic);
             assert!(sent.get().is_some());
