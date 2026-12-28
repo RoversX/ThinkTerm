@@ -384,7 +384,10 @@ impl crate::sessioninner::SessionInner {
                 if user && first.is_none() {
                     first = Some(file.clone());
                 }
-                if !file.try_exists().context("checking SSH known hosts")? {
+                if !file
+                    .try_exists()
+                    .context("the host's key cannot be checked: cannot access SSH known hosts")?
+                {
                     continue;
                 }
                 let mut known = sess.known_hosts().context("preparing known hosts")?;
@@ -458,6 +461,11 @@ impl crate::sessioninner::SessionInner {
             }
         };
 
+        // Only an unknown, unpinned host needs a place to save a key.
+        // Fail before offering trust if that file cannot be made.
+        crate::through::make_known_hosts_file(&file).map_err(|_| {
+            anyhow::anyhow!("the host's key cannot be checked: cannot create SSH known hosts file")
+        })?;
         let (key, key_type) = sess.host_key().context("missing SSH host key")?;
         let (reply, confirm) = bounded(1);
         self.tx_event
@@ -488,10 +496,6 @@ impl crate::sessioninner::SessionInner {
             KnownHost::Trusted => return self.verified(fingerprint),
             KnownHost::Unknown(Some(path)) if file == path => {}
             _ => anyhow::bail!("SSH known hosts changed during verification. Reconnect to verify."),
-        }
-        if !file.try_exists()? {
-            crate::through::make_known_hosts_file(&file)
-                .context("creating the SSH known hosts file")?;
         }
         let mut known = sess.known_hosts().context("preparing known hosts")?;
         known
