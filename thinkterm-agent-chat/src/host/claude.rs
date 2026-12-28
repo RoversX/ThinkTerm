@@ -1985,7 +1985,14 @@ impl Chat {
                             item_id = id.to_string();
                             None
                         }
-                        (Some(id), ..) => self.waiting_words.iter().position(|words| words.id == id),
+                        (Some(id), ..) => {
+                            // A reset may have retired the send while Claude
+                            // was deciding. Its error belongs to the old chat.
+                            let Some(at) = self.waiting_words.iter().position(|words| words.id == id) else {
+                                return Ok(());
+                            };
+                            Some(at)
+                        }
                         (None, Some(words)) => self.waiting(words, ev["cutUnits"].as_u64()),
                         // A mod that does not say which: they go in order.
                         (None, None) => Some(0),
@@ -2021,6 +2028,11 @@ impl Chat {
     }
 
     fn rows(&mut self, ev: &Value) -> Result<()> {
+        if let (Some(active), Some(source)) = (self.session.as_deref(), ev["session"].as_str()) {
+            if active != source {
+                return Ok(());
+            }
+        }
         self.reading = None;
         let rows = ev["rows"].as_array().cloned().unwrap_or_default();
         let asked = ev["asked"].as_u64().unwrap_or(self.asked as u64) as usize;
@@ -4941,6 +4953,14 @@ mod tests {
                 host.event("c", &json!({"t":"refused","message":"pending","dropped":true,"itemId":tag}), &t).unwrap();
             }
             deliver(&mut phone);
+            if switched {
+                assert!(phone.view().rows.is_empty());
+                assert!(phone.view().notice.is_none());
+                assert!(phone.resend(&id).is_none());
+                host.event("c", &json!({"t":"reset","session":"one"}), &t).unwrap();
+                host.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &t).unwrap();
+                deliver(&mut phone);
+            }
             let (original, _) = phone.resend(&id).expect("retry refused command");
             assert_eq!(original.len(), text.len());
             assert_eq!(original, text);
@@ -5058,6 +5078,14 @@ mod tests {
             deliver(&mut phone);
             assert_ne!(phone.binding(), Some(observed.as_str()));
             assert!(phone.take_held().is_empty());
+            if change["t"] == "reset" {
+                assert!(phone.resend(&id).is_none());
+                assert!(!serde_json::to_string(&phone.view()).unwrap().contains("a.txt"));
+                bridge.event("c", &json!({"t":"reset","session":"one"}), &target).unwrap();
+                bridge.event("c", &json!({"t":"rows","asked":400,"rows":[]}), &target).unwrap();
+                deliver(&mut phone);
+                assert!(phone.take_held().is_empty());
+            }
             assert_eq!(phone.resend(&id), Some(("go".into(), vec![file.clone()])));
             bridge.op(send(phone.binding().unwrap())).unwrap();
             assert_eq!(bridge.waiting_words.len(), 1);
@@ -5066,7 +5094,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "view")]
-    fn a_reset_returns_pending_prompts_even_if_the_refusal_follows_history() {
+    fn a_late_refusal_leaves_the_prompt_only_in_its_original_session() {
         let (mut bridge, buffer, _) = chat();
         let mut phone = crate::view::Chat::new(1, "claude");
         let t = target(1, None);
@@ -5093,7 +5121,15 @@ mod tests {
         deliver(&mut phone);
         bridge.event("c", &json!({"t":"reset","session":"two"}), &t).unwrap();
         bridge.event("c", &json!({"t":"rows","asked":400,"rows":[kept("new", "continue")]}), &t).unwrap();
+        bridge.event("c", &json!({"t":"rows","session":"one","asked":400,"rows":[kept("prior", "private")]}), &t).unwrap();
         bridge.event("c", &json!({"t":"refused","itemId":item,"dropped":true,"message":"changed"}), &t).unwrap();
+        deliver(&mut phone);
+        assert!(phone.view().notice.is_none());
+        assert!(!serde_json::to_string(&phone.view()).unwrap().contains("private"));
+        assert!(phone.take_held().is_empty());
+        assert!(phone.resend(&id).is_none());
+        bridge.event("c", &json!({"t":"reset","session":"one"}), &t).unwrap();
+        bridge.event("c", &json!({"t":"rows","asked":400,"rows":[kept("prior", "already sent")]}), &t).unwrap();
         deliver(&mut phone);
         assert!(phone.take_held().is_empty());
         assert!(phone.resend(&done).is_none());

@@ -16,6 +16,8 @@ use thinkterm_i18n::{tr, tr_args, FluentArgs};
 
 /// Items held at most; the oldest go first.
 const ITEMS_KEPT: usize = 600;
+/// Same limit as the mobile outbox, per pane. Only pending sends are kept.
+const CLAUDE_SESSIONS_KEPT: usize = 4;
 /// Lines of a command's output, and of the diffs of an edit, in its fold.
 const OUTPUT_LINES: usize = 80;
 const DIFF_LINES: usize = 400;
@@ -118,6 +120,9 @@ pub struct Chat {
     /// first: on show at once at the end, faded, until the item it becomes
     /// comes; marked when it did not go, to be sent again.
     outgoing: Vec<Outgoing>,
+    /// Claude can switch sessions without closing the pane. Only the active
+    /// session's rows belong in `outgoing`, where they can be shown or sent.
+    parked: Vec<(String, PendingRows)>,
     sent_count: u64,
     /// What was said here while the agent worked, by the id of its row:
     /// put into the turn under way, or waiting for it to end.
@@ -183,6 +188,11 @@ pub struct PendingSends {
     binding: Option<String>,
     session_key: Option<String>,
     sent_count: u64,
+    active: PendingRows,
+    parked: Vec<(String, PendingRows)>,
+}
+
+struct PendingRows {
     rows: Vec<(Outgoing, Option<u64>, Option<MidTurn>)>,
     previous_user_ids: HashSet<String>,
 }
@@ -201,6 +211,13 @@ impl PendingSends {
         chat.binding = self.binding;
         chat.session_key = self.session_key;
         chat.sent_count = chat.sent_count.max(self.sent_count);
+        chat.parked = self.parked;
+        self.active.restore(chat);
+    }
+}
+
+impl PendingRows {
+    fn restore(self, chat: &mut Chat) {
         chat.evicted_user_ids = self.previous_user_ids;
         let early = std::mem::take(&mut chat.outgoing);
         for (mut out, time, how) in self.rows {
@@ -755,31 +772,64 @@ pub struct TaskAgentPage {
 
 impl Chat {
     pub fn into_pending_sends(mut self) -> Option<PendingSends> {
-        if self.outgoing.is_empty() {
+        if self.outgoing.is_empty() && self.parked.is_empty() {
             return None;
         }
+        Some(PendingSends {
+            active: self.take_pending_rows(), parked: self.parked,
+            agent: self.agent, protocol: self.protocol, binding: self.binding,
+            session_key: self.session_key, sent_count: self.sent_count,
+        })
+    }
+
+    fn take_pending_rows(&mut self) -> PendingRows {
         // An old identical message must not acknowledge a newer send on replay.
         let uncertain: HashSet<&str> = self.outgoing.iter().filter(|out| !out.held)
             .map(|out| out.text.trim()).collect();
         if !uncertain.is_empty() {
-            for item in self.items {
+            for item in &self.items {
                 if let Item::User { id, text, .. } = item {
-                    if uncertain.contains(uploads_named(&text).0.trim()) {
-                        self.evicted_user_ids.insert(id);
+                    if uncertain.contains(uploads_named(text).0.trim()) {
+                        self.evicted_user_ids.insert(id.clone());
                     }
                 }
             }
         }
-        let rows = self.outgoing.into_iter().map(|out| {
+        let rows = std::mem::take(&mut self.outgoing).into_iter().map(|out| {
             let time = self.times.remove(&out.id);
             let how = self.mid_turn.remove(&out.id);
             (out, time, how)
         }).collect();
-        Some(PendingSends {
-            agent: self.agent, protocol: self.protocol, binding: self.binding,
-            session_key: self.session_key, sent_count: self.sent_count, rows,
-            previous_user_ids: self.evicted_user_ids,
-        })
+        PendingRows { rows, previous_user_ids: std::mem::take(&mut self.evicted_user_ids) }
+    }
+
+    fn switch_claude_session(&mut self, old: String, next: &str) {
+        let returning = self.parked.iter().position(|(key, _)| key == next)
+            .map(|at| self.parked.remove(at).1);
+        let leaving = self.take_pending_rows();
+        if !leaving.rows.is_empty() {
+            if self.parked.len() == CLAUDE_SESSIONS_KEPT {
+                self.parked.remove(0);
+            }
+            self.parked.push((old, leaving));
+        }
+        self.last_sent = None;
+        self.last_taken = None;
+        self.taken_at = None;
+        self.title = None;
+        self.context = None;
+        self.stand_ins.clear();
+        self.items.clear();
+        self.asks.clear();
+        self.times.clear();
+        self.mid_turn.clear();
+        self.pictures.clear();
+        self.shown_again();
+        self.history_seen = false;
+        self.history_loaded = false;
+        if let Some(rows) = returning {
+            rows.restore(self);
+        }
     }
 
     pub fn new(pane: u32, agent: &str) -> Self {
@@ -846,6 +896,11 @@ impl Chat {
                 let removed: HashSet<_> = ids.into_iter().collect();
                 if self.agent == "claude" {
                     self.outgoing.retain(|out| !removed.contains(&out.id));
+                    // /clear or /resume may finish after the session has changed.
+                    for (_, pending) in &mut self.parked {
+                        pending.rows.retain(|(out, ..)| !removed.contains(&out.id));
+                    }
+                    self.parked.retain(|(_, pending)| !pending.rows.is_empty());
                 }
                 self.items.retain(|item| !removed.contains(item.id()));
                 self.writing.retain(|id| !removed.contains(id));
@@ -881,21 +936,18 @@ impl Chat {
                 if self.binding.as_ref() != Some(&binding) {
                     // The initial binding belongs to this subscription.
                     // What was typed during discovery has not left the phone.
-                    let switched = self.session_key.as_ref().is_some_and(|old| old != &session_key);
-                    if switched {
-                        self.last_taken = None;
-                        self.stand_ins.clear();
-                        self.items.clear();
-                        self.asks.clear();
-                        self.history_seen = false;
-                        self.history_loaded = false;
-                    }
+                    let previous = self.session_key.take().filter(|old| old != &session_key);
                     for out in &mut self.outgoing {
-                        if switched || (self.binding.is_some() && out.held) {
+                        if previous.is_some() || (self.binding.is_some() && out.held) {
+                            // A send that left the phone may still be confirmed
+                            // by the original session's history on return.
+                            out.retry_only |= out.held;
                             out.held = false;
-                            out.retry_only = true;
                             out.failed.get_or_insert_with(|| "Check the Claude session and model before resending.".into());
                         }
+                    }
+                    if let Some(old) = previous {
+                        self.switch_claude_session(old, &session_key);
                     }
                     self.binding = Some(binding);
                     self.session_key = Some(session_key);
@@ -1064,6 +1116,16 @@ impl Chat {
                 self.problem = Some((Some(Need::PiRestart), String::new()));
             }
             Ev::Refused { message, item_id } => {
+                // A late refusal can quote the previous session's command.
+                if let Some(id) = &item_id {
+                    if let Some((out, ..)) = self.parked.iter_mut()
+                        .flat_map(|(_, pending)| &mut pending.rows)
+                        .find(|(out, ..)| &out.id == id)
+                    {
+                        out.retry_only = true;
+                        return;
+                    }
+                }
                 // What was refused may be the older history asked for, the
                 // reload sent, or what was just said: then marked as not
                 // sent.
@@ -4493,6 +4555,43 @@ mod tests {
         let id = chat.sending("lost", &[]).unwrap();
         chat.not_sent(&id, "gone");
         assert_eq!(note_of(&chat, "lost"), Some(None));
+    }
+
+    #[test]
+    fn claude_retries_stay_in_their_session_across_reconnect_and_eviction() {
+        let open = |chat: &mut Chat, key: &str, items| {
+            chat.apply(Ev::ClaudeState { binding: format!("claude:{key}:"), session_key: format!("claude:{key}") });
+            chat.apply(Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false });
+            chat.apply(Ev::History { items, more: false, reset: true });
+        };
+        let mut chat = Chat::new(1, "claude");
+        open(&mut chat, "one", vec![]);
+        let file = Attachment { name: "a.png".into(), image: true, path: Some("/h/a.png".into()), thumb: None };
+        let refused = chat.sending("private", std::slice::from_ref(&file)).unwrap();
+        chat.not_sent(&refused, "denied");
+        let uncertain = chat.sending("accepted later", &[]).unwrap();
+        let command = chat.sending("/clear", &[]).unwrap();
+        chat.lost();
+        let held = chat.sending("offline", &[]).unwrap();
+
+        open(&mut chat, "two", vec![]);
+        assert!(chat.view().rows.is_empty());
+        assert!(chat.take_held().is_empty());
+        for id in [&held, &refused, &uncertain, &command] {
+            assert!(chat.resend(id).is_none());
+        }
+        chat.apply(Ev::RemoveItems { ids: vec![command.clone()] });
+        let mut chat = chat.into_pending_sends().unwrap().into_chat(1);
+        open(&mut chat, "two", vec![]);
+        assert!(chat.view().rows.is_empty());
+        open(&mut chat, "one", vec![Item::User {
+            id: "new".into(), text: "accepted later".into(), attachments: vec![],
+        }]);
+        assert!(chat.take_held().is_empty());
+        assert!(chat.resend(&uncertain).is_none());
+        assert!(chat.resend(&command).is_none());
+        assert_eq!(chat.resend(&refused), Some(("private".into(), vec![file])));
+        assert_eq!(chat.resend(&held), Some(("offline".into(), vec![])));
     }
 
     #[test]
