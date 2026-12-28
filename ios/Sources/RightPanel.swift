@@ -455,7 +455,6 @@ private struct AgentList: View {
                     .font(compact ? .caption.leading(.tight) : .footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .padding(.top, compact ? -3.5 : 0)
             }
             if let progress = row.progress {
                 let fraction = Double(min(max(progress, 0), 100)) / 100

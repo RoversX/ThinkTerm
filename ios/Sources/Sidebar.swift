@@ -147,15 +147,13 @@ struct SidebarRow: View {
             }
             // A thread's cards keep the room the core says a row keeps.
             .frame(width: lead == nil ? 24 : nil, height: detailed ? 44 : nil)
-            VStack(alignment: .leading, spacing: compact ? -2 : 1) {
-                VStack(alignment: .leading, spacing: compact ? -3.5 : 1) {
-                    Text(title)
-                        .font((compact ? Font.subheadline : .body).weight(bold || lead != nil ? .semibold : .regular))
-                        .foregroundColor(titleColor ?? (dim ? Color.secondary : Color.primary))
-                        .lineLimit(1)
-                    if let subtitle {
-                        Text(subtitle).font(compact ? .caption : .footnote).foregroundColor(.secondary).lineLimit(1)
-                    }
+            VStack(alignment: .leading, spacing: compact ? (UIDevice.current.userInterfaceIdiom == .pad ? 0 : -1.5) : 1) {
+                Text(title)
+                    .font((compact ? Font.subheadline : .body).weight(bold || lead != nil ? .semibold : .regular))
+                    .foregroundColor(titleColor ?? (dim ? Color.secondary : Color.primary))
+                    .lineLimit(1)
+                if let subtitle {
+                    Text(subtitle).font(compact ? .caption : .footnote).foregroundColor(.secondary).lineLimit(1)
                 }
                 if let below { below }
             }
