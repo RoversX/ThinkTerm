@@ -3997,14 +3997,9 @@ impl Mux {
         );
 
         let pane = domain
-            .spawn_pane_in_stack(pane_id, size, command.clone(), cwd.clone())
+            .spawn_pane_in_stack(pane_id, size, command, cwd)
             .await
-            .with_context(|| {
-                format!(
-                    "Spawning pane in domain `{}`: {size:?} command={command:?} cwd={cwd:?}",
-                    domain.domain_name()
-                )
-            })?;
+            .with_context(|| format!("Spawning pane in domain `{}`", domain.domain_name()))?;
 
         if let Some(config) = term_config {
             pane.set_config(config);
@@ -4277,15 +4272,12 @@ impl Mux {
             CachePolicy::FetchImmediate,
         );
 
+        // Spawn errors cross the mux connection. The command includes this
+        // machine's environment, which must stay out of the error chain.
         let tab = domain
-            .spawn(size, command.clone(), cwd.clone(), window_id)
+            .spawn(size, command, cwd, window_id)
             .await
-            .with_context(|| {
-                format!(
-                    "Spawning in domain `{}`: {size:?} command={command:?} cwd={cwd:?}",
-                    domain.domain_name()
-                )
-            })?;
+            .with_context(|| format!("Spawning in domain `{}`", domain.domain_name()))?;
 
         let pane = tab
             .get_active_pane()
@@ -5981,6 +5973,39 @@ mod tests {
         assert!(mux.unregister_window_ui_surface(window_id, "ssh-hosts"));
         assert!(mux.get_window(window_id).is_none());
         assert!(mux.is_empty());
+    }
+
+    #[test]
+    fn spawn_errors_keep_the_cause_without_the_command_environment() {
+        let _serial = GLOBAL_MUX_TESTS.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let mux = Arc::new(Mux::new(Some(Arc::new(domain::LocalDomain::new("local").unwrap()))));
+        Mux::set_mux(&mux);
+        let size = TerminalSize::default();
+        let page = thinkterm_proto::PageSpec { plugin: "example".into(), ..Default::default() };
+        let (_, pane, window) = smol::block_on(mux.spawn_page_tab(
+            None, SpawnTabDomain::DefaultDomain, page, size, None, "test".into(),
+        )).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = Some(dir.path().join("missing").to_str().unwrap().to_owned());
+        let mut command = CommandBuilder::new("example");
+        command.env_clear();
+        command.base_env("HOST_SECRET", "private-host-value");
+        command.env("OVERRIDE", "private-client-value");
+        command.set_require_cwd(true);
+        let tab = smol::block_on(mux.spawn_tab_or_window(
+            Some(window), SpawnTabDomain::DefaultDomain, Some(command.clone()), cwd.clone(),
+            size, None, "test".into(), None,
+        ));
+        let stack = smol::block_on(mux.spawn_pane_in_stack(
+            pane.pane_id(), SpawnTabDomain::DefaultDomain, Some(command), cwd, size,
+        ));
+        for err in [tab.err().unwrap(), stack.err().unwrap()] {
+            let reason = format!("{err:#}");
+            assert!(domain::RequiredCwdUnavailable::from_message(&reason).is_some());
+            assert!(!reason.contains("private-host-value"));
+            assert!(!reason.contains("private-client-value"));
+        }
     }
 
     #[test]

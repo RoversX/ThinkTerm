@@ -567,7 +567,6 @@ impl LocalDomain {
                 cmd.get_argv_mut().push(arg.into());
             }
             cmd.clear_cwd();
-            log::trace!("made: {cmd:#?}");
         } else if let Some(dir) = cmd.get_cwd() {
             // I'm not normally a fan of existence checking, but not checking here
             // can be painful; in the case where a tab is local but has connected
