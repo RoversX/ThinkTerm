@@ -1642,6 +1642,10 @@ impl Monitor {
         self.publish(notify);
     }
 
+    pub fn visible(&self) -> bool {
+        self.stats.is_some() && self.deadline.is_none()
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         let due = self.deadline?;
         let Some(charts) = &self.charts else { return Some(due) };

@@ -167,6 +167,17 @@ impl MobilePlatform {
         self.frame_requested.get()
     }
 
+    /// Exercise long retry waits without sleeping. Only the timeouts
+    /// already queued move, not the callbacks they schedule.
+    #[cfg(test)]
+    pub(crate) fn advance_timeouts(&self, by: Duration) {
+        let now = Instant::now();
+        for timer in self.timers.borrow_mut().values_mut() {
+            timer.due = timer.due.checked_sub(by).unwrap_or(now);
+        }
+        self.fire_due();
+    }
+
     /// Drop every timer and interval: they were an App's, and it is gone.
     pub fn clear_timers(&self) {
         let timers = std::mem::take(&mut *self.timers.borrow_mut());

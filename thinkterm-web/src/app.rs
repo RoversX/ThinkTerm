@@ -341,6 +341,12 @@ impl Selection {
 /// hammered.
 const RECONNECT_MIN_MS: f64 = 500.0;
 const RECONNECT_MAX_MS: f64 = 15_000.0;
+const UNOBSERVED_RECONNECT_MAX_MS: f64 = 60_000.0;
+
+fn next_reconnect_delay(previous: f64, hurry: bool, observed: bool) -> f64 {
+    let limit = if observed || previous < RECONNECT_MAX_MS { RECONNECT_MAX_MS } else { UNOBSERVED_RECONNECT_MAX_MS };
+    if hurry { RECONNECT_MIN_MS } else { (previous * 2.0).clamp(RECONNECT_MIN_MS, limit) }
+}
 /// How long a call to the plugin host waits for its answer.
 const PLUGIN_CALL_TIMEOUT_MS: f64 = 10_000.0;
 /// How long the server's way to the plugin host is kept once nothing needs
@@ -792,6 +798,9 @@ pub struct Inner<P: Platform, L: Link> {
     new_project_error: Option<String>,
     /// A tab's close button was pressed once, and when.
     closing_tab: Option<(TabId, f64)>,
+    /// A native shell can keep the connection for notifications without
+    /// showing either the terminal or its list. A web page always observes.
+    views_observed: bool,
     layout_refresh_pending: bool,
     /// A switch is under way; a second request waits for the next push
     /// or click rather than racing it.
@@ -1180,6 +1189,7 @@ impl<P: Platform, L: Link> App<P, L> {
             editing: crate::sidebar::Editing::None,
             new_project_error: None,
             closing_tab: None,
+            views_observed: true,
             layout_refresh_pending: false,
             switching: false,
             closing_since: None,
@@ -1302,6 +1312,24 @@ impl<P: Platform, L: Link> App<P, L> {
             self.request_frame();
         } else {
             self.schedule_animation(None);
+        }
+    }
+
+    pub fn set_views_observed(self: &Rc<Self>, observed: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.views_observed == observed {
+            return;
+        }
+        inner.views_observed = observed;
+        if !observed {
+            return;
+        }
+        if inner.reconnect_delay > RECONNECT_MAX_MS {
+            inner.reconnect_delay = RECONNECT_MAX_MS;
+            if inner.reconnect_pending && inner.settings.auto_reconnect {
+                drop(inner);
+                self.reconnect_now();
+            }
         }
     }
 
@@ -2718,11 +2746,8 @@ impl<P: Platform, L: Link> App<P, L> {
                 let delay = {
                     let mut inner = self.inner.borrow_mut();
                     inner.reconnect_attempts += 1;
-                    inner.reconnect_delay = if std::mem::take(&mut inner.reconnect_hurry) {
-                        RECONNECT_MIN_MS
-                    } else {
-                        (inner.reconnect_delay * 2.0).clamp(RECONNECT_MIN_MS, RECONNECT_MAX_MS)
-                    };
+                    let hurry = std::mem::take(&mut inner.reconnect_hurry);
+                    inner.reconnect_delay = next_reconnect_delay(inner.reconnect_delay, hurry, inner.views_observed);
                     inner.reconnect_delay
                 };
                 log::warn!("reconnect failed, retrying in {delay:.0} ms: {err:#}");
@@ -9886,6 +9911,21 @@ pub fn grid_for(w: u32, h: u32, cell_w: u32, cell_h: u32) -> Option<(usize, usiz
 #[cfg(test)]
 mod tests {
     use super::{confirm_thread_delete, grid_for, panes_run_a_program, CLOSE_CONFIRM_MS};
+
+    #[test]
+    fn only_long_unobserved_retries_wait_longer() {
+        use super::{next_reconnect_delay, RECONNECT_MIN_MS};
+        for observed in [true, false] {
+            let mut delay = RECONNECT_MIN_MS;
+            let waits = std::array::from_fn::<_, 8, _>(|_| {
+                delay = next_reconnect_delay(delay, false, observed);
+                delay as u64
+            });
+            assert_eq!(waits[..5], [1000, 2000, 4000, 8000, 15000]);
+            assert_eq!(waits[5..], if observed { [15000; 3] } else { [30000, 60000, 60000] });
+            assert_eq!(next_reconnect_delay(delay, true, observed), RECONNECT_MIN_MS);
+        }
+    }
 
     #[test]
     fn a_thread_delete_that_asks_goes_on_the_second_press_on_it() {

@@ -75,6 +75,7 @@ const READY_FOR: Duration = Duration::from_secs(5);
 /// the app or its network changes (`Cmd::CheckConnection`), or a tap.
 const REDIAL_FIRST: Duration = Duration::from_secs(1);
 const REDIAL_MOST: Duration = Duration::from_secs(15);
+const UNOBSERVED_REDIAL_MOST: Duration = Duration::from_secs(60);
 const REDIAL_TRIES: u32 = 20;
 
 /// The shell's settings that are the core's own, for its dials -- whether
@@ -1176,6 +1177,24 @@ impl State {
             wait = wait.min((self.views_made + VIEWS_EVERY).saturating_duration_since(now));
         }
         wait
+    }
+
+    fn observed(&self) -> bool {
+        self.platform.shown() || self.views_listed || self.monitor.visible()
+    }
+
+    /// A terminal, its list or its monitor coming back should never have
+    /// to wait out the longer retry delay for an unattended host.
+    fn observation_changed(&mut self) {
+        let observed = self.observed();
+        if let Some(app) = &self.app {
+            app.set_views_observed(observed);
+        } else if observed && self.redial_wait > REDIAL_MOST {
+            self.redial_wait = REDIAL_FIRST;
+            if self.redial_at.is_some() {
+                self.redial_at = Some(Instant::now());
+            }
+        }
     }
 
     /// Layout pushes are handled as they arrive. Poll for titles whose changes
@@ -2689,9 +2708,16 @@ impl State {
             Cmd::MonitorStart(interval) => {
                 let link = self.link.clone();
                 self.monitor.start(interval, link.as_ref(), &*self.notify);
+                self.observation_changed();
             }
-            Cmd::MonitorLeave => self.monitor.leave(self.link.as_ref()),
-            Cmd::MonitorStop => self.monitor.stop(self.link.as_ref()),
+            Cmd::MonitorLeave => {
+                self.monitor.leave(self.link.as_ref());
+                self.observation_changed();
+            }
+            Cmd::MonitorStop => {
+                self.monitor.stop(self.link.as_ref());
+                self.observation_changed();
+            }
             Cmd::MonitorProcesses { on, query } => {
                 let link = self.link.clone();
                 self.monitor.processes(on, &query, link.as_ref(), &*self.notify);
@@ -3037,6 +3063,7 @@ impl State {
                     return;
                 }
                 self.notify.on_log(format!("shown: {shown}"));
+                self.observation_changed();
                 if let Some(app) = self.app.clone() {
                     // As the browser does for a page or a machine coming on
                     // show: what it shows is looked at, sized and listed
@@ -3088,10 +3115,11 @@ impl State {
                         self.platform.set_viewport(width, height, scale);
                     }
                 }
-                if listed && !self.views_listed && !self.platform.shown() {
+                let was_listed = std::mem::replace(&mut self.views_listed, listed);
+                self.observation_changed();
+                if listed && !was_listed && !self.platform.shown() {
                     self.refresh_layout();
                 }
-                self.views_listed = listed;
                 // What changed while nobody looked is made now.
                 if listed {
                     self.views_dirty.set(true);
@@ -3682,7 +3710,8 @@ impl State {
         }
         self.notify
             .on_log(format!("dialling again in {} s: {reason}", self.redial_wait.as_secs()));
-        self.redial_wait = (self.redial_wait * 2).min(REDIAL_MOST);
+        let limit = if self.observed() || self.redial_wait < REDIAL_MOST { REDIAL_MOST } else { UNOBSERVED_REDIAL_MOST };
+        self.redial_wait = (self.redial_wait * 2).min(limit);
         true
     }
 
@@ -4265,6 +4294,7 @@ impl State {
                 notices.push((pane, title, body));
             }));
         }
+        app.set_views_observed(self.observed());
         {
             let app = Rc::clone(&app);
             link.set_push_handler(Box::new(move |pdu| app.on_push(pdu)));
@@ -5944,6 +5974,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unobserved_dial_waits_longer_only_until_its_views_return() {
+        for show in [Cmd::SetShown(true), Cmd::ListViews(true, None), Cmd::MonitorStart(5)] {
+            let mut state = state();
+            state.redialing = true;
+            state.handle(Cmd::SetShown(false));
+            for _ in 0..8 {
+                state.redial_at = None;
+                assert!(state.dial_failed("timed out"));
+            }
+            assert!(state.redial_at.unwrap() > Instant::now() + REDIAL_MOST);
+            assert_eq!(state.redial_wait, UNOBSERVED_REDIAL_MOST);
+            state.handle(show);
+            assert!(state.redial_at.unwrap() <= Instant::now());
+            assert_eq!(state.redial_wait, REDIAL_FIRST);
+            state.redial_at = None;
+            assert!(!state.dial_failed("the host refused the login"));
+            state.handle(Cmd::SetShown(true));
+            assert!(state.redial_at.is_none());
+        }
+    }
+
+    #[test]
     fn a_dial_that_failed_is_made_again_unless_it_would_fail_again() {
         let mut state = state();
         state.redialing = true;
@@ -7235,6 +7287,36 @@ mod tests {
         assert_eq!(app.lost_because().as_deref(), Some(crate::ssh::NO_SERVER));
         let said = app.status_view().summary;
         assert!(said.contains(crate::ssh::NO_SERVER), "{said}");
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn returning_to_an_attached_host_replaces_its_long_wait_once() {
+        let (mut state, link, _wire) = attached_on(
+            crate::link::test_link_that_redials(),
+            15_000.0,
+            threads_answer,
+        );
+        state.handle(Cmd::SetShown(false));
+        state.handle(Cmd::ListViews(false, None));
+        link.closed("lost".into());
+        for (i, seconds) in [0, 1, 2, 4, 8, 15].into_iter().enumerate() {
+            state.platform.advance_timeouts(Duration::from_secs(seconds));
+            state.pool.run_until_stalled();
+            assert!(link.is_dial(i as u64 + 1), "retry after {seconds} s");
+            link.closed("timed out".into());
+            state.pool.run_until_stalled();
+        }
+        state.platform.advance_timeouts(Duration::from_secs(16));
+        state.pool.run_until_stalled();
+        assert!(link.is_dial(6), "the unattended host now waits 30 s");
+        state.handle(Cmd::ListViews(true, None));
+        state.platform.fire_due();
+        state.pool.run_until_stalled();
+        assert!(link.is_dial(7), "opening the list must not wait");
+        state.platform.advance_timeouts(Duration::from_secs(30));
+        state.pool.run_until_stalled();
+        assert!(link.is_dial(7), "the superseded timer cannot dial again");
     }
 
     /// A listing of one pane, `size` large.
