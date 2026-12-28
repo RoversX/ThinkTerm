@@ -434,6 +434,54 @@ impl ClusteredLine {
         self.is_double_wide.is_none() && self.text.len() == self.len as usize
     }
 
+    /// Keep a cached row compact while its replacement is being fetched.
+    /// Leave cuts through graphemes and wide cells to the cell-based resize.
+    pub(crate) fn resize_for_preview(&mut self, width: usize) -> bool {
+        if width == 0 || width > u16::MAX as usize {
+            return false;
+        }
+        // An older compact row can split a final wide cell's attributes
+        // across two clusters. Normalize those before adding any padding.
+        if self.len() >= 2 && self.is_double_wide(self.len() - 2) {
+            return false;
+        }
+        if width > self.len() {
+            if self.joins(" ") {
+                return false;
+            }
+            self.append_ascii_repeated(' ', width - self.len(), &CellAttributes::blank());
+            return true;
+        }
+        if width < self.len() {
+            if self.cells_are_bytes() && self.text.is_ascii() {
+                let mut start = 0;
+                let Some(last) = self.clusters.iter().position(|c| {
+                    if start + c.cell_width as usize >= width {
+                        return true;
+                    }
+                    start += c.cell_width as usize;
+                    false
+                }) else {
+                    return false;
+                };
+                self.clusters.truncate(last + 1);
+                self.clusters[last].cell_width = (width - start) as u16;
+                self.text.truncate(width);
+                self.len = width as u32;
+                self.last_cell_width = NonZeroU8::new(1);
+            } else if self.is_blank_from(width) {
+                self.truncate_blanks(width);
+            } else {
+                return false;
+            }
+        }
+        if self.clusters.last().is_some_and(|c| c.attrs.wrapped()) {
+            self.last_cell_width = NonZeroU8::new(1);
+            self.set_last_cell_was_wrapped(false);
+        }
+        true
+    }
+
     /// Whether the line is nothing but default blanks.
     pub(crate) fn is_all_blank(&self) -> bool {
         self.cells_are_bytes()

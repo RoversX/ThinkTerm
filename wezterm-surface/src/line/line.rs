@@ -315,6 +315,19 @@ impl Line {
         self.invalidate_zones();
     }
 
+    /// Fit a stale row to a preview grid without carrying a wrap across
+    /// the new right edge or expanding the entire scrollback into cells.
+    pub fn resize_for_preview(&mut self, width: usize) {
+        if let CellStorage::C(line) = &mut self.cells {
+            if line.resize_for_preview(width) {
+                self.invalidate_zones();
+                return;
+            }
+        }
+        self.resize(width, self.seqno);
+        self.set_last_cell_was_wrapped(false, self.seqno);
+    }
+
     /// Wrap the line so that it fits within the provided width.
     /// Returns the list of resultant line(s)
     pub fn wrap(self, width: usize, seqno: SequenceNo) -> Vec<Self> {

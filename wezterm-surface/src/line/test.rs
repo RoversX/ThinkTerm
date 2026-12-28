@@ -653,6 +653,40 @@ fn double_click_range_bounds() {
 }
 
 #[test]
+fn preview_resize_matches_cell_storage() {
+    let mut bold = CellAttributes::default();
+    bold.set_intensity(wezterm_cell::Intensity::Bold);
+    for text in ["", " ", "plain text", " ab   ", "a界", "界ab  ", "e\u{301}", "🙂z", "👩‍💻"] {
+        for wrapped in [false, true] {
+            let mut original = Line::from_text(text, &bold, 42, None);
+            original.compress_for_scrollback();
+            if original.len() > 0 {
+                original.set_last_cell_was_wrapped(wrapped, 42);
+            }
+            for width in 0..=original.len() + 3 {
+                let mut expected = original.clone();
+                expected.resize(width, 42);
+                expected.set_last_cell_was_wrapped(false, 42);
+                let mut actual = original.clone();
+                actual.resize_for_preview(width);
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(actual.current_seqno(), expected.current_seqno());
+                let cells = |line: &Line| {
+                    line.visible_cells()
+                        .map(|cell| (cell.cell_index(), cell.as_cell()))
+                        .collect::<alloc::vec::Vec<_>>()
+                };
+                assert!(
+                    cells(&actual) == cells(&expected),
+                    "{:?} {} {}",
+                    text, wrapped, width
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cluster_representation_basic() {
     let line: Line = "hello".into();
     let mut compressed = line.clone();
