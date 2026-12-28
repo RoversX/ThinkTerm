@@ -1,6 +1,7 @@
 //! The highlight moves within each strip. The active pane, hit targets
 //! and keyboard focus change as soon as a tab is selected.
 
+use super::window_tab_motion::{Geometry, Key, WindowTabMotion};
 use crate::native_settings::MotionPreferences;
 use crate::quad::{HeapQuadAllocator, TripleLayerQuadAllocator};
 use crate::ui::spring::{Sample, Span, Spring};
@@ -60,6 +61,14 @@ impl Pill {
 
     pub fn covers(self, x: f32, width: usize) -> bool {
         x < self.left + self.width && x + width as f32 > self.left
+    }
+
+    /// Only the two tabs exchanging focus change their ink. A tab the
+    /// marker crosses must never grow a transient close affordance.
+    pub fn emphasis(self, x: f32, width: usize) -> f32 {
+        let overlap = (x + width as f32).min(self.left + self.width) - x.max(self.left);
+        let t = (overlap / width.max(1) as f32).clamp(0., 1.);
+        t * t * (3. - 2. * t)
     }
 }
 
@@ -304,6 +313,7 @@ impl Tabs {
 pub(super) struct TabStrip {
     last: Option<Tabs>,
     selection: Selection,
+    pub departing: Option<usize>,
     seen: bool,
 }
 
@@ -345,9 +355,17 @@ impl TabStrip {
             pill,
             tab_gap: Some(tabs.step.saturating_sub(tabs.width)),
         };
-        self.selection
+        if let Some(old) = self.selection.target.filter(|old| old.index != tabs.index) {
+            self.departing = Some(old.index);
+        }
+        let moving = self
+            .selection
             .advance(now, motion, next)
-            .map(|sample| Pill::snapped(sample.position))
+            .map(|sample| Pill::snapped(sample.position));
+        if moving.is_none() || motion != IndicatorMotion::Spring {
+            self.departing = None;
+        }
+        moving
     }
 }
 
@@ -441,7 +459,14 @@ impl FileHover {
 enum PressOrigin {
     Tab,
     WindowClose,
+    PaneClose(PaneId),
     File,
+}
+
+#[derive(Default, Debug)]
+struct PaneStrip {
+    marker: TabStrip,
+    edits: WindowTabMotion,
 }
 
 #[derive(Debug)]
@@ -449,8 +474,8 @@ pub(super) struct ChromeMotion {
     pub prefs: MotionPreferences,
     pub now: Instant,
     pub window: TabStrip,
-    pub window_edits: super::window_tab_motion::WindowTabMotion,
-    panes: HashMap<PaneStackId, TabStrip>,
+    pub window_edits: WindowTabMotion,
+    panes: HashMap<PaneStackId, PaneStrip>,
     pub activate: Option<PaneId>,
     ui_press: Option<(PressOrigin, window::Point, Instant)>,
     pub tools: Selection,
@@ -476,6 +501,25 @@ impl Default for ChromeMotion {
 }
 
 impl ChromeMotion {
+    pub fn remember_pane_close(
+        &mut self,
+        stack: PaneStackId,
+        id: PaneId,
+        capture: impl FnOnce() -> (String, Option<super::window_tab_motion::PaneIcon>),
+    ) {
+        if let Some(row) = self.panes.get_mut(&stack) {
+            row.edits.remember_removed_pane(id, capture);
+        }
+    }
+
+    pub fn pane_edits(&self, stack: PaneStackId) -> Option<&WindowTabMotion> {
+        self.panes.get(&stack).map(|row| &row.edits)
+    }
+
+    pub fn departing_pane_tab(&self, stack: PaneStackId) -> Option<usize> {
+        self.panes.get(&stack)?.marker.departing
+    }
+
     pub fn forget_ui_press(&mut self) {
         self.ui_press = None;
     }
@@ -511,6 +555,23 @@ impl ChromeMotion {
                 && first.y.abs_diff(at.y) <= 3
             {
                 let exposed = match source {
+                    PressOrigin::PaneClose(closed) => match item {
+                        // A cancelled close can leave the original title
+                        // in place. Only guard a newly exposed neighbour.
+                        UIItemType::PaneNav {
+                            action: PaneNavAction::Activate(id),
+                            ..
+                        } => *id != closed,
+                        UIItemType::WindowTabsTravelling
+                        | UIItemType::PaneNav {
+                            action:
+                                PaneNavAction::Close(_)
+                                | PaneNavAction::Background
+                                | PaneNavAction::NewTab,
+                            ..
+                        } => true,
+                        _ => false,
+                    },
                     // A close can expose the next tab's close button
                     // or blank title-bar space at exactly the same point.
                     PressOrigin::WindowClose => matches!(
@@ -558,6 +619,10 @@ impl ChromeMotion {
             }
         }
         self.ui_press = match item {
+            UIItemType::PaneNav {
+                action: PaneNavAction::Close(id),
+                ..
+            } => Some((PressOrigin::PaneClose(*id), at, now)),
             UIItemType::CloseTab(_) | UIItemType::ContentViewClose(_) => {
                 Some((PressOrigin::WindowClose, at, now))
             }
@@ -589,7 +654,8 @@ impl ChromeMotion {
             self.window_edits = Default::default();
             self.window.selection = Selection::default();
             for strip in self.panes.values_mut() {
-                strip.selection = Selection::default();
+                strip.marker.selection = Selection::default();
+                strip.edits = WindowTabMotion::default();
             }
         }
         if mode_changed || self.prefs.tools != prefs.tools {
@@ -607,7 +673,8 @@ impl ChromeMotion {
         {
             self.folder = None;
         }
-        self.panes.retain(|_, row| std::mem::take(&mut row.seen));
+        self.panes
+            .retain(|_, row| std::mem::take(&mut row.marker.seen));
         if !std::mem::take(&mut self.window.seen) {
             self.window = TabStrip::default();
             self.window_edits = Default::default();
@@ -684,11 +751,15 @@ impl crate::TermWindow {
         &mut self,
         stack: PaneStackId,
         tabs: &[PaneStackTab],
-        width: usize,
-        step: usize,
-        viewport: usize,
+        layout: Geometry,
         max_scroll: f32,
-    ) -> (f32, Option<Pill>) {
+    ) -> (f32, Option<Pill>, bool) {
+        let Geometry {
+            width,
+            step,
+            viewport,
+            ..
+        } = layout;
         let stored = self
             .pane_nav_tab_scroll_offsets
             .get(&stack)
@@ -697,10 +768,11 @@ impl crate::TermWindow {
         let scroll = stored.clamp(0., max_scroll);
         if viewport == 0 || tabs.is_empty() {
             self.chrome_motion.panes.remove(&stack);
-            return (scroll, None);
+            return (scroll, None, false);
         }
         let Some(index) = tabs.iter().position(|tab| tab.is_active) else {
-            return (scroll, None);
+            self.chrome_motion.panes.remove(&stack);
+            return (scroll, None, false);
         };
         let geometry = Tabs {
             index,
@@ -720,30 +792,56 @@ impl crate::TermWindow {
             .unwrap_or(scroll);
         let prefs = self.chrome_motion.prefs;
         let enabled = prefs.tabs;
-        if max_scroll == 0. && (!enabled || tabs.len() == 1) {
+        if max_scroll == 0. && (!enabled || (prefs.e_ink && tabs.len() == 1)) {
             self.chrome_motion.panes.remove(&stack);
             self.pane_nav_tab_scroll_offsets.remove(&stack);
             self.pane_nav_tab_scroll_targets.remove(&stack);
-            return (0., None);
+            return (0., None, false);
         }
         let stable = self.nav_morph.is_none()
             && !self.pane_tab_drag.as_ref().is_some_and(|drag| drag.active)
             && self.pane_tab_landing.is_none()
             && self.inline_tab_rename.is_none()
             && !self.sidebar_slides.is_running();
+        let animate_edits = stable
+            && prefs.animate_tab_layout()
+            && self.occluded.is_none()
+            && !self.library_presented()
+            && self.closed_pane_nav.is_none();
         let row = self.chrome_motion.panes.entry(stack).or_default();
-        let to = row.reveal(geometry, requested, target.clamp(0., max_scroll));
-        let offset = if stable && prefs.animate_tab_layout() {
+        let to = row
+            .marker
+            .reveal(geometry, requested, target.clamp(0., max_scroll));
+        let mut offset = if stable && prefs.animate_tab_layout() {
             scroll
         } else {
             to
         };
-        let marker = row.movement(
+        let mut marker = row.marker.movement(
             self.chrome_motion.now,
             geometry,
             offset,
             prefs.indicator(enabled && stable && to == scroll),
         );
+        // The stack survives activation, including the first 1 -> 2 and
+        // last 2 -> 1 transitions. A wheel gesture takes over immediately.
+        let editing = row.edits.update(
+            self.chrome_motion.now,
+            animate_edits,
+            layout,
+            Some(index),
+            offset,
+            tabs.iter().map(|tab| Key::Pane(tab.pane_id)),
+        );
+        let mut drawn = offset;
+        if editing {
+            if to != offset {
+                row.edits.reveal_during_edit(to);
+                offset = to;
+            }
+            drawn = row.edits.drawn_scroll();
+            marker = row.edits.closing_marker();
+        }
         if to != target || offset != stored {
             if offset == to {
                 self.pane_nav_tab_scroll_targets.remove(&stack);
@@ -756,12 +854,12 @@ impl crate::TermWindow {
                 self.pane_nav_tab_scroll_offsets.insert(stack, offset);
             }
         }
-        if marker.is_some() {
+        if editing || marker.is_some() {
             self.update_next_frame_time(Some(self.chrome_motion.now));
         } else if to != offset && to != target {
             self.update_next_frame_time(Some(self.chrome_motion.now + Duration::from_millis(16)));
         }
-        (offset, marker)
+        (drawn, marker, editing)
     }
 
     /// Record the glass only once, behind all icons and labels. The row's
@@ -794,6 +892,40 @@ impl crate::TermWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_ink_follows_actual_coverage_at_both_edges() {
+        let marker = Pill {
+            left: 90.,
+            width: 180.,
+        };
+        assert_eq!(marker.emphasis(0., 180), 0.5);
+        assert_eq!(marker.emphasis(180., 180), 0.5);
+        assert_eq!(marker.emphasis(90., 180), 1.);
+        assert_eq!(marker.emphasis(270., 180), 0.);
+        assert_eq!(marker.emphasis(90., 0), 0.);
+    }
+
+    #[test]
+    fn only_the_origin_and_target_exchange_tab_emphasis() {
+        let now = Instant::now();
+        let mut strip = TabStrip::default();
+        let style = IndicatorMotion::Spring;
+        strip.movement(now, tab_strip(0), 0., style);
+        strip.movement(now, tab_strip(2), 0., style);
+        assert_eq!(strip.departing, Some(0));
+        strip.movement(now + Duration::from_millis(40), tab_strip(1), 0., style);
+        assert_eq!(strip.departing, Some(2));
+        strip.movement(now + Duration::from_secs(1), tab_strip(1), 0., style);
+        assert!(strip.departing.is_none());
+        strip.movement(
+            now + Duration::from_secs(2),
+            tab_strip(2),
+            0.,
+            IndicatorMotion::Brief,
+        );
+        assert!(strip.departing.is_none());
+    }
 
     #[test]
     fn a_clipped_tab_keeps_its_title_safe_to_click() {
@@ -831,6 +963,32 @@ mod tests {
         assert!(!motion.guard_ui_press(&title, at, start));
         motion.forget_ui_press();
         assert!(!motion.guard_ui_press(&close, at, next));
+    }
+
+    #[test]
+    fn a_pane_close_cannot_repeat_on_a_sliding_neighbour_or_inline_plus() {
+        use crate::termwindow::{PaneNavAction, UIItemType};
+        let mut motion = ChromeMotion::default();
+        let now = Instant::now();
+        let at = window::Point::new(600, 58);
+        let tab = |action| UIItemType::PaneNav {
+            pane_id: 2,
+            pane_index: 0,
+            action,
+        };
+        assert!(!motion.guard_ui_press(&tab(PaneNavAction::Close(2)), at, now));
+        let next = now + Duration::from_millis(100);
+        assert!(motion.guard_ui_press(&tab(PaneNavAction::Activate(3)), at, next));
+        assert!(motion.guard_ui_press(&tab(PaneNavAction::Close(3)), at, next));
+        assert!(motion.guard_ui_press(&tab(PaneNavAction::NewTab), at, next));
+        assert!(!motion.guard_ui_press(
+            &tab(PaneNavAction::NewTab),
+            at,
+            next + Duration::from_secs(1)
+        ));
+        let later = next + Duration::from_secs(2);
+        assert!(!motion.guard_ui_press(&tab(PaneNavAction::Close(2)), at, later));
+        assert!(!motion.guard_ui_press(&tab(PaneNavAction::Activate(2)), at, later));
     }
 
     #[test]
@@ -930,7 +1088,7 @@ mod tests {
     fn disabling_tabs_clears_both_markers_but_keeps_scroll_state_and_other_effects() {
         let mut motion = ChromeMotion::default();
         let now = motion.now;
-        let pane = motion.panes.entry(42).or_default();
+        let pane = &mut motion.panes.entry(42).or_default().marker;
         for strip in [&mut motion.window, pane] {
             for index in [0, 1] {
                 let layout = Tabs {
@@ -964,7 +1122,7 @@ mod tests {
             },
             true,
         );
-        for strip in [&motion.window, &motion.panes[&42]] {
+        for strip in [&motion.window, &motion.panes[&42].marker] {
             assert!(strip.selection.travel.is_none());
             assert!(strip.selection.target.is_none());
             assert_eq!(strip.last.unwrap().index, 1);

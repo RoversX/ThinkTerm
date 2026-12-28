@@ -49,6 +49,7 @@ struct TabSlot {
     visible_width: f32,
     opacity: f32,
     close_opacity: f32,
+    emphasis: Option<f32>,
     surface_opacity: f32,
     moving: bool,
     leaving: bool,
@@ -83,9 +84,23 @@ impl TabSlot {
                 1.
             },
             surface_opacity: 1.,
+            emphasis: None,
             moving,
             leaving,
         })
+    }
+
+    fn ink(self, chrome: UiPalette, normal: LinearRgba) -> LinearRgba {
+        self.emphasis.map_or(normal, |t| {
+            crate::ui::color::mix(chrome.secondary_text, chrome.text, t)
+        })
+    }
+
+    fn close_alpha(self, active: bool, hovered: bool) -> f32 {
+        if hovered && !self.moving {
+            return 1.;
+        }
+        self.close_opacity * self.emphasis.unwrap_or(active as u8 as f32)
     }
 }
 
@@ -358,13 +373,17 @@ impl crate::TermWindow {
         let origin = viewport_left as f32 - scroll_offset;
         let returning = scroll_offset != self.tab_bar_scroll_offset;
         let arriving = edits.arriving_surface();
+        let departing = self.chrome_motion.window.departing;
         let slot_at = |index: usize| {
             let pose = edits.pose(index, geometry);
-            let moving = editing
-                && (pose.width != tab_width as f32
-                    || pose.left != (index * geometry.step) as f32
-                    || returning);
+            let moving = editing && pose.is_moving(index, geometry, returning);
             let mut slot = TabSlot::visible(pose, origin, viewport, button_size, moving, false)?;
+            if !editing
+                && departing.is_some()
+                && (selected == Some(index) || departing == Some(index))
+            {
+                slot.emphasis = marker.map(|pill| pill.emphasis(slot.left, slot.width));
+            }
             if editing && selected == Some(index) {
                 if let Some(opacity) = arriving {
                     slot.moving = true;
@@ -403,6 +422,7 @@ impl crate::TermWindow {
             if let Some(slot) = TabSlot::visible(pose, origin, viewport, button_size, true, true) {
                 let color = if active { foreground } else { muted_fg };
                 match caption {
+                    Caption::Pane(_) => unreachable!("pane edits belong to their own stack"),
                     Caption::Tab(item) => {
                         self.paint_window_tab(
                             layers,
@@ -1414,6 +1434,7 @@ impl crate::TermWindow {
         let hover_x = visible_left.max(0.0) as usize;
         let hover_width = visible_width.max(0.0) as usize;
         let is_hovered = self.is_pointer_over_ui_rect(hover_x, row_y, hover_width, row_height);
+        let foreground = slot.ink(chrome, foreground);
         let tab_surface_color = if active {
             chrome.active_tab_surface()
         } else if is_hovered && !is_renaming {
@@ -1502,9 +1523,8 @@ impl crate::TermWindow {
             close_x,
             button_size,
         );
-        if let Some(close_hit_x) =
-            close_hit.filter(|_| close_slot_reserved && (active || is_hovered))
-        {
+        let close_alpha = slot.close_alpha(active, is_hovered);
+        if let Some(close_hit_x) = close_hit.filter(|_| close_slot_reserved && close_alpha > 0.01) {
             let close_hovered = !slot.moving
                 && self.is_pointer_over_ui_rect(close_hit_x, close_y, button_size, button_size);
             if close_hovered {
@@ -1539,7 +1559,7 @@ impl crate::TermWindow {
                 y: close_y,
                 width: button_size,
                 height: button_size,
-                item_type: if slot.moving {
+                item_type: if slot.moving || (!active && !is_hovered) {
                     UIItemType::WindowTabsTravelling
                 } else {
                     UIItemType::CloseTab(tab_idx)
@@ -1556,7 +1576,7 @@ impl crate::TermWindow {
                 close_x + (button_size.saturating_sub(icon_size) / 2),
                 icon_y,
                 icon_size,
-                close_fg.mul_alpha(slot.close_opacity),
+                close_fg.mul_alpha(close_alpha),
             )?;
         }
 
@@ -1654,6 +1674,7 @@ impl crate::TermWindow {
             visible_width.max(0.0) as usize,
             row_height,
         );
+        let foreground = slot.ink(chrome, foreground);
         let surface = if active {
             chrome.active_tab_surface()
         } else if is_hovered {
@@ -1722,7 +1743,8 @@ impl crate::TermWindow {
             close_x,
             button_size,
         );
-        if let Some(close_hit_x) = close_hit.filter(|_| active || is_hovered) {
+        let close_alpha = slot.close_alpha(active, is_hovered);
+        if let Some(close_hit_x) = close_hit.filter(|_| close_alpha > 0.01) {
             let close_hovered = !slot.moving
                 && self.is_pointer_over_ui_rect(close_hit_x, close_y, button_size, button_size);
             ui_items.push(UIItem {
@@ -1730,7 +1752,7 @@ impl crate::TermWindow {
                 y: close_y,
                 width: button_size,
                 height: button_size,
-                item_type: if slot.moving {
+                item_type: if slot.moving || (!active && !is_hovered) {
                     UIItemType::WindowTabsTravelling
                 } else {
                     UIItemType::ContentViewClose(id)
@@ -1742,7 +1764,7 @@ impl crate::TermWindow {
                 close_x + (button_size.saturating_sub(icon_size) / 2),
                 icon_y,
                 icon_size,
-                foreground.mul_alpha(slot.close_opacity * if close_hovered { 1. } else { 0.82 }),
+                foreground.mul_alpha(close_alpha * if close_hovered { 1. } else { 0.82 }),
             )?;
         }
 
@@ -2657,6 +2679,25 @@ fn is_legacy_progress_marker(value: &str) -> bool {
 #[cfg(test)]
 mod pixel_clip_tests {
     use super::{horizontal_texture_clip, HorizontalTextureClip};
+
+    #[test]
+    fn close_mark_follows_selection_but_hover_still_reveals_a_live_tab() {
+        let pose = super::Pose {
+            left: 0.,
+            width: 180.,
+            opacity: 1.,
+        };
+        let mut slot = super::TabSlot::visible(pose, 0., (0, 200), 30, false, false).unwrap();
+        assert_eq!(slot.close_alpha(false, false), 0.);
+        assert_eq!(slot.close_alpha(true, false), 1.);
+        slot.emphasis = Some(0.25);
+        assert_eq!(slot.close_alpha(false, false), 0.25);
+        assert_eq!(slot.close_alpha(true, false), 0.25);
+        assert_eq!(slot.close_alpha(false, true), 1.);
+        slot.moving = true;
+        slot.close_opacity = 0.;
+        assert_eq!(slot.close_alpha(true, true), 0.);
+    }
 
     #[test]
     fn horizontal_texture_clip_crops_position_and_uv_together() {

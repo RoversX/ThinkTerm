@@ -89,10 +89,38 @@ impl TerminalClose {
         }
     }
 
-    fn remove(self) {
+    fn remove(self, window: &mut TermWindow) {
         let mux = Mux::get();
         match self.target {
-            CloseTarget::Pane { pane_id, .. } => mux.remove_pane(pane_id),
+            CloseTarget::Pane { pane_id, .. } => {
+                // Only a confirmed close needs a departing caption. Never
+                // keep the pane or its terminal alive for the animation.
+                if window.chrome_motion.prefs.animate_tab_layout() {
+                    if let Some(stack) = mux.pane_stack_id(pane_id) {
+                        window
+                            .chrome_motion
+                            .remember_pane_close(stack, pane_id, || {
+                                use super::window_tab_motion::PaneIcon;
+                                let Some(pane) = mux.get_pane(pane_id) else {
+                                    return (String::new(), None);
+                                };
+                                let title = mux
+                                    .pane_label(pane_id)
+                                    .unwrap_or_else(|| pane.title_without_waiting());
+                                let icon = match pane.page() {
+                                    Some(page) => PaneIcon::Page(
+                                        super::ui::icons::SvgIcon::for_panel(&page.icon),
+                                    ),
+                                    None => {
+                                        PaneIcon::Program(crate::tab_icons::resolve(pane.as_ref()))
+                                    }
+                                };
+                                (title, Some(icon))
+                            });
+                    }
+                }
+                mux.remove_pane(pane_id);
+            }
             CloseTarget::Tabs { tabs, .. } => {
                 for tab in tabs {
                     mux.remove_tab(tab.id);
@@ -273,7 +301,7 @@ impl TermWindow {
                     return;
                 };
                 if !confirm || pane.can_close_without_prompting(CloseReason::Pane) {
-                    close.remove();
+                    close.remove(self);
                     return;
                 }
                 self.pane_nav_tab_title(*pane_id, &pane.title_without_waiting())
@@ -284,7 +312,7 @@ impl TermWindow {
                         .iter()
                         .all(|tab| tab.can_close_without_prompting(CloseReason::Tab))
                 {
-                    close.remove();
+                    close.remove(self);
                     return;
                 }
                 let mut title = String::new();
@@ -341,7 +369,7 @@ impl TermWindow {
 
     pub(super) fn finish_terminal_close(&mut self, close: TerminalClose) {
         if close.resolve(self).is_some() {
-            close.remove();
+            close.remove(self);
         }
     }
 }

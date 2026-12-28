@@ -1,4 +1,4 @@
-//! Opening and closing the window's tabs. The mux changes immediately.
+//! Opening and closing window and pane tabs. The mux changes immediately.
 //! Only the row's presentation is transient. Keep IDs between frames and
 //! at most one outgoing caption until the space it occupied has closed.
 
@@ -6,7 +6,9 @@ use super::chrome_motion::Pill;
 use super::content_view::ContentViewId;
 use crate::tabbar::{TabBarState, TabEntry};
 use crate::ui::spring::{Sample, Span, Spring};
-use mux::tab::TabId;
+use mux::pane::PaneId;
+use mux::tab::{PaneStackTab, TabId};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const OPEN: Duration = Duration::from_millis(240);
@@ -16,11 +18,23 @@ const CLOSE: Duration = Duration::from_millis(230);
 pub(super) enum Key {
     Tab(TabId),
     View(ContentViewId),
+    Pane(PaneId),
 }
 
 pub(super) enum Caption {
     Tab(TabEntry),
     View(ContentViewId, String),
+    Pane(Arc<PaneCaption>),
+}
+
+pub(super) enum PaneIcon {
+    Program(crate::tab_icons::ResolvedIcon),
+    Page(super::ui::icons::SvgIcon),
+}
+
+pub(super) struct PaneCaption {
+    pub tab: PaneStackTab,
+    pub icon: Option<PaneIcon>,
 }
 
 impl Caption {
@@ -28,6 +42,7 @@ impl Caption {
         match self {
             Self::Tab(entry) => entry.tab_id.map(Key::Tab),
             Self::View(id, _) => Some(Key::View(*id)),
+            Self::Pane(caption) => Some(Key::Pane(caption.tab.pane_id)),
         }
     }
 }
@@ -55,12 +70,19 @@ pub(super) struct Pose {
 }
 
 impl Pose {
-    fn slot(index: usize, geometry: Geometry) -> Self {
+    pub fn slot(index: usize, geometry: Geometry) -> Self {
         Self {
             left: (index * geometry.step) as f32,
             width: geometry.width as f32,
             opacity: 1.,
         }
+    }
+
+    /// A fully opaque tab can still be crossing another tab's title.
+    pub fn is_moving(self, index: usize, geometry: Geometry, scrolling: bool) -> bool {
+        scrolling
+            || self.left != (index * geometry.step) as f32
+            || self.width != geometry.width as f32
     }
 
     fn empty(left: f32) -> Self {
@@ -83,7 +105,7 @@ impl Pose {
 #[derive(Debug)]
 struct Departure {
     index: usize,
-    caption: Caption,
+    caption: Option<Caption>,
     from: Pose,
     active: bool,
 }
@@ -187,6 +209,24 @@ impl WindowTabMotion {
 
     pub fn remember_removed_view(&mut self, id: ContentViewId, title: String) {
         self.pending = Some(Box::new(Caption::View(id, title)));
+    }
+
+    pub fn remember_removed_pane(
+        &mut self,
+        id: PaneId,
+        capture: impl FnOnce() -> (String, Option<PaneIcon>),
+    ) {
+        if self.order.len() > 1 && self.order.contains(&Key::Pane(id)) {
+            let (title, icon) = capture();
+            let tab = PaneStackTab {
+                pane_id: id,
+                title,
+                is_active: self
+                    .selected
+                    .is_some_and(|i| self.order.get(i) == Some(&Key::Pane(id))),
+            };
+            self.pending = Some(Box::new(Caption::Pane(Arc::new(PaneCaption { tab, icon }))));
+        }
     }
 
     /// A terminal-only row is changed by the title updater. On ordinary
@@ -303,10 +343,13 @@ impl WindowTabMotion {
         };
         let first = interrupted.map_or(index, |(t, _)| t.first.min(index));
         let leaving = if closing {
-            let caption = *pending?;
-            if caption.key() != Some(self.order[index]) {
-                return None;
-            }
+            // A shell can exit without a close request. Keep the gap for
+            // reflow, but don't invent a title or icon for a vanished pane.
+            let caption = match (self.order[index], pending) {
+                (Key::Pane(_), None) => None,
+                (key, Some(caption)) if caption.key() == Some(key) => Some(*caption),
+                _ => return None,
+            };
             Some(Departure {
                 index,
                 caption,
@@ -367,6 +410,10 @@ impl WindowTabMotion {
                 .map_or(0., |t| t.scroll_delta * (1. - self.amount.min(1.)))
     }
 
+    pub fn scroll_in_motion(&self) -> bool {
+        self.drawn_scroll() != self.scroll
+    }
+
     pub fn pose(&self, index: usize, geometry: Geometry) -> Pose {
         let Some(travel) = &self.travel else {
             return Pose::slot(index, geometry);
@@ -393,13 +440,33 @@ impl WindowTabMotion {
 
     pub fn outgoing(&self) -> Option<(&Caption, Pose, bool)> {
         let leaving = self.travel.as_ref()?.leaving.as_ref()?;
+        let caption = leaving.caption.as_ref()?;
         let mut pose = leaving
             .from
             .towards(Pose::empty(leaving.from.left), self.amount);
         // Fade the title before the narrowing slot cuts through its glyphs.
         let remaining = (1. - self.amount / 0.68).max(0.);
         pose.opacity = leaving.from.opacity * remaining * remaining * (3. - 2. * remaining);
-        (pose.width > 1. && pose.opacity > 0.01).then_some((&leaving.caption, pose, leaving.active))
+        (pose.width > 1. && pose.opacity > 0.01).then_some((caption, pose, leaving.active))
+    }
+
+    /// The inline plus tracks the occupied space, including a departing
+    /// last tab after its title is no longer visible.
+    pub fn occupied_width(&self) -> Option<usize> {
+        let travel = self.travel.as_ref()?;
+        let slot = self.pose(self.order.len().checked_sub(1)?, self.layout?);
+        let mut end = slot.left + slot.width;
+        if let Some(tab) = &travel.leaving {
+            if tab.index == self.order.len() {
+                let before = tab.from.left + tab.from.width;
+                end += (before - end).max(0.) * (1. - self.amount).max(0.);
+            }
+        }
+        let mut visible = end - self.drawn_scroll();
+        if let Some(marker) = self.closing_marker() {
+            visible = visible.max(marker.left + marker.width);
+        }
+        Some(visible.ceil().max(0.) as usize)
     }
 
     /// A successor sliding in from the right brings its own selection
@@ -465,6 +532,95 @@ mod tests {
         viewport: 850,
         mux_visible: true,
     };
+
+    #[test]
+    fn the_first_pane_addition_and_last_removal_animate_without_retaining_titles() {
+        let start = Instant::now();
+        let mut row = WindowTabMotion::default();
+        let frame = |row: &mut WindowTabMotion, at, count: usize| {
+            row.update(
+                at,
+                true,
+                ROW,
+                Some(count - 1),
+                0.,
+                (0..count).map(Key::Pane),
+            )
+        };
+        assert!(!frame(&mut row, start, 1));
+        row.remember_removed_pane(0, || panic!("a single pane does not need a caption"));
+        assert!(frame(&mut row, start, 2));
+        assert_eq!(row.pose(1, ROW).width, 0.);
+        assert!(frame(&mut row, start + OPEN / 3, 2));
+        assert!((1.0..180.).contains(&row.pose(1, ROW).width));
+        let close = start + OPEN;
+        assert!(!frame(&mut row, close, 2));
+        row.remember_removed_pane(1, || ("Sample title".into(), None));
+        assert!(frame(&mut row, close, 1));
+        assert!(!format!("{row:?}").contains("Sample title"));
+        let Some((Caption::Pane(caption), _, true)) = row.outgoing() else {
+            panic!("missing active caption");
+        };
+        let weak = Arc::downgrade(caption);
+        for ms in 1..=230 {
+            if frame(&mut row, close + Duration::from_millis(ms), 1) {
+                let marker = row.closing_marker().unwrap();
+                assert!(row.occupied_width().unwrap() as f32 >= marker.left + marker.width);
+            }
+        }
+        assert!(weak.upgrade().is_none());
+        assert!(row.travel.is_none());
+    }
+
+    #[test]
+    fn pane_exit_reflows_and_disabling_motion_drops_the_edit() {
+        let now = Instant::now();
+        let mut row = WindowTabMotion::default();
+        let frame = |row: &mut WindowTabMotion, at, enabled, ids: &[PaneId]| {
+            row.update(
+                at,
+                enabled,
+                ROW,
+                Some(0),
+                0.,
+                ids.iter().copied().map(Key::Pane),
+            )
+        };
+        assert!(!frame(&mut row, now, true, &[1, 2, 3]));
+        assert!(frame(&mut row, now, true, &[1, 3]));
+        assert!(row.outgoing().is_none());
+        assert_eq!(row.pose(1, ROW).left, 378.);
+        assert!(frame(&mut row, now + CLOSE / 2, true, &[1, 3]));
+        assert!((189.0..378.).contains(&row.pose(1, ROW).left));
+        assert!(!frame(&mut row, now + CLOSE / 2, false, &[1, 3]));
+        assert!(row.outgoing().is_none() && row.order.is_empty());
+        assert_eq!(row.pose(1, ROW).left, 189.);
+    }
+
+    #[test]
+    fn a_close_target_waits_for_its_slot_and_scroll_to_settle() {
+        let start = Instant::now();
+        let mut row = WindowTabMotion::default();
+        let mut frame = |ms, ids: &[PaneId], scroll| {
+            row.update(
+                start + Duration::from_millis(ms),
+                true,
+                ROW,
+                Some(ids.len() - 1),
+                scroll,
+                ids.iter().copied().map(Key::Pane),
+            );
+            let moving = |i| row.pose(i, ROW).is_moving(i, ROW, row.scroll_in_motion());
+            (moving(0), moving(1))
+        };
+        assert_eq!(frame(0, &[1, 2, 3], 0.), (false, false));
+        assert_eq!(frame(10, &[1, 3], 0.), (false, true));
+        assert_eq!(frame(90, &[1, 3], 0.), (false, true));
+        assert_eq!(frame(250, &[1, 3], 0.), (false, false));
+        assert_eq!(frame(300, &[1, 3, 4], 60.), (true, true));
+        assert_eq!(frame(550, &[1, 3, 4], 60.), (false, false));
+        assert_eq!(frame(560, &[1, 4], 60.), (false, true));
+    }
 
     fn draw(
         state: &mut WindowTabMotion,

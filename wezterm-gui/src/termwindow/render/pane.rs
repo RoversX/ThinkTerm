@@ -24,6 +24,7 @@ use crate::termwindow::ui::tokens::{
     TAB_CONTENT_INSET, TAB_ICON_CIRCLE_INSET, TAB_ICON_GLYPH_RATIO, TAB_ICON_SIZE,
     TAB_VERTICAL_PADDING,
 };
+use crate::termwindow::window_tab_motion::{Caption, Geometry, PaneIcon, Pose};
 use crate::termwindow::{PaneNavAction, ScrollHit, ScrollTrack, UIItem, UIItemType};
 use crate::ui::draw::DrawContext;
 use crate::utilsprites::RenderMetrics;
@@ -913,8 +914,8 @@ impl crate::TermWindow {
                     self.paint_pane_nav_icon(
                         layers,
                         SvgIcon::SquareTerminal,
-                        x + ((button_size.saturating_sub(icon_size)) / 2),
-                        y + ((button_size.saturating_sub(icon_size)) / 2),
+                        x + button_size.saturating_sub(icon_size) / 2,
+                        y + button_size.saturating_sub(icon_size) / 2,
                         icon_size,
                         foreground,
                     )?;
@@ -976,255 +977,23 @@ impl crate::TermWindow {
             }
         }
 
-        let tab_start = strip_left + COLLAPSED_EDGE_PADDING;
-        let tab_width = self.collapsed_pane_tab_width_pixels().ceil() as usize;
-        let tab_step = tab_width + self.ui_px(PANE_NAV_TAB_GAP);
-        let total_tab_width = tabs.len().saturating_mul(tab_width).saturating_add(
-            tabs.len()
-                .saturating_sub(1)
-                .saturating_mul(self.ui_px(PANE_NAV_TAB_GAP)),
+        let strip = PaneTabStrip::new(
+            strip_left + COLLAPSED_EDGE_PADDING,
+            button_x.saturating_sub(COLLAPSED_SECTION_GAP),
+            NativePaneTabButtonPosition::RightEdge,
         );
-        let max_tab_right = button_x.saturating_sub(COLLAPSED_SECTION_GAP);
-        let viewport_width = max_tab_right.saturating_sub(tab_start);
-        let max_scroll = total_tab_width.saturating_sub(viewport_width) as f32;
-        let (scroll_offset, marker) = self.pane_tab_layout(
-            pos.pane_stack_id,
+        self.paint_pane_tabs(
+            layers,
+            pos,
             &tabs,
-            tab_width,
-            tab_step,
-            viewport_width,
-            max_scroll,
-        );
-        let suppress_hover = self
-            .current_mouse_event
-            .as_ref()
-            .is_some_and(|event| matches!(event.kind, WMEK::VertWheel(_) | WMEK::HorzWheel(_)))
-            || self.tab_wheel_scroll_active();
-        let tab_height = button_size;
-        let tab_y = button_y;
-        let tab_fg = if pos.is_active { foreground } else { muted_fg };
-        // The tabs are recorded, so that where the strip runs on past its
-        // viewport it can fade out in their own alpha: over a see-through
-        // bar a fade of its ground would show as a band.
-        let into = &mut *layers;
-        let mut row = std::mem::take(&mut self.tab_row_scratch);
-        row.recycle();
-        let row_start = row.mark();
-        let layers = &mut TripleLayerQuadAllocator::Heap(&mut row);
-        let marker = marker.map(|mut marker| {
-            marker.left += tab_start as f32;
-            marker
-        });
-        if let Some(marker) = marker {
-            self.paint_moving_tab(
-                layers,
-                marker,
-                tab_y,
-                tab_height,
-                self.ui_f32(PANE_NAV_TAB_RADIUS),
-            )?;
-        }
-        for (idx, tab) in tabs.into_iter().enumerate() {
-            if tab_width <= icon_size + self.ui_px(PANE_NAV_ICON_GAP) + button_size
-                || viewport_width == 0
-            {
-                break;
-            }
-
-            let virtual_x = idx.saturating_mul(tab_step) as f32;
-            let tab_left = tab_start as f32 + virtual_x - scroll_offset;
-            let tab_right = tab_left + tab_width as f32;
-            if tab_right <= tab_start as f32 || tab_left >= max_tab_right as f32 {
-                continue;
-            }
-
-            let visible_left = tab_left.max(tab_start as f32);
-            let visible_right = tab_right.min(max_tab_right as f32);
-            let visible_width = (visible_right - visible_left).max(0.0);
-            if visible_width <= 1.0 {
-                continue;
-            }
-
-            let selected_tab = tab.is_active;
-            let is_renaming_tab = self.is_renaming_pane_nav_tab(tab.pane_id);
-            let this_tab_fg = if selected_tab { tab_fg } else { muted_fg };
-            let hover_x = visible_left.max(0.0) as usize;
-            let hover_width = visible_width.max(0.0) as usize;
-            let is_hovered = !suppress_hover
-                && self.is_pointer_over_ui_rect(hover_x, tab_y, hover_width, tab_height);
-            let tab_surface_color = if selected_tab {
-                chrome.active_tab_surface()
-            } else if is_hovered && !is_renaming_tab {
-                chrome.hover_fill(chrome.control_hover_bg)
-            } else {
-                foreground.mul_alpha(0.025)
-            };
-            let tab_border_color = if selected_tab {
-                chrome.control_border
-            } else {
-                LinearRgba::TRANSPARENT
-            };
-            self.ui_items.push(UIItem {
-                x: visible_left.max(0.0) as usize,
-                y: tab_y,
-                width: visible_width.max(0.0) as usize,
-                height: tab_height,
-                item_type: UIItemType::PaneNav {
-                    pane_id: pos.pane.pane_id(),
-                    pane_index: pos.index,
-                    action: PaneNavAction::Activate(tab.pane_id),
-                },
-            });
-
-            // Reborrow: the surrounding loop cannot move the caller's `&mut`.
-            let out_layers = &mut *layers;
-            // Content rides in a heap and is replayed clipped to the strip's
-            // viewport, recorded in the tab's own space -- left edge at 0 --
-            // and shifted onto the strip on replay. See `paint_window_tab`.
-            let mut content = HeapQuadAllocator::default();
-            let mut content_layers = TripleLayerQuadAllocator::Heap(&mut content);
-            let layers = &mut content_layers;
-
-            if !marker.is_some_and(|m| selected_tab || m.covers(tab_left, tab_width)) {
-                self.paint_tab_capsule(
-                    layers,
-                    1,
-                    tab_y,
-                    tab_width,
-                    tab_height,
-                    self.ui_f32(PANE_NAV_TAB_RADIUS),
-                    tab_surface_color,
-                    tab_border_color,
-                    selected_tab,
-                )
-                .context("pane nav tab surface")?;
-            }
-
-            let raw_title = self.pane_nav_tab_title(tab.pane_id, &tab.title);
-            let (title, status) =
-                if let Some(title) = split_leading_legacy_progress_marker(&raw_title) {
-                    (
-                        if title.is_empty() { "Terminal" } else { title },
-                        Some(UiStatusKind::Running),
-                    )
-                } else {
-                    (raw_title.as_str(), None)
-                };
-            let icon_right = self.paint_pane_tab_icon(
-                layers,
-                tab.pane_id,
-                tab_y,
-                tab_height,
-                icon_size,
-                status.is_some(),
-                this_tab_fg,
-                tab_surface_color,
-                selected_tab && self.focused.is_some(),
-            )?;
-
-            let close_slot_reserved = !is_renaming_tab;
-            let close_x = self.tab_close_button_x(tab_width, button_size, icon_size);
-            if close_slot_reserved && (selected_tab || is_hovered) {
-                if let Some(hit_x) =
-                    tab_close_hit(tab_left, visible_left, visible_right, close_x, button_size)
-                {
-                    self.paint_pane_close(
-                        layers,
-                        pos,
-                        tab.pane_id,
-                        close_x,
-                        hit_x,
-                        tab_y,
-                        button_size,
-                        icon_size,
-                    )?;
-                }
-            }
-
-            let ui_font = self
-                .fonts
-                .title_font_with_size(crate::native_settings::pane_header_font_size(
-                    &crate::native_settings::load_shared(),
-                ))
-                .context("collapsed pane nav title font")?;
-            let ui_metrics = RenderMetrics::with_font_metrics(&ui_font.metrics());
-            let text_x = icon_right + self.ui_px(PANE_NAV_ICON_GAP);
-            let text_right = if close_slot_reserved {
-                close_x
-            } else {
-                tab_width.saturating_sub(self.ui_px(TAB_CONTENT_INSET))
-            };
-            let text_width = text_right.saturating_sub(text_x + self.ui_px(PANE_NAV_ICON_GAP));
-            let text_y =
-                tab_y + ((tab_height.saturating_sub(ui_metrics.cell_size.height as usize)) / 2);
-            if text_width > 0 {
-                let text_fg = if is_renaming_tab {
-                    self.fill_rounded_rectangle(
-                        layers,
-                        1,
-                        euclid::rect(
-                            text_x.saturating_sub(3) as f32,
-                            text_y as f32,
-                            text_width.saturating_add(6) as f32,
-                            ui_metrics.cell_size.height as f32,
-                        ),
-                        chrome.selected_bg,
-                        4.0,
-                    )
-                    .context("collapsed pane nav rename selection")?;
-                    chrome.selected_text
-                } else {
-                    this_tab_fg
-                };
-                self.paint_pane_nav_text(
-                    layers, &ui_font, ui_metrics, title, text_x, text_y, text_width, text_fg,
-                )?;
-            }
-            // A title the tab cut shows whole in the tab's hover card.
-            if !is_renaming_tab
-                && self.pane_nav_title_is_cut(&ui_font, &ui_metrics, title, text_width)?
-            {
-                self.pane_tab_cut_titles.push((
-                    UIItemType::PaneNav {
-                        pane_id: pos.pane.pane_id(),
-                        pane_index: pos.index,
-                        action: PaneNavAction::Activate(tab.pane_id),
-                    },
-                    title.to_string(),
-                ));
-            }
-
-            drop(content_layers);
-            content
-                .apply_to_clipped_at(
-                    out_layers,
-                    tab_left,
-                    0.0,
-                    QuadClipRect::from_top_left_pixels(
-                        tab_start as f32,
-                        tab_y as f32,
-                        max_tab_right as f32,
-                        (tab_y + tab_height) as f32,
-                        &self.dimensions,
-                    ),
-                    1.0,
-                )
-                .context("collapsed pane nav tab content")?;
-        }
-
-        // Dissolve the strip into the bar wherever it runs on past its
-        // viewport, so a clipped tab reads as continuing rather than as one
-        // sliced in half.
-        self.apply_tab_row(
-            row,
-            &row_start,
-            into,
-            tab_start,
-            max_tab_right,
-            scroll_offset > 0.5,
-            scroll_offset < max_scroll - 0.5,
+            strip,
+            strip_left as f32,
+            button_y,
+            button_size,
+            icon_size,
+            action_icon_size,
+            true,
         )?;
-
         Ok(strip_height)
     }
 
@@ -1239,9 +1008,12 @@ impl crate::TermWindow {
         top: usize,
         size: usize,
         icon_size: usize,
+        opacity: f32,
+        moving: bool,
     ) -> anyhow::Result<()> {
         let chrome = self.chrome();
-        let hovered = self.is_pointer_over_ui_rect(hit_x, top, size, size);
+        let live = !moving && opacity >= 0.99;
+        let hovered = live && self.is_pointer_over_ui_rect(hit_x, top, size, size);
         if hovered {
             let pressed = self.is_pointer_pressing_ui_rect(hit_x, top, size, size);
             let inset = self.ui_px(TAB_CLOSE_HOVER_INSET).min(size / 2);
@@ -1259,10 +1031,14 @@ impl crate::TermWindow {
             y: top,
             width: size,
             height: size,
-            item_type: UIItemType::PaneNav {
-                pane_id: pos.pane.pane_id(),
-                pane_index: pos.index,
-                action: PaneNavAction::Close(target),
+            item_type: if live {
+                UIItemType::PaneNav {
+                    pane_id: pos.pane.pane_id(),
+                    pane_index: pos.index,
+                    action: PaneNavAction::Close(target),
+                }
+            } else {
+                UIItemType::WindowTabsTravelling
             },
         });
         let pad = size.saturating_sub(icon_size) / 2;
@@ -1275,7 +1051,7 @@ impl crate::TermWindow {
             if hovered {
                 chrome.text
             } else {
-                chrome.secondary_text
+                chrome.secondary_text.mul_alpha(opacity)
             },
         )
     }
@@ -1382,7 +1158,6 @@ impl crate::TermWindow {
         let background = self.tab_bar_surface(chrome.header_bg);
         let foreground = chrome.text;
         let muted_fg = chrome.secondary_text;
-        let tab_fg = if pos.is_active { foreground } else { muted_fg };
 
         self.filled_rectangle(
             layers,
@@ -1613,27 +1388,65 @@ impl crate::TermWindow {
         }
 
         let tabs = self.pane_nav_tabs(pos);
+        self.paint_pane_tabs(
+            layers,
+            pos,
+            &tabs,
+            strip,
+            pane_x,
+            button_y,
+            button_size,
+            icon_size,
+            action_icon_size,
+            false,
+        )?;
+        Ok(nav_height)
+    }
+
+    /// A collapsed horizontal stack uses the same animation and hit testing
+    /// as a normal header. Its width and surrounding actions differ.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pane_tabs(
+        &mut self,
+        layers: &mut TripleLayerQuadAllocator,
+        pos: &PositionedPane,
+        tabs: &[PaneStackTab],
+        strip: PaneTabStrip,
+        pane_x: f32,
+        button_y: usize,
+        button_size: usize,
+        icon_size: usize,
+        action_icon_size: usize,
+        collapsed: bool,
+    ) -> anyhow::Result<()> {
+        let chrome = self.chrome();
+        let foreground = chrome.text;
+        let muted_fg = chrome.secondary_text;
+        let tab_fg = if pos.is_active { foreground } else { muted_fg };
         let tab_start = strip.start;
         let tab_gap = self.ui_px(PANE_NAV_TAB_GAP);
         let viewport_width = strip.width;
         let max_tab_right = tab_start.saturating_add(viewport_width);
-        let tab_width = self
-            .adaptive_tab_width(tabs.len(), viewport_width as f32, tab_gap as f32)
-            .ceil() as usize;
+        let tab_width = if collapsed {
+            self.collapsed_pane_tab_width_pixels()
+        } else {
+            self.adaptive_tab_width(tabs.len(), viewport_width as f32, tab_gap as f32)
+        }
+        .ceil() as usize;
         let tab_step = tab_width + tab_gap;
         let total_tab_width = tabs
             .len()
             .saturating_mul(tab_width)
             .saturating_add(tabs.len().saturating_sub(1).saturating_mul(tab_gap));
         let max_scroll = total_tab_width.saturating_sub(viewport_width) as f32;
-        let (scroll_offset, marker) = self.pane_tab_layout(
-            pos.pane_stack_id,
-            &tabs,
-            tab_width,
-            tab_step,
-            viewport_width,
-            max_scroll,
-        );
+        let geometry = Geometry {
+            width: tab_width,
+            step: tab_step,
+            viewport: viewport_width,
+            mux_visible: true,
+        };
+        let (scroll_offset, marker, editing) =
+            self.pane_tab_layout(pos.pane_stack_id, tabs, geometry, max_scroll);
         let suppress_hover = self
             .current_mouse_event
             .as_ref()
@@ -1644,49 +1457,43 @@ impl crate::TermWindow {
         // Where along the bar the first tab stands, scrolled: a pane carried
         // into another stack goes on from where its tabs stood here.
         let lead = tab_start as f32 - scroll_offset - pane_x;
-        self.split_slides
-            .nav(pos.pane.pane_id(), lead, tabs.iter().map(|tab| tab.pane_id));
-        // One carried goes from the tabs it showed to its new stack's on its
-        // way there (see `render::split_slide`).
-        let morph = self
+        if !collapsed {
+            self.split_slides
+                .nav(pos.pane.pane_id(), lead, tabs.iter().map(|tab| tab.pane_id));
+        }
+        // Reparenting a pane already animates the whole strip. Only that
+        // case needs a list of places for both the old and new stacks.
+        let places = self
             .nav_morph
             .as_ref()
-            .filter(|morph| morph.pane_id == pos.pane.pane_id());
-        let places = match morph {
-            Some(morph) => {
+            .filter(|morph| !collapsed && morph.pane_id == pos.pane.pane_id())
+            .map(|morph| {
                 let from_width = self
                     .adaptive_tab_width(morph.from.len(), viewport_width as f32, tab_gap as f32)
                     .ceil() as usize;
                 let to: Vec<PaneId> = tabs.iter().map(|tab| tab.pane_id).collect();
                 morph.places(&to, (from_width + tab_gap) as f32, tab_step as f32, lead)
-            }
-            None => tabs
-                .iter()
-                .enumerate()
-                .map(|(idx, tab)| TabPlace {
-                    pane_id: tab.pane_id,
-                    x: lead + idx.saturating_mul(tab_step) as f32,
-                    opacity: 1.0,
-                    kept: true,
-                })
-                .collect(),
+            });
+        let edits = if editing {
+            self.chrome_motion.pane_edits(pos.pane_stack_id)
+        } else {
+            None
         };
-        // Where the tabs drawn whole stand while one is carried: one fading
-        // in or out is cut short of them, its title in the layer over their
-        // capsules.
-        let whole: Vec<f32> = match morph {
-            Some(_) => places
-                .iter()
-                .filter(|place| place.kept && place.opacity >= 1.0)
-                .map(|place| pane_x + place.x)
-                .collect(),
-            None => vec![],
-        };
+        let outgoing = edits.and_then(|edits| {
+            let (Caption::Pane(caption), pose, _) = edits.outgoing()? else {
+                return None;
+            };
+            Some((caption.clone(), pose))
+        });
+        let arriving = edits.and_then(|edits| edits.arriving_surface());
+        let scrolling = edits.is_some_and(|edits| edits.scroll_in_motion());
         if strip.after_tabs {
-            let extent = if morph.is_some() {
-                strip.moving_tabs_width(pane_x, &places, tab_width)
+            let extent = if let Some(places) = &places {
+                strip.moving_tabs_width(pane_x, places, tab_width)
             } else {
-                total_tab_width
+                edits
+                    .and_then(|edits| edits.occupied_width())
+                    .unwrap_or(total_tab_width)
             };
             self.paint_pane_nav_icon_button(
                 layers,
@@ -1722,18 +1529,29 @@ impl crate::TermWindow {
                 self.ui_f32(PANE_NAV_TAB_RADIUS),
             )?;
         }
-        for place in places {
+        let departing_index = if marker.is_some() && !editing {
+            self.chrome_motion.departing_pane_tab(pos.pane_stack_id)
+        } else {
+            None
+        };
+        let count = places.as_ref().map_or(tabs.len(), Vec::len);
+        for index in 0..count + usize::from(outgoing.is_some()) {
             if tab_width <= icon_size + self.ui_px(PANE_NAV_ICON_GAP) + button_size
                 || viewport_width == 0
             {
                 break;
             }
-            // One left behind is no longer in the stack, and fades out.
+            // Direct indexing keeps the normal path linear and allocation
+            // free. Only a stack-to-stack transfer can have unrelated IDs.
             let left_behind;
-            let tab = match tabs.iter().find(|tab| tab.pane_id == place.pane_id) {
-                Some(tab) => tab,
-                None => match Mux::get().get_pane(place.pane_id) {
-                    Some(pane) => {
+            let (tab, place, width, moving) = if let Some(places) = &places {
+                let place = places[index];
+                let tab = match tabs.iter().find(|tab| tab.pane_id == place.pane_id) {
+                    Some(tab) => tab,
+                    None => {
+                        let Some(pane) = Mux::get().get_pane(place.pane_id) else {
+                            continue;
+                        };
                         left_behind = PaneStackTab {
                             pane_id: place.pane_id,
                             title: pane.title_without_waiting(),
@@ -1741,10 +1559,40 @@ impl crate::TermWindow {
                         };
                         &left_behind
                     }
-                    None => continue,
-                },
+                };
+                (tab, place, tab_width, false)
+            } else {
+                let kept = index < tabs.len();
+                let (tab, pose) = if kept {
+                    let pose = if editing {
+                        self.chrome_motion
+                            .pane_edits(pos.pane_stack_id)
+                            .map(|edits| edits.pose(index, geometry))
+                    } else {
+                        None
+                    };
+                    (
+                        &tabs[index],
+                        pose.unwrap_or_else(|| Pose::slot(index, geometry)),
+                    )
+                } else if let Some((caption, pose)) = &outgoing {
+                    (&caption.tab, *pose)
+                } else {
+                    continue;
+                };
+                let place = TabPlace {
+                    pane_id: tab.pane_id,
+                    x: lead + pose.left.round(),
+                    opacity: pose.opacity,
+                    kept,
+                };
+                let moving = editing && pose.is_moving(index, geometry, scrolling);
+                (tab, place, pose.width.round() as usize, moving)
             };
-
+            if width < tab_height || place.opacity <= 0.01 {
+                continue;
+            }
+            let tab_width = width;
             let tab_left = pane_x + place.x;
             let tab_right = tab_left + tab_width as f32;
             // A tab pressed half out of the strip was hit where the strip
@@ -1778,13 +1626,19 @@ impl crate::TermWindow {
             let (mut shown_left, mut shown_right) = (tab_start as f32, max_tab_right as f32);
             if place.opacity < 1.0 || !place.kept {
                 (shown_left, shown_right) = (visible_left, visible_right);
-                for other in &whole {
+                for whole in places
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|p| p.kept && p.opacity >= 1.)
+                {
+                    let other = pane_x + whole.x;
                     let other_right = other + tab_width as f32;
-                    if other_right <= shown_left || *other >= shown_right {
+                    if other_right <= shown_left || other >= shown_right {
                         continue;
                     }
                     if other - shown_left >= shown_right - other_right {
-                        shown_right = shown_right.min(*other);
+                        shown_right = shown_right.min(other);
                     } else {
                         shown_left = shown_left.max(other_right);
                     }
@@ -1796,7 +1650,17 @@ impl crate::TermWindow {
 
             let selected_tab = tab.is_active;
             let is_renaming_tab = self.is_renaming_pane_nav_tab(tab.pane_id);
-            let this_tab_fg = if selected_tab { tab_fg } else { muted_fg };
+            let emphasis =
+                if departing_index.is_some() && (selected_tab || departing_index == Some(index)) {
+                    marker.map(|pill| pill.emphasis(tab_left, tab_width))
+                } else {
+                    None
+                };
+            let this_tab_fg = match emphasis {
+                Some(amount) => crate::ui::color::mix(muted_fg, tab_fg, amount),
+                None if selected_tab => tab_fg,
+                None => muted_fg,
+            };
             let hover_x = visible_left.max(0.0) as usize;
             let hover_width = visible_width.max(0.0) as usize;
             let is_hovered = place.kept
@@ -1814,7 +1678,17 @@ impl crate::TermWindow {
             } else {
                 LinearRgba::TRANSPARENT
             };
-            if place.kept {
+            if !place.kept && editing {
+                // A departing close target must never activate the bar
+                // underneath or the next tab's close button.
+                self.ui_items.push(UIItem {
+                    x: hover_x,
+                    y: tab_y,
+                    width: hover_width,
+                    height: tab_height,
+                    item_type: UIItemType::WindowTabsTravelling,
+                });
+            } else if place.kept {
                 self.ui_items.push(UIItem {
                     x: visible_left.max(0.0) as usize,
                     y: tab_y,
@@ -1844,6 +1718,11 @@ impl crate::TermWindow {
             let layers = &mut content_layers;
 
             if !marker.is_some_and(|m| selected_tab || m.covers(tab_left, tab_width)) {
+                let surface = if selected_tab && place.kept {
+                    arriving.unwrap_or(1.)
+                } else {
+                    1.
+                };
                 self.paint_tab_capsule(
                     layers,
                     1,
@@ -1851,8 +1730,8 @@ impl crate::TermWindow {
                     tab_width,
                     tab_height,
                     self.ui_f32(PANE_NAV_TAB_RADIUS),
-                    tab_surface_color,
-                    tab_border_color,
+                    tab_surface_color.mul_alpha(surface),
+                    tab_border_color.mul_alpha(surface),
                     selected_tab,
                 )
                 .context("pane nav tab surface")?;
@@ -1868,21 +1747,47 @@ impl crate::TermWindow {
                 } else {
                     (raw_title.as_str(), None)
                 };
-            let icon_right = self.paint_pane_tab_icon(
-                layers,
-                tab.pane_id,
-                tab_y,
-                tab_height,
-                icon_size,
-                status.is_some(),
-                this_tab_fg,
-                tab_surface_color,
-                selected_tab && self.focused.is_some(),
-            )?;
+            let departing = outgoing.as_ref().filter(|_| !place.kept);
+            let icon_right = match departing.and_then(|(caption, _)| caption.icon.as_ref()) {
+                Some(PaneIcon::Page(icon)) => {
+                    self.paint_tab_page_icon(layers, *icon, tab_y, tab_height)?
+                }
+                Some(PaneIcon::Program(icon)) => self.paint_tab_circle_icon(
+                    layers,
+                    icon,
+                    tab_y,
+                    tab_height,
+                    status.is_some(),
+                    None,
+                )?,
+                None => self.paint_pane_tab_icon(
+                    layers,
+                    tab.pane_id,
+                    tab_y,
+                    tab_height,
+                    icon_size,
+                    status.is_some(),
+                    this_tab_fg,
+                    tab_surface_color,
+                    selected_tab && self.focused.is_some(),
+                )?,
+            };
 
             let close_slot_reserved = !is_renaming_tab;
             let close_x = self.tab_close_button_x(tab_width, button_size, icon_size);
-            if place.kept && close_slot_reserved && (selected_tab || is_hovered) {
+            // Fade the X with its surface and retire its hit target while
+            // the button travels across another title.
+            let close_alpha = if editing && selected_tab {
+                let settled = marker.map_or(arriving.unwrap_or(1.), |pill| {
+                    (1. - (pill.left - tab_left) / button_size.max(1) as f32).clamp(0., 1.)
+                });
+                settled * ((place.opacity - 0.8) * 5.).clamp(0., 1.)
+            } else if is_hovered {
+                1.
+            } else {
+                emphasis.unwrap_or(selected_tab as u8 as f32)
+            };
+            if place.kept && close_slot_reserved && close_alpha > 0.01 {
                 if let Some(hit_x) =
                     tab_close_hit(tab_left, visible_left, visible_right, close_x, button_size)
                 {
@@ -1895,6 +1800,8 @@ impl crate::TermWindow {
                         tab_y,
                         button_size,
                         icon_size,
+                        close_alpha,
+                        moving,
                     )?;
                 }
             }
@@ -1939,7 +1846,8 @@ impl crate::TermWindow {
                 )?;
             }
             // A title the tab cut shows whole in the tab's hover card.
-            if !is_renaming_tab
+            if !editing
+                && !is_renaming_tab
                 && self.pane_nav_title_is_cut(&ui_font, &ui_metrics, title, text_width)?
             {
                 self.pane_tab_cut_titles.push((
@@ -1983,7 +1891,7 @@ impl crate::TermWindow {
             scroll_offset < max_scroll - 0.5,
         )?;
 
-        Ok(nav_height)
+        Ok(())
     }
 
     fn paint_pane_nav_actions(
