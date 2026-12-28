@@ -4402,6 +4402,11 @@ struct SettingsWindow {
     /// its atlas or quad buffers, and kept the previous frame instead: paint
     /// again straight away rather than wait for the next event.
     repaint_after_growth: bool,
+    // An input-driven paint supersedes the menu's pending wake-up.
+    menu_repaint: Option<promise::spawn::Task<()>>,
+    // A scheme change may rebuild all terminal windows on the UI thread.
+    // Present the picker feedback before dispatching that work.
+    pending_theme: Option<Instant>,
     /// Last system appearance seen. Not used for painting -- see
     /// `effective_appearance` -- only to notice that a repaint is due.
     appearance: Appearance,
@@ -4585,6 +4590,8 @@ impl SettingsWindow {
             render_state: None,
             webgpu: None,
             repaint_after_growth: false,
+            menu_repaint: None,
+            pending_theme: None,
             appearance,
             chrome_palette: crate::native_settings::chrome_palette(
                 native_settings.appearance.theme_mode,
@@ -4783,6 +4790,8 @@ impl SettingsWindow {
             return;
         }
         self.cleaned_up = true;
+        self.menu_repaint = None;
+        self.flush_theme_change();
         self.close_font_picker();
         self.ui.font_catalog.invalidate();
         self.leave_reverse_editor();
@@ -4920,6 +4929,8 @@ impl SettingsWindow {
             }
             WindowEvent::MouseLeave => {
                 self.ui.help.dismiss();
+                // A fast exit can skip the final move outside the popup.
+                self.ui.menu.pointer_left_window();
                 self.ui.interaction.hovered = None;
                 self.ui.interaction.pressed = None;
                 if matches!(self.ui.drag, Some(SettingsDrag::WindowOpacity)) {
@@ -8861,18 +8872,18 @@ impl SettingsWindow {
                 }
             }
             SettingsAction::SetThemeMode(mode) => {
+                self.ui.open_dropdown = None;
+                if self.native_settings.appearance.theme_mode == mode {
+                    return;
+                }
                 self.native_settings.appearance.theme_mode = mode;
                 // The pick previews from this window's own copy, so the cached
                 // chrome has to follow it here rather than waiting for an
                 // appearance event that only a system theme change sends.
                 self.refresh_chrome();
-                self.ui.open_dropdown = None;
                 match self.save_preference(Setting::Theme) {
                     Ok(()) => {
-                        crate::native_settings::apply_to_app(&self.native_settings);
-                        if let Some(front_end) = crate::frontend::try_front_end() {
-                            front_end.invalidate_all_windows();
-                        }
+                        self.queue_theme_change();
                         let mut args = FluentArgs::new();
                         args.set("mode", localized_theme_mode_label(mode));
                         self.status = crate::i18n::tr_args("settings-theme-changed", &args);
@@ -8933,7 +8944,39 @@ impl SettingsWindow {
         }
     }
 
+    fn queue_theme_change(&mut self) {
+        let queued = Instant::now();
+        if self.pending_theme.is_some() {
+            return;
+        }
+        self.pending_theme = Some(queued);
+        // A hidden window may not paint again. Bound the wait even when
+        // the display stops presenting or the user keeps changing modes.
+        let instance_id = self.instance_id;
+        promise::spawn::spawn_into_main_thread(async move {
+            smol::Timer::after(motion::THEME * 2).await;
+            if let Some(settings) = settings_window_for_instance(instance_id) {
+                let mut settings = settings.borrow_mut();
+                if settings.pending_theme == Some(queued) {
+                    settings.flush_theme_change();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn flush_theme_change(&mut self) {
+        if self.pending_theme.take().is_some() {
+            // A second click may have superseded the first one.
+            crate::native_settings::apply_to_app(&crate::native_settings::load_shared());
+            if let Some(front_end) = crate::frontend::try_front_end() {
+                front_end.invalidate_all_windows();
+            }
+        }
+    }
+
     fn do_paint(&mut self, window: &Window) -> bool {
+        self.menu_repaint = None;
         if self.render_state.is_none() {
             return false;
         }
@@ -8958,13 +9001,29 @@ impl SettingsWindow {
             self.do_paint_opengl(window)
         };
         let moving = self.ui.motion.finish();
+        if self.ui.motion.palette().is_none() || result.is_err() {
+            self.flush_theme_change();
+        }
         match result {
             Ok(ok) => {
-                if ok && moving {
-                    self.ui.motion.presented(Instant::now());
-                }
+                let immediate = std::mem::take(&mut self.repaint_after_growth) || animating;
+                let due = if ok && moving {
+                    let presented = Instant::now();
+                    self.ui.motion.presented(presented);
+                    self.ui.motion.menu_frame_deadline(presented)
+                } else {
+                    None
+                };
                 crate::perf::log_duration("settings_paint", paint_start);
-                if std::mem::take(&mut self.repaint_after_growth) || animating || moving {
+                if immediate {
+                    window.invalidate();
+                } else if let Some(deadline) = due {
+                    let window = window.clone();
+                    self.menu_repaint = Some(promise::spawn::spawn_into_main_thread(async move {
+                        smol::Timer::at(deadline).await;
+                        window.invalidate();
+                    }));
+                } else if moving {
                     window.invalidate();
                 }
                 ok
@@ -9622,18 +9681,14 @@ impl SettingsWindow {
             let selected = entry.selected;
             let highlight = self.ui.motion.highlight(action, selected);
             let hovered = self.ui.interaction.hovered == Some(action);
-            let pressed = self.ui.interaction.pressed == Some(action);
+            let pressed = hovered && self.ui.interaction.pressed == Some(action);
             let row_bg = if pressed {
-                Some(palette.nav_pressed_bg)
-            } else if hovered {
-                Some(palette.nav_hover_bg)
+                palette.nav_pressed_bg
             } else {
-                None
+                palette.nav_hover_bg
             };
-            let hover = self
-                .ui
-                .motion
-                .hover(action, (hovered || pressed) && !selected);
+            let hover = self.ui.motion.hover(action, hovered && !selected);
+            let hover = if pressed { 1.0 } else { hover };
             if !selected && hover > 0.0 {
                 self.draw_rounded_rect(
                     layers,
@@ -9642,7 +9697,7 @@ impl SettingsWindow {
                     row_y,
                     row_width,
                     row_height,
-                    row_bg.unwrap_or(palette.nav_hover_bg).mul_alpha(hover),
+                    row_bg.mul_alpha(hover),
                     row_radius,
                 )?;
             }
@@ -14284,8 +14339,8 @@ impl SettingsWindow {
         self.draw_picture(layers, sprite, x, y, size)
     }
 
-    /// A full-colour sprite `width` by `height` at `x`, `y` on `layer_num`,
-    /// as it is.
+    /// The Appearance wallpaper is shared across several tile sizes. Use
+    /// the linear image sampler to preserve coverage on its curved edges.
     #[allow(clippy::too_many_arguments)]
     fn draw_picture_rect(
         &self,
@@ -14311,7 +14366,7 @@ impl SettingsWindow {
         quad.set_fg_color(white);
         quad.set_alt_color_and_mix_value(white, 0.0);
         quad.set_hsv(None);
-        quad.set_has_color(true);
+        quad.set_is_background_image();
         Ok(())
     }
 

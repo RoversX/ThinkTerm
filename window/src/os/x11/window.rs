@@ -1188,8 +1188,15 @@ impl XWindowInner {
                     self.focus_changed(false);
                 }
             }
-            Event::X(xcb::x::Event::LeaveNotify(_)) => {
-                self.events.dispatch(WindowEvent::MouseLeave);
+            Event::X(xcb::x::Event::LeaveNotify(e)) => {
+                // Releasing a button grab (including the scroll wheel) can
+                // return the pointer to our own drawing child. It is still
+                // inside the window, so preserve the hovered menu row.
+                if e.mode() != xcb::x::NotifyMode::Ungrab
+                    || e.detail() != xcb::x::NotifyDetail::Inferior
+                {
+                    self.events.dispatch(WindowEvent::MouseLeave);
+                }
             }
             _ => {
                 log::warn!("unhandled: {:?}", event);

@@ -158,13 +158,19 @@ impl SettingsWindow {
                 top = end + gap;
             }
             let (offset, w) = grid.cell(index);
-            let left = x + offset;
+            let left = x.round() + offset;
+            let top = top.round();
             let action = SettingsAction::SetThemeMode(mode);
             let selected = self.ui.motion.highlight(action, mode == chosen);
             let hover = self.ui.interaction.hovered == Some(action);
             // A small gap keeps the accent distinct from the blue desktop.
             // Neither the wallpaper nor the miniature moves on selection.
-            let emphasis = selected.max(if hover { 0.4 } else { 0.0 });
+            let pressed = hover && self.ui.interaction.pressed == Some(action);
+            let emphasis = if pressed {
+                1.0
+            } else {
+                selected.max(if hover { 0.4 } else { 0.0 })
+            };
             if emphasis > 0.0 {
                 let edge = self.ui_px(4.0).round().max(1.0);
                 for (outset, fill) in [

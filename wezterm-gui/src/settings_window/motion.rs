@@ -23,7 +23,7 @@ const MENU_CLOSE: Duration = Duration::from_millis(95);
 const MENU_ROW: Duration = Duration::from_millis(88);
 const HELP: Duration = Duration::from_millis(95);
 const PAGE: Duration = Duration::from_millis(145);
-const THEME: Duration = Duration::from_millis(205);
+pub(super) const THEME: Duration = Duration::from_millis(205);
 
 fn eased(now: Instant, start: Instant, duration: Duration) -> f32 {
     let t = (now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32()).min(1.0);
@@ -40,7 +40,6 @@ enum Key {
     Hover(SettingsAction),
     Disclosure(SettingsAction),
     Menu(SettingsAction),
-    MenuRow(SettingsAction),
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +66,6 @@ impl Transition {
             key => {
                 let duration = match key {
                     Key::Hover(_) => HOVER,
-                    Key::MenuRow(_) => MENU_ROW,
                     Key::Disclosure(_) => DISCLOSURE,
                     Key::Menu(_) if self.selected == 0 => MENU_CLOSE,
                     Key::Menu(_) => MENU_OPEN,
@@ -96,12 +94,20 @@ impl Transition {
         if self.selected != selected {
             self.from = match self.key {
                 Key::Navigation { .. } => self.redirect_navigation(last_frame, target),
-                // Page jumps should never sweep a highlight over unrelated options.
-                Key::MenuRow(_) if self.selected.abs_diff(selected) > 2 => Sample::still(target),
                 _ => self.sample(now),
             };
             self.to = target;
             self.selected = selected;
+            self.started = now;
+        } else if self.to != target
+            && matches!(self.key, Key::Toggle(_))
+            && self.from != Sample::still(self.to)
+            && (self.to.left == target.left || self.to.right == target.right)
+        {
+            // Pressing or cancelling during a rebound changes one edge.
+            // Retarget from the running spring, including its velocity.
+            self.from = self.sample(now);
+            self.to = target;
             self.started = now;
         } else if self.to != target {
             // A different font, locale or window size is a layout change.
@@ -156,7 +162,13 @@ impl ThemeFade {
         if self.target.window_bg != palette.window_bg {
             self.from = self.visible;
             self.from_dark = self.dark;
-            self.last = now;
+            // Show a change on the very first frame after a settled
+            // theme. A reversal starts at the last visible colour.
+            self.last = if self.elapsed >= THEME {
+                now.checked_sub(Duration::from_millis(16)).unwrap_or(now)
+            } else {
+                now
+            };
             self.elapsed = Duration::ZERO;
         } else if self.elapsed >= THEME {
             self.visible = palette;
@@ -226,6 +238,33 @@ impl ThemeFade {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowMove {
+    Snap,
+    Follow,
+    Return,
+}
+
+// The open menu has a single moving highlight. Keep its last painted
+// position so that reversing never advances towards a stale destination.
+#[derive(Debug, Clone)]
+struct MenuRow {
+    trigger: SettingsAction,
+    index: usize,
+    shown: f32,
+    from: f32,
+    to: f32,
+    start: Instant,
+    duration: Duration,
+}
+
+impl MenuRow {
+    fn position(&self, now: Instant) -> f32 {
+        let t = eased(now, self.start, self.duration);
+        self.from + (self.to - self.from) * t
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Motion {
     now: Instant,
@@ -237,6 +276,8 @@ pub(super) struct Motion {
     page: Option<SettingsSection>,
     page_started: Option<Instant>,
     active: bool,
+    menu_row: Option<MenuRow>,
+    menu_row_active: bool,
 }
 
 impl Default for Motion {
@@ -252,6 +293,8 @@ impl Default for Motion {
             page: None,
             page_started: None,
             active: false,
+            menu_row: None,
+            menu_row_active: false,
         }
     }
 }
@@ -280,11 +323,29 @@ impl Motion {
     pub(super) fn begin_pass(&mut self) {
         self.cursor = 0;
         self.active = false;
+        self.menu_row_active = false;
     }
 
     pub(super) fn finish(&mut self) -> bool {
         self.tracks.truncate(self.cursor);
-        self.active || self.theme.as_ref().is_some_and(|t| t.elapsed < THEME)
+        self.active || self.menu_row_active || self.palette().is_some()
+    }
+
+    /// Only pace frames requested solely by the menu highlight. A slow
+    /// paint should leave time for input to supply the next frame. Keep
+    /// the native cadence on fast renderers and never wait past 33 ms.
+    pub(super) fn menu_frame_deadline(&self, presented: Instant) -> Option<Instant> {
+        if !self.menu_row_active || self.active || self.palette().is_some() {
+            return None;
+        }
+        let cost = presented.saturating_duration_since(self.now);
+        if cost < Duration::from_millis(8) {
+            return None;
+        }
+        // Leave two paint times for input and other windows, bounded by
+        // one 30 Hz interval including the paint we just finished.
+        let spacing = (cost * 3).min(Duration::from_millis(33));
+        (cost < spacing).then_some(self.now + spacing)
     }
 
     /// A page's first paint may build glyphs for most of a transition.
@@ -359,12 +420,29 @@ impl Motion {
         &mut self,
         action: SettingsAction,
         on: bool,
+        pressed: bool,
         travel: f32,
         diameter: f32,
     ) -> (f32, Span) {
-        let x = if on { travel } else { 0.0 };
-        let sample = self.sample(Key::Toggle(action), on as usize, Span::new(x, x + diameter));
-        let amount = (sample.position.left / travel.max(1.0)).clamp(0.0, 1.0);
+        // Keep the pressed shape in the same track. On a successful
+        // release the spring starts at the visible edges. A cancelled
+        // press simply restores the knob without moving the switch.
+        let extra = if pressed {
+            (diameter * 0.16).min(travel)
+        } else {
+            0.
+        };
+        let target = if on {
+            Span::new(travel - extra, travel + diameter)
+        } else {
+            Span::new(0., diameter + extra)
+        };
+        let sample = self.sample(Key::Toggle(action), on as usize, target);
+        // Normalise within the room left by the current knob width. A
+        // second press or release must not jump the colour to an endpoint.
+        let width = sample.position.right - sample.position.left;
+        let room = (travel + diameter - width).max(1.0);
+        let amount = (sample.position.left / room).clamp(0.0, 1.0);
         (amount, sample.thumb(Span::new(0.0, travel + diameter)))
     }
 
@@ -400,10 +478,60 @@ impl Motion {
 
     /// Work in viewport coordinates. When the user scrolls through a long
     /// list, the indicator stays under the pointer as new items pass it.
-    pub(super) fn menu_row(&mut self, trigger: SettingsAction, row: usize, y: f32) -> f32 {
-        self.sample(Key::MenuRow(trigger), row, Span::point(y))
-            .position
-            .left
+    pub(super) fn menu_row(
+        &mut self,
+        trigger: SettingsAction,
+        index: usize,
+        bounds: Span,
+        movement: RowMove,
+    ) -> f32 {
+        let to = bounds.left;
+        let row = self.menu_row.get_or_insert(MenuRow {
+            trigger,
+            index,
+            shown: to,
+            from: to,
+            to,
+            start: self.now,
+            duration: MENU_ROW,
+        });
+        if !self.enabled
+            || movement == RowMove::Snap
+            || trigger != row.trigger
+            || (index == row.index && row.to != to)
+        {
+            row.from = to;
+        } else if index != row.index {
+            // Catch up during a sweep in the same direction. On reversal,
+            // turn at the last visible position, not the next sampled one.
+            row.from = row
+                .position(self.now)
+                .clamp(row.shown.min(to), row.shown.max(to));
+            let lead = self
+                .now
+                .saturating_duration_since(self.last_frame)
+                .min(Duration::from_millis(10));
+            row.start = self.now - lead;
+            // Track the pointer promptly, but give the trip back to the
+            // checked choice enough time to cross several visible rows.
+            row.duration = MENU_ROW;
+            if movement == RowMove::Return {
+                let rows = (to - row.from).abs() / (bounds.right - to).max(1.);
+                row.duration += Duration::from_millis(((rows - 1.).clamp(0., 3.) * 12.) as u64);
+            }
+        }
+        row.trigger = trigger;
+        row.index = index;
+        row.to = to;
+        row.shown = row.position(self.now);
+        // Land on the exact target in this frame rather than repainting
+        // the entire window for the last pixel of a monotone ease-out.
+        self.menu_row_active = (row.shown.round() - to.round()).abs() > 1.;
+        if !self.menu_row_active {
+            row.from = to;
+            row.shown = to;
+        }
+        row.shown
     }
 
     pub(super) fn disclosure(&mut self, action: SettingsAction, open: bool) -> f32 {
@@ -567,13 +695,13 @@ mod tests {
     }
 
     #[test]
-    fn menu_highlight_slides_once_and_skips_long_page_jumps() {
+    fn menu_highlight_slides_once_and_respects_reduced_motion() {
         let start = Instant::now();
         let action = SettingsAction::ToggleLanguageMenu;
         let mut motion = Motion::default();
         let mut sample = |at, index, y, enabled| {
             motion.begin(at, enabled, Some(General));
-            let top = motion.menu_row(action, index, y);
+            let top = motion.menu_row(action, index, Span::new(y, y + 32.), RowMove::Follow);
             (top, motion.finish())
         };
         assert_eq!(sample(start, 2, 64., true), (64., false));
@@ -584,8 +712,98 @@ mod tests {
         assert_eq!(sample(mid, 2, 64., true), (position, true));
         let end = mid + MENU_ROW;
         assert_eq!(sample(end, 2, 64., true), (64., false));
-        assert_eq!(sample(end, 6, 128., true), (128., false));
         assert_eq!(sample(end, 5, 96., false), (96., false));
+    }
+
+    #[test]
+    fn only_a_busy_menu_row_can_defer_its_next_paint() {
+        let start = Instant::now();
+        let action = SettingsAction::ToggleLanguageMenu;
+        let mut motion = Motion::default();
+        let at = |ms| start + Duration::from_millis(ms);
+        motion.begin(start, true, Some(General));
+        motion.menu_row(action, 0, Span::new(0., 32.), RowMove::Follow);
+        motion.hover(COPY, false);
+        assert!(!motion.finish());
+        assert_eq!(motion.menu_frame_deadline(at(12)), None);
+
+        motion.begin(at(100), true, Some(General));
+        motion.menu_row(action, 3, Span::new(96., 128.), RowMove::Return);
+        motion.hover(COPY, false);
+        assert!(motion.finish());
+        assert_eq!(motion.menu_frame_deadline(at(102)), None);
+        assert_eq!(motion.menu_frame_deadline(at(116)), Some(at(133)));
+        assert_eq!(motion.menu_frame_deadline(at(140)), None);
+
+        // An atlas retry at the same timestamp can add a second animation.
+        motion.begin_pass();
+        motion.menu_row(action, 3, Span::new(96., 128.), RowMove::Return);
+        motion.hover(COPY, true);
+        assert!(motion.finish());
+        assert_eq!(motion.menu_frame_deadline(at(116)), None);
+        motion.begin(at(123), false, Some(General));
+        motion.menu_row(action, 0, Span::new(0., 32.), RowMove::Follow);
+        assert!(!motion.finish());
+        assert_eq!(motion.menu_frame_deadline(at(137)), None);
+    }
+
+    #[test]
+    fn paced_menu_reverses_from_the_last_visible_frame() {
+        let start = Instant::now();
+        let mut motion = Motion::default();
+        let mut paint = |ms, row| {
+            let now = start + Duration::from_millis(ms);
+            motion.begin(now, true, None);
+            let y = 32. * row as f32;
+            let top = motion.menu_row(
+                SettingsAction::ToggleLanguageMenu,
+                row,
+                Span::new(y, y + 32.),
+                RowMove::Follow,
+            );
+            motion.finish();
+            (
+                top,
+                motion.menu_frame_deadline(now + Duration::from_millis(14)),
+            )
+        };
+        assert_eq!(paint(0, 5), (160., None));
+        let (first, due) = paint(200, 1);
+        assert!(first < 160. && first > 32. && due.is_some());
+        let (mid, _) = paint(233, 1);
+        assert!(mid < first && mid > 32.);
+        // Input arrives between paints, before the next deadline. The
+        // previous destination would have been much closer by now.
+        let turned = paint(250, 5).0;
+        assert!(turned > mid && turned < 160.);
+        assert!(paint(283, 5).0 > turned);
+        assert_eq!(paint(365, 5), (160., None));
+    }
+
+    #[test]
+    fn menu_stops_requesting_frames_at_the_last_visible_pixel() {
+        let start = Instant::now();
+        let mut motion = Motion::default();
+        let mut frame = |ms, row| {
+            motion.begin(start + Duration::from_millis(ms), true, Some(General));
+            let y = 32. * row as f32;
+            let top = motion.menu_row(
+                SettingsAction::ToggleLanguageMenu,
+                row,
+                Span::new(y, y + 32.),
+                RowMove::Follow,
+            );
+            (top, motion.finish())
+        };
+        assert_eq!(frame(0, 0), (0., false));
+        let (first, moving) = frame(500, 1);
+        assert!(moving && first > 0. && first < 16.);
+        assert_eq!(frame(570, 1), (32., false));
+        assert_eq!(frame(600, 1), (32., false));
+        let (first, moving) = frame(800, 4);
+        assert!(moving && first > 32. && first < 128.);
+        // 76 ms into this slide the remaining travel rounds to one pixel.
+        assert_eq!(frame(866, 4), (128., false));
     }
 
     #[test]
@@ -879,16 +1097,66 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_starts_from_the_pressed_edges_and_cancels_without_toggling() {
+        for on in [false, true] {
+            let start = Instant::now();
+            let mut motion = Motion::default();
+            let mut frame = |ms, value, down| {
+                motion.begin(start + Duration::from_millis(ms), true, None);
+                let result = motion.toggle(COPY, value, down, 16., 18.);
+                motion.finish();
+                result
+            };
+            let rest = frame(0, on, false);
+            let held = frame(12, on, true);
+            assert_eq!(held.0, rest.0);
+            assert!(held.1.right - held.1.left > 18.);
+            assert_eq!(frame(50, on, false), rest);
+            assert_eq!(frame(75, on, true), held);
+            assert_eq!(frame(110, !on, false), held);
+            assert_ne!(frame(150, !on, false), held);
+        }
+    }
+
+    #[test]
+    fn a_second_press_preserves_switch_position_colour_and_velocity() {
+        for initial in [false, true] {
+            for cancel in [false, true] {
+                let start = Instant::now();
+                let mut motion = Motion::default();
+                let mut frame = |ms, value, pressed| {
+                    let now = start + Duration::from_millis(ms);
+                    motion.begin(now, true, None);
+                    let (colour, thumb) = motion.toggle(COPY, value, pressed, 16., 18.);
+                    let velocity = motion.tracks[0].sample(now).velocity;
+                    (colour, thumb, velocity, motion.finish())
+                };
+                frame(0, initial, true);
+                frame(10, !initial, false);
+                let moving = frame(58, !initial, false);
+                assert!((0.2..0.8).contains(&moving.0) && moving.3);
+                assert_eq!(frame(58, !initial, true), moving);
+                let held = frame(68, !initial, true);
+                let saved = if cancel { !initial } else { initial };
+                assert_eq!(frame(68, saved, false), held);
+                let settled = frame(600, saved, false);
+                assert_eq!(settled.0, saved as u8 as f32);
+                assert!(!settled.3);
+            }
+        }
+    }
+
+    #[test]
     fn switch_colour_is_bounded_and_reduced_motion_settles_in_one_paint() {
         let start = Instant::now();
         let mut motion = Motion::default();
         motion.begin(start, true, None);
-        motion.toggle(COPY, false, 16., 18.);
+        motion.toggle(COPY, false, false, 16., 18.);
         motion.finish();
         let mut bounced = false;
         for ms in 0..180 {
             motion.begin(start + Duration::from_millis(ms), true, None);
-            let (mix, knob) = motion.toggle(COPY, true, 16., 18.);
+            let (mix, knob) = motion.toggle(COPY, true, false, 16., 18.);
             assert!((0.0..=1.0).contains(&mix));
             assert!(knob.left >= 0.0 && knob.right <= 34.);
             bounced |= knob.left > 17.0;
@@ -897,7 +1165,7 @@ mod tests {
         assert!(bounced);
         motion.begin(start + Duration::from_millis(180), false, None);
         assert_eq!(
-            motion.toggle(COPY, true, 16., 18.),
+            motion.toggle(COPY, true, false, 16., 18.),
             (1.0, Span::new(16., 34.))
         );
         assert!(!motion.finish());
@@ -933,23 +1201,23 @@ mod tests {
         let mut motion = Motion::default();
         let now = Instant::now();
         motion.begin(now, true, None);
-        assert_eq!(motion.toggle(COPY, false, 16.0, 18.0).0, 0.0);
-        assert_eq!(motion.toggle(FRAME, true, 16.0, 18.0).0, 1.0);
+        assert_eq!(motion.toggle(COPY, false, false, 16.0, 18.0).0, 0.0);
+        assert_eq!(motion.toggle(FRAME, true, false, 16.0, 18.0).0, 1.0);
         assert!(!motion.finish());
         motion.begin(now, true, None);
-        assert_eq!(motion.toggle(FRAME, true, 16.0, 18.0).0, 1.0);
-        assert_eq!(motion.toggle(COPY, true, 16.0, 18.0).0, 0.0);
+        assert_eq!(motion.toggle(FRAME, true, false, 16.0, 18.0).0, 1.0);
+        assert_eq!(motion.toggle(COPY, true, false, 16.0, 18.0).0, 0.0);
         assert!(motion.finish());
         motion.begin(now + Duration::from_millis(55), true, None);
-        let t = motion.toggle(COPY, false, 16.0, 18.0).0;
+        let t = motion.toggle(COPY, false, false, 16.0, 18.0).0;
         assert!(t > 0.0 && t < 1.0);
         assert!(motion.finish());
         motion.begin(now + Duration::from_millis(120), true, None);
-        let returning = motion.toggle(COPY, false, 16.0, 18.0).0;
+        let returning = motion.toggle(COPY, false, false, 16.0, 18.0).0;
         assert!(returning > 0.0 && returning < t);
         assert!(motion.finish());
         motion.begin(now + MAX_SETTLE * 2, true, None);
-        assert_eq!(motion.toggle(COPY, false, 16.0, 18.0).0, 0.0);
+        assert_eq!(motion.toggle(COPY, false, false, 16.0, 18.0).0, 0.0);
         assert!(!motion.finish());
     }
 
@@ -972,7 +1240,7 @@ mod tests {
         motion.begin(now + PAGE / 2, false, Some(Appearance));
         assert_eq!(motion.page_progress(), 1.0);
         assert_eq!(motion.highlight(FRAME, true), 1.0);
-        assert_eq!(motion.toggle(FRAME, false, 16.0, 18.0).0, 0.0);
+        assert_eq!(motion.toggle(FRAME, false, false, 16.0, 18.0).0, 0.0);
         assert!(!motion.finish());
         assert!(motion.tracks.is_empty());
     }
@@ -984,6 +1252,8 @@ mod tests {
             let start = Instant::now();
             let mut fade = ThemeFade::settled(a, start);
             fade.advance(b, start, true);
+            assert_ne!(fade.visible.window_bg, a.window_bg);
+            assert_ne!(fade.visible.window_bg, b.window_bg);
             b.header_bg = a.window_bg;
             let mut at = start + THEME;
             let mut last = a.window_bg.relative_luminance();

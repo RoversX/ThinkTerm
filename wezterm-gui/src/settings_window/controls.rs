@@ -195,10 +195,19 @@ impl SettingsWindow {
             layout.widths.fill(1.0);
         }
         let spans = layout.layout(width);
-        let thumb = match spans.get(selected) {
+        // Let the thumb follow a press immediately. A release outside
+        // the original option returns it to the saved choice.
+        let preview = options
+            .iter()
+            .position(|&(_, action)| {
+                self.ui.interaction.pressed == Some(action)
+                    && self.ui.interaction.hovered == Some(action)
+            })
+            .unwrap_or(selected);
+        let thumb = match spans.get(preview) {
             Some(&target) => self.ui.motion.selection(
                 options[0].1,
-                selected,
+                preview,
                 target,
                 Span::new(spans[0].left, spans[spans.len() - 1].right),
             ),
@@ -292,7 +301,8 @@ impl SettingsWindow {
             }
             let overlap = (thumb.right.min(span.right) - thumb.left.max(span.left)).max(0.0);
             let covered = (overlap / length.max(1.0)).clamp(0.0, 1.0);
-            let hover = self.ui.motion.hover(action, hovered || pressed);
+            let hover = self.ui.motion.hover(action, hovered);
+            let hover = if pressed && hovered { 1.0 } else { hover };
             if hover > 0.0 && covered < 1.0 {
                 let tint = if pressed {
                     palette.nav_pressed_bg
@@ -391,12 +401,15 @@ impl SettingsWindow {
         use crate::ui::widgets::toggle_track_color;
         let paused = action.paused_by_e_ink(self.native_settings.motion);
         let hovered = !paused && self.ui.interaction.hovered == Some(action);
-        let pressed = !paused && self.ui.interaction.pressed == Some(action);
+        let pressed = hovered && self.ui.interaction.pressed == Some(action);
         let width = self.ui_px(SWITCH_WIDTH);
         let height = self.ui_px(SWITCH_HEIGHT);
         let inset = self.ui_px(SWITCH_KNOB_INSET);
         let knob = height - inset * 2.0;
-        let (t, thumb) = self.ui.motion.toggle(action, enabled, width - height, knob);
+        let (t, thumb) = self
+            .ui
+            .motion
+            .toggle(action, enabled, pressed, width - height, knob);
         let palette = *self.frame_palette();
         let track = mix(
             toggle_track_color(palette, false, hovered, pressed),

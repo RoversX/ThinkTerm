@@ -103,6 +103,10 @@ impl MenuState {
         self.anchor = None;
     }
 
+    pub(super) fn pointer_left_window(&mut self) {
+        self.pointer = None;
+    }
+
     pub(super) fn advance(&mut self, now: Instant) -> bool {
         self.owner.is_some() && self.scroll.advance_animation(now)
     }
@@ -149,11 +153,31 @@ impl MenuState {
         self.marker = self.highlighted(viewport).map(|index| {
             let pressed = pressed == Some(self.actions[index]);
             let y = self.row_height * index as f32 - self.scroll.offset.round();
-            let top = if pressed {
-                y
+            // Leaving the menu can take the marker several rows back to
+            // the check. Only skip travel for page jumps and hidden rows.
+            let visible = |top: f32| top < viewport.height() && top + self.row_height > 0.;
+            let animate = !pressed
+                && visible(y)
+                && self.marker.is_some_and(|old| {
+                    visible(old.top) && (self.keyboard.is_none() || old.index.abs_diff(index) <= 2)
+                });
+            let movement = if !animate {
+                motion::RowMove::Snap
+            } else if self.keyboard.is_none()
+                && self
+                    .pointer
+                    .is_none_or(|(x, y)| !crate::ui::contains(viewport, x, y))
+            {
+                motion::RowMove::Return
             } else {
-                motion.menu_row(trigger, index, y)
+                motion::RowMove::Follow
             };
+            let top = motion.menu_row(
+                trigger,
+                index,
+                motion::Span::new(y, y + self.row_height),
+                movement,
+            );
             Marker {
                 index,
                 top,
@@ -327,6 +351,7 @@ impl SettingsWindow {
     }
 
     pub(super) fn close_dropdown(&mut self) {
+        self.menu_repaint = None;
         self.ui.open_dropdown = None;
         self.ui.menu.dismiss();
         self.ui.interaction.pressed = None;
@@ -399,8 +424,7 @@ impl SettingsWindow {
         let item = action.filter(|a| {
             inside && self.ui.menu.owner == Some(owner) && self.ui.menu.actions.contains(a)
         });
-        // Keep this position until the next pointer event, even across
-        // the synthetic MouseLeave X11 sends after a wheel-button grab.
+        // A stationary pointer can change rows while the list scrolls.
         let had_pointer = self.ui.menu.pointer.is_some();
         self.ui.menu.pointer = inside.then_some((event.coords.x as f32, event.coords.y as f32));
         match event.kind {
@@ -993,6 +1017,74 @@ mod tests {
         assert!(menu.choice(Some(3)).is_none());
         menu.reset();
         assert!(menu.marker.is_none());
+    }
+
+    #[test]
+    fn pointer_exit_returns_across_visible_rows_and_can_reverse_midway() {
+        let mut menu = MenuState::new();
+        let mut motion = motion::Motion::default();
+        let start = Instant::now();
+        let viewport = rect(20., 100., 180., 224.);
+        menu.sync(SettingsDropdown::Language, &choices(7, Some(1)));
+        menu.layout(viewport, viewport.height(), 32.);
+        let mut frame = |ms, pointer| {
+            motion.begin(start + Duration::from_millis(ms), true, None);
+            menu.pointer = pointer;
+            menu.move_marker(
+                &mut motion,
+                SettingsAction::ToggleLanguageMenu,
+                viewport,
+                None,
+            );
+            (menu.marker.unwrap().top, motion.finish())
+        };
+
+        let last = Some((80., 308.));
+        assert_eq!(frame(0, None), (32., false));
+        let (top, moving) = frame(16, last);
+        assert!(moving && top > 32. && top < 64.);
+        assert_eq!(frame(300, last), (192., false));
+        let (top, moving) = frame(310, None);
+        assert!(moving && top > 160. && top < 192.);
+        let mid = frame(370, None);
+        assert!(mid.1 && mid.0 > 32. && mid.0 < top);
+        assert_eq!(frame(370, last), mid);
+        assert_eq!(frame(630, last), (192., false));
+        assert_eq!(frame(640, None), (top, true));
+        assert_eq!(frame(900, None), (32., false));
+        assert_eq!(menu.current, Some(1));
+        assert_eq!(menu.choice(menu.keyboard), None);
+    }
+
+    #[test]
+    fn page_jumps_and_offscreen_checks_do_not_sweep_the_menu() {
+        let mut menu = MenuState::new();
+        let mut motion = motion::Motion::default();
+        let viewport = rect(20., 100., 180., 128.);
+        menu.sync(SettingsDropdown::Language, &choices(12, Some(0)));
+        menu.layout(viewport, viewport.height(), 32.);
+        let now = Instant::now();
+        let mut frame = |menu: &mut MenuState| {
+            motion.begin(now, true, None);
+            menu.move_marker(
+                &mut motion,
+                SettingsAction::ToggleLanguageMenu,
+                viewport,
+                None,
+            );
+            (menu.marker.unwrap().top, motion.finish())
+        };
+
+        assert_eq!(frame(&mut menu), (0., false));
+        assert!(menu.navigate(&KeyCode::End));
+        assert_eq!(frame(&mut menu), (96., false));
+        menu.keyboard = None;
+        menu.pointer = Some((80., 114.));
+        assert_eq!(frame(&mut menu), (96., true));
+        menu.pointer_left_window();
+        assert_eq!(frame(&mut menu), (-256., false));
+        menu.pointer = Some((80., 114.));
+        assert_eq!(frame(&mut menu), (0., false));
     }
 
     #[test]

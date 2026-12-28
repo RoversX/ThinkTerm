@@ -1144,8 +1144,9 @@ pub fn rasterize_settings_backdrop(
         }
     }
 
-    // The corners cut round, their edge smoothed over a pixel; the colour
-    // premultiplied, as the atlas holds it.
+    // The image sampler interpolates RGB and coverage separately. Keep
+    // the wallpaper colour even outside the curve so the source-alpha
+    // blend does not darken the edge a second time.
     let radius = (radius as f64).clamp(0.0, w.min(h) / 2.0);
     let mut data = Vec::with_capacity(width * height * 4);
     for (index, color) in colors.iter().enumerate() {
@@ -1158,7 +1159,7 @@ pub fn rasterize_settings_backdrop(
             1.0
         };
         for channel in color {
-            data.push((channel * alpha).round().clamp(0.0, 255.0) as u8);
+            data.push(channel.round().clamp(0.0, 255.0) as u8);
         }
         data.push((alpha * 255.0).round() as u8);
     }
@@ -1214,6 +1215,30 @@ fn rasterize_svg_str(svg: &str, size: usize, degrees: f32) -> Result<Image> {
 #[cfg(test)]
 mod tests {
     use super::{material_file_icon_for_name, material_folder_icon_for_name, BrandIcon, SvgIcon};
+
+    #[test]
+    fn wallpaper_corners_filter_coverage_without_a_black_fringe() {
+        let data = Vec::from(
+            super::rasterize_settings_backdrop(175, 96, 16., super::PreviewGlass::None, false)
+                .unwrap(),
+        );
+        let pixel = |x: usize, y: usize| {
+            let offset: usize = (y * 175 + x) * 4;
+            &data[offset..offset + 4]
+        };
+        assert_eq!(pixel(0, 0)[3], 0);
+        assert_eq!(pixel(16, 0)[3], 255);
+        let mut partial = 0;
+        for y in 0..16 {
+            for x in 0..16 {
+                let rgba = pixel(x, y);
+                assert_eq!(rgba[3], pixel(174 - x, 95 - y)[3]);
+                assert!(rgba[2] > 180);
+                partial += usize::from((1..255).contains(&rgba[3]));
+            }
+        }
+        assert!(partial >= 16);
+    }
 
     #[test]
     fn svg_icons_rasterize() {
