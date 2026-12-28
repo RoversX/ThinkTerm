@@ -575,6 +575,7 @@ EXTRA = {
     "files.folder": ["Folder", "文件夹", "フォルダ", "Dossier", "Ordner"],
     "files.up": ["Enclosing Folder", "上一级文件夹", "上の階層へ", "Dossier parent", "Übergeordneter Ordner"],
     "files.terminal": ["Terminal’s Folder", "终端所在的文件夹", "ターミナルのフォルダ", "Dossier du terminal", "Ordner des Terminals"],
+    "files.no_terminal": ["Can’t find the terminal’s folder. If the host is running an older version of ThinkTerm, update it.", "无法获取终端所在的文件夹。如果电脑上的 ThinkTerm 是旧版，请先更新。", "ターミナルのフォルダを取得できません。ホストの ThinkTerm が古い場合は更新してください。", "Dossier du terminal introuvable. Si la version de ThinkTerm sur l’hôte est ancienne, mettez-la à jour.", "Der Ordner des Terminals ist nicht verfügbar. Aktualisiere ThinkTerm, falls auf dem Host eine ältere Version läuft."],
     "files.home": ["Home Folder", "主目录", "ホームフォルダ", "Dossier de départ", "Benutzerordner"],
     "files.empty": ["This folder is empty", "这个文件夹是空的", "このフォルダは空です", "Ce dossier est vide", "Dieser Ordner ist leer"],
     "files.cut": ["Only %d of the items in this folder are shown", "这个文件夹里只显示了其中 %d 项", "このフォルダの項目のうち %d 件だけを表示しています", "Seuls %d des éléments de ce dossier sont affichés", "Es werden nur %d der Objekte in diesem Ordner angezeigt"],

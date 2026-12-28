@@ -960,7 +960,7 @@ impl Core {
     /// `list` (`ssh::files::Folder`); with `file` (`ChatView`'s) and, for a
     /// picture, `saved`, where its own file is on this device; with `saved`
     /// alone; with `here` and `size`, how much of a file is here, more of it
-    /// on its way; or with `error`: `missing`, `denied`, `off` (the host has
+    /// on its way; or with `error`: `missing`, `denied`, `no_terminal`, `off` (the host has
     /// no SFTP), `lost` (its connection), `full` (this device), `failed`.
     /// The page only looks: nothing on the host is changed.
     pub fn files_open(&self, request: u32) {
@@ -968,7 +968,7 @@ impl Core {
     }
 
     /// What is in the folder `path` of the host's; "~" is the login's home,
-    /// and none the terminal's folder.
+    /// and "" asks the mux for the focused terminal's folder, without falling back to home.
     pub fn files_list(&self, request: u32, path: String) {
         let _ = self.tx.send(core::Cmd::FilesList { request, path });
     }

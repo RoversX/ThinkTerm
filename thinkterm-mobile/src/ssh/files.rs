@@ -64,6 +64,8 @@ pub(crate) const HOME: &str = "~";
 pub(crate) enum Ask {
     /// What is in the first of `folders` the host will list.
     List { request: u32, folders: Vec<String> },
+    /// Only the folder returned by the mux for this tap.
+    Terminal { request: u32, folder: tokio::sync::oneshot::Receiver<Option<String>> },
     /// What is in the file at `path`. A picture's own file goes into `into`,
     /// a folder the app made for it on this device.
     Read { request: u32, path: String, into: String },
@@ -76,7 +78,8 @@ pub(crate) enum Ask {
 impl Ask {
     pub(crate) fn request(&self) -> u32 {
         match self {
-            Self::List { request, .. } | Self::Read { request, .. } | Self::Download { request, .. } => *request,
+            Self::List { request, .. } | Self::Terminal { request, .. }
+            | Self::Read { request, .. } | Self::Download { request, .. } => *request,
             Self::Cancel(request) => *request,
         }
     }
@@ -98,7 +101,7 @@ enum What {
     /// nobody knows how much (0).
     Coming { here: u64, size: u64 },
     /// Why there is no answer, in a word the apps have a sentence for:
-    /// `missing`, `denied`, `off` (the host has no SFTP), `lost` (its
+    /// `missing`, `denied`, `no_terminal`, `off` (the host has no SFTP), `lost` (its
     /// connection), `full` (this device), `failed`.
     Failed(&'static str),
 }
@@ -244,6 +247,17 @@ async fn answered(
     tell: &dyn Fn(What),
     opening: &Mutex<()>,
 ) -> Result<What> {
+    // Do not open an SFTP channel until the mux confirms a directory.
+    let ask = match ask {
+        Ask::Terminal { request, folder } => {
+            let path = bounded("asking for the terminal folder", folder).await.map_err(|_| Lost)?;
+            let Some(path) = path.and_then(over_sftp) else {
+                return Ok(What::Failed("no_terminal"));
+            };
+            Ask::List { request, folders: vec![path] }
+        }
+        other => other,
+    };
     let one = kept.take();
     let one = one.and_then(|mut one| (side.still_on(Some(&one.on)) && one.files.still_idle()).then_some(one));
     let (session, ready) = match one {
@@ -259,7 +273,7 @@ async fn answered(
             Ask::List { folders, .. } => list(side, &session, &mut files, folders).await,
             Ask::Read { path, into, .. } => read(side, &session, &mut files, path, into, tell).await,
             Ask::Download { path, into, .. } => download(&mut files, path, into, tell).await,
-            Ask::Cancel(_) => unreachable!("not one to answer"),
+            Ask::Terminal { .. } | Ask::Cancel(_) => unreachable!("not an SFTP operation"),
         };
         if files.idle() && what.as_ref().err().is_none_or(|err| err.is::<Refusal>()) {
             let until = Instant::now() + KEPT_FOR;
@@ -354,6 +368,16 @@ async fn list(side: &Side, session: &Session, files: &mut Files, folders: &[Stri
         }
     }
     Err(refused.into())
+}
+
+/// Only absolute paths on this host. `C:/src` is `/C:/src` to SFTP.
+fn over_sftp(path: String) -> Option<String> {
+    match path.as_bytes() {
+        [b'/', b'/', ..] => None,
+        [b'/', ..] => Some(path),
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => Some(format!("/{path}")),
+        _ => None,
+    }
 }
 
 /// `path` as a listing has it: no slash at its end but for a root's own, or
@@ -785,18 +809,7 @@ impl Page {
             self.shown = None;
         }
         self.terminal = terminal.clone();
-        self.shown.clone().into_iter().chain(Self::terminals(terminal)).collect()
-    }
-
-    /// The terminal's folder, `terminal`, to list; the login's home where
-    /// there is none, or none on this host.
-    pub(crate) fn terminals(terminal: Option<String>) -> Vec<String> {
-        // `C:/src` is `/C:/src` to an SFTP server.
-        let over_sftp = |path: String| match path.starts_with('/') {
-            true => path,
-            false => format!("/{path}"),
-        };
-        terminal.map(over_sftp).into_iter().chain([HOME.to_string()]).collect()
+        self.shown.clone().into_iter().chain(terminal.and_then(over_sftp)).chain([HOME.to_string()]).collect()
     }
 
     /// `request` went out on `dial`.
@@ -1033,6 +1046,15 @@ mod tests {
     }
 
     #[test]
+    fn terminal_paths_are_absolute_and_local_to_the_host() {
+        for path in ["", "~", "relative", "C:src", "//server/share", r"\\server\share"] {
+            assert_eq!(over_sftp(path.into()), None);
+        }
+        assert_eq!(over_sftp("C:/".into()).as_deref(), Some("/C:/"));
+        assert_eq!(over_sftp("/a %23".into()).as_deref(), Some("/a %23"));
+    }
+
+    #[test]
     fn the_page_opens_where_it_was_unless_the_terminal_has_moved() {
         let mut page = Page::default();
         let at = |path: &str| Some(path.to_string());
@@ -1051,7 +1073,7 @@ mod tests {
         listed(&mut page, 2, "/src/deep");
         assert_eq!(page.opens(at("/other")), ["/other", "~"]);
         assert_eq!(page.opens(None), ["~"]);
-        assert_eq!(Page::terminals(at("C:/Users/me")), ["/C:/Users/me", "~"]);
+        assert_eq!(page.opens(at("C:/Users/me")), ["/C:/Users/me", "~"]);
 
         // An answer is taken once, and only while it is waited for.
         page.asked(3, 1);
@@ -1344,6 +1366,21 @@ mod host_tests {
         let into = here.path().to_str().unwrap().to_string();
         let read = |request, name: &str| Ask::Read { request, path: path(name), into: into.clone() };
         meet(Offers::Server(home.clone()), async |mut phone: Phone| {
+            // An explicit terminal lookup never falls through to Home,
+            // even when the host has an older mux or the folder is gone.
+            let terminal = |request, directory| {
+                let (send, folder) = tokio::sync::oneshot::channel();
+                send.send(directory).unwrap();
+                Ask::Terminal { request, folder }
+            };
+            phone.ask(terminal(20, None));
+            assert_eq!(phone.end(20).await["error"], "no_terminal");
+            assert_eq!(phone.asked.load(Ordering::SeqCst), 0);
+            phone.ask(terminal(21, Some(path("gone"))));
+            assert_eq!(phone.end(21).await["error"], "missing");
+            phone.ask(terminal(22, Some(path("src"))));
+            assert_eq!(phone.end(22).await["list"]["path"], path("src"));
+
             // The first folder that is there; then the login's home.
             phone.list(1, &["/not/there", &path("src")]);
             assert_eq!(phone.end(1).await["list"]["path"], path("src"));

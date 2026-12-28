@@ -1659,6 +1659,42 @@ fn require_registered_frontend_access(
     }
 }
 
+/// Files uses the SSH login on this machine. A mirrored pane, a container
+/// or a WSL distribution may use the same path for a different directory.
+fn pane_working_directory(server_id: &str, pane_id: PaneId) -> Option<String> {
+    let mux = Mux::try_get()?;
+    if server_id.is_empty() || server_id != mux.runtime_server_id() {
+        return None;
+    }
+    let pane = mux.get_pane(pane_id)?;
+    let local = pane.downcast_ref::<mux::localpane::LocalPane>()?;
+    let domain = mux.get_domain(pane.domain_id())?;
+    if !domain
+        .downcast_ref::<mux::domain::LocalDomain>()?
+        .is_plain_local()
+    {
+        return None;
+    }
+    let path = local.process_working_dir(CachePolicy::FetchImmediate)?;
+    if !path.is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        // SFTP uses drive paths. Never turn a share into a local path.
+        let Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_)) {
+            return None;
+        }
+        Some(path.to_str()?.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    Some(path.to_str()?.to_owned())
+}
+
 /// Mutations which can be reached through tab/menu chrome must still obey B's
 /// global owner, but checking them must not itself claim A's layout lease.
 fn requires_existing_frontend_access(pdu: &Pdu) -> bool {
@@ -3499,6 +3535,18 @@ impl SessionHandler {
                 .detach();
             }
 
+            Pdu::GetPaneWorkingDirectory(GetPaneWorkingDirectory { server_id, pane_id }) => {
+                // Domain and process inspection can block, especially on Windows.
+                smol::spawn(async move {
+                    let directory =
+                        smol::unblock(move || pane_working_directory(&server_id, pane_id)).await;
+                    send_response(Ok(Pdu::GetPaneWorkingDirectoryResponse(
+                        GetPaneWorkingDirectoryResponse { pane_id, directory },
+                    )));
+                })
+                .detach();
+            }
+
             // Web and share peers never get here: their lists of what they
             // may send leave it out, as seeing a terminal is not reading
             // the machine's files.
@@ -4157,6 +4205,7 @@ impl SessionHandler {
             Pdu::Pong(_) => {}
             Pdu::AgentStatusChanged { .. }
             | Pdu::GetPaneRunStateResponse { .. }
+            | Pdu::GetPaneWorkingDirectoryResponse { .. }
             | Pdu::PaneExited { .. }
             | Pdu::PaneAdded { .. }
             | Pdu::GetWorkspaceNamesResponse { .. }
@@ -5002,6 +5051,16 @@ mod tests {
     #[test]
     fn project_repos_are_not_for_a_browser_or_a_share_viewer() {
         let ask = Pdu::GetProjectRepos(codec::GetProjectRepos {});
+        assert!(!super::web_peer_may_send(&ask));
+        assert!(!super::share_peer_may_send(&ask));
+    }
+
+    #[test]
+    fn process_directories_are_private_to_the_account() {
+        let ask = Pdu::GetPaneWorkingDirectory(codec::GetPaneWorkingDirectory {
+            server_id: "server".into(),
+            pane_id: 1,
+        });
         assert!(!super::web_peer_may_send(&ask));
         assert!(!super::share_peer_may_send(&ask));
     }

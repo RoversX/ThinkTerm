@@ -54,6 +54,11 @@ your device and sends it nowhere else. The page cannot change, rename or
 delete what is already on the computer. The app's log says why a request
 failed, but not which folder or file it was for.
 
+When you tap Terminal’s Folder, the app asks the connected computer for
+the working directory of the foreground process in the selected pane.
+The path travels over the existing terminal connection. The app then
+lists that folder over SFTP.
+
 Text stays in the app's memory. To show a picture, or to share or save a
 file, the app makes a copy in its own temporary storage, where other apps
 cannot look. It removes the copy when you close the file. A copy that you

@@ -92,7 +92,7 @@ struct FilesSaid: Decodable {
 /// The word for why a folder or a file could not be had, or a picture not
 /// kept, as a sentence; `otherwise` where it has none of its own.
 private func whyNot(_ word: String, _ otherwise: String) -> String {
-    tr(["missing", "denied", "off", "full", "no_photos"].contains(word) ? "files." + word : otherwise)
+    tr(["missing", "denied", "off", "full", "no_photos", "no_terminal"].contains(word) ? "files." + word : otherwise)
 }
 
 /// `name` to look at, without what is in it unseen: a mark that turns the

@@ -186,7 +186,7 @@ class FilesSaid(
 /// The core's word for why a folder or a file could not be had, as a
 /// sentence; `otherwise` where it has none of its own.
 private fun whyNot(word: String, otherwise: String): String = when (word) {
-    "missing", "denied", "off", "full" -> tr("files.$word")
+    "missing", "denied", "off", "full", "no_terminal" -> tr("files.$word")
     else -> tr(otherwise)
 }
 

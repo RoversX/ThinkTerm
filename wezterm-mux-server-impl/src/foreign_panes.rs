@@ -70,6 +70,7 @@ fn subject(pdu: &Pdu) -> Vec<(Subject, Use)> {
         Pdu::GetLines(req) => vec![(Pane(req.pane_id), Read)],
         Pdu::SearchScrollbackRequest(req) => vec![(Pane(req.pane_id), Read)],
         Pdu::GetPaneRunState(req) => vec![(Pane(req.pane_id), Read)],
+        Pdu::GetPaneWorkingDirectory(req) => vec![(Pane(req.pane_id), Read)],
         Pdu::GetPaneDirection(req) => vec![(Pane(req.pane_id), Read)],
         Pdu::GetKittyImage(req) => vec![(Pane(req.pane_id), Read)],
         Pdu::GetKittyFrameSelections(req) => vec![(Pane(req.pane_id), Read)],

@@ -2024,7 +2024,7 @@ impl LocalPane {
     /// The directory the shell reported, or the one divined from the
     /// foreground process when it reported none.
     fn working_dir_or_divined(&self, reported: Option<Url>, policy: CachePolicy) -> Option<Url> {
-        reported.or_else(|| self.divine_current_working_dir(policy))
+        reported.or_else(|| Url::from_directory_path(self.process_working_dir(policy)?).ok())
     }
 
     /// Give the terminal a size the pty already has. Called with the
@@ -2079,19 +2079,17 @@ impl LocalPane {
         (*leader).clone().unwrap()
     }
 
-    fn divine_current_working_dir(&self, policy: CachePolicy) -> Option<Url> {
+    /// The foreground process's directory, independent of what was last
+    /// printed via OSC 7 (which may describe another machine).
+    pub fn process_working_dir(&self, policy: CachePolicy) -> Option<std::path::PathBuf> {
         #[cfg(unix)]
         {
-            let leader = self.get_leader(policy);
-            if let Some(path) = &leader.current_working_dir {
-                return Url::from_directory_path(path).ok();
-            }
-            return None;
+            return self.get_leader(policy).current_working_dir;
         }
 
         #[cfg(windows)]
         if let Some(fg) = self.divine_foreground_process(policy) {
-            return Url::from_directory_path(fg.cwd).ok();
+            return Some(fg.cwd);
         }
 
         #[allow(unreachable_code)]

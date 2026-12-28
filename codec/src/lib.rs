@@ -1092,6 +1092,8 @@ pdu! {
     // (157). An older server must not execute a request without checking its id.
     SpawnBackgroundPaneInStack: 158,
     CheckScriptRelay: 159,
+    GetPaneWorkingDirectory: 160,
+    GetPaneWorkingDirectoryResponse: 161,
 }
 
 /// An optional, side-effect-free check made by `thinkterm run`. A
@@ -1100,6 +1102,30 @@ pdu! {
 /// Older peers reject the unknown request without executing anything.
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct CheckScriptRelay {}
+
+/// An optional, fresh lookup on the machine serving the pane. Older
+/// servers reject this request without affecting the terminal session.
+#[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
+pub struct GetPaneWorkingDirectory {
+    pub server_id: String,
+    pub pane_id: PaneId,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+pub struct GetPaneWorkingDirectoryResponse {
+    pub pane_id: PaneId,
+    /// Absolute, with forward slashes on Windows. None if the foreground
+    /// process cannot be located on this server's filesystem.
+    pub directory: Option<String>,
+}
+
+impl std::fmt::Debug for GetPaneWorkingDirectoryResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetPaneWorkingDirectoryResponse")
+            .field("pane_id", &self.pane_id)
+            .finish_non_exhaustive()
+    }
+}
 
 /// A folder to open and a program to run, as `thinkterm start` names them,
 /// handed to the window already running so that it opens them in its

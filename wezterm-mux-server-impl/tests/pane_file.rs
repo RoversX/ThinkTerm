@@ -83,6 +83,36 @@ async fn scenario(dir: std::path::PathBuf) -> Result<()> {
         .context("the Thread opened with a shell")?
         .pane_id();
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // The terminal still reports Home. The shell changed directories
+        // without another OSC 7 or a render poll from the client.
+        let work = dir.join("new folder %23");
+        std::fs::create_dir(&work)?;
+        mux.get_pane(terminal).unwrap().writer().write_all(
+            b"printf '\\033]7;file://%s\\007' \"$HOME\"; cd \"$HOME/new folder %23\" && : > ready\n",
+        )?;
+        while !work.join("ready").exists() {
+            smol::Timer::after(Duration::from_millis(10)).await;
+        }
+        for (server_id, expected) in [
+            (mux.runtime_server_id(), work.to_str()),
+            ("previous-server", None),
+        ] {
+            let reply = client
+                .call(Pdu::GetPaneWorkingDirectory(codec::GetPaneWorkingDirectory {
+                    server_id: server_id.into(),
+                    pane_id: terminal,
+                }))
+                .await?;
+            let Pdu::GetPaneWorkingDirectoryResponse(reply) = reply else {
+                bail!("the terminal folder lookup failed");
+            };
+            assert_eq!(reply.pane_id, terminal);
+            assert_eq!(reply.directory.as_deref(), expected);
+        }
+    }
+
     // Bigger than a slice: two of them, from the same file.
     let picture = dir.join("preview.png");
     let bytes: Vec<u8> = (0..MAX_SLICE as usize + 1000)

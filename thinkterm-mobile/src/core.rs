@@ -2730,12 +2730,11 @@ impl State {
                 let folders = self.files.opens(self.terminals_folder());
                 self.ask_files(Ask::List { request, folders });
             }
+            Cmd::FilesList { request, path } if path.is_empty() => {
+                self.ask_terminal_folder(request, self.app.as_ref().map(|app| app.focused_pane()));
+            }
             Cmd::FilesList { request, path } => {
-                let folders = match path.is_empty() {
-                    true => Page::terminals(self.terminals_folder()),
-                    false => vec![path],
-                };
-                self.ask_files(Ask::List { request, folders });
+                self.ask_files(Ask::List { request, folders: vec![path] });
             }
             Cmd::Files(ask) => self.ask_files(ask),
             Cmd::CheckConnection => {
@@ -3236,6 +3235,36 @@ impl State {
 
     fn terminals_folder(&self) -> Option<String> {
         self.app.as_ref().and_then(|app| app.focused_folder())
+    }
+
+    // Queue both parts on the same dial. A cancelled Files request or a
+    // redial drops the receiver, so a late reply cannot start a new listing.
+    fn ask_terminal_folder(&mut self, request: u32, pane: Option<usize>) {
+        use codec::{GetPaneWorkingDirectory, Pdu};
+        use thinkterm_session::host::PduLink;
+
+        let Some(link) = self.link.as_ref().filter(|link| link.is_open()) else {
+            return self.say_of_files(Said::lost(request));
+        };
+        let (mut send, folder) = tokio::sync::oneshot::channel();
+        if let (Some(pane_id), Some(server_id)) = (pane, link.lease().server_id.clone()) {
+            let reply = link.request(Pdu::GetPaneWorkingDirectory(GetPaneWorkingDirectory { server_id, pane_id }));
+            let _ = self.pool.spawner().spawn_local(async move {
+                let answer = tokio::select! {
+                    _ = send.closed() => return,
+                    answer = reply => answer,
+                };
+                let path = match answer {
+                    Ok(Pdu::GetPaneWorkingDirectoryResponse(r)) if r.pane_id == pane_id => r.directory,
+                    Ok(_) => None, // Includes an older mux rejecting the request.
+                    Err(_) => return,
+                };
+                let _ = send.send(path);
+            });
+        } else {
+            let _ = send.send(None);
+        }
+        self.ask_files(Ask::Terminal { request, folder });
     }
 
     /// Asks the host for the files page; with no connection to ask on, it is
@@ -8158,6 +8187,41 @@ mod tests {
         state.handle(Cmd::UploadFor(id));
         state.handle(Cmd::Upload { draft: false, id, name: "notes.txt".into(), path: "/nonexistent/notes.txt".into() });
         assert!(matches!(wire.try_recv(), Ok(crate::ssh::Out::Upload { id: sent, .. }) if sent == id));
+    }
+
+    #[test]
+    fn the_terminal_folder_comes_from_the_pane_and_connection_asked() {
+        use crate::ssh::Out;
+        let mut state = state();
+        let mut wire = chat_link(&mut state);
+        let link = state.link.clone().unwrap();
+        let reply = |pane_id| Pdu::GetPaneWorkingDirectoryResponse(codec::GetPaneWorkingDirectoryResponse {
+            pane_id, directory: Some("/work".into()),
+        });
+        for (n, answer, expected) in [
+            (1, reply(7), Some("/work")),
+            (2, reply(8), None),
+            (3, Pdu::ErrorResponse(codec::ErrorResponse { reason: "invalid PDU".into() }), None),
+        ] {
+            state.ask_terminal_folder(n, Some(7));
+            let (serial, asked) = asked_on(&mut wire);
+            assert!(matches!(asked, Pdu::GetPaneWorkingDirectory(r) if r.pane_id == 7 && r.server_id == "server-a"));
+            let Ok(Out::Files(Ask::Terminal { request, mut folder })) = wire.try_recv() else { panic!() };
+            assert_eq!(request, n);
+            told(&link, serial, answer);
+            state.pool.run_until_stalled();
+            assert_eq!(folder.try_recv().unwrap().as_deref(), expected);
+        }
+        state.ask_terminal_folder(4, Some(7));
+        let (serial, _) = asked_on(&mut wire);
+        let Ok(Out::Files(Ask::Terminal { folder, .. })) = wire.try_recv() else { panic!() };
+        // The old reply is in the core's queue when a new dial takes over.
+        told(&link, serial, reply(7));
+        drop(folder);
+        let (_, mut next) = crate::link::test_dial(&link);
+        link.opened(None);
+        state.pool.run_until_stalled();
+        assert!(next.try_recv().is_err());
     }
 
     /// Every ask of the files page is answered: by the host, or with its
