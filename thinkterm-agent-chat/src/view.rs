@@ -1140,6 +1140,17 @@ impl Chat {
                         out.retry_only = true;
                         return;
                     }
+                    if self.agent == "claude" && id.starts_with("outgoing-") {
+                        // A command may already have left the bounded session
+                        // cache. Only show its error in a known owning session.
+                        let Some(out) = self.outgoing.iter_mut().find(|out| &out.id == id) else {
+                            return;
+                        };
+                        if out.said_in.as_ref().is_some_and(|(key, _)| Some(key) != self.session_key.as_ref()) {
+                            out.retry_only = true;
+                            return;
+                        }
+                    }
                 }
                 // What was refused may be the older history asked for, the
                 // reload sent, or what was just said: then marked as not
@@ -4623,6 +4634,40 @@ mod tests {
         assert!(chat.resend(&command).is_none());
         assert_eq!(chat.resend(&refused), Some(("private".into(), vec![file])));
         assert_eq!(chat.resend(&held), Some(("offline".into(), vec![])));
+    }
+
+    #[test]
+    fn claude_command_refusals_belong_only_to_their_session() {
+        let mut chat = Chat::new(1, "claude");
+        let mut commands = Vec::new();
+        let mut prompt = None;
+        for n in 0..=CLAUDE_SESSIONS_KEPT + 1 {
+            chat.apply(Ev::ClaudeState {
+                binding: format!("claude:{n}:"), session_key: format!("claude:{n}"),
+            });
+            chat.apply(Ev::Hello { protocol: 3, agent: "claude".into(), title: None, guessed: false });
+            chat.apply(Ev::History { items: vec![], more: false, reset: true });
+            commands.push(chat.sending("/review private", &[]).unwrap());
+            if n == 0 {
+                prompt = chat.sending("a regular prompt", &[]);
+            }
+        }
+        let refuse = |id: &String| Ev::Refused {
+            item_id: Some(id.clone()), message: "private command details".into(),
+        };
+        chat.apply(refuse(&commands[1])); // Still parked.
+        assert!(chat.view().notice.is_none());
+        chat.apply(refuse(&commands[0])); // Older than the retained sessions.
+        assert!(chat.view().notice.is_none());
+        // The prompt remains retryable, but its refusal belongs elsewhere.
+        let prompt = prompt.unwrap();
+        chat.apply(refuse(&prompt));
+        assert!(chat.view().notice.is_none());
+        assert!(chat.resend(&prompt).is_some());
+        let current = commands.last().unwrap();
+        chat.apply(refuse(current));
+        assert!(chat.view().notice.unwrap().text.contains("private command details"));
+        assert!(chat.resend(current).is_some());
     }
 
     #[test]

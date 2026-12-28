@@ -1936,8 +1936,8 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     @Published private(set) var chatThumbs: [String: UIImage] = [:] { didSet { chatFeed.thumbs = chatThumbs } }
     private var chatFilesTimer: Timer?
     /// The editor and any pending receipt refer to the same draft through
-    /// discovery. Another conversation gets its own object; with Claude the
-    /// draft stays in the field whichever session is on show.
+    /// discovery. Claude can carry a draft into an empty session, but two
+    /// sessions with their own drafts must never merge text or attachments.
     final class ChatDraft: ObservableObject {
         @Published var text = ""
         @Published var maybeSent: String?
@@ -1959,8 +1959,13 @@ final class TerminalModel: ObservableObject, @unchecked Sendable {
     private func updateDraft(_ previous: ChatState?, _ next: ChatState) {
         guard previous?.binding != next.binding || previous?.session_key != next.session_key else { return }
         let key = draftKey(next)
+        let switching = previous?.session_key != nil && previous?.session_key != next.session_key
+        let saved = chatDrafts[key]
+        let occupied = saved?.text.isEmpty == false || saved?.maybeSent != nil
+            || fileDraftKey(next).flatMap { draftFiles[$0] }?.isEmpty == false
         let stays = next.binding?.isEmpty == false
-            && (chatWith?.agent == "claude" || chatWith?.agent == "codex" && previous?.binding == nil)
+            && (chatWith?.agent == "claude" && !(switching && occupied)
+                || chatWith?.agent == "codex" && previous?.binding == nil)
         if stays {
             chatDrafts.removeValue(forKey: draftKey(previous))
             if let saved = chatDrafts.updateValue(chatDraft, forKey: key), saved !== chatDraft {
