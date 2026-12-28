@@ -134,6 +134,7 @@ settings-window-opacity-reset = デフォルトに戻す
 settings-window-opacity-windows = Windows では試験機能です。アクリル効果には再起動が必要な場合があります。
 settings-window-opacity-linux = 100% で不透明になります。サイドバーとタブはやや濃く表示されます。サイドバーとターミナルの濃さはライトとダークで別々に保存されます。背景のぼかしはデスクトップ環境で設定します。
 settings-window-opacity-no-compositor = コンポジット対応のウィンドウマネージャが必要ですが、動いていません。
+settings-main-window-liquid-glass = メインウィンドウの Liquid Glass
 settings-mac-glass = ガラス効果
 settings-mac-glass-description = ウインドウが透けているとき、背後に何を表示するか。
 settings-mac-glass-blur = ぼかし

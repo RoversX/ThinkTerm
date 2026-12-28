@@ -137,6 +137,7 @@ settings-window-opacity-reset = Reset to Default
 settings-window-opacity-windows = Experimental on Windows. Acrylic may need a restart.
 settings-window-opacity-linux = 100% is opaque. The sidebar and tabs stay more solid. Light and dark modes remember separate sidebar and terminal shades. Your desktop controls background blur.
 settings-window-opacity-no-compositor = Needs a compositing window manager, and none is running.
+settings-main-window-liquid-glass = Liquid Glass in the main window
 settings-mac-glass = Glass effect
 settings-mac-glass-description = What a see-through window shows behind it.
 settings-mac-glass-blur = Blur

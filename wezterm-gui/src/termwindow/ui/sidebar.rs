@@ -4544,8 +4544,10 @@ impl crate::TermWindow {
                 radius,
             )?;
             fill
-        } else if self.glass_high_contrast() {
-            self.paint_active_surface_shadow(layers, layer_num, rect, radius)?;
+        } else if !self.main_window_glass || self.glass_high_contrast() {
+            if self.main_window_glass {
+                self.paint_active_surface_shadow(layers, layer_num, rect, radius)?;
+            }
             self.fill_rounded_rectangle_with_border(
                 layers,
                 layer_num,
@@ -5142,7 +5144,11 @@ impl crate::TermWindow {
         // Filled as the selected row's glass is; `over` mixes in linear light.
         let ground = self.sidebar_surface(chrome.workspace_sidebar_bg);
         let surface = crate::termwindow::render::paint::drag_ghost_surface(
-            GlassEdge::over(ground).fill(chrome.sidebar_row_active_bg, ground, true),
+            if self.main_window_glass {
+                GlassEdge::over(ground).fill(chrome.sidebar_row_active_bg, ground, true)
+            } else {
+                chrome.sidebar_row_active_bg
+            },
             ground,
         );
 
@@ -5455,7 +5461,7 @@ impl crate::TermWindow {
 
     /// A folder's chevron by its add button: faded in as far as the pointer
     /// has brought it, turned as far as the folder has opened.
-    fn paint_folder_chevron(
+    pub(super) fn paint_folder_chevron(
         &self,
         layers: &mut TripleLayerQuadAllocator,
         (x, y, size): (usize, usize, usize),

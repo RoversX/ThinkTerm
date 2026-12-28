@@ -585,6 +585,12 @@ impl Default for NativeWindowTabs {
 #[serde(transparent)]
 pub(crate) struct OnByDefault(pub(crate) bool);
 
+impl OnByDefault {
+    fn is_on(&self) -> bool {
+        self.0
+    }
+}
+
 impl Default for OnByDefault {
     fn default() -> Self {
         Self(true)
@@ -634,6 +640,12 @@ pub(crate) struct NativeAppearanceSettings {
     /// `window_background_opacity`. `None` follows the configuration.
     #[serde(deserialize_with = "window_opacity_or_default")]
     pub(crate) window_opacity: Option<u8>,
+    /// The main window's control surfaces, independent of the backdrop.
+    #[serde(
+        skip_serializing_if = "OnByDefault::is_on",
+        deserialize_with = "switch_or_default"
+    )]
+    pub(crate) main_window_liquid_glass: OnByDefault,
     /// On macOS, what a see-through window shows behind it.
     #[serde(deserialize_with = "choice_or_default")]
     pub(crate) mac_glass: NativeMacGlass,
@@ -1414,11 +1426,6 @@ pub(crate) fn wheel_lines() -> u8 {
         .terminal
         .wheel_lines
         .clamp(*WHEEL_LINES_RANGE.start(), *WHEEL_LINES_RANGE.end())
-}
-
-/// Read every frame, through the shared handle.
-pub(crate) fn split_animation() -> bool {
-    load_shared().terminal.split_animation
 }
 
 /// Read whenever a selection is let go of, through the shared handle.
@@ -2542,6 +2549,73 @@ pub(crate) use thinkterm_tab_icons::{
     TabIconCard as NativeTabIconCard, TabIconSettings as NativeTabIconSettings,
 };
 
+// Isolate malformed switches without logging user-supplied values.
+fn switch_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_boolean() || raw.is_object() {
+        Ok(serde_json::from_value(raw).unwrap_or_default())
+    } else {
+        Ok(T::default())
+    }
+}
+
+fn motion_enabled_or_default<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(switch_or_default::<_, OnByDefault>(deserializer)?.0)
+}
+
+/// Runtime motion preferences are copied once per paint alongside the
+/// existing split preference. They never need a font or config reload.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct MotionPreferences {
+    #[serde(deserialize_with = "motion_enabled_or_default")]
+    pub tabs: bool,
+    #[serde(deserialize_with = "motion_enabled_or_default")]
+    pub tools: bool,
+    #[serde(deserialize_with = "motion_enabled_or_default")]
+    pub sidebars: bool,
+    #[serde(deserialize_with = "motion_enabled_or_default")]
+    pub folders: bool,
+    #[serde(deserialize_with = "motion_enabled_or_default")]
+    pub file_hover: bool,
+    #[serde(deserialize_with = "motion_enabled_or_default")]
+    pub context_menu: bool,
+}
+
+impl Default for MotionPreferences {
+    fn default() -> Self {
+        Self {
+            tabs: true,
+            tools: true,
+            sidebars: true,
+            folders: true,
+            file_hover: true,
+            context_menu: true,
+        }
+    }
+}
+
+impl MotionPreferences {
+    pub(crate) const OFF: Self = Self {
+        tabs: false,
+        tools: false,
+        sidebars: false,
+        folders: false,
+        file_hover: false,
+        context_menu: false,
+    };
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Settings › Accessibility.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -2571,6 +2645,11 @@ pub(crate) struct ThinkTermNativeSettings {
     pub(crate) sharing: NativeSharingSettings,
     pub(crate) agents: NativeAgentsSettings,
     pub(crate) accessibility: NativeAccessibilitySettings,
+    #[serde(
+        skip_serializing_if = "MotionPreferences::is_default",
+        deserialize_with = "switch_or_default"
+    )]
+    pub(crate) motion: MotionPreferences,
 }
 
 impl Default for ThinkTermNativeSettings {
@@ -2593,11 +2672,19 @@ impl Default for ThinkTermNativeSettings {
             sharing: NativeSharingSettings::default(),
             agents: NativeAgentsSettings::default(),
             accessibility: NativeAccessibilitySettings::default(),
+            motion: MotionPreferences::default(),
         }
     }
 }
 
 impl ThinkTermNativeSettings {
+    pub(crate) fn main_window_motion(&self, allowed: bool) -> (MotionPreferences, bool) {
+        if !allowed {
+            return (MotionPreferences::OFF, false);
+        }
+        (self.motion, self.terminal.split_animation)
+    }
+
     fn for_new_install() -> Self {
         let mut settings = Self::default();
         settings.workspaces.local_sessions_via_mux = true;
@@ -3738,7 +3825,7 @@ pub(crate) fn save_workspace_sidebar_hidden_statuses(hidden: Vec<String>) -> any
 
 pub(crate) fn force_fallback_context_menu() -> bool {
     std::env::var_os("THINKTERM_FORCE_FALLBACK_CONTEXT_MENU").is_some()
-        || load().developer.force_fallback_context_menu
+        || load_shared().developer.force_fallback_context_menu
 }
 
 pub(crate) fn save_right_sidebar_width(width: usize) -> anyhow::Result<()> {
@@ -4461,6 +4548,54 @@ mod tests {
         assert_eq!(kde_blur(&settings, true), (Some(1.0f64.to_dynamic()), None));
         settings.appearance.window_opacity = None;
         assert_eq!(kde_blur(&settings, true), (None, None));
+    }
+
+    #[test]
+    fn malformed_motion_and_glass_values_do_not_reset_other_preferences() {
+        for (motion, tools) in [
+            (
+                r#"{"tabs":"off","tools":false,"sidebars":null,"folders":42}"#,
+                false,
+            ),
+            ("null", true),
+            ("1", true),
+            ("[false]", true),
+        ] {
+            let json = format!(
+                r#"{{"appearance":{{"main_window_liquid_glass":null,"window_opacity":82}},"motion":{motion}}}"#
+            );
+            let prefs: ThinkTermNativeSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(prefs.appearance.window_opacity, Some(82));
+            assert!(prefs.appearance.main_window_liquid_glass.0);
+            assert!(prefs.motion.tabs && prefs.motion.sidebars && prefs.motion.folders);
+            assert_eq!(prefs.motion.tools, tools);
+            let saved = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(saved["appearance"]["window_opacity"], 82);
+        }
+    }
+
+    #[test]
+    fn main_window_glass_is_opt_out_and_independent_of_window_opacity() {
+        let mut old: ThinkTermNativeSettings =
+            serde_json::from_str(r#"{"appearance":{"window_opacity":79}}"#).unwrap();
+        assert!(old.appearance.main_window_liquid_glass.0);
+        assert!(
+            ThinkTermNativeSettings::default()
+                .appearance
+                .main_window_liquid_glass
+                .0
+        );
+        let initial = serde_json::to_value(&old).unwrap();
+        assert!(initial["appearance"]
+            .get("main_window_liquid_glass")
+            .is_none());
+        old.appearance.main_window_liquid_glass.0 = false;
+        let saved = serde_json::to_value(&old).unwrap();
+        assert_eq!(saved["appearance"]["main_window_liquid_glass"], false);
+        let mut restored: ThinkTermNativeSettings = serde_json::from_value(saved).unwrap();
+        assert!(!restored.appearance.main_window_liquid_glass.0);
+        restored.appearance.main_window_liquid_glass.0 = true;
+        assert_eq!(serde_json::to_value(&restored).unwrap(), initial);
     }
 
     #[test]

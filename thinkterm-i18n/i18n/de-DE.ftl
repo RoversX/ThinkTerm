@@ -137,6 +137,7 @@ settings-window-opacity-reset = Zurücksetzen
 settings-window-opacity-windows = Unter Windows experimentell. Acryl erfordert eventuell einen Neustart.
 settings-window-opacity-linux = 100 % ist deckend. Seitenleiste und Tabs bleiben etwas deckender. Helligkeitsstufen für Seitenleiste und Terminal werden je Modus getrennt gespeichert. Die Unschärfe steuert die Desktop-Umgebung.
 settings-window-opacity-no-compositor = Benötigt einen Compositing-Fenstermanager, aber keiner läuft.
+settings-main-window-liquid-glass = Liquid Glass im Hauptfenster
 settings-mac-glass = Glaseffekt
 settings-mac-glass-description = Was ein durchscheinendes Fenster hinter sich zeigt.
 settings-mac-glass-blur = Unschärfe

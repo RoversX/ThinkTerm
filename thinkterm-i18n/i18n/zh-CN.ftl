@@ -134,6 +134,7 @@ settings-window-opacity-reset = 恢复默认
 settings-window-opacity-windows = Windows 上尚不稳定，毛玻璃可能需要重启后生效。
 settings-window-opacity-linux = 100% 为不透明，侧栏和标签栏会更实一些。浅色和深色模式分别保存侧栏与终端的深浅。背景模糊由桌面环境控制。
 settings-window-opacity-no-compositor = 需要窗口合成器，但当前没有运行。
+settings-main-window-liquid-glass = 主窗口液态玻璃
 settings-mac-glass = 玻璃效果
 settings-mac-glass-description = 窗口透明时，背后显示什么。
 settings-mac-glass-blur = 模糊

@@ -501,12 +501,39 @@ fn clip_right_sidebar_hover_items(items: &mut Vec<UIItem>, top: usize, bottom: u
     });
 }
 
-/// While a sidebar is on its way, nothing in it is where it looks to be: one
-/// inert item over the part of it on screen stands for what it registers,
-/// and keeps the pointer off what lies under it. Beside the left one the
-/// same goes for what is between the sidebars, going along with its edge:
-/// the panes and the tab row, but for what the row keeps where it is (see
-/// `paint_tab_row_between_sliding_sidebars`), registered after these.
+/// A toggle can reverse an in-flight slide. Its hit target must follow
+/// the same translation and clipping as its image. Other controls on a
+/// moving surface stay inert.
+pub(super) fn sliding_toggle_hit(item: &UIItem, drawn: Drawn) -> Option<UIItem> {
+    if !matches!(
+        item.item_type,
+        UIItemType::WorkspaceSidebarToggle | UIItemType::RightSidebarToggle
+    ) {
+        return None;
+    }
+    let bounds = euclid::rect(
+        item.x as f32 + drawn.shift.0,
+        item.y as f32 + drawn.shift.1,
+        item.width as f32,
+        item.height as f32,
+    );
+    let visible = drawn.clip.intersection(&bounds)?;
+    if visible.width() < bounds.width() / 2. || visible.height() < bounds.height() / 2. {
+        return None;
+    }
+    let x = visible.min_x().ceil() as usize;
+    let y = visible.min_y().ceil() as usize;
+    Some(UIItem {
+        x,
+        y,
+        width: (visible.max_x() as usize).saturating_sub(x),
+        height: (visible.max_y() as usize).saturating_sub(y),
+        item_type: item.item_type.clone(),
+    })
+}
+
+/// Cover moving panels and the terminal travelling beside the left one.
+/// Register their visible toggles and stationary window controls last.
 fn sliding_sidebar_items(slide: &SidebarSlideFrame) -> Vec<UIItem> {
     let mut items = vec![];
     let between = (slide.terminal.shift.0 != 0.).then_some(slide.terminal.clip);
@@ -1074,9 +1101,9 @@ impl crate::TermWindow {
         Ok(())
     }
 
-    fn damp_scroll_value(current: f32, target: f32) -> (f32, bool) {
+    fn damp_scroll_value(current: f32, target: f32, animate: bool) -> (f32, bool) {
         let delta = target - current;
-        if delta.abs() <= 0.75 {
+        if !animate || delta.abs() <= 0.75 {
             (target, false)
         } else {
             (current + delta * 0.38, true)
@@ -1085,26 +1112,32 @@ impl crate::TermWindow {
 
     fn advance_tab_scroll_animation(&mut self, now: Instant) {
         let mut animating = false;
-        let (next_window_scroll, window_animating) =
-            Self::damp_scroll_value(self.tab_bar_scroll_offset, self.tab_bar_scroll_target);
+        let animate = self.chrome_motion.prefs.animate_tab_layout();
+        let (next_window_scroll, window_animating) = Self::damp_scroll_value(
+            self.tab_bar_scroll_offset,
+            self.tab_bar_scroll_target,
+            animate,
+        );
         if (next_window_scroll - self.tab_bar_scroll_offset).abs() > f32::EPSILON {
             self.tab_bar_scroll_offset = next_window_scroll;
             self.invalidate_fancy_tab_bar();
         }
         animating |= window_animating;
 
-        for (pane_id, target) in self.pane_nav_tab_scroll_targets.clone() {
-            let current = self
-                .pane_nav_tab_scroll_offsets
-                .get(&pane_id)
-                .copied()
-                .unwrap_or(0.0);
-            let (next, pane_animating) = Self::damp_scroll_value(current, target);
-            if (next - current).abs() > f32::EPSILON {
-                self.pane_nav_tab_scroll_offsets.insert(pane_id, next);
+        // Keep only pending destinations. Settled strips need no work on
+        // subsequent terminal frames.
+        let offsets = &mut self.pane_nav_tab_scroll_offsets;
+        self.pane_nav_tab_scroll_targets.retain(|pane_id, target| {
+            let current = offsets.get(pane_id).copied().unwrap_or(0.0);
+            let (next, moving) = Self::damp_scroll_value(current, *target, animate);
+            if next == 0. {
+                offsets.remove(pane_id);
+            } else {
+                offsets.insert(*pane_id, next);
             }
-            animating |= pane_animating;
-        }
+            animating |= moving;
+            moving
+        });
 
         if animating {
             self.update_next_frame_time(Some(now + Duration::from_millis(16)));
@@ -1248,6 +1281,19 @@ impl crate::TermWindow {
         }
 
         let start = Instant::now();
+        // Sample once per frame. Retried paint passes and every row use
+        // the same preferences, including scrolls already in flight.
+        let settings = crate::native_settings::load_shared();
+        let glass = settings.appearance.main_window_liquid_glass.0;
+        if self.main_window_glass != glass {
+            self.main_window_glass = glass;
+            self.invalidate_fancy_tab_bar();
+        }
+        let (motion, split_animation) = settings.main_window_motion(self.chrome_motion_enabled());
+        drop(settings);
+        self.chrome_motion.configure(motion, self.focused.is_some());
+        self.workspace_sidebar_hover.set_animated(motion.sidebars);
+        self.right_sidebar_hover.set_animated(motion.sidebars);
         self.advance_tab_scroll_animation(start);
         self.note_active_pane_seen();
 
@@ -1301,7 +1347,7 @@ impl crate::TermWindow {
             passes_used = pass + 1;
             self.frame_pane_output_generations.clear();
             self.track_pane_output_generations_for_frame = false;
-            let painted = self.paint_pass();
+            let painted = self.paint_pass(split_animation);
             if painted.is_ok() {
                 self.window_tab_reveal.finish_paint();
                 self.sweep_kitty_placeholders();
@@ -1893,6 +1939,7 @@ impl crate::TermWindow {
         panes: &[PositionedPane],
         splits: &[PositionedSplit],
         now: Instant,
+        enabled: bool,
     ) -> split_slide::Slides {
         // A hidden window painted all the same -- a resize finishing, a
         // reload -- is no more seen than one that is not: nothing changed
@@ -1909,13 +1956,9 @@ impl crate::TermWindow {
         let layout = mux::Mux::get()
             .get_active_tab_for_window(self.mux_window_id)
             .map(|tab| TabLayout::of(tab.tab_id(), panes));
-        let slides = self.split_slides.advance(
-            layout,
-            panes,
-            splits,
-            crate::native_settings::split_animation(),
-            now,
-        );
+        let slides = self
+            .split_slides
+            .advance(layout, panes, splits, enabled, now);
         if slides.coming.is_some()
             || slides.going.is_some()
             || slides.zooming.is_some()
@@ -4209,7 +4252,7 @@ impl crate::TermWindow {
             0,
             euclid::rect(x, y, grip.width as f32, grip.height as f32),
             surface,
-            if high_contrast {
+            if high_contrast || !self.main_window_glass {
                 border
             } else {
                 border.mul_alpha(0.0)
@@ -4226,25 +4269,27 @@ impl crate::TermWindow {
             window.1 as f32,
             &self.dimensions,
         );
-        // The edge, recorded at the origin as the content is and set down
-        // with the surface, as clear as the surface is while it lands. The
-        // surface is solid, so it is its own ground.
-        let solid = LinearRgba::with_components(surface.0, surface.1, surface.2, 1.0);
-        let mut edge = HeapQuadAllocator::default();
-        self.paint_glass_edge(
-            &mut TripleLayerQuadAllocator::Heap(&mut edge),
-            0,
-            euclid::rect(0.0, 0.0, grip.width as f32, grip.height as f32),
-            radius,
-            crate::termwindow::ui::glass::GlassEdge::over(solid),
-            true,
-            high_contrast,
-            solid,
-            solid,
-        )
-        .context("drag ghost edge")?;
-        edge.apply_to_clipped_at(&mut layers, x, y, clip, lifted)
+        if self.main_window_glass {
+            // The edge, recorded at the origin as the content is and set down
+            // with the surface, as clear as the surface is while it lands. The
+            // surface is solid, so it is its own ground.
+            let solid = LinearRgba::with_components(surface.0, surface.1, surface.2, 1.0);
+            let mut edge = HeapQuadAllocator::default();
+            self.paint_glass_edge(
+                &mut TripleLayerQuadAllocator::Heap(&mut edge),
+                0,
+                euclid::rect(0.0, 0.0, grip.width as f32, grip.height as f32),
+                radius,
+                crate::termwindow::ui::glass::GlassEdge::over(solid),
+                true,
+                high_contrast,
+                solid,
+                solid,
+            )
             .context("drag ghost edge")?;
+            edge.apply_to_clipped_at(&mut layers, x, y, clip, lifted)
+                .context("drag ghost edge")?;
+        }
         content
             .apply_to_clipped_at(&mut layers, x, y, clip, 1.0)
             .context("drag ghost content")
@@ -4369,13 +4414,12 @@ impl crate::TermWindow {
 
     /// A sidebar on its way out of its edge or back, painted where it is
     /// docked into a recording to replay where the slide has it, `drawn`.
-    /// While it moves nothing in it is where it looks to be, so what it
-    /// registers for the pointer is dropped (see `sliding_sidebar_items`).
-    /// Drawn where it docks -- a hover reveal docked, with only the
-    /// terminal beside it moving -- it keeps it.
+    /// Keep only the visible toggle as it moves. A panel already in its
+    /// final position keeps all of its controls.
     fn record_sliding_sidebar(
         &mut self,
         drawn: Drawn,
+        slide_items: &mut Vec<UIItem>,
         paint: impl FnOnce(&mut Self, &mut TripleLayerQuadAllocator) -> anyhow::Result<()>,
     ) -> anyhow::Result<RecordedPane> {
         let ui_items = self.ui_items.len();
@@ -4384,6 +4428,12 @@ impl crate::TermWindow {
         let painted = paint(self, &mut TripleLayerQuadAllocator::Heap(&mut quads));
         let images = self.image_composites.borrow_mut().take_since(images);
         if drawn.shift != (0., 0.) {
+            if let Some(toggle) = self.ui_items[ui_items..]
+                .iter()
+                .find_map(|item| sliding_toggle_hit(item, drawn))
+            {
+                slide_items.push(toggle);
+            }
             self.ui_items.truncate(ui_items);
         }
         painted?;
@@ -4540,15 +4590,18 @@ impl crate::TermWindow {
         self.replay_pane(&row, layers, lead)?;
         self.replay_pane(&row, layers, trail)?;
 
-        // Going along with the left sidebar's edge, the frame's item between
-        // the sidebars stands for the row: only the window's buttons take a
-        // click. Beside the right one it stays put: what of it is on screen
-        // takes clicks as usual.
+        // Each toggle belongs to the part of the row carrying it. Beside
+        // the right panel alone the row stays put and handles clicks as usual.
         let moving = shift != 0. || lead_shift != 0.;
         Ok(items
             .into_iter()
-            .filter(|item| !moving || window_button(item))
             .filter_map(|mut item| {
+                match item.item_type {
+                    UIItemType::WorkspaceSidebarToggle => return sliding_toggle_hit(&item, lead),
+                    UIItemType::RightSidebarToggle => return sliding_toggle_hit(&item, trail),
+                    _ if moving && !window_button(&item) => return None,
+                    _ => {}
+                }
                 let left = (item.x as f32).max(between.min_x());
                 let right = ((item.x + item.width) as f32).min(between.max_x());
                 (right > left).then(|| {
@@ -4569,7 +4622,15 @@ impl crate::TermWindow {
         let Some(rect) = self.right_sidebar_rect() else {
             return Ok(());
         };
-        let edge = rect.x as f32;
+        // The hover recording moves with the panel. Once docked, draw
+        // the shadow directly at the visible edge, over both header rows.
+        let (edge, opacity) = match self.right_dock() {
+            Some(out) => (
+                (rect.x + rect.width) as f32 - (rect.width as f32 * out.panel).round(),
+                (out.panel - out.clear).clamp(0., 1.),
+            ),
+            None => (rect.x as f32, 1.),
+        };
         let top = if cfg!(target_os = "macos") { rect.y } else { 0 };
         let height = (rect.y + rect.height - top) as f32;
         let top = top as f32;
@@ -4579,10 +4640,10 @@ impl crate::TermWindow {
         let step_width = spread / STEPS as f32;
         for i in 0..STEPS {
             let t = (i as f32 + 0.5) / STEPS as f32;
-            let alpha = BASE_ALPHA * (1.0 - t) * (1.0 - t);
+            let alpha = opacity * BASE_ALPHA * (1.0 - t) * (1.0 - t);
             self.filled_rectangle(
                 layers,
-                0,
+                2,
                 euclid::rect(edge - (i + 1) as f32 * step_width, top, step_width, height),
                 LinearRgba::with_components(0.0, 0.0, 0.0, alpha),
             )
@@ -4666,9 +4727,16 @@ impl crate::TermWindow {
             .context("hover right sidebar layer")?;
         let mut layers = layer.quad_allocator();
         let offset_x = hidden * rect.width as f32;
+        // A hidden or travelling tab row cannot repaint its buttons over
+        // the panel. Leave the same band exposed as in the hit map.
+        let top = if cfg!(target_os = "macos") || self.window_tab_row_in_place() {
+            0.
+        } else {
+            rect.y as f32
+        };
         let clip = crate::quad::QuadClipRect::from_top_left_pixels(
             0.0,
-            0.0,
+            top,
             self.dimensions.pixel_width as f32,
             self.dimensions.pixel_height as f32,
             &self.dimensions,
@@ -5097,7 +5165,7 @@ impl crate::TermWindow {
         Ok(())
     }
 
-    pub fn paint_pass(&mut self) -> anyhow::Result<()> {
+    fn paint_pass(&mut self, split_animation: bool) -> anyhow::Result<()> {
         let frame_now = Instant::now();
         self.advance_workspace_space_swipe_push(frame_now);
         self.advance_workspace_sidebar_hover(frame_now);
@@ -5144,7 +5212,12 @@ impl crate::TermWindow {
         // Clear out UI item positions; we'll rebuild these as we render
         self.ui_items.clear();
         self.pane_tab_cut_titles.clear();
+        self.chrome_motion.begin(
+            frame_now,
+            self.current_mouse_event.as_ref().map(|event| event.coords),
+        );
         self.window_tab_reveal.begin_paint();
+        self.docking_actions = None;
         // The Agents panel's arranged list lives while the panel is painted.
         if !std::mem::take(&mut self.right_sidebar_agents_painted) {
             self.right_sidebar_agents_list = None;
@@ -5158,7 +5231,7 @@ impl crate::TermWindow {
         self.sync_pane_font_sizes();
         let panes = self.get_panes_to_render();
         let splits = self.get_splits();
-        let slides = self.advance_split_slide(&panes, &splits, frame_now);
+        let slides = self.advance_split_slide(&panes, &splits, frame_now, split_animation);
         // Where the sidebars on their way are drawn this frame, and what is
         // between them.
         let sidebar_slide = self
@@ -5633,6 +5706,10 @@ impl crate::TermWindow {
                 && !render_space_track;
             let mut sidebar_frame = HeapQuadAllocator::default();
             let mut composited_tracking_frame = false;
+            let mut slide_items = sidebar_slide
+                .as_ref()
+                .map(sliding_sidebar_items)
+                .unwrap_or_default();
 
             if hover_overlay.is_some() {
                 // The overlay recording above already painted the sidebar;
@@ -5821,7 +5898,7 @@ impl crate::TermWindow {
             {
                 // The Library paints its own way in, below.
                 let recorded = self
-                    .record_sliding_sidebar(drawn, |term_window, layers| {
+                    .record_sliding_sidebar(drawn, &mut slide_items, |term_window, layers| {
                         term_window.paint_workspace_sidebar(layers)
                     })
                     .context("record sliding workspace sidebar")?;
@@ -5852,12 +5929,13 @@ impl crate::TermWindow {
                 applied?;
             }
 
+            let docking = self.right_dock();
             let mut chrome_layers = layer.quad_allocator();
             // A hover-revealed right sidebar was recorded above and is
             // composited after the tab bar instead.
             if let Some(drawn) = sidebar_slide.and_then(|slide| slide.right) {
                 let recorded = self
-                    .record_sliding_sidebar(drawn, |term_window, layers| {
+                    .record_sliding_sidebar(drawn, &mut slide_items, |term_window, layers| {
                         term_window.paint_right_sidebar(layers)
                     })
                     .context("record sliding right sidebar")?;
@@ -5872,7 +5950,8 @@ impl crate::TermWindow {
                     .context("paint_right_sidebar")?;
             }
 
-            let defer_trailing_actions = !cfg!(target_os = "macos") && right_hover_overlay.is_some();
+            let defer_trailing_actions =
+                docking.is_some() || (!cfg!(target_os = "macos") && right_hover_overlay.is_some());
             let tab_items = if let Some(slide) = sidebar_slide {
                 // With the rest of what is between the sidebars.
                 self.paint_tab_row_between_sliding_sidebars(
@@ -5890,11 +5969,20 @@ impl crate::TermWindow {
                 self.paint_fancy_tab_bar(&mut chrome_layers, defer_trailing_actions)
                     .context("paint_tab_bar")?
             };
-            if let Some(slide) = sidebar_slide.as_ref() {
-                // Under what the row keeps where it is: the row hands back
-                // nothing that is under the sidebars.
-                self.ui_items.extend(sliding_sidebar_items(slide));
+            if docking.is_some() {
+                self.paint_right_sidebar_hover_shadow(&mut chrome_layers)?;
             }
+            if let Some(group) = self.docking_actions.take() {
+                group.quads.apply_to_single_layer(
+                    &mut chrome_layers,
+                    2,
+                    group.offset,
+                    group.clip,
+                )?;
+                slide_items.push(group.shield);
+                slide_items.extend(group.toggle);
+            }
+            self.ui_items.extend(slide_items);
             self.ui_items.extend(tab_items);
             // Over an open right sidebar, whatever the row is doing.
             let window_buttons = self
@@ -5941,24 +6029,36 @@ impl crate::TermWindow {
                 self.paint_right_sidebar_hover_overlay(&overlay, hidden)
                     .context("paint hover-revealed right sidebar")?;
                 self.ui_items.extend(items);
-                if !cfg!(target_os = "macos") && self.window_tab_row_in_place() {
-                    // Keep the full-height hover background, with the window
-                    // and sidebar buttons above it. Flatten their sub-layers
-                    // just like the panel so button fills remain visible too.
-                    let mut buttons = HeapQuadAllocator::default();
-                    let mut button_layers = TripleLayerQuadAllocator::Heap(&mut buttons);
-                    let button_items = self.paint_window_tab_trailing_actions(&mut button_layers)?;
-                    let mut layers = layer.quad_allocator();
-                    let clip = QuadClipRect::from_top_left_pixels(
-                        0.0,
-                        0.0,
-                        self.dimensions.pixel_width as f32,
-                        self.dimensions.pixel_height as f32,
-                        &self.dimensions,
-                    );
-                    buttons.apply_to_single_layer(&mut layers, 2, 0.0, clip)?;
-                    self.ui_items.extend(button_items);
+            }
+            if defer_trailing_actions && self.window_tab_row_in_place() {
+                // Keep the actions over the floating panel until they
+                // reach the terminal. On macOS they stay behind it.
+                let mut buttons = HeapQuadAllocator::default();
+                let mut button_layers = TripleLayerQuadAllocator::Heap(&mut buttons);
+                let button_items = self.paint_window_tab_trailing_actions(&mut button_layers)?;
+                let mut layers = layer.quad_allocator();
+                let mut right = self.dimensions.pixel_width as f32;
+                if cfg!(target_os = "macos") {
+                    right -= self.right_sidebar_on_screen_width(frame_now);
                 }
+                let clip = QuadClipRect::from_top_left_pixels(
+                    0.0,
+                    0.0,
+                    right,
+                    self.dimensions.pixel_height as f32,
+                    &self.dimensions,
+                );
+                buttons.apply_to_single_layer(&mut layers, 2, 0.0, clip)?;
+                self.ui_items
+                    .extend(button_items.into_iter().filter_map(|mut item| {
+                        if docking.is_some()
+                            && !matches!(item.item_type, UIItemType::RightSidebarToggle)
+                        {
+                            item.item_type = UIItemType::WindowTabsTravelling;
+                        }
+                        item.width = item.width.min((right as usize).saturating_sub(item.x));
+                        (item.width > 0).then_some(item)
+                    }));
             } else if self.right_sidebar_hover.is_arming() {
                 if let Some((zx, zy, zw, zh)) = self.right_sidebar_hover_hot_zone() {
                     let hint_width =
@@ -6085,6 +6185,20 @@ mod tests {
     use crate::quad::TripleLayerQuadAllocatorTrait;
 
     #[test]
+    fn instant_tab_reveal_does_not_request_more_frames() {
+        let (mid, moving) = crate::TermWindow::damp_scroll_value(0., 130., true);
+        assert!(moving && mid > 0. && mid < 130.);
+        assert_eq!(
+            crate::TermWindow::damp_scroll_value(mid, 130., false),
+            (130., false)
+        );
+        assert_eq!(
+            crate::TermWindow::damp_scroll_value(mid, 0., false),
+            (0., false)
+        );
+    }
+
+    #[test]
     fn what_was_let_go_of_goes_from_there_to_its_place() {
         let now = Instant::now();
         let landing = crate::termwindow::DragLanding::new(
@@ -6155,6 +6269,40 @@ mod tests {
             assert_eq!((items[1].y, items[1].height), (40, 25));
             assert_eq!((items[2].y, items[2].height), (100, 20));
         }
+    }
+
+    #[test]
+    fn sidebar_reversal_only_hits_the_button_where_it_is_visible() {
+        let mut item = UIItem {
+            x: 10,
+            y: 6,
+            width: 30,
+            height: 30,
+            item_type: UIItemType::WorkspaceSidebarToggle,
+        };
+        let drawn = Drawn {
+            shift: (-18., 0.),
+            clip: euclid::rect(0., 0., 120., 400.),
+        };
+        let hit = sliding_toggle_hit(&item, drawn).unwrap();
+        assert_eq!((hit.x, hit.width), (0, 22));
+        assert!(hit.hit_test(14, 20));
+        assert!(!hit.hit_test(29, 20));
+        let hidden = Drawn {
+            shift: (-33., 0.),
+            ..drawn
+        };
+        assert!(sliding_toggle_hit(&item, hidden).is_none());
+        item.item_type = UIItemType::RightSidebarToggle;
+        let moving_right = Drawn {
+            shift: (80., 0.),
+            ..drawn
+        };
+        let hit = sliding_toggle_hit(&item, moving_right).unwrap();
+        assert!(hit.hit_test(96, 14));
+        assert!(!hit.hit_test(26, 14));
+        item.item_type = UIItemType::CloseTab(1);
+        assert!(sliding_toggle_hit(&item, moving_right).is_none());
     }
 
     #[test]

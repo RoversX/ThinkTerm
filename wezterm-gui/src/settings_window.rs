@@ -2489,6 +2489,7 @@ enum SettingsAction {
     SetCursorShape(crate::native_settings::NativeCursorShape),
     ToggleOverlayScrollbar,
     ToggleButtonShapes,
+    ToggleMainWindowGlass,
     ToggleSplitAnimation,
     SetBottomQuoteMode(NativeBottomQuoteMode),
     DecreaseBottomQuoteFontSize,
@@ -7874,6 +7875,13 @@ impl SettingsWindow {
                     crate::i18n::tr("settings-status-quote-disabled")
                 };
                 self.save_and_apply_bottom_quote_settings(Setting::ShowQuote, status);
+            }
+            SettingsAction::ToggleMainWindowGlass => {
+                let on = !self.native_settings.appearance.main_window_liquid_glass.0;
+                let value = crate::i18n::tr(if on { "common-on" } else { "common-off" });
+                self.save_visual_preference(Setting::MainWindowGlass, value, |settings| {
+                    settings.appearance.main_window_liquid_glass.0 = on;
+                });
             }
             SettingsAction::ToggleButtonShapes => {
                 self.ui.open_dropdown = None;

@@ -71,6 +71,7 @@ impl Setting {
             Material => (Icon::Layers, Color::Blue),
             Opacity => (Icon::Contrast, Color::Blue),
             Glass => (Icon::Contrast, Color::Indigo),
+            MainWindowGlass => (Icon::SquareStack, Color::Teal),
             SidebarShade => (Icon::PanelLeft, Color::Teal),
             TerminalShade => (Icon::SquareTerminal, Color::Teal),
             ColorScheme => (Icon::Palette, Color::Purple),
@@ -289,6 +290,10 @@ impl SettingsWindow {
                 appearance.app_icon,
                 localized_app_icon_label,
                 Action::SetAppIcon,
+            ),
+            MainWindowGlass => Control::Switch(
+                appearance.main_window_liquid_glass.0,
+                Action::ToggleMainWindowGlass,
             ),
             Glass => Control::Dropdown(
                 Menu::MacGlass,

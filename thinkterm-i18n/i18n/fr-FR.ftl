@@ -137,6 +137,7 @@ settings-window-opacity-reset = Rétablir
 settings-window-opacity-windows = Expérimental sous Windows. L’effet acrylique peut nécessiter un redémarrage.
 settings-window-opacity-linux = À 100 %, la fenêtre est opaque. La barre latérale et les onglets restent plus opaques. Chaque mode mémorise les nuances de la barre et du terminal. Le bureau contrôle le flou d’arrière-plan.
 settings-window-opacity-no-compositor = Nécessite un gestionnaire de fenêtres composite, et aucun n’est lancé.
+settings-main-window-liquid-glass = Liquid Glass dans la fenêtre principale
 settings-mac-glass = Effet de verre
 settings-mac-glass-description = Ce qu'une fenêtre transparente montre derrière elle.
 settings-mac-glass-blur = Flou

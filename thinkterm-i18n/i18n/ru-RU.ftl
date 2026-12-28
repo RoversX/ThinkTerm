@@ -134,6 +134,7 @@ settings-window-opacity-reset = Сбросить
 settings-window-opacity-windows = В Windows работает нестабильно. Для акрила может потребоваться перезапуск.
 settings-window-opacity-linux = При 100 % окно непрозрачно. Боковая панель и вкладки остаются плотнее. Оттенки панели и терминала сохраняются отдельно для светлого и тёмного режимов. Размытие фона зависит от среды рабочего стола.
 settings-window-opacity-no-compositor = Нужен композитный оконный менеджер, а он не запущен.
+settings-main-window-liquid-glass = Liquid Glass в главном окне
 settings-mac-glass = Эффект стекла
 settings-mac-glass-description = Как выглядит фон за прозрачным окном.
 settings-mac-glass-blur = Размытие

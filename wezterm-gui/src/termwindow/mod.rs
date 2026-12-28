@@ -180,6 +180,8 @@ fn domain_is_this_machine(domain_name: &str) -> bool {
 pub mod background;
 pub mod box_model;
 pub mod charselect;
+mod chrome_motion;
+mod window_tab_motion;
 pub mod clipboard;
 pub mod content_view;
 #[cfg(target_os = "linux")]
@@ -636,6 +638,8 @@ pub fn get_window_class() -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MouseCapture {
     UI,
+    /// A repeated UI click landed on a control that moved under it.
+    GuardedClick,
     TerminalPane(PaneId),
 }
 
@@ -961,7 +965,10 @@ pub enum UIItemType {
     WindowTabsPin,
     /// A window tab row on its way down or back up: takes no click.
     WindowTabsTravelling,
-    RightSidebarMode(RightSidebarMode),
+    RightSidebarMode {
+        mode: RightSidebarMode,
+        labeled: bool,
+    },
     RightSidebarBackground,
     RightSidebarResize,
     RightSidebarFilePreviewResize,
@@ -1011,7 +1018,9 @@ pub enum UIItemType {
     RightSidebarFileRefresh,
     RightSidebarFileRow(PathBuf),
     RightSidebarFileBack,
-    RightSidebarFileOpen,
+    RightSidebarFileOpen {
+        hint: Option<String>,
+    },
     RightSidebarFileOpenMenu,
     RightSidebarFileReveal,
     RightSidebarFileCopyText,
@@ -1897,6 +1906,14 @@ mod tooltip_tests {
             UIItemType::Library(ui::library::LibraryItem::Back),
             UIItemType::Library(ui::library::LibraryItem::NewSpace(None)),
             UIItemType::Library(ui::library::LibraryItem::SpaceMenu("s".to_string())),
+            UIItemType::RightSidebarMode {
+                mode: RightSidebarMode::Chat,
+                labeled: false,
+            },
+            UIItemType::RightSidebarFileOpen {
+                hint: Some("Open".into()),
+            },
+            UIItemType::RightSidebarFileOpenMenu,
         ] {
             let label = tooltip_label_for(&item_type)
                 .unwrap_or_else(|| panic!("no tooltip label for {:?}", item_type));
@@ -1916,6 +1933,11 @@ mod tooltip_tests {
             UIItemType::SpaceMenu,
             UIItemType::WorkspaceSidebarBackground,
             UIItemType::Project("p".to_string()),
+            UIItemType::RightSidebarMode {
+                mode: RightSidebarMode::Chat,
+                labeled: true,
+            },
+            UIItemType::RightSidebarFileOpen { hint: None },
         ] {
             assert!(tooltip_label_for(&item_type).is_none(), "{:?}", item_type);
         }
@@ -2435,20 +2457,14 @@ pub fn tooltip_label_for(item_type: &UIItemType) -> Option<String> {
     if let UIItemType::ThreadRefGroupToggle { origin, .. } = item_type {
         return (!origin.is_empty()).then(|| origin.clone());
     }
-    // A file row gets only the sidebar's width, and `ellipsize_ui_text` cuts
-    // from the END -- so what survives is the part every sibling shares and
-    // what is lost is the part that identifies the file. The tag carries the
-    // file name in both modes: in the tree it is what the row already tried
-    // to show, and in search results (where the row shows a `display_path`)
-    // it is exactly the tail the ellipsis ate.
+    // A shortened name in either tree may lose the part that distinguishes
+    // files with similar names. Only those rows qualify for the full label.
     if let UIItemType::RightSidebarFileRow(path) = item_type {
         return path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty());
     }
-    // Remote file rows are the same full-width, end-ellipsized row painted
-    // from an SFTP listing; the tag recovers the same tail.
     if let UIItemType::RightSidebarRemoteFileRow(path) = item_type {
         let name = path.file_name();
         return (!name.is_empty()).then(|| name.to_string());
@@ -2475,6 +2491,14 @@ pub fn tooltip_label_for(item_type: &UIItemType) -> Option<String> {
             ..
         } => "tooltip-share-pane",
         UIItemType::SharedWithMe(_) => "tooltip-watch-shared-pane",
+        UIItemType::RightSidebarMode {
+            mode,
+            labeled: false,
+        } => {
+            return Some(mode.label()).filter(|name| !name.is_empty());
+        }
+        UIItemType::RightSidebarFileOpen { hint } => return hint.clone(),
+        UIItemType::RightSidebarFileOpenMenu => "right-open-with-menu",
         UIItemType::RightSidebarFileRefresh | UIItemType::RightSidebarRemoteFileRefresh => {
             "tooltip-refresh-files"
         }
@@ -3072,6 +3096,8 @@ pub struct PaneFontKey {
 #[derive(Debug, Clone)]
 pub struct TabInformation {
     pub tab_id: TabId,
+    // Only the window icon is needed after the page goes away.
+    pub(crate) page_icon: Option<ui::icons::SvgIcon>,
     pub tab_index: usize,
     pub is_active: bool,
     pub is_last_active: bool,
@@ -3491,11 +3517,9 @@ pub struct TermWindow {
     fancy_tab_bar: Option<box_model::ComputedElement>,
     tab_bar_scroll_offset: f32,
     tab_bar_scroll_target: f32,
-    /// The active tab's place in the window tab row, and how many tabs the
-    /// row held, when the row last scrolled it into view: a tab opened or
-    /// switched to is brought into view once, and a row scrolled away from
-    /// it with the wheel then stays where it was put.
-    tab_bar_revealed: Option<(usize, usize)>,
+    chrome_motion: chrome_motion::ChromeMotion,
+    docking_actions: Option<Box<render::pane::DockingActions>>,
+    main_window_glass: bool,
     pane_nav_tab_scroll_offsets: HashMap<PaneId, f32>,
     pane_nav_tab_scroll_targets: HashMap<PaneId, f32>,
     collapsed_pane_layouts: CollapsedPanes,
@@ -3763,7 +3787,8 @@ pub struct TermWindow {
     next_context_menu_application_action_id: u64,
     /// Panes shared with other accounts, and what they share with ours.
     pub(crate) share: share::ShareUi,
-    context_menu_suppressed_release: Option<MousePress>,
+    context_menu_suppressed_releases: MouseButtons,
+    menu_keys: keyevent::MenuKeys,
     dragging: Option<(UIItem, MouseEvent)>,
     // In-flight drag of a Files-panel row toward the terminal; becomes
     // active once the pointer moves past a small threshold so plain clicks
@@ -5022,6 +5047,7 @@ impl TermWindow {
             }
         } else if self.occluded.is_none() {
             self.occluded = Some(Instant::now());
+            self.chrome_motion.window_edits = Default::default();
             self.occlusion_released = false;
             // What is split or closed while it is out of sight is not to
             // slide when it is seen again, nor a closed pane held till then.
@@ -5265,6 +5291,9 @@ impl TermWindow {
         }
 
         if self.focused.is_none() {
+            self.menu_keys = Default::default();
+            self.context_menu_suppressed_releases = MouseButtons::NONE;
+            self.chrome_motion.window_edits = Default::default();
             self.recording_overlay.cancel_interaction();
             self.workspace_sidebar_swipe.cancel_immediately();
             self.workspace_sidebar_hover.cancel_immediately();
@@ -5287,6 +5316,7 @@ impl TermWindow {
                 },
             );
             self.last_mouse_click = None;
+            self.chrome_motion.forget_ui_press();
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
             self.is_click_to_focus_window = false;
@@ -5699,7 +5729,9 @@ impl TermWindow {
             fancy_tab_bar: None,
             tab_bar_scroll_offset: 0.0,
             tab_bar_scroll_target: 0.0,
-            tab_bar_revealed: None,
+            chrome_motion: Default::default(),
+            docking_actions: None,
+            main_window_glass: true,
             pane_nav_tab_scroll_offsets: HashMap::new(),
             pane_nav_tab_scroll_targets: HashMap::new(),
             collapsed_pane_layouts: HashMap::new(),
@@ -5838,7 +5870,8 @@ impl TermWindow {
             context_menu_application_actions: HashMap::new(),
             next_context_menu_application_action_id: 1,
             share: Default::default(),
-            context_menu_suppressed_release: None,
+            context_menu_suppressed_releases: MouseButtons::NONE,
+            menu_keys: Default::default(),
             dragging: None,
             right_sidebar_file_drag: None,
             pane_tab_drag: None,
@@ -6672,6 +6705,10 @@ impl TermWindow {
                     }
                     return Ok(true);
                 }
+                if self.context_menu.is_some() {
+                    // A native replacement can bypass the cooked key event.
+                    return Ok(true);
+                }
                 if self.right_sidebar_markdown_preview_focused() {
                     self.with_note_surface(
                         crate::termwindow::ui::right_sidebar::NoteSurface::FilePreview,
@@ -7441,7 +7478,7 @@ impl TermWindow {
                     // stays the pane-chrome rows taller than what this GUI
                     // draws (a TUI there paints past the bottom, or
                     // flickers) until a Space switch publishes again.
-                    self.prune_collapsed_pane_layouts();
+                    self.prune_pane_stack_state();
                     if let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) {
                         self.offer_viewport_for_mirror_tab(tab.tab_id());
                         // In a local tab the same silent hand-over can give a
@@ -10308,6 +10345,11 @@ impl TermWindow {
         // painting is on screen whether or not it still holds that id. Having
         // a recorded frame is the evidence that matters.
         let was_on_screen = was_full_window && self.content_view_last_frame.is_some();
+        if self.chrome_motion.window_edits.shows_view(id) {
+            self.chrome_motion
+                .window_edits
+                .remember_removed_view(id, self.content_views[idx].view.title());
+        }
         self.content_views.remove(idx);
         if was_on_screen {
             self.begin_content_view_fade_to(true, departing_destination);
@@ -11236,7 +11278,10 @@ impl TermWindow {
             !has_explicit_tab_colors,
         );
         if new_tab_bar != self.tab_bar {
-            self.tab_bar = new_tab_bar;
+            let previous = std::mem::replace(&mut self.tab_bar, new_tab_bar);
+            self.chrome_motion
+                .window_edits
+                .bar_changed(previous, &self.tab_bar);
             self.invalidate_fancy_tab_bar();
             self.invalidate_modal();
             if let Some(window) = self.window.as_ref() {
@@ -14097,10 +14142,13 @@ impl TermWindow {
         }
     }
 
-    /// Forgets the collapse records of stacks no longer in any tab of this
-    /// window (closed panes, tabs closed or moved away).
-    fn prune_collapsed_pane_layouts(&mut self) {
-        if self.collapsed_pane_layouts.is_empty() {
+    /// Keep collapse and scroll positions for every stack still in this
+    /// window, including hidden tabs and panes behind a zoomed pane.
+    fn prune_pane_stack_state(&mut self) {
+        if self.collapsed_pane_layouts.is_empty()
+            && self.pane_nav_tab_scroll_offsets.is_empty()
+            && self.pane_nav_tab_scroll_targets.is_empty()
+        {
             return;
         }
         let mux = Mux::get();
@@ -14117,6 +14165,10 @@ impl TermWindow {
             .collect();
         self.collapsed_pane_layouts
             .retain(|stack_id, _| live.contains(stack_id));
+        self.pane_nav_tab_scroll_offsets
+            .retain(|id, _| live.contains(id));
+        self.pane_nav_tab_scroll_targets
+            .retain(|id, _| live.contains(id));
     }
 
     fn do_open_link_at_mouse_cursor(&self, pane: &Arc<dyn Pane>) {
@@ -14611,8 +14663,13 @@ impl TermWindow {
                     .inline_window_tab_rename_title(tab_id)
                     .unwrap_or_else(|| tab.get_title());
 
+                let active = panes.iter().find(|p| p.is_active);
                 TabInformation {
                     tab_index: idx,
+                    page_icon: active
+                        .filter(|p| p.pane.is_page())
+                        .and_then(|_| self.window_tab_page(idx))
+                        .map(|page| ui::icons::SvgIcon::for_panel(&page.icon)),
                     tab_id,
                     is_active: tab_index == idx,
                     is_last_active: window
@@ -14621,10 +14678,7 @@ impl TermWindow {
                         .unwrap_or(false),
                     window_id: self.mux_window_id,
                     tab_title,
-                    active_pane: panes
-                        .iter()
-                        .find(|p| p.is_active)
-                        .map(Self::pos_pane_to_pane_info),
+                    active_pane: active.map(Self::pos_pane_to_pane_info),
                 }
             })
             .collect()
@@ -14663,6 +14717,14 @@ impl TermWindow {
         } else {
             let mut panes = tab.iter_panes();
             for p in &mut panes {
+                // Zoomed placements use a pane ID as a placeholder. Resolve
+                // the real stack before substituting any overlay, so wheel
+                // events and tab layout address the same scroll state.
+                if p.is_zoomed {
+                    if let Some(stack) = tab.pane_stack_id(p.pane.pane_id()) {
+                        p.pane_stack_id = stack;
+                    }
+                }
                 if let Some(overlay) = self.pane_state(p.pane.pane_id()).overlay.as_ref() {
                     p.pane = Arc::clone(&overlay.pane);
                 }

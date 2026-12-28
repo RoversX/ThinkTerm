@@ -2,15 +2,18 @@ use crate::quad::TripleLayerQuadAllocator;
 use crate::termwindow::ui::glass::GlassEdge;
 use crate::termwindow::ui::icons::SvgIcon;
 use crate::termwindow::{UIItem, UIItemType};
+use crate::ui::spring::{Sample, Span, Spring};
 use crate::ui::UiPalette;
 use crate::utilsprites::RenderMetrics;
 use ::window::color::LinearRgba;
 use ::window::{
     ContextMenuAction, ContextMenuIcon, ContextMenuItem, MouseCursor, MouseEvent, MouseEventKind,
-    MousePress, WindowOps,
+    MouseButtons, MousePress, WindowOps,
 };
 use anyhow::Context;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use wezterm_font::LoadedFont;
 
 // Design pixels (2x macOS backing), scaled via ui_px/ui_f32 like the rest
@@ -75,8 +78,12 @@ pub(crate) fn reveal_in_folder_label() -> String {
 #[derive(Clone, Debug)]
 pub(crate) struct ContextMenuState {
     anchor: window::Point,
-    items: Vec<ContextMenuItem>,
+    items: Rc<[ContextMenuItem]>,
+    shortcuts: HashMap<Vec<usize>, String>,
     active_path: Option<Vec<usize>>,
+    hover: Option<HoverSlide>,
+    pointer: Option<window::Point>,
+    submenu_grace: Option<Instant>,
     layout: Vec<ContextMenuLayoutItem>,
     /// The cards of the menus on screen, each under the path of the row that
     /// opened it, the topmost last.
@@ -130,12 +137,123 @@ struct MenuMetrics {
     /// ticks.
     check_slot: usize,
     icon_slot: usize,
+    show_shortcuts: bool,
 }
 
 impl MenuMetrics {
     /// From the menu's edge to where its labels start.
     fn label_offset(&self, term: &crate::TermWindow) -> usize {
-        term.ui_px(MENU_PADDING_X) + self.check_slot + self.icon_slot + term.ui_px(MENU_LABEL_GAP)
+        let leading = self.check_slot + self.icon_slot;
+        term.ui_px(MENU_PADDING_X)
+            + leading
+            + if leading == 0 {
+                0
+            } else {
+                term.ui_px(MENU_LABEL_GAP)
+            }
+    }
+}
+
+/// The highlight moves in pixels relative to the newly selected row.
+/// The menu and its pointer targets stay stationary during a reversal.
+#[derive(Clone, Copy, Debug)]
+struct HoverSlide {
+    start: Instant,
+    from: Sample,
+    height: usize,
+}
+
+impl HoverSlide {
+    fn sample(self, now: Instant) -> Sample {
+        // Land in the next row in about 60 ms. Keep one small rebound.
+        const HOVER: Spring = Spring {
+            frequency: 52.,
+            damping: 0.65,
+        };
+        HOVER.sample(
+            self.from,
+            Span::point(0.),
+            now.saturating_duration_since(self.start),
+        )
+    }
+
+    fn at(self, now: Instant, height: usize) -> Option<f32> {
+        if height != self.height {
+            return None;
+        }
+        let sample = self.sample(now);
+        (sample != Sample::still(Span::point(0.))).then_some(sample.position.left)
+    }
+}
+
+fn menu_button(press: MousePress) -> MouseButtons {
+    match press {
+        MousePress::Left => MouseButtons::LEFT,
+        MousePress::Right => MouseButtons::RIGHT,
+        MousePress::Middle => MouseButtons::MIDDLE,
+    }
+}
+
+// A menu can disappear on Escape or a shortcut while its mouse button
+// is still down. Only the matching release belongs to that gesture.
+fn take_menu_release(held: &mut MouseButtons, kind: &MouseEventKind) -> bool {
+    let (MouseEventKind::Press(press) | MouseEventKind::Release(press)) = kind else {
+        return false;
+    };
+    let button = menu_button(*press);
+    let consumed = held.contains(button) && matches!(kind, MouseEventKind::Release(_));
+    // A fresh press also cancels a stale capture after a lost release.
+    held.remove(button);
+    consumed
+}
+
+/// Prefer the platform chord on a regular keyboard. Named Copy and Paste
+/// keys are often in the keymap even if the keyboard has no such keys.
+fn menu_chord(
+    chords: Vec<(window::KeyCode, window::Modifiers)>,
+) -> Option<(window::KeyCode, window::Modifiers)> {
+    use window::{KeyCode, Modifiers};
+    let rank = |mods: &Modifiers| {
+        (
+            mods.contains(Modifiers::SUPER) != cfg!(target_os = "macos"),
+            mods.bits(),
+        )
+    };
+    chords
+        .into_iter()
+        .filter(|(key, _)| !matches!(key, KeyCode::Copy | KeyCode::Paste | KeyCode::Cut))
+        .map(|(key, mods)| crate::inputmap::typed_chord(&key, mods.remove_positional_mods()))
+        .filter(|(key, mods)| crate::termwindow::keyevent::menu_chord_allowed(key, *mods))
+        .min_by(|(a, ma), (b, mb)| rank(ma).cmp(&rank(mb)).then(a.cmp(b)))
+}
+
+/// Resolve the current keymap once when the menu opens. Only actual
+/// bound commands get a label. Application callbacks have no implicit key.
+fn collect_shortcuts(
+    items: &[ContextMenuItem],
+    path: &mut Vec<usize>,
+    labels: &mut HashMap<Vec<usize>, String>,
+    resolve: &impl Fn(&config::keyassignment::KeyAssignment) -> Option<String>,
+) {
+    for (index, item) in items.iter().enumerate() {
+        let ContextMenuItem::Item {
+            action,
+            submenu,
+            enabled: true,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        path.push(index);
+        if ContextMenuState::has_renderable_items(submenu) {
+            collect_shortcuts(submenu, path, labels, resolve);
+        } else if let ContextMenuAction::KeyAssignment(action) = action {
+            if let Some(label) = resolve(action) {
+                labels.insert(path.clone(), label);
+            }
+        }
+        path.pop();
     }
 }
 
@@ -143,8 +261,12 @@ impl ContextMenuState {
     pub(crate) fn new(anchor: window::Point, items: Vec<ContextMenuItem>) -> Self {
         Self {
             anchor,
-            items,
+            items: items.into(),
+            shortcuts: HashMap::new(),
             active_path: None,
+            hover: None,
+            pointer: None,
+            submenu_grace: None,
             layout: Vec::new(),
             panels: Vec::new(),
         }
@@ -156,12 +278,154 @@ impl ContextMenuState {
             .any(|item| matches!(item, ContextMenuItem::Item { .. }))
     }
 
-    fn set_active_path(&mut self, path: Option<Vec<usize>>) -> bool {
+    fn set_active_path(&mut self, path: Option<Vec<usize>>, animate: bool) -> bool {
+        self.submenu_grace = None;
         if self.active_path == path {
             return false;
         }
+        self.hover = if animate {
+            path.as_deref()
+                .and_then(|next| self.slide_to(next, Instant::now()))
+        } else {
+            None
+        };
         self.active_path = path;
         true
+    }
+
+    fn slide_to(&self, next: &[usize], start: Instant) -> Option<HoverSlide> {
+        let prev = self.active_path.as_deref()?;
+        let (&from, parent) = prev.split_last()?;
+        let (&to, new_parent) = next.split_last()?;
+        // Captions and separators have their own indices. Never travel
+        // across one, into a submenu or over an unavailable action.
+        if parent != new_parent
+            || from.abs_diff(to) != 1
+            || !self.path_is_enabled(prev)
+            || !self.path_is_enabled(next)
+            || self.path_has_submenu(prev)
+            || self.path_has_submenu(next)
+        {
+            return None;
+        }
+        let row = self.layout.iter().find(|item| item.path == next)?.rect;
+        let height = row.height as f32;
+        let step = if from < to { -height } else { height };
+        let last = self
+            .hover
+            .filter(|slide| slide.height == row.height)
+            .map(|slide| slide.sample(start))
+            .unwrap_or_else(|| Sample::still(Span::point(0.)));
+        // Allow the previous rebound to finish on a reversal. During a
+        // fast sweep, skip the lag from an already passed row.
+        let offset = step + last.position.left;
+        let from = if offset.abs() > height * 1.10 {
+            Sample::still(Span::point(step))
+        } else {
+            Sample {
+                position: Span::point(offset),
+                velocity: last.velocity,
+            }
+        };
+        Some(HoverSlide {
+            start,
+            from,
+            height: row.height,
+        })
+    }
+
+    /// Allow a diagonal crossing of a sibling while moving toward an
+    /// open submenu. The corridor extends to the panel's near edge and
+    /// mirrors when the menu opens to the left.
+    fn approaching_child(&self, from: window::Point, to: window::Point) -> bool {
+        // The last row's submenu can extend below the parent. Crossing
+        // that empty corner should keep the child accessible as well.
+        let [.., parent, child] = self.panels.as_slice() else {
+            return false;
+        };
+        if self.active_path.as_deref() != Some(child.path.as_slice())
+            || child.rect.hit_test(to.x, to.y)
+        {
+            return false;
+        }
+        let r = child.rect;
+        let edge = if r.x > parent.rect.x {
+            r.x
+        } else {
+            r.x + r.width
+        };
+        let distance = edge as f32 - from.x as f32;
+        if distance == 0. || (distance > 0.) != (r.x > parent.rect.x) {
+            return false;
+        }
+        let t = (to.x as f32 - from.x as f32) / distance;
+        if !(t > 0. && t <= 1.) {
+            return false;
+        }
+        let y = from.y as f32;
+        let top = y + (r.y as f32 - y) * t;
+        let bottom = top + r.height as f32 * t;
+        // Allow a couple of pixels of mouse jitter near the opener.
+        (top - 2.0..=bottom + 2.0).contains(&(to.y as f32))
+    }
+
+    fn move_pointer(
+        &mut self,
+        point: window::Point,
+        now: Instant,
+        animate: bool,
+    ) -> (bool, MouseCursor) {
+        let hit = self.hit_path(point);
+        // A retained submenu path keeps the panel open over padding or a
+        // caption. Only a row under the pointer can take a click.
+        let cursor = if hit
+            .as_deref()
+            .is_some_and(|path| self.path_is_enabled(path))
+        {
+            MouseCursor::Hand
+        } else {
+            MouseCursor::Arrow
+        };
+        (self.move_to_row(point, hit, now, animate), cursor)
+    }
+
+    fn move_to_row(
+        &mut self,
+        point: window::Point,
+        hit: Option<Vec<usize>>,
+        now: Instant,
+        animate: bool,
+    ) -> bool {
+        let previous = self.pointer.replace(point);
+        if self.submenu_grace.is_some_and(|until| now < until)
+            && previous.is_some_and(|p| p.x == point.x && p.y.abs_diff(point.y) <= 2)
+        {
+            return false;
+        }
+        let path = hit.or_else(|| self.path_kept_at(point));
+        if path != self.active_path
+            && self.submenu_grace.is_none_or(|until| now < until)
+            && previous.is_some_and(|from| self.approaching_child(from, point))
+        {
+            if self.submenu_grace.is_none() {
+                self.submenu_grace = Some(now + Duration::from_millis(220));
+                return true;
+            }
+            return false;
+        }
+        self.set_active_path(path, animate)
+    }
+
+    fn settle_pointer(&mut self, now: Instant, animate: bool) -> Option<Instant> {
+        let until = self.submenu_grace?;
+        if now < until {
+            return Some(until);
+        }
+        self.submenu_grace = None;
+        let point = self.pointer?;
+        let path = self.hit_path(point).or_else(|| self.path_kept_at(point));
+        self.set_active_path(path, animate);
+        None
     }
 
     fn panel_at(&self, coords: window::Point) -> Option<&ContextMenuLayoutItem> {
@@ -215,7 +479,8 @@ impl ContextMenuState {
         // pointer that then never moves, with a choice there that was never
         // lit. Some of those choices cannot be undone: a click meant for the
         // row beneath must not run one.
-        let unlit_choice = path.len() > 1 && self.active_path.as_deref() != Some(path.as_slice());
+        let unlit_choice = (path.len() > 1 || self.submenu_grace.is_some())
+            && self.active_path.as_deref() != Some(path.as_slice());
         if unlit_choice || self.path_has_submenu(&path) {
             return MenuPress::Light(path);
         }
@@ -714,7 +979,30 @@ impl crate::TermWindow {
             return;
         }
 
-        self.context_menu = Some(ContextMenuState::new(coords, items));
+        if let Some(MouseEventKind::Press(press)) =
+            self.current_mouse_event.as_ref().map(|e| &e.kind)
+        {
+            if self.current_mouse_buttons.contains(press) {
+                self.context_menu_suppressed_releases
+                    .insert(menu_button(*press));
+            }
+        }
+        let mut menu = ContextMenuState::new(coords, items);
+        collect_shortcuts(
+            &menu.items,
+            &mut Vec::new(),
+            &mut menu.shortcuts,
+            &|action| {
+                let (key, mods) =
+                    menu_chord(self.input_map.locate_app_wide_key_assignment(action))?;
+                Some(crate::inputmap::tight_chord_label(
+                    &key,
+                    mods,
+                    self.config.ui_key_cap_rendering,
+                ))
+            },
+        );
+        self.context_menu = Some(menu);
         context.invalidate();
     }
 
@@ -729,24 +1017,23 @@ impl crate::TermWindow {
 
         match event.kind {
             MouseEventKind::Move => {
-                let path = menu.hit_path(event.coords);
-                let cursor = path
-                    .as_deref()
-                    .filter(|path| menu.path_is_enabled(path))
-                    .map(|_| MouseCursor::Hand)
-                    .unwrap_or(MouseCursor::Arrow);
+                let (changed, cursor) = menu.move_pointer(
+                    event.coords,
+                    Instant::now(),
+                    self.chrome_motion.prefs.context_menu,
+                );
                 context.set_cursor(Some(cursor));
-                let path = path.or_else(|| menu.path_kept_at(event.coords));
-                if menu.set_active_path(path) {
+                if changed {
                     context.invalidate();
                 }
                 true
             }
             MouseEventKind::Press(MousePress::Left) => {
-                self.context_menu_suppressed_release = Some(MousePress::Left);
+                self.context_menu_suppressed_releases
+                    .insert(MouseButtons::LEFT);
                 match menu.left_press(event.coords) {
                     MenuPress::Light(path) => {
-                        if menu.set_active_path(Some(path)) {
+                        if menu.set_active_path(Some(path), self.chrome_motion.prefs.context_menu) {
                             context.invalidate();
                         }
                     }
@@ -778,6 +1065,8 @@ impl crate::TermWindow {
             }
             MouseEventKind::Press(MousePress::Right) => {
                 if menu.panel_at(event.coords).is_some() {
+                    self.context_menu_suppressed_releases
+                        .insert(MouseButtons::RIGHT);
                     return true;
                 }
                 self.dismiss_fallback_context_menu();
@@ -794,25 +1083,23 @@ impl crate::TermWindow {
                 {
                     return false;
                 }
-                self.context_menu_suppressed_release = Some(MousePress::Right);
+                self.context_menu_suppressed_releases
+                    .insert(MouseButtons::RIGHT);
                 true
             }
             MouseEventKind::Release(_)
             | MouseEventKind::VertWheel(_)
             | MouseEventKind::HorzWheel(_) => true,
-            MouseEventKind::Press(MousePress::Middle) => true,
+            MouseEventKind::Press(MousePress::Middle) => {
+                self.context_menu_suppressed_releases
+                    .insert(MouseButtons::MIDDLE);
+                true
+            }
         }
     }
 
     pub(crate) fn consume_context_menu_suppressed_release(&mut self, event: &MouseEvent) -> bool {
-        let MouseEventKind::Release(press) = event.kind else {
-            return false;
-        };
-        if self.context_menu_suppressed_release == Some(press) {
-            self.context_menu_suppressed_release = None;
-            return true;
-        }
-        false
+        take_menu_release(&mut self.context_menu_suppressed_releases, &event.kind)
     }
 
     /// Close a menu that the user walked away from.
@@ -850,15 +1137,25 @@ impl crate::TermWindow {
     }
 
     pub(crate) fn paint_context_menu(&mut self) -> anyhow::Result<()> {
-        let Some(menu) = self.context_menu.as_ref() else {
+        let Some(menu) = self.context_menu.as_mut() else {
             return Ok(());
         };
-
+        let pending = menu.settle_pointer(
+            self.chrome_motion.now,
+            self.chrome_motion.prefs.context_menu,
+        );
         let anchor = menu.anchor;
         let items = menu.items.clone();
         let active_path = menu.active_path.clone();
+        let mut layout = std::mem::take(&mut menu.layout);
+        let mut panels = std::mem::take(&mut menu.panels);
+        layout.clear();
+        panels.clear();
+        if let Some(until) = pending {
+            self.update_next_frame_time(Some(until));
+        }
 
-        let native_settings = crate::native_settings::load();
+        let native_settings = crate::native_settings::load_shared();
         let menu_font_size =
             crate::native_settings::home_font_size(&native_settings) * MENU_FONT_SCALE;
         let ui_font = self
@@ -888,8 +1185,6 @@ impl crate::TermWindow {
             item_type: UIItemType::ContextMenuBackdrop,
         });
 
-        let mut layout: Vec<ContextMenuLayoutItem> = Vec::new();
-        let mut panels: Vec<ContextMenuLayoutItem> = Vec::new();
         let mut menu_paths = vec![Vec::new()];
         if let Some(active_path) = active_path.as_ref() {
             let mut prefix = Vec::new();
@@ -918,6 +1213,7 @@ impl crate::TermWindow {
                 &ui_font,
                 row_height,
                 &rows,
+                &menu_path,
                 self.dimensions.pixel_width,
             )?;
             // A menu cannot scroll, so one the window cannot hold gives up
@@ -928,6 +1224,7 @@ impl crate::TermWindow {
                     &ui_font,
                     compact_row_height,
                     &rows,
+                    &menu_path,
                     self.dimensions.pixel_width,
                 )?;
             }
@@ -1070,6 +1367,7 @@ fn compute_menu_metrics(
     font: &Rc<LoadedFont>,
     row_height: usize,
     rows: &[MenuRow<'_>],
+    menu_path: &[usize],
     window_width: usize,
 ) -> anyhow::Result<MenuMetrics> {
     let mut label_width = 0usize;
@@ -1125,25 +1423,43 @@ fn compute_menu_metrics(
     } else {
         0
     };
-    let ideal_width = term.ui_px(MENU_PADDING_X) * 2
+    let leading = check_slot + icon_slot;
+    let body = term.ui_px(MENU_PADDING_X) * 2
         + (term.ui_f32(MENU_BORDER_WIDTH) as usize) * 2
-        + check_slot
-        + icon_slot
-        + term.ui_px(MENU_LABEL_GAP)
-        + label_width
-        // The arrow's room only where a row has one: kept always, it left
-        // every menu with an empty strip down its right side.
-        + if any_submenu {
-            term.ui_px(MENU_ARROW_SLOT)
-        } else {
+        + leading
+        + if leading == 0 {
             0
-        };
+        } else {
+            term.ui_px(MENU_LABEL_GAP)
+        }
+        + label_width;
+    let arrow = if any_submenu {
+        term.ui_px(MENU_ARROW_SLOT)
+    } else {
+        0
+    };
+    let mut shortcut = 0;
+    if let Some(menu) = term.context_menu.as_ref() {
+        for (path, text) in &menu.shortcuts {
+            if path.len() == menu_path.len() + 1 && path.starts_with(menu_path) {
+                let width = term.sidebar_text_width(font, text)?.ceil() as usize;
+                shortcut = shortcut.max(width + term.ui_px(MENU_PADDING_X));
+            }
+        }
+    }
     let max_width = term
         .ui_px(MENU_MAX_WIDTH)
         .min(window_width.saturating_sub(term.ui_px(MENU_WINDOW_MARGIN) * 2))
         .max(1);
     let min_width = term.ui_px(MENU_MIN_WIDTH).min(max_width);
-    let width = ideal_width.clamp(min_width, max_width);
+    // An optional shortcut must never truncate a command in a narrow window.
+    let show_shortcuts = shortcut > 0 && body + shortcut.max(arrow) <= max_width;
+    let trailing = if show_shortcuts {
+        shortcut.max(arrow)
+    } else {
+        arrow
+    };
+    let width = (body + trailing).clamp(min_width, max_width);
 
     Ok(MenuMetrics {
         width,
@@ -1151,6 +1467,7 @@ fn compute_menu_metrics(
         row_height,
         check_slot,
         icon_slot,
+        show_shortcuts,
     })
 }
 
@@ -1296,6 +1613,9 @@ fn paint_menu_hover(
         return term.fill_rounded_rectangle(layers, 2, rect, fill, radius);
     }
     let fill = crate::ui::color::mix(ground, palette.text, 0.1);
+    if !term.main_window_glass {
+        return term.fill_rounded_rectangle(layers, 2, rect, fill, radius);
+    }
     let edge = GlassEdge::over(ground);
     let drawn = edge.fill(fill, ground, term.glass_mixes_in_linear());
     term.fill_rounded_rectangle(layers, 2, rect, drawn, radius)?;
@@ -1329,18 +1649,64 @@ fn paint_menu_rows(
 ) -> anyhow::Result<()> {
     let (x, y) = origin;
     let mut cursor_y = y + menu_padding_y(term);
+    // Paint the moving glass before any labels, including the one it is
+    // leaving. Ancestors of a submenu stay lit in place.
+    let selected = active_path.and_then(|path| path.strip_prefix(menu_path)?.split_first());
+    if let Some((&index, tail)) = selected {
+        let mut top = cursor_y as f32;
+        for row in rows {
+            match row {
+                MenuRow::Item { index: i, .. } if *i == index => {
+                    if tail.is_empty() && term.chrome_motion.prefs.context_menu {
+                        let now = term.chrome_motion.now;
+                        if let Some(offset) = term
+                            .context_menu
+                            .as_ref()
+                            .and_then(|menu| menu.hover)
+                            .and_then(|slide| slide.at(now, metrics.row_height))
+                        {
+                            top += offset;
+                            term.update_next_frame_time(Some(now));
+                        }
+                    }
+                    let inset = term.ui_px(MENU_ROW_HOVER_INSET);
+                    let inset_y = term.ui_px(MENU_ROW_HOVER_INSET_Y);
+                    let height = metrics.row_height.saturating_sub(inset_y * 2) as f32;
+                    let radius = (menu_card_radius(term, metrics.row_height) - inset as f32)
+                        .max(1.0)
+                        .min(height / 2.0);
+                    paint_menu_hover(
+                        term,
+                        layers,
+                        euclid::rect(
+                            (x + inset) as f32,
+                            top + inset_y as f32,
+                            metrics.width.saturating_sub(inset * 2) as f32,
+                            height,
+                        ),
+                        radius,
+                        palette,
+                    )?;
+                    break;
+                }
+                MenuRow::Separator => top += term.ui_px(MENU_SEPARATOR_HEIGHT) as f32,
+                _ => top += metrics.row_height as f32,
+            }
+        }
+    }
 
     for row in rows {
         match row {
             MenuRow::Separator => {
                 let sep_y = cursor_y + term.ui_px(MENU_SEPARATOR_HEIGHT) / 2;
+                let inset = term.ui_px(MENU_PADDING_X) + term.ui_f32(MENU_BORDER_WIDTH) as usize;
                 term.filled_rectangle(
                     layers,
                     2,
                     euclid::rect(
-                        (x + term.ui_px(MENU_PADDING_X)) as f32,
+                        (x + inset) as f32,
                         sep_y as f32,
-                        metrics.width.saturating_sub(term.ui_px(MENU_PADDING_X) * 2) as f32,
+                        metrics.width.saturating_sub(inset * 2) as f32,
                         1.0,
                     ),
                     palette.separator,
@@ -1395,37 +1761,11 @@ fn paint_menu_rows(
                     active == path.as_slice() || (has_submenu && active.starts_with(&path))
                 });
 
-                if hovered {
-                    // From the card's own edge, not the row's (which the
-                    // border insets): as far in at the sides as above the
-                    // first row. A capsule, its corners the card's less
-                    // that gap (`menu_card_radius`).
-                    let inset = term.ui_px(MENU_ROW_HOVER_INSET);
-                    let inset_y = term.ui_px(MENU_ROW_HOVER_INSET_Y);
-                    let height = item_rect.height.saturating_sub(inset_y * 2) as f32;
-                    let radius = (menu_card_radius(term, metrics.row_height) - inset as f32)
-                        .max(1.0)
-                        .min(height / 2.0);
-                    paint_menu_hover(
-                        term,
-                        layers,
-                        euclid::rect(
-                            (x + inset) as f32,
-                            (item_rect.y + inset_y) as f32,
-                            metrics.width.saturating_sub(inset * 2) as f32,
-                            height,
-                        ),
-                        radius,
-                        palette,
-                    )?;
-                }
-
                 if let ContextMenuItem::Item {
                     label,
                     icon,
                     checked,
                     enabled,
-                    submenu,
                     ..
                 } = item
                 {
@@ -1469,7 +1809,18 @@ fn paint_menu_rows(
                     }
 
                     let label_x = item_rect.x + metrics.label_offset(term);
-                    let arrow_width = if ContextMenuState::has_renderable_items(submenu) {
+                    let shortcut = if metrics.show_shortcuts {
+                        term.context_menu
+                            .as_ref()
+                            .and_then(|menu| menu.shortcuts.get(&path))
+                    } else {
+                        None
+                    };
+                    let mut key_width = 0;
+                    let trailing = if let Some(text) = shortcut {
+                        key_width = term.sidebar_text_width(font, text)?.ceil() as usize;
+                        key_width + term.ui_px(MENU_PADDING_X)
+                    } else if has_submenu {
                         term.ui_px(MENU_ARROW_SLOT)
                     } else {
                         0
@@ -1477,7 +1828,7 @@ fn paint_menu_rows(
                     let label_width = item_rect
                         .width
                         .saturating_sub(label_x.saturating_sub(item_rect.x))
-                        .saturating_sub(arrow_width)
+                        .saturating_sub(trailing)
                         .saturating_sub(term.ui_px(MENU_PADDING_X));
                     let text_y = item_rect.y
                         + (item_rect
@@ -1495,7 +1846,25 @@ fn paint_menu_rows(
                         foreground,
                     )?;
 
-                    if ContextMenuState::has_renderable_items(submenu) {
+                    if let Some(text) = shortcut {
+                        let right = (item_rect.x + item_rect.width)
+                            .saturating_sub(term.ui_px(MENU_PADDING_X));
+                        term.paint_sidebar_text(
+                            layers,
+                            font,
+                            font_metrics,
+                            text,
+                            right.saturating_sub(key_width),
+                            text_y,
+                            key_width,
+                            if hovered {
+                                palette.secondary_text
+                            } else {
+                                palette.muted_text
+                            },
+                        )?;
+                    }
+                    if has_submenu {
                         let arrow_x = item_rect
                             .x
                             .saturating_add(item_rect.width)
@@ -1616,6 +1985,94 @@ mod tests {
         ContextMenuItem::item(label, KeyAssignment::Nop)
     }
 
+    fn lay_out_pair(menu: &mut ContextMenuState) {
+        let panel = MenuRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 100,
+        };
+        menu.layout = vec![
+            laid_out(&[0], row_of(panel, 10)),
+            laid_out(&[1], row_of(panel, 50)),
+        ];
+    }
+
+    #[test]
+    fn an_instant_menu_keeps_the_new_highlight_without_a_slide() {
+        let mut menu = ContextMenuState::new(Point::new(0, 0), vec![item("One"), item("Two")]);
+        lay_out_pair(&mut menu);
+        menu.set_active_path(Some(vec![0]), true);
+        menu.set_active_path(Some(vec![1]), true);
+        assert!(menu.hover.is_some());
+        assert!(menu.set_active_path(Some(vec![0]), false));
+        assert!(menu.hover.is_none());
+        assert_eq!(menu.active_path, Some(vec![0]));
+    }
+
+    #[test]
+    fn menu_hover_only_moves_between_neighbouring_commands() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut menu = ContextMenuState::new(
+            Point::new(0, 0),
+            vec![
+                item("One"),
+                item("Two"),
+                ContextMenuItem::Separator,
+                item("Three"),
+                ContextMenuItem::submenu("More", vec![item("Details")]),
+            ],
+        );
+        assert!(menu.slide_to(&[0], now).is_none());
+        lay_out_pair(&mut menu);
+        menu.set_active_path(Some(vec![0]), true);
+        menu.hover = menu.slide_to(&[1], now);
+        menu.active_path = Some(vec![1]);
+        let motion = menu.hover.unwrap();
+        assert_eq!(motion.at(now, 40), Some(-40.));
+        assert_eq!(motion.at(now, 32), None);
+        let mid = now + Duration::from_millis(30);
+        let pos = 40. + motion.at(mid, 40).unwrap();
+        assert!(pos > 0. && pos < 40.);
+        let reverse = menu.slide_to(&[0], mid).unwrap();
+        assert!((reverse.at(mid, 40).unwrap() - pos).abs() < 0.001);
+        assert!(reverse.sample(mid).velocity.left > 0.);
+        let rebound = now + Duration::from_millis(80);
+        let peak = motion.at(rebound, 40).unwrap();
+        assert!(peak > 1. && peak < 3.);
+        let back = menu.slide_to(&[0], rebound).unwrap();
+        assert!((back.at(rebound, 40).unwrap() - (40. + peak)).abs() < 0.001);
+        assert!(motion.at(now + Duration::from_millis(140), 40).is_none());
+        assert!(menu.slide_to(&[3], mid).is_none());
+        menu.set_active_path(Some(vec![3]), true);
+        assert!(menu.slide_to(&[4], mid).is_none());
+        assert!(menu.slide_to(&[4, 0], mid).is_none());
+    }
+
+    #[test]
+    fn fast_menu_sweeps_do_not_accumulate_lag() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut menu = ContextMenuState::new(
+            Point::new(0, 0),
+            vec![item("One"), item("Two"), item("Three")],
+        );
+        lay_out_pair(&mut menu);
+        let last = MenuRect {
+            y: 90,
+            ..menu.layout[1].rect
+        };
+        menu.layout.push(laid_out(&[2], last));
+        menu.active_path = Some(vec![0]);
+        menu.hover = menu.slide_to(&[1], now);
+        menu.active_path = Some(vec![1]);
+        let next = now + Duration::from_millis(12);
+        let slide = menu.slide_to(&[2], next).unwrap();
+        assert_eq!(slide.at(next, 40), Some(-40.));
+        assert!(slide.at(next + Duration::from_millis(160), 40).is_none());
+    }
+
     fn shape(rows: &[MenuRow<'_>]) -> Vec<&'static str> {
         rows.iter()
             .map(|row| match row {
@@ -1686,6 +2143,154 @@ mod tests {
         }
         menu.active_path = Some(active_path.to_vec());
         menu
+    }
+
+    #[test]
+    fn retained_submenu_does_not_give_captions_a_hand_cursor() {
+        use window::MouseCursor;
+        let mut menu = open_confirmation(&[1]);
+        let now = std::time::Instant::now();
+        assert_eq!(
+            menu.move_pointer(Point::new(400, 120), now, false).1,
+            MouseCursor::Arrow
+        );
+        assert_eq!(menu.active_path, Some(vec![1]));
+        assert_eq!(
+            menu.move_pointer(Point::new(400, 160), now, false).1,
+            MouseCursor::Hand
+        );
+    }
+
+    #[test]
+    fn diagonal_submenu_travel_keeps_the_parent_but_never_extends_the_deadline() {
+        use std::time::{Duration, Instant};
+        let mut menu = open_confirmation(&[1]);
+        let start = Instant::now();
+        menu.move_pointer(Point::new(150, 155), start, false);
+        assert!(menu.move_pointer(Point::new(210, 142), start, false).0);
+        let until = menu.submenu_grace.unwrap();
+        for y in [142, 143, 142] {
+            assert!(
+                !menu
+                    .move_pointer(Point::new(210, y), start + Duration::from_millis(20), false)
+                    .0
+            );
+            assert_eq!(menu.submenu_grace, Some(until));
+        }
+        assert_eq!(menu.active_path.as_deref(), Some([1].as_slice()));
+        assert!(matches!(
+            menu.left_press(Point::new(210, 142)),
+            MenuPress::Light(_)
+        ));
+        assert!(
+            !menu
+                .move_pointer(
+                    Point::new(260, 130),
+                    start + Duration::from_millis(80),
+                    false
+                )
+                .0
+        );
+        assert_eq!(
+            menu.settle_pointer(start + Duration::from_millis(170), false),
+            Some(until)
+        );
+        assert_eq!(menu.settle_pointer(until, false), None);
+        assert_eq!(menu.active_path, Some(vec![0]));
+        assert!(menu.submenu_grace.is_none());
+    }
+
+    #[test]
+    fn the_gap_below_the_last_row_does_not_close_a_submenu() {
+        let now = std::time::Instant::now();
+        let mut menu = open_confirmation(&[1]);
+        menu.panels[1].rect.y += 40;
+        menu.layout[2].rect.y += 40;
+        menu.move_pointer(Point::new(146, 178), now, true);
+        menu.move_pointer(Point::new(218, 195), now, true);
+        let gap = Point::new(258, 208);
+        assert!(menu.panel_at(gap).is_none());
+        menu.move_pointer(gap, now, true);
+        assert!(menu.submenu_grace.is_some());
+        menu.move_pointer(Point::new(308, 219), now, true);
+        assert_eq!(menu.active_path, Some(vec![1, 1]));
+        assert!(menu.submenu_grace.is_none());
+    }
+
+    #[test]
+    fn diagonal_grace_tracks_a_left_opening_panel_and_ends_on_entry_or_reversal() {
+        let now = std::time::Instant::now();
+        let mut menu = open_confirmation(&[1]);
+        menu.panels[1].rect.x = 4;
+        menu.panels[1].rect.width = 100;
+        menu.layout[2].rect.x = 5;
+        menu.layout[2].rect.width = 98;
+        menu.move_pointer(Point::new(260, 154), now, true);
+        assert!(menu.move_pointer(Point::new(175, 140), now, true).0);
+        assert!(menu.submenu_grace.is_some());
+        assert!(menu.move_pointer(Point::new(70, 160), now, true).0);
+        assert!(menu.submenu_grace.is_none());
+        assert_eq!(menu.active_path, Some(vec![1, 1]));
+
+        let mut menu = open_confirmation(&[1]);
+        menu.move_pointer(Point::new(150, 153), now, false);
+        menu.move_pointer(Point::new(220, 140), now, false);
+        assert!(menu.submenu_grace.is_some());
+        menu.move_pointer(Point::new(215, 139), now, false);
+        assert_eq!(menu.active_path, Some(vec![0]));
+        assert!(menu.submenu_grace.is_none());
+    }
+
+    #[test]
+    fn a_menu_closed_by_keyboard_owns_only_its_pending_releases() {
+        use super::{menu_button, take_menu_release, MouseButtons, MouseEventKind::*, MousePress::*};
+        let mut held = menu_button(Right);
+        assert!(!take_menu_release(&mut held, &Move));
+        assert!(!take_menu_release(&mut held, &Release(Left)));
+        assert!(take_menu_release(&mut held, &Release(Right)));
+        assert!(!take_menu_release(&mut held, &Release(Right)));
+        held.insert(menu_button(Left) | menu_button(Right));
+        assert!(!take_menu_release(&mut held, &Press(Right)));
+        assert!(!take_menu_release(&mut held, &Release(Right)));
+        assert!(take_menu_release(&mut held, &Release(Left)));
+        assert_eq!(held, MouseButtons::NONE);
+    }
+
+    #[test]
+    fn copy_shortcut_preserves_shift_and_omits_the_dedicated_copy_key() {
+        use window::{KeyCode, Modifiers};
+        let copy = (KeyCode::Copy, Modifiers::NONE);
+        assert_eq!(super::menu_chord(vec![copy.clone()]), None);
+        assert_eq!(
+            super::menu_chord(vec![(KeyCode::Char('a'), Modifiers::SHIFT)]),
+            None
+        );
+        let insert = (KeyCode::Insert, Modifiers::SHIFT);
+        assert_eq!(super::menu_chord(vec![insert.clone()]), Some(insert));
+        assert_eq!(
+            super::menu_chord(vec![copy, (KeyCode::Char('C'), Modifiers::CTRL)]),
+            Some((KeyCode::Char('c'), Modifiers::CTRL | Modifiers::SHIFT))
+        );
+    }
+
+    #[test]
+    fn menu_shortcuts_belong_only_to_bound_enabled_leaves() {
+        let items = vec![
+            item("One"),
+            item("Disabled").disabled(),
+            ContextMenuItem::Separator,
+            ContextMenuItem::submenu("More", vec![item("Two")]),
+        ];
+        let mut labels = std::collections::HashMap::new();
+        super::collect_shortcuts(&items, &mut vec![], &mut labels, &|_| {
+            Some("Ctrl+R".to_owned())
+        });
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains_key(&vec![0]));
+        assert!(labels.contains_key(&vec![3, 0]));
+        labels.clear();
+        super::collect_shortcuts(&items, &mut vec![], &mut labels, &|_| None);
+        assert!(labels.is_empty());
     }
 
     #[test]
